@@ -8,13 +8,19 @@
 //! data and documents are not (clearing them loses user
 //! state) and are never in a clear plan. The plan names
 //! exact apps, categories and byte counts and is two-step:
-//! plan first, confirm second. Honest scope: this module
-//! measures nothing on disk and deletes nothing — sizes
-//! come from a recorded usage snapshot (strict atomic
-//! owner-only 0600 persistence, symlink / corrupt /
-//! oversized refused) and clearing executes only through
-//! a future verified executor, which the plan says. No
-//! telemetry: sizes stay in the local store home.
+//! plan first, confirm second. Live measurement walks the
+//! canonical per-app roots under the store home
+//! (`install/<app>` for the app category,
+//! `app-storage/<app>/<category>` for the rest) with
+//! entry/depth bounds, never following symlinks. The safe
+//! executor clears ONLY cache/logs contents under those
+//! roots: it preflights every target before deleting
+//! anything and refuses symlinked or escaping roots,
+//! symlinks/special files inside, and out-of-bounds trees,
+//! so app data, documents, downloads and the app binary
+//! are never touched. Recorded snapshots keep strict
+//! atomic owner-only 0600 persistence (symlink / corrupt /
+//! oversized refused). No telemetry: sizes stay local.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -210,16 +216,16 @@ impl StorageUsage {
             out.push(format!("... and {} more app(s)", shown.len() - max));
         }
         out.push(
-            "Local snapshot only: sizes are recorded, not measured live; nothing is deleted by viewing or planning."
+            "Recorded snapshot: viewing or planning deletes nothing; live measurement and the confirmed cache/logs executor are separate explicit steps."
                 .into(),
         );
         out
     }
 
     /// Two-step clear-cache plan: exact targets named,
-    /// safe categories only. `confirmed` must be true to
-    /// produce an executable-shaped plan, and even then
-    /// this module deletes nothing (no executor yet).
+    /// safe categories only. Planning itself deletes
+    /// nothing; execution is the separate confirmed
+    /// [`execute_clear_cache`] step.
     pub fn clear_cache_plan(
         &self,
         app_id: Option<&str>,
@@ -295,9 +301,8 @@ impl StorageUsage {
                     .ok_or_else(|| format!("storage usage record {line:?} is malformed"))?;
                 sizes.push((
                     UsageCategory::parse(token)?,
-                    bytes
-                        .parse()
-                        .map_err(|_| format!("storage usage record {line:?} has bad bytes"))?,
+                    crate::parse_canonical_u64(bytes)
+                        .ok_or_else(|| format!("storage usage record {line:?} has bad bytes"))?,
                 ));
             }
             // Re-validate through record(): hand-edited
@@ -305,9 +310,8 @@ impl StorageUsage {
             usage.record(
                 &unesc(parts[0])?,
                 sizes,
-                parts[2]
-                    .parse()
-                    .map_err(|_| format!("storage usage record {line:?} has a bad time"))?,
+                crate::parse_canonical_u64(parts[2])
+                    .ok_or_else(|| format!("storage usage record {line:?} has a bad time"))?,
             )?;
         }
         Ok(usage)
@@ -335,7 +339,7 @@ impl ClearCachePlan {
             self.targets.len(),
             human_bytes(self.total_bytes),
             if self.confirmed {
-                "confirmed (plan only: no executor deletes yet)"
+                "confirmed plan (planning deletes nothing; execution is a separate step)"
             } else {
                 "not confirmed"
             }
@@ -371,10 +375,8 @@ pub fn parse_sizes(spec: &str) -> Result<Vec<(UsageCategory, u64)>, String> {
             .ok_or_else(|| format!("size {pair:?} is not category=bytes"))?;
         sizes.push((
             UsageCategory::parse(token.trim())?,
-            bytes
-                .trim()
-                .parse()
-                .map_err(|_| format!("size {pair:?} has bad bytes"))?,
+            crate::parse_canonical_u64(bytes)
+                .ok_or_else(|| format!("size {pair:?} has bad bytes"))?,
         ));
     }
     Ok(sizes)
@@ -388,19 +390,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| format!("bad escape %{hex} in storage-usage file"))?;
-            out.push(byte as char);
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
+    crate::unesc_canonical(text, false)
 }
 
 pub fn usage_path(home: &Path) -> PathBuf {
@@ -480,6 +470,437 @@ pub fn save_usage(home: &Path, usage: &StorageUsage) -> Result<PathBuf, String> 
             Err(e.to_string())
         }
     }
+}
+
+// ---- Live measurement + safe clear-cache/logs executor ----
+
+/// Bounds for live walks: refuse (never clamp or partially
+/// measure/clear) trees beyond these.
+pub const MAX_MEASURE_ENTRIES: usize = 100_000;
+pub const MAX_MEASURE_DEPTH: usize = 32;
+
+/// Canonical on-disk root for one app category under the
+/// store home. The app binary reuses the install layout
+/// (`install/<app-id>/...`); every other category lives
+/// under `app-storage/<app-id>/<token>`. App ids are the
+/// strict directory-safe form, so no root can escape.
+pub fn category_root(
+    home: &Path,
+    app_id: &str,
+    category: UsageCategory,
+) -> Result<PathBuf, String> {
+    if !crate::state::valid_app_id(app_id) {
+        return Err(format!("invalid app id {app_id:?}"));
+    }
+    Ok(match category {
+        UsageCategory::AppBinary => home.join("install").join(app_id),
+        other => home.join("app-storage").join(app_id).join(other.token()),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasuredCategory {
+    pub category: UsageCategory,
+    pub present: bool,
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+    /// Symlinks and special files seen but never followed
+    /// or counted toward bytes.
+    pub skipped: u64,
+}
+
+impl MeasuredCategory {
+    pub fn line(&self, app_id: &str) -> String {
+        if self.present {
+            format!(
+                "  {} {}: {} ({} file(s), {} dir(s), {} skipped; {})",
+                app_id,
+                self.category.token(),
+                human_bytes(self.bytes),
+                self.files,
+                self.dirs,
+                self.skipped,
+                self.category.clear_note()
+            )
+        } else {
+            format!("  {} {}: not present", app_id, self.category.token())
+        }
+    }
+}
+
+/// Check every component of `root` below `home`: an existing
+/// component must be a real (non-symlink) directory.
+/// Returns false when some component is missing (root
+/// absent), true when the root itself exists as a real dir.
+fn check_root(home: &Path, root: &Path) -> Result<bool, String> {
+    let rel = root
+        .strip_prefix(home)
+        .map_err(|_| format!("storage root {} escapes the store home", root.display()))?;
+    let mut cur = home.to_path_buf();
+    for part in rel.components() {
+        cur.push(part.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "storage root component {} is not a real directory; refusing (symlink/escape guard)",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("cannot inspect {}: {e}", cur.display())),
+        }
+    }
+    // Canonical containment as a second, independent guard
+    // (the home itself may legitimately be a symlink, e.g.
+    // a temp dir; components below it may not).
+    let canon_home = fs::canonicalize(home)
+        .map_err(|e| format!("cannot resolve store home {}: {e}", home.display()))?;
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("cannot resolve storage root {}: {e}", root.display()))?;
+    if !canon_root.starts_with(&canon_home) {
+        return Err(format!(
+            "storage root {} escapes the store home; refusing",
+            root.display()
+        ));
+    }
+    Ok(true)
+}
+
+struct WalkEntry {
+    path: PathBuf,
+    is_dir: bool,
+    bytes: u64,
+}
+
+/// Bounded iterative walk of a checked root. Symlinks are
+/// never followed: measurement counts them skipped, the
+/// executor refuses them outright (`refuse_links`).
+fn walk_root(root: &Path, refuse_links: bool) -> Result<(Vec<WalkEntry>, u64), String> {
+    let mut entries: Vec<WalkEntry> = Vec::new();
+    let mut skipped = 0u64;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_MEASURE_DEPTH {
+            return Err(format!(
+                "storage tree {} is deeper than {MAX_MEASURE_DEPTH}; refusing, not truncating",
+                root.display()
+            ));
+        }
+        let read = fs::read_dir(&dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+            if entries.len() + skipped as usize >= MAX_MEASURE_ENTRIES {
+                return Err(format!(
+                    "storage tree {} exceeds {MAX_MEASURE_ENTRIES} entries; refusing, not truncating",
+                    root.display()
+                ));
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                if refuse_links {
+                    return Err(format!(
+                        "refusing to clear: {} is a symlink (escape guard); nothing deleted",
+                        path.display()
+                    ));
+                }
+                skipped += 1;
+            } else if kind.is_dir() {
+                entries.push(WalkEntry {
+                    path: path.clone(),
+                    is_dir: true,
+                    bytes: 0,
+                });
+                stack.push((path, depth + 1));
+            } else if kind.is_file() {
+                entries.push(WalkEntry {
+                    path,
+                    is_dir: false,
+                    bytes: meta.len(),
+                });
+            } else if refuse_links {
+                return Err(format!(
+                    "refusing to clear: {} is not a regular file or directory; nothing deleted",
+                    path.display()
+                ));
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    Ok((entries, skipped))
+}
+
+/// Live-measure every category root for one app. Missing
+/// roots report `present: false` (never invented sizes);
+/// symlinked roots/components refuse.
+pub fn measure_app_storage(home: &Path, app_id: &str) -> Result<Vec<MeasuredCategory>, String> {
+    let mut out = Vec::new();
+    for category in UsageCategory::ALL {
+        let root = category_root(home, app_id, category)?;
+        if !check_root(home, &root)? {
+            out.push(MeasuredCategory {
+                category,
+                present: false,
+                bytes: 0,
+                files: 0,
+                dirs: 0,
+                skipped: 0,
+            });
+            continue;
+        }
+        let (entries, skipped) = walk_root(&root, false)?;
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut dirs = 0u64;
+        for entry in &entries {
+            if entry.is_dir {
+                dirs += 1;
+            } else {
+                files += 1;
+                bytes = bytes.checked_add(entry.bytes).ok_or_else(|| {
+                    format!("{} {} size overflow; refusing", app_id, category.token())
+                })?;
+            }
+        }
+        out.push(MeasuredCategory {
+            category,
+            present: true,
+            bytes,
+            files,
+            dirs,
+            skipped,
+        });
+    }
+    Ok(out)
+}
+
+/// Measure live and record the present categories into the
+/// snapshot (the recorded-size path, now fed by real
+/// measurement instead of caller-supplied numbers).
+pub fn measure_and_record(
+    usage: &mut StorageUsage,
+    home: &Path,
+    app_id: &str,
+    measured_unix: u64,
+) -> Result<(AppUsage, Vec<MeasuredCategory>), String> {
+    let measured = measure_app_storage(home, app_id)?;
+    let sizes: Vec<(UsageCategory, u64)> = measured
+        .iter()
+        .filter(|m| m.present)
+        .map(|m| (m.category, m.bytes))
+        .collect();
+    if sizes.is_empty() {
+        return Err(format!(
+            "no storage roots present for {app_id} under {}; nothing recorded",
+            home.display()
+        ));
+    }
+    let recorded = usage.record(app_id, sizes, measured_unix)?;
+    Ok((recorded, measured))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearedCategory {
+    pub app_id: String,
+    pub category: UsageCategory,
+    pub bytes_removed: u64,
+    pub files_removed: u64,
+    pub dirs_removed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearReport {
+    pub cleared: Vec<ClearedCategory>,
+    pub total_bytes: u64,
+}
+
+impl ClearReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "cleared cache/logs: {} target(s), {} removed ({} file(s), {} dir(s)); app data, documents, downloads and app binaries untouched",
+            self.cleared.len(),
+            human_bytes(self.total_bytes),
+            self.cleared.iter().map(|c| c.files_removed).sum::<u64>(),
+            self.cleared.iter().map(|c| c.dirs_removed).sum::<u64>(),
+        )
+    }
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![self.summary()];
+        for c in &self.cleared {
+            out.push(format!(
+                "  cleared {} {} ({}, {} file(s), {} dir(s))",
+                c.app_id,
+                c.category.token(),
+                human_bytes(c.bytes_removed),
+                c.files_removed,
+                c.dirs_removed
+            ));
+        }
+        out
+    }
+}
+
+fn discover_storage_apps(home: &Path) -> Result<Vec<String>, String> {
+    let base = home.join("app-storage");
+    if !check_root(home, &base)? {
+        return Ok(Vec::new());
+    }
+    let mut apps = Vec::new();
+    for entry in fs::read_dir(&base).map_err(|e| format!("cannot list {}: {e}", base.display()))? {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", base.display()))?;
+        if apps.len() >= MAX_USAGE_ENTRIES {
+            return Err(format!(
+                "more than {MAX_USAGE_ENTRIES} app storage roots; refusing"
+            ));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || !crate::state::valid_app_id(&name) {
+            return Err(format!(
+                "app storage entry {} is not a real app directory; refusing to clear anything",
+                entry.path().display()
+            ));
+        }
+        apps.push(name);
+    }
+    apps.sort();
+    Ok(apps)
+}
+
+/// Safe clear-cache/logs executor. Only the contents of
+/// the canonical cache/logs roots are removed (roots
+/// themselves are kept, empty). Every target is
+/// preflighted before anything is deleted: symlinked or
+/// escaping roots, symlinks/special files inside, and
+/// out-of-bounds trees refuse with nothing deleted.
+/// `confirmed` must be true; planning/dry-run stays with
+/// [`StorageUsage::clear_cache_plan`].
+pub fn execute_clear_cache(
+    home: &Path,
+    app_id: Option<&str>,
+    confirmed: bool,
+) -> Result<ClearReport, String> {
+    if !confirmed {
+        return Err(
+            "clear-cache execution is not confirmed; plan first, then confirm (nothing deleted)"
+                .into(),
+        );
+    }
+    let apps = match app_id {
+        Some(id) => {
+            if !crate::state::valid_app_id(id) {
+                return Err(format!("invalid app id {id:?}"));
+            }
+            vec![id.to_string()]
+        }
+        None => discover_storage_apps(home)?,
+    };
+    // Preflight all targets before deleting anything.
+    struct Target {
+        app_id: String,
+        category: UsageCategory,
+        entries: Vec<WalkEntry>,
+    }
+    let mut targets: Vec<Target> = Vec::new();
+    for app in &apps {
+        for category in [UsageCategory::Cache, UsageCategory::Logs] {
+            let root = category_root(home, app, category)?;
+            if !check_root(home, &root)? {
+                continue;
+            }
+            let (mut entries, _) = walk_root(&root, true)?;
+            let bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+            if bytes > MAX_CATEGORY_BYTES {
+                return Err(format!(
+                    "{app} {} is {} bytes, over the per-category bound; refusing, nothing deleted",
+                    category.token(),
+                    bytes
+                ));
+            }
+            // Deepest first so directories are empty when
+            // their turn comes.
+            entries.sort_by_key(|e| std::cmp::Reverse(e.path.components().count()));
+            targets.push(Target {
+                app_id: app.clone(),
+                category,
+                entries,
+            });
+        }
+    }
+    if targets.is_empty() {
+        return Err(
+            "nothing clearable: no cache/log storage roots present for the selected app(s); nothing deleted"
+                .into(),
+        );
+    }
+    let mut report = ClearReport {
+        cleared: Vec::new(),
+        total_bytes: 0,
+    };
+    for target in targets {
+        let mut cleared = ClearedCategory {
+            app_id: target.app_id,
+            category: target.category,
+            bytes_removed: 0,
+            files_removed: 0,
+            dirs_removed: 0,
+        };
+        for entry in &target.entries {
+            // Re-check immediately before removal: a path
+            // swapped for a symlink since preflight must
+            // not be followed or removed through.
+            match fs::symlink_metadata(&entry.path) {
+                Ok(meta) if !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to continue: {} became a symlink during clearing ({} removed so far)",
+                        entry.path.display(),
+                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "cannot inspect {} during clearing: {e} ({} removed so far)",
+                        entry.path.display(),
+                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                    ));
+                }
+            }
+            let result = if entry.is_dir {
+                fs::remove_dir(&entry.path)
+            } else {
+                fs::remove_file(&entry.path)
+            };
+            match result {
+                Ok(()) => {
+                    if entry.is_dir {
+                        cleared.dirs_removed += 1;
+                    } else {
+                        cleared.files_removed += 1;
+                        cleared.bytes_removed += entry.bytes;
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed removing {}: {e} ({} removed so far; cache/logs only)",
+                        entry.path.display(),
+                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                    ));
+                }
+            }
+        }
+        report.total_bytes += cleared.bytes_removed;
+        report.cleared.push(cleared);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -566,6 +987,157 @@ mod tests {
             assert!(load_usage(&home).is_err());
             assert!(save_usage(&home, &usage).is_err());
         }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn live_home(tag: &str) -> PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("crabby-store-live-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn seed_live(home: &Path, app: &str) {
+        for (cat, files) in [
+            ("cache", vec![("a.bin", 100usize), ("sub/b.bin", 50)]),
+            ("logs", vec![("x.log", 10)]),
+            ("data", vec![("state.txt", 7)]),
+            ("documents", vec![("doc.txt", 9)]),
+            ("downloads", vec![("dl.bin", 11)]),
+        ] {
+            for (name, n) in files {
+                let path = home.join("app-storage").join(app).join(cat).join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, vec![b'x'; n]).unwrap();
+            }
+        }
+        let bin = home.join("install").join(app).join("1.0.0/app.bin");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, vec![b'x'; 1000]).unwrap();
+    }
+
+    #[test]
+    fn live_measure_records_real_sizes() {
+        let home = live_home("measure");
+        seed_live(&home, "com.crabbyfiles.notes");
+        let measured = measure_app_storage(&home, "com.crabbyfiles.notes").unwrap();
+        let get = |c: UsageCategory| measured.iter().find(|m| m.category == c).unwrap().clone();
+        assert_eq!(get(UsageCategory::Cache).bytes, 150);
+        assert_eq!(get(UsageCategory::Cache).files, 2);
+        assert_eq!(get(UsageCategory::Logs).bytes, 10);
+        assert_eq!(get(UsageCategory::AppBinary).bytes, 1000);
+        assert_eq!(get(UsageCategory::Documents).bytes, 9);
+        let mut usage = StorageUsage::default();
+        let (recorded, _) =
+            measure_and_record(&mut usage, &home, "com.crabbyfiles.notes", 42).unwrap();
+        assert_eq!(recorded.clearable(), 160);
+        assert_eq!(recorded.measured_unix, 42);
+        // Missing app: honest absence, nothing recorded.
+        assert!(measure_and_record(&mut usage, &home, "com.crabbyfiles.mail", 43).is_err());
+        assert!(measure_app_storage(&home, "../escape").is_err());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn executor_clears_only_cache_and_logs() {
+        let home = live_home("clear");
+        seed_live(&home, "com.crabbyfiles.notes");
+        // Unconfirmed: dry-run/planning deletes nothing.
+        assert!(execute_clear_cache(&home, Some("com.crabbyfiles.notes"), false).is_err());
+        assert!(home
+            .join("app-storage/com.crabbyfiles.notes/cache/a.bin")
+            .exists());
+        let report = execute_clear_cache(&home, Some("com.crabbyfiles.notes"), true).unwrap();
+        assert_eq!(report.total_bytes, 160);
+        assert_eq!(report.cleared.len(), 2);
+        let base = home.join("app-storage/com.crabbyfiles.notes");
+        assert!(
+            base.join("cache").is_dir() && base.join("logs").is_dir(),
+            "roots kept"
+        );
+        assert!(!base.join("cache/a.bin").exists());
+        assert!(!base.join("cache/sub").exists());
+        assert!(!base.join("logs/x.log").exists());
+        // User data and binary untouched.
+        assert_eq!(fs::read(base.join("data/state.txt")).unwrap().len(), 7);
+        assert_eq!(fs::read(base.join("documents/doc.txt")).unwrap().len(), 9);
+        assert_eq!(fs::read(base.join("downloads/dl.bin")).unwrap().len(), 11);
+        assert!(home
+            .join("install/com.crabbyfiles.notes/1.0.0/app.bin")
+            .exists());
+        // Idempotent second run over empty roots.
+        let again = execute_clear_cache(&home, Some("com.crabbyfiles.notes"), true).unwrap();
+        assert_eq!(again.total_bytes, 0);
+        // All-apps discovery + nothing-present refusal.
+        seed_live(&home, "com.crabbyfiles.mail");
+        let all = execute_clear_cache(&home, None, true).unwrap();
+        assert_eq!(all.total_bytes, 160);
+        let empty = live_home("empty");
+        assert!(execute_clear_cache(&empty, None, true).is_err());
+        assert!(execute_clear_cache(&empty, Some("com.crabbyfiles.notes"), true).is_err());
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executor_refuses_symlinks_and_escapes() {
+        let home = live_home("links");
+        seed_live(&home, "com.crabbyfiles.notes");
+        let outside = home.join("outside.txt");
+        fs::write(&outside, b"keep me").unwrap();
+        // Symlink inside cache: preflight refuses, nothing
+        // in cache OR logs is deleted, target untouched.
+        std::os::unix::fs::symlink(
+            &outside,
+            home.join("app-storage/com.crabbyfiles.notes/cache/link"),
+        )
+        .unwrap();
+        let err = execute_clear_cache(&home, Some("com.crabbyfiles.notes"), true).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(home
+            .join("app-storage/com.crabbyfiles.notes/cache/a.bin")
+            .exists());
+        assert!(home
+            .join("app-storage/com.crabbyfiles.notes/logs/x.log")
+            .exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+        // Measurement counts the link skipped, never follows.
+        let measured = measure_app_storage(&home, "com.crabbyfiles.notes").unwrap();
+        let cache = measured
+            .iter()
+            .find(|m| m.category == UsageCategory::Cache)
+            .unwrap();
+        assert_eq!((cache.bytes, cache.skipped), (150, 1));
+        // Symlinked category root refuses both paths.
+        fs::remove_file(home.join("app-storage/com.crabbyfiles.notes/cache/link")).unwrap();
+        fs::remove_dir_all(home.join("app-storage/com.crabbyfiles.notes/logs")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join("app-storage/com.crabbyfiles.notes/data"),
+            home.join("app-storage/com.crabbyfiles.notes/logs"),
+        )
+        .unwrap();
+        assert!(execute_clear_cache(&home, Some("com.crabbyfiles.notes"), true).is_err());
+        assert!(measure_app_storage(&home, "com.crabbyfiles.notes").is_err());
+        assert!(home
+            .join("app-storage/com.crabbyfiles.notes/data/state.txt")
+            .exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_walk_depth_bound_refuses() {
+        let home = live_home("depth");
+        let mut deep = home.join("app-storage/com.crabbyfiles.notes/cache");
+        for i in 0..(MAX_MEASURE_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f.bin"), b"x").unwrap();
+        assert!(measure_app_storage(&home, "com.crabbyfiles.notes").is_err());
+        assert!(execute_clear_cache(&home, Some("com.crabbyfiles.notes"), true).is_err());
+        assert!(deep.join("f.bin").exists(), "refusal deletes nothing");
         let _ = fs::remove_dir_all(&home);
     }
 }

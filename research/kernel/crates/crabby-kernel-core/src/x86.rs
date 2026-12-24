@@ -75,7 +75,7 @@ pub fn gdt_tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
     // decided by bytes past the TSS. Never claim more. A null/
     // non-canonical base or a limit below the TSS size encodes
     // a missing descriptor, not a present-but-broken TSS.
-    if base == 0 || !matches!(base >> 47, 0 | 0x1_FFFF) || limit < 103 {
+    if base < 0x10_0000 || !matches!(base >> 47, 0 | 0x1_FFFF) || limit < 103 {
         return [0, 0];
     }
     let low = gdt_segment(base as u32, limit.min(103), 0x89, 0x0);
@@ -105,7 +105,9 @@ pub struct Tss {
 /// aligned — the entry path's frame layout assumes the SysV
 /// stack alignment the CPU does not itself enforce on RSP0/IST.
 fn is_canonical_stack_top(value: u64) -> bool {
-    value != 0 && value % 16 == 0 && matches!(value >> 47, 0 | 0x1_FFFF)
+    // Also above the low 1 MiB reserve: a kernel stack there
+    // aliases the IVT/BDA/legacy ROM area.
+    value >= 0x10_0000 && value % 16 == 0 && matches!(value >> 47, 0 | 0x1_FFFF)
 }
 
 impl Tss {
@@ -208,7 +210,10 @@ impl IdtGate {
         // delivery, and the user code selector would deliver the
         // handler at ring 3 (CPL becomes the descriptor's DPL),
         // without the kernel stack switch.
-        if handler == 0 || !matches!(handler >> 47, 0 | 0x1_FFFF) || selector != SEL_KERNEL_CODE {
+        if handler < 0x10_0000
+            || !matches!(handler >> 47, 0 | 0x1_FFFF)
+            || selector != SEL_KERNEL_CODE
+        {
             return IdtGate::missing();
         }
         IdtGate {
@@ -257,7 +262,7 @@ impl IdtGate {
     /// instead of running a handler.
     pub fn is_present(&self) -> bool {
         let handler = self.handler_addr();
-        handler != 0
+        handler >= 0x10_0000
             && matches!(handler >> 47, 0 | 0x1_FFFF)
             && self.selector == SEL_KERNEL_CODE
             && self.ist <= 7
@@ -290,7 +295,7 @@ impl DescriptorTablePointer {
     /// and fits the 16-bit limit. `None` instead of a pointer
     /// the CPU would fault or truncate on load.
     pub fn checked(base: u64, byte_len: usize, entry_size: usize) -> Option<Self> {
-        if base == 0
+        if base < 0x10_0000
             || !matches!(base >> 47, 0 | 0x1_FFFF)
             || byte_len == 0
             || entry_size == 0
@@ -346,6 +351,14 @@ pub struct PageFaultError {
     pub user: bool,
     pub reserved_write: bool,
     pub instruction_fetch: bool,
+    /// Bit 5: protection-key violation.
+    pub protection_key: bool,
+    /// Bit 6: shadow-stack access.
+    pub shadow_stack: bool,
+    /// Bit 7: HLAT paging.
+    pub hlat: bool,
+    /// Bit 15: SGX violation.
+    pub sgx: bool,
 }
 
 pub fn decode_page_fault_error(code: u64) -> PageFaultError {
@@ -355,6 +368,10 @@ pub fn decode_page_fault_error(code: u64) -> PageFaultError {
         user: code & 4 != 0,
         reserved_write: code & 8 != 0,
         instruction_fetch: code & 16 != 0,
+        protection_key: code & (1 << 5) != 0,
+        shadow_stack: code & (1 << 6) != 0,
+        hlat: code & (1 << 7) != 0,
+        sgx: code & (1 << 15) != 0,
     }
 }
 
@@ -437,7 +454,7 @@ mod tests {
         assert_eq!(g.type_attr, 0xEE);
         assert_eq!(g.dpl(), 3);
         assert_eq!(g.handler_addr(), 0x1234_5000);
-        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 0).dpl(), 0);
+        assert_eq!(IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 0).dpl(), 0);
         assert_eq!(VEC_SYSCALL, 0x80);
         // User selectors carry RPL 3 over the DPL-3 descriptors.
         assert_eq!(SEL_USER_CODE, 0x1B);
@@ -478,8 +495,8 @@ mod tests {
         let limit = DescriptorTablePointer::new(0x1000, usize::MAX).limit;
         assert_eq!(limit, u16::MAX);
         // IST 9 must not alias IST 1 (double-fault stack).
-        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 9).ist, 0);
-        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 7).ist, 7);
+        assert_eq!(IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 9).ist, 0);
+        assert_eq!(IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 7).ist, 7);
     }
 }
 
@@ -550,10 +567,10 @@ mod proof3_tests {
     fn idt_gate_rejects_user_code_selector() {
         // A gate naming the DPL-3 code descriptor would deliver the
         // handler at ring 3; only the kernel code selector is valid.
-        assert!(!IdtGate::interrupt(0x1000, SEL_USER_CODE, 0).is_present());
+        assert!(!IdtGate::interrupt(0x10_0000, SEL_USER_CODE, 0).is_present());
         assert!(!IdtGate::interrupt_user(0x1000, SEL_USER_CODE, 0).is_present());
-        assert!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 0).is_present());
-        assert!(IdtGate::interrupt_user(0x1000, SEL_KERNEL_CODE, 0).is_present());
+        assert!(IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 0).is_present());
+        assert!(IdtGate::interrupt_user(0x10_0000, SEL_KERNEL_CODE, 0).is_present());
     }
 
     #[test]
@@ -605,5 +622,49 @@ mod proof10_tests {
         let mut g = good;
         g.reserved = 1;
         assert!(!g.is_present(), "reserved dword");
+    }
+}
+
+#[cfg(test)]
+mod proof30b_tests {
+    use super::*;
+    #[test]
+    fn proof30b_page_fault_error_high_bits_decoded() {
+        let e = decode_page_fault_error((1 << 5) | (1 << 6) | (1 << 7) | (1 << 15));
+        assert!(e.protection_key && e.shadow_stack && e.hlat && e.sgx);
+        let e = decode_page_fault_error(0);
+        assert!(!e.protection_key && !e.shadow_stack && !e.hlat && !e.sgx);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_low_memory_stack_handler_table_addresses_refused() {
+        // The low 1 MiB is the reserved real-mode area
+        // (memmap::LOW_MEMORY_RESERVE_END): a kernel stack,
+        // interrupt handler, TSS, or descriptor table there
+        // aliases IVT/BDA/legacy ROM, not kernel memory.
+        let mut tss = Tss::new();
+        tss.set_rsp0(0x1000);
+        assert_eq!(tss.rsp0(), 0);
+        tss.set_ist(IST_DOUBLE_FAULT, 0x1000);
+        assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0);
+        assert!(!IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 0).is_present());
+        let hand_built = IdtGate {
+            offset_low: 0x1000,
+            selector: SEL_KERNEL_CODE,
+            ist: 0,
+            type_attr: 0x8E,
+            offset_mid: 0,
+            offset_high: 0,
+            reserved: 0,
+        };
+        assert!(!hand_built.is_present());
+        assert_eq!(gdt_tss_descriptor(0x1000, 103), [0, 0]);
+        assert!(DescriptorTablePointer::checked(0x1000, 64, 8).is_none());
+        // At the reserve end is fine.
+        assert!(IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 0).is_present());
     }
 }

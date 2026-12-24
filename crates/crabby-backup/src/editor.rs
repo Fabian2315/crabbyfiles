@@ -215,12 +215,19 @@ pub fn parse_schedule_text(text: &str) -> Result<Schedule> {
         let (h, m) = s
             .split_once(':')
             .ok_or_else(|| crate::BackupError::Invalid(format!("bad time {s:?} (want HH:MM)")))?;
-        let hour: u8 = h
-            .parse()
-            .map_err(|_| crate::BackupError::Invalid(format!("bad hour in {s:?}")))?;
-        let minute: u8 = m
-            .parse()
-            .map_err(|_| crate::BackupError::Invalid(format!("bad minute in {s:?}")))?;
+        // Canonical HH:MM, the jobs-file grammar: `1:5` and
+        // `+01:05` are second spellings (proof100).
+        if h.len() != 2
+            || m.len() != 2
+            || !h.bytes().all(|b| b.is_ascii_digit())
+            || !m.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(crate::BackupError::Invalid(format!(
+                "bad time {s:?} (want canonical HH:MM)"
+            )));
+        }
+        let hour: u8 = h.parse().unwrap();
+        let minute: u8 = m.parse().unwrap();
         Ok((hour, minute))
     };
     let schedule = match parts.as_slice() {
@@ -231,7 +238,7 @@ pub fn parse_schedule_text(text: &str) -> Result<Schedule> {
             Schedule::Daily { hour, minute }
         }
         ["weekly", d, t] => {
-            let weekday: u8 = d.parse().map_err(|_| {
+            let weekday: u8 = crate::parse_canonical(d).ok_or_else(|| {
                 crate::BackupError::Invalid(format!("bad weekday {d:?} (want 0 Sun .. 6 Sat)"))
             })?;
             let (hour, minute) = hm(t)?;
@@ -242,7 +249,7 @@ pub fn parse_schedule_text(text: &str) -> Result<Schedule> {
             }
         }
         ["monthly", d, t] => {
-            let day: u8 = d.parse().map_err(|_| {
+            let day: u8 = crate::parse_canonical(d).ok_or_else(|| {
                 crate::BackupError::Invalid(format!("bad monthly day {d:?} (want 1 .. 31)"))
             })?;
             let (hour, minute) = hm(t)?;
@@ -291,13 +298,16 @@ pub fn retention_text(retention: Retention) -> String {
 pub fn parse_retention_text(text: &str) -> Result<Retention> {
     let cleaned = text.trim().replace([',', ' '], "/");
     let mut parts = cleaned.split('/').filter(|p| !p.is_empty());
-    let keep_last: usize = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
-        crate::BackupError::Invalid(format!(
-            "bad retention {text:?} (want keep-last or keep-last/keep-days)"
-        ))
-    })?;
+    let keep_last: usize = parts
+        .next()
+        .and_then(crate::parse_canonical)
+        .ok_or_else(|| {
+            crate::BackupError::Invalid(format!(
+                "bad retention {text:?} (want keep-last or keep-last/keep-days)"
+            ))
+        })?;
     let keep_days = match parts.next() {
-        Some(s) => Some(s.parse::<u64>().map_err(|_| {
+        Some(s) => Some(crate::parse_canonical_u64(s).ok_or_else(|| {
             crate::BackupError::Invalid(format!("bad keep-days in retention {text:?}"))
         })?),
         None => None,
@@ -358,7 +368,7 @@ pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobO
         }
         seen.push(key);
         let num = |what: &str| -> Result<u64> {
-            value.parse().map_err(|_| {
+            crate::parse_canonical_u64(value).ok_or_else(|| {
                 crate::BackupError::Invalid(format!(
                     "bad {what} {value:?} in orchestration (want a number)"
                 ))
@@ -383,7 +393,7 @@ pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobO
                 orch.exclusive_group = Some(value.to_string());
             }
             "priority" => {
-                orch.priority = value.parse().map_err(|_| {
+                orch.priority = crate::parse_canonical_i32(value).ok_or_else(|| {
                     crate::BackupError::Invalid(format!(
                         "bad priority {value:?} in orchestration (want -10000..=10000)"
                     ))

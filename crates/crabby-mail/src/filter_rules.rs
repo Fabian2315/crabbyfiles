@@ -24,7 +24,8 @@
 //!   delete-to-trash (never permanent deletion), and
 //!   stop-processing;
 //! - explicit `priority` (lower runs first, stable for ties)
-//!   plus per-rule stop-processing;
+//!   plus per-rule stop-processing (a stop-processing *action*
+//!   also truncates the rest of its own rule's action list);
 //! - dry-run evaluation with a per-condition match
 //!   explanation for every rule, simulating each matched
 //!   rule's actions on a clone so later rules see the state
@@ -39,6 +40,17 @@
 //! - lossless-as-possible conversion to/from the legacy
 //!   store [`Rule`], with an explicit unmapped list instead
 //!   of silent semantic changes.
+//!
+//! Case-insensitive text matching uses Unicode case folding
+//! ([`fold_case`]: `ß`/`ss`, final sigma, ligatures), not just
+//! lowercasing; the regex mode folds per character, so it
+//! matches `straße` against `STRAßE` but cannot expand `ß` to
+//! `ss`. Glob patterns support `\*`, `\?`, `\\` escapes for
+//! literal metacharacters. Recipient conditions see To/Cc/Bcc;
+//! body conditions scan the plain-text part, or the safe text
+//! extracted from an HTML-only body. Moves to Sent/Outbox are
+//! refused in dry-run and apply alike (rules may not file mail
+//! as sent/queued), and an over-limit rule set runs nothing.
 //!
 //! Honest limits: header conditions see only the headers the
 //! local store retains (see [`message_headers`]) — arbitrary
@@ -113,6 +125,39 @@ pub struct Pattern {
     pub case_insensitive: bool,
 }
 
+/// Unicode case folding for case-insensitive matching.
+/// `to_lowercase` alone misses the folds mail users actually
+/// hit: `ß` vs `ss`, Greek final sigma `ς` vs `σ`, ligatures
+/// (`ﬀ` vs `ff`), long s, micro sign vs mu, and Greek symbol
+/// variants. This is full folding (expansions included), so
+/// it is only used where whole strings are compared.
+pub fn fold_case(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            'ſ' => out.push('s'),
+            'µ' => out.push('μ'),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            'ϐ' => out.push('β'),
+            'ϑ' | 'ϴ' => out.push('θ'),
+            'ϕ' => out.push('φ'),
+            'ϖ' => out.push('π'),
+            'ϰ' => out.push('κ'),
+            'ϱ' => out.push('ρ'),
+            'ϵ' => out.push('ε'),
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
 impl Pattern {
     pub fn contains(text: impl Into<String>) -> Pattern {
         Pattern {
@@ -154,10 +199,14 @@ impl Pattern {
                 .chars()
                 .take(crate::regex::MAX_REGEX_VALUE_CHARS)
                 .collect();
-            return crate::regex::regex_matches(&self.text, &bounded, self.case_insensitive);
+            return crate::regex::regex_matches_unicode_fold(
+                &self.text,
+                &bounded,
+                self.case_insensitive,
+            );
         }
         let (hay, needle) = if self.case_insensitive {
-            (value.to_lowercase(), self.text.to_lowercase())
+            (fold_case(value), fold_case(&self.text))
         } else {
             (value.to_string(), self.text.clone())
         };
@@ -174,17 +223,48 @@ impl Pattern {
 
 /// Bounded glob: classic two-pointer match with star
 /// backtracking; work is O(pattern x value) worst case with
-/// both sides already capped by the caller.
+/// both sides already capped by the caller. `\*`, `\?`, and
+/// `\\` (in general `\x`) match the escaped character
+/// literally, so filenames containing metacharacters are
+/// matchable; a trailing backslash is a literal backslash.
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
-    let p: Vec<char> = pattern.chars().take(MAX_PATTERN_CHARS).collect();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lit(char),
+        Any,
+        Star,
+    }
+    let raw: Vec<char> = pattern.chars().take(MAX_PATTERN_CHARS).collect();
+    let mut p: Vec<Tok> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            '\\' if i + 1 < raw.len() => {
+                p.push(Tok::Lit(raw[i + 1]));
+                i += 2;
+            }
+            '*' => {
+                p.push(Tok::Star);
+                i += 1;
+            }
+            '?' => {
+                p.push(Tok::Any);
+                i += 1;
+            }
+            c => {
+                p.push(Tok::Lit(c));
+                i += 1;
+            }
+        }
+    }
     let v: Vec<char> = value.chars().take(65_536).collect();
     let (mut pi, mut vi) = (0usize, 0usize);
     let (mut star, mut mark) = (usize::MAX, 0usize);
     while vi < v.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == v[vi]) {
+        if pi < p.len() && (p[pi] == Tok::Any || p[pi] == Tok::Lit(v[vi])) {
             pi += 1;
             vi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == Tok::Star {
             star = pi;
             mark = vi;
             pi += 1;
@@ -196,7 +276,7 @@ pub fn glob_matches(pattern: &str, value: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == Tok::Star {
         pi += 1;
     }
     pi == p.len()
@@ -410,17 +490,81 @@ impl FilterRule {
         self.conditions.iter().any(|c| c.uses_body())
     }
     /// Matches everything by construction (for reachability
-    /// analysis): All-mode with only always-true conditions.
+    /// analysis): All-mode with only always-true conditions,
+    /// or Any-mode containing one.
     fn always_matches(&self) -> bool {
-        self.mode == MatchMode::All
-            && !self.conditions.is_empty()
-            && self.conditions.iter().all(|c| {
-                matches!(
-                    c,
-                    FilterCondition::SizeAtLeast(0) | FilterCondition::AttachmentCountAtLeast(0)
-                )
-            })
+        fn always_true(c: &FilterCondition) -> bool {
+            match c {
+                FilterCondition::SizeAtLeast(0)
+                | FilterCondition::SizeAtMost(u64::MAX)
+                | FilterCondition::AttachmentCountAtLeast(0)
+                | FilterCondition::AttachmentCountAtMost(u32::MAX)
+                | FilterCondition::DateAfter(i64::MIN) => true,
+                // message_headers always retains these four.
+                FilterCondition::HeaderExists { name } => matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "from" | "to" | "subject" | "date"
+                ),
+                _ => false,
+            }
+        }
+        match self.mode {
+            MatchMode::All => {
+                !self.conditions.is_empty() && self.conditions.iter().all(always_true)
+            }
+            MatchMode::Any => self.conditions.iter().any(always_true),
+        }
     }
+}
+
+// ---------------- sender domains ----------------
+
+/// Normalise a domain for comparison: one optional leading
+/// `@`, one optional trailing root dot, case-folded, labels
+/// non-empty / not hyphen-edged / alphanumeric-or-hyphen.
+/// `None` for anything else (empty labels, underscores,
+/// whitespace, a second `@`, ...), so hostile domains never
+/// match by accident.
+pub(crate) fn normalize_domain(raw: &str) -> Option<String> {
+    let d = raw.trim();
+    let d = d.strip_prefix('@').unwrap_or(d);
+    let d = d.strip_suffix('.').unwrap_or(d);
+    if d.is_empty() || d.len() > 253 {
+        return None;
+    }
+    let folded = fold_case(d);
+    for label in folded.split('.') {
+        if label.is_empty()
+            || label.chars().count() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+    }
+    Some(folded)
+}
+
+/// Does `email`'s domain equal `domain` (or, when
+/// `include_subdomains`, sit strictly below it at a label
+/// boundary)? An address with no `@`, an empty local part,
+/// or a malformed domain part never matches.
+pub(crate) fn sender_domain_matches(email: &str, domain: &str, include_subdomains: bool) -> bool {
+    let Some((local, host)) = email.rsplit_once('@') else {
+        return false;
+    };
+    if local.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (Some(have), Some(want)) = (normalize_domain(host), normalize_domain(domain)) else {
+        return false;
+    };
+    have == want
+        || (include_subdomains
+            && have
+                .strip_suffix(&want)
+                .is_some_and(|pre| pre.len() > 1 && pre.ends_with('.')))
 }
 
 // ---------------- message facts ----------------
@@ -590,6 +734,26 @@ impl FilterEvaluation {
     }
 }
 
+/// Explanation details quote message fields; keep them
+/// single-line, bounded, and free of bidi/control spoofing.
+fn detail_text(raw: &str) -> String {
+    sanitize_display_text(raw, 120)
+}
+
+fn detail_list<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let all: Vec<&str> = items.collect();
+    let shown: Vec<String> = all
+        .iter()
+        .take(8)
+        .map(|v| sanitize_display_text(v, 64))
+        .collect();
+    if all.len() > shown.len() {
+        format!("{} (+{} more)", shown.join(", "), all.len() - shown.len())
+    } else {
+        shown.join(", ")
+    }
+}
+
 fn addr_matches(p: &Pattern, a: &Address) -> Result<bool, String> {
     Ok(p.matches(&a.email)? || p.matches(&a.full())?)
 }
@@ -598,33 +762,26 @@ fn eval_condition(cond: &FilterCondition, msg: &Message) -> ConditionExplanation
     use FilterCondition::*;
     let (matched, detail) = match cond {
         Sender(p) => match addr_matches(p, &msg.from) {
-            Ok(m) => (m, format!("sender is {}", msg.from.full())),
+            Ok(m) => (m, format!("sender is {}", detail_text(&msg.from.full()))),
             Err(e) => (false, e),
         },
         SenderDomain {
             domain,
             include_subdomains,
         } => {
-            let want = domain.trim().trim_start_matches('@').to_ascii_lowercase();
+            let m = sender_domain_matches(&msg.from.email, domain, *include_subdomains);
             let have = msg
                 .from
                 .email
-                .rsplit('@')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let m = !want.is_empty()
-                && (have == want
-                    || (*include_subdomains
-                        && have
-                            .strip_suffix(&want)
-                            .is_some_and(|pre| pre.ends_with('.'))));
-            (m, format!("sender domain is {have}"))
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or("(no domain)");
+            (m, format!("sender domain is {}", detail_text(have)))
         }
         Recipient(p) => {
             let mut m = false;
             let mut err = None;
-            for a in msg.to.iter().chain(&msg.cc) {
+            for a in msg.to.iter().chain(&msg.cc).chain(&msg.bcc) {
                 match addr_matches(p, a) {
                     Ok(true) => {
                         m = true;
@@ -634,15 +791,24 @@ fn eval_condition(cond: &FilterCondition, msg: &Message) -> ConditionExplanation
                     Err(e) => err = Some(e),
                 }
             }
-            (m, err.unwrap_or_else(|| "checked To/Cc recipients".into()))
+            (
+                m,
+                err.unwrap_or_else(|| "checked To/Cc/Bcc recipients".into()),
+            )
         }
         Subject(p) => match p.matches(&msg.subject) {
-            Ok(m) => (m, format!("subject is {:?}", msg.subject_display())),
+            Ok(m) => (
+                m,
+                format!("subject is {:?}", detail_text(msg.subject_display())),
+            ),
             Err(e) => (false, e),
         },
         Body(p) => {
-            let scanned: String = msg.body_text.chars().take(MAX_BODY_SCAN_CHARS).collect();
-            let truncated = msg.body_text.chars().count() > MAX_BODY_SCAN_CHARS;
+            // Plain-text part, or safe extracted text for an
+            // HTML-only body (script/style content excluded).
+            let body = msg.display_body();
+            let scanned: String = body.chars().take(MAX_BODY_SCAN_CHARS).collect();
+            let truncated = body.chars().count() > MAX_BODY_SCAN_CHARS;
             match p.matches(&scanned) {
                 Ok(m) => (
                     m,
@@ -727,11 +893,7 @@ fn eval_condition(cond: &FilterCondition, msg: &Message) -> ConditionExplanation
                 m,
                 format!(
                     "attachment names: {}",
-                    msg.attachments
-                        .iter()
-                        .map(|a| a.filename.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    detail_list(msg.attachments.iter().map(|a| a.filename.as_str()))
                 ),
             )
         }
@@ -744,24 +906,25 @@ fn eval_condition(cond: &FilterCondition, msg: &Message) -> ConditionExplanation
                 m,
                 format!(
                     "attachment types: {}",
-                    msg.attachments
-                        .iter()
-                        .map(|a| a.content_type.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    detail_list(msg.attachments.iter().map(|a| a.content_type.as_str()))
                 ),
             )
         }
         AttachmentSizeAtLeast(n) => {
+            // At least one attachment must reach the bound;
+            // "at least 0 bytes" must not match attachment-free
+            // mail through a defaulted maximum.
             let biggest = msg
                 .attachments
                 .iter()
                 .map(|a| a.size_bytes.max(a.data.len() as u64))
-                .max()
-                .unwrap_or(0);
+                .max();
             (
-                biggest >= *n,
-                format!("largest attachment is {biggest} bytes"),
+                biggest.is_some_and(|b| b >= *n),
+                match biggest {
+                    Some(b) => format!("largest attachment is {b} bytes"),
+                    None => "no attachments".into(),
+                },
             )
         }
         AuthVerdictIs(v) => match &msg.authentication {
@@ -825,7 +988,13 @@ fn eval_condition(cond: &FilterCondition, msg: &Message) -> ConditionExplanation
         ),
         Label(p) => {
             let m = msg.labels.iter().any(|l| p.matches(l).unwrap_or(false));
-            (m, format!("labels: {}", msg.labels.join(", ")))
+            (
+                m,
+                format!(
+                    "labels: {}",
+                    detail_list(msg.labels.iter().map(String::as_str))
+                ),
+            )
         }
         DateBefore(t) => (msg.date_unix < *t, format!("date is {}", msg.date_unix)),
         DateAfter(t) => (msg.date_unix >= *t, format!("date is {}", msg.date_unix)),
@@ -861,14 +1030,17 @@ fn simulate_action(
 ) -> Option<String> {
     use FilterAction::*;
     match action {
-        MoveToFolder(fid) => {
-            if folders.iter().any(|f| &f.id == fid) {
+        MoveToFolder(fid) => match folders.iter().find(|f| &f.id == fid) {
+            Some(f) if matches!(f.kind, FolderKind::Sent | FolderKind::Outbox) => Some(format!(
+                "folder {fid} is a {} folder; rules may not file mail as sent/queued, move not simulated",
+                f.kind.label()
+            )),
+            Some(_) => {
                 work.folder_id = fid.clone();
                 None
-            } else {
-                Some(format!("folder {fid} does not exist; move not simulated"))
             }
-        }
+            None => Some(format!("folder {fid} does not exist; move not simulated")),
+        },
         MoveToArchive | MoveToSpam | DeleteToTrash => {
             let kind = match action {
                 MoveToArchive => FolderKind::Archive,
@@ -888,13 +1060,17 @@ fn simulate_action(
         }
         Tag(t) => {
             let tag = sanitize_display_text(t, 64);
-            if !tag.is_empty() && !work.labels.contains(&tag) && work.labels.len() < 64 {
+            if !tag.is_empty()
+                && !work.labels.iter().any(|l| fold_case(l) == fold_case(&tag))
+                && work.labels.len() < 64
+            {
                 work.labels.push(tag);
             }
             None
         }
         RemoveTag(t) => {
-            work.labels.retain(|l| !l.eq_ignore_ascii_case(t.trim()));
+            let want = fold_case(t.trim());
+            work.labels.retain(|l| fold_case(l) != want);
             None
         }
         Flag => {
@@ -990,11 +1166,31 @@ impl FilterRuleSet {
     /// report as not simulated). Nothing is mutated.
     pub fn evaluate(&self, msg: &Message, folders: &[Folder]) -> FilterEvaluation {
         let diagnostics = self.validate();
+        // Set-level errors (no rule id, e.g. too many rules)
+        // stop the whole set: an over-limit set runs nothing
+        // rather than silently running past its bound.
+        let set_error: Option<String> = diagnostics
+            .iter()
+            .find(|d| d.severity == DiagnosticSeverity::Error && d.rule_id.is_none())
+            .map(|d| d.message.clone());
+        // Per-rule errors by id. The duplicate-id error is
+        // handled by occurrence below so the first rule with
+        // an id still runs and only later duplicates skip;
+        // any other error on a duplicated id poisons both
+        // (identity is ambiguous, neither is trusted).
         let invalid: std::collections::HashMap<&str, String> = diagnostics
             .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .filter(|d| d.severity == DiagnosticSeverity::Error && d.message != "duplicate rule id")
             .filter_map(|d| d.rule_id.as_deref().map(|id| (id, d.message.clone())))
             .collect();
+        let mut seen_ids = std::collections::HashSet::new();
+        let duplicate_ids: std::collections::HashSet<&str> = self
+            .rules
+            .iter()
+            .filter(|r| !seen_ids.insert(r.id.as_str()))
+            .map(|r| r.id.as_str())
+            .collect();
+        let mut occurrence = std::collections::HashMap::<&str, usize>::new();
         let mut work = msg.clone();
         let mut out = FilterEvaluation {
             message_id: msg.id.clone(),
@@ -1010,6 +1206,12 @@ impl FilterRuleSet {
         };
         let mut stopped_by: Option<String> = None;
         for rule in self.ordered() {
+            let occ = {
+                let n = occurrence.entry(rule.id.as_str()).or_insert(0);
+                let cur = *n;
+                *n += 1;
+                cur
+            };
             let mut eval = RuleEvaluation {
                 rule_id: rule.id.clone(),
                 rule_name: rule.name.clone(),
@@ -1025,8 +1227,18 @@ impl FilterRuleSet {
                 out.rules.push(eval);
                 continue;
             }
+            if let Some(why) = &set_error {
+                eval.skipped_reason = Some(format!("invalid rule set: {why}"));
+                out.rules.push(eval);
+                continue;
+            }
             if !rule.enabled {
                 eval.skipped_reason = Some("disabled".into());
+                out.rules.push(eval);
+                continue;
+            }
+            if occ > 0 && duplicate_ids.contains(rule.id.as_str()) {
+                eval.skipped_reason = Some("invalid: duplicate rule id".into());
                 out.rules.push(eval);
                 continue;
             }
@@ -1073,6 +1285,12 @@ impl FilterRuleSet {
                     };
                     eval.planned_actions.push(planned.clone());
                     out.planned_actions.push(planned);
+                    if matches!(action, FilterAction::StopProcessing) {
+                        // Stop means stop: actions after it in
+                        // the same rule are unreachable, not
+                        // quietly executed before stopping.
+                        break;
+                    }
                 }
                 eval.stop_after = stop;
                 if stop {
@@ -1096,11 +1314,26 @@ impl FilterRuleSet {
         messages: &[Message],
         folders: &[Folder],
     ) -> Vec<FilterEvaluation> {
-        messages
-            .iter()
-            .take(MAX_BATCH_MESSAGES)
-            .map(|m| self.evaluate(m, folders))
-            .collect()
+        self.evaluate_batch_report(messages, folders).0
+    }
+
+    /// [`FilterRuleSet::evaluate_batch`] plus whether the
+    /// batch bound truncated the input, so callers never
+    /// mistake a partial preview for a complete one.
+    pub fn evaluate_batch_report(
+        &self,
+        messages: &[Message],
+        folders: &[Folder],
+    ) -> (Vec<FilterEvaluation>, bool) {
+        let truncated = messages.len() > MAX_BATCH_MESSAGES;
+        (
+            messages
+                .iter()
+                .take(MAX_BATCH_MESSAGES)
+                .map(|m| self.evaluate(m, folders))
+                .collect(),
+            truncated,
+        )
     }
 }
 
@@ -1136,7 +1369,7 @@ fn validate_condition(
             ));
         }
         if p.mode == TextMatch::Regex {
-            if let Err(e) = crate::regex::Regex::compile(&p.text, p.case_insensitive) {
+            if let Err(e) = crate::regex::Regex::compile_unicode_fold(&p.text, p.case_insensitive) {
                 out.push(RuleDiagnostic::error(
                     Some(rule_id),
                     format!("invalid regex {:?}: {e}", p.text),
@@ -1146,13 +1379,7 @@ fn validate_condition(
     }
     match cond {
         SenderDomain { domain, .. } => {
-            let d = domain.trim().trim_start_matches('@');
-            if d.is_empty()
-                || d.len() > 253
-                || d.chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || c == '@')
-                || !d.contains('.')
-            {
+            if normalize_domain(domain).is_none_or(|d| !d.contains('.')) {
                 out.push(RuleDiagnostic::error(
                     Some(rule_id),
                     format!("invalid sender domain {domain:?}"),
@@ -1201,7 +1428,9 @@ fn contradictory_actions(a: &FilterAction, b: &FilterAction) -> Option<String> {
             Some("mark read vs mark unread".to_string())
         }
         (Flag, Unflag) | (Unflag, Flag) => Some("flag vs unflag".to_string()),
-        (Tag(t), RemoveTag(u)) | (RemoveTag(u), Tag(t)) if t.eq_ignore_ascii_case(u) => {
+        (Tag(t), RemoveTag(u)) | (RemoveTag(u), Tag(t))
+            if fold_case(t.trim()) == fold_case(u.trim()) =>
+        {
             Some(format!("tag vs remove tag {t:?}"))
         }
         _ if a.is_move() && b.is_move() && a != b => {
@@ -1210,6 +1439,152 @@ fn contradictory_actions(a: &FilterAction, b: &FilterAction) -> Option<String> {
         _ => None,
     };
     pair
+}
+
+/// Semantic equivalence for duplicate detection: patterns
+/// that differ only by case folding, domains that differ
+/// only by `@`/trailing dot/case, and `Not` of equivalents
+/// are duplicates even though they are not `==`.
+fn patterns_equivalent(a: &Pattern, b: &Pattern) -> bool {
+    a.mode == b.mode
+        && a.case_insensitive == b.case_insensitive
+        && if a.case_insensitive {
+            fold_case(&a.text) == fold_case(&b.text)
+        } else {
+            a.text == b.text
+        }
+}
+
+fn conditions_equivalent(a: &FilterCondition, b: &FilterCondition) -> bool {
+    use FilterCondition::*;
+    match (a, b) {
+        (Sender(x), Sender(y))
+        | (Recipient(x), Recipient(y))
+        | (Subject(x), Subject(y))
+        | (Body(x), Body(y))
+        | (AttachmentName(x), AttachmentName(y))
+        | (AttachmentType(x), AttachmentType(y))
+        | (Label(x), Label(y)) => patterns_equivalent(x, y),
+        (
+            Header {
+                name: n,
+                pattern: x,
+            },
+            Header {
+                name: m,
+                pattern: y,
+            },
+        ) => n.eq_ignore_ascii_case(m) && patterns_equivalent(x, y),
+        (
+            SenderDomain {
+                domain: d,
+                include_subdomains: i,
+            },
+            SenderDomain {
+                domain: e,
+                include_subdomains: j,
+            },
+        ) => i == j && normalize_domain(d) == normalize_domain(e),
+        (Not(x), Not(y)) => conditions_equivalent(x, y),
+        _ => a == b,
+    }
+}
+
+fn actions_equivalent(a: &FilterAction, b: &FilterAction) -> bool {
+    use FilterAction::*;
+    match (a, b) {
+        (Tag(x), Tag(y)) | (RemoveTag(x), RemoveTag(y)) => {
+            fold_case(x.trim()) == fold_case(y.trim())
+        }
+        _ => a == b,
+    }
+}
+
+/// Could one message satisfy both conditions? Conservative:
+/// only the clearly-disjoint same-field cases return false;
+/// anything uncertain may overlap (conflict warnings are
+/// labelled potential). Used for cross-rule conflict
+/// analysis, not for matching.
+fn conditions_may_overlap(a: &FilterCondition, b: &FilterCondition) -> bool {
+    use FilterCondition::*;
+    if conditions_equivalent(a, b) {
+        return true;
+    }
+    match (a, b) {
+        (IsUnread(x), IsUnread(y))
+        | (IsFlagged(x), IsFlagged(y))
+        | (HasAttachment(x), HasAttachment(y))
+        | (Automated(x), Automated(y))
+        | (DisplayNameWarning(x), DisplayNameWarning(y)) => x == y,
+        (AuthVerdictIs(x), AuthVerdictIs(y)) => x == y,
+        (AuthMissing, AuthVerdictIs(_))
+        | (AuthVerdictIs(_), AuthMissing)
+        | (AuthMissing, AuthMethod { .. })
+        | (AuthMethod { .. }, AuthMissing)
+        | (AuthMissing, DisplayNameWarning(true))
+        | (DisplayNameWarning(true), AuthMissing) => false,
+        (HasAttachment(false), AttachmentName(_))
+        | (AttachmentName(_), HasAttachment(false))
+        | (HasAttachment(false), AttachmentType(_))
+        | (AttachmentType(_), HasAttachment(false))
+        | (HasAttachment(false), AttachmentSizeAtLeast(_))
+        | (AttachmentSizeAtLeast(_), HasAttachment(false)) => false,
+        (SizeAtLeast(lo), SizeAtMost(hi)) | (SizeAtMost(hi), SizeAtLeast(lo)) => lo <= hi,
+        (DateAfter(lo), DateBefore(hi)) | (DateBefore(hi), DateAfter(lo)) => lo < hi,
+        (AttachmentCountAtLeast(lo), AttachmentCountAtMost(hi))
+        | (AttachmentCountAtMost(hi), AttachmentCountAtLeast(lo)) => lo <= hi,
+        (HasAttachment(true), AttachmentCountAtMost(0))
+        | (AttachmentCountAtMost(0), HasAttachment(true)) => false,
+        (HasAttachment(false), AttachmentCountAtLeast(n))
+        | (AttachmentCountAtLeast(n), HasAttachment(false)) => *n == 0,
+        (
+            SenderDomain {
+                domain: d,
+                include_subdomains: i,
+            },
+            SenderDomain {
+                domain: e,
+                include_subdomains: j,
+            },
+        ) => match (normalize_domain(d), normalize_domain(e)) {
+            (Some(d), Some(e)) => {
+                d == e
+                    || (*i && d.len() < e.len() && e.ends_with(&format!(".{d}")))
+                    || (*j && e.len() < d.len() && d.ends_with(&format!(".{e}")))
+            }
+            _ => false,
+        },
+        _ => {
+            let (pa, pb) = (a.pattern(), b.pattern());
+            match (pa, pb) {
+                (Some(x), Some(y))
+                    if std::mem::discriminant(a) == std::mem::discriminant(b)
+                        && x.mode == TextMatch::Is
+                        && y.mode == TextMatch::Is =>
+                {
+                    fold_case(x.text.trim()) == fold_case(y.text.trim())
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Could one message match both rules (heuristic)?
+fn rules_may_overlap(a: &FilterRule, b: &FilterRule) -> bool {
+    if a.always_matches() || b.always_matches() {
+        return true;
+    }
+    if a.mode == MatchMode::All && b.mode == MatchMode::All {
+        for x in &a.conditions {
+            for y in &b.conditions {
+                if !conditions_may_overlap(x, y) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 impl FilterRuleSet {
@@ -1237,13 +1612,17 @@ impl FilterRuleSet {
             if !ids.insert(id.to_string()) {
                 out.push(RuleDiagnostic::error(Some(id), "duplicate rule id"));
             }
-            if rule.name.trim().is_empty() || rule.name.chars().count() > 120 {
+            if rule.name.trim().is_empty()
+                || rule.name.chars().count() > 120
+                || rule.name.chars().any(|c| c.is_control())
+                || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
                 out.push(RuleDiagnostic::error(
                     Some(id),
                     "rule name is empty or too long",
                 ));
             }
-            if !names.insert(rule.name.to_ascii_lowercase()) {
+            if !names.insert(fold_case(rule.name.trim())) {
                 out.push(RuleDiagnostic::warning(
                     Some(id),
                     format!("another rule is also named {:?}", rule.name),
@@ -1275,7 +1654,10 @@ impl FilterRuleSet {
             }
             // Duplicate conditions/actions.
             for (i, c) in rule.conditions.iter().enumerate() {
-                if rule.conditions[..i].contains(c) {
+                if rule.conditions[..i]
+                    .iter()
+                    .any(|prev| conditions_equivalent(prev, c))
+                {
                     out.push(RuleDiagnostic::warning(
                         Some(id),
                         format!("duplicate condition: {}", c.describe()),
@@ -1283,7 +1665,10 @@ impl FilterRuleSet {
                 }
             }
             for (i, a) in rule.actions.iter().enumerate() {
-                if rule.actions[..i].contains(a) {
+                if rule.actions[..i]
+                    .iter()
+                    .any(|prev| actions_equivalent(prev, a))
+                {
                     out.push(RuleDiagnostic::warning(
                         Some(id),
                         format!("duplicate action: {}", a.describe()),
@@ -1331,7 +1716,14 @@ impl FilterRuleSet {
                                 ),
                             ));
                         }
+                        let mut seen_to = std::collections::HashSet::new();
                         for addr in to {
+                            if !seen_to.insert(fold_case(addr.trim())) {
+                                out.push(RuleDiagnostic::warning(
+                                    Some(id),
+                                    format!("duplicate forward recipient {addr:?}"),
+                                ));
+                            }
                             if !is_valid_email(addr) {
                                 out.push(RuleDiagnostic::error(
                                     Some(id),
@@ -1347,6 +1739,21 @@ impl FilterRuleSet {
                         }
                     }
                     _ => {}
+                }
+            }
+            if let Some(stop_at) = rule
+                .actions
+                .iter()
+                .position(|a| matches!(a, FilterAction::StopProcessing))
+            {
+                let unreachable = rule.actions.len() - stop_at - 1;
+                if unreachable > 0 {
+                    out.push(RuleDiagnostic::warning(
+                        Some(id),
+                        format!(
+                            "{unreachable} action(s) after stop-processing are unreachable and will not run"
+                        ),
+                    ));
                 }
             }
             // All-mode range contradictions can never match.
@@ -1368,9 +1775,9 @@ impl FilterRuleSet {
                         FilterCondition::DateAfter(t) => date_lo = date_lo.max(*t),
                         FilterCondition::DateBefore(t) => date_hi = date_hi.min(*t),
                         FilterCondition::AuthMissing => auth_missing = true,
-                        FilterCondition::AuthVerdictIs(_) | FilterCondition::AuthMethod { .. } => {
-                            auth_present = true
-                        }
+                        FilterCondition::AuthVerdictIs(_)
+                        | FilterCondition::AuthMethod { .. }
+                        | FilterCondition::DisplayNameWarning(true) => auth_present = true,
                         _ => {}
                     }
                 }
@@ -1398,48 +1805,151 @@ impl FilterRuleSet {
                         "auth-missing plus an auth-result condition can never both match",
                     ));
                 }
-            }
-        }
-        // Cross-rule: potentially conflicting pairs. Heuristic,
-        // labelled as such: same priority, contradictory
-        // actions, and overlapping conditions (a shared
-        // identical condition, or either rule always matches).
-        let ordered = self.ordered();
-        for (i, a) in ordered.iter().enumerate() {
-            if !a.enabled {
-                continue;
-            }
-            for b in &ordered[i + 1..] {
-                if !b.enabled || a.priority != b.priority {
-                    continue;
+                let bool_fields: [(&str, fn(&FilterCondition) -> Option<bool>); 5] = [
+                    ("unread", |c| match c {
+                        FilterCondition::IsUnread(v) => Some(*v),
+                        _ => None,
+                    }),
+                    ("flagged", |c| match c {
+                        FilterCondition::IsFlagged(v) => Some(*v),
+                        _ => None,
+                    }),
+                    ("automated", |c| match c {
+                        FilterCondition::Automated(v) => Some(*v),
+                        _ => None,
+                    }),
+                    ("display-name-warning", |c| match c {
+                        FilterCondition::DisplayNameWarning(v) => Some(*v),
+                        _ => None,
+                    }),
+                    ("has-attachment", |c| match c {
+                        FilterCondition::HasAttachment(v) => Some(*v),
+                        _ => None,
+                    }),
+                ];
+                for (field, pick) in bool_fields {
+                    let values: Vec<bool> = rule.conditions.iter().filter_map(pick).collect();
+                    if values.contains(&true) && values.contains(&false) {
+                        out.push(RuleDiagnostic::warning(
+                            Some(id),
+                            format!("{field} conditions contradict; rule can never match"),
+                        ));
+                    }
                 }
-                let overlap = a.always_matches()
-                    || b.always_matches()
-                    || a.conditions.iter().any(|c| b.conditions.contains(c));
-                if !overlap {
-                    continue;
+                let verdicts: Vec<AuthVerdict> = rule
+                    .conditions
+                    .iter()
+                    .filter_map(|c| match c {
+                        FilterCondition::AuthVerdictIs(v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect();
+                if verdicts.len() > 1 && verdicts.iter().any(|v| *v != verdicts[0]) {
+                    out.push(RuleDiagnostic::warning(
+                        Some(id),
+                        "auth verdict conditions contradict; rule can never match",
+                    ));
                 }
-                for aa in &a.actions {
-                    for bb in &b.actions {
-                        if let Some(what) = contradictory_actions(aa, bb) {
+                let no_attachment = rule
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c, FilterCondition::HasAttachment(false)));
+                let attachment_detail = rule.conditions.iter().any(|c| {
+                    matches!(
+                        c,
+                        FilterCondition::AttachmentName(_)
+                            | FilterCondition::AttachmentType(_)
+                            | FilterCondition::AttachmentSizeAtLeast(_)
+                    ) || matches!(c, FilterCondition::AttachmentCountAtLeast(n) if *n >= 1)
+                });
+                let wants_attachment = rule
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c, FilterCondition::HasAttachment(true)));
+                let zero_attachments = rule
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c, FilterCondition::AttachmentCountAtMost(0)));
+                if (no_attachment && attachment_detail) || (wants_attachment && zero_attachments) {
+                    out.push(RuleDiagnostic::warning(
+                        Some(id),
+                        "attachment conditions contradict; rule can never match",
+                    ));
+                }
+                for c in &rule.conditions {
+                    if let FilterCondition::Not(inner) = c {
+                        if rule
+                            .conditions
+                            .iter()
+                            .any(|other| conditions_equivalent(other, inner))
+                        {
                             out.push(RuleDiagnostic::warning(
-                                Some(&a.id),
+                                Some(id),
                                 format!(
-                                    "potential conflict with rule {:?} at the same priority {}: {what} (later rule in set order wins)",
-                                    b.name, a.priority
+                                    "condition and its negation both required ({}); rule can never match",
+                                    inner.describe()
                                 ),
                             ));
+                            break;
                         }
                     }
                 }
             }
         }
-        // Reachability: an enabled always-matching stop rule
-        // makes every later rule unreachable.
+        // Cross-rule: potentially conflicting pairs at any
+        // priority (evaluation order is deterministic, so the
+        // later rule wins and is named). Heuristic, labelled
+        // as such: contradictory actions plus conditions that
+        // may overlap (see rules_may_overlap). Rules with
+        // validation errors never run, so they neither
+        // conflict nor shadow later rules.
+        let error_ids: std::collections::HashSet<String> = out
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .filter_map(|d| d.rule_id.clone())
+            .collect();
+        let ordered = self.ordered();
+        for (i, a) in ordered.iter().enumerate() {
+            if !a.enabled || error_ids.contains(&a.id) {
+                continue;
+            }
+            for b in &ordered[i + 1..] {
+                if !b.enabled || error_ids.contains(&b.id) {
+                    continue;
+                }
+                if !rules_may_overlap(a, b) {
+                    continue;
+                }
+                let mut whats: Vec<String> = Vec::new();
+                for aa in &a.actions {
+                    for bb in &b.actions {
+                        if let Some(what) = contradictory_actions(aa, bb) {
+                            if !whats.contains(&what) {
+                                whats.push(what);
+                            }
+                        }
+                    }
+                }
+                if !whats.is_empty() {
+                    out.push(RuleDiagnostic::warning(
+                        Some(&a.id),
+                        format!(
+                            "potential conflict with rule {:?} (priority {} vs {}): {} (later rule in evaluation order wins)",
+                            b.name,
+                            a.priority,
+                            b.priority,
+                            whats.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+        // Reachability: an enabled, valid, always-matching
+        // stop rule makes every later rule unreachable.
         let mut blocker: Option<&FilterRule> = None;
         for rule in &ordered {
             if let Some(b) = blocker {
-                if rule.enabled {
+                if rule.enabled && !error_ids.contains(&rule.id) {
                     out.push(RuleDiagnostic::warning(
                         Some(&rule.id),
                         format!(
@@ -1449,6 +1959,7 @@ impl FilterRuleSet {
                     ));
                 }
             } else if rule.enabled
+                && !error_ids.contains(&rule.id)
                 && rule.always_matches()
                 && (rule.stop_processing
                     || rule
@@ -1568,7 +2079,15 @@ impl FilterRuleSet {
         let planned = report.evaluation.planned_actions.clone();
         for p in &planned {
             let ok = match &p.action {
-                FilterAction::MoveToFolder(fid) => store.move_message(message_id, fid),
+                FilterAction::MoveToFolder(fid) => {
+                    // Same refusal as dry-run simulation and
+                    // validate_against_store: apply must not
+                    // bypass it by skipping store validation.
+                    match store.folder(fid) {
+                        Some(f) if matches!(f.kind, FolderKind::Sent | FolderKind::Outbox) => false,
+                        _ => store.move_message(message_id, fid),
+                    }
+                }
                 FilterAction::MoveToArchive => {
                     move_to_system(store, message_id, FolderKind::Archive)
                 }
@@ -1586,17 +2105,24 @@ impl FilterRuleSet {
                     let tag = sanitize_display_text(t, 64);
                     match store.message_mut(message_id) {
                         Some(m) => {
-                            if !tag.is_empty() && !m.labels.contains(&tag) && m.labels.len() < 64 {
+                            if tag.is_empty() {
+                                false
+                            } else if m.labels.iter().any(|l| fold_case(l) == fold_case(&tag)) {
+                                true
+                            } else if m.labels.len() >= 64 {
+                                false
+                            } else {
                                 m.labels.push(tag);
+                                true
                             }
-                            true
                         }
                         None => false,
                     }
                 }
                 FilterAction::RemoveTag(t) => match store.message_mut(message_id) {
                     Some(m) => {
-                        m.labels.retain(|l| !l.eq_ignore_ascii_case(t.trim()));
+                        let want = fold_case(t.trim());
+                        m.labels.retain(|l| fold_case(l) != want);
                         true
                     }
                     None => false,
@@ -1705,23 +2231,29 @@ impl From<&Rule> for FilterRule {
             .conditions
             .iter()
             .map(|c| match c {
-                Condition::FromContains(n) => FilterCondition::Sender(Pattern::contains(n.clone())),
+                Condition::FromContains(n) => {
+                    FilterCondition::Sender(Pattern::contains(n.trim().to_string()))
+                }
                 Condition::ToContains(n) => {
-                    FilterCondition::Recipient(Pattern::contains(n.clone()))
+                    FilterCondition::Recipient(Pattern::contains(n.trim().to_string()))
                 }
                 Condition::SubjectContains(n) => {
-                    FilterCondition::Subject(Pattern::contains(n.clone()))
+                    FilterCondition::Subject(Pattern::contains(n.trim().to_string()))
                 }
-                Condition::BodyContains(n) => FilterCondition::Body(Pattern::contains(n.clone())),
+                Condition::BodyContains(n) => {
+                    FilterCondition::Body(Pattern::contains(n.trim().to_string()))
+                }
                 Condition::HasAttachment => FilterCondition::HasAttachment(true),
                 Condition::IsUnread => FilterCondition::IsUnread(true),
                 Condition::FromDomain(n) => FilterCondition::SenderDomain {
                     domain: n.clone(),
                     include_subdomains: false,
                 },
-                Condition::LabelContains(n) => FilterCondition::Label(Pattern::contains(n.clone())),
+                Condition::LabelContains(n) => {
+                    FilterCondition::Label(Pattern::contains(n.trim().to_string()))
+                }
                 Condition::AttachmentNameContains(n) => {
-                    FilterCondition::AttachmentName(Pattern::contains(n.clone()))
+                    FilterCondition::AttachmentName(Pattern::contains(n.trim().to_string()))
                 }
                 Condition::IsFlagged => FilterCondition::IsFlagged(true),
                 Condition::DateBefore(t) => FilterCondition::DateBefore(*t),
@@ -1818,7 +2350,15 @@ impl FilterRuleSet {
 }
 
 fn legacy_contains(p: &Pattern) -> Option<String> {
-    if p.mode == TextMatch::Contains && p.case_insensitive {
+    // Legacy contains-matching trims its needle, so a filter
+    // pattern whose edge spaces are significant has no exact
+    // legacy equivalent; report it unmapped instead of
+    // silently widening the match.
+    if p.mode == TextMatch::Contains
+        && p.case_insensitive
+        && p.text.trim() == p.text
+        && !p.text.is_empty()
+    {
         Some(p.text.clone())
     } else {
         None
@@ -1864,6 +2404,50 @@ fn legacy_action(a: &FilterAction) -> Option<RuleAction> {
 
 // ---------------- JSON import / export ----------------
 
+/// Integers beyond f64's exact range travel as strings so
+/// export/import round-trips extremes (SizeAtMost(u64::MAX),
+/// DateAfter(i64::MIN)) instead of refusing or rounding them.
+/// Import accepts both forms; export uses a number whenever
+/// it is exact, keeping ordinary documents unchanged.
+fn json_u64(n: u64) -> Json {
+    if n <= (1u64 << 53) - 1 {
+        Json::Num(n as f64)
+    } else {
+        Json::Str(n.to_string())
+    }
+}
+
+fn json_i64(n: i64) -> Json {
+    if n.unsigned_abs() <= (1u64 << 53) - 1 {
+        Json::Num(n as f64)
+    } else {
+        Json::Str(n.to_string())
+    }
+}
+
+fn parse_json_u64(j: &Json) -> Option<u64> {
+    j.as_u64()
+        .or_else(|| j.as_str().and_then(|t| t.trim().parse::<u64>().ok()))
+}
+
+fn parse_json_i64(j: &Json) -> Option<i64> {
+    j.as_i64()
+        .or_else(|| j.as_str().and_then(|t| t.trim().parse::<i64>().ok()))
+}
+
+/// A present-but-wrong-typed boolean is an import error,
+/// never a silent default: `"value": "false"` must not
+/// import as true.
+fn opt_bool(j: &Json, key: &str) -> Result<Option<bool>, String> {
+    match j.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("\"{key}\" must be a boolean")),
+    }
+}
+
 fn pattern_json(p: &Pattern) -> Json {
     Json::Obj(vec![
         ("match".into(), Json::Str(p.mode.as_str().into())),
@@ -1886,10 +2470,7 @@ fn pattern_from_json(j: &Json) -> Result<Pattern, String> {
     Ok(Pattern {
         mode,
         text,
-        case_insensitive: j
-            .get("case_insensitive")
-            .and_then(Json::as_bool)
-            .unwrap_or(true),
+        case_insensitive: opt_bool(j, "case_insensitive")?.unwrap_or(true),
     })
 }
 
@@ -1921,25 +2502,22 @@ fn condition_json(c: &FilterCondition) -> Json {
             "header_exists",
             vec![("name".into(), Json::Str(name.clone()))],
         ),
-        SizeAtLeast(n) => (
-            "size_at_least",
-            vec![("bytes".into(), Json::Num(*n as f64))],
-        ),
-        SizeAtMost(n) => ("size_at_most", vec![("bytes".into(), Json::Num(*n as f64))]),
+        SizeAtLeast(n) => ("size_at_least", vec![("bytes".into(), json_u64(*n))]),
+        SizeAtMost(n) => ("size_at_most", vec![("bytes".into(), json_u64(*n))]),
         AttachmentCountAtLeast(n) => (
             "attachment_count_at_least",
-            vec![("count".into(), Json::Num(*n as f64))],
+            vec![("count".into(), json_u64(u64::from(*n)))],
         ),
         AttachmentCountAtMost(n) => (
             "attachment_count_at_most",
-            vec![("count".into(), Json::Num(*n as f64))],
+            vec![("count".into(), json_u64(u64::from(*n)))],
         ),
         HasAttachment(v) => ("has_attachment", vec![("value".into(), Json::Bool(*v))]),
         AttachmentName(p) => ("attachment_name", vec![("pattern".into(), pattern_json(p))]),
         AttachmentType(p) => ("attachment_type", vec![("pattern".into(), pattern_json(p))]),
         AttachmentSizeAtLeast(n) => (
             "attachment_size_at_least",
-            vec![("bytes".into(), Json::Num(*n as f64))],
+            vec![("bytes".into(), json_u64(*n))],
         ),
         AuthVerdictIs(v) => (
             "auth_verdict",
@@ -1960,8 +2538,8 @@ fn condition_json(c: &FilterCondition) -> Json {
         IsUnread(v) => ("is_unread", vec![("value".into(), Json::Bool(*v))]),
         IsFlagged(v) => ("is_flagged", vec![("value".into(), Json::Bool(*v))]),
         Label(p) => ("label", vec![("pattern".into(), pattern_json(p))]),
-        DateBefore(t) => ("date_before", vec![("unix".into(), Json::Num(*t as f64))]),
-        DateAfter(t) => ("date_after", vec![("unix".into(), Json::Num(*t as f64))]),
+        DateBefore(t) => ("date_before", vec![("unix".into(), json_i64(*t))]),
+        DateAfter(t) => ("date_after", vec![("unix".into(), json_i64(*t))]),
         Automated(v) => ("automated", vec![("value".into(), Json::Bool(*v))]),
         Not(inner) => ("not", vec![("condition".into(), condition_json(inner))]),
     };
@@ -1982,12 +2560,22 @@ fn condition_from_json(j: &Json, depth: usize) -> Result<FilterCondition, String
     let pattern = |j: &Json| -> Result<Pattern, String> {
         pattern_from_json(j.get("pattern").ok_or("condition needs \"pattern\"")?)
     };
-    let value = |j: &Json| j.get("value").and_then(Json::as_bool).unwrap_or(true);
+    let value = |j: &Json| -> Result<bool, String> { Ok(opt_bool(j, "value")?.unwrap_or(true)) };
     let bytes = |j: &Json| -> Result<u64, String> {
         j.get("bytes")
-            .and_then(Json::as_u64)
-            .filter(|n| *n <= (1u64 << 40))
-            .ok_or_else(|| "condition needs bounded \"bytes\"".to_string())
+            .and_then(parse_json_u64)
+            .ok_or_else(|| "condition needs \"bytes\"".to_string())
+    };
+    let count = |j: &Json| -> Result<u32, String> {
+        j.get("count")
+            .and_then(parse_json_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "condition needs bounded \"count\"".to_string())
+    };
+    let unix = |j: &Json| -> Result<i64, String> {
+        j.get("unix")
+            .and_then(parse_json_i64)
+            .ok_or_else(|| "condition needs \"unix\"".to_string())
     };
     Ok(match kind {
         "sender" => Sender(pattern(j)?),
@@ -1997,10 +2585,7 @@ fn condition_from_json(j: &Json, depth: usize) -> Result<FilterCondition, String
                 .and_then(Json::as_str)
                 .ok_or("sender_domain needs \"domain\"")?
                 .to_string(),
-            include_subdomains: j
-                .get("include_subdomains")
-                .and_then(Json::as_bool)
-                .unwrap_or(false),
+            include_subdomains: opt_bool(j, "include_subdomains")?.unwrap_or(false),
         },
         "recipient" => Recipient(pattern(j)?),
         "subject" => Subject(pattern(j)?),
@@ -2022,19 +2607,9 @@ fn condition_from_json(j: &Json, depth: usize) -> Result<FilterCondition, String
         },
         "size_at_least" => SizeAtLeast(bytes(j)?),
         "size_at_most" => SizeAtMost(bytes(j)?),
-        "attachment_count_at_least" => AttachmentCountAtLeast(
-            j.get("count")
-                .and_then(Json::as_u64)
-                .filter(|n| *n <= 10_000)
-                .ok_or("attachment_count_at_least needs bounded \"count\"")? as u32,
-        ),
-        "attachment_count_at_most" => AttachmentCountAtMost(
-            j.get("count")
-                .and_then(Json::as_u64)
-                .filter(|n| *n <= 10_000)
-                .ok_or("attachment_count_at_most needs bounded \"count\"")? as u32,
-        ),
-        "has_attachment" => HasAttachment(value(j)),
+        "attachment_count_at_least" => AttachmentCountAtLeast(count(j)?),
+        "attachment_count_at_most" => AttachmentCountAtMost(count(j)?),
+        "has_attachment" => HasAttachment(value(j)?),
         "attachment_name" => AttachmentName(pattern(j)?),
         "attachment_type" => AttachmentType(pattern(j)?),
         "attachment_size_at_least" => AttachmentSizeAtLeast(bytes(j)?),
@@ -2063,21 +2638,13 @@ fn condition_from_json(j: &Json, depth: usize) -> Result<FilterCondition, String
             },
         },
         "auth_missing" => AuthMissing,
-        "display_name_warning" => DisplayNameWarning(value(j)),
-        "is_unread" => IsUnread(value(j)),
-        "is_flagged" => IsFlagged(value(j)),
+        "display_name_warning" => DisplayNameWarning(value(j)?),
+        "is_unread" => IsUnread(value(j)?),
+        "is_flagged" => IsFlagged(value(j)?),
         "label" => Label(pattern(j)?),
-        "date_before" => DateBefore(
-            j.get("unix")
-                .and_then(Json::as_i64)
-                .ok_or("date_before needs \"unix\"")?,
-        ),
-        "date_after" => DateAfter(
-            j.get("unix")
-                .and_then(Json::as_i64)
-                .ok_or("date_after needs \"unix\"")?,
-        ),
-        "automated" => Automated(value(j)),
+        "date_before" => DateBefore(unix(j)?),
+        "date_after" => DateAfter(unix(j)?),
+        "automated" => Automated(value(j)?),
         "not" => Not(Box::new(condition_from_json(
             j.get("condition").ok_or("not needs \"condition\"")?,
             depth + 1,
@@ -2164,7 +2731,14 @@ fn action_from_json(j: &Json) -> Result<FilterAction, String> {
                         .ok_or_else(|| "forward_plan recipients must be strings".to_string())
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            note: j.get("note").and_then(Json::as_str).map(str::to_string),
+            note: match j.get("note") {
+                None | Some(Json::Null) => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .ok_or("forward_plan \"note\" must be a string or null")?
+                        .to_string(),
+                ),
+            },
         },
         "delete_to_trash" => DeleteToTrash,
         "stop_processing" => StopProcessing,
@@ -2242,6 +2816,18 @@ impl FilterRuleSet {
         }
         let mut rules = Vec::new();
         for item in items {
+            for (key, max) in [
+                ("conditions", MAX_FILTER_CONDITIONS),
+                ("actions", MAX_FILTER_ACTIONS),
+            ] {
+                if item
+                    .get(key)
+                    .and_then(Json::as_arr)
+                    .is_some_and(|a| a.len() > max)
+                {
+                    return Err(format!("rule has too many {key} (max {max})"));
+                }
+            }
             let conditions = item
                 .get("conditions")
                 .and_then(Json::as_arr)
@@ -2267,22 +2853,28 @@ impl FilterRuleSet {
                     .and_then(Json::as_str)
                     .ok_or("rule needs \"name\"")?
                     .to_string(),
-                enabled: item.get("enabled").and_then(Json::as_bool).unwrap_or(true),
-                priority: item
-                    .get("priority")
-                    .and_then(Json::as_i64)
-                    .unwrap_or(100)
-                    .clamp(-1_000_000, 1_000_000) as i32,
-                mode: match item.get("mode").and_then(Json::as_str) {
-                    Some("any") => MatchMode::Any,
-                    _ => MatchMode::All,
+                enabled: opt_bool(item, "enabled")?.unwrap_or(true),
+                priority: match item.get("priority") {
+                    None => 100,
+                    Some(v) => {
+                        let n = parse_json_i64(v).ok_or("rule \"priority\" must be an integer")?;
+                        i32::try_from(n)
+                            .ok()
+                            .filter(|n| (-1_000_000..=1_000_000).contains(n))
+                            .ok_or("rule \"priority\" out of range")?
+                    }
+                },
+                mode: match item.get("mode") {
+                    None => MatchMode::All,
+                    Some(v) => match v.as_str() {
+                        Some("all") => MatchMode::All,
+                        Some("any") => MatchMode::Any,
+                        _ => return Err("rule \"mode\" must be \"all\" or \"any\"".into()),
+                    },
                 },
                 conditions,
                 actions,
-                stop_processing: item
-                    .get("stop_processing")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                stop_processing: opt_bool(item, "stop_processing")?.unwrap_or(false),
             });
         }
         let set = FilterRuleSet { rules };
@@ -2747,5 +3339,516 @@ mod tests {
         assert!(set
             .apply(&mut store, "no-such-id", ApplyOptions::default())
             .is_err());
+    }
+    #[test]
+    fn unicode_case_folding_across_modes_and_tags() {
+        assert_eq!(Pattern::contains("strasse").matches("Straße"), Ok(true));
+        assert_eq!(Pattern::contains("STRASSE").matches("straße"), Ok(true));
+        assert_eq!(Pattern::contains("οδος").matches("ΟΔΟΣ"), Ok(true));
+        assert_eq!(
+            Pattern::new(TextMatch::Glob, "café-*.pdf").matches("CAFÉ-1.PDF"),
+            Ok(true)
+        );
+        assert_eq!(
+            Pattern::new(TextMatch::Regex, "café").matches("CAFÉ"),
+            Ok(true)
+        );
+        assert_eq!(
+            Pattern::new(TextMatch::Regex, "straße").matches("STRAßE"),
+            Ok(true)
+        );
+        let cs = Pattern {
+            case_insensitive: false,
+            ..Pattern::contains("strasse")
+        };
+        assert_eq!(cs.matches("Straße"), Ok(false));
+        let set = FilterRuleSet::new(vec![
+            rule(
+                "tag",
+                1,
+                vec![FilterCondition::Subject(Pattern::contains("invoice"))],
+                vec![FilterAction::Tag("Straße".into())],
+            ),
+            rule(
+                "untag",
+                2,
+                vec![FilterCondition::Label(Pattern::contains("STRASSE"))],
+                vec![FilterAction::RemoveTag("strasse".into())],
+            ),
+        ]);
+        let eval = set.evaluate(&msg(), &[]);
+        assert_eq!(eval.matched_rule_ids.len(), 2);
+        assert!(
+            !eval.resulting_labels.iter().any(|l| l == "Straße"),
+            "{:?}",
+            eval.resulting_labels
+        );
+    }
+
+    #[test]
+    fn stop_processing_action_truncates_rest_of_rule() {
+        let set = FilterRuleSet::new(vec![
+            rule(
+                "stopper",
+                1,
+                vec![FilterCondition::Subject(Pattern::contains("invoice"))],
+                vec![
+                    FilterAction::Tag("Before".into()),
+                    FilterAction::StopProcessing,
+                    FilterAction::Tag("After".into()),
+                    FilterAction::DeleteToTrash,
+                ],
+            ),
+            rule(
+                "later",
+                2,
+                vec![FilterCondition::Subject(Pattern::contains("invoice"))],
+                vec![FilterAction::Tag("Later".into())],
+            ),
+        ]);
+        let eval = set.evaluate(&msg(), &[]);
+        assert!(eval.resulting_labels.contains(&"Before".to_string()));
+        assert!(!eval.resulting_labels.contains(&"After".to_string()));
+        assert!(!eval.resulting_labels.contains(&"Later".to_string()));
+        assert_eq!(eval.stopped_by.as_deref(), Some("stopper"));
+        assert_eq!(eval.planned_actions.len(), 2);
+        let text: Vec<String> = set.validate().iter().map(|d| d.describe()).collect();
+        assert!(
+            text.iter().any(|t| t.contains("after stop-processing")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn attachment_size_zero_and_sender_domain_hostile() {
+        let mut bare = msg();
+        bare.attachments.clear();
+        let set = FilterRuleSet::new(vec![rule(
+            "att0",
+            1,
+            vec![FilterCondition::AttachmentSizeAtLeast(0)],
+            vec![FilterAction::Flag],
+        )]);
+        assert!(set.evaluate(&bare, &[]).matched_rule_ids.is_empty());
+        let mut zero = msg();
+        zero.attachments[0].size_bytes = 0;
+        assert_eq!(set.evaluate(&zero, &[]).matched_rule_ids.len(), 1);
+        let domain_rule = |include: bool| {
+            FilterRuleSet::new(vec![rule(
+                "dom",
+                1,
+                vec![FilterCondition::SenderDomain {
+                    domain: "example.com".into(),
+                    include_subdomains: include,
+                }],
+                vec![FilterAction::Flag],
+            )])
+        };
+        for (email, include, want) in [
+            ("example.com", false, false),
+            ("@example.com", false, false),
+            ("a@.example.com", true, false),
+            ("a@mail.example.com.", true, true),
+            ("a@example.com.", false, true),
+            ("a@badexample.com", true, false),
+            ("a@mail.example.com", false, false),
+        ] {
+            let mut m = msg();
+            m.from = Address::new(None, email);
+            assert_eq!(
+                !domain_rule(include)
+                    .evaluate(&m, &[])
+                    .matched_rule_ids
+                    .is_empty(),
+                want,
+                "{email} include={include}"
+            );
+        }
+        for bad in [
+            ".example.com",
+            "example..com",
+            "-bad.example.com",
+            "exa_mple.com",
+            "example.com-",
+        ] {
+            let set = FilterRuleSet::new(vec![rule(
+                "dom",
+                1,
+                vec![FilterCondition::SenderDomain {
+                    domain: bad.into(),
+                    include_subdomains: false,
+                }],
+                vec![FilterAction::Flag],
+            )]);
+            assert!(set.has_errors(), "{bad} should be invalid");
+        }
+    }
+
+    #[test]
+    fn dry_run_and_apply_agree_and_refuse_sent_move() {
+        let mut store = demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&account, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let sent = store
+            .system_folder(&account, FolderKind::Sent)
+            .unwrap()
+            .id
+            .clone();
+        let archive = store
+            .system_folder(&account, FolderKind::Archive)
+            .unwrap()
+            .id
+            .clone();
+        let id = store
+            .messages
+            .iter()
+            .find(|m| m.folder_id == inbox)
+            .unwrap()
+            .id
+            .clone();
+        let word = store
+            .message(&id)
+            .unwrap()
+            .subject
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let bad = FilterRuleSet::new(vec![rule(
+            "sent",
+            1,
+            vec![FilterCondition::Subject(Pattern::contains(word.clone()))],
+            vec![FilterAction::MoveToFolder(sent)],
+        )]);
+        let dry = bad.evaluate(store.message(&id).unwrap(), &store.folders);
+        assert_eq!(dry.resulting_folder_id, inbox);
+        let report = bad.apply(&mut store, &id, ApplyOptions::default()).unwrap();
+        assert_eq!(report.failed.len(), 1, "{:?}", report);
+        assert_eq!(store.message(&id).unwrap().folder_id, inbox);
+        let set = FilterRuleSet::new(vec![
+            rule(
+                "one",
+                1,
+                vec![FilterCondition::Subject(Pattern::contains(word))],
+                vec![
+                    FilterAction::Tag("Triaged".into()),
+                    FilterAction::MarkRead,
+                    FilterAction::Flag,
+                ],
+            ),
+            rule(
+                "two",
+                2,
+                vec![FilterCondition::Label(Pattern::contains("triaged"))],
+                vec![FilterAction::MoveToArchive],
+            ),
+        ]);
+        let dry = set.evaluate(store.message(&id).unwrap(), &store.folders);
+        let report = set.apply(&mut store, &id, ApplyOptions::default()).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let m = store.message(&id).unwrap();
+        assert_eq!(m.folder_id, archive);
+        assert_eq!(m.folder_id, dry.resulting_folder_id);
+        assert_eq!(m.flags.read, dry.resulting_read);
+        assert_eq!(m.flags.flagged, dry.resulting_flagged);
+        assert_eq!(m.labels, dry.resulting_labels);
+        let full_id = store
+            .messages
+            .iter()
+            .find(|m| m.folder_id == inbox)
+            .map(|m| m.id.clone());
+        if let Some(full_id) = full_id {
+            let word = store
+                .message(&full_id)
+                .unwrap()
+                .subject
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            store.message_mut(&full_id).unwrap().labels =
+                (0..64).map(|i| format!("label-{i}")).collect();
+            let set = FilterRuleSet::new(vec![rule(
+                "tag",
+                1,
+                vec![FilterCondition::Subject(Pattern::contains(word))],
+                vec![FilterAction::Tag("OneMore".into())],
+            )]);
+            let dry = set.evaluate(store.message(&full_id).unwrap(), &store.folders);
+            assert!(!dry.resulting_labels.contains(&"OneMore".to_string()));
+            let report = set
+                .apply(&mut store, &full_id, ApplyOptions::default())
+                .unwrap();
+            assert_eq!(report.failed.len(), 1, "{:?}", report);
+            assert!(!store
+                .message(&full_id)
+                .unwrap()
+                .labels
+                .contains(&"OneMore".to_string()));
+        }
+    }
+
+    #[test]
+    fn over_limit_and_duplicate_ids_do_not_run() {
+        let many: Vec<FilterRule> = (0..=MAX_FILTER_RULES)
+            .map(|i| {
+                rule(
+                    &format!("r{i}"),
+                    i as i32,
+                    vec![FilterCondition::SizeAtLeast(0)],
+                    vec![FilterAction::Tag("All".into())],
+                )
+            })
+            .collect();
+        let eval = FilterRuleSet::new(many).evaluate(&msg(), &[]);
+        assert!(eval.matched_rule_ids.is_empty());
+        assert!(eval.rules.iter().all(|r| r
+            .skipped_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("too many"))));
+        let set = FilterRuleSet::new(vec![
+            rule(
+                "dup",
+                1,
+                vec![FilterCondition::Subject(Pattern::contains("invoice"))],
+                vec![FilterAction::Tag("First".into())],
+            ),
+            rule(
+                "dup",
+                2,
+                vec![FilterCondition::Subject(Pattern::contains("invoice"))],
+                vec![FilterAction::Tag("Second".into())],
+            ),
+        ]);
+        let eval = set.evaluate(&msg(), &[]);
+        assert!(eval.resulting_labels.contains(&"First".to_string()));
+        assert!(!eval.resulting_labels.contains(&"Second".to_string()));
+        assert!(eval.rules[1]
+            .skipped_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("duplicate")));
+    }
+
+    #[test]
+    fn json_import_rejects_silent_defaults_and_round_trips_extremes() {
+        let set = FilterRuleSet::new(vec![rule(
+            "r",
+            1,
+            vec![
+                FilterCondition::SizeAtMost(u64::MAX),
+                FilterCondition::DateAfter(i64::MIN),
+                FilterCondition::AttachmentCountAtMost(u32::MAX),
+                FilterCondition::HasAttachment(true),
+            ],
+            vec![FilterAction::Flag],
+        )]);
+        let json = set.export_json();
+        assert_eq!(FilterRuleSet::import_json(&json).unwrap(), set);
+        for mutated in [
+            json.replace("\"all\"", "\"sometimes\""),
+            json.replace("\"enabled\": true", "\"enabled\": \"yes\""),
+            json.replace("\"value\": true", "\"value\": \"false\""),
+            json.replace("\"priority\": 1", "\"priority\": \"high\""),
+            json.replace("\"priority\": 1", "\"priority\": 9999999999"),
+        ] {
+            assert!(FilterRuleSet::import_json(&mutated).is_err(), "{mutated}");
+        }
+    }
+
+    #[test]
+    fn conflict_and_contradiction_depth() {
+        let set = FilterRuleSet::new(vec![
+            rule(
+                "never",
+                1,
+                vec![
+                    FilterCondition::IsUnread(true),
+                    FilterCondition::IsUnread(false),
+                    FilterCondition::HasAttachment(false),
+                    FilterCondition::AttachmentName(Pattern::contains("pdf")),
+                ],
+                vec![FilterAction::Flag],
+            ),
+            rule(
+                "early",
+                2,
+                vec![FilterCondition::Subject(Pattern::contains("inv"))],
+                vec![FilterAction::MarkRead],
+            ),
+            rule(
+                "late",
+                9,
+                vec![FilterCondition::Subject(Pattern::contains("invoice"))],
+                vec![FilterAction::MarkUnread],
+            ),
+        ]);
+        let text: Vec<String> = set.validate().iter().map(|d| d.describe()).collect();
+        assert!(
+            text.iter()
+                .any(|t| t.contains("unread conditions contradict")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|t| t.contains("attachment conditions contradict")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|t| t.contains("potential conflict") && t.contains("late")),
+            "{text:?}"
+        );
+        let mut any_stop = rule(
+            "any",
+            1,
+            vec![
+                FilterCondition::SizeAtLeast(0),
+                FilterCondition::Subject(Pattern::contains("zzz")),
+            ],
+            vec![FilterAction::Tag("All".into())],
+        );
+        any_stop.mode = MatchMode::Any;
+        any_stop.stop_processing = true;
+        let mut invalid_stop = rule(
+            "badstop",
+            1,
+            vec![FilterCondition::SizeAtLeast(0)],
+            vec![FilterAction::ForwardPlan {
+                to: vec!["nope".into()],
+                note: None,
+            }],
+        );
+        invalid_stop.stop_processing = true;
+        let shadowed = || {
+            rule(
+                "shadowed",
+                2,
+                vec![FilterCondition::Subject(Pattern::contains("invoice"))],
+                vec![FilterAction::Flag],
+            )
+        };
+        let text: Vec<String> = FilterRuleSet::new(vec![any_stop, shadowed()])
+            .validate()
+            .iter()
+            .map(|d| d.describe())
+            .collect();
+        assert!(text.iter().any(|t| t.contains("unreachable")), "{text:?}");
+        let text: Vec<String> = FilterRuleSet::new(vec![invalid_stop, shadowed()])
+            .validate()
+            .iter()
+            .map(|d| d.describe())
+            .collect();
+        assert!(!text.iter().any(|t| t.contains("unreachable")), "{text:?}");
+    }
+
+    #[test]
+    fn body_html_only_recipient_bcc_and_boundaries() {
+        let mut m = msg();
+        m.body_text = String::new();
+        m.body_html = Some(
+            "<html><script>scriptword</script><body><p>htmlword here</p></body></html>".into(),
+        );
+        m.bcc = vec![Address::new(None, "hidden@example.org")];
+        let set = FilterRuleSet::new(vec![
+            rule(
+                "html",
+                1,
+                vec![FilterCondition::Body(Pattern::contains("htmlword"))],
+                vec![FilterAction::Flag],
+            ),
+            rule(
+                "script",
+                2,
+                vec![FilterCondition::Body(Pattern::contains("scriptword"))],
+                vec![FilterAction::Flag],
+            ),
+            rule(
+                "bcc",
+                3,
+                vec![FilterCondition::Recipient(Pattern::contains("hidden@"))],
+                vec![FilterAction::Flag],
+            ),
+            rule(
+                "bounds",
+                4,
+                vec![
+                    FilterCondition::DateAfter(m.date_unix),
+                    FilterCondition::AttachmentCountAtLeast(1),
+                    FilterCondition::AttachmentCountAtMost(1),
+                ],
+                vec![FilterAction::Flag],
+            ),
+            rule(
+                "before",
+                5,
+                vec![FilterCondition::DateBefore(m.date_unix)],
+                vec![FilterAction::Flag],
+            ),
+        ]);
+        let eval = set.evaluate(&m, &[]);
+        assert_eq!(
+            eval.matched_rule_ids,
+            vec!["html".to_string(), "bcc".to_string(), "bounds".to_string()]
+        );
+        let size = message_size_bytes(&m);
+        let set = FilterRuleSet::new(vec![rule(
+            "size",
+            1,
+            vec![
+                FilterCondition::SizeAtLeast(size),
+                FilterCondition::SizeAtMost(size),
+            ],
+            vec![FilterAction::Flag],
+        )]);
+        assert_eq!(set.evaluate(&m, &[]).matched_rule_ids.len(), 1);
+    }
+
+    #[test]
+    fn glob_escape_and_hostile_patterns() {
+        assert!(glob_matches(r"report\*.pdf", "report*.pdf"));
+        assert!(!glob_matches(r"report\*.pdf", "reportX.pdf"));
+        assert!(glob_matches(r"a\\b", r"a\b"));
+        assert!(glob_matches(r"what\?", "what?"));
+        let evil = Pattern::new(TextMatch::Regex, "(a+)+$");
+        let value = format!("{}b", "a".repeat(40));
+        assert!(matches!(evil.matches(&value), Ok(false) | Err(_)));
+        for conds in [
+            Vec::new(),
+            vec![FilterCondition::Subject(Pattern::contains("   "))],
+        ] {
+            let mut r = rule("empty", 1, conds, vec![FilterAction::Flag]);
+            r.mode = MatchMode::Any;
+            let eval = FilterRuleSet::new(vec![r]).evaluate(&msg(), &[]);
+            assert!(eval.matched_rule_ids.is_empty());
+            assert!(eval.rules[0].skipped_reason.is_some());
+        }
+    }
+
+    #[test]
+    fn explanation_sanitizes_hostile_names() {
+        let mut m = msg();
+        m.attachments[0].filename = "evil\u{1b}[31m\u{202e}fdp.exe".into();
+        m.labels = vec!["bad\u{202e}label".into()];
+        let set = FilterRuleSet::new(vec![rule(
+            "x",
+            1,
+            vec![
+                FilterCondition::AttachmentName(Pattern::contains("evil")),
+                FilterCondition::Label(Pattern::contains("bad")),
+            ],
+            vec![FilterAction::Flag],
+        )]);
+        let eval = set.evaluate(&m, &[]);
+        let details: String = eval.rules[0]
+            .conditions
+            .iter()
+            .map(|c| c.detail.clone())
+            .collect();
+        assert!(!details.contains('\u{1b}'), "{details:?}");
+        assert!(!details.contains('\u{202e}'), "{details:?}");
     }
 }

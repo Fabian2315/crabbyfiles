@@ -806,21 +806,33 @@ pub fn gf2_poly_gcd(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn gf2_poly_mod_mul(a: &[u8], b: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
-    let product = gf2_poly_mul(a, b)?;
-    Some(gf2_poly_divmod(&product, modulus)?.1)
-}
-
-fn gf2_poly_mod_pow(base: &[u8], mut exp: u64, modulus: &[u8]) -> Option<Vec<u8>> {
-    let mut acc = vec![1u8];
-    let mut cur = gf2_poly_divmod(base, modulus)?.1;
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc = gf2_poly_mod_mul(&acc, &cur, modulus)?;
-        }
-        cur = gf2_poly_mod_mul(&cur, &cur, modulus)?;
-        exp >>= 1;
+    // Raw multiply/reduce without the public 512-coefficient
+    // input cap: reduced operands have degree < deg(modulus)
+    // <= 511, so the product legitimately reaches 1021
+    // coefficients and the capped public helpers refused it.
+    if modulus.is_empty() || a.len() > 1024 || b.len() > 1024 {
+        return None;
     }
-    Some(acc)
+    if a.is_empty() || b.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut rem = vec![0u8; a.len() + b.len() - 1];
+    for (i, &ca) in a.iter().enumerate() {
+        if ca == 1 {
+            for (j, &cb) in b.iter().enumerate() {
+                rem[i + j] ^= cb;
+            }
+        }
+    }
+    let mut rem = gf2_trim(rem);
+    while rem.len() >= modulus.len() && !rem.is_empty() {
+        let shift = rem.len() - modulus.len();
+        for (j, &cb) in modulus.iter().enumerate() {
+            rem[shift + j] ^= cb;
+        }
+        rem = gf2_trim(rem);
+    }
+    Some(rem)
 }
 
 /// Rabin's irreducibility test over GF(2).
@@ -834,9 +846,18 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
         return Some(true);
     }
     let x = vec![0u8, 1];
+    // x^(2^k) (mod p) by k repeated squarings: forming the
+    // exponent 1u64 << m overflowed for degree m >= 64,
+    // well inside the accepted input cap.
+    let x_pow_2 = |k: usize| -> Option<Vec<u8>> {
+        let mut cur = x.clone();
+        for _ in 0..k {
+            cur = gf2_poly_mod_mul(&cur, &cur, &p)?;
+        }
+        Some(cur)
+    };
     // x^(2^m) == x (mod p)
-    let x_pow = gf2_poly_mod_pow(&x, 1u64 << m, &p)?;
-    if x_pow != x {
+    if x_pow_2(m)? != x {
         return Some(false);
     }
     // For each prime divisor q of m: gcd(p, x^(2^(m/q)) - x) == 1.
@@ -844,7 +865,7 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
     let mut q = 2usize;
     while q * q <= rest {
         if rest % q == 0 {
-            let h = gf2_poly_mod_pow(&x, 1u64 << (m / q), &p)?;
+            let h = x_pow_2(m / q)?;
             let diff = gf2_poly_add(&h, &x)?;
             if gf2_poly_gcd(&p, &diff)? != vec![1] {
                 return Some(false);
@@ -856,7 +877,7 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
         q += 1;
     }
     if rest > 1 {
-        let h = gf2_poly_mod_pow(&x, 1u64 << (m / rest), &p)?;
+        let h = x_pow_2(m / rest)?;
         let diff = gf2_poly_add(&h, &x)?;
         if gf2_poly_gcd(&p, &diff)? != vec![1] {
             return Some(false);
@@ -1505,14 +1526,23 @@ pub fn milp_is_feasible(p: &MilpProblem, x: &[f64], tol: f64) -> Option<bool> {
         }
     }
     for c in &p.constraints {
-        let lhs: f64 = c.coeffs.iter().zip(x).map(|(a, v)| a * v).sum();
-        if !fin(lhs) {
-            return None;
-        }
+        // Scaled dot: products overflowed before cancelling
+        // (1e400 - 1e400 read NaN, refusing feasibility).
+        let diff = c.coeffs.iter().zip(x).fold(
+            crate::numeric::ScaledFloat::from_f64(-c.rhs),
+            |acc, (a, v)| {
+                acc.add(
+                    crate::numeric::ScaledFloat::from_f64(*a)
+                        .mul(crate::numeric::ScaledFloat::from_f64(*v)),
+                )
+            },
+        );
+        let tol_scaled = crate::numeric::ScaledFloat::from_f64(tol);
+        let within = diff.cmp_abs(tol_scaled) != std::cmp::Ordering::Greater;
         let ok = match c.sense {
-            LpSense::Le => lhs <= c.rhs + tol,
-            LpSense::Ge => lhs >= c.rhs - tol,
-            LpSense::Eq => (lhs - c.rhs).abs() <= tol,
+            LpSense::Le => diff.is_negative() || diff.is_zero() || within,
+            LpSense::Ge => !diff.is_negative() || within,
+            LpSense::Eq => within,
         };
         if !ok {
             return Some(false);
@@ -1526,8 +1556,17 @@ pub fn milp_objective_value(p: &MilpProblem, x: &[f64]) -> Option<f64> {
     if x.len() != p.objective.len() || !x.iter().all(|&v| fin(v)) {
         return None;
     }
-    let value: f64 = p.objective.iter().zip(x).map(|(a, v)| a * v).sum();
-    fin(value).then_some(value)
+    // Scaled dot, as in milp_is_feasible.
+    p.objective
+        .iter()
+        .zip(x)
+        .fold(crate::numeric::ScaledFloat::zero(), |acc, (a, v)| {
+            acc.add(
+                crate::numeric::ScaledFloat::from_f64(*a)
+                    .mul(crate::numeric::ScaledFloat::from_f64(*v)),
+            )
+        })
+        .to_f64()
 }
 
 /// Solve the LP relaxation with node bounds `lower`/`upper`
@@ -1596,6 +1635,25 @@ pub fn solve_milp(p: &MilpProblem, max_nodes: usize) -> Option<MilpSolution> {
         return None;
     }
     const TOL: f64 = 1e-9;
+    // Objective pruning tolerance relative to the total
+    // objective variation the bounds allow: an absolute
+    // 1e-9 was ~1000x the whole objective scale of a
+    // 1e-12-coefficient problem and pruned its optimum.
+    // (TOL itself still governs bound feasibility, which
+    // is in variable units.)
+    let obj_tol = {
+        let terms: Vec<f64> = (0..n)
+            .map(|j| p.objective[j].abs() * (p.upper[j] - p.lower[j]))
+            .collect();
+        let term_max = terms.iter().fold(0.0f64, |a, &t| a.max(t));
+        if term_max == 0.0 || !term_max.is_finite() {
+            0.0
+        } else {
+            // Sum in units of the largest term so the
+            // scale itself cannot overflow first.
+            1e-9 * term_max * terms.iter().map(|t| t / term_max).sum::<f64>()
+        }
+    };
     // Node: (bound key for ordering, lower, upper). Best-bound:
     // for maximisation pop the largest relaxation objective.
     #[derive(PartialEq)]
@@ -1619,9 +1677,9 @@ pub fn solve_milp(p: &MilpProblem, max_nodes: usize) -> Option<MilpSolution> {
     }
     let better = |candidate: f64, incumbent: f64| -> bool {
         if p.maximize {
-            candidate > incumbent + TOL
+            candidate > incumbent + obj_tol
         } else {
-            candidate < incumbent - TOL
+            candidate < incumbent - obj_tol
         }
     };
     let root = milp_relaxation(p, &p.lower, &p.upper)?;
@@ -1663,11 +1721,12 @@ pub fn solve_milp(p: &MilpProblem, max_nodes: usize) -> Option<MilpSolution> {
             continue;
         };
         if let Some((_, best)) = &incumbent {
-            if !better(bound, *best) && (bound - best).abs() > TOL {
+            if !better(bound, *best) && (bound - best).abs() > obj_tol {
                 continue;
             }
             // Bound cannot beat the incumbent (within tolerance).
-            if (p.maximize && bound <= *best + TOL) || (!p.maximize && bound >= *best - TOL) {
+            if (p.maximize && bound <= *best + obj_tol) || (!p.maximize && bound >= *best - obj_tol)
+            {
                 continue;
             }
         }
@@ -1678,34 +1737,51 @@ pub fn solve_milp(p: &MilpProblem, max_nodes: usize) -> Option<MilpSolution> {
                 continue;
             }
             let frac = (x[j] - x[j].round()).abs();
-            if frac > 1e-7 && branch.map(|(_, f)| frac > f).unwrap_or(true) {
+            if frac > 0.0 && branch.map(|(_, f)| frac > f).unwrap_or(true) {
                 branch = Some((j, frac));
             }
         }
-        let Some((j, _)) = branch else {
-            // Integral: snap and record if it improves.
-            let mut snapped = x.clone();
-            for v in 0..n {
-                if p.integer[v] {
-                    snapped[v] = snapped[v].round();
+        // Near-integral: snap and record only if the snapped
+        // point is actually feasible. Snapping an LP optimum
+        // of 0.99999995 to 1 under a 1e-6 feasibility
+        // tolerance claimed Optimal at an infeasible point
+        // above the LP bound; branch instead.
+        let j = match branch {
+            Some((j, frac)) if frac > 1e-7 => j,
+            other => {
+                let mut snapped = x.clone();
+                for v in 0..n {
+                    if p.integer[v] {
+                        snapped[v] = snapped[v].round();
+                    }
+                }
+                if milp_is_feasible(p, &snapped, 1e-9)? {
+                    let objective = milp_objective_value(p, &snapped)?;
+                    if incumbent
+                        .as_ref()
+                        .map(|(_, best)| better(objective, *best))
+                        .unwrap_or(true)
+                    {
+                        incumbent = Some((snapped, objective));
+                    }
+                    continue;
+                }
+                match other {
+                    Some((j, frac)) if frac > 1e-12 => j,
+                    _ => continue,
                 }
             }
-            if milp_is_feasible(p, &snapped, 1e-6)? {
-                let objective = milp_objective_value(p, &snapped)?;
-                if incumbent
-                    .as_ref()
-                    .map(|(_, best)| better(objective, *best))
-                    .unwrap_or(true)
-                {
-                    incumbent = Some((snapped, objective));
-                }
-            }
-            continue;
         };
         let floor = x[j].floor();
         let ceil = x[j].ceil();
         for (lo, hi) in [(node.lower[j], floor), (ceil, node.upper[j])] {
             if lo > hi + TOL {
+                continue;
+            }
+            // A child that does not tighten the node bounds
+            // (LP tolerance returned a point outside a fixed
+            // integer bound) would loop forever.
+            if lo <= node.lower[j] && hi >= node.upper[j] {
                 continue;
             }
             let mut lower = node.lower.clone();
@@ -1766,6 +1842,15 @@ pub fn binary_knapsack_bb(
     // items first: always take them).
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
+        // Zero-weight positive-value items have infinite
+        // density and must sort first; treating their weight
+        // as 1 let a non-fitting item precede them, and the
+        // fractional bound then broke before counting them.
+        let free_a = weights[a] == 0 && values[a] > 0;
+        let free_b = weights[b] == 0 && values[b] > 0;
+        if free_a != free_b {
+            return free_b.cmp(&free_a);
+        }
         let lhs = values[a] as i128 * weights[b].max(1) as i128;
         let rhs = values[b] as i128 * weights[a].max(1) as i128;
         rhs.cmp(&lhs).then(a.cmp(&b))
@@ -1773,12 +1858,19 @@ pub fn binary_knapsack_bb(
     let w: Vec<i128> = order.iter().map(|&i| weights[i] as i128).collect();
     let v: Vec<i128> = order.iter().map(|&i| values[i] as i128).collect();
     // Fractional bound from position `idx` with remaining capacity.
+    // Suffix sums of zero-weight values: always takeable, so
+    // the bound must include them even past the fractional
+    // break item.
+    let mut suffix_free = vec![0i128; n + 1];
+    for i in (0..n).rev() {
+        suffix_free[i] = suffix_free[i + 1] + if w[i] == 0 { v[i] } else { 0 };
+    }
     let fractional_bound = |idx: usize, remaining: i128, current: i128| -> i128 {
-        let mut bound = current;
+        let mut bound = current + suffix_free[idx];
         let mut room = remaining;
         for i in idx..n {
             if w[i] == 0 {
-                bound += v[i];
+                continue;
             } else if w[i] <= room {
                 room -= w[i];
                 bound += v[i];
@@ -1925,6 +2017,11 @@ pub fn lcp_array(text: &[u8], sa: &[usize]) -> Option<Vec<usize>> {
     checked_text(text)?;
     let n = text.len();
     if sa.len() != n {
+        return None;
+    }
+    // Kasai's algorithm assumes a true suffix array; a mere
+    // permutation produced wrong LCPs. Validate exactly.
+    if suffix_array(text)? != sa {
         return None;
     }
     let mut rank = vec![0usize; n];
@@ -2778,13 +2875,58 @@ impl PermGroup {
         Some(())
     }
 
-    pub fn order(&self) -> Option<usize> {
+    /// A small generating set that provably generates
+    /// exactly `elements`, or `None` for a forged non-group.
+    /// `checked()` verifies only shape (distinct elements,
+    /// identity present); a forged element list that is not
+    /// closed was accepted and conjugacy/derived answers
+    /// described a non-group. The stored generators are
+    /// used when they reproduce the element list; otherwise
+    /// (e.g. stabiliser subgroups carry none) a generating
+    /// set is built greedily — each added generator at
+    /// least doubles the subgroup order, so at most ~13 are
+    /// needed at the order cap — and the closure must match
+    /// the element list exactly.
+    fn validated_generators(&self) -> Option<Vec<Vec<usize>>> {
         self.checked()?;
+        let element_set: HashSet<&Vec<usize>> = self.elements.iter().collect();
+        let matches = |group: &PermGroup| {
+            group.elements.len() == self.elements.len()
+                && group.elements.iter().all(|e| element_set.contains(e))
+        };
+        if !self.generators.is_empty() {
+            if let Some(group) = PermGroup::generated(self.degree, &self.generators) {
+                if matches(&group) {
+                    return Some(self.generators.clone());
+                }
+            }
+        }
+        let mut gens: Vec<Vec<usize>> = Vec::new();
+        let mut current = PermGroup::generated(self.degree, &gens)?;
+        for element in &self.elements {
+            if !current.elements.contains(element) {
+                gens.push(element.clone());
+                if gens.len() > MAX_PERM_GENERATORS {
+                    return None;
+                }
+                current = PermGroup::generated(self.degree, &gens)?;
+                if current.elements.len() > self.elements.len() {
+                    return None;
+                }
+            }
+        }
+        matches(&current).then_some(gens)
+    }
+
+    pub fn order(&self) -> Option<usize> {
+        // Full closure validation: checked() alone let a
+        // forged non-closed element list report an order.
+        self.validated_generators()?;
         Some(self.elements.len())
     }
 
     pub fn contains(&self, p: &[usize]) -> Option<bool> {
-        self.checked()?;
+        self.validated_generators()?;
         if checked_perm(p)? != self.degree {
             return None;
         }
@@ -2792,9 +2934,12 @@ impl PermGroup {
     }
 
     pub fn is_abelian(&self) -> Option<bool> {
-        self.checked()?;
-        for a in &self.elements {
-            for b in &self.elements {
+        // Generators pairwise commuting is enough, and
+        // validates the group: the element-pair loop was
+        // order^2 compositions (25M at the cap).
+        let gens = self.validated_generators()?;
+        for a in &gens {
+            for b in &gens {
                 if perm_compose(a, b)? != perm_compose(b, a)? {
                     return Some(false);
                 }
@@ -2805,7 +2950,7 @@ impl PermGroup {
 
     /// Orbit of a point under the group, sorted.
     pub fn orbit(&self, point: usize) -> Option<Vec<usize>> {
-        self.checked()?;
+        self.validated_generators()?;
         if point >= self.degree {
             return None;
         }
@@ -2819,7 +2964,7 @@ impl PermGroup {
 
     /// Stabiliser subgroup of a point (generated by its elements).
     pub fn stabilizer(&self, point: usize) -> Option<PermGroup> {
-        self.checked()?;
+        self.validated_generators()?;
         if point >= self.degree {
             return None;
         }
@@ -2845,10 +2990,11 @@ impl PermGroup {
 
     /// Centre: elements commuting with every group element.
     pub fn center(&self) -> Option<Vec<Vec<usize>>> {
-        self.checked()?;
+        // Commuting with every generator is enough.
+        let gens = self.validated_generators()?;
         let mut out = Vec::new();
         'outer: for a in &self.elements {
-            for b in &self.elements {
+            for b in &gens {
                 if perm_compose(a, b)? != perm_compose(b, a)? {
                     continue 'outer;
                 }
@@ -2858,42 +3004,54 @@ impl PermGroup {
         Some(out)
     }
 
-    /// Derived (commutator) subgroup, generated by all
-    /// commutators of element pairs.
+    /// Derived (commutator) subgroup. Computed as the
+    /// normal closure of the generator commutators: with
+    /// G = <S>, G' is generated by the conjugates of
+    /// {[s, t] : s, t in S} (the quotient by that normal
+    /// closure is abelian, and it lies inside G'). The
+    /// element-pair double loop was order^2 commutators,
+    /// and its verification path re-hashed the whole group
+    /// per pair through `contains` — effectively
+    /// non-terminating for S7.
     pub fn derived_subgroup(&self) -> Option<PermGroup> {
-        self.checked()?;
-        let mut gens: Vec<Vec<usize>> = Vec::new();
+        let gens = self.validated_generators()?;
+        let mut conjugates: Vec<Vec<usize>> = Vec::new();
         let mut seen: HashSet<Vec<usize>> = HashSet::new();
-        for a in &self.elements {
-            for b in &self.elements {
-                let c = perm_commutator(a, b)?;
-                if seen.insert(c.clone()) {
-                    gens.push(c);
-                    if gens.len() > MAX_PERM_GENERATORS {
-                        // Keep the first generators and verify the
-                        // closure contains every commutator; if not,
-                        // refuse rather than under-report.
-                        let group =
-                            PermGroup::generated(self.degree, &gens[..MAX_PERM_GENERATORS])?;
-                        for a2 in &self.elements {
-                            for b2 in &self.elements {
-                                if !group.contains(&perm_commutator(a2, b2)?)? {
-                                    return None;
-                                }
-                            }
-                        }
-                        return Some(group);
+        for a in &gens {
+            for b in &gens {
+                let commutator = perm_commutator(a, b)?;
+                for g in &self.elements {
+                    let conjugate = perm_conjugate(g, &commutator)?;
+                    if seen.insert(conjugate.clone()) {
+                        conjugates.push(conjugate);
                     }
                 }
             }
         }
-        PermGroup::generated(self.degree, &gens)
+        // Incremental generating set: each selected conjugate
+        // lies outside the subgroup so far, at least doubling
+        // its order, so few are selected.
+        let mut selected: Vec<Vec<usize>> = Vec::new();
+        let mut subgroup = PermGroup::generated(self.degree, &selected)?;
+        for conjugate in &conjugates {
+            if !subgroup.elements.contains(conjugate) {
+                selected.push(conjugate.clone());
+                subgroup = PermGroup::generated(self.degree, &selected)?;
+            }
+        }
+        Some(subgroup)
     }
 
     /// Conjugacy classes within the group (each sorted, classes
-    /// ordered by size then first element).
+    /// ordered by size then first element). Each class is the
+    /// orbit under conjugation by the generators (and their
+    /// inverses), not an element-pair double loop.
     pub fn conjugacy_classes(&self) -> Option<Vec<Vec<Vec<usize>>>> {
-        self.checked()?;
+        let gens = self.validated_generators()?;
+        let mut steps: Vec<Vec<usize>> = gens.clone();
+        for g in &gens {
+            steps.push(perm_inverse(g)?);
+        }
         let mut assigned: HashSet<Vec<usize>> = HashSet::new();
         let mut classes = Vec::new();
         for a in &self.elements {
@@ -2901,8 +3059,15 @@ impl PermGroup {
                 continue;
             }
             let mut class: BTreeSet<Vec<usize>> = BTreeSet::new();
-            for g in &self.elements {
-                class.insert(perm_conjugate(g, a)?);
+            let mut queue: VecDeque<Vec<usize>> = VecDeque::from([a.clone()]);
+            class.insert(a.clone());
+            while let Some(current) = queue.pop_front() {
+                for step in &steps {
+                    let conjugate = perm_conjugate(step, &current)?;
+                    if class.insert(conjugate.clone()) {
+                        queue.push_back(conjugate);
+                    }
+                }
             }
             for member in &class {
                 assigned.insert(member.clone());
@@ -2916,7 +3081,7 @@ impl PermGroup {
     /// Centraliser size of an element (orbit-stabiliser dual:
     /// `|class| * |centraliser| = |G|`).
     pub fn centralizer_size(&self, p: &[usize]) -> Option<usize> {
-        self.checked()?;
+        self.validated_generators()?;
         if !self.contains(p)? {
             return None;
         }
@@ -2931,7 +3096,7 @@ impl PermGroup {
 
     /// Exponent: lcm of all element orders.
     pub fn exponent(&self) -> Option<u128> {
-        self.checked()?;
+        self.validated_generators()?;
         let mut exp: u128 = 1;
         for e in &self.elements {
             let ord = perm_order(e)?;
@@ -2942,8 +3107,8 @@ impl PermGroup {
 
     /// Is `self` a subgroup of `other` (same degree, subset)?
     pub fn is_subgroup_of(&self, other: &PermGroup) -> Option<bool> {
-        self.checked()?;
-        other.checked()?;
+        self.validated_generators()?;
+        other.validated_generators()?;
         if self.degree != other.degree {
             return None;
         }
@@ -2975,9 +3140,13 @@ impl PermGroup {
         if !subgroup.is_subgroup_of(self)? {
             return None;
         }
+        // Conjugating subgroup generators by group generators
+        // is enough (both sides validated as genuine groups).
+        let gens = self.validated_generators()?;
+        let sub_gens = subgroup.validated_generators()?;
         let set: HashSet<&Vec<usize>> = subgroup.elements.iter().collect();
-        for g in &self.elements {
-            for h in &subgroup.elements {
+        for g in &gens {
+            for h in &sub_gens {
                 if !set.contains(&perm_conjugate(g, h)?) {
                     return Some(false);
                 }
@@ -3187,11 +3356,25 @@ impl Sha256 {
             return None;
         }
         self.total_len = new_total;
-        self.buffer.extend_from_slice(data);
-        while self.buffer.len() >= 64 {
-            let block: Vec<u8> = self.buffer.drain(..64).collect();
-            sha256_compress(&mut self.state, &block);
+        // Process blocks by offset: draining 64 bytes at a
+        // time from the front of a large buffer is quadratic
+        // (a single 16 MiB update at the allowed cap moved
+        // terabytes). Only the <64-byte tail is buffered.
+        let mut input = data;
+        if !self.buffer.is_empty() {
+            let take = (64 - self.buffer.len()).min(input.len());
+            self.buffer.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.buffer.len() == 64 {
+                let block = std::mem::take(&mut self.buffer);
+                sha256_compress(&mut self.state, &block);
+            }
         }
+        let mut chunks = input.chunks_exact(64);
+        for block in &mut chunks {
+            sha256_compress(&mut self.state, block);
+        }
+        self.buffer.extend_from_slice(chunks.remainder());
         Some(())
     }
 
@@ -3268,7 +3451,12 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], length: usize) -> Optio
         message.push(counter);
         previous = hmac_sha256(&prk, &message)?.to_vec();
         okm.extend_from_slice(&previous);
-        counter = counter.checked_add(1)?;
+        // Counter 255 is a legal final block: incrementing
+        // past it overflowed and refused lengths
+        // 8129..=8160, the documented maximum included.
+        if okm.len() < length {
+            counter = counter.checked_add(1)?;
+        }
     }
     okm.truncate(length);
     Some(okm)
@@ -3399,19 +3587,27 @@ pub fn shamir_reconstruct(shares: &[ShamirShare], threshold: usize) -> Option<Ve
     // Consistency: re-derive the polynomial values at extra xs by
     // interpolating at those points and comparing.
     for extra in &shares[threshold..] {
+        // Weights depend only on the x-coordinates: hoist
+        // them out of the per-byte loop (recomputing them
+        // per byte was ~1e11 GF operations at the caps:
+        // 127 extras x 65536 bytes x 128^2).
+        let mut extra_weights = Vec::with_capacity(threshold);
+        for i in 0..threshold {
+            let mut weight = 1u8;
+            for j in 0..threshold {
+                if i != j {
+                    weight = gf256_mul(
+                        weight,
+                        gf256_div(extra.x ^ used[j].x, used[i].x ^ used[j].x)?,
+                    );
+                }
+            }
+            extra_weights.push(weight);
+        }
         for byte_idx in 0..secret_len {
             let mut acc = 0u8;
             for i in 0..threshold {
-                let mut weight = 1u8;
-                for j in 0..threshold {
-                    if i != j {
-                        weight = gf256_mul(
-                            weight,
-                            gf256_div(extra.x ^ used[j].x, used[i].x ^ used[j].x)?,
-                        );
-                    }
-                }
-                acc ^= gf256_mul(weight, used[i].y[byte_idx]);
+                acc ^= gf256_mul(extra_weights[i], used[i].y[byte_idx]);
             }
             if acc != extra.y[byte_idx] {
                 return None;
@@ -3519,20 +3715,31 @@ pub fn merkle_verify_inclusion(leaf: &[u8], proof: &MerkleProof, root: &[u8; 32]
     {
         return false;
     }
-    // Expected proof length for this tree shape.
-    let mut expected = 0usize;
+    // Expected proof shape for this tree: the sibling side
+    // at each level is determined by the leaf index, so a
+    // proof relabelled to another index must fail. Siblings
+    // are stored innermost-first; the walk below collects
+    // outermost-first, hence the reverse comparison.
+    let mut expected_sides: Vec<bool> = Vec::new();
     let (mut count, mut index) = (proof.leaf_count, proof.leaf_index);
     while count > 1 {
         let split = largest_power_of_two_below(count);
         if index < split {
+            expected_sides.push(false);
             count = split;
         } else {
+            expected_sides.push(true);
             index -= split;
             count -= split;
         }
-        expected += 1;
     }
-    if proof.siblings.len() != expected {
+    if proof.siblings.len() != expected_sides.len()
+        || proof
+            .siblings
+            .iter()
+            .map(|(_, is_left)| *is_left)
+            .ne(expected_sides.iter().rev().copied())
+    {
         return false;
     }
     let Some(mut hash) = merkle_leaf_hash(leaf) else {

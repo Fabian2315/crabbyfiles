@@ -160,11 +160,78 @@ fn split_lines(text: &str) -> (Vec<String>, bool) {
     } else {
         text
     };
-    let lines = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+    let parts: Vec<&str> = body.split('\n').collect();
+    let lines = parts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // Only terminated lines can be CRLF; a lone
+            // trailing CR is content.
+            let terminated = trailing || i + 1 < parts.len();
+            if terminated {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
         .collect();
     (lines, trailing)
+}
+
+/// Majority line ending of `text` ("\r\n" or "\n"), or None
+/// when it has no terminated lines.
+fn majority_ending(text: &str) -> Option<&'static str> {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    if crlf == 0 && lf == 0 {
+        None
+    } else if crlf >= lf {
+        Some("\r\n")
+    } else {
+        Some("\n")
+    }
+}
+
+/// Marker run length for emitted conflicts: one longer than
+/// the longest marker-shaped line in any input (min 7), so
+/// marker-shaped content inside a section cannot be mistaken
+/// for the block's own separator/close by conflicts.rs,
+/// which requires the run length to match the opening marker.
+fn marker_run(inputs: [&str; 3]) -> usize {
+    let mut longest = 0usize;
+    let mut present: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for text in inputs {
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let bytes = line.as_bytes();
+            if bytes.len() >= 7 && matches!(bytes[0], b'<' | b'>' | b'|' | b'=') {
+                let run = bytes.iter().take_while(|&&b| b == bytes[0]).count();
+                let rest = &line[run..];
+                let shaped = if bytes[0] == b'=' {
+                    rest.trim().is_empty()
+                } else {
+                    rest.is_empty() || rest.starts_with([' ', '\t'])
+                };
+                if shaped {
+                    longest = longest.max(run);
+                    present.insert(run);
+                }
+            }
+        }
+    }
+    // One longer than the longest, but capping at 128 could
+    // collide with a content line of exactly 128 (proof13).
+    // Past the cap, pick the smallest run >= 7 absent from
+    // the content: bounded by the number of distinct runs.
+    if longest < 128 {
+        (longest + 1).max(7)
+    } else {
+        let mut run = 7usize;
+        while present.contains(&run) {
+            run += 1;
+        }
+        run
+    }
 }
 
 fn check_input(name: &str, text: &str) -> Result<(), String> {
@@ -269,7 +336,13 @@ fn apply_side(base: &[String], start: usize, end: usize, side: &[Hunk]) -> Vec<S
 fn sanitize_label(label: &str, fallback: &str) -> String {
     let cleaned: String = label
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if crate::unicode_audit::is_display_hostile(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(MAX_LABEL_CHARS)
         .collect();
     let trimmed = cleaned.trim();
@@ -330,6 +403,7 @@ pub fn merge3(
     let ours_hunks = hunks(base, ours);
     let theirs_hunks = hunks(base, theirs);
 
+    let run = marker_run([base, ours, theirs]);
     let ours_label = sanitize_label(&options.ours_label, "ours");
     let theirs_label = sanitize_label(&options.theirs_label, "theirs");
     let base_label = sanitize_label(&options.base_label, "base");
@@ -420,10 +494,10 @@ pub fn merge3(
             };
             match options.favor {
                 Favor::None => {
-                    out.push(format!("<<<<<<< {ours_label}"));
+                    out.push(format!("{} {ours_label}", "<".repeat(run)));
                     out.extend(ours_mid.iter().cloned());
                     if options.include_base {
-                        out.push(format!("||||||| {base_label}"));
+                        out.push(format!("{} {base_label}", "|".repeat(run)));
                         // The base section is the disputed base
                         // region, trimmed by the same hoisted
                         // edge lines where they match it.
@@ -431,9 +505,9 @@ pub fn merge3(
                         let b_end = base_slice.len().saturating_sub(suffix).max(b_start);
                         out.extend(base_slice[b_start..b_end].iter().cloned());
                     }
-                    out.push("=======".to_string());
+                    out.push("=".repeat(run));
                     out.extend(theirs_mid.iter().cloned());
-                    out.push(format!(">>>>>>> {theirs_label}"));
+                    out.push(format!("{} {theirs_label}", ">".repeat(run)));
                 }
                 Favor::Ours => {
                     stats.favor_resolved += 1;
@@ -476,9 +550,32 @@ pub fn merge3(
         theirs_trailing
     };
     stats.output_lines = out.len();
-    let mut text = out.join("\n");
-    if trailing && !text.is_empty() {
-        text.push('\n');
+    // Line ending by three-way logic, like the trailing
+    // newline: the side that converted endings relative to
+    // base wins. Base-first majority silently discarded a
+    // clean CRLF<->LF conversion (proof14).
+    let (base_e, ours_e, theirs_e) = (
+        majority_ending(base),
+        majority_ending(ours),
+        majority_ending(theirs),
+    );
+    let ending = if ours_e != base_e && theirs_e == base_e {
+        ours_e
+    } else if theirs_e != base_e && ours_e == base_e {
+        theirs_e
+    } else if ours_e == theirs_e {
+        ours_e
+    } else {
+        base_e.or(ours_e).or(theirs_e)
+    }
+    .unwrap_or("\n");
+    let mut text = out.join(ending);
+    // Key on out, not text: a single empty line joins to ""
+    // but its trailing newline is the whole content — gating
+    // on !text.is_empty() silently dropped that blank line
+    // while still reporting a clean merge.
+    if trailing && !out.is_empty() {
+        text.push_str(ending);
     }
     Ok(MergeOutcome {
         text,
@@ -675,8 +772,10 @@ mod tests {
 
     #[test]
     fn crlf_inputs_normalise() {
+        // Proof10: CRLF is preserved, not normalised away — a
+        // clean merge must not convert the whole file to LF.
         let m = merge("a\r\nb\r\n", "a\r\nB\r\n", "a\r\nb\r\n");
-        assert_eq!(m.text, "a\nB\n");
+        assert_eq!(m.text, "a\r\nB\r\n");
     }
 
     #[test]
@@ -713,5 +812,78 @@ mod tests {
         assert!(r.clean);
         assert_eq!(r.clean_regions, 2);
         assert_eq!(r.output_lines, 2);
+    }
+    #[test]
+    fn proof3_single_blank_line_not_lost() {
+        // One empty line: out=[""], join is "", but the trailing
+        // newline is the content and must survive a clean merge.
+        let m = merge("", "\n", "");
+        assert_eq!(m.text, "\n");
+        assert!(m.is_clean());
+        assert_eq!(merge("", "\n", "\n").text, "\n");
+        assert_eq!(merge("", "", "\n").text, "\n");
+        assert_eq!(merge("\n", "", "").text, "");
+    }
+    #[test]
+    fn proof9_label_strips_format_spoofing() {
+        assert_eq!(sanitize_label("ours\u{202e}evil", "ours"), "ours evil");
+        assert_eq!(sanitize_label("\u{e0041}\u{13430}", "ours"), "ours");
+    }
+
+    #[test]
+    fn proof10_crlf_preserved_and_marker_content_round_trips() {
+        // A clean CRLF merge silently converted the whole file
+        // to LF.
+        let m = merge("a\r\nb\r\n", "a\r\nb\r\n", "a\r\nB\r\n");
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nB\r\n");
+        // Marker-shaped content inside a conflict made the
+        // emitted block unresolvable by conflicts.rs (a bare
+        // ======= inside the ours section reads as a second
+        // separator). Longer marker runs keep it round-trippable.
+        let m = merge("a\n", "=======\nours\n", "theirs\n");
+        assert_eq!(m.stats.conflicts, 1);
+        let report = crate::conflicts::conflict_report(&m.text);
+        assert_eq!(report.malformed.len(), 0, "{:?}", report.malformed);
+        assert_eq!(report.total_conflicts, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_marker_run_never_collides_with_content() {
+        let ours = format!("{}\n{}\nours\n", "<".repeat(128), "<".repeat(200));
+        let m = merge3("a\n", &ours, "theirs\n", &MergeOptions::default()).unwrap();
+        assert_eq!(m.stats.conflicts, 1);
+        let report = crate::conflicts::conflict_report(&m.text);
+        assert_eq!(report.total_conflicts, 1, "{}", m.text);
+        assert!(report.malformed.is_empty(), "{:?}", report.malformed);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_line_ending_conversion_merges() {
+        let m = merge3("a\nb\n", "a\r\nb\r\n", "a\nb\n", &MergeOptions::default()).unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nb\r\n");
+        let m = merge3(
+            "a\r\nb\r\n",
+            "a\nb\n",
+            "a\r\nb\r\n",
+            &MergeOptions::default(),
+        )
+        .unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\nb\n");
+        // Ending conversion on one side, content edit on the
+        // other: both apply.
+        let m = merge3("a\nb\n", "a\r\nb\r\n", "a\nB\n", &MergeOptions::default()).unwrap();
+        assert!(m.is_clean());
+        assert_eq!(m.text, "a\r\nB\r\n");
     }
 }

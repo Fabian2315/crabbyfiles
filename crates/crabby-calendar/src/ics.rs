@@ -79,6 +79,11 @@ pub const MAX_ICS_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PROPS_PER_EVENT: usize = 10_000;
 pub const MAX_ALARMS_PER_EVENT: usize = 256;
 pub const MAX_ICS_WARNINGS: usize = 1_000;
+/// RDATE/EXDATE onsets kept per VTIMEZONE observance. Real
+/// definitions carry a handful (historical ones a few hundred);
+/// beyond this the extra onsets are skipped with a warning so a
+/// hostile definition cannot force unbounded onset expansion.
+pub const MAX_OBSERVANCE_ONSETS: usize = 4_096;
 /// Largest DURATION/TRIGGER magnitude accepted (100 leap years of
 /// seconds); beyond it the value is treated as malformed instead
 /// of overflowing date arithmetic downstream.
@@ -244,7 +249,7 @@ fn caret_encode(value: &str) -> String {
             '^' => out.push_str("^^"),
             '\n' | '\r' => out.push_str("^n"),
             '"' => out.push_str("^'"),
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible_format(c) => {}
             c => out.push(c),
         }
     }
@@ -287,17 +292,31 @@ fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(err(line, format!("bad parameter name {key:?}")));
         }
-        // First occurrence wins for a repeated parameter (the
-        // RFC gives parameters no repetition semantics here).
+        // A repeated parameter has no RFC semantics here;
+        // first-wins would silently let a second TZID/VALUE be
+        // ignored while another reader honours it. Refuse.
         if params.iter().any(|(existing, _)| existing == &key) {
-            continue;
+            return Err(err(line, format!("duplicate property parameter {key}")));
         }
         let v = v.trim();
-        let v = v
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .unwrap_or(v);
-        params.push((key, caret_decode(v)));
+        if v.is_empty() {
+            return Err(err(line, format!("empty property parameter {key}")));
+        }
+        let v = match v.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+            Some(inner) if !inner.contains('"') => inner,
+            _ if v.contains('"') => {
+                return Err(err(line, format!("bad quoted property parameter {key}")));
+            }
+            _ => v,
+        };
+        let decoded = caret_decode(v);
+        if decoded.chars().any(is_invisible_format) {
+            return Err(err(
+                line,
+                format!("property parameter {key} carries invisible format characters"),
+            ));
+        }
+        params.push((key, decoded));
     }
     Ok(Prop {
         line,
@@ -305,6 +324,32 @@ fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
         params,
         value: value.to_string(),
     })
+}
+
+/// Invisible / bidi / tag format characters: no legitimate use in
+/// imported display text or identities, and the classic spoofing
+/// toolkit (U+202E reversing a filename, tag chars hiding text).
+/// Extended set parity with the other Crabby parsers.
+fn is_invisible_format(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Strip invisible-format and control characters (except tab and
+/// newline) from an imported display field.
+fn sanitize_imported_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| !is_invisible_format(c) && (!c.is_control() || matches!(c, '\t' | '\n')))
+        .collect()
 }
 
 /// RFC 5545 text unescaping.
@@ -366,7 +411,7 @@ pub fn escape_text(s: &str) -> String {
                 out.push_str("\\n");
             }
             '\t' => out.push('\t'),
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible_format(c) => {}
             c => out.push(c),
         }
     }
@@ -437,7 +482,7 @@ pub fn parse_ics_duration(value: &str) -> Option<i64> {
     let v = value.trim();
     let (sign, v) = match v.strip_prefix('-') {
         Some(rest) => (-1i64, rest),
-        None => (1i64, v.strip_prefix('+').unwrap_or(v)),
+        None => (1i64, v),
     };
     let v = v.strip_prefix('P')?;
     if v.is_empty() {
@@ -530,6 +575,18 @@ pub fn format_ics_duration(seconds: i64) -> String {
     out
 }
 
+/// Canonical RRULE integer: digits only, optional leading `-`
+/// for signed BY lists. A `+` sign is not RFC 5545 grammar and
+/// other readers may refuse what we would silently accept.
+fn parse_rrule_int<T: std::str::FromStr>(item: &str) -> Option<T> {
+    let item = item.trim();
+    let digits = item.strip_prefix('-').unwrap_or(item);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    item.parse().ok()
+}
+
 pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError> {
     let mut freq = None;
     let mut parts: Vec<(String, String)> = Vec::new();
@@ -568,16 +625,13 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
         match k.as_str() {
             "FREQ" => {}
             "INTERVAL" => {
-                r.interval = v
-                    .parse::<u32>()
-                    .ok()
+                r.interval = parse_rrule_int::<u32>(v)
                     .filter(|&i| (1..=10_000).contains(&i))
                     .ok_or_else(|| err(line, format!("bad RRULE INTERVAL {v:?}")))?;
             }
             "COUNT" => {
                 r.count = Some(
-                    v.parse::<u32>()
-                        .ok()
+                    parse_rrule_int::<u32>(v)
                         .filter(|&c| (1..=1_000_000).contains(&c))
                         .ok_or_else(|| err(line, format!("bad RRULE COUNT {v:?}")))?,
                 );
@@ -602,10 +656,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYMONTHDAY" => {
                 for item in v.split(',') {
-                    let day = item
-                        .trim()
-                        .parse::<i8>()
-                        .ok()
+                    let day = parse_rrule_int::<i8>(item)
                         .filter(|&d| (-31..=-1).contains(&d) || (1..=31).contains(&d))
                         .ok_or_else(|| err(line, format!("bad BYMONTHDAY entry {item:?}")))?;
                     r.by_month_day.push(day);
@@ -613,10 +664,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYMONTH" => {
                 for item in v.split(',') {
-                    let month = item
-                        .trim()
-                        .parse::<u8>()
-                        .ok()
+                    let month = parse_rrule_int::<u8>(item)
                         .filter(|&m| (1..=12).contains(&m))
                         .ok_or_else(|| err(line, format!("bad BYMONTH entry {item:?}")))?;
                     r.by_month.push(month);
@@ -624,10 +672,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYWEEKNO" => {
                 for item in v.split(',') {
-                    let week = item
-                        .trim()
-                        .parse::<i8>()
-                        .ok()
+                    let week = parse_rrule_int::<i8>(item)
                         .filter(|&w| (-53..=-1).contains(&w) || (1..=53).contains(&w))
                         .ok_or_else(|| err(line, format!("bad BYWEEKNO entry {item:?}")))?;
                     r.by_week_no.push(week);
@@ -635,10 +680,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYYEARDAY" => {
                 for item in v.split(',') {
-                    let day = item
-                        .trim()
-                        .parse::<i16>()
-                        .ok()
+                    let day = parse_rrule_int::<i16>(item)
                         .filter(|&d| (-366..=-1).contains(&d) || (1..=366).contains(&d))
                         .ok_or_else(|| err(line, format!("bad BYYEARDAY entry {item:?}")))?;
                     r.by_year_day.push(day);
@@ -646,10 +688,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYSETPOS" => {
                 for item in v.split(',') {
-                    let pos = item
-                        .trim()
-                        .parse::<i16>()
-                        .ok()
+                    let pos = parse_rrule_int::<i16>(item)
                         .filter(|&p| (-366..=-1).contains(&p) || (1..=366).contains(&p))
                         .ok_or_else(|| err(line, format!("bad BYSETPOS entry {item:?}")))?;
                     r.by_set_pos.push(pos);
@@ -658,10 +697,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             "BYHOUR" | "BYMINUTE" | "BYSECOND" => {
                 let max: u8 = if k == "BYHOUR" { 23 } else { 59 };
                 for item in v.split(',') {
-                    let n = item
-                        .trim()
-                        .parse::<u8>()
-                        .ok()
+                    let n = parse_rrule_int::<u8>(item)
                         .filter(|&n| n <= max)
                         .ok_or_else(|| err(line, format!("bad {k} entry {item:?}")))?;
                     match k.as_str() {
@@ -785,6 +821,8 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
     if let Some(until) = rule.until {
         parts.push(format!("UNTIL={}", format_ics_datetime(until, false)));
     }
+    // (Frame-aware UNTIL export lives in format_rrule_for_event;
+    // this plain form is the internal/persist representation.)
     if let Some(wkst) = rule.week_start {
         parts.push(format!("WKST={}", wkst.ics_code()));
     }
@@ -825,6 +863,38 @@ pub fn format_rrule(rule: &RecurrenceRule) -> String {
         parts.push(format!("BYSETPOS={}", v.join(",")));
     }
     parts.join(";")
+}
+
+/// RRULE export for a concrete event: UNTIL is written in the
+/// form RFC 5545 requires for the DTSTART frame — a date for
+/// all-day series, a UTC instant for UTC/zoned series (a
+/// floating UNTIL beside a TZID DTSTART is invalid and other
+/// readers compare it in the wrong frame across DST), and a
+/// floating date-time only for floating series. The stored
+/// `until` is a wall time in the event's frame (date-only
+/// UNTIL was imported as end-of-day).
+pub fn format_rrule_for_event(rule: &RecurrenceRule, event: &Event) -> String {
+    let Some(until) = rule.until else {
+        return format_rrule(rule);
+    };
+    let until_text = if event.all_day {
+        format_ics_date(until.date)
+    } else if event.timezone.kind == TzKind::Floating {
+        format_ics_datetime(until, false)
+    } else {
+        match event.timezone.wall_to_utc(until) {
+            Some(utc) => format_ics_datetime(utc, true),
+            // Unresolved zone: no honest UTC form exists; keep
+            // the wall form rather than inventing an offset.
+            None => format_ics_datetime(until, false),
+        }
+    };
+    let mut framed = rule.clone();
+    framed.until = None;
+    let base = format_rrule(&framed);
+    // UNTIL sits after FREQ/INTERVAL/COUNT in format_rrule;
+    // appending keeps the part set identical for parsers.
+    format!("{base};UNTIL={until_text}")
 }
 
 fn format_ics_date(d: Date) -> String {
@@ -872,7 +942,22 @@ fn zone_for_tzid(
     if let Some(definition) = lookup_definition(definitions, tzid) {
         return TimeZone::vtimezone_defined(definition.clone());
     }
-    let zone = TimeZone::named(tzid);
+    // A leading '/' is the RFC 5545 section 3.2.19 globally-defined
+    // marker: `/America/New_York` names the same zone as the bare
+    // IANA name, so resolve the stripped name when it is known.
+    // An unknown stripped name keeps the original TZID verbatim
+    // (marker included) so export round-trips what was written.
+    let zone = match tzid.strip_prefix('/') {
+        Some(stripped) => {
+            let stripped_zone = TimeZone::named(stripped);
+            if stripped_zone.kind == TzKind::NamedUnresolved {
+                TimeZone::named(tzid)
+            } else {
+                stripped_zone
+            }
+        }
+        None => TimeZone::named(tzid),
+    };
     if zone.kind == TzKind::NamedUnresolved {
         warnings.push(format!(
             "line {line}: timezone {tzid:?} preserved but offset unresolved (not in embedded tz table and no VTIMEZONE definition); times shown as wall time"
@@ -892,21 +977,65 @@ fn decode_time_prop(
             format!("bad date-time {:?} in {}", prop.value, prop.name),
         )
     })?;
-    let value_is_date = prop
-        .param("VALUE")
-        .map(|v| v.eq_ignore_ascii_case("DATE"))
-        .unwrap_or(false);
+    // VALUE must agree with the value's shape: VALUE=DATE on a
+    // date-time (or the reverse, or an unknown VALUE) is a
+    // contradictory property, not a hint to guess from.
+    let value_is_date = match prop.param("VALUE") {
+        None => date_only,
+        Some(v) if v.eq_ignore_ascii_case("DATE") => {
+            if !date_only {
+                return Err(err(
+                    prop.line,
+                    format!("{} VALUE=DATE with a date-time value", prop.name),
+                ));
+            }
+            true
+        }
+        Some(v) if v.eq_ignore_ascii_case("DATE-TIME") => {
+            if date_only {
+                return Err(err(
+                    prop.line,
+                    format!("{} VALUE=DATE-TIME with a date value", prop.name),
+                ));
+            }
+            false
+        }
+        Some(v) => {
+            return Err(err(
+                prop.line,
+                format!("{} with unsupported VALUE={v:?}", prop.name),
+            ));
+        }
+    };
+    if is_utc && prop.param("TZID").is_some() {
+        return Err(err(
+            prop.line,
+            format!("{} carries both TZID and a UTC Z value", prop.name),
+        ));
+    }
     let zone = if is_utc {
         TimeZone::utc()
     } else if let Some(tzid) = prop.param("TZID") {
-        zone_for_tzid(tzid, prop.line, definitions, warnings)
+        if value_is_date {
+            // RFC 5545 section 3.2.19: TZID MUST NOT be applied to
+            // DATE values; a date is a floating calendar day, and
+            // reading its midnight in the named zone would shift
+            // the instant (and the day, west of UTC) silently.
+            warnings.push(format!(
+                "line {}: {} VALUE=DATE carries TZID={tzid:?}; read as a floating calendar date",
+                prop.line, prop.name
+            ));
+            TimeZone::floating()
+        } else {
+            zone_for_tzid(tzid, prop.line, definitions, warnings)
+        }
     } else {
         TimeZone::floating()
     };
     Ok(DecodedTime {
         wall,
         zone,
-        date_only: date_only || value_is_date,
+        date_only: value_is_date,
     })
 }
 
@@ -923,7 +1052,25 @@ fn build_observance(
 ) -> Option<Observance> {
     let get = |name: &str| props.iter().find(|p| p.name == name);
     let label = kind.ics_name();
-    let dtstart_prop = get("DTSTART")?;
+    // Singleton properties repeated in one observance are a
+    // contradictory definition: keep the first, name the rest,
+    // never silently pick (or silently drop a whole observance
+    // that lacks its DTSTART).
+    for name in ["DTSTART", "TZOFFSETFROM", "TZOFFSETTO"] {
+        let mut seen = props.iter().filter(|p| p.name == name);
+        if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
+            warnings.push(format!(
+                "line {}: {label} observance with repeated {name}; keeping the first",
+                extra.line
+            ));
+        }
+    }
+    let Some(dtstart_prop) = get("DTSTART") else {
+        warnings.push(format!(
+            "{label} observance without DTSTART; observance skipped"
+        ));
+        return None;
+    };
     let (dtstart, date_only, is_utc) = match parse_ics_datetime(&dtstart_prop.value) {
         Some(parsed) => parsed,
         None => {
@@ -934,7 +1081,13 @@ fn build_observance(
             return None;
         }
     };
-    if is_utc || date_only || dtstart_prop.param("TZID").is_some() {
+    if is_utc
+        || date_only
+        || dtstart_prop.param("TZID").is_some()
+        || dtstart_prop
+            .param("VALUE")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
+    {
         warnings.push(format!(
             "line {}: {label} DTSTART {:?} must be local date-time (no Z, no TZID, no date-only); observance skipped",
             dtstart_prop.line, dtstart_prop.value
@@ -957,7 +1110,7 @@ fn build_observance(
     let mut observance = Observance::new(kind, dtstart, offsets[0], offsets[1]);
     for p in props.iter().filter(|p| p.name == "TZNAME") {
         let name = unescape_text(p.value.trim());
-        if !name.is_empty() && !observance.names.contains(&name) {
+        if !name.is_empty() && !observance.names.contains(&name) && observance.names.len() < 16 {
             observance.names.push(name);
         }
     }
@@ -991,7 +1144,23 @@ fn build_observance(
         }
     }
     for (name, target) in [("RDATE", 0), ("EXDATE", 1)] {
+        let mut capped = false;
         for p in props.iter().filter(|p| p.name == name) {
+            // Onsets are local wall times under TZOFFSETFROM
+            // (RFC 5545 section 3.6.5). A TZID= or non-DATE-TIME
+            // VALUE= would silently re-interpret them in another
+            // zone/shape, so the whole property is refused by
+            // name instead.
+            if p.param("TZID").is_some()
+                || p.param("VALUE")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
+            {
+                warnings.push(format!(
+                    "line {}: {label} {name} with TZID or non-DATE-TIME VALUE is not a local onset list; skipped",
+                    p.line
+                ));
+                continue;
+            }
             for item in split_unescaped_commas(&p.value) {
                 let item = item.trim();
                 if item.is_empty() {
@@ -999,10 +1168,21 @@ fn build_observance(
                 }
                 match parse_ics_datetime(item) {
                     Some((wall, false, false)) => {
-                        if target == 0 {
-                            observance.rdates.push(wall);
+                        let list = if target == 0 {
+                            &mut observance.rdates
                         } else {
-                            observance.exdates.push(wall);
+                            &mut observance.exdates
+                        };
+                        if list.len() >= MAX_OBSERVANCE_ONSETS {
+                            if !capped {
+                                capped = true;
+                                warnings.push(format!(
+                                    "line {}: {label} {name} over {MAX_OBSERVANCE_ONSETS} onsets; extra onsets skipped",
+                                    p.line
+                                ));
+                            }
+                        } else {
+                            list.push(wall);
                         }
                     }
                     _ => warnings.push(format!(
@@ -1025,6 +1205,15 @@ fn build_vtimezone(
     observances: Vec<Observance>,
     warnings: &mut Vec<String>,
 ) -> Option<VTimeZone> {
+    for name in ["TZID", "LAST-MODIFIED"] {
+        let mut seen = props.iter().filter(|p| p.name == name);
+        if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
+            warnings.push(format!(
+                "line {}: VTIMEZONE with repeated {name}; keeping the first",
+                extra.line
+            ));
+        }
+    }
     let tzid = props
         .iter()
         .find(|p| p.name == "TZID")
@@ -1042,7 +1231,17 @@ fn build_vtimezone(
     }
     let mut definition = VTimeZone::new(tzid, observances);
     if let Some(p) = props.iter().find(|p| p.name == "LAST-MODIFIED") {
-        definition.last_modified = parse_ics_datetime(&p.value).map(|(dt, _, _)| dt);
+        // RFC 5545 section 3.8.7.3: LAST-MODIFIED is a UTC
+        // date-time. A floating/date-only value read as UTC on
+        // re-export would silently shift it, so it is dropped
+        // with a warning instead.
+        match parse_ics_datetime(&p.value) {
+            Some((dt, false, true)) => definition.last_modified = Some(dt),
+            _ => warnings.push(format!(
+                "line {}: VTIMEZONE LAST-MODIFIED {:?} is not a UTC date-time; dropped",
+                p.line, p.value
+            )),
+        }
     }
     for problem in definition.validate() {
         warnings.push(problem);
@@ -1065,10 +1264,35 @@ fn scan_vtimezones(
     let mut tz_props: Vec<Prop> = Vec::new();
     let mut observances: Vec<Observance> = Vec::new();
     let mut current: Option<(ObservanceKind, Vec<Prop>)> = None;
+    // A VTIMEZONE nested inside a VTIMEZONE/observance is not a
+    // definition (RFC 5545 section 3.6.5 allows only STANDARD /
+    // DAYLIGHT subcomponents); its whole subtree is ignored with
+    // a warning instead of resetting the outer definition's
+    // collected state.
+    let mut ignored_depth = 0usize;
+    let mut definitions_capped = false;
     for (line_no, text) in lines {
         let prop = parse_prop(*line_no, text)?;
         let value = prop.value.trim().to_ascii_uppercase();
+        if ignored_depth > 0 {
+            match prop.name.as_str() {
+                "BEGIN" => ignored_depth += 1,
+                "END" => ignored_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
         match (prop.name.as_str(), value.as_str()) {
+            ("BEGIN", "VTIMEZONE")
+                if stack
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "VTIMEZONE" | "STANDARD" | "DAYLIGHT")) =>
+            {
+                warnings.push(format!(
+                    "line {line_no}: nested VTIMEZONE inside a VTIMEZONE/observance; nested definition ignored"
+                ));
+                ignored_depth = 1;
+            }
             ("BEGIN", "VTIMEZONE") => {
                 stack.push("VTIMEZONE".into());
                 tz_props = Vec::new();
@@ -1117,6 +1341,14 @@ fn scan_vtimezones(
                             definition.tzid
                         ));
                         *existing = definition;
+                    } else if definitions.len() >= 512 {
+                        if !definitions_capped {
+                            definitions_capped = true;
+                            warnings.push(
+                                "document with more than 512 VTIMEZONE definitions; extra definitions ignored"
+                                    .into(),
+                            );
+                        }
                     } else {
                         definitions.push(definition);
                     }
@@ -1349,32 +1581,42 @@ pub fn parse_ics(
         ));
     }
     // Duplicate override components for one occurrence (same
-    // UID + RECURRENCE-ID, hence same internal id) would collide
-    // in the store and double-show before it: keep the highest
-    // SEQUENCE revision and say so.
+    // UID + RECURRENCE-ID — a single override and a
+    // RANGE=THISANDFUTURE tail naming the same occurrence are
+    // duplicates too, despite their distinct internal ids)
+    // would double-show: keep the highest SEQUENCE revision
+    // and say so.
     {
-        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashMap<(String, i64), usize> =
+            std::collections::HashMap::new();
         let mut keep = vec![true; events.len()];
         for (idx, event) in events.iter().enumerate() {
             if !event.is_override() {
                 continue;
             }
-            match seen.get(&event.id) {
+            let key = (
+                event.uid().to_string(),
+                event
+                    .recurrence_id
+                    .map(|rid| rid.epoch_seconds_as_utc())
+                    .unwrap_or(0),
+            );
+            match seen.get(&key) {
                 Some(&prev) => {
-                    let (drop, kept) = if event.sequence >= events[prev].sequence {
+                    let (drop, kept) = if revision_supersedes(event, &events[prev]) {
                         (prev, idx)
                     } else {
                         (idx, prev)
                     };
                     keep[drop] = false;
-                    seen.insert(event.id.clone(), kept);
+                    seen.insert(key, kept);
                     warnings.push(format!(
-                        "duplicate override {:?} for one occurrence; kept the highest SEQUENCE revision",
+                        "duplicate override {:?} for one occurrence; kept the newest SEQUENCE/DTSTAMP revision",
                         event.title
                     ));
                 }
                 None => {
-                    seen.insert(event.id.clone(), idx);
+                    seen.insert(key, idx);
                 }
             }
         }
@@ -1388,7 +1630,7 @@ pub fn parse_ics(
     // Link RECURRENCE-ID overrides to their master: exclude the
     // overridden occurrence on the series so it is not shown
     // both as the series occurrence and as the override.
-    let overrides: Vec<(String, DateTime, TimeZone, String)> = events
+    let overrides: Vec<(String, DateTime, TimeZone, String, bool)> = events
         .iter()
         .filter_map(|e| {
             e.recurrence_id.map(|rid| {
@@ -1397,11 +1639,12 @@ pub fn parse_ics(
                     rid,
                     e.recurrence_id_timezone.clone(),
                     e.title.clone(),
+                    e.recurrence_id_range_future,
                 )
             })
         })
         .collect();
-    for (uid, rid, rid_zone, title) in overrides {
+    for (uid, rid, rid_zone, title, range_future) in overrides {
         match events
             .iter_mut()
             .find(|e| e.uid() == uid && e.recurrence_id.is_none())
@@ -1409,7 +1652,12 @@ pub fn parse_ics(
             Some(master) => {
                 match absolute_trigger_wall(rid, &rid_zone, &master.timezone) {
                     Some(wall) => {
-                        if !master.exdates.contains(&wall) {
+                        // A THISANDFUTURE tail suppresses the
+                        // master from `wall` onward at store
+                        // level; a synthetic single EXDATE would
+                        // misstate it (and would survive as a
+                        // lone exclusion if the tail is removed).
+                        if !range_future && !master.exdates.contains(&wall) {
                             master.exdates.push(wall);
                             master.exdates.sort();
                         }
@@ -1440,6 +1688,36 @@ pub fn parse_ics(
     })
 }
 
+/// A mailto address we are willing to store: exactly one `@`
+/// with non-empty sides and no whitespace, controls, invisible
+/// format, or structural characters. Anything else is not an
+/// address another reader would agree on.
+fn valid_mailto_address(addr: &str) -> bool {
+    let mut parts = addr.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => {
+            !local.is_empty()
+                && !domain.is_empty()
+                && addr.chars().all(|c| {
+                    !c.is_whitespace()
+                        && !c.is_control()
+                        && !is_invisible_format(c)
+                        && !matches!(c, '<' | '>' | ':' | ';' | ',' | '"' | '(' | ')' | '[' | ']')
+                })
+        }
+        _ => false,
+    }
+}
+
+fn strip_mailto(value: &str) -> &str {
+    let value = value.trim();
+    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("mailto:") {
+        value[7..].trim()
+    } else {
+        value
+    }
+}
+
 fn build_event(
     props: &[Prop],
     alarms: &[Vec<Prop>],
@@ -1463,6 +1741,7 @@ fn build_event(
         "LOCATION",
         "STATUS",
         "SEQUENCE",
+        "DTSTAMP",
         "URL",
         "TRANSP",
         "ORGANIZER",
@@ -1490,13 +1769,33 @@ fn build_event(
     } else if let Some(dur_prop) = get("DURATION") {
         let secs = parse_ics_duration(&dur_prop.value)
             .ok_or_else(|| err(dur_prop.line, format!("bad DURATION {:?}", dur_prop.value)))?;
-        start.wall.add_seconds(secs)
+        if secs < 0 {
+            warnings.push(format!(
+                "line {}: negative DURATION {:?}; imported as zero duration",
+                dur_prop.line, dur_prop.value
+            ));
+            start.wall
+        } else {
+            start.wall.add_seconds(secs)
+        }
     } else if start.date_only {
         start.wall.add_days(1) // RFC: date DTSTART defaults to 1 day
     } else {
         start.wall // RFC: date-time DTSTART defaults to zero duration
     };
 
+    if let Some(p) = get("UID") {
+        let uid = unescape_text(&p.value);
+        if uid
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+        {
+            return Err(err(
+                p.line,
+                "VEVENT UID carries control or invisible format characters",
+            ));
+        }
+    }
     let mut event = Event::new(
         get("UID")
             .map(|p| unescape_text(&p.value))
@@ -1504,7 +1803,8 @@ fn build_event(
             .unwrap_or_else(|| format!("imported-{fallback_uid}@crabby-calendar")),
         calendar_id,
         get("SUMMARY")
-            .map(|p| unescape_text(&p.value))
+            .map(|p| sanitize_imported_text(&unescape_text(&p.value)))
+            .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "(no title)".into()),
         start.wall,
         end,
@@ -1522,8 +1822,17 @@ fn build_event(
     event.timezone = start.zone;
     event.uid = event.id.clone();
     if let Some(p) = get("RECURRENCE-ID") {
+        // RFC 5545 section 3.2.13: RANGE=THISANDFUTURE replaces
+        // the named occurrence and every later one (and the
+        // component may carry its own RRULE for the tail).
+        // THISANDPRIOR was dropped before RFC 5545 and any other
+        // value is undefined; those import as a plain
+        // single-occurrence override with a warning, never
+        // silently as a future tail.
         if let Some(range) = p.param("RANGE") {
-            if !range.eq_ignore_ascii_case("THISANDPRIOR") {
+            if range.eq_ignore_ascii_case("THISANDFUTURE") {
+                event.recurrence_id_range_future = true;
+            } else {
                 warnings.push(format!(
                     "line {}: RECURRENCE-ID;RANGE={range} is not supported; imported as a single-occurrence override, later occurrences keep the series fields",
                     p.line
@@ -1534,25 +1843,39 @@ fn build_event(
         event.recurrence_id = Some(decoded.wall);
         event.recurrence_id_timezone = decoded.zone;
         // Distinct internal id; uid stays the shared series UID.
-        event.id = format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc());
+        // A future tail gets its own suffix so it cannot collide
+        // with a single override naming the same occurrence.
+        event.id = if event.recurrence_id_range_future {
+            format!(
+                "{}#{}#future",
+                event.uid,
+                decoded.wall.epoch_seconds_as_utc()
+            )
+        } else {
+            format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc())
+        };
     }
     if let Some(p) = get("ORGANIZER") {
-        let value = p
-            .value
-            .trim()
-            .trim_start_matches("mailto:")
-            .trim_start_matches("MAILTO:");
-        event.organizer = if value.contains('@') {
+        let value = strip_mailto(&p.value);
+        event.organizer = if valid_mailto_address(value) {
             value.to_string()
+        } else if value.contains('@') {
+            warnings.push(format!(
+                "line {}: ORGANIZER address {:?} is not a valid mailto address; dropped",
+                p.line, value
+            ));
+            p.param("CN")
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_default()
         } else {
             p.param("CN")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| value.to_string())
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_else(|| sanitize_imported_text(value))
         };
     }
     for p in props.iter().filter(|p| p.name == "CATEGORIES") {
         for item in split_unescaped_commas(&p.value) {
-            let item = unescape_text(item.trim());
+            let item = sanitize_imported_text(&unescape_text(item.trim()));
             if !item.is_empty() && event.categories.len() < 256 && !event.categories.contains(&item)
             {
                 event.categories.push(item);
@@ -1560,46 +1883,99 @@ fn build_event(
         }
     }
     if let Some(p) = get("URL") {
-        event.url = p.value.trim().to_string();
+        let url = p.value.trim();
+        let scheme_ok = ["https://", "http://", "webcal://", "mailto:"]
+            .iter()
+            .any(|prefix| {
+                url.len() >= prefix.len() && url[..prefix.len()].eq_ignore_ascii_case(prefix)
+            });
+        if scheme_ok
+            && !url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || is_invisible_format(c))
+        {
+            event.url = url.to_string();
+        } else {
+            warnings.push(format!(
+                "line {}: URL {:?} is not an http/https/webcal/mailto URL without whitespace or format characters; dropped",
+                p.line, url
+            ));
+        }
     }
     if let Some(p) = get("TRANSP") {
-        event.busy = !p.value.trim().eq_ignore_ascii_case("TRANSPARENT");
+        match p.value.trim().to_ascii_uppercase().as_str() {
+            "TRANSPARENT" => event.busy = false,
+            "OPAQUE" => event.busy = true,
+            other => warnings.push(format!(
+                "line {}: unknown TRANSP {other:?}; treated as OPAQUE",
+                p.line
+            )),
+        }
     }
     if let Some(p) = get("SEQUENCE") {
-        match p.value.trim().parse::<u32>() {
-            Ok(n) => event.sequence = n,
-            Err(_) => warnings.push(format!(
+        match parse_rrule_int::<u32>(&p.value) {
+            Some(n) => event.sequence = n,
+            None => warnings.push(format!(
                 "line {}: bad SEQUENCE {:?}; treated as 0",
                 p.line, p.value
             )),
         }
     }
+    if let Some(p) = get("DTSTAMP") {
+        // RFC 5545: DTSTAMP is always a UTC date-time. A
+        // floating/TZID/date form has no agreed instant, so it
+        // is dropped with a warning rather than guessed at:
+        // revision ordering (SEQUENCE, then DTSTAMP) must
+        // never rest on an invented instant.
+        match parse_ics_datetime(&p.value) {
+            Some((dt, false, true)) if p.param("TZID").is_none() => event.dtstamp = Some(dt),
+            _ => warnings.push(format!(
+                "line {}: DTSTAMP {:?} is not a UTC date-time; ignored for revision ordering",
+                p.line, p.value
+            )),
+        }
+    }
     if let Some(p) = get("DESCRIPTION") {
-        event.description = unescape_text(&p.value);
+        event.description = sanitize_imported_text(&unescape_text(&p.value));
     }
     if let Some(p) = get("LOCATION") {
-        event.location = unescape_text(&p.value);
+        event.location = sanitize_imported_text(&unescape_text(&p.value));
     }
     if let Some(p) = get("STATUS") {
         event.status = match p.value.trim().to_ascii_uppercase().as_str() {
             "TENTATIVE" => EventStatus::Tentative,
             "CANCELLED" => EventStatus::Cancelled,
-            _ => EventStatus::Confirmed,
+            "CONFIRMED" => EventStatus::Confirmed,
+            other => {
+                warnings.push(format!(
+                    "line {}: unknown STATUS {other:?}; treated as CONFIRMED",
+                    p.line
+                ));
+                EventStatus::Confirmed
+            }
         };
     }
     for p in props.iter().filter(|p| p.name == "ATTENDEE") {
-        let addr = p
-            .value
-            .trim()
-            .trim_start_matches("mailto:")
-            .trim_start_matches("MAILTO:")
-            .to_string();
-        // Keep the address when there is one (it is what an
-        // invitation needs); fall back to the display name.
-        let who = if addr.contains('@') {
+        let addr = strip_mailto(&p.value).to_string();
+        // Keep the address when there is a valid one (it is what
+        // an invitation needs); fall back to the display name.
+        // An invalid @-carrying value is dropped with a warning,
+        // never stored as an address another reader would parse
+        // differently.
+        let who = if valid_mailto_address(&addr) {
             addr
+        } else if addr.contains('@') {
+            warnings.push(format!(
+                "line {}: ATTENDEE address {:?} is not a valid mailto address; dropped",
+                p.line, addr
+            ));
+            p.param("CN")
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_default()
         } else {
-            p.param("CN").map(|s| s.to_string()).unwrap_or(addr)
+            p.param("CN")
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_else(|| sanitize_imported_text(&addr))
         };
         if !who.is_empty() && event.attendees.len() < 5_000 && !event.attendees.contains(&who) {
             event.attendees.push(who.clone());
@@ -1626,7 +2002,7 @@ fn build_event(
     }
     if let Some(p) = get("RRULE") {
         match parse_rrule(&p.value, p.line) {
-            Ok(rule) => {
+            Ok(mut rule) => {
                 // UNTIL value type must match DTSTART (RFC 5545):
                 // a date UNTIL on a date-time series (or the
                 // reverse) is read as written, with a warning,
@@ -1642,6 +2018,19 @@ fn build_event(
                         p.line
                     ));
                 }
+                // A UTC UNTIL (the form RFC 5545 requires with a TZID
+                // DTSTART) names an instant: compare it in the
+                // series' wall time, not as a wall time itself.
+                let until_is_utc = p.value.split(';').any(|part| {
+                    let part = part.trim().to_ascii_uppercase();
+                    part.strip_prefix("UNTIL=")
+                        .is_some_and(|v| v.ends_with('Z'))
+                });
+                if until_is_utc && !start.date_only {
+                    if let Some(wall) = rule.until.and_then(|u| event.timezone.utc_to_wall(u)) {
+                        rule.until = Some(wall);
+                    }
+                }
                 event.recurrence = Some(rule);
             }
             Err(e) => warnings.push(format!(
@@ -1655,17 +2044,65 @@ fn build_event(
             for item in p.value.split(',') {
                 let item = item.trim();
                 if item.is_empty() {
+                    warnings.push(format!("line {}: empty {name} value; skipped", p.line));
                     continue;
                 }
-                // RDATE can carry PERIOD values (start/end); take start.
-                let item = item.split('/').next().unwrap_or(item);
+                // RDATE can carry PERIOD values (start/end or
+                // start/duration); validate the whole period
+                // instead of silently taking the start.
+                let item = match item.split_once('/') {
+                    Some((period_start, period_rest)) => {
+                        let start_ok = parse_ics_datetime(period_start).is_some();
+                        let rest_ok = if period_rest.starts_with(['P', '-', '+']) {
+                            parse_ics_duration(period_rest).is_some_and(|secs| secs > 0)
+                        } else {
+                            match (
+                                parse_ics_datetime(period_start),
+                                parse_ics_datetime(period_rest),
+                            ) {
+                                (Some((start_dt, _, _)), Some((end_dt, _, _))) => end_dt > start_dt,
+                                _ => false,
+                            }
+                        };
+                        if name != "RDATE" || !start_ok || !rest_ok {
+                            warnings.push(format!(
+                                "line {}: malformed {name} period {item:?}; skipped",
+                                p.line
+                            ));
+                            continue;
+                        }
+                        period_start
+                    }
+                    None => item,
+                };
                 let single = Prop {
                     line: p.line,
                     name: p.name.clone(),
-                    params: p.params.clone(),
+                    params: p
+                        .params
+                        .iter()
+                        .filter(|(k, v)| !(k == "VALUE" && v.eq_ignore_ascii_case("PERIOD")))
+                        .cloned()
+                        .collect(),
                     value: item.to_string(),
                 };
-                let decoded = decode_time_prop(&single, definitions, warnings)?;
+                let mut decoded = decode_time_prop(&single, definitions, warnings)?;
+                // A zoned EXDATE/RDATE names an instant;
+                // occurrences are wall times in the DTSTART
+                // zone, so convert into that frame (UTC form
+                // and foreign TZID alike: EXDATE;TZID=Europe/
+                // London:14:00 must exclude the 09:00 New York
+                // occurrence it names). Floating values are
+                // already in the series frame. When the frames
+                // cannot be related the value is kept as
+                // written and simply will not match.
+                if !start.date_only && decoded.zone.kind != TzKind::Floating {
+                    if let Some(wall) =
+                        absolute_trigger_wall(decoded.wall, &decoded.zone, &event.timezone)
+                    {
+                        decoded.wall = wall;
+                    }
+                }
                 if target == 0 {
                     event.exdates.push(decoded.wall);
                 } else {
@@ -1684,11 +2121,24 @@ fn build_event(
         }
     }
     for alarm in alarms {
-        let action = alarm
-            .iter()
-            .find(|p| p.name == "ACTION")
-            .map(|p| ReminderAction::from_ics_name(&p.value))
-            .unwrap_or(ReminderAction::Display);
+        let action = match alarm.iter().find(|p| p.name == "ACTION") {
+            Some(p)
+                if matches!(
+                    p.value.trim().to_ascii_uppercase().as_str(),
+                    "DISPLAY" | "EMAIL" | "AUDIO"
+                ) =>
+            {
+                ReminderAction::from_ics_name(&p.value)
+            }
+            Some(p) => {
+                warnings.push(format!(
+                    "line {}: unknown VALARM ACTION {:?}; reminder skipped",
+                    p.line, p.value
+                ));
+                continue;
+            }
+            None => ReminderAction::Display,
+        };
         if let Some(trigger) = alarm.iter().find(|p| p.name == "TRIGGER") {
             if let Some(trigger) = parse_trigger(trigger, &event, definitions, warnings) {
                 // REPEAT/DURATION only mean anything on an alarm
@@ -1836,10 +2286,18 @@ fn parse_trigger(
             // TRIGGER:-PT15M = 15 min before start. A trigger
             // relative to END is converted to start-relative
             // using this event's duration.
-            let related_end = trigger
-                .param("RELATED")
-                .map(|v| v.eq_ignore_ascii_case("END"))
-                .unwrap_or(false);
+            let related_end = match trigger.param("RELATED") {
+                None => false,
+                Some(v) if v.eq_ignore_ascii_case("START") => false,
+                Some(v) if v.eq_ignore_ascii_case("END") => true,
+                Some(v) => {
+                    warnings.push(format!(
+                        "line {}: unknown TRIGGER RELATED={v:?}; reminder skipped",
+                        trigger.line
+                    ));
+                    return None;
+                }
+            };
             let minutes_before = if related_end {
                 // Fire time = end + secs = start + duration + secs,
                 // so minutes_before = -(duration + secs) / 60.
@@ -2119,6 +2577,26 @@ pub fn parse_vtimezone(text: &str) -> Result<VTimeZone, IcsError> {
     Ok(definitions.remove(0))
 }
 
+/// RFC 5546 revision ordering: SEQUENCE first, DTSTAMP (when
+/// both revisions carry one) second. True when `incoming`
+/// supersedes or equals `existing`; an equal-SEQUENCE copy
+/// stamped earlier is an older revision, not an update.
+pub fn revision_supersedes(incoming: &Event, existing: &Event) -> bool {
+    if incoming.sequence != existing.sequence {
+        return incoming.sequence > existing.sequence;
+    }
+    match (incoming.dtstamp, existing.dtstamp) {
+        (Some(a), Some(b)) => a >= b,
+        _ => true,
+    }
+}
+
+/// True when `incoming` is strictly older than `existing`
+/// under [`revision_supersedes`] ordering.
+pub fn revision_is_stale(incoming: &Event, existing: &Event) -> bool {
+    !revision_supersedes(incoming, existing)
+}
+
 /// Outcome of merging an ICS import into an existing store.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MergeReport {
@@ -2189,7 +2667,7 @@ pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport
                     "duplicate event {:?} in one import; kept the highest SEQUENCE revision",
                     event.title
                 ));
-                if event.sequence >= planned[idx].sequence {
+                if revision_supersedes(&event, &planned[idx]) {
                     planned[idx] = event;
                 }
             }
@@ -2289,10 +2767,16 @@ fn write_ics_method(
             format!("DTSTAMP:{}", format_ics_datetime(dtstamp_utc, true)),
         );
         if let Some(rid) = event.recurrence_id {
-            // RECURRENCE-ID in its own preserved zone form.
+            // RECURRENCE-ID in its own preserved zone form,
+            // with RANGE=THISANDFUTURE for a future tail.
             let mut probe = event.clone();
             probe.timezone = event.recurrence_id_timezone.clone();
-            push_prop(&mut out, time_prop("RECURRENCE-ID", rid, &probe));
+            let name = if event.recurrence_id_range_future {
+                "RECURRENCE-ID;RANGE=THISANDFUTURE"
+            } else {
+                "RECURRENCE-ID"
+            };
+            push_prop(&mut out, time_prop(name, rid, &probe));
         }
         push_prop(&mut out, time_prop("DTSTART", event.start, event));
         push_prop(&mut out, time_prop("DTEND", event.end, event));
@@ -2375,7 +2859,10 @@ fn write_ics_method(
             push_prop(&mut out, format!("SEQUENCE:{}", event.sequence));
         }
         if let Some(rule) = &event.recurrence {
-            push_prop(&mut out, format!("RRULE:{}", format_rrule(rule)));
+            push_prop(
+                &mut out,
+                format!("RRULE:{}", format_rrule_for_event(rule, event)),
+            );
         }
         // Sorted, deduplicated EXDATE/RDATE on export regardless
         // of stored order, so re-export is stable.
@@ -2905,6 +3392,165 @@ END:VCALENDAR\r\n";
         assert_eq!(imp.events[0].title, "A very long title folded");
         assert_eq!(escape_text("a;b,c\\d\ne"), "a\\;b\\,c\\\\d\\ne");
         assert_eq!(unescape_text("a\\;b\\,c\\\\d\\ne"), "a;b,c\\d\ne");
+    }
+
+    fn ics_physical_line_lengths(wire: &str, case: &str) -> Vec<usize> {
+        wire.as_bytes()
+            .split_inclusive(|&byte| byte == b'\n')
+            .enumerate()
+            .map(|(index, bytes)| {
+                let line_no = index + 1;
+                let line = bytes
+                    .strip_suffix(b"\r\n")
+                    .unwrap_or_else(|| panic!("{case}: physical line {line_no} must end in CRLF"));
+                assert!(
+                    !line.contains(&b'\r') && std::str::from_utf8(line).is_ok(),
+                    "{case}: physical line {line_no} must be valid UTF-8 without embedded CR"
+                );
+                assert!(
+                    line.len() <= 75,
+                    "{case}: physical line {line_no} is {} octets including any continuation space",
+                    line.len()
+                );
+                line.len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ics_folding_octet_boundary_corpus() {
+        // RFC 5545 §3.1 counts bytes excluding CRLF and including the fold's space.
+        let ascii: [(usize, &[usize]); 5] = [
+            (74, &[74]),
+            (75, &[75]),
+            (76, &[75, 2]),
+            (149, &[75, 75]),
+            (150, &[75, 75, 2]),
+        ];
+        let ascii = ascii.into_iter().map(|(octets, lengths)| {
+            let prefix = "SUMMARY:";
+            let line = format!("{prefix}{}", "a".repeat(octets - prefix.len()));
+            (line, lengths)
+        });
+        let other: [(String, &[usize]); 5] = [
+            (format!("SUMMARY:{}🦀!", "a".repeat(66)), &[74, 6]),
+            (format!("SUMMARY:{}会!", "a".repeat(65)), &[73, 5]),
+            (format!("DESCRIPTION:{}🦀!", "a".repeat(135)), &[75, 73, 6]),
+            ("SUMMARY:".into(), &[8]),
+            ("DESCRIPTION:".into(), &[12]),
+        ];
+        for (logical, expected_lengths) in ascii.chain(other) {
+            let mut wire = String::new();
+            fold_line(&logical, &mut wire);
+            assert_eq!(
+                ics_physical_line_lengths(&wire, &logical),
+                expected_lengths,
+                "physical line lengths for {logical:?}"
+            );
+            assert_eq!(
+                unfold(&wire),
+                Ok(vec![(1, logical)]),
+                "unfolded physical lines {wire:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ics_folded_text_properties_keep_escaped_values() {
+        let summary_prefix = "s".repeat(66);
+        let description_prefix = "d".repeat(62);
+        let title = format!("{summary_prefix}, room; A\n会議");
+        let description = format!("{description_prefix}\n🦀, bring notes; please");
+        let cal = Calendar::new("c", "Calendar", "#000000");
+        let start = DateTime::at(d(2026, 12, 16), 9, 0);
+        let end = DateTime::at(d(2026, 12, 16), 10, 0);
+        let mut event = Event::new("folded-text", "c", &title, start, end);
+        event.description.clone_from(&description);
+
+        let wire = write_ics(&cal, &[event], start);
+        ics_physical_line_lengths(&wire, "exported calendar");
+        // The backslash is octet 75 in each property. Its escape must survive the fold.
+        assert!(
+            wire.contains(&format!(
+                "SUMMARY:{summary_prefix}\\\r\n , room\\; A\\n会議\r\n"
+            )),
+            "exported SUMMARY: {wire:?}"
+        );
+        assert!(
+            wire.contains(&format!(
+                "DESCRIPTION:{description_prefix}\\\r\n n🦀\\, bring notes\\; please\r\n"
+            )),
+            "exported DESCRIPTION: {wire:?}"
+        );
+
+        let imported = parse_ics(&wire, "c", "Calendar", "#000000").unwrap();
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        assert_eq!(imported.events.len(), 1);
+        assert_eq!(imported.events[0].title, title, "SUMMARY round trip");
+        assert_eq!(
+            imported.events[0].description, description,
+            "DESCRIPTION round trip"
+        );
+    }
+
+    #[test]
+    fn ics_unfolds_crlf_space_and_tab_from_other_clients() {
+        // The DESCRIPTION is from Python icalendar 7.3.3's Calendar.to_ical().
+        // SUMMARY is a separate fixture for HTAB and whitespace after the marker.
+        let wire = concat!(
+            "SUMMARY:Plan\r\n ning\r\n\t 会議\r\n",
+            "DESCRIPTION:Review meeting notes\\, room changes\\; bring the updated schedu\r\n",
+            " le.\\n会議の準備 🦀\r\n",
+        );
+        let summary = "SUMMARY:Planning 会議";
+        let description = r"DESCRIPTION:Review meeting notes\, room changes\; bring the updated schedule.\n会議の準備 🦀";
+        let unfolded = unfold(wire).expect("CRLF with space or tab must unfold");
+        assert_eq!(
+            unfolded,
+            [(1, summary.to_owned()), (4, description.to_owned())],
+            "only the first space or tab on each continuation is removed"
+        );
+
+        let mut refolded = String::new();
+        for (_, line) in &unfolded {
+            fold_line(line, &mut refolded);
+        }
+        ics_physical_line_lengths(&refolded, "refolded client input");
+        assert_eq!(
+            unfold(&refolded),
+            Ok(vec![(1, summary.to_owned()), (2, description.to_owned())]),
+            "refolding preserves both logical properties"
+        );
+    }
+
+    #[test]
+    fn ics_unfold_handles_nonstandard_line_endings_and_orphan_continuations() {
+        // LF-only input is a supported import extension. A plain LF still ends a property.
+        let wire = "SUMMARY:Plan\n\tning\nDESCRIPTION:Notes\n";
+        assert_eq!(
+            unfold(wire),
+            Ok(vec![
+                (1, "SUMMARY:Planning".into()),
+                (3, "DESCRIPTION:Notes".into())
+            ]),
+            "bare LF compatibility"
+        );
+
+        for (prefix, expected_line) in [("", 1), ("\r\n", 2), ("\n", 2)] {
+            for marker in [' ', '\t'] {
+                let wire = format!("{prefix}{marker}会議\r\n");
+                // Include a marker with no payload and every subsequent UTF-8 truncation.
+                for end in (prefix.len() + 1..=wire.len()).filter(|&i| wire.is_char_boundary(i)) {
+                    let truncated = &wire[..end];
+                    let error = unfold(truncated).expect_err("orphan continuation must fail");
+                    assert_eq!(error.line, expected_line, "input {truncated:?}");
+                    assert_eq!(
+                        error.message, "continuation line with no preceding property",
+                        "input {truncated:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// One event (09:00-10:00 in whatever frame `dtstart` declares,
@@ -3822,7 +4468,7 @@ TRANSP:TRANSPARENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     }
 
     #[test]
-    fn duplicate_override_keeps_highest_sequence_and_range_warns() {
+    fn duplicate_override_keeps_highest_sequence() {
         let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
 BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261214T093000Z\r\nDTEND:20261214T100000Z\r\n\
 SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nCATEGORIES:Work\\, Ops,Team\r\nEND:VEVENT\r\n\
@@ -3836,12 +4482,11 @@ END:VCALENDAR\r\n";
         let over = imp.events.iter().find(|e| e.is_override()).unwrap();
         assert_eq!(over.title, "New revision");
         assert!(
-            imp.warnings
-                .iter()
-                .any(|w| w.contains("RANGE=THISANDFUTURE")),
-            "{:?}",
+            !imp.warnings.iter().any(|w| w.contains("RANGE=")),
+            "THISANDFUTURE is supported now: {:?}",
             imp.warnings
         );
+        assert!(!over.recurrence_id_range_future);
         assert!(
             imp.warnings
                 .iter()
@@ -3989,5 +4634,1543 @@ END:VCALENDAR\r\n";
             parse_rrule("FREQ=SECONDLY;BYSECOND=0,30", 0).unwrap().freq,
             crate::model::Frequency::Secondly
         );
+    }
+
+    #[test]
+    fn proof83_hostile_params_status_uri_and_identity() {
+        let doc = |extra: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261215T090000Z\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        // Duplicate / empty / stray-quote parameters are ambiguous, not first-wins.
+        assert!(parse_ics(
+            &doc("DTEND;TZID=UTC;TZID=Europe/Paris:20261215T100000\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        assert!(parse_ics(&doc("DTEND;TZID=:20261215T100000\r\n"), "c", "C", "#000").is_err());
+        assert!(parse_ics(
+            &doc("ATTENDEE;CN=a\"b:mailto:a@example.com\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        // Unknown STATUS/TRANSP and non-canonical SEQUENCE warn, never silently coerce.
+        let imp = parse_ics(
+            &doc("STATUS:BOGUS\r\nTRANSP:BOGUS\r\nSEQUENCE:+3\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert_eq!(imp.events[0].sequence, 0);
+        for needle in ["STATUS", "TRANSP", "SEQUENCE"] {
+            assert!(
+                imp.warnings.iter().any(|w| w.contains(needle)),
+                "{needle}: {:?}",
+                imp.warnings
+            );
+        }
+        // Hostile URI / organizer / attendee values are not kept raw.
+        let imp = parse_ics(
+            &doc("URL:javascript:alert(1)\r\nORGANIZER:mailto:a b@example.com\r\nATTENDEE:mailto:x\u{202e}y@example.com\r\n"),
+            "c", "C", "#000",
+        ).unwrap();
+        assert!(imp.events[0].url.is_empty(), "{:?}", imp.events[0].url);
+        assert!(
+            !imp.events[0].organizer.contains([' ', '\u{202e}']),
+            "{:?}",
+            imp.events[0].organizer
+        );
+        assert!(
+            imp.events[0]
+                .attendees
+                .iter()
+                .all(|a| !a.contains('\u{202e}')),
+            "{:?}",
+            imp.events[0].attendees
+        );
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("URL")),
+            "{:?}",
+            imp.warnings
+        );
+        // Display-spoof format chars never survive title/UID/export text.
+        let imp = parse_ics(
+            &doc("SUMMARY:Pay\u{202e}fdp.exe\u{2066}\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert_eq!(imp.events[0].title, "Payfdp.exe");
+        assert_eq!(escape_text("a\u{202e}b\u{fe0f}c\u{e0100}d"), "abcd");
+        let bad_uid = doc("").replace("UID:u1", "UID:u\u{202e}1");
+        assert!(parse_ics(&bad_uid, "c", "C", "#000").is_err());
+        // Negative event DURATION warns and never ends before it starts.
+        let imp = parse_ics(&doc("DURATION:-PT15M\r\n"), "c", "C", "#000").unwrap();
+        assert_eq!(imp.events[0].end, imp.events[0].start);
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("DURATION")),
+            "{:?}",
+            imp.warnings
+        );
+        // Malformed RDATE period / empty EXDATE item warn instead of guessing.
+        let imp = parse_ics(
+            &doc("RDATE:20261216T090000Z/20261216T080000Z\r\nEXDATE:20261217T090000Z,\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert!(
+            imp.events[0].rdates.is_empty(),
+            "{:?}",
+            imp.events[0].rdates
+        );
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("RDATE")),
+            "{:?}",
+            imp.warnings
+        );
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("EXDATE")),
+            "{:?}",
+            imp.warnings
+        );
+        // Non-RFC duration sign / RRULE signed numerics refused.
+        assert_eq!(parse_ics_duration("+P1D"), None);
+        assert!(parse_rrule("FREQ=DAILY;INTERVAL=+2", 0).is_err());
+        assert!(parse_rrule("FREQ=DAILY;BYMONTH=+1", 0).is_err());
+        assert!(parse_rrule("FREQ=DAILY;COUNT=+3", 0).is_err());
+
+        // VALUE/TZID coherence: mismatched or contradictory params error, not guess.
+        assert!(parse_ics(
+            &doc("DTEND;VALUE=DATE:20261215T100000Z\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        assert!(parse_ics(&doc("DTEND;VALUE=DATE-TIME:20261215\r\n"), "c", "C", "#000").is_err());
+        assert!(parse_ics(
+            &doc("DTEND;VALUE=BOGUS:20261215T100000Z\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        assert!(parse_ics(
+            &doc("DTEND;TZID=UTC:20261215T100000Z\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        let imp = parse_ics(
+            &doc("BEGIN:VALARM\r\nACTION:BOGUS\r\nTRIGGER;RELATED=BOGUS:-PT15M\r\nEND:VALARM\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert!(
+            imp.events[0].reminders.is_empty(),
+            "{:?}",
+            imp.events[0].reminders
+        );
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("RELATED") || w.contains("ACTION")),
+            "{:?}",
+            imp.warnings
+        );
+    }
+
+    #[test]
+    fn proof101_ics_canonical_extended_format_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{fffc}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+        ] {
+            assert!(is_invisible_format(c), "U+{:04X}", c as u32);
+            assert_eq!(sanitize_imported_text(&format!("a{c}b")), "ab");
+        }
+    }
+    // ---- #763: RRULE expansion edge cases vs references ----
+    //
+    // Every expected list below was produced by python-dateutil (the
+    // `rrule_ref.py` script described in the PR for #763), not typed by
+    // hand; each case names its dateutil call, and the RFC 5545 section
+    // 3.8.5.3 examples also cite the RFC text they match. All DTSTARTs
+    // conform to their rule, because crabby (per RFC 5545) always counts
+    // DTSTART as the first instance while dateutil only does so when it
+    // matches the rule. DST cases resolve UTC with Python
+    // `zoneinfo` and fold=0, which is the RFC 5545 section 3.3.5 policy
+    // (gap: offset before the transition; overlap: first occurrence).
+
+    struct Case {
+        name: &'static str,
+        dtstart: &'static str,
+        rrule: &'static str,
+        extra: &'static str,
+        from: (i32, u32, u32),
+        to: (i32, u32, u32),
+        wall: &'static [&'static str],
+        utc: &'static [&'static str],
+    }
+
+    fn run_reference_cases(cases: &[Case]) {
+        for c in cases {
+            let doc = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{}\n{}\nDURATION:PT1H\nSUMMARY:X\n\
+                 RRULE:{}\n{}END:VEVENT\nEND:VCALENDAR\n",
+                c.name, c.dtstart, c.rrule, c.extra
+            );
+            let imp = parse_ics(&doc, "c", "X", "#000000").unwrap();
+            assert!(imp.warnings.is_empty(), "{}: {:?}", c.name, imp.warnings);
+            let event = &imp.events[0];
+            let occ = event.occurrences_between(
+                DateTime::midnight(d(c.from.0, c.from.1, c.from.2)),
+                DateTime::midnight(d(c.to.0, c.to.1, c.to.2)),
+            );
+            let wall: Vec<String> = occ.iter().map(|o| o.start.iso()).collect();
+            assert_eq!(wall, c.wall, "{}", c.name);
+            if !c.utc.is_empty() {
+                let utc: Vec<String> = occ
+                    .iter()
+                    .map(|o| event.occurrence_start_utc(o).unwrap().iso())
+                    .collect();
+                assert_eq!(utc, c.utc, "{} (UTC)", c.name);
+            }
+        }
+    }
+
+    // generated by rrule_ref.py: python-dateutil 4.0.0, Python 3.14.0
+    const REF_BYWEEKNO: &[Case] = &[
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=4;BYWEEKNO=1;BYDAY=MO", dtstart=datetime(2024, 12, 30, 9, 0))); between(datetime(2024, 1, 1), datetime(2030, 1, 1), inc=True)
+        Case {
+            name: "byweekno_1_monday_starts_in_previous_year",
+            dtstart: "DTSTART:20241230T090000",
+            rrule: "FREQ=YEARLY;COUNT=4;BYWEEKNO=1;BYDAY=MO",
+            extra: "",
+            from: (2024, 1, 1),
+            to: (2030, 1, 1),
+            wall: &[
+                "2024-12-30 09:00",
+                "2025-12-29 09:00",
+                "2027-01-04 09:00",
+                "2028-01-03 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=3;BYWEEKNO=53;BYDAY=TH", dtstart=datetime(2015, 12, 31, 9, 0))); between(datetime(2015, 1, 1), datetime(2040, 1, 1), inc=True)
+        Case {
+            name: "byweekno_53_only_in_long_years",
+            dtstart: "DTSTART:20151231T090000",
+            rrule: "FREQ=YEARLY;COUNT=3;BYWEEKNO=53;BYDAY=TH",
+            extra: "",
+            from: (2015, 1, 1),
+            to: (2040, 1, 1),
+            wall: &["2015-12-31 09:00", "2020-12-31 09:00", "2026-12-31 09:00"],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=4;BYWEEKNO=-1;BYDAY=SU", dtstart=datetime(2027, 1, 3, 9, 0))); between(datetime(2026, 1, 1), datetime(2031, 1, 1), inc=True)
+        Case {
+            name: "byweekno_minus_1_sunday",
+            dtstart: "DTSTART:20270103T090000",
+            rrule: "FREQ=YEARLY;COUNT=4;BYWEEKNO=-1;BYDAY=SU",
+            extra: "",
+            from: (2026, 1, 1),
+            to: (2031, 1, 1),
+            wall: &[
+                "2027-01-03 09:00",
+                "2028-01-02 09:00",
+                "2028-12-31 09:00",
+                "2029-12-30 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=4;WKST=SU;BYWEEKNO=1;BYDAY=SU", dtstart=datetime(2023, 1, 1, 9, 0))); between(datetime(2023, 1, 1), datetime(2028, 1, 1), inc=True)
+        Case {
+            name: "byweekno_1_wkst_su_sunday",
+            dtstart: "DTSTART:20230101T090000",
+            rrule: "FREQ=YEARLY;COUNT=4;WKST=SU;BYWEEKNO=1;BYDAY=SU",
+            extra: "",
+            from: (2023, 1, 1),
+            to: (2028, 1, 1),
+            wall: &[
+                "2023-01-01 09:00",
+                "2023-12-31 09:00",
+                "2024-12-29 09:00",
+                "2026-01-04 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=4;WKST=MO;BYWEEKNO=1;BYDAY=SU", dtstart=datetime(2023, 1, 8, 9, 0))); between(datetime(2023, 1, 1), datetime(2028, 1, 1), inc=True)
+        Case {
+            name: "byweekno_1_wkst_mo_sunday",
+            dtstart: "DTSTART:20230108T090000",
+            rrule: "FREQ=YEARLY;COUNT=4;WKST=MO;BYWEEKNO=1;BYDAY=SU",
+            extra: "",
+            from: (2023, 1, 1),
+            to: (2028, 1, 1),
+            wall: &[
+                "2023-01-08 09:00",
+                "2024-01-07 09:00",
+                "2025-01-05 09:00",
+                "2026-01-04 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=4;BYWEEKNO=20;BYSETPOS=1,-1", dtstart=datetime(2026, 5, 11, 9, 0))); between(datetime(2026, 1, 1), datetime(2029, 1, 1), inc=True)
+        Case {
+            name: "byweekno_20_whole_week_setpos_first_last",
+            dtstart: "DTSTART:20260511T090000",
+            rrule: "FREQ=YEARLY;COUNT=4;BYWEEKNO=20;BYSETPOS=1,-1",
+            extra: "",
+            from: (2026, 1, 1),
+            to: (2029, 1, 1),
+            wall: &[
+                "2026-05-11 09:00",
+                "2026-05-17 09:00",
+                "2027-05-17 09:00",
+                "2027-05-23 09:00",
+            ],
+            utc: &[],
+        },
+    ];
+
+    const REF_BYYEARDAY: &[Case] = &[
+        // RFC 5545 section 3.8.5.3, 'Every third year on the 1st, 100th, and 200th day for 10 occurrences'; checked against dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;INTERVAL=3;COUNT=10;BYYEARDAY=1,100,200", dtstart=datetime(1997, 1, 1, 9, 0))); between(datetime(1997, 1, 1), datetime(2010, 1, 1), inc=True)
+        Case {
+            name: "byyearday_rfc_every_third_year",
+            dtstart: "DTSTART:19970101T090000",
+            rrule: "FREQ=YEARLY;INTERVAL=3;COUNT=10;BYYEARDAY=1,100,200",
+            extra: "",
+            from: (1997, 1, 1),
+            to: (2010, 1, 1),
+            wall: &[
+                "1997-01-01 09:00",
+                "1997-04-10 09:00",
+                "1997-07-19 09:00",
+                "2000-01-01 09:00",
+                "2000-04-09 09:00",
+                "2000-07-18 09:00",
+                "2003-01-01 09:00",
+                "2003-04-10 09:00",
+                "2003-07-19 09:00",
+                "2006-01-01 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=3;BYYEARDAY=366", dtstart=datetime(2024, 12, 31, 9, 0))); between(datetime(2024, 1, 1), datetime(2040, 1, 1), inc=True)
+        Case {
+            name: "byyearday_366_leap_years_only",
+            dtstart: "DTSTART:20241231T090000",
+            rrule: "FREQ=YEARLY;COUNT=3;BYYEARDAY=366",
+            extra: "",
+            from: (2024, 1, 1),
+            to: (2040, 1, 1),
+            wall: &["2024-12-31 09:00", "2028-12-31 09:00", "2032-12-31 09:00"],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=3;BYYEARDAY=-366", dtstart=datetime(2024, 1, 1, 9, 0))); between(datetime(2024, 1, 1), datetime(2040, 1, 1), inc=True)
+        Case {
+            name: "byyearday_minus_366_leap_years_only",
+            dtstart: "DTSTART:20240101T090000",
+            rrule: "FREQ=YEARLY;COUNT=3;BYYEARDAY=-366",
+            extra: "",
+            from: (2024, 1, 1),
+            to: (2040, 1, 1),
+            wall: &["2024-01-01 09:00", "2028-01-01 09:00", "2032-01-01 09:00"],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=4;BYYEARDAY=60", dtstart=datetime(2023, 3, 1, 9, 0))); between(datetime(2023, 1, 1), datetime(2030, 1, 1), inc=True)
+        Case {
+            name: "byyearday_60_feb29_or_mar1",
+            dtstart: "DTSTART:20230301T090000",
+            rrule: "FREQ=YEARLY;COUNT=4;BYYEARDAY=60",
+            extra: "",
+            from: (2023, 1, 1),
+            to: (2030, 1, 1),
+            wall: &[
+                "2023-03-01 09:00",
+                "2024-02-29 09:00",
+                "2025-03-01 09:00",
+                "2026-03-01 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=3;BYYEARDAY=1,100,200;BYMONTH=4", dtstart=datetime(2023, 4, 10, 9, 0))); between(datetime(2023, 1, 1), datetime(2030, 1, 1), inc=True)
+        Case {
+            name: "byyearday_limited_by_bymonth",
+            dtstart: "DTSTART:20230410T090000",
+            rrule: "FREQ=YEARLY;COUNT=3;BYYEARDAY=1,100,200;BYMONTH=4",
+            extra: "",
+            from: (2023, 1, 1),
+            to: (2030, 1, 1),
+            wall: &["2023-04-10 09:00", "2024-04-09 09:00", "2025-04-10 09:00"],
+            utc: &[],
+        },
+    ];
+
+    const REF_BYSETPOS: &[Case] = &[
+        // RFC 5545 section 3.8.5.3, 'The third instance into the month of one of Tuesday, Wednesday, or Thursday, for the next 3 months'; checked against dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=MONTHLY;COUNT=3;BYDAY=TU,WE,TH;BYSETPOS=3", dtstart=datetime(1997, 9, 4, 9, 0))); between(datetime(1997, 1, 1), datetime(1998, 1, 1), inc=True)
+        Case {
+            name: "bysetpos_rfc_third_tu_we_th",
+            dtstart: "DTSTART:19970904T090000",
+            rrule: "FREQ=MONTHLY;COUNT=3;BYDAY=TU,WE,TH;BYSETPOS=3",
+            extra: "",
+            from: (1997, 1, 1),
+            to: (1998, 1, 1),
+            wall: &["1997-09-04 09:00", "1997-10-07 09:00", "1997-11-06 09:00"],
+            utc: &[],
+        },
+        // RFC 5545 section 3.8.5.3, 'The second-to-last weekday of the month' (first 7 shown in the RFC); checked against dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-2", dtstart=datetime(1997, 9, 29, 9, 0))); between(datetime(1997, 9, 1), datetime(1998, 4, 1), inc=True)
+        Case {
+            name: "bysetpos_rfc_second_to_last_weekday",
+            dtstart: "DTSTART:19970929T090000",
+            rrule: "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-2",
+            extra: "",
+            from: (1997, 9, 1),
+            to: (1998, 4, 1),
+            wall: &[
+                "1997-09-29 09:00",
+                "1997-10-30 09:00",
+                "1997-11-27 09:00",
+                "1997-12-30 09:00",
+                "1998-01-29 09:00",
+                "1998-02-26 09:00",
+                "1998-03-30 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=4;BYMONTH=3;BYDAY=SU;BYSETPOS=-1", dtstart=datetime(2026, 3, 29, 9, 0))); between(datetime(2026, 1, 1), datetime(2031, 1, 1), inc=True)
+        Case {
+            name: "bysetpos_last_sunday_of_march",
+            dtstart: "DTSTART:20260329T090000",
+            rrule: "FREQ=YEARLY;COUNT=4;BYMONTH=3;BYDAY=SU;BYSETPOS=-1",
+            extra: "",
+            from: (2026, 1, 1),
+            to: (2031, 1, 1),
+            wall: &[
+                "2026-03-29 09:00",
+                "2027-03-28 09:00",
+                "2028-03-26 09:00",
+                "2029-03-25 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=MONTHLY;COUNT=6;BYMONTHDAY=28,29,30,31;BYSETPOS=-1", dtstart=datetime(2024, 1, 31, 9, 0))); between(datetime(2024, 1, 1), datetime(2025, 1, 1), inc=True)
+        Case {
+            name: "bysetpos_last_existing_monthday",
+            dtstart: "DTSTART:20240131T090000",
+            rrule: "FREQ=MONTHLY;COUNT=6;BYMONTHDAY=28,29,30,31;BYSETPOS=-1",
+            extra: "",
+            from: (2024, 1, 1),
+            to: (2025, 1, 1),
+            wall: &[
+                "2024-01-31 09:00",
+                "2024-02-29 09:00",
+                "2024-03-31 09:00",
+                "2024-04-30 09:00",
+                "2024-05-31 09:00",
+                "2024-06-30 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;COUNT=4;WKST=MO;BYDAY=MO,SU;BYSETPOS=1", dtstart=datetime(2026, 1, 5, 9, 0))); between(datetime(2026, 1, 1), datetime(2026, 3, 1), inc=True)
+        Case {
+            name: "bysetpos_weekly_first_of_mo_su_wkst_mo",
+            dtstart: "DTSTART:20260105T090000",
+            rrule: "FREQ=WEEKLY;COUNT=4;WKST=MO;BYDAY=MO,SU;BYSETPOS=1",
+            extra: "",
+            from: (2026, 1, 1),
+            to: (2026, 3, 1),
+            wall: &[
+                "2026-01-05 09:00",
+                "2026-01-12 09:00",
+                "2026-01-19 09:00",
+                "2026-01-26 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;COUNT=4;WKST=SU;BYDAY=MO,SU;BYSETPOS=1", dtstart=datetime(2026, 1, 4, 9, 0))); between(datetime(2026, 1, 1), datetime(2026, 3, 1), inc=True)
+        Case {
+            name: "bysetpos_weekly_first_of_mo_su_wkst_su",
+            dtstart: "DTSTART:20260104T090000",
+            rrule: "FREQ=WEEKLY;COUNT=4;WKST=SU;BYDAY=MO,SU;BYSETPOS=1",
+            extra: "",
+            from: (2026, 1, 1),
+            to: (2026, 3, 1),
+            wall: &[
+                "2026-01-04 09:00",
+                "2026-01-11 09:00",
+                "2026-01-18 09:00",
+                "2026-01-25 09:00",
+            ],
+            utc: &[],
+        },
+    ];
+
+    const REF_WKST: &[Case] = &[
+        // RFC 5545 section 3.8.5.3, 'An example where the days generated makes a difference because of WKST' (WKST=MO); checked against dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO", dtstart=datetime(1997, 8, 5, 9, 0))); between(datetime(1997, 8, 1), datetime(1997, 10, 1), inc=True)
+        Case {
+            name: "wkst_rfc_mo",
+            dtstart: "DTSTART:19970805T090000",
+            rrule: "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO",
+            extra: "",
+            from: (1997, 8, 1),
+            to: (1997, 10, 1),
+            wall: &[
+                "1997-08-05 09:00",
+                "1997-08-10 09:00",
+                "1997-08-19 09:00",
+                "1997-08-24 09:00",
+            ],
+            utc: &[],
+        },
+        // RFC 5545 section 3.8.5.3, same example 'changing only WKST from MO to SU'; checked against dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU", dtstart=datetime(1997, 8, 5, 9, 0))); between(datetime(1997, 8, 1), datetime(1997, 10, 1), inc=True)
+        Case {
+            name: "wkst_rfc_su",
+            dtstart: "DTSTART:19970805T090000",
+            rrule: "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU",
+            extra: "",
+            from: (1997, 8, 1),
+            to: (1997, 10, 1),
+            wall: &[
+                "1997-08-05 09:00",
+                "1997-08-17 09:00",
+                "1997-08-19 09:00",
+                "1997-08-31 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;INTERVAL=2;COUNT=6;WKST=SA;BYDAY=FR,SA", dtstart=datetime(2026, 1, 2, 9, 0))); between(datetime(2026, 1, 1), datetime(2026, 4, 1), inc=True)
+        Case {
+            name: "wkst_sa_biweekly_fr_sa",
+            dtstart: "DTSTART:20260102T090000",
+            rrule: "FREQ=WEEKLY;INTERVAL=2;COUNT=6;WKST=SA;BYDAY=FR,SA",
+            extra: "",
+            from: (2026, 1, 1),
+            to: (2026, 4, 1),
+            wall: &[
+                "2026-01-02 09:00",
+                "2026-01-10 09:00",
+                "2026-01-16 09:00",
+                "2026-01-24 09:00",
+                "2026-01-30 09:00",
+                "2026-02-07 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;INTERVAL=2;COUNT=6;WKST=TH;BYDAY=WE,TH", dtstart=datetime(2026, 1, 7, 9, 0))); between(datetime(2026, 1, 1), datetime(2026, 4, 1), inc=True)
+        Case {
+            name: "wkst_th_biweekly_we_th",
+            dtstart: "DTSTART:20260107T090000",
+            rrule: "FREQ=WEEKLY;INTERVAL=2;COUNT=6;WKST=TH;BYDAY=WE,TH",
+            extra: "",
+            from: (2026, 1, 1),
+            to: (2026, 4, 1),
+            wall: &[
+                "2026-01-07 09:00",
+                "2026-01-15 09:00",
+                "2026-01-21 09:00",
+                "2026-01-29 09:00",
+                "2026-02-04 09:00",
+                "2026-02-12 09:00",
+            ],
+            utc: &[],
+        },
+    ];
+
+    const REF_LEAP_FEB29: &[Case] = &[
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=3", dtstart=datetime(2024, 2, 29, 9, 0))); between(datetime(2024, 1, 1), datetime(2040, 1, 1), inc=True)
+        Case {
+            name: "leap_yearly_feb29_skips_common_years",
+            dtstart: "DTSTART:20240229T090000",
+            rrule: "FREQ=YEARLY;COUNT=3",
+            extra: "",
+            from: (2024, 1, 1),
+            to: (2040, 1, 1),
+            wall: &["2024-02-29 09:00", "2028-02-29 09:00", "2032-02-29 09:00"],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;INTERVAL=4;COUNT=2", dtstart=datetime(2096, 2, 29, 9, 0))); between(datetime(2096, 1, 1), datetime(2110, 1, 1), inc=True)
+        Case {
+            name: "leap_yearly_interval4_skips_2100",
+            dtstart: "DTSTART:20960229T090000",
+            rrule: "FREQ=YEARLY;INTERVAL=4;COUNT=2",
+            extra: "",
+            from: (2096, 1, 1),
+            to: (2110, 1, 1),
+            wall: &["2096-02-29 09:00", "2104-02-29 09:00"],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=5;BYMONTH=2;BYMONTHDAY=-1", dtstart=datetime(2024, 2, 29, 9, 0))); between(datetime(2024, 1, 1), datetime(2030, 1, 1), inc=True)
+        Case {
+            name: "leap_last_day_of_february",
+            dtstart: "DTSTART:20240229T090000",
+            rrule: "FREQ=YEARLY;COUNT=5;BYMONTH=2;BYMONTHDAY=-1",
+            extra: "",
+            from: (2024, 1, 1),
+            to: (2030, 1, 1),
+            wall: &[
+                "2024-02-29 09:00",
+                "2025-02-28 09:00",
+                "2026-02-28 09:00",
+                "2027-02-28 09:00",
+                "2028-02-29 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=MONTHLY;BYMONTHDAY=29", dtstart=datetime(2023, 1, 29, 9, 0))); between(datetime(2023, 1, 1), datetime(2024, 4, 1), inc=True)
+        Case {
+            name: "leap_monthly_29th_skips_short_february",
+            dtstart: "DTSTART:20230129T090000",
+            rrule: "FREQ=MONTHLY;BYMONTHDAY=29",
+            extra: "",
+            from: (2023, 1, 1),
+            to: (2024, 4, 1),
+            wall: &[
+                "2023-01-29 09:00",
+                "2023-03-29 09:00",
+                "2023-04-29 09:00",
+                "2023-05-29 09:00",
+                "2023-06-29 09:00",
+                "2023-07-29 09:00",
+                "2023-08-29 09:00",
+                "2023-09-29 09:00",
+                "2023-10-29 09:00",
+                "2023-11-29 09:00",
+                "2023-12-29 09:00",
+                "2024-01-29 09:00",
+                "2024-02-29 09:00",
+                "2024-03-29 09:00",
+            ],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=DAILY;UNTIL=20240229T090000", dtstart=datetime(2024, 2, 25, 9, 0))); between(datetime(2024, 2, 1), datetime(2024, 4, 1), inc=True)
+        Case {
+            name: "leap_until_date_on_feb29",
+            dtstart: "DTSTART:20240225T090000",
+            rrule: "FREQ=DAILY;UNTIL=20240229T090000",
+            extra: "",
+            from: (2024, 2, 1),
+            to: (2024, 4, 1),
+            wall: &[
+                "2024-02-25 09:00",
+                "2024-02-26 09:00",
+                "2024-02-27 09:00",
+                "2024-02-28 09:00",
+                "2024-02-29 09:00",
+            ],
+            utc: &[],
+        },
+    ];
+
+    const REF_EXDATE_FIRST: &[Case] = &[
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;COUNT=4", dtstart=datetime(2026, 1, 5, 9, 0))); exdate(datetime(2026, 1, 5, 9, 0)); between(datetime(2026, 1, 1), datetime(2026, 3, 1), inc=True)
+        Case {
+            name: "exdate_removes_dtstart_count_still_counts_it",
+            dtstart: "DTSTART:20260105T090000",
+            rrule: "FREQ=WEEKLY;COUNT=4",
+            extra: "EXDATE:20260105T090000\n",
+            from: (2026, 1, 1),
+            to: (2026, 3, 1),
+            wall: &["2026-01-12 09:00", "2026-01-19 09:00", "2026-01-26 09:00"],
+            utc: &[],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=YEARLY;COUNT=3;BYWEEKNO=20;BYDAY=MO", dtstart=datetime(1997, 5, 12, 9, 0))); exdate(datetime(1997, 5, 12, 9, 0)); between(datetime(1997, 1, 1), datetime(2001, 1, 1), inc=True)
+        Case {
+            name: "exdate_removes_first_of_byweekno_series",
+            dtstart: "DTSTART:19970512T090000",
+            rrule: "FREQ=YEARLY;COUNT=3;BYWEEKNO=20;BYDAY=MO",
+            extra: "EXDATE:19970512T090000\n",
+            from: (1997, 1, 1),
+            to: (2001, 1, 1),
+            wall: &["1998-05-11 09:00", "1999-05-17 09:00"],
+            utc: &[],
+        },
+    ];
+
+    const REF_DST_ADJACENT: &[Case] = &[
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=DAILY;COUNT=3", dtstart=datetime(2026, 3, 7, 2, 30))); between(datetime(2026, 3, 1), datetime(2026, 3, 15), inc=True); UTC via zoneinfo.ZoneInfo('America/New_York'), fold=0
+        Case {
+            name: "dst_ny_daily_into_spring_gap",
+            dtstart: "DTSTART;TZID=America/New_York:20260307T023000",
+            rrule: "FREQ=DAILY;COUNT=3",
+            extra: "",
+            from: (2026, 3, 1),
+            to: (2026, 3, 15),
+            wall: &["2026-03-07 02:30", "2026-03-08 02:30", "2026-03-09 02:30"],
+            utc: &["2026-03-07 07:30", "2026-03-08 07:30", "2026-03-09 06:30"],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=DAILY;COUNT=3", dtstart=datetime(2026, 10, 31, 1, 30))); between(datetime(2026, 10, 25), datetime(2026, 11, 8), inc=True); UTC via zoneinfo.ZoneInfo('America/New_York'), fold=0
+        Case {
+            name: "dst_ny_daily_into_fall_overlap",
+            dtstart: "DTSTART;TZID=America/New_York:20261031T013000",
+            rrule: "FREQ=DAILY;COUNT=3",
+            extra: "",
+            from: (2026, 10, 25),
+            to: (2026, 11, 8),
+            wall: &["2026-10-31 01:30", "2026-11-01 01:30", "2026-11-02 01:30"],
+            utc: &["2026-10-31 05:30", "2026-11-01 05:30", "2026-11-02 06:30"],
+        },
+        // dateutil:
+        // rruleset(); rrule(rrulestr("FREQ=WEEKLY;COUNT=3", dtstart=datetime(2026, 3, 22, 9, 0))); between(datetime(2026, 3, 1), datetime(2026, 4, 30), inc=True); UTC via zoneinfo.ZoneInfo('Europe/Berlin'), fold=0
+        Case {
+            name: "dst_berlin_weekly_last_sunday_march",
+            dtstart: "DTSTART;TZID=Europe/Berlin:20260322T090000",
+            rrule: "FREQ=WEEKLY;COUNT=3",
+            extra: "",
+            from: (2026, 3, 1),
+            to: (2026, 4, 30),
+            wall: &["2026-03-22 09:00", "2026-03-29 09:00", "2026-04-05 09:00"],
+            utc: &["2026-03-22 08:00", "2026-03-29 07:00", "2026-04-05 07:00"],
+        },
+    ];
+
+    #[test]
+    fn rrule_reference_byweekno() {
+        run_reference_cases(REF_BYWEEKNO);
+    }
+
+    #[test]
+    fn rrule_reference_byyearday() {
+        run_reference_cases(REF_BYYEARDAY);
+    }
+
+    #[test]
+    fn rrule_reference_bysetpos() {
+        run_reference_cases(REF_BYSETPOS);
+    }
+
+    #[test]
+    fn rrule_reference_wkst() {
+        run_reference_cases(REF_WKST);
+    }
+
+    #[test]
+    fn rrule_reference_leap_feb29() {
+        run_reference_cases(REF_LEAP_FEB29);
+    }
+
+    #[test]
+    fn rrule_reference_exdate_first_instance() {
+        run_reference_cases(REF_EXDATE_FIRST);
+    }
+
+    #[test]
+    fn rrule_reference_dst_adjacent() {
+        run_reference_cases(REF_DST_ADJACENT);
+    }
+
+    #[test]
+    fn rrule_reference_count_and_until_together() {
+        // RFC 5545 section 3.3.10: COUNT and UNTIL "MUST NOT occur in
+        // the same 'recur'". Crabby refuses the rule and keeps the event
+        // as a single instance with a warning. dateutil is lenient here:
+        // rrulestr("FREQ=DAILY;COUNT=10;UNTIL=20260105T090000",
+        // dtstart=datetime(2026, 1, 1, 9)) yields Jan 1..5 with a
+        // DeprecationWarning; that is not adopted. Known gap: the series
+        // is dropped rather than bounded by the earlier limit.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:both\nDTSTART:20260101T090000\n\
+                   DURATION:PT1H\nSUMMARY:X\nRRULE:FREQ=DAILY;COUNT=10;UNTIL=20260105T090000\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.events[0].recurrence.is_none());
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("COUNT and UNTIL") && w.contains("without recurrence")),
+            "{:?}",
+            imp.warnings
+        );
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 1, 1)),
+                DateTime::midnight(d(2026, 2, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(occ, vec!["2026-01-01 09:00"]);
+    }
+
+    #[test]
+    fn rrule_reference_case_count() {
+        let total = [
+            REF_BYWEEKNO,
+            REF_BYYEARDAY,
+            REF_BYSETPOS,
+            REF_WKST,
+            REF_LEAP_FEB29,
+            REF_EXDATE_FIRST,
+            REF_DST_ADJACENT,
+        ]
+        .iter()
+        .map(|cases| cases.len())
+        .sum::<usize>();
+        assert!(total >= 20, "{total}");
+    }
+
+    #[test]
+    fn rrule_reference_utc_until_on_tzid_series() {
+        // RFC 5545 section 3.3.10: with a TZID DTSTART, UNTIL MUST be
+        // given in UTC. dateutil, DTSTART = datetime(2026, 12, 7, 9,
+        // tzinfo=ZoneInfo("America/New_York")):
+        // rrulestr("FREQ=DAILY;UNTIL=20261210T130000Z", dtstart=DTSTART)
+        // -> Dec 7, 8, 9 (Dec 10 09:00 EST is 14:00Z, after UNTIL).
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:utc-until\n\
+                   DTSTART;TZID=America/New_York:20261207T090000\nDURATION:PT1H\nSUMMARY:X\n\
+                   RRULE:FREQ=DAILY;UNTIL=20261210T130000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 12, 1)),
+                DateTime::midnight(d(2027, 1, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec!["2026-12-07 09:00", "2026-12-08 09:00", "2026-12-09 09:00"]
+        );
+    }
+
+    #[test]
+    fn rrule_reference_utc_exdate_on_tzid_series() {
+        // RFC 5545 section 3.8.5.1: an EXDATE in UTC names an instant.
+        // dateutil, DTSTART = datetime(2026, 12, 7, 9,
+        // tzinfo=ZoneInfo("America/New_York")):
+        // rruleset(); rrule(rrulestr("FREQ=DAILY;COUNT=4", dtstart=DTSTART));
+        // exdate(datetime(2026, 12, 7, 14, tzinfo=timezone.utc))
+        // -> Dec 8, 9, 10: the UTC EXDATE removes the first instance.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:utc-exdate\n\
+                   DTSTART;TZID=America/New_York:20261207T090000\nDURATION:PT1H\nSUMMARY:X\n\
+                   RRULE:FREQ=DAILY;COUNT=4\nEXDATE:20261207T140000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 12, 1)),
+                DateTime::midnight(d(2027, 1, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec!["2026-12-08 09:00", "2026-12-09 09:00", "2026-12-10 09:00"]
+        );
+    }
+
+    #[test]
+    fn rrule_reference_utc_rdate_on_tzid_series() {
+        // RFC 5545 section 3.8.5.2: an RDATE in UTC names an instant.
+        // dateutil, DTSTART = datetime(2026, 12, 7, 9,
+        // tzinfo=ZoneInfo("America/New_York")):
+        // rruleset(); rrule(rrulestr("FREQ=DAILY;COUNT=2", dtstart=DTSTART));
+        // rdate(datetime(2026, 12, 20, 14, tzinfo=timezone.utc))
+        // -> Dec 7, 8, 20 at 09:00 New York wall time.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:utc-rdate\n\
+                   DTSTART;TZID=America/New_York:20261207T090000\nDURATION:PT1H\nSUMMARY:X\n\
+                   RRULE:FREQ=DAILY;COUNT=2\nRDATE:20261220T140000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        let occ: Vec<String> = imp.events[0]
+            .occurrences_between(
+                DateTime::midnight(d(2026, 12, 1)),
+                DateTime::midnight(d(2027, 1, 1)),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            occ,
+            vec!["2026-12-07 09:00", "2026-12-08 09:00", "2026-12-20 09:00"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_invisible_format(c), "{c:?}");
+            assert_eq!(sanitize_imported_text(&format!("a{c}b")), "ab");
+        }
+    }
+    #[test]
+    fn dtstamp_parsed_only_as_utc_and_orders_revisions() {
+        let doc = |dtstamp: &str, seq: u32| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                 DTSTAMP:{dtstamp}\r\nDTSTART:20261221T140000Z\r\nDTEND:20261221T150000Z\r\n\
+                 SUMMARY:S\r\nSEQUENCE:{seq}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let import = parse_ics(&doc("20261220T120000Z", 2), "c", "C", "#000000").unwrap();
+        assert!(import.events[0].dtstamp.is_some());
+        // Floating DTSTAMP: no agreed instant, dropped + warned.
+        let import = parse_ics(&doc("20261220T120000", 2), "c", "C", "#000000").unwrap();
+        assert!(import.events[0].dtstamp.is_none());
+        assert!(
+            import.warnings.iter().any(|w| w.contains("DTSTAMP")),
+            "{:?}",
+            import.warnings
+        );
+        // Ordering: SEQUENCE first, DTSTAMP second.
+        let older = parse_ics(&doc("20261220T120000Z", 2), "c", "C", "#000000").unwrap();
+        let newer = parse_ics(&doc("20261220T180000Z", 2), "c", "C", "#000000").unwrap();
+        assert!(revision_is_stale(&older.events[0], &newer.events[0]));
+        assert!(!revision_is_stale(&newer.events[0], &older.events[0]));
+        let higher_seq = parse_ics(&doc("20261219T120000Z", 3), "c", "C", "#000000").unwrap();
+        assert!(!revision_is_stale(&higher_seq.events[0], &newer.events[0]));
+    }
+
+    #[test]
+    fn exdate_in_foreign_zone_excludes_the_named_occurrence() {
+        // Weekly 09:00 New York; EXDATE names the Dec 28
+        // occurrence as 14:00 London (same instant, EST week).
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u2\r\n\
+            DTSTART;TZID=America/New_York:20261221T090000\r\n\
+            DTEND;TZID=America/New_York:20261221T100000\r\n\
+            RRULE:FREQ=WEEKLY;COUNT=3\r\n\
+            EXDATE;TZID=Europe/London:20261228T140000\r\n\
+            SUMMARY:S\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let import = parse_ics(text, "c", "C", "#000000").unwrap();
+        let e = &import.events[0];
+        let starts: Vec<String> = e
+            .occurrences_between(
+                DateTime::at(Date::new(2026, 12, 1).unwrap(), 0, 0),
+                DateTime::at(Date::new(2027, 2, 1).unwrap(), 0, 0),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(starts, vec!["2026-12-21 09:00", "2027-01-04 09:00"]);
+    }
+
+    #[test]
+    fn until_exported_in_dtstart_frame() {
+        // Zoned series: UNTIL must export as a UTC instant,
+        // not a floating wall time other readers miscompare.
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u3\r\n\
+            DTSTART;TZID=America/New_York:20260302T090000\r\n\
+            DTEND;TZID=America/New_York:20260302T100000\r\n\
+            RRULE:FREQ=WEEKLY;UNTIL=20260316T130000Z\r\n\
+            SUMMARY:S\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let import = parse_ics(text, "c", "C", "#000000").unwrap();
+        let out = write_ics(
+            &import.calendar,
+            &import.events,
+            DateTime::at(Date::new(2026, 3, 1).unwrap(), 12, 0),
+        );
+        assert!(out.contains("UNTIL=20260316T130000Z"), "{out}");
+        // Round-trip keeps the same last occurrence (Mar 16
+        // 09:00 EDT = 13:00Z, inclusive).
+        let back = parse_ics(&out, "c", "C", "#000000").unwrap();
+        let starts: Vec<String> = back.events[0]
+            .occurrences_between(
+                DateTime::at(Date::new(2026, 3, 1).unwrap(), 0, 0),
+                DateTime::at(Date::new(2026, 5, 1).unwrap(), 0, 0),
+            )
+            .iter()
+            .map(|o| o.start.iso())
+            .collect();
+        assert_eq!(
+            starts,
+            vec!["2026-03-02 09:00", "2026-03-09 09:00", "2026-03-16 09:00"]
+        );
+        // All-day series: UNTIL exports as a date.
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u4\r\n\
+            DTSTART;VALUE=DATE:20261221\r\nDTEND;VALUE=DATE:20261222\r\n\
+            RRULE:FREQ=DAILY;UNTIL=20261225\r\n\
+            SUMMARY:S\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let import = parse_ics(text, "c", "C", "#000000").unwrap();
+        let out = write_ics(
+            &import.calendar,
+            &import.events,
+            DateTime::at(Date::new(2026, 12, 1).unwrap(), 12, 0),
+        );
+        assert!(out.contains("UNTIL=20261225"), "{out}");
+        assert!(!out.contains("UNTIL=20261225T"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod range_future_ics_tests {
+    use super::*;
+    use crate::model::CalendarStore;
+
+    fn store_titles(imp: &IcsImport) -> Vec<String> {
+        let mut store = CalendarStore::new();
+        store.calendars.push(imp.calendar.clone());
+        store.events = imp.events.clone();
+        store
+            .occurrences_between(
+                DateTime::midnight(Date::new(2026, 12, 1).unwrap()),
+                DateTime::midnight(Date::new(2027, 2, 1).unwrap()),
+            )
+            .iter()
+            .map(|o| format!("{} {}", o.start.iso(), o.title))
+            .collect()
+    }
+
+    const FUTURE_DOC: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261207T090000Z\r\nDTEND:20261207T100000Z\r\n\
+SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20261221T090000Z\r\n\
+DTSTART:20261221T110000Z\r\nDTEND:20261221T120000Z\r\nSUMMARY:Standup (new time)\r\n\
+RRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn thisandfuture_tail_replaces_master_tail_and_round_trips() {
+        let imp = parse_ics(FUTURE_DOC, "work", "Work", "#1E3A5F").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let tail = imp.events.iter().find(|e| e.is_override()).unwrap();
+        assert!(tail.recurrence_id_range_future);
+        assert!(tail.recurrence.is_some(), "tail keeps its own RRULE");
+        let master = imp.events.iter().find(|e| !e.is_override()).unwrap();
+        assert!(
+            master.exdates.is_empty(),
+            "no synthetic single EXDATE for a future tail"
+        );
+        assert_eq!(
+            store_titles(&imp),
+            vec![
+                "2026-12-07 09:00 Standup",
+                "2026-12-14 09:00 Standup",
+                "2026-12-21 11:00 Standup (new time)",
+                "2026-12-28 11:00 Standup (new time)",
+            ]
+        );
+        let out = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(Date::new(2026, 12, 1).unwrap(), 12, 0),
+        );
+        assert!(
+            out.contains("RECURRENCE-ID;RANGE=THISANDFUTURE:20261221T090000Z"),
+            "{out}"
+        );
+        let back = parse_ics(&out, "work", "Work", "#1E3A5F").unwrap();
+        assert_eq!(store_titles(&back), store_titles(&imp));
+    }
+
+    #[test]
+    fn thisandprior_and_unknown_range_warn_as_single_override() {
+        for range in ["THISANDPRIOR", "SOMEDAY"] {
+            let doc = FUTURE_DOC.replace("THISANDFUTURE", range);
+            let imp = parse_ics(&doc, "work", "Work", "#1E3A5F").unwrap();
+            assert!(
+                imp.warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("RANGE={range}"))),
+                "{range}: {:?}",
+                imp.warnings
+            );
+            let over = imp.events.iter().find(|e| e.is_override()).unwrap();
+            assert!(!over.recurrence_id_range_future, "{range}");
+        }
+    }
+
+    #[test]
+    fn all_day_thisandfuture() {
+        let doc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+BEGIN:VEVENT\r\nUID:a1\r\nDTSTART;VALUE=DATE:20261207\r\nDTEND;VALUE=DATE:20261208\r\n\
+SUMMARY:Market day\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:a1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=DATE:20261221\r\n\
+DTSTART;VALUE=DATE:20261222\r\nDTEND;VALUE=DATE:20261223\r\nSUMMARY:Market day (Tue)\r\n\
+RRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "work", "Work", "#1E3A5F").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(
+            store_titles(&imp),
+            vec![
+                "2026-12-07 00:00 Market day",
+                "2026-12-14 00:00 Market day",
+                "2026-12-22 00:00 Market day (Tue)",
+                "2026-12-29 00:00 Market day (Tue)",
+            ]
+        );
+        let out = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(Date::new(2026, 12, 1).unwrap(), 12, 0),
+        );
+        assert!(out.contains("RANGE=THISANDFUTURE"), "{out}");
+        assert!(out.contains("VALUE=DATE:20261221"), "{out}");
+    }
+
+    #[test]
+    fn invalid_dates_are_rejected_not_clamped() {
+        // Feb 30 does not exist in any year; Feb 29 not in 2026.
+        for dtstart in ["20260230T090000", "20260229T090000", "20260431T090000"] {
+            let doc = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:{dtstart}\r\n\
+                 DTEND:20260501T100000\r\nSUMMARY:X\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            assert!(
+                parse_ics(&doc, "work", "Work", "#1E3A5F").is_err(),
+                "{dtstart} must not clamp to a real date"
+            );
+        }
+        let ok = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:20240229T090000\r\n\
+                  DTEND:20240229T100000\r\nSUMMARY:X\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(parse_ics(ok, "work", "Work", "#1E3A5F").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod hostile_reference_tests {
+    //! Reference-checked hostile recurrence/timezone cases.
+    //! Expected values generated with python-dateutil 2.8.2
+    //! (`rruleset`/`rrulestr`, `between(..., inc=True)`) and
+    //! `zoneinfo` fold=0 (the RFC 5545 gap/overlap defaults:
+    //! gap read under the pre-transition offset, overlap takes
+    //! the earlier instant), 2026-12-21. DTSTART always matches
+    //! its rule in these cases; a DTSTART that does not match
+    //! is undefined by RFC 5545 section 3.3.10 and Crabby
+    //! counts it as the first instance (dateutil drops it).
+    use super::*;
+
+    fn expand(dtstart: &str, rrule: &str, extra: &str, to_year: i32) -> (Vec<String>, Vec<String>) {
+        let doc = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:h\n{dtstart}\nDURATION:PT1H\nSUMMARY:X\n\
+             RRULE:{rrule}\n{extra}END:VEVENT\nEND:VCALENDAR\n"
+        );
+        let imp = parse_ics(&doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let event = &imp.events[0];
+        let occ = event.occurrences_between(
+            DateTime::midnight(Date::new(2023, 1, 1).unwrap()),
+            DateTime::midnight(Date::new(to_year, 1, 1).unwrap()),
+        );
+        (
+            occ.iter().map(|o| o.start.iso()).collect(),
+            occ.iter()
+                .filter_map(|o| event.occurrence_start_utc(o))
+                .map(|u| u.iso())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn leap_and_invalid_day_rules_skip_never_clamp() {
+        // Feb 29 yearly: only leap years occur (never Feb 28/Mar 1).
+        assert_eq!(
+            expand(
+                "DTSTART:20240229T090000",
+                "FREQ=YEARLY;COUNT=3;BYMONTH=2;BYMONTHDAY=29",
+                "",
+                2035
+            )
+            .0,
+            vec!["2024-02-29 09:00", "2028-02-29 09:00", "2032-02-29 09:00"]
+        );
+        // Monthly on the 31st skips short months.
+        assert_eq!(
+            expand("DTSTART:20260131T090000", "FREQ=MONTHLY;COUNT=6", "", 2028).0,
+            vec![
+                "2026-01-31 09:00",
+                "2026-03-31 09:00",
+                "2026-05-31 09:00",
+                "2026-07-31 09:00",
+                "2026-08-31 09:00",
+                "2026-10-31 09:00",
+            ]
+        );
+        // BYYEARDAY=366 / -366 exist only in leap years.
+        assert_eq!(
+            expand(
+                "DTSTART:20241231T090000",
+                "FREQ=YEARLY;COUNT=3;BYYEARDAY=366",
+                "",
+                2035
+            )
+            .0,
+            vec!["2024-12-31 09:00", "2028-12-31 09:00", "2032-12-31 09:00"]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20240101T090000",
+                "FREQ=YEARLY;COUNT=3;BYYEARDAY=-366",
+                "",
+                2035
+            )
+            .0,
+            vec!["2024-01-01 09:00", "2028-01-01 09:00", "2032-01-01 09:00"]
+        );
+        // 5th Monday exists only in some months; 53rd Monday of
+        // the year only in some years.
+        assert_eq!(
+            expand(
+                "DTSTART:20260330T090000",
+                "FREQ=MONTHLY;COUNT=4;BYDAY=5MO",
+                "",
+                2028
+            )
+            .0,
+            vec![
+                "2026-03-30 09:00",
+                "2026-06-29 09:00",
+                "2026-08-31 09:00",
+                "2026-11-30 09:00",
+            ]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20241230T090000",
+                "FREQ=YEARLY;COUNT=3;BYDAY=53MO",
+                "",
+                2040
+            )
+            .0,
+            vec!["2024-12-30 09:00", "2029-12-31 09:00", "2035-12-31 09:00"]
+        );
+    }
+
+    #[test]
+    fn yearly_byday_bymonthday_expand_over_whole_year() {
+        // Without BYMONTH, YEARLY BYDAY/BYMONTHDAY expand over
+        // the year (RFC 5545 table), and ordinal BYDAY is the
+        // nth weekday of the year — not of DTSTART's month.
+        assert_eq!(
+            expand(
+                "DTSTART:20260105T090000",
+                "FREQ=YEARLY;COUNT=6;BYDAY=MO",
+                "",
+                2028
+            )
+            .0,
+            vec![
+                "2026-01-05 09:00",
+                "2026-01-12 09:00",
+                "2026-01-19 09:00",
+                "2026-01-26 09:00",
+                "2026-02-02 09:00",
+                "2026-02-09 09:00",
+            ]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260115T090000",
+                "FREQ=YEARLY;COUNT=6;BYMONTHDAY=15",
+                "",
+                2028
+            )
+            .0,
+            vec![
+                "2026-01-15 09:00",
+                "2026-02-15 09:00",
+                "2026-03-15 09:00",
+                "2026-04-15 09:00",
+                "2026-05-15 09:00",
+                "2026-06-15 09:00",
+            ]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260518T090000",
+                "FREQ=YEARLY;COUNT=3;BYDAY=20MO",
+                "",
+                2030
+            )
+            .0,
+            vec!["2026-05-18 09:00", "2027-05-17 09:00", "2028-05-15 09:00"]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20261227T090000",
+                "FREQ=YEARLY;COUNT=2;BYDAY=-1SU",
+                "",
+                2030
+            )
+            .0,
+            vec!["2026-12-27 09:00", "2027-12-26 09:00"]
+        );
+        // BYDAY + BYMONTHDAY intersect over the year
+        // (Friday the 13ths).
+        assert_eq!(
+            expand(
+                "DTSTART:20260213T090000",
+                "FREQ=YEARLY;COUNT=4;BYDAY=FR;BYMONTHDAY=13",
+                "",
+                2030
+            )
+            .0,
+            vec![
+                "2026-02-13 09:00",
+                "2026-03-13 09:00",
+                "2026-11-13 09:00",
+                "2027-08-13 09:00",
+            ]
+        );
+        // With BYMONTH, ordinal BYDAY is nth-of-month again.
+        assert_eq!(
+            expand(
+                "DTSTART:20260609T090000",
+                "FREQ=YEARLY;COUNT=2;BYMONTH=6;BYDAY=2TU",
+                "",
+                2030
+            )
+            .0,
+            vec!["2026-06-09 09:00", "2027-06-08 09:00"]
+        );
+    }
+
+    #[test]
+    fn bysetpos_past_short_periods_selects_nothing_there() {
+        // 23rd weekday: only months with 23 weekdays contribute.
+        assert_eq!(
+            expand(
+                "DTSTART:20260731T090000",
+                "FREQ=MONTHLY;COUNT=3;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=23",
+                "",
+                2028
+            )
+            .0,
+            vec!["2026-07-31 09:00", "2026-12-31 09:00", "2027-03-31 09:00"]
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260701T090000",
+                "FREQ=MONTHLY;COUNT=3;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-23",
+                "",
+                2028
+            )
+            .0,
+            vec!["2026-07-01 09:00", "2026-12-01 09:00", "2027-03-01 09:00"]
+        );
+    }
+
+    #[test]
+    fn count_exdate_rdate_interplay() {
+        // COUNT counts generated instances (EXDATE does not
+        // extend the series); RDATE adds without consuming
+        // COUNT; an RDATE duplicating a generated start shows
+        // once.
+        assert_eq!(
+            expand(
+                "DTSTART:20260101T090000",
+                "FREQ=DAILY;COUNT=3",
+                "EXDATE:20260102T090000\nRDATE:20260110T090000\nRDATE:20260103T090000\n",
+                2027
+            )
+            .0,
+            vec!["2026-01-01 09:00", "2026-01-03 09:00", "2026-01-10 09:00"]
+        );
+        // UNTIL is inclusive to the second.
+        assert_eq!(
+            expand(
+                "DTSTART:20260101T090000",
+                "FREQ=DAILY;UNTIL=20260103T090000",
+                "",
+                2027
+            )
+            .0
+            .len(),
+            3
+        );
+        assert_eq!(
+            expand(
+                "DTSTART:20260101T090000",
+                "FREQ=DAILY;UNTIL=20260103T085959",
+                "",
+                2027
+            )
+            .0
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn dst_gap_overlap_half_and_quarter_hour_zones() {
+        // Lord Howe: 30-minute DST. Gap 02:00-02:30 on Oct 4,
+        // overlap 01:00-01:30 on Apr 5 (2026).
+        let (wall, utc) = expand(
+            "DTSTART;TZID=Australia/Lord_Howe:20261003T021500",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            wall,
+            vec!["2026-10-03 02:15", "2026-10-04 02:15", "2026-10-05 02:15"]
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-10-02 15:45", "2026-10-03 15:45", "2026-10-04 15:15"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=Australia/Lord_Howe:20260404T011500",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-04-03 14:15", "2026-04-04 14:15", "2026-04-05 14:45"]
+        );
+        // Chatham: +12:45/+13:45. Gap Sep 27 02:45-03:45,
+        // overlap Apr 5 02:45-03:45.
+        let (_, utc) = expand(
+            "DTSTART;TZID=Pacific/Chatham:20260926T030000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-09-25 14:15", "2026-09-26 14:15", "2026-09-27 13:15"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=Pacific/Chatham:20260404T030000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-04-03 13:15", "2026-04-04 13:15", "2026-04-05 14:15"]
+        );
+        // Southern-hemisphere spring-forward (Sydney, Auckland)
+        // and a half-hour standard offset (St John's).
+        let (_, utc) = expand(
+            "DTSTART;TZID=Australia/Sydney:20261003T023000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-10-02 16:30", "2026-10-03 16:30", "2026-10-04 15:30"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=Pacific/Auckland:20260926T023000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-09-25 14:30", "2026-09-26 14:30", "2026-09-27 13:30"]
+        );
+        let (_, utc) = expand(
+            "DTSTART;TZID=America/St_Johns:20260307T023000",
+            "FREQ=DAILY;COUNT=3",
+            "",
+            2027,
+        );
+        assert_eq!(
+            utc,
+            vec!["2026-03-07 06:00", "2026-03-08 06:00", "2026-03-09 05:00"]
+        );
+    }
+
+    #[test]
+    fn all_day_until_and_exdate_boundaries() {
+        // All-day series: UNTIL as a DATE includes that whole
+        // day; EXDATE as a DATE removes that day; the end is
+        // exclusive midnight, so occurrences never bleed into
+        // the next day.
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ad\r\n\
+                   DTSTART;VALUE=DATE:20261221\r\nDTEND;VALUE=DATE:20261222\r\n\
+                   SUMMARY:Holiday\r\nRRULE:FREQ=DAILY;UNTIL=20261225\r\n\
+                   EXDATE;VALUE=DATE:20261223\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let occ = imp.events[0].occurrences_between(
+            DateTime::midnight(Date::new(2026, 12, 1).unwrap()),
+            DateTime::midnight(Date::new(2027, 1, 15).unwrap()),
+        );
+        let starts: Vec<String> = occ.iter().map(|o| o.start.iso()).collect();
+        assert_eq!(
+            starts,
+            vec![
+                "2026-12-21 00:00",
+                "2026-12-22 00:00",
+                "2026-12-24 00:00",
+                "2026-12-25 00:00",
+            ]
+        );
+        assert!(occ
+            .iter()
+            .all(|o| o.all_day && o.end == o.start.add_days(1)));
+        // A range ending exactly at an occurrence start
+        // excludes it; a range starting exactly at its end
+        // excludes it too (half-open overlap).
+        let e = &imp.events[0];
+        assert!(e
+            .occurrences_between(
+                DateTime::midnight(Date::new(2026, 12, 20).unwrap()),
+                DateTime::midnight(Date::new(2026, 12, 21).unwrap()),
+            )
+            .is_empty());
+        assert!(e
+            .occurrences_between(
+                DateTime::midnight(Date::new(2026, 12, 22).unwrap()),
+                DateTime::midnight(Date::new(2026, 12, 23).unwrap()),
+            )
+            .iter()
+            .all(|o| o.start.date.day == 22));
     }
 }

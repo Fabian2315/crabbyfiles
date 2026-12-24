@@ -64,11 +64,45 @@ pub struct ResolvedProfile {
 }
 
 impl ResolvedProfile {
+    /// Display form for status/a11y surfaces. Fields are
+    /// public, so a forged profile must not echo raw
+    /// controls/spoof-format or unbounded text, and argv
+    /// boundaries are quoted so the display cannot
+    /// misrepresent what will spawn (proof14 late audit).
     pub fn display(&self) -> String {
-        if self.args.is_empty() {
-            self.program.clone()
+        fn component(raw: &str) -> String {
+            let cleaned: String = raw
+                .chars()
+                .take(4096)
+                .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+                .collect();
+            if cleaned.is_empty()
+                || cleaned
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+            {
+                let mut out = String::from("\"");
+                for c in cleaned.chars() {
+                    if c == '"' || c == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+                out
+            } else {
+                cleaned
+            }
+        }
+        let mut parts = vec![component(&self.program)];
+        parts.extend(self.args.iter().take(16).map(|a| component(a)));
+        let joined = parts.join(" ");
+        if joined.chars().count() > 200 {
+            let mut out: String = joined.chars().take(199).collect();
+            out.push('…');
+            out
         } else {
-            format!("{} {}", self.program, self.args.join(" "))
+            joined
         }
     }
 }
@@ -166,7 +200,15 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
     // whitespace/quote; backslashes before a quote (or at the end
     // of a quoted token) are doubled, quotes are backslash-escaped.
     fn quoted(s: &str) -> String {
-        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        // CommandLineToArgvW splits on any whitespace, not
+        // just space/tab: an unquoted newline in an argument
+        // was argument injection on the ConPTY spawn path.
+        // NUL is stripped outright — it silently truncated
+        // the whole command line at the first embedded NUL,
+        // dropping every later argument (proof round 7).
+        let s: String = s.chars().filter(|&c| c != '\0').collect();
+        let s = s.as_str();
+        if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c == '"') {
             return s.to_string();
         }
         let mut out = String::from("\"");

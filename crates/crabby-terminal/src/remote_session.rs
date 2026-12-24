@@ -51,7 +51,11 @@ pub const BACKOFF_CAP_MS: u64 = 60_000;
 pub const DEGRADED_AFTER_MS: u64 = 10_000;
 pub const SUSPENDED_AFTER_MS: u64 = 60_000;
 
-/// A validated `[user@]host[:port]` target.
+/// A validated `[user@]host[:port]` target. `port` is the
+/// **SSH** port (mosh/ssh spend it that way); it is not an
+/// Eternal Terminal server port. Fields are public for
+/// inspection, so [`plan_session`] revalidates before
+/// putting any of them in argv.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteTarget {
     pub user: Option<String>,
@@ -98,7 +102,7 @@ pub fn parse_target(text: &str) -> Result<RemoteTarget, String> {
     let (user, rest) = match text.split_once('@') {
         Some((user, rest)) => {
             if !user_ok(user) {
-                return Err(format!("implausible user {user:?}"));
+                return Err("implausible user".into());
             }
             (Some(user.to_string()), rest)
         }
@@ -113,7 +117,7 @@ pub fn parse_target(text: &str) -> Result<RemoteTarget, String> {
                 } else if let Some(port) = tail.strip_prefix(':') {
                     (host, Some(parse_port(port)?))
                 } else {
-                    return Err(format!("trailing garbage after IPv6 host: {tail:?}"));
+                    return Err("trailing garbage after IPv6 host".into());
                 }
             }
             None => return Err("unterminated IPv6 literal".into()),
@@ -130,13 +134,22 @@ pub fn parse_target(text: &str) -> Result<RemoteTarget, String> {
         }
     };
     if !host_ok(&host) {
-        return Err(format!("implausible host {host:?}"));
+        return Err("implausible host".into());
     }
     Ok(RemoteTarget { user, host, port })
 }
 
 fn parse_port(text: &str) -> Result<u16, String> {
-    let port: u32 = text.parse().map_err(|_| format!("bad port {text:?}"))?;
+    // Canonical decimal only: `+22`/`022` are not spellings
+    // a target or MOSH CONNECT line carries (proof 14).
+    if text.is_empty()
+        || text.len() > 5
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err("bad port".to_string());
+    }
+    let port: u32 = text.parse().map_err(|_| "bad port".to_string())?;
     if port == 0 || port > 65535 {
         return Err(format!("port out of range: {port}"));
     }
@@ -270,12 +283,22 @@ fn mux_session_ok(name: &str) -> bool {
 /// (agent/X11 forwarding) beat roaming preference; a blocked
 /// UDP path falls back with the reason recorded, never silently.
 pub fn plan_session(target: &RemoteTarget, facts: &LinkFacts) -> Result<SessionPlan, String> {
+    // Revalidate: fields are public, and a hand-built target
+    // must not put a flag injection (`-oProxyCommand=…`)
+    // into argv — Eternal Terminal's argv has no `--`
+    // guard here, and the others should not need theirs.
+    if target.user.as_deref().is_some_and(|u| !user_ok(u))
+        || !host_ok(&target.host)
+        || target.port == Some(0)
+    {
+        return Err("implausible remote target".into());
+    }
     if !crate::capabilities::is_sane_term(&facts.term) {
-        return Err(format!("implausible TERM {:?}", facts.term));
+        return Err("implausible TERM".into());
     }
     if let Some(session) = &facts.mux_session {
         if !mux_session_ok(session) {
-            return Err(format!("implausible mux session name {session:?}"));
+            return Err("implausible mux session name".into());
         }
     }
     let mut rejected: Vec<(Transport, String)> = Vec::new();
@@ -299,6 +322,25 @@ pub fn plan_session(target: &RemoteTarget, facts: &LinkFacts) -> Result<SessionP
         }
     } else if facts.roaming_needed && facts.udp_allowed && facts.utf8_locale {
         Transport::Mosh
+    } else if facts.roaming_needed && target.port.is_some_and(|p| p != 22) {
+        // target.port is the SSH port. Eternal Terminal's
+        // --port is the etserver port, and this planner has
+        // no field for a custom etserver port or for ET's
+        // SSH-handshake port: spending one as the other
+        // connects to the wrong service. Fall back to
+        // ssh+mux, which spends the port correctly, and
+        // record why ET lost.
+        if !facts.udp_allowed {
+            rejected.push((Transport::Mosh, "UDP appears blocked".into()));
+        }
+        if !facts.utf8_locale {
+            rejected.push((Transport::Mosh, "mosh requires a UTF-8 locale".into()));
+        }
+        rejected.push((
+            Transport::EternalTerminal,
+            "custom SSH port cannot be expressed as an Eternal Terminal port".into(),
+        ));
+        Transport::SshMux
     } else if facts.roaming_needed {
         if !facts.udp_allowed {
             rejected.push((Transport::Mosh, "UDP appears blocked".into()));
@@ -332,17 +374,15 @@ pub fn plan_session(target: &RemoteTarget, facts: &LinkFacts) -> Result<SessionP
             )
         }
         Transport::EternalTerminal => {
-            let mut argv = vec!["et".to_string()];
-            if let Some(port) = target.port {
-                argv.push("--port".into());
-                argv.push(port.to_string());
-            }
-            argv.push(destination);
+            // No --port: target.port is the SSH port, not
+            // the etserver port (a custom SSH port already
+            // fell back above; port 22 is the default
+            // handshake). The etserver stays on its default.
+            let argv = vec!["et".to_string(), destination];
             (
                 argv,
                 vec![format!(
-                    "TCP {} (etserver) plus SSH for the initial handshake",
-                    target.port.unwrap_or(ET_DEFAULT_PORT)
+                    "TCP {ET_DEFAULT_PORT} (etserver) plus SSH for the initial handshake"
                 )],
             )
         }
@@ -470,7 +510,12 @@ pub fn parse_mosh_connect(line: &str) -> Result<MoshConnect, String> {
         return Err("trailing data after MOSH CONNECT key".into());
     }
     // 128-bit key, base64: 22 chars + optional padding.
+    // Padding only trails (at most two), and a key that is
+    // all padding is not a key (proof 14).
+    let padding = key.len() - key.trim_end_matches('=').len();
     let key_ok = (22..=24).contains(&key.len())
+        && padding <= 2
+        && key.len() - padding >= 22
         && key
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));
@@ -686,9 +731,16 @@ pub fn summary(plan: &SessionPlan) -> String {
         plan.network_notes.len(),
         plan.rejected.len()
     );
-    for warning in &plan.warnings {
+    // Forged warnings are sanitised and bounded
+    // (proof15): this summary is a counts-only surface,
+    // not an escape/bidi echo, and must not grow with
+    // a forged warning list.
+    for warning in plan.warnings.iter().take(8) {
         out.push_str("; warning: ");
-        out.push_str(warning);
+        out.push_str(&crate::host_osc::sanitize_host_text(warning, 160));
+    }
+    if plan.warnings.len() > 8 {
+        out.push_str(&format!("; +{} more warning(s)", plan.warnings.len() - 8));
     }
     out
 }

@@ -11,19 +11,27 @@
 //!   and mismatched-tag recovery. Not the full HTML5 tree
 //!   construction algorithm.
 //! * CSS: `<style>` + inline `style=` + external sheets and
-//!   `@import`; selectors with descendant/child/adjacent/general
-//!   sibling combinators, attribute operators (`= ~= |= ^= $= *=`,
-//!   case-insensitive flag), structural pseudo-classes
-//!   (`:first/last/nth-child`, of-type variants, `:root`,
-//!   `:empty`, `:checked`/`:disabled`/`:enabled`, `:not`/`:is`/
-//!   `:where`, and `:has` with relative selectors -- descendant,
-//!   child `>`, adjacent `+` and general-sibling `~` anchors);
-//!   `@media` (width/height/orientation/color-scheme/
-//!   reduced-motion, range syntax, `not`/`only`, comma lists)
-//!   evaluated against [`Document::media_env`], `@supports`
-//!   against the applied property set, `@layer` flattened, and
-//!   `@container` approximated against the viewport; cascade by
-//!   specificity then order; CSS custom properties (`--name`,
+//!   `@import` (with `layer`/`supports`/media conditions);
+//!   selectors with descendant/child/adjacent/general sibling
+//!   and column combinators, namespace prefixes, attribute
+//!   operators (`= ~= |= ^= $= *=`, `i`/`s` flags, HTML's
+//!   case-insensitive value list), full ident/string escape
+//!   decoding, structural pseudo-classes (`:first/last/nth-*`
+//!   including the `of <selector-list>` filter, of-type
+//!   variants, `:root`, `:scope`, `:empty`, `:lang`, `:dir`,
+//!   form-state `:checked`/`:disabled`/`:enabled`/`:required`/
+//!   `:read-write`, forgiving `:is`/`:where`, `:not`, and
+//!   `:has` with relative selectors); `@media`
+//!   (width/height/orientation/color-scheme/reduced-motion,
+//!   range syntax, `not`/`only`, comma lists) evaluated
+//!   against [`Document::media_env`], `@supports` against the
+//!   applied property set, cascade layers (`@layer` named,
+//!   anonymous, nested, and statement order, with the
+//!   `!important` reversal), CSS nesting (`&`, implicit
+//!   descendant, nested conditional rules), and `@container`
+//!   approximated against the viewport; cascade by origin
+//!   tier, layer, specificity, then order; CSS custom
+//!   properties (`--name`,
 //!   case-sensitive, inherited) with `var()` substitution,
 //!   fallbacks and cycle detection (CSS Variables 1: a cyclic or
 //!   unresolvable custom property is guaranteed-invalid, and a
@@ -66,10 +74,13 @@
 //! JS `fetch()` ([`fetch_api`]) carries a real request init:
 //! method, custom headers (forbidden hop-by-hop/identity headers
 //! refused), string/`URLSearchParams`/`FormData` bodies, and
-//! `redirect: follow|manual|error`; the `Response` exposes
-//! status/statusText/headers and resolves (not rejects) on
-//! non-2xx, as in browsers. Fetch-API requests bypass the HTTP
-//! cache (custom headers make cache reuse unsafe here).
+//! `redirect: follow|manual|error` and `cache:` modes; the
+//! `Response` exposes status/statusText/headers and resolves
+//! (not rejects) on non-2xx, as in browsers. GET/HEAD
+//! Fetch-API requests use the HTTP cache like navigations
+//! (request `Cache-Control`, RFC 5861 stale windows and the
+//! authorized-reuse exceptions all apply; ranged, conditional
+//! and body-carrying requests bypass reuse).
 //!
 //! Cookies and the HTTP cache live in [`crate::netstate`] and are
 //! wired into fetch: `Set-Cookie` is stored (including on
@@ -125,7 +136,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::transport_security::{nosniff_block, referrer_header, NosniffKind, ReferrerPolicy};
+use crate::transport_security::{
+    embedding_block, nosniff_block, referrer_header, Coep, Coop, EmbedMode, NosniffKind,
+    PermissionsPolicy, ReferrerPolicy, XFrameOptions,
+};
 use crate::url::parse_absolute;
 use crate::web_security::{CspSet, ResourceKind};
 
@@ -133,7 +147,12 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Cap for a downloaded navigation body held in memory before
 /// the shell writes it to disk (synchronous fetch; labeled).
 pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_REDIRECTS: usize = 5;
+/// Redirect hop cap: the fetch spec's 20. Five was too few for
+/// real login/SSO chains (IdP round-trips routinely exceed it);
+/// a true loop still terminates here with an error. No cycle
+/// detection on top of the cap: revisiting a URL after a hop
+/// set a cookie is the normal login shape, not a loop.
+pub const MAX_REDIRECTS: usize = 20;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
 // ------------------------------------------------------------------ color
@@ -566,6 +585,18 @@ pub struct Document {
     /// and policy-suppressed navigations. Set by the shell
     /// from the actual navigation, never by page content.
     pub referrer: String,
+    /// `Cross-Origin-Opener-Policy` from the document
+    /// response (header only; no meta equivalent exists).
+    pub coop: Coop,
+    /// `Cross-Origin-Embedder-Policy` from the document
+    /// response. Enforced on cross-origin subresource use
+    /// via [`Document::embedding_block_for`].
+    pub coep: Coep,
+    /// `Permissions-Policy` from the document response.
+    pub permissions_policy: PermissionsPolicy,
+    /// `X-Frame-Options` from the document response, when
+    /// a valid value arrived.
+    pub x_frame_options: Option<XFrameOptions>,
 }
 
 impl Document {
@@ -604,16 +635,68 @@ impl Document {
 
     /// Attach response security headers before subresources
     /// or scripts run: CSP (as [`Document::apply_csp_headers`])
-    /// plus `Referrer-Policy`, which overrides any
-    /// `<meta name="referrer">` policy from parse. HSTS is
-    /// handled in the fetch layer itself (it must apply to
-    /// redirect hops and non-document responses too).
-    /// Returns the number of enforced CSP header policies.
+    /// plus `Referrer-Policy` (overrides any
+    /// `<meta name="referrer">` policy from parse), COOP,
+    /// COEP, `Permissions-Policy`, and `X-Frame-Options`.
+    /// HSTS is handled in the fetch layer itself (it must
+    /// apply to redirect hops and non-document responses
+    /// too). Returns the number of enforced CSP header
+    /// policies.
     pub fn apply_response_security_headers(&mut self, headers: &[(String, String)]) -> usize {
         if let Some(policy) = ReferrerPolicy::from_headers(headers) {
             self.referrer_policy = policy;
         }
+        self.coop = Coop::from_headers(headers);
+        self.coep = Coep::from_headers(headers);
+        self.permissions_policy = PermissionsPolicy::from_headers(headers);
+        self.x_frame_options = XFrameOptions::from_headers(headers);
         self.apply_csp_headers(headers)
+    }
+
+    /// `window.isSecureContext` for this document.
+    pub fn is_secure_context(&self) -> bool {
+        crate::transport_security::is_secure_context_url(&self.source_url)
+    }
+
+    /// `window.crossOriginIsolated` for this document:
+    /// secure context + COOP `same-origin` + COEP
+    /// `require-corp`/`credentialless`.
+    pub fn cross_origin_isolated(&self) -> bool {
+        crate::transport_security::cross_origin_isolated(&self.source_url, self.coop, self.coep)
+    }
+
+    /// CORP/COEP decision for a fetched subresource of
+    /// this document: `Some(reason)` means the response
+    /// must not be used (not applied, executed, or
+    /// decoded). Callers check before use; the bytes were
+    /// already downloaded by the synchronous fetch layer.
+    pub fn embedding_block_for(
+        &self,
+        resource_url: &str,
+        response_headers: &[(String, String)],
+        mode: EmbedMode,
+    ) -> Option<String> {
+        embedding_block(
+            &self.source_url,
+            self.coep,
+            resource_url,
+            response_headers,
+            mode,
+        )
+    }
+
+    /// Framing decision for this document under the given
+    /// ancestor chain (empty = top-level). CSP
+    /// `frame-ancestors` takes precedence over
+    /// `X-Frame-Options`. No iframe model enforces this
+    /// yet; it is the evaluated decision, labeled as such.
+    pub fn framing_block(&self, ancestors: &[&str]) -> Option<String> {
+        crate::transport_security::framing_block(
+            &self.source_url,
+            &self.csp,
+            self.x_frame_options,
+            ancestors,
+        )
     }
 
     /// Re-apply current CSP to parsed DOM/cascade (base URI,
@@ -799,6 +882,7 @@ impl Document {
             base: &str,
             source_url: &str,
             csp: &CspSet,
+            coep: Coep,
             referrer_policy: ReferrerPolicy,
             depth: usize,
             visited: &mut Vec<String>,
@@ -807,16 +891,28 @@ impl Document {
             failed: &mut usize,
         ) {
             let imports = std::mem::take(&mut sheet.imports);
+            let mut imported_sheets: Vec<StyleSheet> = Vec::new();
             if depth < 4 {
                 for import in imports {
-                    let Some(url) = resolve_url(base, &import) else {
+                    // A false supports() condition means the
+                    // import is never fetched.
+                    if let Some(supports) = &import.supports {
+                        if !supports_condition(supports) {
+                            continue;
+                        }
+                    }
+                    let Some(url) = resolve_url(base, &import.href) else {
                         *failed += 1;
                         continue;
                     };
-                    if visited.contains(&url) || sheets.len() >= 32 {
+                    // The same URL may legitimately import into
+                    // different layers; cycles still terminate
+                    // via the depth cap.
+                    let visit_key = format!("{url}\0{:?}", import.layer);
+                    if visited.contains(&visit_key) || sheets.len() + imported_sheets.len() >= 32 {
                         continue;
                     }
-                    visited.push(url.clone());
+                    visited.push(visit_key);
                     // @import is a stylesheet load of the
                     // document: CSP style-src + mixed content
                     // apply exactly as for <link>.
@@ -833,28 +929,77 @@ impl Document {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
                                 && nosniff_block(&fetched.headers, NosniffKind::Style)
-                                    .is_none() =>
+                                    .is_none()
+                                && embedding_block(
+                                    source_url,
+                                    coep,
+                                    &fetched.final_url,
+                                    &fetched.headers,
+                                    EmbedMode::NoCors,
+                                )
+                                .is_none() =>
                         {
                             let mut imported = parse_css(&fetched.body);
                             imported.base_url = Some(fetched.final_url.clone());
                             *loaded += 1;
+                            let mut sub_sheets: Vec<StyleSheet> = Vec::new();
                             expand(
                                 imported,
                                 &fetched.final_url.clone(),
                                 source_url,
                                 csp,
+                                coep,
                                 referrer_policy,
                                 depth + 1,
                                 visited,
-                                sheets,
+                                &mut sub_sheets,
                                 loaded,
                                 failed,
                             );
+                            // The import's media condition and
+                            // layer wrap the whole imported sheet,
+                            // including its own imports.
+                            for sub in &mut sub_sheets {
+                                if let Some(media) = &import.media {
+                                    sub.apply_media(&parse_media_query_list(media));
+                                }
+                                if let Some(prefix) = &import.layer {
+                                    for rule in &mut sub.rules {
+                                        let mut path = prefix.clone();
+                                        path.extend(rule.layer.take().unwrap_or_default());
+                                        rule.layer = Some(path);
+                                    }
+                                    for path in &mut sub.layer_order {
+                                        let mut prefixed = prefix.clone();
+                                        prefixed.extend(path.drain(..));
+                                        *path = prefixed;
+                                    }
+                                }
+                            }
+                            // The imported sheet's layers take
+                            // their place in the importing sheet's
+                            // layer order at the @import point
+                            // (so a preceding `@layer a;` statement
+                            // still orders before them), and the
+                            // sub-sheets carry no order of their
+                            // own into the global comparison.
+                            let mut insert_at =
+                                import.layer_order_index.min(sheet.layer_order.len());
+                            for sub in &mut sub_sheets {
+                                for path in std::mem::take(&mut sub.layer_order) {
+                                    if !sheet.layer_order.contains(&path) {
+                                        sheet.layer_order.insert(insert_at, path);
+                                        insert_at += 1;
+                                    }
+                                }
+                            }
+                            imported_sheets.extend(sub_sheets);
                         }
                         _ => *failed += 1,
                     }
                 }
             }
+            sheets.extend(imported_sheets);
             sheets.push(sheet);
         }
         let mut sources = Vec::new();
@@ -894,6 +1039,7 @@ impl Document {
                         &base,
                         &source_url,
                         &csp,
+                        self.coep,
                         self.referrer_policy,
                         0,
                         &mut visited,
@@ -926,6 +1072,13 @@ impl Document {
                             if fetched.body.len() <= 512 * 1024
                                 && nosniff_block(&fetched.headers, NosniffKind::Style)
                                     .is_none()
+                                && self
+                                    .embedding_block_for(
+                                        &fetched.final_url,
+                                        &fetched.headers,
+                                        EmbedMode::NoCors,
+                                    )
+                                    .is_none()
                                 && integrity.as_deref().is_none_or(|i| {
                                     crate::web_security::verify_integrity(i, &fetched.bytes).is_ok()
                                 }) =>
@@ -946,6 +1099,7 @@ impl Document {
                                 &fetched.final_url.clone(),
                                 &source_url,
                                 &csp,
+                                self.coep,
                                 self.referrer_policy,
                                 0,
                                 &mut visited,
@@ -1013,29 +1167,44 @@ impl Document {
                 }
             };
             let policy = element_policy.unwrap_or(self.referrer_policy);
-            match fetch_binary_with_referrer(&fetch_url, Some(&self.source_url.clone()), policy) {
-                Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
-                    Ok(img) if img.width <= 4096 && img.height <= 4096 => {
-                        // Downscale huge decodes so layout/paint stay
-                        // cheap; aspect is preserved by thumbnail().
-                        let img = if img.width > 1600 || img.height > 1600 {
-                            img.thumbnail(1600, 1600)
-                        } else {
-                            img
-                        };
-                        self.images.insert(url, Arc::new(img));
-                        loaded += 1;
-                    }
-                    Ok(_) => {
-                        self.image_errors
-                            .insert(url, "image larger than 4096x4096".into());
+            match fetch_binary_fetched_with_referrer(
+                &fetch_url,
+                Some(&self.source_url.clone()),
+                policy,
+            ) {
+                Ok(fetched) => {
+                    if let Some(reason) = self.embedding_block_for(
+                        &fetched.final_url,
+                        &fetched.headers,
+                        EmbedMode::NoCors,
+                    ) {
+                        self.image_errors.insert(url, reason);
                         failed += 1;
+                        continue;
                     }
-                    Err(e) => {
-                        self.image_errors.insert(url, e.to_string());
-                        failed += 1;
+                    match render::decode_image(&fetched.bytes) {
+                        Ok(img) if img.width <= 4096 && img.height <= 4096 => {
+                            // Downscale huge decodes so layout/paint stay
+                            // cheap; aspect is preserved by thumbnail().
+                            let img = if img.width > 1600 || img.height > 1600 {
+                                img.thumbnail(1600, 1600)
+                            } else {
+                                img
+                            };
+                            self.images.insert(url, Arc::new(img));
+                            loaded += 1;
+                        }
+                        Ok(_) => {
+                            self.image_errors
+                                .insert(url, "image larger than 4096x4096".into());
+                            failed += 1;
+                        }
+                        Err(e) => {
+                            self.image_errors.insert(url, e.to_string());
+                            failed += 1;
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     self.image_errors.insert(url, e.to_string());
                     failed += 1;
@@ -1146,12 +1315,27 @@ impl Document {
                         continue;
                     }
                 };
-                match fetch_binary_with_referrer(
+                match fetch_binary_fetched_with_referrer(
                     &url,
                     Some(&self.source_url.clone()),
                     self.referrer_policy,
                 ) {
-                    Ok((final_url, _mime, bytes)) => {
+                    Ok(fetched) => {
+                        let final_url = fetched.final_url.clone();
+                        let bytes = &fetched.bytes;
+                        // Webfonts load in CORS mode in
+                        // browsers: a cross-origin font needs
+                        // Access-Control-Allow-Origin (which
+                        // also satisfies COEP); CORP alone
+                        // does not approve a font.
+                        if let Some(reason) = self.embedding_block_for(
+                            &fetched.final_url,
+                            &fetched.headers,
+                            EmbedMode::Cors,
+                        ) {
+                            last_error = reason;
+                            continue;
+                        }
                         if bytes.len() > MAX_WEBFONT_BYTES {
                             last_error = format!(
                                 "font is {} bytes, over the {MAX_WEBFONT_BYTES}-byte cap",
@@ -1656,6 +1840,10 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         csp,
         referrer_policy,
         referrer: String::new(),
+        coop: Coop::default(),
+        coep: Coep::default(),
+        permissions_policy: PermissionsPolicy::default(),
+        x_frame_options: None,
     }
 }
 
@@ -1955,6 +2143,10 @@ pub enum Combinator {
     Child,
     AdjacentSibling,
     GeneralSibling,
+    /// Column combinator (`||`, Selectors 4): parses as a valid
+    /// selector, but this engine has no table-column context,
+    /// so it never matches (honest under-match, never a guess).
+    Column,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1984,9 +2176,15 @@ impl Selector {
 pub struct SimpleSelector {
     pub tag: Option<String>,
     pub classes: Vec<String>,
-    pub id: Option<String>,
+    /// Every `#id` in the compound: `#a#a` matches `id=a` with
+    /// doubled specificity, `#a#b` matches nothing.
+    pub ids: Vec<String>,
     pub attrs: Vec<AttrSelector>,
     pub pseudos: Vec<PseudoClass>,
+    /// A pseudo-element (`::before`, `::selection`, legacy
+    /// `:after`, ...) was present; valid only as the final
+    /// component of the final compound.
+    pub has_pseudo_element: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2023,9 +2221,11 @@ pub enum PseudoClass {
     FirstOfType,
     LastOfType,
     OnlyOfType,
-    /// `an + b` against the 1-based index among element siblings.
-    NthChild(i32, i32),
-    NthLastChild(i32, i32),
+    /// `an + b` against the 1-based index among element
+    /// siblings, optionally filtered by an `of <selector-list>`
+    /// argument (Selectors 4; only the child variants take one).
+    NthChild(i32, i32, Option<Vec<Selector>>),
+    NthLastChild(i32, i32, Option<Vec<Selector>>),
     NthOfType(i32, i32),
     NthLastOfType(i32, i32),
     Checked,
@@ -2034,7 +2234,18 @@ pub enum PseudoClass {
     Required,
     Optional,
     ReadOnly,
+    ReadWrite,
     Link,
+    Scope,
+    /// `:lang(<language-range-list>)`, ASCII case-insensitive,
+    /// inherited through ancestors.
+    Lang(Vec<String>),
+    /// `:dir(ltr|rtl)`; `true` is rtl.
+    Dir(bool),
+    Defined,
+    Open,
+    PlaceholderShown,
+    DefaultChecked,
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
@@ -2061,11 +2272,136 @@ pub struct RelativeSelector {
 }
 
 fn nth_matches(a: i32, b: i32, pos: i32) -> bool {
+    let (a, b, pos) = (a as i64, b as i64, pos as i64);
     if a == 0 {
         return pos == b;
     }
     let diff = pos - b;
     diff % a == 0 && diff / a >= 0
+}
+
+/// Input types that can be `:read-write` / `:required` etc.
+/// (a missing or unknown `type` behaves as `text` in HTML).
+fn input_type(el: &Element) -> String {
+    el.attr("type")
+        .unwrap_or("text")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_form_control(el: &Element) -> bool {
+    matches!(
+        el.tag.as_str(),
+        "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
+    )
+}
+
+/// HTML "disabled" concept for selector matching: own
+/// `disabled`, a disabled `optgroup` ancestor for `option`, and
+/// a disabled `fieldset` ancestor for form controls other than
+/// descendants of that fieldset's first `legend` child.
+fn element_disabled(path: &[&Element]) -> bool {
+    let el = path[path.len() - 1];
+    if !is_form_control(el) {
+        return false;
+    }
+    if el.attr("disabled").is_some() {
+        return true;
+    }
+    if el.tag == "option"
+        && path[..path.len() - 1]
+            .iter()
+            .any(|a| a.tag == "optgroup" && a.attr("disabled").is_some())
+    {
+        return true;
+    }
+    if matches!(el.tag.as_str(), "button" | "input" | "select" | "textarea") {
+        for (i, ancestor) in path[..path.len() - 1].iter().enumerate() {
+            if ancestor.tag == "fieldset" && ancestor.attr("disabled").is_some() {
+                // Exception: descendants of the first legend
+                // element child of the fieldset stay enabled.
+                let first_legend = ancestor.children.iter().find_map(|n| match n {
+                    Node::Element(e) if e.tag == "legend" => Some(e),
+                    _ => None,
+                });
+                let in_first_legend = first_legend
+                    .is_some_and(|legend| path[i + 1..].iter().any(|e| std::ptr::eq(*e, legend)));
+                if !in_first_legend {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn element_read_write(path: &[&Element]) -> bool {
+    let el = path[path.len() - 1];
+    // contenteditable: nearest ancestor-or-self that declares
+    // it decides; editable descendants are :read-write too.
+    for ancestor in path.iter().rev() {
+        if let Some(value) = ancestor.attr("contenteditable") {
+            let value = value.trim().to_ascii_lowercase();
+            if matches!(value.as_str(), "" | "true" | "plaintext-only") {
+                return true;
+            }
+            if value == "false" {
+                break;
+            }
+        }
+    }
+    if el.attr("readonly").is_some() || element_disabled(path) {
+        return false;
+    }
+    match el.tag.as_str() {
+        "textarea" => true,
+        "input" => matches!(
+            input_type(el).as_str(),
+            "text"
+                | "search"
+                | "url"
+                | "tel"
+                | "email"
+                | "password"
+                | "date"
+                | "month"
+                | "week"
+                | "time"
+                | "datetime-local"
+                | "number"
+        ),
+        _ => false,
+    }
+}
+
+/// Effective directionality for `:dir()`: nearest `dir`
+/// ancestor-or-self (`auto` resolves from the first strong
+/// character of the text, a labeled approximation), else ltr.
+fn element_is_rtl(path: &[&Element]) -> bool {
+    for ancestor in path.iter().rev() {
+        if let Some(dir) = ancestor.attr("dir") {
+            match dir.trim().to_ascii_lowercase().as_str() {
+                "rtl" => return true,
+                "ltr" => return false,
+                "auto" => {
+                    for ch in ancestor.text_content().chars() {
+                        if ('\u{0590}'..='\u{08ff}').contains(&ch)
+                            || ('\u{fb1d}'..='\u{fdff}').contains(&ch)
+                            || ('\u{fe70}'..='\u{feff}').contains(&ch)
+                        {
+                            return true;
+                        }
+                        if ch.is_alphabetic() {
+                            return false;
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Sibling context for one element in an ancestor path, derived
@@ -2106,6 +2442,53 @@ fn sibling_ctx<'a>(path: &[&'a Element]) -> SiblingCtx<'a> {
     SiblingCtx { siblings, index }
 }
 
+/// `:nth-child(an+b of S)`: position among siblings matching
+/// `S` (the element itself must match `S`); without `of`, the
+/// plain sibling position. `from_end` is the `nth-last` form.
+fn nth_filtered(
+    a: i32,
+    b: i32,
+    of: &Option<Vec<Selector>>,
+    path: &[&Element],
+    ctx: &SiblingCtx,
+    from_end: bool,
+    scope_index: usize,
+) -> bool {
+    let Some(selectors) = of else {
+        let pos = ctx.index as i32 + 1;
+        let count = ctx.siblings.len() as i32;
+        return nth_matches(a, b, if from_end { count - pos + 1 } else { pos });
+    };
+    let el = path[path.len() - 1];
+    let mut filtered_pos: Option<i32> = None;
+    let mut filtered_count = 0i32;
+    for sibling in &ctx.siblings {
+        let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
+        sibling_path.push(sibling);
+        if selectors
+            .iter()
+            .any(|s| s.matches_scoped(&sibling_path, scope_index))
+        {
+            filtered_count += 1;
+            if std::ptr::eq(*sibling, el) {
+                filtered_pos = Some(filtered_count);
+            }
+        }
+    }
+    match filtered_pos {
+        Some(pos) => nth_matches(
+            a,
+            b,
+            if from_end {
+                filtered_count - pos + 1
+            } else {
+                pos
+            },
+        ),
+        None => false,
+    }
+}
+
 impl SimpleSelector {
     #[allow(dead_code)]
     pub(crate) fn matches(&self, el: &Element) -> bool {
@@ -2125,10 +2508,8 @@ impl SimpleSelector {
                 return false;
             }
         }
-        if let Some(id) = &self.id {
-            if el.attr("id") != Some(id.as_str()) {
-                return false;
-            }
+        if !self.ids.iter().all(|id| el.attr("id") == Some(id.as_str())) {
+            return false;
         }
         if !self.classes.iter().all(|c| el.has_class(c)) {
             return false;
@@ -2136,7 +2517,7 @@ impl SimpleSelector {
         self.attrs.iter().all(|a| a.matches(el))
     }
 
-    fn matches_in_path(&self, path: &[&Element]) -> bool {
+    fn matches_in_path(&self, path: &[&Element], scope_index: usize) -> bool {
         let el = path[path.len() - 1];
         if !self.matches_basic(el) {
             return false;
@@ -2158,10 +2539,16 @@ impl SimpleSelector {
             // element; computed_style routes them to the
             // generated box instead of the element itself.
             PseudoClass::Before | PseudoClass::After => true,
-            PseudoClass::Root => path.len() == 1,
+            PseudoClass::Root => path.len() - 1 == root_index(path),
+            // In a document stylesheet the scoping root is the
+            // root element (index 0); a scoped querySelector
+            // passes its scope element's index in the chain.
+            PseudoClass::Scope => path.len() - 1 == scope_index,
+            // Whitespace text is content: only a truly childless
+            // element (or empty text nodes) is :empty.
             PseudoClass::Empty => el.children.iter().all(|n| match n {
                 Node::Element(_) => false,
-                Node::Text(t) => t.trim().is_empty(),
+                Node::Text(t) => t.is_empty(),
             }),
             PseudoClass::FirstChild => pos == 1,
             PseudoClass::LastChild => pos == count,
@@ -2169,30 +2556,86 @@ impl SimpleSelector {
             PseudoClass::FirstOfType => type_pos == 1,
             PseudoClass::LastOfType => type_pos == type_count,
             PseudoClass::OnlyOfType => type_count == 1,
-            PseudoClass::NthChild(a, b) => nth_matches(*a, *b, pos),
-            PseudoClass::NthLastChild(a, b) => nth_matches(*a, *b, count - pos + 1),
+            PseudoClass::NthChild(a, b, of) => {
+                nth_filtered(*a, *b, of, path, &ctx, false, scope_index)
+            }
+            PseudoClass::NthLastChild(a, b, of) => {
+                nth_filtered(*a, *b, of, path, &ctx, true, scope_index)
+            }
             PseudoClass::NthOfType(a, b) => nth_matches(*a, *b, type_pos),
             PseudoClass::NthLastOfType(a, b) => nth_matches(*a, *b, type_count - type_pos + 1),
-            PseudoClass::Checked => el.attr("checked").is_some() || el.attr("selected").is_some(),
-            PseudoClass::Disabled => el.attr("disabled").is_some(),
-            PseudoClass::Enabled => {
-                matches!(
-                    el.tag.as_str(),
-                    "input" | "button" | "select" | "textarea" | "option" | "fieldset"
-                ) && el.attr("disabled").is_none()
+            PseudoClass::Checked => {
+                (el.tag == "input" && el.attr("checked").is_some())
+                    || (el.tag == "option" && el.attr("selected").is_some())
             }
-            PseudoClass::Required => el.attr("required").is_some(),
+            PseudoClass::DefaultChecked => {
+                (el.tag == "input"
+                    && matches!(input_type(el).as_str(), "checkbox" | "radio")
+                    && el.attr("checked").is_some())
+                    || (el.tag == "option" && el.attr("selected").is_some())
+            }
+            PseudoClass::Disabled => element_disabled(path),
+            PseudoClass::Enabled => {
+                is_form_control(el)
+                    && !(el.tag == "input" && input_type(el) == "hidden")
+                    && !element_disabled(path)
+            }
+            PseudoClass::Required => {
+                (matches!(el.tag.as_str(), "select" | "textarea")
+                    || (el.tag == "input" && input_type(el) != "hidden"))
+                    && el.attr("required").is_some()
+            }
             PseudoClass::Optional => {
-                matches!(el.tag.as_str(), "input" | "select" | "textarea")
+                (matches!(el.tag.as_str(), "select" | "textarea")
+                    || (el.tag == "input" && input_type(el) != "hidden"))
                     && el.attr("required").is_none()
             }
-            PseudoClass::ReadOnly => el.attr("readonly").is_some(),
-            PseudoClass::Link => el.tag == "a" && el.attr("href").is_some(),
-            PseudoClass::Not(inner) => !inner.iter().any(|s| s.matches(path)),
-            PseudoClass::Is(inner) | PseudoClass::Where(inner) => {
-                inner.iter().any(|s| s.matches(path))
+            PseudoClass::ReadWrite => element_read_write(path),
+            PseudoClass::ReadOnly => !element_read_write(path),
+            PseudoClass::Link => {
+                matches!(el.tag.as_str(), "a" | "area" | "link") && el.attr("href").is_some()
             }
-            PseudoClass::Has(inner) => inner.iter().any(|rel| rel.matches_from_scope(path)),
+            PseudoClass::Lang(ranges) => {
+                let lang = path.iter().rev().find_map(|ancestor| {
+                    ancestor
+                        .attr("lang")
+                        .or_else(|| ancestor.attr("xml:lang"))
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .filter(|v| !v.is_empty())
+                });
+                match lang {
+                    Some(lang) => ranges.iter().any(|range| {
+                        range == "*"
+                            || lang == *range
+                            || lang
+                                .strip_prefix(range.as_str())
+                                .is_some_and(|rest| rest.starts_with('-'))
+                    }),
+                    None => false,
+                }
+            }
+            PseudoClass::Dir(rtl) => element_is_rtl(path) == *rtl,
+            // Built-in elements are defined; hyphenated custom
+            // elements have no registry in this engine.
+            PseudoClass::Defined => !el.tag.contains('-'),
+            PseudoClass::Open => {
+                matches!(el.tag.as_str(), "details" | "dialog") && el.attr("open").is_some()
+            }
+            PseudoClass::PlaceholderShown => {
+                matches!(el.tag.as_str(), "input" | "textarea")
+                    && el.attr("placeholder").is_some_and(|v| !v.is_empty())
+                    && match el.tag.as_str() {
+                        "input" => el.attr("value").is_none_or(|v| v.is_empty()),
+                        _ => el.text_content().is_empty(),
+                    }
+            }
+            PseudoClass::Not(inner) => !inner.iter().any(|s| s.matches_scoped(path, scope_index)),
+            PseudoClass::Is(inner) | PseudoClass::Where(inner) => {
+                inner.iter().any(|s| s.matches_scoped(path, scope_index))
+            }
+            PseudoClass::Has(inner) => inner
+                .iter()
+                .any(|rel| rel.matches_from_scope(path, scope_index)),
         })
     }
 }
@@ -2205,7 +2648,60 @@ impl AttrSelector {
         if self.op == AttrOp::Exists {
             return true;
         }
-        let (actual, value) = if self.insensitive {
+        // HTML defines a list of attributes whose values match
+        // ASCII case-insensitively in selectors even without
+        // the `i` flag (type, rel, lang, ...).
+        const HTML_CASE_INSENSITIVE_ATTRS: &[&str] = &[
+            "accept",
+            "accept-charset",
+            "align",
+            "alink",
+            "axis",
+            "bgcolor",
+            "charset",
+            "checked",
+            "clear",
+            "codetype",
+            "color",
+            "compact",
+            "declare",
+            "defer",
+            "dir",
+            "direction",
+            "disabled",
+            "enctype",
+            "face",
+            "frame",
+            "hreflang",
+            "http-equiv",
+            "lang",
+            "language",
+            "link",
+            "media",
+            "method",
+            "multiple",
+            "nohref",
+            "noresize",
+            "noshade",
+            "nowrap",
+            "readonly",
+            "rel",
+            "rev",
+            "rules",
+            "scope",
+            "scrolling",
+            "selected",
+            "shape",
+            "target",
+            "text",
+            "type",
+            "valign",
+            "valuetype",
+            "vlink",
+        ];
+        let insensitive =
+            self.insensitive || HTML_CASE_INSENSITIVE_ATTRS.contains(&self.name.as_str());
+        let (actual, value) = if insensitive {
             (actual.to_ascii_lowercase(), self.value.to_ascii_lowercase())
         } else {
             (actual.to_string(), self.value.clone())
@@ -2222,12 +2718,30 @@ impl AttrSelector {
     }
 }
 
+/// Index of the root element in an ancestor chain: the DOM
+/// root is a `#document` wrapper, so the root element (`:root`,
+/// document `:scope`) is its first element child.
+fn root_index(path: &[&Element]) -> usize {
+    if path.first().is_some_and(|el| el.tag == "#document") && path.len() > 1 {
+        1
+    } else {
+        0
+    }
+}
+
 impl Selector {
     pub(crate) fn matches(&self, path: &[&Element]) -> bool {
+        // Document stylesheet: the scoping root is the root
+        // element (past the #document wrapper, when present).
+        self.matches_scoped(path, root_index(path))
+    }
+
+    /// Match with `:scope` bound to `path[scope_index]`.
+    pub(crate) fn matches_scoped(&self, path: &[&Element], scope_index: usize) -> bool {
         if path.is_empty() || self.parts.is_empty() {
             return false;
         }
-        self.matches_from(self.parts.len() - 1, path, None)
+        self.matches_from(self.parts.len() - 1, path, None, scope_index)
     }
 
     /// `anchor` is set only for `:has()` relative selectors: when
@@ -2242,8 +2756,9 @@ impl Selector {
         part: usize,
         path: &[&Element],
         anchor: Option<(&[&Element], Combinator)>,
+        scope_index: usize,
     ) -> bool {
-        if !self.parts[part].matches_in_path(path) {
+        if !self.parts[part].matches_in_path(path, scope_index) {
             return false;
         }
         if part == 0 {
@@ -2259,11 +2774,13 @@ impl Selector {
             .unwrap_or(Combinator::Descendant);
         match combinator {
             Combinator::Child => {
-                path.len() >= 2 && self.matches_from(part - 1, &path[..path.len() - 1], anchor)
+                path.len() >= 2
+                    && self.matches_from(part - 1, &path[..path.len() - 1], anchor, scope_index)
             }
             Combinator::Descendant => (1..path.len())
                 .rev()
-                .any(|end| self.matches_from(part - 1, &path[..end], anchor)),
+                .any(|end| self.matches_from(part - 1, &path[..end], anchor, scope_index)),
+            Combinator::Column => false,
             Combinator::AdjacentSibling | Combinator::GeneralSibling => {
                 let ctx = sibling_ctx(path);
                 if ctx.index == 0 {
@@ -2277,7 +2794,7 @@ impl Selector {
                 candidates.into_iter().any(|i| {
                     let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
                     sibling_path.push(ctx.siblings[i]);
-                    self.matches_from(part - 1, &sibling_path, anchor)
+                    self.matches_from(part - 1, &sibling_path, anchor, scope_index)
                 })
             }
         }
@@ -2293,6 +2810,7 @@ fn anchored_to(path: &[&Element], scope: &[&Element], combinator: Combinator) ->
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| std::ptr::eq(*x, *y))
     };
     match combinator {
+        Combinator::Column => false,
         // Strict descendant: scope is a proper prefix of path.
         Combinator::Descendant => {
             path.len() > scope.len() && same_prefix(&path[..scope.len()], scope)
@@ -2330,7 +2848,7 @@ fn anchored_to(path: &[&Element], scope: &[&Element], combinator: Combinator) ->
 const MAX_HAS_CANDIDATES: usize = 20_000;
 
 impl RelativeSelector {
-    fn matches_from_scope(&self, scope: &[&Element]) -> bool {
+    fn matches_from_scope(&self, scope: &[&Element], scope_index: usize) -> bool {
         // Candidate targets: for descendant/child anchors the
         // matched element always lies in the scope subtree (later
         // sibling combinators stay inside it); for sibling anchors
@@ -2341,6 +2859,7 @@ impl RelativeSelector {
             Combinator::Descendant | Combinator::Child => {
                 push_element_children(scope, &mut stack);
             }
+            Combinator::Column => return false,
             Combinator::AdjacentSibling | Combinator::GeneralSibling => {
                 if scope.len() < 2 {
                     return false;
@@ -2367,6 +2886,7 @@ impl RelativeSelector {
                 selector.parts.len() - 1,
                 &path,
                 Some((scope, self.combinator)),
+                scope_index,
             ) {
                 return true;
             }
@@ -3353,21 +3873,154 @@ pub fn parse_media_query_list(text: &str) -> MediaQueryList {
     MediaQueryList(queries)
 }
 
-/// Split on `sep` at paren/bracket depth 0 outside quotes.
+/// Comments are stripped to this sentinel, not a space: a
+/// comment is a token boundary but not whitespace, so
+/// `.a/**/.b` is one compound while `@media/**/screen` keeps
+/// its tokens apart. Authored NUL is preprocessed to U+FFFD
+/// (CSS Syntax), so the sentinel cannot collide with input.
+pub(crate) const COMMENT_SENTINEL: char = '\0';
+
+pub(crate) fn trim_css(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == COMMENT_SENTINEL)
+}
+
+fn trim_css_start(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || c == COMMENT_SENTINEL)
+}
+
+fn sentinel_to_space(text: &str) -> String {
+    text.replace(COMMENT_SENTINEL, " ")
+}
+
+/// Byte length of the CSS escape at the start of `text`
+/// (`text` starts with `\`), including a hex escape's optional
+/// single whitespace terminator. `None` for a backslash-newline
+/// (not a valid escape).
+pub(crate) fn escape_span(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix('\\')?;
+    let mut chars = rest.char_indices();
+    let (_, first) = match chars.next() {
+        Some(pair) => pair,
+        None => return Some(1),
+    };
+    if first == '\n' || first == '\r' || first == '\u{c}' {
+        return None;
+    }
+    if first.is_ascii_hexdigit() {
+        let mut end = 1 + first.len_utf8();
+        let mut count = 1;
+        for (i, ch) in chars.by_ref() {
+            if count < 6 && ch.is_ascii_hexdigit() {
+                count += 1;
+                end = 1 + i + ch.len_utf8();
+            } else {
+                // Optional single whitespace terminator; a
+                // CRLF pair counts as one.
+                if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\u{c}' {
+                    end = 1 + i + ch.len_utf8();
+                } else if ch == '\r' {
+                    end = 1 + i + 1;
+                    if rest[i + 1..].starts_with('\n') {
+                        end += 1;
+                    }
+                }
+                break;
+            }
+        }
+        Some(end)
+    } else {
+        Some(1 + first.len_utf8())
+    }
+}
+
+/// Decode the CSS escape at the start of `text` to its
+/// character and byte length. Hex escapes decode to their code
+/// point (NUL, surrogates, and values above U+10FFFF become
+/// U+FFFD, per CSS Syntax); any other escaped character is
+/// itself; a trailing backslash at EOF is U+FFFD.
+pub(crate) fn decode_escape(text: &str) -> Option<(char, usize)> {
+    let span = escape_span(text)?;
+    let rest = &text[1..span];
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => Some(('\u{fffd}', span)),
+        Some(first) if first.is_ascii_hexdigit() => {
+            let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
+            let ch = if value == 0 || value > 0x10ffff {
+                '\u{fffd}'
+            } else {
+                char::from_u32(value).unwrap_or('\u{fffd}')
+            };
+            Some((ch, span))
+        }
+        Some(first) => Some((first, span)),
+    }
+}
+
+/// Decode a quoted CSS string at the start of `text`,
+/// returning the value and the remainder. Escapes decode as in
+/// idents; a backslash-newline is a line continuation; an
+/// unescaped newline or EOF ends the (bad) string.
+pub(crate) fn decode_css_string(text: &str) -> Option<(String, &str)> {
+    let quote = text.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let mut out = String::new();
+    let mut rest = &text[quote.len_utf8()..];
+    loop {
+        let mut chars = rest.char_indices();
+        match chars.next() {
+            None => return Some((out, "")),
+            Some((_, ch)) if ch == quote => {
+                return Some((out, &rest[quote.len_utf8()..]));
+            }
+            Some((_, '\n')) | Some((_, '\r')) => return Some((out, rest)),
+            Some((_, '\\')) => {
+                if rest.starts_with("\\\n") || rest.starts_with("\\\r") {
+                    // Line continuation: both vanish (CRLF too).
+                    let skip = if rest.starts_with("\\\r\n") { 3 } else { 2 };
+                    rest = &rest[skip..];
+                } else if rest.len() == 1 {
+                    return Some((out, ""));
+                } else {
+                    let (ch, span) = decode_escape(rest)?;
+                    out.push(ch);
+                    rest = &rest[span..];
+                }
+            }
+            Some((_, ch)) => {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+    }
+}
+
+/// Split on `sep` at paren/bracket depth 0 outside quotes and
+/// escapes (an escaped separator or bracket is literal).
 pub(crate) fn split_top_level(text: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth_paren = 0i32;
     let mut depth_bracket = 0i32;
     let mut quote: Option<char> = None;
     let mut start = 0usize;
-    for (i, ch) in text.char_indices() {
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
         match quote {
             Some(q) => {
-                if ch == q {
+                if ch == '\\' {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
                     quote = None;
                 }
             }
             None => match ch {
+                '\\' => {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
                 '"' | '\'' => quote = Some(ch),
                 '(' => depth_paren += 1,
                 ')' => depth_paren -= 1,
@@ -3380,6 +4033,7 @@ pub(crate) fn split_top_level(text: &str, sep: char) -> Vec<&str> {
                 _ => {}
             },
         }
+        i += ch.len_utf8();
     }
     out.push(&text[start..]);
     out
@@ -3395,6 +4049,12 @@ pub struct StyleRule {
     pub important: Vec<bool>,
     /// `@media` condition guarding this rule, if any.
     pub media: Option<MediaQueryList>,
+    /// Cascade layer path (`@layer a { @layer b }` is
+    /// `["a", "b"]`); `None` is unlayered author style, which
+    /// beats layered style for normal declarations and loses
+    /// to it for `!important` ones. Anonymous layers carry a
+    /// sentinel segment that no authored ident can collide with.
+    pub layer: Option<Vec<String>>,
 }
 
 impl StyleRule {
@@ -3412,6 +4072,22 @@ impl StyleRule {
     }
 }
 
+/// One `@import` rule: target plus its layer / supports /
+/// media conditions (Cascade 5 import grammar).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CssImport {
+    pub href: String,
+    /// Layer the imported sheet's rules join; `None` imports
+    /// unlayered. Anonymous import layers are already given a
+    /// unique sentinel path at parse time.
+    pub layer: Option<Vec<String>>,
+    pub supports: Option<String>,
+    pub media: Option<String>,
+    /// Position in the importing sheet's layer order where the
+    /// imported sheet's own layers belong.
+    pub layer_order_index: usize,
+}
+
 /// Stylesheet size caps (hostile-page bounds): cascade cost
 /// is rules x elements, and each selector in a list clones
 /// the declaration block, so an uncapped sheet from a 2 MiB
@@ -3422,6 +4098,10 @@ pub const MAX_FONT_FACES: usize = 256;
 pub const MAX_CSS_IMPORTS: usize = 256;
 /// Declaration-block cap, same reasoning (inline styles too).
 pub const MAX_DECLARATIONS: usize = 4_096;
+/// Distinct cascade layers per sheet; past this, rules in new
+/// layers are dropped rather than letting layer comparison
+/// grow unbounded.
+pub const MAX_CSS_LAYERS: usize = 1_024;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleSheet {
@@ -3429,14 +4109,19 @@ pub struct StyleSheet {
     /// `@font-face` rules declared in this sheet (fetched by
     /// `Document::load_webfonts` -- see `crate::webfonts`).
     pub font_faces: Vec<crate::webfonts::FontFace>,
-    /// `@import` targets in source order (raw hrefs), expanded by
+    /// `@import` rules in source order, expanded by
     /// `Document::load_external_stylesheets`.
-    pub imports: Vec<String>,
+    pub imports: Vec<CssImport>,
     /// `@keyframes` rules declared in this sheet, in source
     /// order (last same-name rule wins at lookup; see
     /// `crate::css_anim`). Rules nested in conditional group
     /// rules are collected unconditionally (labeled subset).
     pub keyframes: Vec<crate::css_anim::KeyframesRule>,
+    /// Cascade layer paths in order of first creation
+    /// (statement, block, or import), parents before children.
+    /// This order, not source order of the rules inside, is
+    /// what the cascade compares.
+    pub layer_order: Vec<Vec<String>>,
     /// URL this sheet was fetched from, for resolving relative
     /// `@font-face` sources against the sheet (not the
     /// document). `None` for inline `<style>` (document base).
@@ -3461,53 +4146,408 @@ impl StyleSheet {
             },
         });
     }
+
+    /// Record a layer path (and its parents) in creation
+    /// order. Returns false past [`MAX_CSS_LAYERS`].
+    fn register_layer(&mut self, path: &[String]) -> bool {
+        for len in 1..=path.len() {
+            let prefix = &path[..len];
+            if !self.layer_order.iter().any(|p| p == prefix) {
+                if self.layer_order.len() >= MAX_CSS_LAYERS {
+                    return false;
+                }
+                self.layer_order.push(prefix.to_vec());
+            }
+        }
+        true
+    }
 }
 
-pub fn parse_css(css: &str) -> StyleSheet {
-    // Strip comments (string-aware, so url("/*") survives).
-    let mut cleaned = String::with_capacity(css.len());
-    let bytes: Vec<char> = css.chars().collect();
-    let mut i = 0;
+/// Parser state shared across one sheet: `@import` is only
+/// valid before every other rule except `@charset` and empty
+/// `@layer` statements, and anonymous layers need unique names.
+#[derive(Default)]
+struct CssParseState {
+    seen_non_import_rule: bool,
+    anon_layers: usize,
+}
+
+#[derive(Clone, Default)]
+struct CssCtx {
+    media: Option<MediaQueryList>,
+    layer: Option<Vec<String>>,
+    /// Enclosing style rule's selector-list text, for CSS
+    /// nesting (`&` desugars to `:is(<parent>)`).
+    parent: Option<String>,
+}
+
+/// Strip comments to the sentinel (string- and escape-aware,
+/// so url("/*") and \/* survive as authored).
+fn strip_css_comments(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
     let mut quote: Option<char> = None;
-    while i < bytes.len() {
+    while !rest.is_empty() {
+        let ch = rest.chars().next().unwrap();
         match quote {
             Some(q) => {
-                cleaned.push(bytes[i]);
-                if bytes[i] == q {
+                if ch == '\\' {
+                    let span = escape_span(rest).unwrap_or(1);
+                    cleaned.push_str(&rest[..span]);
+                    rest = &rest[span..];
+                    continue;
+                }
+                cleaned.push(ch);
+                if ch == q || ch == '\n' {
                     quote = None;
                 }
-                i += 1;
+                rest = &rest[ch.len_utf8()..];
             }
             None => {
-                if bytes[i] == '"' || bytes[i] == '\'' {
-                    quote = Some(bytes[i]);
-                    cleaned.push(bytes[i]);
-                    i += 1;
-                } else if bytes[i] == '/' && bytes.get(i + 1) == Some(&'*') {
-                    i += 2;
-                    while i < bytes.len() && !(bytes[i] == '*' && bytes.get(i + 1) == Some(&'/')) {
-                        i += 1;
-                    }
-                    i = (i + 2).min(bytes.len());
-                    cleaned.push(' ');
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    cleaned.push(ch);
+                    rest = &rest[1..];
+                } else if ch == '\\' {
+                    let span = escape_span(rest).unwrap_or(1);
+                    cleaned.push_str(&rest[..span]);
+                    rest = &rest[span..];
+                } else if rest.starts_with("/*") {
+                    let end = rest[2..].find("*/").map(|i| i + 4).unwrap_or(rest.len());
+                    cleaned.push(COMMENT_SENTINEL);
+                    rest = &rest[end..];
                 } else {
-                    cleaned.push(bytes[i]);
-                    i += 1;
+                    cleaned.push(ch);
+                    rest = &rest[ch.len_utf8()..];
                 }
             }
         }
     }
+    cleaned
+}
+
+pub fn parse_css(css: &str) -> StyleSheet {
+    // CSS Syntax preprocessing: NUL becomes U+FFFD, CRLF/CR
+    // become LF, form feed becomes space.
+    let mut preprocessed = String::with_capacity(css.len());
+    let mut chars = css.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\0' => preprocessed.push('\u{fffd}'),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                preprocessed.push('\n');
+            }
+            '\u{c}' => preprocessed.push(' '),
+            _ => preprocessed.push(ch),
+        }
+    }
+    let cleaned = strip_css_comments(&preprocessed);
     let mut sheet = StyleSheet::default();
-    parse_css_block(&cleaned, None, &mut sheet, 0);
+    let mut state = CssParseState::default();
+    parse_css_block(&cleaned, &CssCtx::default(), &mut sheet, 0, &mut state);
     sheet
 }
 
-/// Recursive rule-block parser: style rules, `@media` /
-/// `@supports` / `@layer` / `@container` nesting, `@font-face`,
-/// `@keyframes`, `@import` statements; other at-rules
-/// (`@page`, unknown) are skipped whole.
-fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSheet, depth: usize) {
-    if depth > 8 {
+/// Find the matching `}` for a block starting just after its
+/// `{` in `text`, quote- and escape-aware. Returns the body
+/// and the remainder after the close; EOF closes the block
+/// (CSS Syntax error recovery), so an unterminated final rule
+/// still applies.
+fn take_block(text: &str) -> (&str, &str) {
+    let mut brace = 1i32;
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\\' => {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
+                '"' | '\'' => quote = Some(ch),
+                '{' => brace += 1,
+                '}' => {
+                    brace -= 1;
+                    if brace == 0 {
+                        return (&text[..i], &text[i + 1..]);
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += ch.len_utf8();
+    }
+    (text, "")
+}
+
+/// Parse a dotted cascade-layer name (`a.b.c`, escapes allowed
+/// per segment). Empty or malformed names are invalid.
+fn parse_layer_name(text: &str) -> Option<Vec<String>> {
+    let text = trim_css(text);
+    if text.is_empty() {
+        return None;
+    }
+    // Split on unescaped dots.
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if ch == '\\' {
+            i += escape_span(&text[i..]).unwrap_or(1);
+            continue;
+        }
+        if ch == '.' {
+            segments.push(&text[start..i]);
+            start = i + 1;
+        }
+        i += ch.len_utf8();
+    }
+    segments.push(&text[start..]);
+    let mut path = Vec::new();
+    for segment in segments {
+        let segment = trim_css(segment);
+        let (name, rest) = read_css_ident(segment)?;
+        if !trim_css(rest).is_empty() {
+            return None;
+        }
+        path.push(name);
+    }
+    Some(path)
+}
+
+fn anonymous_layer(state: &mut CssParseState) -> Vec<String> {
+    state.anon_layers += 1;
+    vec![format!("\0anon{}", state.anon_layers)]
+}
+
+/// Desugar a nested selector against its parent selector-list
+/// text: `&` becomes `:is(<parent>)` (which is exactly the
+/// specificity and matching the nesting spec defines), and a
+/// selector without `&` gets the implicit descendant
+/// combinator (a leading explicit combinator is kept).
+fn desugar_nested(parent: &str, nested: &str) -> String {
+    let mut out = String::new();
+    let mut found = false;
+    let mut quote: Option<char> = None;
+    let mut bracket = 0i32;
+    let mut rest = nested;
+    while !rest.is_empty() {
+        let ch = rest.chars().next().unwrap();
+        match quote {
+            Some(q) => {
+                out.push(ch);
+                if ch == '\\' {
+                    if let Some(next) = rest[ch.len_utf8()..].chars().next() {
+                        out.push(next);
+                        rest = &rest[ch.len_utf8() + next.len_utf8()..];
+                        continue;
+                    }
+                }
+                if ch == q || ch == '\n' {
+                    quote = None;
+                }
+                rest = &rest[ch.len_utf8()..];
+            }
+            None => {
+                if ch == '\\' {
+                    let span = escape_span(rest).unwrap_or(1);
+                    out.push_str(&rest[..span]);
+                    rest = &rest[span..];
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    out.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                } else if ch == '[' {
+                    bracket += 1;
+                    out.push(ch);
+                    rest = &rest[1..];
+                } else if ch == ']' {
+                    bracket -= 1;
+                    out.push(ch);
+                    rest = &rest[1..];
+                } else if ch == '&' && bracket <= 0 {
+                    found = true;
+                    out.push_str(":is(");
+                    out.push_str(parent);
+                    out.push(')');
+                    rest = &rest[1..];
+                } else {
+                    out.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+        }
+    }
+    if found {
+        out
+    } else {
+        format!(":is({parent}) {nested}")
+    }
+}
+
+/// Emit one declaration chunk as rules for every selector in
+/// the list (all-or-nothing was validated by the caller).
+fn emit_declaration_chunk(
+    selectors: &[Selector],
+    decl_text: &str,
+    ctx: &CssCtx,
+    sheet: &mut StyleSheet,
+) {
+    let decls = parse_declarations_full(decl_text);
+    if decls.is_empty() {
+        return;
+    }
+    for selector in selectors {
+        if sheet.rules.len() >= MAX_CSS_RULES {
+            return;
+        }
+        sheet.rules.push(StyleRule {
+            selector: selector.clone(),
+            declarations: decls
+                .iter()
+                .map(|d| (d.name.clone(), d.value.clone()))
+                .collect(),
+            important: decls.iter().map(|d| d.important).collect(),
+            media: ctx.media.clone(),
+            layer: ctx.layer.clone(),
+        });
+    }
+}
+
+/// Parse a selector list: every selector must be valid or the
+/// whole list (and its rule) is invalid.
+fn parse_selector_list(text: &str) -> Option<Vec<Selector>> {
+    let mut selectors = Vec::new();
+    for one in split_top_level(text, ',') {
+        selectors.push(parse_selector(trim_css(one))?);
+        if selectors.len() > MAX_CSS_RULES {
+            break;
+        }
+    }
+    if selectors.is_empty() {
+        None
+    } else {
+        Some(selectors)
+    }
+}
+
+/// Parse a style rule body: declaration chunks interleaved
+/// with nested rules (CSS Nesting). Chunk order around nested
+/// rules is preserved by emitting each chunk as its own rule.
+fn parse_style_body(
+    body: &str,
+    selector_text: &str,
+    ctx: &CssCtx,
+    sheet: &mut StyleSheet,
+    depth: usize,
+    state: &mut CssParseState,
+) {
+    if depth > 32 {
+        return;
+    }
+    let Some(selectors) = parse_selector_list(selector_text) else {
+        return;
+    };
+    let mut decl_start = 0usize;
+    let mut segment_start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = 0usize;
+    while i < body.len() {
+        let ch = body[i..].chars().next().unwrap();
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    i += escape_span(&body[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\\' => {
+                    i += escape_span(&body[i..]).unwrap_or(1);
+                    continue;
+                }
+                '"' | '\'' => quote = Some(ch),
+                '(' => paren += 1,
+                ')' => paren -= 1,
+                '[' => bracket += 1,
+                ']' => bracket -= 1,
+                ';' if paren <= 0 && bracket <= 0 => {
+                    segment_start = i + 1;
+                }
+                '{' if paren <= 0 && bracket <= 0 => {
+                    let segment = trim_css(&body[segment_start..i]);
+                    // A custom property value may carry a
+                    // `{...}` block; that brace is value, not
+                    // a nested rule.
+                    let is_custom_decl = segment.starts_with("--")
+                        && segment
+                            .split_once(':')
+                            .is_some_and(|(name, _)| !trim_css(name).contains(char::is_whitespace));
+                    let (nested_body, after) = take_block(&body[i + 1..]);
+                    let after_index = body.len() - after.len();
+                    if is_custom_decl {
+                        i = after_index;
+                        continue;
+                    }
+                    emit_declaration_chunk(
+                        &selectors,
+                        &body[decl_start..segment_start],
+                        ctx,
+                        sheet,
+                    );
+                    // Re-dispatch the nested rule through the
+                    // block parser with this rule as parent, so
+                    // nested @media/@layer/@supports and style
+                    // rules share one code path.
+                    let synthetic = format!("{segment} {{{nested_body}}}");
+                    let mut nested_ctx = ctx.clone();
+                    nested_ctx.parent = Some(selector_text.to_string());
+                    parse_css_block(&synthetic, &nested_ctx, sheet, depth + 1, state);
+                    i = after_index;
+                    decl_start = i;
+                    segment_start = i;
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        i += ch.len_utf8();
+    }
+    emit_declaration_chunk(&selectors, &body[decl_start..], ctx, sheet);
+}
+
+/// Recursive rule-block parser: style rules (with nesting),
+/// `@media` / `@supports` / `@layer` / `@container` nesting,
+/// `@font-face`, `@keyframes`, `@import` and `@layer`
+/// statements; other at-rules (`@page`, `@scope`,
+/// `@starting-style`, unknown) are skipped whole, labeled.
+fn parse_css_block(
+    css: &str,
+    ctx: &CssCtx,
+    sheet: &mut StyleSheet,
+    depth: usize,
+    state: &mut CssParseState,
+) {
+    if depth > 32 {
         return;
     }
     let mut rest = css;
@@ -3515,192 +4555,361 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
         if sheet.rules.len() >= MAX_CSS_RULES {
             return;
         }
-        rest = rest.trim_start();
+        // Stray closers/semicolons and CDO/CDC tokens are
+        // skipped; the following rule still parses.
+        loop {
+            rest = trim_css_start(rest);
+            if let Some(stripped) = rest
+                .strip_prefix('}')
+                .or_else(|| rest.strip_prefix(';'))
+                .or_else(|| rest.strip_prefix("<!--"))
+                .or_else(|| rest.strip_prefix("-->"))
+            {
+                rest = stripped;
+            } else {
+                break;
+            }
+        }
         if rest.is_empty() {
             return;
         }
-        // Prelude ends at '{' (block) or ';' (statement).
+        // Prelude ends at '{' (block), ';' (statement), or a
+        // stray '}' (discard the segment).
         let mut quote: Option<char> = None;
         let mut paren = 0i32;
         let mut bracket = 0i32;
         let mut end: Option<(usize, char)> = None;
-        for (i, ch) in rest.char_indices() {
+        let mut i = 0usize;
+        while i < rest.len() {
+            let ch = rest[i..].chars().next().unwrap();
             match quote {
                 Some(q) => {
-                    if ch == q {
+                    if ch == '\\' {
+                        i += escape_span(&rest[i..]).unwrap_or(1);
+                        continue;
+                    }
+                    if ch == q || ch == '\n' {
                         quote = None;
                     }
                 }
                 None => match ch {
+                    '\\' => {
+                        i += escape_span(&rest[i..]).unwrap_or(1);
+                        continue;
+                    }
                     '"' | '\'' => quote = Some(ch),
                     '(' => paren += 1,
                     ')' => paren -= 1,
                     '[' => bracket += 1,
                     ']' => bracket -= 1,
-                    '{' | ';' if paren <= 0 && bracket <= 0 => {
+                    '{' | ';' | '}' if paren <= 0 && bracket <= 0 => {
                         end = Some((i, ch));
                         break;
                     }
                     _ => {}
                 },
             }
+            i += ch.len_utf8();
         }
-        let Some((idx, kind)) = end else { return };
-        let prelude = rest[..idx].trim();
-        if kind == ';' {
-            if sheet.imports.len() < MAX_CSS_IMPORTS {
-                if let Some(import) = parse_import(prelude) {
-                    sheet.imports.push(import);
+        let Some((idx, kind)) = end else {
+            // EOF: a trailing declaration chunk inside a nested
+            // conditional, or a trailing @layer/@import
+            // statement, still counts; anything else is dropped.
+            let tail = trim_css(rest);
+            if tail.starts_with('@') {
+                handle_css_statement(tail, ctx, sheet, depth, state);
+            } else if let Some(parent) = &ctx.parent {
+                if let Some(selectors) = parse_selector_list(parent) {
+                    emit_declaration_chunk(&selectors, tail, ctx, sheet);
                 }
             }
+            return;
+        };
+        let prelude = trim_css(&rest[..idx]);
+        if kind == ';' {
+            handle_css_statement(prelude, ctx, sheet, depth, state);
             rest = &rest[idx + 1..];
             continue;
         }
-        // Find the matching close brace (quote-aware).
-        let body_start = idx + 1;
-        let mut brace = 1i32;
-        let mut quote: Option<char> = None;
-        let mut close: Option<usize> = None;
-        for (i, ch) in rest[body_start..].char_indices() {
-            match quote {
-                Some(q) => {
-                    if ch == q {
-                        quote = None;
-                    }
-                }
-                None => match ch {
-                    '"' | '\'' => quote = Some(ch),
-                    '{' => brace += 1,
-                    '}' => {
-                        brace -= 1;
-                        if brace == 0 {
-                            close = Some(body_start + i);
-                            break;
+        if kind == '}' {
+            rest = &rest[idx + 1..];
+            continue;
+        }
+        let (body, after) = take_block(&rest[idx + 1..]);
+        rest = after;
+
+        if let Some(at) = prelude.strip_prefix('@') {
+            let Some((name, after_name)) = read_css_ident(at) else {
+                state.seen_non_import_rule = true;
+                continue;
+            };
+            let name = name.to_ascii_lowercase();
+            let after_name = trim_css(after_name);
+            match name.as_str() {
+                "font-face" if ctx.parent.is_none() => {
+                    state.seen_non_import_rule = true;
+                    if sheet.font_faces.len() < MAX_FONT_FACES {
+                        if let Some(face) =
+                            crate::webfonts::font_face_from_declarations(&parse_declarations(body))
+                        {
+                            sheet.font_faces.push(face);
                         }
                     }
-                    _ => {}
-                },
-            }
-        }
-        let Some(close) = close else { return };
-        let body = &rest[body_start..close];
-        rest = &rest[close + 1..];
-
-        let lower = prelude.to_ascii_lowercase();
-        if lower == "@font-face" {
-            if sheet.font_faces.len() < MAX_FONT_FACES {
-                if let Some(face) =
-                    crate::webfonts::font_face_from_declarations(&parse_declarations(body))
-                {
-                    sheet.font_faces.push(face);
+                }
+                "media" => {
+                    state.seen_non_import_rule = true;
+                    let inner = parse_media_query_list(&sentinel_to_space(after_name));
+                    let combined = match &ctx.media {
+                        None => Some(inner),
+                        Some(outer) => outer.and(&inner),
+                    };
+                    if let Some(combined) = combined {
+                        let mut inner_ctx = ctx.clone();
+                        inner_ctx.media = Some(combined);
+                        parse_css_block(body, &inner_ctx, sheet, depth + 1, state);
+                    }
+                }
+                "supports" => {
+                    state.seen_non_import_rule = true;
+                    if supports_condition(&sentinel_to_space(after_name)) {
+                        parse_css_block(body, ctx, sheet, depth + 1, state);
+                    }
+                }
+                "layer" => {
+                    state.seen_non_import_rule = true;
+                    let segments = if after_name.is_empty() {
+                        anonymous_layer(state)
+                    } else {
+                        match parse_layer_name(after_name) {
+                            Some(segments) => segments,
+                            None => continue,
+                        }
+                    };
+                    let mut path = ctx.layer.clone().unwrap_or_default();
+                    path.extend(segments);
+                    if sheet.register_layer(&path) {
+                        let mut inner_ctx = ctx.clone();
+                        inner_ctx.layer = Some(path);
+                        parse_css_block(body, &inner_ctx, sheet, depth + 1, state);
+                    }
+                }
+                "container" => {
+                    state.seen_non_import_rule = true;
+                    // Container queries are approximated against
+                    // the viewport (no per-element container
+                    // size yet).
+                    let cond = sentinel_to_space(after_name);
+                    let features: Vec<String> = cond
+                        .split('(')
+                        .skip(1)
+                        .filter_map(|s| s.split(')').next())
+                        .map(|f| format!("({})", f.trim()))
+                        .collect();
+                    if features.is_empty() {
+                        parse_css_block(body, ctx, sheet, depth + 1, state);
+                    } else {
+                        let inner = parse_media_query_list(&features.join(" and "));
+                        let combined = match &ctx.media {
+                            None => Some(inner),
+                            Some(outer) => outer.and(&inner),
+                        };
+                        if let Some(combined) = combined {
+                            let mut inner_ctx = ctx.clone();
+                            inner_ctx.media = Some(combined);
+                            parse_css_block(body, &inner_ctx, sheet, depth + 1, state);
+                        }
+                    }
+                }
+                "keyframes" | "-webkit-keyframes" => {
+                    state.seen_non_import_rule = true;
+                    let keyframe_name = sentinel_to_space(after_name);
+                    let keyframe_name = keyframe_name.trim();
+                    if sheet.keyframes.len() < crate::css_anim::MAX_KEYFRAMES_RULES {
+                        if let Some(rule) = crate::css_anim::parse_keyframes(keyframe_name, body) {
+                            sheet.keyframes.push(rule);
+                        }
+                    }
+                }
+                // @page, @scope, @starting-style, @import with a
+                // block, unknown at-rules: skipped whole.
+                _ => {
+                    state.seen_non_import_rule = true;
+                    continue;
                 }
             }
-        } else if let Some(query) = lower.strip_prefix("@media") {
-            let inner = parse_media_query_list(query.trim());
-            let combined = match &media {
-                None => Some(inner),
-                Some(outer) => outer.and(&inner),
-            };
-            if let Some(combined) = combined {
-                parse_css_block(body, Some(combined), sheet, depth + 1);
-            }
-        } else if let Some(cond) = lower.strip_prefix("@supports") {
-            if supports_condition(cond.trim()) {
-                parse_css_block(body, media.clone(), sheet, depth + 1);
-            }
-        } else if lower.starts_with("@layer") {
-            // Layer order is not modeled; inner rules apply in
-            // source order (labeled subset).
-            parse_css_block(body, media.clone(), sheet, depth + 1);
-        } else if let Some(cond) = lower.strip_prefix("@container") {
-            // Container queries are approximated against the
-            // viewport (no per-element container size yet).
-            let features: Vec<String> = cond
-                .split('(')
-                .skip(1)
-                .filter_map(|s| s.split(')').next())
-                .map(|f| format!("({})", f.trim()))
-                .collect();
-            if features.is_empty() {
-                parse_css_block(body, media.clone(), sheet, depth + 1);
-            } else {
-                let inner = parse_media_query_list(&features.join(" and "));
-                let combined = match &media {
-                    None => Some(inner),
-                    Some(outer) => outer.and(&inner),
-                };
-                if let Some(combined) = combined {
-                    parse_css_block(body, Some(combined), sheet, depth + 1);
-                }
-            }
-        } else if lower.starts_with("@keyframes") || lower.starts_with("@-webkit-keyframes") {
-            // Name keeps authored case (custom-ident); slice
-            // the keyword off the original prelude by length.
-            let kw = if lower.starts_with("@-webkit-keyframes") {
-                "@-webkit-keyframes".len()
-            } else {
-                "@keyframes".len()
-            };
-            let name = prelude.get(kw..).unwrap_or("").trim();
-            if sheet.keyframes.len() < crate::css_anim::MAX_KEYFRAMES_RULES {
-                if let Some(rule) = crate::css_anim::parse_keyframes(name, body) {
-                    sheet.keyframes.push(rule);
-                }
-            }
-        } else if prelude.starts_with('@') || prelude.is_empty() {
-            // @page/unknown: skipped whole.
+        } else if prelude.is_empty() {
             continue;
         } else {
-            let decls = parse_declarations_full(body);
-            if decls.is_empty() {
-                continue;
-            }
-            for one in split_top_level(prelude, ',') {
-                if sheet.rules.len() >= MAX_CSS_RULES {
-                    break;
+            state.seen_non_import_rule = true;
+            let selector_text = match &ctx.parent {
+                Some(parent) => {
+                    // Bound desugaring blowup from hostile
+                    // nesting; past this the nested rule drops.
+                    if parent.len() + prelude.len() > 32_768 {
+                        continue;
+                    }
+                    desugar_nested(parent, prelude)
                 }
-                if let Some(selector) = parse_selector(one.trim()) {
-                    sheet.rules.push(StyleRule {
-                        selector,
-                        declarations: decls
-                            .iter()
-                            .map(|d| (d.name.clone(), d.value.clone()))
-                            .collect(),
-                        important: decls.iter().map(|d| d.important).collect(),
-                        media: media.clone(),
-                    });
-                }
-            }
+                None => prelude.to_string(),
+            };
+            parse_style_body(body, &selector_text, ctx, sheet, depth, state);
         }
     }
 }
 
-/// `@import "x.css"`, `@import url(x.css) screen;` -> href.
-/// A trailing media query on the import is not modeled (the
-/// imported sheet applies unconditionally -- labeled subset).
-fn parse_import(prelude: &str) -> Option<String> {
-    let rest = prelude
-        .to_ascii_lowercase()
-        .strip_prefix("@import")
-        .map(|_| &prelude["@import".len()..])?
-        .trim();
-    if let Some(url) = rest.strip_prefix("url(") {
-        let inner = url.split(')').next()?.trim();
-        let inner = inner.trim_matches(['"', '\'']);
-        return (!inner.is_empty()).then(|| inner.to_string());
+/// One `;`-terminated statement: `@import`, `@layer a, b;`,
+/// `@charset`/`@namespace` (skipped), or a declaration chunk
+/// inside a nested conditional rule.
+fn handle_css_statement(
+    prelude: &str,
+    ctx: &CssCtx,
+    sheet: &mut StyleSheet,
+    depth: usize,
+    state: &mut CssParseState,
+) {
+    if let Some(at) = prelude.strip_prefix('@') {
+        let Some((name, after_name)) = read_css_ident(at) else {
+            state.seen_non_import_rule = true;
+            return;
+        };
+        let name = name.to_ascii_lowercase();
+        let after_name = trim_css(after_name);
+        match name.as_str() {
+            "import" => {
+                // Only at the top of the sheet, before every
+                // rule except @charset and @layer statements.
+                if depth == 0
+                    && ctx.parent.is_none()
+                    && ctx.layer.is_none()
+                    && !state.seen_non_import_rule
+                    && sheet.imports.len() < MAX_CSS_IMPORTS
+                {
+                    if let Some(import) = parse_import(after_name, sheet, state) {
+                        sheet.imports.push(import);
+                    }
+                }
+            }
+            "layer" => {
+                // Order statement: register every named layer
+                // (relative to the enclosing layer). An invalid
+                // name invalidates the whole statement.
+                let mut paths = Vec::new();
+                for one in split_top_level(after_name, ',') {
+                    match parse_layer_name(one) {
+                        Some(segments) => {
+                            let mut path = ctx.layer.clone().unwrap_or_default();
+                            path.extend(segments);
+                            paths.push(path);
+                        }
+                        None => return,
+                    }
+                }
+                for path in &paths {
+                    sheet.register_layer(path);
+                }
+            }
+            "charset" => {}
+            _ => {
+                state.seen_non_import_rule = true;
+            }
+        }
+    } else if let Some(parent) = &ctx.parent {
+        if let Some(selectors) = parse_selector_list(parent) {
+            emit_declaration_chunk(&selectors, prelude, ctx, sheet);
+        }
     }
-    let quote = rest.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let inner: String = rest[1..].chars().take_while(|c| *c != quote).collect();
-        return (!inner.is_empty()).then_some(inner);
-    }
-    None
 }
 
-/// `@supports` condition evaluation against the properties this
-/// engine actually applies. Supports `not`/`and`/`or` and
-/// parenthesized `(property: value)` / `(property)` tests;
-/// `selector(...)` tests parse the selector.
+/// `@import "x.css"`, `@import url(x.css) layer(name)
+/// supports(display: flex) screen;` -> the import rule.
+fn parse_import(
+    after_name: &str,
+    sheet: &mut StyleSheet,
+    state: &mut CssParseState,
+) -> Option<CssImport> {
+    let rest = trim_css(after_name);
+    let (href, mut rest) = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+        let inner = &rest[4..];
+        let close = find_paren_close(&format!("({inner}"))?;
+        // `close` indexes the synthetic '('; the real close
+        // paren is at 3 + close in `rest`.
+        let inside = trim_css(&inner[..close - 1]);
+        let href = if inside.starts_with(['"', '\'']) {
+            decode_css_string(inside)?.0
+        } else {
+            sentinel_to_space(inside).trim().to_string()
+        };
+        (href, &rest[3 + close + 1..])
+    } else if rest.starts_with(['"', '\'']) {
+        let (href, after) = decode_css_string(rest)?;
+        (href, after)
+    } else {
+        return None;
+    };
+    if href.is_empty() {
+        return None;
+    }
+    let mut layer: Option<Vec<String>> = None;
+    let mut supports: Option<String> = None;
+    loop {
+        rest = trim_css(rest);
+        if rest.len() >= 5
+            && rest[..5].eq_ignore_ascii_case("layer")
+            && (rest.len() == 5 || rest[5..].starts_with(['(', ' ', '\t', '\n', COMMENT_SENTINEL]))
+            && layer.is_none()
+        {
+            let after = trim_css(&rest[5..]);
+            if let Some(paren) = after.strip_prefix('(') {
+                let close = find_paren_close(&format!("({paren}"))?;
+                let path = parse_layer_name(&paren[..close - 1])?;
+                sheet.register_layer(&path);
+                layer = Some(path);
+                rest = &after[close + 1..];
+            } else {
+                let path = anonymous_layer(state);
+                sheet.register_layer(&path);
+                layer = Some(path);
+                rest = after;
+            }
+        } else if rest.len() >= 9
+            && rest[..9].eq_ignore_ascii_case("supports(")
+            && supports.is_none()
+        {
+            let after = &rest[8..];
+            let close = find_paren_close(after)?;
+            supports = Some(sentinel_to_space(&after[1..close]));
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    let media = {
+        let media = sentinel_to_space(trim_css(rest));
+        let media = media.trim();
+        if media.is_empty() {
+            None
+        } else {
+            Some(media.to_string())
+        }
+    };
+    let layer_order_index = match &layer {
+        Some(path) => sheet
+            .layer_order
+            .iter()
+            .position(|p| p == path)
+            .map(|i| i + 1)
+            .unwrap_or(sheet.layer_order.len()),
+        None => sheet.layer_order.len(),
+    };
+    Some(CssImport {
+        href,
+        layer,
+        supports,
+        media,
+        layer_order_index,
+    })
+}
+
 /// Properties `apply_declarations` understands (keep in
 /// sync). Shared by `@supports` evaluation and the CSSOM
 /// surface: a known-but-unset property reads as "" on
@@ -4050,20 +5259,35 @@ const MAX_SELECTOR_DEPTH: usize = 32;
 const MAX_SELECTOR_PARTS: usize = 64;
 
 pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
-    parse_selector_inner(text, false, 0)
+    // Selectors from JS / @supports may carry comments too.
+    let cleaned = strip_css_comments(text);
+    parse_selector_inner(&cleaned, false, true, 0)
 }
 
-/// `in_has`: inside a `:has()` argument, where nested `:has` and
-/// pseudo-elements are invalid (Selectors 4).
-fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Selector> {
+/// `in_has`: inside a `:has()` argument, where nested `:has`
+/// is invalid (Selectors 4). `allow_pseudo_element`: only a
+/// top-level complex selector may carry one, as its final
+/// component; inside `:not`/`:is`/`:where`/`:has`/`:nth-*(of)`
+/// arguments pseudo-elements are invalid.
+fn parse_selector_inner(
+    text: &str,
+    in_has: bool,
+    allow_pseudo_element: bool,
+    depth: usize,
+) -> Option<Selector> {
     if depth > MAX_SELECTOR_DEPTH {
         return None;
     }
-    let text = text.trim();
+    let text = trim_css(text);
     if text.is_empty() {
         return None;
     }
     // Tokenize into compounds and combinators at depth 0.
+    // Escapes are literal (an escaped space/combinator/bracket
+    // is part of the compound, and a hex escape's whitespace
+    // terminator is consumed by the escape), quotes protect
+    // their contents, and comment sentinels vanish without
+    // becoming a descendant combinator.
     #[derive(Debug)]
     enum Tok {
         Compound(String),
@@ -4074,44 +5298,73 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
     let mut paren = 0i32;
     let mut bracket = 0i32;
     let mut quote: Option<char> = None;
-    let mut chars = text.chars().peekable();
+    let mut rest = text;
     let flush = |current: &mut String, toks: &mut Vec<Tok>| {
-        if !current.trim().is_empty() {
-            toks.push(Tok::Compound(current.trim().to_string()));
+        if !trim_css(current).is_empty() {
+            toks.push(Tok::Compound(trim_css(current).to_string()));
         }
         current.clear();
     };
-    while let Some(ch) = chars.next() {
+    while !rest.is_empty() {
+        let ch = rest.chars().next().unwrap();
         match quote {
             Some(q) => {
+                if ch == '\\' {
+                    let span = escape_span(rest).unwrap_or(1);
+                    current.push_str(&rest[..span]);
+                    rest = &rest[span..];
+                    continue;
+                }
                 current.push(ch);
-                if ch == q {
+                if ch == q || ch == '\n' {
                     quote = None;
                 }
+                rest = &rest[ch.len_utf8()..];
                 continue;
             }
             None => {}
         }
         match ch {
+            COMMENT_SENTINEL => {
+                rest = &rest[1..];
+            }
+            '\\' => {
+                let span = escape_span(rest)?;
+                current.push_str(&rest[..span]);
+                rest = &rest[span..];
+            }
             '"' | '\'' => {
                 quote = Some(ch);
                 current.push(ch);
+                rest = &rest[1..];
             }
             '(' => {
                 paren += 1;
                 current.push(ch);
+                rest = &rest[1..];
             }
             ')' => {
                 paren -= 1;
                 current.push(ch);
+                rest = &rest[1..];
             }
             '[' => {
                 bracket += 1;
                 current.push(ch);
+                rest = &rest[1..];
             }
             ']' => {
                 bracket -= 1;
                 current.push(ch);
+                rest = &rest[1..];
+            }
+            '|' if paren == 0 && bracket == 0 && rest.starts_with("||") => {
+                flush(&mut current, &mut toks);
+                if matches!(toks.last(), Some(Tok::Combinator(Combinator::Descendant))) {
+                    toks.pop();
+                }
+                toks.push(Tok::Combinator(Combinator::Column));
+                rest = &rest[2..];
             }
             '>' | '+' | '~' if paren == 0 && bracket == 0 => {
                 flush(&mut current, &mut toks);
@@ -4124,16 +5377,24 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
                     '+' => Combinator::AdjacentSibling,
                     _ => Combinator::GeneralSibling,
                 }));
+                rest = &rest[1..];
             }
             c if c.is_whitespace() && paren == 0 && bracket == 0 => {
-                let had_compound = !current.trim().is_empty();
+                let had_compound = !trim_css(&current).is_empty();
                 flush(&mut current, &mut toks);
                 if had_compound && !matches!(toks.last(), Some(Tok::Combinator(_))) {
                     toks.push(Tok::Combinator(Combinator::Descendant));
                 }
+                rest = &rest[ch.len_utf8()..];
             }
-            _ => current.push(ch),
+            _ => {
+                current.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
         }
+    }
+    if quote.is_some() || paren != 0 || bracket != 0 {
+        return None;
     }
     flush(&mut current, &mut toks);
     if matches!(toks.last(), Some(Tok::Combinator(Combinator::Descendant))) {
@@ -4158,10 +5419,10 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
                 if !expect_compound {
                     return None;
                 }
-                let (simple, spec) = parse_compound(&text, in_has, depth)?;
-                specificity.0 += spec.0;
-                specificity.1 += spec.1;
-                specificity.2 += spec.2;
+                let (simple, spec) = parse_compound(&text, in_has, allow_pseudo_element, depth)?;
+                specificity.0 = specificity.0.saturating_add(spec.0);
+                specificity.1 = specificity.1.saturating_add(spec.1);
+                specificity.2 = specificity.2.saturating_add(spec.2);
                 parts.push(simple);
                 expect_compound = false;
             }
@@ -4177,6 +5438,13 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
     if parts.is_empty() || expect_compound {
         return None;
     }
+    // A pseudo-element is only valid in the final compound.
+    if parts[..parts.len() - 1]
+        .iter()
+        .any(|part| part.has_pseudo_element)
+    {
+        return None;
+    }
     Some(Selector {
         parts,
         combinators,
@@ -4184,59 +5452,132 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
     })
 }
 
+/// Read a CSS identifier (CSS Syntax "consume an ident
+/// sequence"): escapes decode (hex included), the first
+/// character must be a letter, `_`, non-ASCII, an escape, or
+/// `-` followed by one of those or another `-` (so `--` and
+/// `-a` are idents, `-`, `-1`, and `123` are not).
 fn read_css_ident(text: &str) -> Option<(String, &str)> {
+    fn is_name_start(ch: char) -> bool {
+        ch.is_ascii_alphabetic() || ch == '_' || (ch as u32) >= 0x80
+    }
+    fn is_name_char(ch: char) -> bool {
+        is_name_start(ch) || ch.is_ascii_digit() || ch == '-'
+    }
     let mut name = String::new();
-    let mut chars = text.char_indices();
-    let mut end = 0;
-    while let Some((i, ch)) = chars.next() {
-        if ch == '\\' {
-            // Simple escape: the next char is literal (hex escapes
-            // are not decoded -- labeled subset).
-            match chars.next() {
-                Some((j, escaped)) => {
-                    name.push(escaped);
-                    end = j + escaped.len_utf8();
-                }
-                None => return None,
-            }
-        } else if ch.is_alphanumeric() || ch == '-' || ch == '_' || (ch as u32) >= 0x80 {
+    let mut rest = text;
+    // First unit, with ident-start validation.
+    if let Some(stripped) = rest.strip_prefix('-') {
+        name.push('-');
+        rest = stripped;
+        if let Some(stripped) = rest.strip_prefix('-') {
+            name.push('-');
+            rest = stripped;
+        } else if rest.starts_with('\\') {
+            let (ch, span) = decode_escape(rest)?;
             name.push(ch);
-            end = i + ch.len_utf8();
+            rest = &rest[span..];
         } else {
-            break;
+            let ch = rest.chars().next()?;
+            if !is_name_start(ch) {
+                return None;
+            }
+            name.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    } else if rest.starts_with('\\') {
+        let (ch, span) = decode_escape(rest)?;
+        name.push(ch);
+        rest = &rest[span..];
+    } else {
+        let ch = rest.chars().next()?;
+        if !is_name_start(ch) {
+            return None;
+        }
+        name.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    while !rest.is_empty() {
+        if rest.starts_with('\\') {
+            let (ch, span) = decode_escape(rest)?;
+            name.push(ch);
+            rest = &rest[span..];
+        } else {
+            let ch = rest.chars().next().unwrap();
+            if !is_name_char(ch) {
+                break;
+            }
+            name.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
     }
-    if name.is_empty() {
-        None
-    } else {
-        Some((name, &text[end..]))
-    }
+    Some((name, rest))
 }
 
 fn parse_compound(
     text: &str,
     in_has: bool,
+    allow_pseudo_element: bool,
     depth: usize,
 ) -> Option<(SimpleSelector, (u32, u32, u32))> {
     let mut simple = SimpleSelector {
         tag: None,
         classes: Vec::new(),
-        id: None,
+        ids: Vec::new(),
         attrs: Vec::new(),
         pseudos: Vec::new(),
+        has_pseudo_element: false,
     };
     let mut spec = (0u32, 0u32, 0u32);
     let mut rest = text;
+    // Optional type/universal selector with an optional
+    // namespace prefix: `*|div` and `|div` match this DOM's
+    // no-namespace elements; `ns|div` is valid but never
+    // matches (no namespace declarations are modeled).
+    let mut named_namespace = false;
+    if let Some(stripped) = rest.strip_prefix("*|") {
+        rest = stripped;
+    } else if let Some(stripped) = rest.strip_prefix('|') {
+        rest = stripped;
+    } else if !rest.starts_with(['.', '#', '[', ':']) {
+        // `ns|div` / `ns|*`: an ident directly followed by a
+        // single `|` (not the column combinator, already
+        // tokenized away at depth 0).
+        if let Some((ns, after)) = read_css_ident(rest) {
+            if let Some(stripped) = after.strip_prefix('|') {
+                if !stripped.starts_with('|') {
+                    named_namespace = true;
+                    let _ = ns;
+                    rest = stripped;
+                }
+            }
+        }
+    }
     if let Some(stripped) = rest.strip_prefix('*') {
-        simple.tag = Some("*".into());
+        simple.tag = Some(if named_namespace {
+            "\0ns\0*".into()
+        } else {
+            "*".into()
+        });
         rest = stripped;
     } else if !rest.starts_with(['.', '#', '[', ':']) {
         let (tag, after) = read_css_ident(rest)?;
         spec.2 += 1;
-        simple.tag = Some(tag.to_ascii_lowercase());
+        simple.tag = Some(if named_namespace {
+            format!("\0ns\0{}", tag.to_ascii_lowercase())
+        } else {
+            tag.to_ascii_lowercase()
+        });
         rest = after;
+    } else if named_namespace {
+        // `ns|.class` has no type selector: invalid.
+        return None;
     }
     while !rest.is_empty() {
+        // A pseudo-element must be the final component.
+        if simple.has_pseudo_element {
+            return None;
+        }
         match rest.chars().next()? {
             '.' => {
                 let (name, after) = read_css_ident(&rest[1..])?;
@@ -4247,7 +5588,7 @@ fn parse_compound(
             '#' => {
                 let (name, after) = read_css_ident(&rest[1..])?;
                 spec.0 += 1;
-                simple.id = Some(name);
+                simple.ids.push(name);
                 rest = after;
             }
             '[' => {
@@ -4268,17 +5609,33 @@ fn parse_compound(
                 } else {
                     (None, after)
                 };
-                if pseudo_element && in_has {
-                    // Pseudo-elements are invalid inside :has().
-                    return None;
-                }
                 if pseudo_element || matches!(name.as_str(), "before" | "after") {
                     // ::before/::after generate content boxes
                     // (string/attr content). Other pseudo-
-                    // elements (first-line, selection, ...)
-                    // generate boxes this engine does not
-                    // create; the rule does not apply.
+                    // elements (first-line, selection, slotted,
+                    // part, ...) generate boxes this engine does
+                    // not create; the rule does not apply.
+                    // Pseudo-elements take no argument here
+                    // except the functional ones below, and are
+                    // invalid inside functional pseudo-classes.
+                    if !allow_pseudo_element {
+                        return None;
+                    }
+                    let functional = matches!(
+                        name.as_str(),
+                        "slotted"
+                            | "part"
+                            | "highlight"
+                            | "view-transition-old"
+                            | "view-transition-new"
+                            | "view-transition-group"
+                            | "view-transition-image-pair"
+                    );
+                    if functional != arg.is_some() {
+                        return None;
+                    }
                     spec.2 += 1;
+                    simple.has_pseudo_element = true;
                     simple.pseudos.push(match name.as_str() {
                         "before" => PseudoClass::Before,
                         "after" => PseudoClass::After,
@@ -4286,9 +5643,9 @@ fn parse_compound(
                     });
                 } else {
                     let (pseudo, pseudo_spec) = parse_pseudo(&name, arg, in_has, depth)?;
-                    spec.0 += pseudo_spec.0;
-                    spec.1 += pseudo_spec.1;
-                    spec.2 += pseudo_spec.2;
+                    spec.0 = spec.0.saturating_add(pseudo_spec.0);
+                    spec.1 = spec.1.saturating_add(pseudo_spec.1);
+                    spec.2 = spec.2.saturating_add(pseudo_spec.2);
                     simple.pseudos.push(pseudo);
                 }
                 rest = after;
@@ -4301,19 +5658,30 @@ fn parse_compound(
 
 fn find_attr_close(text: &str) -> Option<usize> {
     let mut quote: Option<char> = None;
-    for (i, ch) in text.char_indices().skip(1) {
+    let mut i = 1usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
         match quote {
             Some(q) => {
-                if ch == q {
+                if ch == '\\' {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
                     quote = None;
                 }
             }
             None => match ch {
+                '\\' => {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
                 '"' | '\'' => quote = Some(ch),
                 ']' => return Some(i),
                 _ => {}
             },
         }
+        i += ch.len_utf8();
     }
     None
 }
@@ -4321,17 +5689,30 @@ fn find_attr_close(text: &str) -> Option<usize> {
 fn find_paren_close(text: &str) -> Option<usize> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
-    for (i, ch) in text.char_indices() {
+    let mut bracket = 0i32;
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
         match quote {
             Some(q) => {
-                if ch == q {
+                if ch == '\\' {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
                     quote = None;
                 }
             }
             None => match ch {
+                '\\' => {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
                 '"' | '\'' => quote = Some(ch),
-                '(' => depth += 1,
-                ')' => {
+                '[' => bracket += 1,
+                ']' => bracket -= 1,
+                '(' if bracket <= 0 => depth += 1,
+                ')' if bracket <= 0 => {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
@@ -4340,17 +5721,38 @@ fn find_paren_close(text: &str) -> Option<usize> {
                 _ => {}
             },
         }
+        i += ch.len_utf8();
     }
     None
 }
 
 fn parse_attr_selector(inner: &str) -> Option<AttrSelector> {
-    let inner = inner.trim();
+    let inner = trim_css(inner);
+    // Optional namespace prefix, as for type selectors.
+    let (named_namespace, inner) = if let Some(stripped) = inner.strip_prefix("*|") {
+        (false, trim_css(stripped))
+    } else if inner.starts_with('|') && !inner.starts_with("|=") {
+        (false, trim_css(&inner[1..]))
+    } else {
+        (false, inner)
+    };
     let (name, rest) = read_css_ident(inner)?;
-    let rest = rest.trim();
+    let (named_namespace, name, rest) =
+        if !named_namespace && rest.starts_with('|') && !rest.starts_with("|=") {
+            let (attr_name, after) = read_css_ident(trim_css(&rest[1..]))?;
+            (true, attr_name, after)
+        } else {
+            (named_namespace, name, rest)
+        };
+    let name = if named_namespace {
+        format!("\0ns\0{}", name.to_ascii_lowercase())
+    } else {
+        name.to_ascii_lowercase()
+    };
+    let rest = trim_css(rest);
     if rest.is_empty() {
         return Some(AttrSelector {
-            name: name.to_ascii_lowercase(),
+            name,
             op: AttrOp::Exists,
             value: String::new(),
             insensitive: false,
@@ -4371,56 +5773,186 @@ fn parse_attr_selector(inner: &str) -> Option<AttrSelector> {
     } else {
         return None;
     };
-    let rest = rest.trim();
+    let rest = trim_css(rest);
     let (value, rest) = if rest.starts_with(['"', '\'']) {
-        let quote = rest.chars().next()?;
-        let end = rest[1..].find(quote)? + 1;
-        (rest[1..end].to_string(), rest[end + 1..].trim())
+        let (value, after) = decode_css_string(rest)?;
+        (value, trim_css(after))
     } else {
         let (value, after) = read_css_ident(rest)?;
-        (value, after.trim())
+        (value, trim_css(after))
     };
-    let insensitive = match rest {
-        "" => false,
-        "i" | "I" => true,
-        "s" | "S" => false,
-        _ => return None,
+    let insensitive = if rest.is_empty() {
+        false
+    } else {
+        // The `i`/`s` modifier is an ident (escapes allowed)
+        // and must be the whole remainder.
+        let (modifier, after) = read_css_ident(rest)?;
+        if !trim_css(after).is_empty() {
+            return None;
+        }
+        match modifier.to_ascii_lowercase().as_str() {
+            "i" => true,
+            "s" => false,
+            _ => return None,
+        }
     };
     Some(AttrSelector {
-        name: name.to_ascii_lowercase(),
+        name,
         op,
         value,
         insensitive,
     })
 }
 
-fn parse_nth(arg: &str) -> Option<(i32, i32)> {
-    let arg = arg.trim().to_ascii_lowercase().replace(' ', "");
-    // `:nth-child(2n of .item)` selector-filtered form is not
-    // modeled; drop rather than mis-match.
-    if arg.contains("of") {
-        return None;
-    }
-    match arg.as_str() {
+/// The An+B microsyntax (Selectors 4): `odd`, `even`, a bare
+/// integer, or `[+-]?<digits>?n` with an optional signed
+/// offset. Whitespace may surround the offset sign, but not
+/// split a sign from its digits/`n`, nor digits from `n`.
+fn parse_an_plus_b(arg: &str) -> Option<(i32, i32)> {
+    let arg = trim_css(arg);
+    let lower = arg.to_ascii_lowercase();
+    match lower.as_str() {
         "odd" => return Some((2, 1)),
         "even" => return Some((2, 0)),
         _ => {}
     }
-    if let Ok(b) = arg.parse::<i32>() {
-        return Some((0, b));
+    let clamp = |v: i64| v.clamp(-1_000_000, 1_000_000) as i32;
+    let bytes = arg.as_bytes();
+    let mut i = 0usize;
+    let mut sign = 1i64;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if bytes[i] == b'-' {
+            sign = -1;
+        }
+        i += 1;
     }
-    let (a_part, b_part) = arg.split_once('n')?;
-    let a = match a_part {
-        "" | "+" => 1,
-        "-" => -1,
-        other => other.parse::<i32>().ok()?,
-    };
-    let b = if b_part.is_empty() {
-        0
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let digits = &arg[digits_start..i];
+    if i >= bytes.len() {
+        // Bare integer (sign already consumed).
+        if digits.is_empty() {
+            return None;
+        }
+        return Some((0, clamp(sign * digits.parse::<i64>().ok()?)));
+    }
+    if bytes[i] != b'n' && bytes[i] != b'N' {
+        return None;
+    }
+    let a = if digits.is_empty() {
+        sign
     } else {
-        b_part.parse::<i32>().ok()?
+        sign * digits.parse::<i64>().ok()?
     };
-    Some((a, b))
+    i += 1;
+    // Optional offset: whitespace, a sign, optional whitespace,
+    // digits, optional trailing whitespace. Nothing else.
+    let rest = arg[i..].trim_start_matches(|c: char| c.is_whitespace() || c == COMMENT_SENTINEL);
+    if rest.is_empty() {
+        return Some((clamp(a), 0));
+    }
+    let (offset_sign, rest) = if let Some(r) = rest.strip_prefix('+') {
+        (1i64, r)
+    } else if let Some(r) = rest.strip_prefix('-') {
+        (-1i64, r)
+    } else {
+        return None;
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == COMMENT_SENTINEL);
+    let rest = trim_css(rest);
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((clamp(a), clamp(offset_sign * rest.parse::<i64>().ok()?)))
+}
+
+/// `:nth-*(<an+b> [of <selector-list>]?)`. The `of` list is
+/// only valid for `:nth-child`/`:nth-last-child`.
+fn parse_nth(
+    arg: &str,
+    allow_of: bool,
+    in_has: bool,
+    depth: usize,
+) -> Option<((i32, i32), Option<Vec<Selector>>, (u32, u32, u32))> {
+    // Find a top-level whitespace-delimited `of` word.
+    let mut of_at: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = 0usize;
+    while i < arg.len() {
+        let ch = arg[i..].chars().next().unwrap();
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    i += escape_span(&arg[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\\' => {
+                    i += escape_span(&arg[i..]).unwrap_or(1);
+                    continue;
+                }
+                '"' | '\'' => quote = Some(ch),
+                '(' => paren += 1,
+                ')' => paren -= 1,
+                '[' => bracket += 1,
+                ']' => bracket -= 1,
+                _ if paren <= 0
+                    && bracket <= 0
+                    && (arg[i..].starts_with("of ")
+                        || arg[i..].starts_with("of\t")
+                        || arg[i..].starts_with("of\n")
+                        || arg[i..].starts_with("of\0"))
+                    && i > 0
+                    && arg[..i].ends_with(|c: char| c.is_whitespace() || c == COMMENT_SENTINEL) =>
+                {
+                    of_at = Some(i);
+                    break;
+                }
+                _ => {}
+            },
+        }
+        i += ch.len_utf8();
+    }
+    let (anb_text, of_text) = match of_at {
+        Some(at) => (&arg[..at], Some(trim_css(&arg[at + 2..]))),
+        None => (arg, None),
+    };
+    let anb = parse_an_plus_b(anb_text)?;
+    match of_text {
+        None => Some((anb, None, (0, 1, 0))),
+        Some(of_text) => {
+            if !allow_of || of_text.is_empty() {
+                return None;
+            }
+            let mut selectors = Vec::new();
+            for one in split_top_level(of_text, ',') {
+                selectors.push(parse_selector_inner(
+                    trim_css(one),
+                    in_has,
+                    false,
+                    depth + 1,
+                )?);
+            }
+            let max_spec = selectors
+                .iter()
+                .map(|s| s.specificity)
+                .max()
+                .unwrap_or((0, 0, 0));
+            Some((
+                anb,
+                Some(selectors),
+                (max_spec.0, max_spec.1 + 1, max_spec.2),
+            ))
+        }
+    }
 }
 
 fn parse_pseudo(
@@ -4430,9 +5962,19 @@ fn parse_pseudo(
     depth: usize,
 ) -> Option<(PseudoClass, (u32, u32, u32))> {
     let class_spec = (0, 1, 0);
-    let simple = |p: PseudoClass| Some((p, class_spec));
+    // Non-functional pseudo-classes reject an argument;
+    // functional ones require it. Both are invalid selectors
+    // otherwise, never silently reinterpreted.
+    let simple = |p: PseudoClass| {
+        if arg.is_none() {
+            Some((p, class_spec))
+        } else {
+            None
+        }
+    };
     match name {
         "root" => simple(PseudoClass::Root),
+        "scope" => simple(PseudoClass::Scope),
         "empty" => simple(PseudoClass::Empty),
         "first-child" => simple(PseudoClass::FirstChild),
         "last-child" => simple(PseudoClass::LastChild),
@@ -4441,42 +5983,115 @@ fn parse_pseudo(
         "last-of-type" => simple(PseudoClass::LastOfType),
         "only-of-type" => simple(PseudoClass::OnlyOfType),
         "checked" => simple(PseudoClass::Checked),
+        "default" => simple(PseudoClass::DefaultChecked),
         "disabled" => simple(PseudoClass::Disabled),
         "enabled" => simple(PseudoClass::Enabled),
         "required" => simple(PseudoClass::Required),
         "optional" => simple(PseudoClass::Optional),
         "read-only" => simple(PseudoClass::ReadOnly),
+        "read-write" => simple(PseudoClass::ReadWrite),
         "link" | "any-link" => simple(PseudoClass::Link),
-        // Dynamic / interaction state: parse, never match statically.
+        "defined" => simple(PseudoClass::Defined),
+        "open" => simple(PseudoClass::Open),
+        "placeholder-shown" => simple(PseudoClass::PlaceholderShown),
+        // Dynamic / interaction / shadow / page state: valid
+        // selectors that never match a static render, so
+        // `:not(:hover)` still works.
         "hover" | "focus" | "active" | "visited" | "target" | "focus-within" | "focus-visible"
-        | "placeholder-shown" | "valid" | "invalid" | "in-range" | "out-of-range" | "default"
-        | "indeterminate" | "autofill" | "user-valid" | "user-invalid" => {
-            simple(PseudoClass::Never)
+        | "valid" | "invalid" | "in-range" | "out-of-range" | "indeterminate" | "autofill"
+        | "user-valid" | "user-invalid" | "fullscreen" | "modal" | "popover-open"
+        | "picture-in-picture" | "playing" | "paused" | "seeking" | "buffering" | "stalled"
+        | "muted" | "locked" | "current" | "past" | "future" | "first" | "last" | "left"
+        | "right" | "blank" => simple(PseudoClass::Never),
+        "host" => {
+            // :host optionally takes a compound selector.
+            match arg {
+                None => Some((PseudoClass::Never, class_spec)),
+                Some(arg) => {
+                    parse_selector_inner(trim_css(arg), in_has, false, depth + 1)?;
+                    Some((PseudoClass::Never, class_spec))
+                }
+            }
+        }
+        "host-context" | "state" | "nth-col" | "nth-last-col" => {
+            arg?;
+            Some((PseudoClass::Never, class_spec))
+        }
+        "lang" => {
+            let arg = arg?;
+            let mut ranges = Vec::new();
+            for one in split_top_level(arg, ',') {
+                let one = trim_css(one);
+                let range = if one.starts_with(['"', '\'']) {
+                    let (value, after) = decode_css_string(one)?;
+                    if !trim_css(after).is_empty() {
+                        return None;
+                    }
+                    value
+                } else if one == "*" {
+                    "*".to_string()
+                } else {
+                    let (value, after) = read_css_ident(one)?;
+                    if !trim_css(after).is_empty() {
+                        return None;
+                    }
+                    value
+                };
+                if range.is_empty() {
+                    return None;
+                }
+                ranges.push(range.to_ascii_lowercase());
+            }
+            if ranges.is_empty() {
+                return None;
+            }
+            Some((PseudoClass::Lang(ranges), class_spec))
+        }
+        "dir" => {
+            let arg = trim_css(arg?);
+            let (value, after) = read_css_ident(arg)?;
+            if !trim_css(after).is_empty() {
+                return None;
+            }
+            match value.to_ascii_lowercase().as_str() {
+                "ltr" => Some((PseudoClass::Dir(false), class_spec)),
+                "rtl" => Some((PseudoClass::Dir(true), class_spec)),
+                _ => None,
+            }
         }
         "nth-child" => {
-            let (a, b) = parse_nth(arg?)?;
-            simple(PseudoClass::NthChild(a, b))
+            let ((a, b), of, spec) = parse_nth(arg?, true, in_has, depth)?;
+            Some((PseudoClass::NthChild(a, b, of), spec))
         }
         "nth-last-child" => {
-            let (a, b) = parse_nth(arg?)?;
-            simple(PseudoClass::NthLastChild(a, b))
+            let ((a, b), of, spec) = parse_nth(arg?, true, in_has, depth)?;
+            Some((PseudoClass::NthLastChild(a, b, of), spec))
         }
         "nth-of-type" => {
-            let (a, b) = parse_nth(arg?)?;
-            simple(PseudoClass::NthOfType(a, b))
+            let ((a, b), _, spec) = parse_nth(arg?, false, in_has, depth)?;
+            Some((PseudoClass::NthOfType(a, b), spec))
         }
         "nth-last-of-type" => {
-            let (a, b) = parse_nth(arg?)?;
-            simple(PseudoClass::NthLastOfType(a, b))
+            let ((a, b), _, spec) = parse_nth(arg?, false, in_has, depth)?;
+            Some((PseudoClass::NthLastOfType(a, b), spec))
         }
         "not" | "is" | "where" | "matches" => {
             let arg = arg?;
+            if trim_css(arg).is_empty() {
+                return None;
+            }
+            // :is/:where/:matches take a forgiving selector
+            // list (invalid entries drop, the rest still
+            // match); :not does not, and forgiveness does not
+            // rescue a nested :has inside :has.
+            let forgiving = name != "not" && !in_has;
             let mut inner = Vec::new();
             for one in split_top_level(arg, ',') {
-                inner.push(parse_selector_inner(one.trim(), in_has, depth + 1)?);
-            }
-            if inner.is_empty() {
-                return None;
+                match parse_selector_inner(trim_css(one), in_has, false, depth + 1) {
+                    Some(selector) => inner.push(selector),
+                    None if forgiving => {}
+                    None => return None,
+                }
             }
             let max_spec = inner
                 .iter()
@@ -4484,7 +6099,12 @@ fn parse_pseudo(
                 .max()
                 .unwrap_or((0, 0, 0));
             match name {
-                "not" => Some((PseudoClass::Not(inner), max_spec)),
+                "not" => {
+                    if inner.is_empty() {
+                        return None;
+                    }
+                    Some((PseudoClass::Not(inner), max_spec))
+                }
                 "where" => Some((PseudoClass::Where(inner), (0, 0, 0))),
                 _ => Some((PseudoClass::Is(inner), max_spec)),
             }
@@ -4497,7 +6117,7 @@ fn parse_pseudo(
             let arg = arg?;
             let mut inner = Vec::new();
             for one in split_top_level(arg, ',') {
-                let one = one.trim();
+                let one = trim_css(one);
                 if one.is_empty() {
                     return None;
                 }
@@ -4508,9 +6128,9 @@ fn parse_pseudo(
                 // Unlike :is(), an invalid argument invalidates the
                 // whole :has() (not a forgiving list).
                 let (combinator, rest) = match one.chars().next() {
-                    Some('>') => (Combinator::Child, one[1..].trim()),
-                    Some('+') => (Combinator::AdjacentSibling, one[1..].trim()),
-                    Some('~') => (Combinator::GeneralSibling, one[1..].trim()),
+                    Some('>') => (Combinator::Child, trim_css(&one[1..])),
+                    Some('+') => (Combinator::AdjacentSibling, trim_css(&one[1..])),
+                    Some('~') => (Combinator::GeneralSibling, trim_css(&one[1..])),
                     _ => (Combinator::Descendant, one),
                 };
                 if rest.is_empty() {
@@ -4518,7 +6138,7 @@ fn parse_pseudo(
                 }
                 inner.push(RelativeSelector {
                     combinator,
-                    selector: parse_selector_inner(rest, true, depth + 1)?,
+                    selector: parse_selector_inner(rest, true, false, depth + 1)?,
                 });
             }
             if inner.is_empty() {
@@ -4572,67 +6192,101 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
 }
 
 pub fn parse_declarations_full(text: &str) -> Vec<Declaration> {
-    // Split on ';' at paren depth 0 outside quotes, so
-    // url(data:font/woff;base64,...) values survive intact.
+    // Inline styles carry comments too; style-block text was
+    // already stripped, and stripping is idempotent (the
+    // sentinel is not a comment start).
+    let stripped = strip_css_comments(text);
+    let text = stripped.as_str();
+    // Split on ';' at paren/bracket/brace depth 0 outside
+    // quotes and escapes, so url(data:font/woff;base64,...)
+    // values and custom-property blocks survive intact. A bad
+    // declaration drops alone; its neighbours survive.
     let mut decls: Vec<&str> = Vec::new();
     let mut depth = 0i32;
+    let mut bracket_depth = 0i32;
     let mut brace_depth = 0i32;
     let mut quote: Option<char> = None;
     let mut start = 0usize;
-    for (i, ch) in text.char_indices() {
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
         match quote {
             Some(q) => {
-                if ch == q {
+                if ch == '\\' {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
                     quote = None;
                 }
             }
             None => match ch {
+                '\\' => {
+                    i += escape_span(&text[i..]).unwrap_or(1);
+                    continue;
+                }
                 '"' | '\'' => quote = Some(ch),
                 '(' => depth += 1,
                 ')' => depth -= 1,
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth -= 1,
                 // A custom property value may carry a `{...}`
                 // block; semicolons inside it are value, not
                 // declaration separators.
                 '{' => brace_depth += 1,
                 '}' => brace_depth -= 1,
-                ';' if depth <= 0 && brace_depth <= 0 => {
+                ';' if depth <= 0 && bracket_depth <= 0 && brace_depth <= 0 => {
                     decls.push(&text[start..i]);
                     start = i + 1;
                 }
                 _ => {}
             },
         }
+        i += ch.len_utf8();
     }
     decls.push(&text[start..]);
     decls
         .into_iter()
         .filter_map(|decl| {
-            let (name, value) = decl.split_once(':')?;
-            let raw_name = name.trim();
+            let (raw_name, raw_value) = decl.split_once(':')?;
+            let raw_name = trim_css(raw_name);
+            // The name must be one whole ident (escapes decode).
             // Custom property names are case-sensitive
             // (`--Brand` is not `--brand`); every other
             // property name is ASCII case-insensitive.
-            let name = if raw_name.starts_with("--") {
-                raw_name.to_string()
+            let (decoded, rest) = read_css_ident(raw_name)?;
+            if !trim_css(rest).is_empty() {
+                return None;
+            }
+            let is_custom = decoded.starts_with("--");
+            let name = if is_custom {
+                decoded
             } else {
-                raw_name.to_ascii_lowercase()
+                decoded.to_ascii_lowercase()
             };
+            let value = sentinel_to_space(trim_css(raw_value));
             let mut value = value.trim();
-            // `!important` / `! important`, any case. A quoted
-            // value ending in the literal text keeps it: the
-            // suffix check then sees the closing quote first.
+            // `!important` with any whitespace/comments between
+            // the `!` and the keyword, any case, escapes in the
+            // keyword allowed. A top-level `!` followed by
+            // anything else invalidates an ordinary declaration
+            // (a custom property value may carry it literally).
             let mut important = false;
-            let lower = value.to_ascii_lowercase();
-            if lower.ends_with("!important") {
-                important = true;
-                value = value[..value.len() - "!important".len()].trim_end();
-            } else if lower.ends_with("! important") {
-                important = true;
-                value = value[..value.len() - "! important".len()].trim_end();
+            if let Some(bang) = top_level_bang(value) {
+                let after = value[bang + 1..].trim();
+                let is_important = read_css_ident(after).is_some_and(|(word, rest)| {
+                    word.eq_ignore_ascii_case("important") && rest.trim().is_empty()
+                });
+                if is_important {
+                    important = true;
+                    value = value[..bang].trim_end();
+                } else if !is_custom {
+                    return None;
+                }
             }
             // An empty custom property value (`--x:;`) is a
             // real value; an empty ordinary value is not.
-            if name.is_empty() || (value.is_empty() && !name.starts_with("--")) {
+            if value.is_empty() && !is_custom {
                 None
             } else {
                 Some(Declaration {
@@ -4644,6 +6298,41 @@ pub fn parse_declarations_full(text: &str) -> Vec<Declaration> {
         })
         .take(MAX_DECLARATIONS)
         .collect()
+}
+
+/// Index of the first top-level `!` in a declaration value
+/// (outside quotes, parens, brackets, braces, and escapes).
+fn top_level_bang(value: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < value.len() {
+        let ch = value[i..].chars().next().unwrap();
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    i += escape_span(&value[i..]).unwrap_or(1);
+                    continue;
+                }
+                if ch == q || ch == '\n' {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\\' => {
+                    i += escape_span(&value[i..]).unwrap_or(1);
+                    continue;
+                }
+                '"' | '\'' => quote = Some(ch),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '!' if depth <= 0 => return Some(i),
+                _ => {}
+            },
+        }
+        i += ch.len_utf8();
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6685,6 +8374,34 @@ fn apply_declarations(
         resolve_custom_properties(&mut style.custom_properties, &declared);
     }
     let snapshot = style.clone();
+    // `em` in every other property resolves against this
+    // element's own computed font-size (CSS Values 4 6.1.1),
+    // wherever `font-size` sits in the cascade, so
+    // `width: 10em; font-size: 20px` is 200px. Settle the
+    // final size first on a probe that sees only the
+    // `font-size` declarations (so it never probes again);
+    // those declarations still see the running value in
+    // cascade order, as before.
+    let is_font_size = |name: &str| name == "font-size";
+    let final_font_size = (decls.iter().any(|(n, _)| is_font_size(n))
+        && decls
+            .iter()
+            .any(|(n, _)| !is_font_size(n) && !is_custom_property_name(n)))
+    .then(|| {
+        let font_decls: Vec<(String, String)> = decls
+            .iter()
+            .filter(|(n, _)| is_font_size(n))
+            .cloned()
+            .collect();
+        let mut probe = style.clone();
+        apply_declarations(&mut probe, &font_decls, inherited_custom);
+        probe.font_size
+    });
+    let mut running_font_size = style.font_size;
+    let mut font_size_pending = false;
+    if let Some(size) = final_font_size {
+        style.font_size = size;
+    }
     // Display value before `visibility: hidden` forced it to
     // none in this cascade, so a later `visibility: visible`
     // (higher tier) restores the box instead of leaving the
@@ -6692,8 +8409,17 @@ fn apply_declarations(
     // the visibility one clears this (it wins outright).
     let mut visibility_forced_display: Option<Display> = style.display_before_visibility;
     for (name, value) in decls {
+        if let Some(size) = final_font_size.filter(|_| font_size_pending) {
+            running_font_size = style.font_size;
+            style.font_size = size;
+            font_size_pending = false;
+        }
         if is_custom_property_name(name) {
             continue;
+        }
+        if final_font_size.is_some() && is_font_size(name) {
+            style.font_size = running_font_size;
+            font_size_pending = true;
         }
         let substituted = {
             let props = &style.custom_properties;
@@ -7375,6 +9101,9 @@ fn apply_declarations(
             _ => {}
         }
     }
+    if let Some(size) = final_font_size {
+        style.font_size = size;
+    }
     style.display_before_visibility = visibility_forced_display;
 }
 
@@ -7628,6 +9357,117 @@ fn apply_box(box4: &mut [f32; 4], auto_lr: &mut bool, v: &str, font_size: f32) {
     }
 }
 
+/// Global cascade-layer creation order across the document's
+/// sheets: each sheet's declared order first (in sheet
+/// order), then any rule layers not declared (hand-built
+/// rules), parents before children.
+fn document_layer_index(doc: &Document) -> HashMap<Vec<String>, usize> {
+    let mut index: HashMap<Vec<String>, usize> = HashMap::new();
+    let add = |path: &[String], index: &mut HashMap<Vec<String>, usize>| {
+        for len in 1..=path.len() {
+            let prefix = path[..len].to_vec();
+            if !index.contains_key(&prefix) {
+                let next = index.len();
+                index.insert(prefix, next);
+            }
+        }
+    };
+    for sheet in &doc.stylesheets {
+        for path in &sheet.layer_order {
+            add(path, &mut index);
+        }
+    }
+    for sheet in &doc.stylesheets {
+        for rule in &sheet.rules {
+            if let Some(layer) = &rule.layer {
+                add(layer, &mut index);
+            }
+        }
+    }
+    index
+}
+
+/// Layer precedence for normal declarations (greater wins):
+/// unlayered beats layered; between layers, the later-created
+/// sibling wins at the first differing path segment, and a
+/// parent layer's own rules (unlayered within the parent)
+/// beat its sublayers. `!important` reverses all of it.
+fn cmp_layer_precedence(
+    a: &Option<Vec<String>>,
+    b: &Option<Vec<String>>,
+    index: &HashMap<Vec<String>, usize>,
+    important: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let normal = match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            let mut ordering = Ordering::Equal;
+            for i in 0..a.len().min(b.len()) {
+                if a[i] != b[i] {
+                    let a_index = index.get(&a[..=i]).copied().unwrap_or(usize::MAX);
+                    let b_index = index.get(&b[..=i]).copied().unwrap_or(usize::MAX);
+                    ordering = a_index.cmp(&b_index);
+                    break;
+                }
+            }
+            if ordering == Ordering::Equal && a.len() != b.len() {
+                // Shorter path is the parent layer itself.
+                ordering = b.len().cmp(&a.len());
+            }
+            ordering
+        }
+    };
+    if important {
+        normal.reverse()
+    } else {
+        normal
+    }
+}
+
+/// One cascade-ordered declaration list, lowest precedence
+/// first (apply_declarations lets later declarations win):
+/// author normal (layer, specificity, order), inline normal,
+/// author `!important` (reversed layer, specificity, order),
+/// inline `!important`. There is no user/UA `!important`
+/// origin in this engine (UA styles are the base style, not
+/// declarations).
+fn cascade_ordered_declarations(
+    doc: &Document,
+    matched: &[((u32, u32, u32), usize, &StyleRule)],
+    inline: &[Declaration],
+) -> Vec<(String, String)> {
+    let layer_index = if matched.iter().any(|(_, _, rule)| rule.layer.is_some()) {
+        document_layer_index(doc)
+    } else {
+        HashMap::new()
+    };
+    let mut decls: Vec<(String, String)> = Vec::new();
+    for tier_important in [false, true] {
+        let mut rules: Vec<&((u32, u32, u32), usize, &StyleRule)> = matched.iter().collect();
+        rules.sort_by(|a, b| {
+            cmp_layer_precedence(&a.2.layer, &b.2.layer, &layer_index, tier_important)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (_, _, rule) in rules {
+            for decl in rule.declarations_full() {
+                if decl.important == tier_important {
+                    decls.push((decl.name, decl.value));
+                }
+            }
+        }
+        for decl in inline {
+            if decl.important == tier_important {
+                decls.push((decl.name.clone(), decl.value.clone()));
+            }
+        }
+    }
+    decls
+}
+
 fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> ComputedStyle {
     let el = path.last().unwrap();
     let mut style = ua_style(el, parent);
@@ -7645,36 +9485,14 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
             order += 1;
         }
     }
-    matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
     // One cascade-ordered list, applied in a single call so
     // `var()` sees custom properties from every matched rule
     // and the inline style, wherever they were declared.
-    // Order is the cascade tiers, lowest first, because
-    // apply_declarations lets later declarations win:
-    // author normal (specificity, then order), inline
-    // normal, author `!important` (specificity, then
-    // order), inline `!important`. There is no user/UA
-    // `!important` origin in this engine (UA styles are the
-    // base style, not declarations).
     let inline = el
         .attr("style")
         .map(parse_declarations_full)
         .unwrap_or_default();
-    let mut decls: Vec<(String, String)> = Vec::new();
-    for tier_important in [false, true] {
-        for (_, _, rule) in &matched {
-            for decl in rule.declarations_full() {
-                if decl.important == tier_important {
-                    decls.push((decl.name, decl.value));
-                }
-            }
-        }
-        for decl in &inline {
-            if decl.important == tier_important {
-                decls.push((decl.name.clone(), decl.value.clone()));
-            }
-        }
-    }
+    let decls = cascade_ordered_declarations(doc, &matched, &inline);
     apply_declarations(&mut style, &decls, &parent.custom_properties);
     style
 }
@@ -8574,17 +10392,7 @@ fn pseudo_style(
             order += 1;
         }
     }
-    matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
-    let mut decls: Vec<(String, String)> = Vec::new();
-    for tier_important in [false, true] {
-        for (_, _, rule) in &matched {
-            for decl in rule.declarations_full() {
-                if decl.important == tier_important {
-                    decls.push((decl.name, decl.value));
-                }
-            }
-        }
-    }
+    let decls = cascade_ordered_declarations(doc, &matched, &[]);
     apply_declarations(&mut style, &decls, &element_style.custom_properties);
     style
 }
@@ -8944,6 +10752,12 @@ impl ScrollbarHit {
 pub struct ScrollBox {
     /// Stable per-document key for [`ScrollState`].
     pub key: String,
+    /// Child-index DOM path of the scrolling element (the JS
+    /// realm's element addressing), so the shell can sync
+    /// `el.scrollTop`/`scrollHeight` and route programmatic
+    /// element scrolls back to this box. Empty only if layout
+    /// could not address the element (never in practice).
+    pub path: Vec<usize>,
     /// Padding box (scroll viewport).
     pub x: f32,
     pub y: f32,
@@ -9473,6 +11287,12 @@ impl Layout {
     }
     pub fn control_at(&self, x: f32, y: f32) -> Option<&ControlHit> {
         self.controls.iter().rev().find(|c| c.contains(x, y))
+    }
+    /// The scroll box for the element at a child-index DOM
+    /// path, if that element is a user-scrollable box in this
+    /// layout (JS `el.scrollTop` sync / programmatic scroll).
+    pub fn scroll_box_for_path(&self, path: &[usize]) -> Option<&ScrollBox> {
+        self.scroll_boxes.iter().find(|b| b.path.as_slice() == path)
     }
     /// Topmost scroll box under a point (wheel routing):
     /// innermost/latest wins among stacked boxes.
@@ -11018,6 +12838,11 @@ impl Ctx<'_> {
             }
             pending_scroll_box = Some(ScrollBox {
                 key,
+                path: self
+                    .element_paths
+                    .get(&(el as *const Element as usize))
+                    .cloned()
+                    .unwrap_or_default(),
                 x: pad.x,
                 y: pad.y,
                 w: pad.w,
@@ -13957,6 +15782,96 @@ fn same_origin(a: &crate::url::ParsedUrl, b: &crate::url::ParsedUrl) -> bool {
     a.scheme == b.scheme && a.host == b.host && a.port == b.port
 }
 
+/// Is this a status the redirect machinery follows (with a
+/// `Location`)? 300/304/305/306 are deliberately not followed.
+pub fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The request for the next redirect hop (fetch spec,
+/// HTTP-redirect fetch):
+/// * 303 turns any method except HEAD into GET and drops the
+///   body; 301/302 do the same only for POST. PUT/PATCH/DELETE
+///   keep method and body on 301/302, and 307/308 always do.
+///   (The old code turned every non-GET/HEAD method into GET on
+///   301/302, silently rewriting API writes into reads.)
+/// * When the body is dropped, entity headers describing it
+///   (`Content-Encoding`/`-Language`/`-Location`/`-MD5` and the
+///   forbidden-at-send `Content-Type`/`Content-Length`) go too.
+/// * Cross-origin hops strip `Authorization` and
+///   `Proxy-Authorization` (credentials never cross origins),
+///   plus `Range`/`If-Range` (a resume validator belongs to the
+///   origin that issued it; dropping it makes the target answer
+///   200 and the download verdict restart instead of splicing).
+///   Other custom headers survive, as in browsers. Cookies are
+///   not carried either: the jar recomputes the `Cookie` header
+///   for the new target on the next hop.
+fn redirect_next_request(status: u16, request: &HttpRequest, cross_origin: bool) -> HttpRequest {
+    let rewrite_to_get = (status == 303 && !request.method.eq_ignore_ascii_case("HEAD"))
+        || (matches!(status, 301 | 302) && request.method.eq_ignore_ascii_case("POST"));
+    let mut next = if rewrite_to_get {
+        let mut get = HttpRequest::get();
+        get.headers = request.headers.clone();
+        get.redirect = request.redirect;
+        get.origin = request.origin.clone();
+        get.credentials = request.credentials;
+        get.referrer_url = request.referrer_url.clone();
+        get.referrer_policy = request.referrer_policy;
+        get.cache = request.cache;
+        get
+    } else {
+        request.clone()
+    };
+    if rewrite_to_get {
+        next.headers.retain(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "content-encoding"
+                    | "content-language"
+                    | "content-location"
+                    | "content-md5"
+                    | "content-type"
+                    | "content-length"
+            )
+        });
+    }
+    if cross_origin {
+        next.headers.retain(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "authorization" | "proxy-authorization" | "range" | "if-range"
+            )
+        });
+    }
+    next
+}
+
+/// A redirect `Location` without a fragment inherits the
+/// current URL's fragment (RFC 9110 10.2.2 / fetch spec), so
+/// `page#section` -> 302 `/other` lands on `/other#section`.
+fn inherit_fragment(current_url: &str, next_url: &str) -> String {
+    let current = parse_absolute(current_url);
+    let next = parse_absolute(next_url);
+    match (current, next) {
+        (Some(current), Some(next)) if next.fragment.is_none() => match current.fragment {
+            Some(fragment) => format!("{next_url}#{fragment}"),
+            None => next_url.to_string(),
+        },
+        _ => next_url.to_string(),
+    }
+}
+
+/// Does this request carry credentials a cache must not replay
+/// around? Only `Authorization` counts for RFC 9111 section
+/// 3.5; cookies are the jar's business (Vary/no-store/private
+/// are the server's tools there, as in browsers).
+fn request_has_authorization(request: &HttpRequest) -> bool {
+    request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+}
+
 /// Resolve `href` against `base`. Returns None for fragment-only
 /// links to the same document handled by caller? No: fragment
 /// links resolve to base+fragment so the UI can note them.
@@ -14253,6 +16168,9 @@ pub fn set_document_cookie(url: &str, value: &str) -> bool {
 #[derive(Clone, Debug)]
 struct RequestContext {
     top_level_host: Option<String>,
+    /// Scheme of the top-level/initiator document, for
+    /// schemeful same-site cookie decisions.
+    top_level_scheme: Option<String>,
     top_level_navigation: bool,
     /// Agent downloads: every hop must stay on a public host
     /// (literal and, when resolvable without a proxy, DNS).
@@ -14279,6 +16197,7 @@ impl RequestContext {
     fn navigation() -> Self {
         RequestContext {
             top_level_host: None,
+            top_level_scheme: None,
             top_level_navigation: true,
             require_public: false,
             client_url: None,
@@ -14294,10 +16213,10 @@ impl RequestContext {
         top_level_url: Option<&str>,
         referrer_policy: ReferrerPolicy,
     ) -> Self {
+        let top_parsed = top_level_url.and_then(|u| parse_absolute(u));
         RequestContext {
-            top_level_host: top_level_url
-                .and_then(|u| parse_absolute(u))
-                .map(|u| u.host),
+            top_level_host: top_parsed.as_ref().map(|u| u.host.clone()),
+            top_level_scheme: top_parsed.map(|u| u.scheme),
             top_level_navigation: false,
             require_public: false,
             client_url: top_level_url.map(|u| u.to_string()),
@@ -14391,6 +16310,9 @@ pub struct HttpRequest {
     /// Explicit referrer policy (fetch() `referrerPolicy`
     /// init, form document). `None` uses the context's.
     pub referrer_policy: Option<ReferrerPolicy>,
+    /// fetch() cache mode; navigations/subresources use the
+    /// default (normal HTTP cache behaviour).
+    pub cache: crate::netstate::CacheMode,
 }
 
 impl HttpRequest {
@@ -14405,6 +16327,7 @@ impl HttpRequest {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -14418,6 +16341,7 @@ impl HttpRequest {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         }
     }
     /// Ranged GET for download resume (Leap-19): `Range:
@@ -14450,6 +16374,13 @@ impl HttpRequest {
     }
     fn is_get_or_head(&self) -> bool {
         self.is_get() || self.method.eq_ignore_ascii_case("HEAD")
+    }
+    /// Safe method (RFC 9110): GET/HEAD/OPTIONS/TRACE. Drives
+    /// the Lax top-level-navigation cookie rule.
+    fn is_safe_method(&self) -> bool {
+        ["GET", "HEAD", "OPTIONS", "TRACE"]
+            .iter()
+            .any(|m| self.method.eq_ignore_ascii_case(m))
     }
 }
 
@@ -14527,8 +16458,10 @@ pub fn fetch_from_with_policy(
     initiator_url: &str,
     referrer_policy: ReferrerPolicy,
 ) -> FetchResult<Fetched> {
+    let initiator = parse_absolute(initiator_url);
     let ctx = RequestContext {
-        top_level_host: parse_absolute(initiator_url).map(|u| u.host),
+        top_level_host: initiator.as_ref().map(|u| u.host.clone()),
+        top_level_scheme: initiator.map(|u| u.scheme),
         top_level_navigation: true,
         require_public: false,
         client_url: None,
@@ -14548,6 +16481,33 @@ pub fn fetch_request(url: &str, request: &HttpRequest) -> FetchResult<Fetched> {
         request,
         &RequestContext::navigation(),
     )
+}
+
+/// [`fetch_request`] for a top-level navigation initiated by
+/// another document (form POST): SameSite compares against the
+/// initiator, so Strict cookies are withheld cross-site and
+/// Lax-by-default cookies get only the Lax-Allow-Unsafe grace
+/// window, exactly as a browser treats a cross-site form post.
+/// Without this the POST looked like a typed navigation and
+/// every cookie rode along.
+pub fn fetch_request_from(
+    url: &str,
+    request: &HttpRequest,
+    initiator_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
+    let initiator = parse_absolute(initiator_url);
+    let ctx = RequestContext {
+        top_level_host: initiator.as_ref().map(|u| u.host.clone()),
+        top_level_scheme: initiator.map(|u| u.scheme),
+        top_level_navigation: true,
+        require_public: false,
+        client_url: None,
+        bypass_service_worker: false,
+        referrer_policy,
+        referrer_url: Some(initiator_url.to_string()),
+    };
+    fetch_kind(url, FetchKind::Document, request, &ctx)
 }
 
 /// Ranged download-resume fetch (Leap-19): a real
@@ -14656,13 +16616,24 @@ pub fn fetch_binary_with_referrer(
     top_level_url: Option<&str>,
     referrer_policy: ReferrerPolicy,
 ) -> FetchResult<(String, String, Vec<u8>)> {
-    let fetched = fetch_kind(
+    let fetched = fetch_binary_fetched_with_referrer(url, top_level_url, referrer_policy)?;
+    Ok((fetched.final_url, fetched.content_type, fetched.bytes))
+}
+
+/// [`fetch_binary_with_referrer`] keeping the whole
+/// [`Fetched`] (response headers included), for callers
+/// that must run CORP/COEP checks before using the bytes.
+pub fn fetch_binary_fetched_with_referrer(
+    url: &str,
+    top_level_url: Option<&str>,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
+    fetch_kind(
         url,
         FetchKind::Binary,
         &HttpRequest::get(),
         &RequestContext::subresource_with_policy(top_level_url, referrer_policy),
-    )?;
-    Ok((fetched.final_url, fetched.content_type, fetched.bytes))
+    )
 }
 
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -15454,6 +17425,148 @@ fn sanitized_custom_headers(headers: &[(String, String)]) -> Vec<(String, String
     out
 }
 
+/// Follow one redirect hop to `location` (raw header value or
+/// cached `Location`), applying every guard a network hop gets:
+/// resolution, HSTS upgrade before downgrade refusal, blocked
+/// schemes, private-address refusal, fragment inheritance,
+/// method rewriting and cross-origin credential stripping.
+/// Shared by network, fresh-cache, and 304-revalidated
+/// redirects so a cached 301 can never bypass a guard.
+#[allow(clippy::too_many_arguments)]
+fn follow_redirect(
+    current_url: &str,
+    status: u16,
+    location: &str,
+    redirects: usize,
+    proxy: Option<&Proxy>,
+    kind: FetchKind,
+    request: &HttpRequest,
+    ctx: &RequestContext,
+) -> FetchResult<Fetched> {
+    let next = resolve_url(current_url, location)
+        .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
+    // HSTS rewrite before downgrade/private refusal: a redirect
+    // to http on a pinned host goes to https, it is not a
+    // downgrade to refuse.
+    let next = hsts_upgraded_url(&next);
+    let next = inherit_fragment(current_url, &next);
+    if is_blocked_link(&next) {
+        return Err(FetchError::Unsupported(
+            "redirect to a blocked scheme was refused".into(),
+        ));
+    }
+    if let Some(refusal) = redirect_refusal(current_url, &next) {
+        return Err(FetchError::Unsupported(refusal));
+    }
+    let cross_origin = match (parse_absolute(current_url), parse_absolute(&next)) {
+        (Some(a), Some(b)) => !same_origin(&a, &b),
+        _ => true,
+    };
+    let next_request = redirect_next_request(status, request, cross_origin);
+    fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx)
+}
+
+/// Turn a cache entry (fresh, or refreshed by a 304) into this
+/// request's result, with the same semantics a network response
+/// would have: a stored redirect is followed (or refused /
+/// returned per redirect mode), and a stored non-2xx fails
+/// subresource/binary loads while documents render it.
+#[allow(clippy::too_many_arguments)]
+fn cached_entry_result(
+    url: &str,
+    entry: crate::netstate::CacheEntry,
+    redirects: usize,
+    proxy: Option<&Proxy>,
+    kind: FetchKind,
+    request: &HttpRequest,
+    ctx: &RequestContext,
+) -> FetchResult<Fetched> {
+    if is_redirect_status(entry.status) {
+        if let Some(location) = entry.header("location").map(|v| v.to_string()) {
+            match request.redirect {
+                RedirectMode::Error => {
+                    return Err(FetchError::Unsupported(format!(
+                        "redirect ({}) refused by redirect: error",
+                        entry.status
+                    )));
+                }
+                RedirectMode::Follow => {
+                    return follow_redirect(
+                        url,
+                        entry.status,
+                        &location,
+                        redirects,
+                        proxy,
+                        kind,
+                        request,
+                        ctx,
+                    );
+                }
+                RedirectMode::Manual => {}
+            }
+        }
+    }
+    if !(200..300).contains(&entry.status)
+        && kind != FetchKind::FetchApi
+        && kind != FetchKind::Document
+    {
+        return Err(FetchError::Http {
+            status: entry.status,
+            reason: status_text_for(entry.status).to_string(),
+        });
+    }
+    fetched_from_parts(
+        url,
+        entry.status,
+        "",
+        &entry.headers,
+        &entry.body,
+        kind,
+        true,
+    )
+}
+
+/// RFC 9111 4.4: a non-error response to an unsafe method
+/// invalidates the target URI, plus any same-origin
+/// `Location` / `Content-Location` URI in the response (the
+/// POST -> 303 -> /home shape must not serve a stale /home).
+fn invalidate_unsafe_response(url: &str, headers: &[(String, String)]) {
+    let mut state = lock_net();
+    state.cache.invalidate(url);
+    let Some(current) = parse_absolute(url) else {
+        return;
+    };
+    for name in ["location", "content-location"] {
+        if let Some(value) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+        {
+            if let Some(target) = resolve_url(url, value) {
+                if let Some(parsed) = parse_absolute(&target) {
+                    if same_origin(&current, &parsed) {
+                        state.cache.invalidate(&target);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Content-Encoding: gzip/deflate decoded by the own inflate
+/// (stacked encodings unwound in reverse order, output capped).
+fn decode_response_body(response: &HttpResponse) -> FetchResult<Vec<u8>> {
+    let mut body = response.body.clone();
+    if let Some(enc) = response.header("content-encoding") {
+        let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
+        for encoding in encodings.iter().rev() {
+            body = crate::gzip::decode_content_encoding(encoding, &body, MAX_DOWNLOAD_BYTES)
+                .map_err(FetchError::Unsupported)?;
+        }
+    }
+    Ok(body)
+}
+
 fn fetch_http_via_ctx(
     url: &str,
     redirects: usize,
@@ -15511,18 +17624,123 @@ fn fetch_http_via_ctx(
         }
     }
 
-    // HTTP cache: fresh GET entries never touch the network;
-    // stale ones revalidate with their validators.
+    // HTTP cache decision (netstate::HttpCache::decide):
+    // fresh entries never touch the network, stale ones
+    // revalidate with their validators, RFC 5861 stale
+    // windows and fetch() cache modes / request directives
+    // are all honored there. Ranged GETs bypass reuse
+    // (Leap-19: a fresh full-body hit is not a 206, and
+    // validators must not fight If-Range), as do requests
+    // carrying their own conditionals or a body. Authorized
+    // requests only reuse section 3.5-marked responses.
+    let authorized = request_has_authorization(request);
+    let directives = crate::netstate::RequestCacheDirectives::parse(&request.headers);
+    let may_store = request.cache != crate::netstate::CacheMode::NoStore && !directives.no_store;
+    let has_conditional = request.headers.iter().any(|(name, _)| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "if-none-match" | "if-modified-since" | "if-match" | "if-unmodified-since"
+        )
+    });
+    let cache_eligible = request.is_get_or_head()
+        && request.body.is_empty()
+        && !request.has_range()
+        && !has_conditional;
+    // Effective request headers as they will go on the wire
+    // (defaults + sanitized custom), computed before the cache
+    // decision so multi-variant `Vary` selection and storage
+    // key on the real selecting values (Accept by kind,
+    // Accept-Language, Origin/Referer, custom fields).
+    // Credentials never enter the cache layer: Cookie is not
+    // computed here and Authorization is filtered out, matching
+    // netstate's refusal to key variants by either.
+    let host_header = match parsed.port {
+        Some(p) => format!("{}:{p}", parsed.host),
+        None => parsed.host.clone(),
+    };
+    let accept = match kind {
+        FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
+        FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
+        FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
+        FetchKind::FetchApi => "*/*",
+    };
+    let custom = sanitized_custom_headers(&request.headers);
+    let origin_value = request
+        .origin
+        .as_ref()
+        .filter(|origin| !origin.contains(['\r', '\n', '\0', ' ']));
+    let referrer_value = {
+        let referrer_source = match &request.referrer_url {
+            Some(explicit) if explicit.is_empty() => None,
+            Some(explicit) => Some(explicit.as_str()),
+            None => ctx.referrer_url.as_deref().or(ctx.client_url.as_deref()),
+        };
+        let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
+        referrer_source.and_then(|source| referrer_header(policy, source, url))
+    };
+    let effective_headers: Vec<(String, String)> = {
+        let mut out: Vec<(String, String)> = vec![
+            ("Host".into(), host_header.clone()),
+            (
+                "User-Agent".into(),
+                "CrabbyBrowser/0.1 (pure Rust engine; JS subset)".into(),
+            ),
+        ];
+        if !custom.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+            out.push(("Accept".into(), accept.into()));
+        }
+        out.push(("Accept-Encoding".into(), "gzip, deflate".into()));
+        out.push(("Accept-Language".into(), "en".into()));
+        if let Some(origin) = origin_value {
+            out.push(("Origin".into(), origin.clone()));
+        }
+        if let Some(referrer) = &referrer_value {
+            out.push(("Referer".into(), referrer.clone()));
+        }
+        for (name, value) in &custom {
+            if name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("cookie")
+            {
+                continue;
+            }
+            out.push((name.clone(), value.clone()));
+        }
+        out
+    };
     let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
-    // Fetch-API requests bypass the cache: custom headers/body
-    // make a stored GET response the wrong answer. Ranged
-    // GETs bypass too (Leap-19): a fresh full-body cache hit
-    // is not a 206, and revalidation validators must not
-    // fight If-Range.
-    if request.is_get() && kind != FetchKind::FetchApi && !request.has_range() {
-        let lookup = lock_net().cache.lookup(url, now);
-        match lookup {
-            crate::netstate::CacheLookup::Fresh(entry) => {
+    if cache_eligible {
+        use crate::netstate::CacheDecision;
+        let decision = lock_net().cache.decide_for_request(
+            url,
+            now,
+            request.cache,
+            &directives,
+            authorized,
+            &effective_headers,
+        );
+        match decision {
+            CacheDecision::Serve {
+                entry,
+                stale,
+                revalidate_after,
+            } => {
+                let mut warning_failed = false;
+                if revalidate_after {
+                    // stale-while-revalidate: the caller gets
+                    // the stale body; revalidate synchronously
+                    // (fetch is synchronous; no background
+                    // thread) so the next request is fresh.
+                    // Reload mode cannot recurse into SWR.
+                    let mut revalidate = request.clone();
+                    revalidate.cache = crate::netstate::CacheMode::Reload;
+                    revalidate.headers.retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("cache-control")
+                            && !name.eq_ignore_ascii_case("pragma")
+                    });
+                    warning_failed =
+                        fetch_http_via_ctx(url, redirects, proxy, kind, &revalidate, ctx).is_err();
+                }
                 // A cached https response's STS header still
                 // counts (browsers process it from cache);
                 // observe_response itself refuses non-https.
@@ -15532,30 +17750,50 @@ fn fetch_http_via_ctx(
                         state.save_hsts();
                     }
                 }
-                return fetched_from_parts(
-                    url,
-                    entry.status,
-                    "",
-                    &entry.headers,
-                    &entry.body,
-                    kind,
-                    true,
-                );
+                let entry = if stale {
+                    entry.with_stale_warning(warning_failed)
+                } else {
+                    entry
+                };
+                let entry = if request.is_get() {
+                    entry
+                } else {
+                    // HEAD from cache: headers only, no body.
+                    let mut head = entry;
+                    head.body = Vec::new();
+                    head
+                };
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
             }
-            crate::netstate::CacheLookup::Stale(entry) => stale_entry = Some(entry),
-            crate::netstate::CacheLookup::Miss => {}
+            CacheDecision::Revalidate { entry } => stale_entry = Some(entry),
+            CacheDecision::Network { stale_fallback } => stale_entry = stale_fallback,
+            CacheDecision::OnlyIfCachedMiss => {
+                return Err(FetchError::Unsupported(
+                    "only-if-cached: no cached response for this URL".into(),
+                ));
+            }
         }
     }
+    // stale-if-error rescue for the network attempt below.
+    let stale_rescue = |status: Option<u16>| -> Option<crate::netstate::CacheEntry> {
+        stale_entry
+            .as_ref()
+            .filter(|e| e.stale_if_error_applies(now, status))
+            .cloned()
+            .map(|e| {
+                let mut e = e.with_stale_warning(true);
+                if !request.is_get() {
+                    e.body = Vec::new(); // HEAD rescue: headers only
+                }
+                e
+            })
+    };
 
     let mut path = parsed.path.clone();
     if let Some(q) = &parsed.query {
         path.push('?');
         path.push_str(q);
     }
-    let host_header = match parsed.port {
-        Some(p) => format!("{}:{p}", parsed.host),
-        None => parsed.host.clone(),
-    };
     let target = if !secure && proxy.is_some() {
         url.to_string() // absolute-form for HTTP proxies
     } else {
@@ -15568,12 +17806,6 @@ fn fetch_http_via_ctx(
             .map(|a| format!("Proxy-Authorization: {a}\r\n"))
             .unwrap_or_default(),
         _ => String::new(),
-    };
-    let accept = match kind {
-        FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
-        FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
-        FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
-        FetchKind::FetchApi => "*/*",
     };
     // Credentials mode: `omit` never sends cookies;
     // `same-origin` withholds them cross-origin (compared
@@ -15593,12 +17825,12 @@ fn fetch_http_via_ctx(
         let state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
+            ctx.top_level_scheme.clone(),
             ctx.top_level_navigation,
-            request.is_get(),
+            request.is_safe_method(),
         );
         state.cookies.cookie_header(url, &cookie_ctx, now)
     };
-    let custom = sanitized_custom_headers(&request.headers);
     let mut head = format!(
         "{} {target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth}\
          User-Agent: CrabbyBrowser/0.1 (pure Rust engine; JS subset)\r\n",
@@ -15608,12 +17840,11 @@ fn fetch_http_via_ctx(
         head.push_str(&format!("Accept: {accept}\r\n"));
     }
     head.push_str("Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n");
-    if let Some(origin) = &request.origin {
+    if let Some(origin) = origin_value {
         // Origin values are engine-serialized; still refuse
-        // anything that could split the request head.
-        if !origin.contains(['\r', '\n', '\0', ' ']) {
-            head.push_str(&format!("Origin: {origin}\r\n"));
-        }
+        // anything that could split the request head (checked
+        // when origin_value was computed above).
+        head.push_str(&format!("Origin: {origin}\r\n"));
     }
     // Referer: explicit request referrer (fetch() init /
     // form document) wins, else the context's client or
@@ -15622,17 +17853,10 @@ fn fetch_http_via_ctx(
     // this hop's URL, so a redirect that downgrades or
     // crosses origins trims/strips exactly as a fresh
     // request would. `Referer` stays a forbidden custom
-    // header, so page script cannot forge it.
-    let referrer_source = match &request.referrer_url {
-        Some(explicit) if explicit.is_empty() => None,
-        Some(explicit) => Some(explicit.as_str()),
-        None => ctx.referrer_url.as_deref().or(ctx.client_url.as_deref()),
-    };
-    if let Some(source) = referrer_source {
-        let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
-        if let Some(value) = referrer_header(policy, source, url) {
-            head.push_str(&format!("Referer: {value}\r\n"));
-        }
+    // header, so page script cannot forge it. (Computed
+    // above as referrer_value, shared with Vary selection.)
+    if let Some(value) = &referrer_value {
+        head.push_str(&format!("Referer: {value}\r\n"));
     }
     for (name, value) in &custom {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -15658,34 +17882,53 @@ fn fetch_http_via_ctx(
     let mut wire = head.into_bytes();
     wire.extend_from_slice(&request.body);
 
-    let raw = if secure {
-        // Existing foundation TLS 1.3 client: system roots,
-        // hostname verification, ALPN http/1.1. No downgrade.
-        let roots = foundation::tls_client::RootStore::system_cached()
-            .map_err(|e| FetchError::Tls(e.to_string()))?;
-        let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
-        config.timeout = Some(FETCH_TIMEOUT);
-        let mut stream = match proxy {
-            Some(proxy) => {
-                let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
-                foundation::tls_client::TlsStream::connect_over(tcp, &parsed.host, &config)
-                    .map_err(|e| FetchError::Tls(e.to_string()))?
+    let raw_result: FetchResult<Vec<u8>> = (|| {
+        if secure {
+            // Existing foundation TLS 1.3 client: system roots,
+            // hostname verification, ALPN http/1.1. No downgrade.
+            let roots = foundation::tls_client::RootStore::system_cached()
+                .map_err(|e| FetchError::Tls(e.to_string()))?;
+            let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
+            config.timeout = Some(FETCH_TIMEOUT);
+            let mut stream = match proxy {
+                Some(proxy) => {
+                    let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
+                    foundation::tls_client::TlsStream::connect_over(tcp, &parsed.host, &config)
+                        .map_err(|e| FetchError::Tls(e.to_string()))?
+                }
+                None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
+                    .map_err(|e| FetchError::Tls(e.to_string()))?,
+            };
+            stream.write_all(&wire).map_err(io_err)?;
+            read_capped(&mut stream, kind)
+        } else {
+            let (connect_host, connect_port) = match proxy {
+                Some(p) => (p.host.as_str(), p.port),
+                None => (parsed.host.as_str(), port),
+            };
+            let mut stream = tcp_connect(connect_host, connect_port)?;
+            stream.write_all(&wire).map_err(io_err)?;
+            read_capped(&mut stream, kind)
+        }
+    })();
+    let raw = match raw_result {
+        Ok(raw) => raw,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
             }
-            None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
-                .map_err(|e| FetchError::Tls(e.to_string()))?,
-        };
-        stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream, kind)?
-    } else {
-        let (connect_host, connect_port) = match proxy {
-            Some(p) => (p.host.as_str(), p.port),
-            None => (parsed.host.as_str(), port),
-        };
-        let mut stream = tcp_connect(connect_host, connect_port)?;
-        stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream, kind)?
+            None => return Err(e),
+        },
     };
-    let response = parse_http_response(&raw)?;
+    let response = match parse_http_response(&raw) {
+        Ok(response) => response,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
+            }
+            None => return Err(e),
+        },
+    };
 
     // HSTS is observed from every https response, redirects
     // included, before status handling (a login redirect
@@ -15704,8 +17947,9 @@ fn fetch_http_via_ctx(
         let mut state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
+            ctx.top_level_scheme.clone(),
             ctx.top_level_navigation,
-            request.is_get(),
+            request.is_safe_method(),
         );
         let mut stored_any = false;
         for (name, value) in &response.headers {
@@ -15720,17 +17964,29 @@ fn fetch_http_via_ctx(
         }
     }
 
-    if response.status == 304 && kind != FetchKind::FetchApi {
-        if let Some(entry) = lock_net().cache.revalidated(url, &response.headers, now) {
-            return fetched_from_parts(
-                url,
-                entry.status,
-                "",
-                &entry.headers,
-                &entry.body,
-                kind,
-                true,
-            );
+    // stale-if-error: a 500/502/503/504 answer is replaced by
+    // the stale entry inside its window (cookies/HSTS above
+    // still processed, as browsers do). The error response is
+    // not stored over the entry it failed to replace.
+    if let Some(entry) = stale_rescue(Some(response.status)) {
+        return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
+    }
+
+    if response.status == 304 && stale_entry.is_some() {
+        if let Some(entry) = lock_net().cache.revalidated_for_request(
+            url,
+            &response.headers,
+            now,
+            &effective_headers,
+        ) {
+            let entry = if request.is_get() {
+                entry
+            } else {
+                let mut head = entry;
+                head.body = Vec::new();
+                head
+            };
+            return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
         }
         return Err(FetchError::Http {
             status: 304,
@@ -15738,78 +17994,108 @@ fn fetch_http_via_ctx(
         });
     }
 
-    if matches!(response.status, 301 | 302 | 303 | 307 | 308)
-        && response.header("location").is_some()
-        && request.redirect == RedirectMode::Error
-    {
-        return Err(FetchError::Unsupported(format!(
-            "redirect ({}) refused by redirect: error",
-            response.status
-        )));
-    }
-    if matches!(response.status, 301 | 302 | 303 | 307 | 308)
-        && request.redirect == RedirectMode::Follow
-    {
-        if let Some(location) = response.header("location") {
-            let next = resolve_url(url, location)
-                .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
-            // HSTS rewrite before downgrade/private refusal:
-            // a redirect to http on a pinned host goes to
-            // https, it is not a downgrade to refuse.
-            let next = hsts_upgraded_url(&next);
-            if is_blocked_link(&next) {
-                return Err(FetchError::Unsupported(
-                    "redirect to a blocked scheme was refused".into(),
-                ));
-            }
-            if let Some(refusal) = redirect_refusal(url, &next) {
-                return Err(FetchError::Unsupported(refusal));
-            }
-            // Credentials never cross origins on a redirect:
-            // Authorization (and any proxy authorization a
-            // caller planted in custom headers) is stripped
-            // when scheme/host/port changes. Cookies are not
-            // carried either: the jar recomputes the Cookie
-            // header for the new target on the next hop, and
-            // Secure cookies are withheld from http targets
-            // (downgrade redirects are refused above anyway).
-            let cross_origin = match (parse_absolute(url), parse_absolute(&next)) {
-                (Some(a), Some(b)) => !same_origin(&a, &b),
-                _ => true,
-            };
-            // 303 always becomes GET; 301/302 turn POST into GET
-            // (browser behavior); 307/308 preserve method + body.
-            let mut next_request = if response.status == 303
-                || (matches!(response.status, 301 | 302) && !request.is_get_or_head())
-            {
-                // Body dropped; custom headers survive (content-*
-                // is forbidden in `headers`, so nothing stale).
-                let mut get = HttpRequest::get();
-                get.headers = request.headers.clone();
-                get.redirect = request.redirect;
-                get.origin = request.origin.clone();
-                get.credentials = request.credentials;
-                get.referrer_url = request.referrer_url.clone();
-                get.referrer_policy = request.referrer_policy;
-                get
-            } else {
-                request.clone()
-            };
-            if cross_origin {
-                next_request.headers.retain(|(name, _)| {
-                    !name.eq_ignore_ascii_case("authorization")
-                        && !name.eq_ignore_ascii_case("proxy-authorization")
-                        // Leap-19: a resume validator belongs to
-                        // the origin that issued it; dropping
-                        // Range/If-Range cross-origin makes the
-                        // target answer 200 and the download
-                        // verdict restarts instead of splicing.
-                        && !name.eq_ignore_ascii_case("range")
-                        && !name.eq_ignore_ascii_case("if-range")
-                });
-            }
-            return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
+    if is_redirect_status(response.status) && response.header("location").is_some() {
+        // A non-error unsafe-method response invalidates its
+        // target (and same-origin Location/Content-Location)
+        // even when the redirect is then followed -- the old
+        // code returned into the next hop before invalidation,
+        // so POST -> 303 never invalidated anything.
+        if !request.is_get_or_head() {
+            invalidate_unsafe_response(url, &response.headers);
         }
+        match request.redirect {
+            RedirectMode::Error => {
+                return Err(FetchError::Unsupported(format!(
+                    "redirect ({}) refused by redirect: error",
+                    response.status
+                )));
+            }
+            RedirectMode::Follow => {
+                // Permanent redirects are cacheable: store
+                // before following so the next navigation skips
+                // this hop entirely (netstate decides freshness;
+                // temporary 302/303/307 are refused there).
+                if request.is_get()
+                    && may_store
+                    && !request.has_range()
+                    && !has_conditional
+                    && crate::netstate::cacheable_status(response.status)
+                {
+                    if let Ok(decoded) = decode_response_body(&response) {
+                        if decoded.len() <= MAX_BODY_BYTES {
+                            lock_net().cache.store_for_request(
+                                url,
+                                response.status,
+                                &response.headers,
+                                &decoded,
+                                now,
+                                authorized,
+                                &effective_headers,
+                            );
+                        }
+                    }
+                }
+                let location = response.header("location").unwrap_or_default().to_string();
+                return follow_redirect(
+                    url,
+                    response.status,
+                    &location,
+                    redirects,
+                    proxy,
+                    kind,
+                    request,
+                    ctx,
+                );
+            }
+            RedirectMode::Manual => {}
+        }
+    }
+    // Decode and cache/invalidate before the subresource
+    // non-2xx refusal: an explicitly-fresh 404 is cacheable
+    // even though this load fails, and the next load must
+    // reproduce the failure from cache (cached_entry_result).
+    let response_body = match decode_response_body(&response) {
+        Ok(body) => body,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
+            }
+            None => return Err(e),
+        },
+    };
+    if request.method.eq_ignore_ascii_case("HEAD") && may_store && !authorized {
+        // HEAD updates/removes the stored GET entry; it never
+        // creates one (no body to serve later).
+        lock_net().cache.head_update_for_request(
+            url,
+            response.status,
+            &response.headers,
+            now,
+            &effective_headers,
+        );
+    }
+    if request.is_get()
+        && may_store
+        && !request.has_range()
+        && !has_conditional
+        && crate::netstate::cacheable_status(response.status)
+        && response_body.len() <= MAX_BODY_BYTES
+    {
+        // Store the decoded body; netstate strips Set-Cookie and
+        // Content-Encoding so a cache hit never replays either.
+        lock_net().cache.store_for_request(
+            url,
+            response.status,
+            &response.headers,
+            &response_body,
+            now,
+            authorized,
+            &effective_headers,
+        );
+    } else if !request.is_get_or_head() && (200..400).contains(&response.status) {
+        // Non-error unsafe method invalidates the target URI
+        // (RFC 9111 4.4), including manual-redirect finals.
+        invalidate_unsafe_response(url, &response.headers);
     }
     // Subresource loads fail on non-2xx; fetch() resolves with
     // the response (ok=false), per spec. Document navigations
@@ -15825,38 +18111,6 @@ fn fetch_http_via_ctx(
             status: response.status,
             reason: response.reason.clone(),
         });
-    }
-    // Content-Encoding: gzip/deflate decoded by the own inflate
-    // (stacked encodings unwound in reverse order, output capped).
-    let mut response_body = response.body.clone();
-    if let Some(enc) = response.header("content-encoding") {
-        let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
-        for encoding in encodings.iter().rev() {
-            response_body =
-                crate::gzip::decode_content_encoding(encoding, &response_body, MAX_DOWNLOAD_BYTES)
-                    .map_err(FetchError::Unsupported)?;
-        }
-    }
-    if request.is_get()
-        && kind != FetchKind::FetchApi
-        && !request.has_range()
-        && response.status == 200
-        && response_body.len() <= MAX_BODY_BYTES
-    {
-        // Store the decoded body; netstate strips Set-Cookie and
-        // Content-Encoding so a cache hit never replays either.
-        lock_net().cache.store(
-            url,
-            response.status,
-            &response.headers,
-            &response_body,
-            now,
-            false,
-        );
-    } else if !request.is_get_or_head() && (200..300).contains(&response.status) {
-        // Successful unsafe method invalidates the target URI
-        // (RFC 9111 4.4).
-        lock_net().cache.invalidate(url);
     }
     fetched_from_parts(
         url,
@@ -16505,6 +18759,14 @@ mod tests {
             }
             first_line
         });
+        // The upgrade itself, independent of whether this host
+        // can build a TLS client (no system CA bundle on
+        // Windows: the fetch then errors before CONNECT, as in
+        // https_via_proxy_connect_tunnel_then_tls).
+        assert_eq!(
+            hsts_upgraded_url(&format!("http://sub.{host}/page")),
+            format!("https://sub.{host}/page")
+        );
         let proxy = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
         let result = fetch_http_via(
             &format!("http://sub.{host}/page"),
@@ -16514,7 +18776,14 @@ mod tests {
         );
         assert!(result.is_err(), "proxy refused the tunnel");
         let first_line = server.join().unwrap();
-        assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        if first_line.is_empty() {
+            assert!(
+                matches!(result, Err(FetchError::Tls(_))),
+                "no CONNECT and not a pre-connect TLS failure: {result:?}"
+            );
+        } else {
+            assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        }
         // Unpin (max-age=0 from the host itself).
         let mut state = lock_net();
         state.hsts.observe_response(
@@ -16603,6 +18872,350 @@ mod tests {
         assert!(!fetched.truncated);
         assert!(fetched.body_truncated);
         assert_eq!(fetched.body.len(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn redirect_method_rewriting_matrix() {
+        let req = |method: &str| {
+            let mut r = HttpRequest::get();
+            r.method = method.into();
+            r.content_type = Some("text/plain".into());
+            r.body = b"payload".to_vec();
+            r.headers = vec![
+                ("Authorization".into(), "Bearer x".into()),
+                ("Content-Language".into(), "en".into()),
+                ("X-Custom".into(), "keep".into()),
+                ("Range".into(), "bytes=10-".into()),
+            ];
+            r
+        };
+        // 303: everything except HEAD becomes GET, body dropped.
+        for method in ["GET", "POST", "PUT", "DELETE"] {
+            let next = redirect_next_request(303, &req(method), false);
+            assert_eq!(next.method, "GET", "303 {method}");
+            assert!(next.body.is_empty() && next.content_type.is_none());
+            assert!(
+                !next
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-language")),
+                "entity header survived body drop"
+            );
+            assert!(next.headers.iter().any(|(k, _)| k == "X-Custom"));
+        }
+        assert_eq!(
+            redirect_next_request(303, &req("HEAD"), false).method,
+            "HEAD"
+        );
+        // 301/302: only POST becomes GET; other writes preserved.
+        for status in [301, 302] {
+            assert_eq!(
+                redirect_next_request(status, &req("POST"), false).method,
+                "GET"
+            );
+            for method in ["PUT", "PATCH", "DELETE", "HEAD", "GET"] {
+                let next = redirect_next_request(status, &req(method), false);
+                assert_eq!(next.method, method, "{status} {method}");
+                assert_eq!(next.body, b"payload", "{status} {method} body");
+            }
+        }
+        // 307/308: method and body always preserved.
+        for status in [307, 308] {
+            for method in ["POST", "PUT", "DELETE"] {
+                let next = redirect_next_request(status, &req(method), false);
+                assert_eq!(next.method, method);
+                assert_eq!(next.body, b"payload");
+            }
+        }
+        // Cross-origin strips credentials + range validators,
+        // keeps other custom headers; same-origin keeps all.
+        let cross = redirect_next_request(307, &req("POST"), true);
+        assert!(!cross.headers.iter().any(
+            |(k, _)| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("range")
+        ));
+        assert!(cross.headers.iter().any(|(k, _)| k == "X-Custom"));
+        let same = redirect_next_request(307, &req("POST"), false);
+        assert!(same
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+        // Fragment inheritance.
+        assert_eq!(
+            inherit_fragment("https://e.com/a#section", "https://e.com/b"),
+            "https://e.com/b#section"
+        );
+        assert_eq!(
+            inherit_fragment("https://e.com/a#section", "https://e.com/b#other"),
+            "https://e.com/b#other"
+        );
+        assert_eq!(
+            inherit_fragment("https://e.com/a", "https://e.com/b"),
+            "https://e.com/b"
+        );
+        assert!(is_redirect_status(308) && !is_redirect_status(300) && !is_redirect_status(304));
+        assert_eq!(MAX_REDIRECTS, 20);
+    }
+
+    /// One-shot local HTTP server: `handler(request) -> response`
+    /// for exactly `count` requests; returns captured requests.
+    fn serve_n(
+        count: usize,
+        handler: impl Fn(&str) -> String + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let response = handler(&request);
+                seen.push(request);
+                let _ = stream.write_all(response.as_bytes());
+            }
+            seen
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn redirect_chain_beyond_five_and_loop_cap() {
+        // Eight-hop chain (SSO shape) succeeds under the cap of 20.
+        let (port, server) = serve_n(9, |request| {
+            let path = request.split_whitespace().nth(1).unwrap_or("/");
+            let hop: usize = path
+                .trim_start_matches("/hop")
+                .parse()
+                .unwrap_or(usize::MAX);
+            if hop < 8 {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /hop{}\r\nContent-Length: 0\r\n\r\n",
+                    hop + 1
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\ndone"
+                    .to_string()
+            }
+        });
+        let fetched = fetch(&format!("http://127.0.0.1:{port}/hop0")).unwrap();
+        assert_eq!(fetched.body, "done");
+        assert_eq!(server.join().unwrap().len(), 9);
+        // A true loop terminates at the cap with a named error.
+        let (port, server) = serve_n(MAX_REDIRECTS + 1, |_| {
+            "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n".to_string()
+        });
+        let err = fetch(&format!("http://127.0.0.1:{port}/loop")).unwrap_err();
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+        assert_eq!(server.join().unwrap().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn coep_corp_gate_cross_origin_stylesheet_use() {
+        // Document response carries COOP/COEP/Permissions-
+        // Policy/XFO; a cross-origin stylesheet without CORP
+        // must not be applied under require-corp, one with
+        // CORP cross-origin must.
+        let (port, server) = serve_n(2, |request| {
+            let (body, corp) = if request.contains("/allowed.css") {
+                (
+                    ".allowed { color: red }",
+                    "Cross-Origin-Resource-Policy: cross-origin\r\n",
+                )
+            } else {
+                (".blocked { color: blue }", "")
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n{corp}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let html = format!(
+            "<html><head>\
+             <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/blocked.css\">\
+             <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/allowed.css\">\
+             </head><body>hi</body></html>"
+        );
+        let mut doc = parse_html(&html, "https://example.com/page");
+        // http subresources on an https page would hit mixed
+        // content first; use an http document on another
+        // origin (different host) so CORP/COEP is the gate.
+        doc.source_url = "http://example.com/page".to_string();
+        doc.base_url = doc.source_url.clone();
+        doc.apply_response_security_headers(&[
+            ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
+            ("Cross-Origin-Embedder-Policy".into(), "require-corp".into()),
+            (
+                "Permissions-Policy".into(),
+                "camera=(), geolocation=(self)".into(),
+            ),
+            ("X-Frame-Options".into(), "DENY".into()),
+        ]);
+        assert_eq!(doc.coop, Coop::SameOrigin);
+        assert_eq!(doc.coep, Coep::RequireCorp);
+        // http public host is not a secure context, so not
+        // isolated despite COOP+COEP.
+        assert!(!doc.is_secure_context());
+        assert!(!doc.cross_origin_isolated());
+        assert!(!doc.permissions_policy.feature_allowed(
+            "camera",
+            &doc.source_url,
+            &doc.source_url
+        ));
+        assert!(doc.framing_block(&["https://example.com/wrap"]).is_some());
+        assert!(doc.framing_block(&[]).is_none());
+        // Load from a loopback document origin (different
+        // port = cross-origin): a public document fetching
+        // 127.0.0.1 would be refused by the private-address
+        // guard before CORP/COEP ever applies.
+        doc.source_url = "http://127.0.0.1:9/page".to_string();
+        doc.base_url = doc.source_url.clone();
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (1, 1));
+        assert_eq!(server.join().unwrap().len(), 2);
+        // The allowed sheet is in the cascade; the blocked
+        // one never reached it.
+        let css_text = format!("{:?}", doc.stylesheets);
+        assert!(css_text.contains("allowed"), "{css_text}");
+        assert!(!css_text.contains("blocked"), "{css_text}");
+        // Same headers on https: isolated.
+        doc.source_url = "https://example.com/page".to_string();
+        assert!(doc.is_secure_context());
+        assert!(doc.cross_origin_isolated());
+    }
+
+    #[test]
+    fn put_302_preserved_and_post_302_becomes_get_on_wire() {
+        for (method, expect_second) in [("PUT", "PUT /final"), ("POST", "GET /final")] {
+            let (port, server) = serve_n(2, |request| {
+                if request.contains("/start") {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+                        .to_string()
+                }
+            });
+            let mut request = HttpRequest::post("text/plain", b"payload".to_vec());
+            request.method = method.into();
+            request
+                .headers
+                .push(("Content-Language".into(), "en".into()));
+            request.headers.push(("X-Custom".into(), "keep".into()));
+            let fetched = fetch_api(
+                &format!("http://127.0.0.1:{port}/start"),
+                &format!("http://127.0.0.1:{port}/"),
+                &request,
+            )
+            .unwrap();
+            assert_eq!(fetched.body, "ok");
+            let seen = server.join().unwrap();
+            let second = &seen[1];
+            assert!(second.starts_with(expect_second), "{method}: {second}");
+            assert!(second.contains("X-Custom: keep"), "{second}");
+            if method == "PUT" {
+                assert!(second.contains("payload"), "{second}");
+            } else {
+                assert!(!second.contains("payload"), "{second}");
+                assert!(
+                    !second.to_ascii_lowercase().contains("content-language"),
+                    "{second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_permanent_redirect_skips_network_and_inherits_fragment() {
+        let (port, server) = serve_n(2, |request| {
+            if request.contains("/old") {
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 0\r\n\r\n"
+                    .to_string()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 12\r\n\r\n<h1>New</h1>"
+                    .to_string()
+            }
+        });
+        let first = fetch(&format!("http://127.0.0.1:{port}/old")).unwrap();
+        assert!(first.body.contains("New"));
+        // Second navigation: cached 301 followed from cache,
+        // cached /new served; the server sees no more requests
+        // (serve_n would block the join otherwise) and the
+        // fragment is inherited onto the final URL.
+        let second = fetch(&format!("http://127.0.0.1:{port}/old#section")).unwrap();
+        assert!(second.body.contains("New"));
+        assert!(second.from_cache);
+        assert!(
+            second.final_url.ends_with("/new#section"),
+            "{}",
+            second.final_url
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn authorized_get_neither_served_from_nor_stored_in_cache() {
+        let (port, server) = serve_n(2, |request| {
+            let body = if request.to_ascii_lowercase().contains("authorization") {
+                "private"
+            } else {
+                "public!"
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let url = format!("http://127.0.0.1:{port}/page");
+        assert_eq!(fetch(&url).unwrap().body, "public!");
+        // Authorized: must hit the network, not the fresh entry.
+        let mut request = HttpRequest::get();
+        request
+            .headers
+            .push(("Authorization".into(), "Bearer x".into()));
+        assert_eq!(fetch_request(&url, &request).unwrap().body, "private");
+        // And the authorized response must not have replaced the
+        // cached public one.
+        let third = fetch(&url).unwrap();
+        assert_eq!(third.body, "public!");
+        assert!(third.from_cache);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn post_303_invalidates_cached_target_and_location() {
+        // Prime /home in cache, POST /submit -> 303 /home, and
+        // the follow-up GET /home must refetch (server count),
+        // not serve the primed copy.
+        let (port, server) = serve_n(3, |request| {
+            if request.starts_with("POST /submit") {
+                "HTTP/1.1 303 See Other\r\nLocation: /home\r\nContent-Length: 0\r\n\r\n".to_string()
+            } else if request.contains("/submit") {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 4\r\n\r\nform"
+                    .to_string()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 13\r\n\r\n<h1>Home</h1>"
+                    .to_string()
+            }
+        });
+        assert!(fetch(&format!("http://127.0.0.1:{port}/home"))
+            .unwrap()
+            .body
+            .contains("Home"));
+        let fetched = fetch_request(
+            &format!("http://127.0.0.1:{port}/submit"),
+            &HttpRequest::post("application/x-www-form-urlencoded", b"a=1".to_vec()),
+        )
+        .unwrap();
+        assert!(fetched.body.contains("Home"));
+        assert!(!fetched.from_cache, "stale /home served after POST 303");
+        assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[test]
@@ -17354,6 +19967,73 @@ mod tests {
     }
 
     #[test]
+    fn cross_site_navigation_cookie_rules_against_local_server() {
+        // Plant Strict / explicit-Lax / Lax-by-default cookies,
+        // then arrive cross-site: a GET navigation carries both
+        // Lax cookies but not Strict (and the default
+        // third-party block must not refuse the navigation), a
+        // form POST carries only the freshly set Lax-by-default
+        // cookie (Lax-Allow-Unsafe grace).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                requests.push(req);
+                let body = "<html><body>ok</body></html>";
+                let cookies = if i == 0 {
+                    "Set-Cookie: lane2_strict=1; Path=/; SameSite=Strict\r\n\
+                     Set-Cookie: lane2_lax=1; Path=/; SameSite=Lax\r\n\
+                     Set-Cookie: lane2_default=1; Path=/\r\n"
+                } else {
+                    ""
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookies}\
+                             Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+        fetch(&format!("http://127.0.0.1:{port}/plant")).unwrap();
+        fetch_from(
+            &format!("http://127.0.0.1:{port}/landing"),
+            "https://news.example.com/article",
+        )
+        .unwrap();
+        let mut request = HttpRequest::post("application/x-www-form-urlencoded", b"a=b".to_vec());
+        request.credentials = CredentialsMode::Include;
+        fetch_request_from(
+            &format!("http://127.0.0.1:{port}/callback"),
+            &request,
+            "https://news.example.com/form",
+            ReferrerPolicy::default(),
+        )
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /landing "), "{}", requests[1]);
+        assert!(requests[1].contains("lane2_lax=1"), "{}", requests[1]);
+        assert!(requests[1].contains("lane2_default=1"), "{}", requests[1]);
+        assert!(!requests[1].contains("lane2_strict"), "{}", requests[1]);
+        assert!(
+            requests[2].starts_with("POST /callback "),
+            "{}",
+            requests[2]
+        );
+        assert!(requests[2].contains("lane2_default=1"), "{}", requests[2]);
+        assert!(!requests[2].contains("lane2_lax"), "{}", requests[2]);
+        assert!(!requests[2].contains("lane2_strict"), "{}", requests[2]);
+    }
+
+    #[test]
     fn cache_revalidates_with_etag_and_304() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -17390,6 +20070,161 @@ mod tests {
         assert!(revalidated.body.contains("versioned"));
         // Now fresh again: no third request reaches the server.
         assert!(fetch(&url).unwrap().from_cache);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cache_stale_windows_modes_and_head_against_local_server() {
+        use crate::netstate::CacheMode;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let respond = |stream: &mut TcpStream, status: &str, cc: &str, body: &str| {
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n\
+                             Cache-Control: {cc}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            };
+            // 1: /swr first fill, immediately stale but in window.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /swr "));
+            respond(
+                &mut s,
+                "200 OK",
+                "max-age=0, stale-while-revalidate=600",
+                "v1",
+            );
+            // 2: SWR revalidation (caller still got v1).
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /swr "));
+            respond(&mut s, "200 OK", "max-age=600", "v2");
+            // 3: /sie first fill.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /sie "));
+            respond(&mut s, "200 OK", "max-age=0, stale-if-error=600", "good");
+            // 4: /sie refetch fails 503 -> stale rescue.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /sie "));
+            respond(&mut s, "503 Service Unavailable", "no-store", "down");
+            // 5: /mode fill via fetch_api.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /mode "));
+            respond(&mut s, "200 OK", "max-age=600", "m1");
+            // 6: reload bypasses the fresh entry.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /mode "));
+            respond(&mut s, "200 OK", "max-age=600", "m2");
+            // 7: request Cache-Control: no-cache revalidates.
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_request(&mut s);
+            assert!(req.contains("GET /mode "), "{req}");
+            assert!(
+                req.to_ascii_lowercase().contains("cache-control: no-cache"),
+                "{req}"
+            );
+            respond(&mut s, "200 OK", "max-age=600", "m3");
+            // 8: /nostore fill is not stored.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /nostore "));
+            respond(&mut s, "200 OK", "max-age=600", "n1");
+            // 9: /head GET fill, stale with validator.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /head "));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                  Cache-Control: max-age=0\r\nETag: \"h1\"\r\n\
+                  Content-Length: 4\r\n\r\nhead",
+            )
+            .unwrap();
+            // 10: HEAD refreshes freshness (no body on the wire).
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("HEAD /head "));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                  Cache-Control: max-age=600\r\nETag: \"h1\"\r\n\
+                  Content-Length: 4\r\n\r\n",
+            )
+            .unwrap();
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        // SWR: stale v1 served, revalidation refreshes to v2.
+        assert_eq!(fetch(&format!("{base}/swr")).unwrap().body, "v1");
+        let stale = fetch(&format!("{base}/swr")).unwrap();
+        assert_eq!(stale.body, "v1", "SWR serves stale first");
+        assert!(stale.from_cache);
+        assert!(stale
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("warning") && v.starts_with("110")));
+        assert_eq!(fetch(&format!("{base}/swr")).unwrap().body, "v2");
+        // SIE: 503 replaced by stale entry with Warning 111.
+        assert_eq!(fetch(&format!("{base}/sie")).unwrap().body, "good");
+        let rescued = fetch(&format!("{base}/sie")).unwrap();
+        assert_eq!(rescued.body, "good");
+        assert!(rescued.from_cache);
+        assert!(rescued
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("warning") && v.starts_with("111")));
+        // fetch_api cache modes.
+        let mut req = HttpRequest::get();
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m1"
+        );
+        let hit = fetch_api(&format!("{base}/mode"), &base, &req).unwrap();
+        assert_eq!(hit.body, "m1");
+        assert!(hit.from_cache, "fetch() GET uses the HTTP cache");
+        req.cache = CacheMode::Reload;
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m2"
+        );
+        req.cache = CacheMode::Default;
+        req.headers = vec![("Cache-Control".into(), "no-cache".into())];
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m3"
+        );
+        req.headers = Vec::new();
+        req.cache = CacheMode::NoStore;
+        assert_eq!(
+            fetch_api(&format!("{base}/nostore"), &base, &req)
+                .unwrap()
+                .body,
+            "n1"
+        );
+        req.cache = CacheMode::OnlyIfCached;
+        assert!(
+            fetch_api(&format!("{base}/nostore"), &base, &req).is_err(),
+            "no-store response must not be stored"
+        );
+        assert!(
+            fetch_api(&format!("{base}/never"), &base, &req).is_err(),
+            "only-if-cached miss is an error, not a request"
+        );
+        // HEAD update: stale GET entry becomes fresh.
+        assert_eq!(fetch(&format!("{base}/head")).unwrap().body, "head");
+        let mut head = HttpRequest::get();
+        head.method = "HEAD".into();
+        head.cache = CacheMode::Reload;
+        let head_res = fetch_api(&format!("{base}/head"), &base, &head).unwrap();
+        assert_eq!(head_res.status, 200);
+        let after = fetch(&format!("{base}/head")).unwrap();
+        assert_eq!(after.body, "head");
+        assert!(after.from_cache, "HEAD refreshed the GET entry");
         server.join().unwrap();
     }
 
@@ -17518,6 +20353,7 @@ mod tests {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         };
         let fetched = fetch_api(
             &format!("http://127.0.0.1:{port}/thing"),
@@ -18002,6 +20838,46 @@ mod tests {
             (thumb.y + thumb.h - 100.0).abs() < 0.01,
             "thumb ends at track end"
         );
+    }
+
+    #[test]
+    fn scroll_box_carries_dom_path_for_js_sync() {
+        let html = "<html><head><style>body{margin:0}\
+            .scroller{width:200px;height:100px;overflow:auto}\
+            .kid{width:200px;height:300px}\
+            </style></head><body>\
+            <p>hi</p><div class=\"scroller\" id=\"s\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let doc = parse_html(html, "https://example.com/");
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 1);
+        let b = &layout.scroll_boxes[0];
+        // Path addresses the same element the JS realm sees:
+        // root children [head, body], body children [p, div#s]
+        // (child indices include every node, as in the JS paths).
+        let mut found = None;
+        fn walk(el: &Element, path: &mut Vec<usize>, found: &mut Option<Vec<usize>>) {
+            if el.attr("id") == Some("s") {
+                *found = Some(path.clone());
+            }
+            for (i, child) in el.children.iter().enumerate() {
+                if let Node::Element(child) = child {
+                    path.push(i);
+                    walk(child, path, found);
+                    path.pop();
+                }
+            }
+        }
+        walk(&doc.root, &mut Vec::new(), &mut found);
+        let expected = found.expect("div#s in DOM");
+        assert_eq!(b.path, expected);
+        assert_eq!(
+            layout
+                .scroll_box_for_path(&expected)
+                .map(|b| b.key.as_str()),
+            Some(b.key.as_str())
+        );
+        assert!(layout.scroll_box_for_path(&[999]).is_none());
     }
 
     #[test]
@@ -18664,6 +21540,534 @@ mod tests {
     }
 
     #[test]
+    fn cascade_layers_order_important_and_nesting() {
+        // Later layer beats earlier layer regardless of
+        // specificity; unlayered author style beats layered.
+        let doc = parse_html(
+            "<html><head><style>\
+             @layer reset, theme;\
+             @layer theme { p { color: rgb(2, 0, 0) } }\
+             @layer reset { #a { color: rgb(1, 0, 0) } #b { color: rgb(1, 0, 0) } }\
+             p#b { color: rgb(3, 0, 0) }\
+             </style></head><body><p id=\"a\">a</p><p id=\"b\">b</p></body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(2, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(3, 0, 0)");
+
+        // !important reverses layer order: earliest layer wins,
+        // and layered important beats unlayered important, which
+        // still beats inline normal; inline important is top.
+        let doc = parse_html(
+            "<html><head><style>\
+             @layer first, second;\
+             @layer second { #a { color: rgb(2, 0, 0) !important } }\
+             @layer first { p { color: rgb(1, 0, 0) !important } }\
+             #a { color: rgb(3, 0, 0) !important }\
+             @layer first { #b { color: rgb(4, 0, 0) !important } }\
+             </style></head><body>\
+             <p id=\"a\" style=\"color: rgb(9, 0, 0)\">a</p>\
+             <p id=\"b\" style=\"color: rgb(8, 0, 0) !important\">b</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(1, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(8, 0, 0)");
+
+        // A later order statement does not reorder layers that
+        // already exist; anonymous layers are distinct and take
+        // their place in source order.
+        let doc = parse_html(
+            "<html><head><style>\
+             @layer later { p { color: rgb(2, 0, 0) } }\
+             @layer earlier { p { color: rgb(1, 0, 0) } }\
+             @layer earlier, later;\
+             @layer { #b { color: rgb(5, 0, 0) } }\
+             @layer { p#b { color: rgb(6, 0, 0) } }\
+             </style></head><body><p id=\"a\">a</p><p id=\"b\">b</p></body></html>",
+            "https://example.com/",
+        );
+        // `later` was created first, so it is the earlier layer
+        // and `earlier` (created second) wins for normal style.
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(1, 0, 0)");
+        // Second anonymous layer beats the first despite lower
+        // specificity, and both beat the named layers.
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(6, 0, 0)");
+
+        // Nested layers: sibling sublayers order by creation;
+        // rules directly in a parent layer are unlayered within
+        // that parent and beat its sublayers. Dotted names are
+        // the same layers as nested blocks.
+        let doc = parse_html(
+            "<html><head><style>\
+             @layer outer {\
+               @layer x { p { color: rgb(1, 0, 0) } }\
+               @layer y { p { color: rgb(2, 0, 0) } }\
+             }\
+             @layer outer.y { #b { color: rgb(3, 0, 0) } }\
+             @layer outer { #b { color: rgb(4, 0, 0) } }\
+             @layer outer.x { #c { color: rgb(5, 0, 0) } }\
+             @layer outer { @layer z { #c { color: rgb(6, 0, 0) } } }\
+             </style></head><body>\
+             <p id=\"a\">a</p><p id=\"b\">b</p><p id=\"c\">c</p></body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(2, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(4, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "c"), "color"), "rgb(6, 0, 0)");
+
+        // @layer inside a style rule (nesting): the layered
+        // chunk loses to the unlayered chunk around it.
+        let doc = parse_html(
+            "<html><head><style>             .a { @layer x { color: rgb(1, 0, 0) } color: rgb(2, 0, 0) }             </style></head><body><p class=\"a\" id=\"a\">a</p></body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(2, 0, 0)");
+
+        // @import after a style rule or layer block is invalid
+        // and ignored; after a layer statement it is valid.
+        assert_eq!(
+            parse_css("p{color:red} @import \"x.css\";").imports.len(),
+            0
+        );
+        assert_eq!(
+            parse_css("@layer a { p{color:red} } @import \"x.css\";")
+                .imports
+                .len(),
+            0
+        );
+        assert_eq!(parse_css("@layer a; @import \"x.css\";").imports.len(), 1);
+        assert_eq!(
+            parse_css("@import \"x.css\" layer;").imports[0]
+                .layer
+                .as_ref()
+                .map(|l| l.len()),
+            Some(1)
+        );
+        let import = parse_css("@import url(\"x.css\") layer(a.b) supports(display: flex) screen;")
+            .imports
+            .pop()
+            .unwrap();
+        assert_eq!(import.href, "x.css");
+        assert_eq!(import.layer, Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(import.supports.as_deref(), Some("display: flex"));
+        assert_eq!(import.media.as_deref(), Some("screen"));
+
+        // Layers compose with @media/@supports and pseudo boxes.
+        let doc = parse_html(
+            "<html><head><style>\
+             @layer a, b;\
+             @media (min-width: 100px) { @layer b { p::before { content: \"x\"; color: rgb(2, 0, 0) } } }\
+             @layer a { #a::before { color: rgb(1, 0, 0) } }\
+             </style></head><body><p id=\"a\">a</p></body></html>",
+            "https://example.com/",
+        );
+        let mut path = Vec::new();
+        assert!(path_of_id(&doc.root, "a", &mut path));
+        let (before, parent) = pseudo_computed_style_at(&doc, &path, "before").unwrap();
+        let before = serialize_computed_style(&before, &parent);
+        assert_eq!(decl_value(&before, "color"), "rgb(2, 0, 0)");
+    }
+
+    #[test]
+    fn selector_escapes_idents_and_forgiving_lists() {
+        // Hex escapes (with the optional whitespace terminator),
+        // simple escapes, and escaped combinators/space.
+        let doc = parse_html(
+            "<html><head><style>\
+             .\\31 23 { color: rgb(1, 0, 0) }\
+             .a\\:b { color: rgb(2, 0, 0) }\
+             #a\\ b { color: rgb(3, 0, 0) }\
+             \\70  .deep { color: rgb(4, 0, 0) }\
+             [data-x=\"\\61 bc\"] { color: rgb(5, 0, 0) }\
+             [data-y='a\\'b'] { color: rgb(6, 0, 0) }\
+             </style></head><body>\
+             <p id=\"a\" class=\"123\">a</p><p id=\"b\" class=\"a:b\">b</p>\
+             <p id=\"a b\">c</p><p><span id=\"d\" class=\"deep\">d</span></p>\
+             <p id=\"e\" data-x=\"abc\">e</p><p id=\"f\" data-y=\"a'b\">f</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(1, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(2, 0, 0)");
+        assert_eq!(
+            decl_value(&computed_of(&doc, "a b"), "color"),
+            "rgb(3, 0, 0)"
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "d"), "color"), "rgb(4, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "e"), "color"), "rgb(5, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "f"), "color"), "rgb(6, 0, 0)");
+
+        // Ident start rules and bad escapes are invalid, never
+        // guessed. `--` and `-a` are valid idents.
+        for bad in [".123", "#-123", ".-", ".\\\nabc", "123"] {
+            assert!(parse_selector(bad).is_none(), "{bad:?} must be invalid");
+        }
+        for good in [".--", ".-a", ".--x", "#\\31", "p\\:x", ".\\", "#a\\"] {
+            assert!(parse_selector(good).is_some(), "{good:?} must parse");
+        }
+        // Out-of-range / NUL hex escapes become U+FFFD.
+        assert!(parse_selector(".\\0 ").is_some());
+        assert!(parse_selector(".\\110000 ").is_some());
+        assert!(parse_selector(".\\d800 ").is_some());
+
+        // Repeated ids all count for specificity and matching.
+        assert_eq!(parse_selector("#a#a").unwrap().specificity, (2, 0, 0));
+        let doc = parse_html(
+            "<html><head><style>#a#b{color:rgb(1,0,0)} #a#a{color:rgb(2,0,0)}</style></head>\
+             <body><p id=\"a\">a</p></body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(2, 0, 0)");
+
+        // :is/:where take forgiving lists; :not/:has do not.
+        assert_eq!(
+            parse_selector(":is(.x, :bogus-pseudo)")
+                .unwrap()
+                .specificity,
+            (0, 1, 0)
+        );
+        assert_eq!(
+            parse_selector(":where(#a, :bogus-pseudo)")
+                .unwrap()
+                .specificity,
+            (0, 0, 0)
+        );
+        assert!(parse_selector(":is(:bogus-pseudo)").is_some());
+        assert!(parse_selector(":not(.x, :bogus-pseudo)").is_none());
+        assert!(parse_selector(":is()").is_none());
+        assert!(parse_selector(":where()").is_none());
+
+        // Pseudo-element placement and functional arity.
+        for bad in [
+            "p::before.x",
+            "p::before::after",
+            "p::before span",
+            "p::before(x)",
+            ":root(x)",
+            ":not",
+            ":hover(x)",
+            ":nth-child",
+            "p::",
+            "p:",
+        ] {
+            assert!(parse_selector(bad).is_none(), "{bad} must be invalid");
+        }
+        assert!(parse_selector("p.x::before").is_some());
+        assert!(parse_selector("p:before").is_some());
+        assert!(parse_selector("p::selection").is_some());
+
+        // Namespace prefixes: *| and | match the no-namespace
+        // DOM; a named namespace is valid but never matches.
+        let doc = parse_html(
+            "<html><head><style>\
+             *|p { color: rgb(1, 0, 0) } |p { background-color: rgb(2, 0, 0) }\
+             svg|p { color: rgb(3, 0, 0) } [*|data-x] { font-weight: bold }\
+             [|data-x] { font-style: italic } [svg|data-x] { color: rgb(4, 0, 0) }\
+             *|* { line-height: 2 }\
+             </style></head><body><p id=\"a\" data-x=\"1\">a</p></body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        assert_eq!(decl_value(&decls, "color"), "rgb(1, 0, 0)");
+        assert_eq!(decl_value(&decls, "background-color"), "rgb(2, 0, 0)");
+        assert_eq!(decl_value(&decls, "font-weight"), "700");
+        assert_eq!(decl_value(&decls, "font-style"), "italic");
+
+        // HTML's case-insensitive attribute-value list vs the
+        // default case-sensitive comparison.
+        let doc = parse_html(
+            "<html><head><style>\
+             [type=\"TEXT\"] { color: rgb(1, 0, 0) }\
+             [data-x=\"ABC\"] { color: rgb(2, 0, 0) }\
+             [data-x=\"ABC\" i] { background-color: rgb(3, 0, 0) }\
+             [type=\"text\" s] { font-weight: bold }\
+             </style></head><body>\
+             <input id=\"a\" type=\"text\" data-x=\"abc\"></body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        assert_eq!(decl_value(&decls, "color"), "rgb(1, 0, 0)");
+        assert_eq!(decl_value(&decls, "background-color"), "rgb(3, 0, 0)");
+        assert_eq!(decl_value(&decls, "font-weight"), "700");
+
+        // Column combinator parses (valid) but has no column
+        // context to match in this engine.
+        assert!(parse_selector("col || td").is_some());
+    }
+
+    #[test]
+    fn nth_grammar_of_filter_and_state_pseudos() {
+        for good in [
+            ":nth-child(+2n-1)",
+            ":nth-child(-n+3)",
+            ":nth-child(n)",
+            ":nth-child(+n)",
+            ":nth-child(-n)",
+            ":nth-child(2n + 1)",
+            ":nth-child( 2n\t+\n1 )",
+            ":nth-child(ODD)",
+            ":nth-child(-2)",
+            ":nth-child(0n+3)",
+            ":nth-child(2n of .item)",
+            ":nth-last-child(1 of .item, .other)",
+        ] {
+            assert!(parse_selector(good).is_some(), "{good} must parse");
+        }
+        for bad in [
+            ":nth-child(2 n)",
+            ":nth-child(+ 2n)",
+            ":nth-child(2n+ +1)",
+            ":nth-child(n+-1)",
+            ":nth-child(2.5n)",
+            ":nth-child(--n)",
+            ":nth-child(n+1.5)",
+            ":nth-child(of .item)",
+            ":nth-child(2n of)",
+            ":nth-of-type(2 of .item)",
+            ":nth-last-of-type(2 of .item)",
+        ] {
+            assert!(parse_selector(bad).is_none(), "{bad} must be invalid");
+        }
+        // Specificity: pseudo-class plus most specific `of` arg.
+        assert_eq!(
+            parse_selector("li:nth-child(2 of .item)")
+                .unwrap()
+                .specificity,
+            (0, 2, 1)
+        );
+
+        let doc = parse_html(
+            "<html><head><style>\
+             li:nth-child(2 of .item) { color: rgb(1, 0, 0) }\
+             li:nth-last-child(1 of .item) { background-color: rgb(2, 0, 0) }\
+             li:nth-child(-n+2 of .item) { font-weight: bold }\
+             </style></head><body><ul>\
+             <li class=\"item\" id=\"a\">a</li><li id=\"b\">b</li>\
+             <li class=\"item\" id=\"c\">c</li><li class=\"item\" id=\"d\">d</li>\
+             </ul></body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "c"), "color"), "rgb(1, 0, 0)");
+        assert_ne!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(1, 0, 0)");
+        assert_eq!(
+            decl_value(&computed_of(&doc, "d"), "background-color"),
+            "rgb(2, 0, 0)"
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "font-weight"), "700");
+        assert_eq!(decl_value(&computed_of(&doc, "c"), "font-weight"), "700");
+        assert_ne!(decl_value(&computed_of(&doc, "d"), "font-weight"), "700");
+
+        // :lang / :dir inherit through ancestors; :scope is the
+        // root in a document stylesheet.
+        let doc = parse_html(
+            "<html id=\"root\" lang=\"en-US\"><head><style>\
+             :lang(en) { color: rgb(1, 0, 0) }\
+             :lang(fr, de) { color: rgb(2, 0, 0) }\
+             :dir(rtl) { background-color: rgb(3, 0, 0) }\
+             :dir(ltr) { font-weight: bold }\
+             :scope { background-color: rgb(9, 0, 0) }\
+             </style></head><body>\
+             <div lang=\"fr\" dir=\"rtl\"><p id=\"a\">a</p></div>\
+             <p id=\"b\">b</p></body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(2, 0, 0)");
+        assert_eq!(
+            decl_value(&computed_of(&doc, "a"), "background-color"),
+            "rgb(3, 0, 0)"
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(1, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "font-weight"), "700");
+        assert_eq!(
+            decl_value(&computed_of(&doc, "root"), "background-color"),
+            "rgb(9, 0, 0)"
+        );
+        assert_ne!(
+            decl_value(&computed_of(&doc, "b"), "background-color"),
+            "rgb(9, 0, 0)"
+        );
+
+        // :empty counts whitespace text as content.
+        let doc = parse_html(
+            "<html><head><style>p:empty{color:rgb(1,0,0)}</style></head><body>\
+             <p id=\"a\"></p><p id=\"b\"> </p><p id=\"c\"><span></span></p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(1, 0, 0)");
+        assert_ne!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(1, 0, 0)");
+        assert_ne!(decl_value(&computed_of(&doc, "c"), "color"), "rgb(1, 0, 0)");
+
+        // Form-state pseudos: fieldset/optgroup disabling (with
+        // the first-legend exception), read-write categories,
+        // required/optional categories, any-link elements.
+        let doc = parse_html(
+            "<html><head><style>\
+             :disabled { color: rgb(1, 0, 0) }\
+             :enabled { background-color: rgb(2, 0, 0) }\
+             :read-write { font-weight: bold }\
+             :read-only { font-style: italic }\
+             :required { line-height: 2 }\
+             :optional { text-align: right }\
+             :any-link { color: rgb(3, 0, 0) }\
+             </style></head><body>\
+             <fieldset disabled><legend><input id=\"a\"></legend>\
+             <input id=\"b\"><button id=\"c\">c</button></fieldset>\
+             <select id=\"d\"><optgroup disabled><option id=\"e\">e</option></optgroup>\
+             <option id=\"f\">f</option></select>\
+             <input id=\"g\" required><input id=\"h\" readonly>\
+             <div id=\"i\" contenteditable>i</div><div id=\"j\">j</div>\
+             <a id=\"k\" href=\"/x\">k</a><area id=\"l\" href=\"/y\">\
+             <input id=\"m\" type=\"hidden\" required>\
+             </body></html>",
+            "https://example.com/",
+        );
+        // First legend's control stays enabled.
+        assert_eq!(
+            decl_value(&computed_of(&doc, "a"), "background-color"),
+            "rgb(2, 0, 0)"
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(1, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "c"), "color"), "rgb(1, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "e"), "color"), "rgb(1, 0, 0)");
+        assert_eq!(
+            decl_value(&computed_of(&doc, "f"), "background-color"),
+            "rgb(2, 0, 0)"
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "g"), "font-weight"), "700");
+        assert_eq!(decl_value(&computed_of(&doc, "g"), "line-height"), "32px");
+        assert_eq!(decl_value(&computed_of(&doc, "h"), "font-style"), "italic");
+        assert_eq!(decl_value(&computed_of(&doc, "i"), "font-weight"), "700");
+        assert_eq!(decl_value(&computed_of(&doc, "j"), "font-style"), "italic");
+        assert_eq!(decl_value(&computed_of(&doc, "k"), "color"), "rgb(3, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "l"), "color"), "rgb(3, 0, 0)");
+        assert_ne!(decl_value(&computed_of(&doc, "m"), "line-height"), "32px");
+        assert_ne!(decl_value(&computed_of(&doc, "j"), "text-align"), "right");
+    }
+
+    #[test]
+    fn hostile_stylesheet_recovery_and_nesting() {
+        // EOF closes open blocks; stray braces/semicolons and
+        // CDO/CDC are skipped; an invalid selector anywhere in a
+        // list drops the whole rule but not its neighbours.
+        let sheet = parse_css(
+            "} ; <!-- --> p { color: rgb(1,0,0) } \
+             p, :bogus-pseudo { color: rgb(2,0,0) } \
+             span,, em { color: rgb(3,0,0) } \
+             q { color: rgb(4,0,0)",
+        );
+        assert_eq!(sheet.rules.len(), 2, "{:?}", sheet.rules);
+        let doc = parse_html(
+            "<html><head><style>} p{color:rgb(1,0,0)} p,:bogus{color:rgb(2,0,0)}</style></head>\
+             <body><p id=\"a\">a</p></body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(1, 0, 0)");
+
+        // Unknown at-rules with lookalike names are skipped
+        // whole; unterminated comments/strings do not eat
+        // earlier rules or panic.
+        let sheet = parse_css(
+            "@layerx { p { color: rgb(1,0,0) } } @mediax { p { color: rgb(2,0,0) } } \
+             p { color: rgb(3,0,0) } /* unterminated",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        let sheet = parse_css("p { content: \"/*\"; color: rgb(1,0,0) } q { color: rgb(2,0,0) }");
+        assert_eq!(sheet.rules.len(), 2);
+        let sheet = parse_css("p { content: \"unterminated; color: rgb(1,0,0) }");
+        let _ = sheet.rules.len();
+
+        // Declaration recovery and !important syntax variants.
+        let decls = parse_declarations_full(
+            "color; color: rgb(1,0,0); bogus; background-color: rgb(2,0,0) !  important ; \
+             width: 10px !important junk; height: 5px !\tIMPORTANT; \
+             123color: red; --x: rgb(3,0,0) ! important",
+        );
+        let get = |name: &str| decls.iter().find(|d| d.name == name);
+        assert_eq!(get("color").unwrap().value, "rgb(1,0,0)");
+        assert!(get("background-color").unwrap().important);
+        assert!(get("width").is_none(), "trailing junk drops declaration");
+        assert!(get("height").unwrap().important);
+        assert!(get("--x").unwrap().important);
+        assert_eq!(decls.len(), 4, "{decls:?}");
+
+        // Comments are token boundaries, not whitespace:
+        // `.a/**/.b` is one compound, and comments work in
+        // inline styles and JS-facing selectors too.
+        let sheet = parse_css(".a/**/.b { color: rgb(1,0,0) } div/**/p { color: rgb(2,0,0) }");
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[0].selector.parts.len(), 1);
+        assert_eq!(sheet.rules[0].selector.parts[0].classes.len(), 2);
+        assert!(parse_selector("div /*x*/ > p").is_some());
+        let decls = parse_declarations_full("color /*x*/ : /*y*/ rgb(1,0,0)");
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].value, "rgb(1,0,0)");
+
+        // Huge at-rule nesting is capped, never a stack
+        // overflow, and a following rule still parses.
+        let deep = format!(
+            "{}p {{ color: rgb(1,0,0) }}{} q {{ color: rgb(2,0,0) }}",
+            "@media (min-width: 1px) { ".repeat(500),
+            "}".repeat(500)
+        );
+        let sheet = parse_css(&deep);
+        assert!(sheet
+            .rules
+            .iter()
+            .any(|r| r.declarations.iter().any(|(_, v)| v.contains("rgb(2"))));
+        let deep_layer = format!(
+            "{}p {{ color: rgb(1,0,0) }}{}",
+            "@layer a { ".repeat(500),
+            "}".repeat(500)
+        );
+        let _ = parse_css(&deep_layer).rules.len();
+
+        // CSS nesting: implicit descendant, &, leading
+        // combinator, nested conditional rules, and source
+        // order of declaration chunks around nested rules.
+        let doc = parse_html(
+            "<html><head><style>\
+             .card { color: rgb(1, 0, 0); \
+               .title { color: rgb(2, 0, 0) } \
+               > .direct { color: rgb(3, 0, 0) } \
+               &.hot { background-color: rgb(4, 0, 0) } \
+               @media (min-width: 100px) { font-weight: bold; .title { font-style: italic } } \
+             }\
+             .a { & { color: rgb(5, 0, 0) } color: rgb(6, 0, 0) }\
+             #x, .y { .z { color: rgb(7, 0, 0) } }\
+             .y .z { color: rgb(8, 0, 0) }\
+             </style></head><body>\
+             <div class=\"card hot\" id=\"card\"><p class=\"title\" id=\"t\">t</p>\
+             <span><p class=\"direct\" id=\"nested-direct\">n</p></span>\
+             <p class=\"direct\" id=\"direct\">d</p></div>\
+             <p class=\"a\" id=\"a\">a</p>\
+             <div class=\"y\"><p class=\"z\" id=\"z\">z</p></div>\
+             </body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "t"), "color"), "rgb(2, 0, 0)");
+        assert_eq!(decl_value(&computed_of(&doc, "t"), "font-style"), "italic");
+        assert_eq!(
+            decl_value(&computed_of(&doc, "direct"), "color"),
+            "rgb(3, 0, 0)"
+        );
+        assert_ne!(
+            decl_value(&computed_of(&doc, "nested-direct"), "color"),
+            "rgb(3, 0, 0)"
+        );
+        assert_eq!(
+            decl_value(&computed_of(&doc, "card"), "background-color"),
+            "rgb(4, 0, 0)"
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "card"), "font-weight"), "700");
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(6, 0, 0)");
+        // & is :is(parent list): max parent specificity (the id)
+        // beats the later plain descendant rule.
+        assert_eq!(decl_value(&computed_of(&doc, "z"), "color"), "rgb(7, 0, 0)");
+    }
+
+    #[test]
     fn computed_style_serialization_and_pseudo() {
         let doc = parse_html(
             "<html><head><style>\
@@ -19096,6 +22500,511 @@ mod tests {
             _ => None,
         });
         assert_eq!(b, Some(400.0), "left: calc(50% - 50px) of 900px");
+    }
+
+    // ---- CSS var()/calc()/border-radius reference fixtures (#762) ----
+    //
+    // Each fixture is a small inline page laid out through the real
+    // cascade (`parse_html` -> `computed_style_at` / layout). Expected
+    // values are derived by hand in the comment next to each case.
+    // Unless stated otherwise the page has `body{margin:0}` and a
+    // 400px-wide `.c` container, so percentages resolve against 400px
+    // and the 900x800 viewport only matters where vw is tested.
+
+    fn fixture_page(css: &str, body: &str) -> String {
+        format!(
+            "<html><head><style>body{{margin:0}}.c{{width:400px}}{css}</style></head>\
+             <body>{body}</body></html>"
+        )
+    }
+
+    fn fixture_style(html: &str, id: &str) -> ComputedStyle {
+        let doc = parse_html(html, "https://example.com/");
+        let mut path = Vec::new();
+        assert!(path_of_id(&doc.root, id, &mut path), "no #{id}");
+        computed_style_at(&doc, &path).expect("element path").0
+    }
+
+    /// Border box and radii of the first background fill in `color`.
+    fn fixture_fill(html: &str, color: CssColor) -> (f32, f32, f32, f32, CornerRadii) {
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Fill {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color: c,
+                    radii,
+                    ..
+                } if *c == color => Some((*x, *y, *w, *h, *radii)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("fill {color:?}"))
+    }
+
+    const FIX_RED: CssColor = CssColor::rgb(200, 0, 0);
+
+    fn fixture_width(css: &str) -> f32 {
+        let html = fixture_page(
+            &format!("#k{{height:10px;background:rgb(200,0,0);{css}}}"),
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        fixture_fill(&html, FIX_RED).2
+    }
+
+    #[test]
+    fn var_fixture_fallback_used_when_undefined() {
+        // --w is never defined, so var(--w, 120px) takes the
+        // fallback: width 120px.
+        assert_eq!(fixture_width("width:var(--w, 120px)"), 120.0);
+        // A defined value wins over the fallback: 250px.
+        assert_eq!(fixture_width("--w:250px;width:var(--w, 120px)"), 250.0);
+    }
+
+    #[test]
+    fn var_fixture_fallback_keeps_commas_and_nests() {
+        // The fallback is everything after the first comma, so a
+        // comma list survives: font-family "Fira Sans", serif.
+        // Nested fallbacks: --m and --m2 are undefined, so margin
+        // becomes 4px 8px -> [top 4, right 8, bottom 4, left 8].
+        let html = fixture_page(
+            "#k{font-family:var(--f, \"Fira Sans\", serif);\
+             margin:var(--m, var(--m2, 4px 8px))}",
+            "<div class=\"c\"><div id=\"k\">x</div></div>",
+        );
+        let style = fixture_style(&html, "k");
+        assert_eq!(
+            style.font_family,
+            vec!["Fira Sans".to_string(), "serif".to_string()]
+        );
+        assert_eq!(style.margin, [4.0, 8.0, 4.0, 8.0]);
+    }
+
+    #[test]
+    fn var_fixture_inherits_and_nearest_override_wins() {
+        // :root sets --w:300px; .mid overrides it to 200px. #in sits
+        // inside .mid and inherits 200px; #out only sees :root's
+        // 300px. Both are inside a 400px container.
+        let html = fixture_page(
+            ":root{--w:300px}.mid{--w:200px}\
+             #in{width:var(--w);height:10px;background:rgb(200,0,0)}\
+             #out{width:var(--w);height:10px;background:rgb(0,0,200)}",
+            "<div class=\"c\"><div class=\"mid\"><div id=\"in\"></div></div>\
+             <div id=\"out\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 200.0);
+        assert_eq!(fixture_fill(&html, CssColor::rgb(0, 0, 200)).2, 300.0);
+    }
+
+    #[test]
+    fn var_fixture_inherited_calc_resolves_percent_at_use_site() {
+        // .c declares --inner: calc(100% - var(--gap)) with --gap 20px
+        // from :root, so the inherited token stream is
+        // calc(100% - 20px). #k overriding --gap to 100px does not
+        // rewrite it (substitution happened on .c). The percentage
+        // resolves where width is used: #k's containing block is
+        // the 400px .c, so 400 - 20 = 380px.
+        let html = fixture_page(
+            ":root{--gap:20px}.c{--inner:calc(100% - var(--gap))}\
+             #k{--gap:100px;width:var(--inner);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 380.0);
+    }
+
+    #[test]
+    fn var_fixture_two_cycle_takes_use_site_fallback() {
+        // --a -> --b -> --a is a cycle, so both are
+        // guaranteed-invalid (CSS Variables 1 section 2.3) and
+        // var(--a, 150px) falls back to 150px.
+        assert_eq!(
+            fixture_width("--a:var(--b);--b:var(--a);width:var(--a, 150px)"),
+            150.0
+        );
+    }
+
+    #[test]
+    fn var_fixture_cycle_without_fallback_is_invalid_at_computed_value_time() {
+        // .k gives width 100px and color rgb(200,0,0), then #k (higher
+        // specificity) uses the cyclic --a with no fallback. The
+        // declarations are invalid at computed-value time, which acts
+        // as `unset`: width (not inherited) -> initial auto, so the
+        // box fills the 400px container; color (inherited) -> the
+        // parent's rgb(0,0,200). The earlier .k values must not
+        // come back.
+        let html = fixture_page(
+            ".c{color:rgb(0,0,200)}\
+             .k{width:100px;color:rgb(200,0,0);height:10px;background:rgb(0,200,0)}\
+             #k{--a:var(--b);--b:var(--a);width:var(--a);color:var(--a)}",
+            "<div class=\"c\"><div class=\"k\" id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, CssColor::rgb(0, 200, 0)).2, 400.0);
+        let style = fixture_style(&html, "k");
+        assert_eq!(style.color, CssColor::rgb(0, 0, 200));
+        assert_eq!((style.width, style.width_pct), (None, None));
+    }
+
+    #[test]
+    fn var_fixture_self_reference_is_a_cycle_even_when_inherited() {
+        // .c defines --n:10px. #k redeclares --n: calc(var(--n) + 5px).
+        // The var(--n) refers to #k's own --n, not the inherited one,
+        // so this is a self-cycle: --n is guaranteed-invalid on #k
+        // and width: var(--n, 77px) takes the fallback 77px, not
+        // 10 + 5 = 15px.
+        let html = fixture_page(
+            ".c{--n:10px}\
+             #k{--n:calc(var(--n) + 5px);width:var(--n, 77px);height:10px;\
+             background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 77.0);
+    }
+
+    #[test]
+    fn var_fixture_cycle_inherits_as_guaranteed_invalid() {
+        // The cycle lives on .c, so .c's --a is guaranteed-invalid and
+        // that is what #k inherits: var(--a, 33px) -> 33px.
+        // #k2 redefines --a:50px itself, which breaks nothing and
+        // wins: 50px.
+        let html = fixture_page(
+            ".c{--a:var(--b);--b:var(--a)}\
+             #k{width:var(--a, 33px);height:10px;background:rgb(200,0,0)}\
+             #k2{--a:50px;width:var(--a, 33px);height:10px;background:rgb(0,0,200)}",
+            "<div class=\"c\"><div id=\"k\"></div><div id=\"k2\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 33.0);
+        assert_eq!(fixture_fill(&html, CssColor::rgb(0, 0, 200)).2, 50.0);
+    }
+
+    #[test]
+    fn var_fixture_reference_into_cycle_is_not_itself_cyclic() {
+        // --a <-> --b is a cycle. --c references --a but nothing
+        // references --c back, so --c is not in the cycle: its own
+        // fallback applies and --c = 12px. width: calc(var(--c) * 10)
+        // = calc(12px * 10) = 120px.
+        let style = fixture_style(
+            &fixture_page(
+                "#k{--a:var(--b);--b:var(--a);--c:var(--a, 12px);\
+                 width:calc(var(--c) * 10)}",
+                "<div class=\"c\"><div id=\"k\"></div></div>",
+            ),
+            "k",
+        );
+        let c = style
+            .custom_properties
+            .iter()
+            .find(|(n, _)| n == "--c")
+            .map(|(_, v)| v.clone());
+        assert_eq!(c, Some(Some("12px".to_string())));
+        assert_eq!(style.width, Some(120.0));
+    }
+
+    #[test]
+    fn var_fixture_initial_is_guaranteed_invalid() {
+        // :root sets --w:300px; #k resets it with `initial`, the
+        // guaranteed-invalid value, so var(--w, 64px) -> 64px.
+        let html = fixture_page(
+            ":root{--w:300px}\
+             #k{--w:initial;width:var(--w, 64px);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 64.0);
+    }
+
+    #[test]
+    fn var_fixture_invalid_for_property_keeps_earlier_value_known_gap() {
+        // Known gap (module docs): --len substitutes fine, but `20px`
+        // is not a color. Per CSS Variables 1 the declaration is
+        // invalid at computed-value time, so color should unset to the
+        // inherited rgb(0,0,200). The engine instead keeps the earlier
+        // cascaded rgb(200,0,0) from .k. This asserts the current
+        // behaviour so a fix flips it deliberately.
+        let style = fixture_style(
+            &fixture_page(
+                ".c{color:rgb(0,0,200)}.k{color:rgb(200,0,0)}\
+                 #k{--len:20px;color:var(--len)}",
+                "<div class=\"c\"><div class=\"k\" id=\"k\">x</div></div>",
+            ),
+            "k",
+        );
+        assert_eq!(
+            style.color,
+            CssColor::rgb(200, 0, 0),
+            "gap: spec says rgb(0, 0, 200)"
+        );
+    }
+
+    #[test]
+    fn calc_fixture_percent_minus_px() {
+        // calc(50% - 10px) of a 400px container = 200 - 10 = 190px.
+        assert_eq!(fixture_width("width:calc(50% - 10px)"), 190.0);
+        // calc((100% - 30px) / 2) = (400 - 30) / 2 = 185px.
+        assert_eq!(fixture_width("width:calc((100% - 30px) / 2)"), 185.0);
+    }
+
+    #[test]
+    fn calc_fixture_percent_plus_em() {
+        // font-size 10px, so 2em = 20px: calc(25% + 2em) =
+        // 100 + 20 = 120px. 1in = 96px: calc(1in + 10%) = 96 + 40
+        // = 136px.
+        assert_eq!(fixture_width("font-size:10px;width:calc(25% + 2em)"), 120.0);
+        assert_eq!(fixture_width("width:calc(1in + 10%)"), 136.0);
+    }
+
+    #[test]
+    fn calc_fixture_em_uses_own_font_size_in_any_order() {
+        // em in width refers to the element's own computed font-size
+        // (CSS Values 4 section 6.1.1), wherever font-size appears in
+        // the rule: 20px * 10 + 5px = 205px. Before #762 the second
+        // order gave 16 * 10 + 5 = 165px (em read the inherited 16px).
+        assert_eq!(
+            fixture_width("font-size:20px;width:calc(10em + 5px)"),
+            205.0
+        );
+        assert_eq!(
+            fixture_width("width:calc(10em + 5px);font-size:20px"),
+            205.0
+        );
+        // A percentage font-size still resolves against the parent's
+        // 16px: 150% = 24px, so 10em = 240px.
+        assert_eq!(fixture_width("width:10em;font-size:150%"), 240.0);
+        // Padding in em follows the same rule: font-size 10px, padding
+        // 1em = 10px each side, width 100px -> 120px border box.
+        assert_eq!(
+            fixture_width("padding:1em;width:100px;font-size:10px"),
+            120.0
+        );
+    }
+
+    #[test]
+    fn calc_fixture_min_max_mixed_absolute_units() {
+        // font-size 10px: min(30em, 250px) = min(300, 250) = 250px.
+        assert_eq!(
+            fixture_width("font-size:10px;width:min(30em, 250px)"),
+            250.0
+        );
+        // max(100px, 2rem, 1in) = max(100, 32, 96) = 100px.
+        assert_eq!(fixture_width("width:max(100px, 2rem, 1in)"), 100.0);
+        // max(2in, 150px) = max(192, 150) = 192px.
+        assert_eq!(fixture_width("width:max(2in, 150px)"), 192.0);
+    }
+
+    #[test]
+    fn calc_fixture_clamp_mixed_units() {
+        // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)).
+        // 10rem = 160px: max(100, min(160, 150)) = 150px.
+        assert_eq!(fixture_width("width:clamp(100px, 10rem, 150px)"), 150.0);
+        // font-size 10px, 5em = 50px: max(100, min(50, 150)) = 100px.
+        assert_eq!(
+            fixture_width("font-size:10px;width:clamp(100px, 5em, 150px)"),
+            100.0
+        );
+        // 1.25in = 120px sits inside [100, 150]: 120px.
+        assert_eq!(fixture_width("width:clamp(100px, 1.25in, 150px)"), 120.0);
+    }
+
+    #[test]
+    fn calc_fixture_var_inside_calc_with_percent() {
+        // --side:120px, so calc(100% - var(--side) / 2) =
+        // 400 - 120 / 2 = 340px.
+        let html = fixture_page(
+            ":root{--side:120px}\
+             #k{width:calc(100% - var(--side) / 2);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 340.0);
+    }
+
+    #[test]
+    fn calc_fixture_height_and_padding_from_em() {
+        // font-size 10px: height calc(2 * 1.5em) = 30px, padding
+        // calc(4px + 0.5em) = 9px on every side. Width 100px. The
+        // background fills the border box: 100 + 2 * 9 = 118 wide,
+        // 30 + 2 * 9 = 48 tall.
+        let html = fixture_page(
+            "#k{font-size:10px;width:100px;height:calc(2 * 1.5em);\
+             padding:calc(4px + 0.5em);background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        let (_, _, w, h, _) = fixture_fill(&html, FIX_RED);
+        assert_eq!((w, h), (118.0, 48.0));
+    }
+
+    #[test]
+    fn calc_fixture_min_with_percent_is_dropped_known_gap() {
+        // Known gap (module docs): min()/clamp() whose ordering needs
+        // the percentage basis are dropped rather than deferred to
+        // layout. Per spec min(50%, 300px) in a 400px container is
+        // min(200, 300) = 200px; the engine drops the declaration, so
+        // width stays auto and fills the 400px container.
+        assert_eq!(
+            fixture_width("width:min(50%, 300px)"),
+            400.0,
+            "gap: spec says 200px"
+        );
+    }
+
+    #[test]
+    fn calc_fixture_rem_and_vw_approximations_known_gap() {
+        // Known gap (calc evaluator docs): declaration-level rem uses
+        // a fixed 16px root and vw a fixed 1200px viewport.
+        // html{font-size:20px}: per spec calc(2rem + 10px) = 40 + 10 =
+        // 50px; the engine computes 2 * 16 + 10 = 42px.
+        let html = fixture_page(
+            "html{font-size:20px}\
+             #k{width:calc(2rem + 10px);height:10px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).2, 42.0, "gap: spec says 50px");
+        // 900px viewport: per spec calc(10vw + 5px) = 90 + 5 = 95px;
+        // the engine computes 10 * 12 + 5 = 125px.
+        assert_eq!(
+            fixture_width("width:calc(10vw + 5px)"),
+            125.0,
+            "gap: spec says 95px"
+        );
+    }
+
+    #[test]
+    fn radius_fixture_percent_is_elliptical() {
+        // 200x100 box, border-radius:50%: horizontal radii resolve
+        // against the width (100px), vertical against the height
+        // (50px). Sums are 200 and 100, exactly the sides, so no
+        // overlap scaling: every corner is (100, 50).
+        let html = fixture_page(
+            "#k{width:200px;height:100px;border-radius:50%;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        let radii = fixture_fill(&html, FIX_RED).4;
+        assert_eq!(radii.corners, [(100.0, 50.0); 4]);
+    }
+
+    #[test]
+    fn radius_fixture_overlap_scales_every_corner() {
+        // 100x100 box, border-radius:80px: each side wants
+        // 80 + 80 = 160 > 100, so all radii scale by
+        // f = min(100 / 160) = 0.625 -> 50px.
+        let html = fixture_page(
+            "#k{width:100px;height:100px;border-radius:80px;background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).4.corners, [(50.0, 50.0); 4]);
+        // 200x100 box, border-radius: 100px 20px (TL/BR 100, TR/BL 20).
+        // Top: 100 + 20 = 120 <= 200. Right: TR.y + BR.y = 20 + 100 =
+        // 120 > 100 -> 100/120. Bottom and left likewise 120. So
+        // f = 100 / 120 = 5/6: TL/BR 100 * 5/6 = 83.33, TR/BL
+        // 20 * 5/6 = 16.67.
+        let html = fixture_page(
+            "#k{width:200px;height:100px;border-radius:100px 20px;\
+             background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        let corners = fixture_fill(&html, FIX_RED).4.corners;
+        let f = 100.0f32 / 120.0;
+        for (i, want) in [100.0 * f, 20.0 * f, 100.0 * f, 20.0 * f]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                (corners[i].0 - want).abs() < 1e-3,
+                "corner {i}: {corners:?}"
+            );
+            assert!(
+                (corners[i].1 - want).abs() < 1e-3,
+                "corner {i}: {corners:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn radius_fixture_calc_and_var_components() {
+        // --r:6px: border-radius: calc(var(--r) * 2) / calc(var(--r) +
+        // 4px) = 12px / 10px on every corner of a 100x60 box (no
+        // overlap: 24 <= 100, 20 <= 60).
+        let html = fixture_page(
+            "#k{--r:6px;width:100px;height:60px;\
+             border-radius:calc(var(--r) * 2) / calc(var(--r) + 4px);\
+             background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(fixture_fill(&html, FIX_RED).4.corners, [(12.0, 10.0); 4]);
+    }
+
+    #[test]
+    fn radius_fixture_mixed_percent_sum_rejected_known_gap() {
+        // Known gap (parse_radius_value docs): a radius is a
+        // <length-percentage>, so calc(50% - 4px) is valid and on a
+        // 100x60 box would be 50 - 4 = 46px horizontal, 30 - 4 = 26px
+        // vertical. The engine cannot store a mixed radius and
+        // rejects the declaration, so the earlier 10px stays.
+        let html = fixture_page(
+            "#k{width:100px;height:60px;border-radius:10px;\
+             border-radius:calc(50% - 4px);background:rgb(200,0,0)}",
+            "<div class=\"c\"><div id=\"k\"></div></div>",
+        );
+        assert_eq!(
+            fixture_fill(&html, FIX_RED).4.corners,
+            [(10.0, 10.0); 4],
+            "gap: spec says (46, 26)"
+        );
+    }
+
+    #[test]
+    fn radius_fixture_overflow_clip_uses_inner_padding_edge() {
+        // .box: 200x100 content, 5px border, radius 20px,
+        // overflow:hidden, at (0,0). The clip is the padding box:
+        // x = y = 5, 200x100, with inner radii 20 - 5 = 15px.
+        // (6, 6) is outside the 15px top-left curve centred at
+        // (20, 20): ((6-20)/15)^2 * 2 = 1.74 > 1 -> cut.
+        // (12, 12): ((12-20)/15)^2 * 2 = 0.57 -> kept.
+        // (204, 104) sits in the bottom-right corner square
+        // (curve centre (190, 90)): ((204-190)/15)^2 * 2 = 1.74 -> cut.
+        let html = "<html><head><style>body{margin:0}\
+            .box{width:200px;height:100px;border:5px solid black;\
+            border-radius:20px;overflow:hidden;background:yellow}\
+            .kid{width:400px;height:300px;background:red}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+        let shape = clip.rounded_shapes().next().expect("rounded shape");
+        assert_eq!(
+            (shape.x, shape.y, shape.w, shape.h),
+            (5.0, 5.0, 200.0, 100.0)
+        );
+        assert_eq!(shape.radii.corners, [(15.0, 15.0); 4]);
+        assert!(!clip.contains(6.0, 6.0), "top-left curve cuts");
+        assert!(clip.contains(12.0, 12.0), "inside top-left curve");
+        assert!(!clip.contains(204.0, 104.0), "bottom-right curve cuts");
+        assert!(clip.contains(105.0, 55.0), "centre kept");
+        assert!(!clip.contains(210.0, 55.0), "outside the padding box");
+    }
+
+    #[test]
+    fn radius_fixture_percent_circle_clip() {
+        // 100x100 overflow:hidden box with border-radius:50% clips to
+        // a circle of radius 50 centred at (50, 50).
+        // (10, 10): (40/50)^2 * 2 = 1.28 > 1 -> cut.
+        // (20, 20): (30/50)^2 * 2 = 0.72 -> kept.
+        // (50, 1) is on the vertical axis, inside -> kept.
+        let html = "<html><head><style>body{margin:0}\
+            .box{width:100px;height:100px;border-radius:50%;overflow:hidden}\
+            .kid{width:300px;height:300px;background:red}\
+            </style></head><body><div class=\"box\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_vp(html, 900.0, 800.0, &ScrollState::default());
+        let clip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("kid clip");
+        assert_eq!(
+            clip.rounded_shapes().next().expect("shape").radii.corners,
+            [(50.0, 50.0); 4]
+        );
+        assert!(!clip.contains(10.0, 10.0));
+        assert!(clip.contains(20.0, 20.0));
+        assert!(clip.contains(50.0, 1.0));
     }
 
     #[test]
@@ -20180,6 +24089,43 @@ mod tests {
         let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
         assert_eq!(text_color(&layout, "ImportPara"), CssColor::rgb(21, 0, 0));
         assert_eq!(text_color(&layout, "ImportSpan"), CssColor::rgb(22, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn css_import_layer_supports_and_media_conditions() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-browser-import-layer-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("layered.css"),
+            "p { color: rgb(21,0,0) } @layer inner { p { background-color: rgb(22,0,0) } }",
+        )
+        .unwrap();
+        std::fs::write(dir.join("skipped.css"), "span { color: rgb(23,0,0) }").unwrap();
+        let base = format!("file://{}/page.html", dir.display());
+        // The imported sheet joins layer `theme` (created by the
+        // statement before the import, after `reset`), so its
+        // rules beat `reset` but lose to unlayered style; the
+        // supports() import is never fetched.
+        let html = "<html><head><style>@layer reset, theme;\
+                    @import \"layered.css\" layer(theme);\
+                    @import \"skipped.css\" supports(bogus-prop: x);\
+                    @layer reset { #a { color: rgb(1,0,0); background-color: rgb(2,0,0) } }\
+                    p { background-color: rgb(3,0,0) }\
+                    </style></head><body><p id=\"a\">ImportPara</p>\
+                    <span>ImportSpan</span></body></html>";
+        let mut doc = parse_html(html, &base);
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (1, 0));
+        let decls = computed_of(&doc, "a");
+        assert_eq!(decl_value(&decls, "color"), "rgb(21, 0, 0)");
+        // Unlayered background beats both layered backgrounds.
+        assert_eq!(decl_value(&decls, "background-color"), "rgb(3, 0, 0)");
+        let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
+        assert_ne!(text_color(&layout, "ImportSpan"), CssColor::rgb(23, 0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

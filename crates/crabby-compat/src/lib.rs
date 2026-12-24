@@ -185,7 +185,8 @@ pub use vfio::{
     parse_prepared_state, plan_passthrough, probe_iommu_groups, probe_iommu_groups_checked,
     remove_prepared_state_if_unchanged, render_prepared_state, restore_steps_for,
     restore_steps_for_checked, save_prepared_state, IommuGroup, PassthroughPlan,
-    PassthroughRequest, PciAddress, PciDevice, VfioExecError, VfioExecReport, VfioStep,
+    PassthroughRequest, PciAddress, PciDevice, PreparedStateIdentity, VfioExecError,
+    VfioExecReport, VfioStep,
 };
 pub use virtio_serial::{
     plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,

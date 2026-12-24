@@ -180,6 +180,9 @@ pub struct Decoded {
     pub text: String,
     pub encoding: Encoding,
     pub line_ending: LineEnding,
+    /// Majority ending kind, for saving a `Mixed` file in its
+    /// dominant form (equals `line_ending` unless Mixed).
+    pub majority_line_ending: LineEnding,
     /// True when bytes had to be repaired (invalid sequences,
     /// unpaired surrogates, truncated units) — surfaced so the UI
     /// can warn instead of pretending the open was clean.
@@ -202,12 +205,55 @@ pub fn decode(bytes: &[u8]) -> Decoded {
             None => Encoding::Windows1252,
         },
     };
-    let (text, had_errors) = decode_body(body, encoding);
+    let (text, mut had_errors) = decode_body(body, encoding);
+    // A BOM-less UTF-16/32 sniff samples only the head; a long
+    // run of plain ASCII later in the file contradicts it
+    // (real UTF-16 ASCII has a NUL every other byte), so the
+    // decode must not report clean.
+    if matches!(
+        encoding,
+        Encoding::Utf16LeNoBom
+            | Encoding::Utf16BeNoBom
+            | Encoding::Utf32LeNoBom
+            | Encoding::Utf32BeNoBom
+    ) {
+        // The sniff sampled only the head (8 KiB). A tail with
+        // almost no NUL bytes contradicts UTF-16/32 (ASCII/
+        // Latin-1 units are half NUL; UTF-32 BMP units are
+        // half NUL too) — e.g. a UTF-8 non-ASCII tail after an
+        // ASCII UTF-16-looking head decoded to garbage and
+        // reported clean. This only sets the warning flag; a
+        // genuine CJK-heavy UTF-16 tail may warn falsely.
+        if bytes.len() > 8192 {
+            let tail = &bytes[8192..];
+            if tail.len() >= 1024 {
+                let nuls = tail.iter().filter(|&&b| b == 0).count();
+                let utf32 = matches!(encoding, Encoding::Utf32LeNoBom | Encoding::Utf32BeNoBom);
+                if (utf32 && nuls * 4 < tail.len()) || (!utf32 && nuls * 16 < tail.len()) {
+                    had_errors = true;
+                }
+            }
+        }
+        let mut run = 0usize;
+        for &b in bytes {
+            if matches!(b, 0x09 | 0x0a | 0x0d | 0x20..=0x7e) {
+                run += 1;
+                if run >= 128 {
+                    had_errors = true;
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
     let line_ending = detect_line_ending(&text);
+    let majority_line_ending = majority_line_ending(&text);
     Decoded {
         text,
         encoding,
         line_ending,
+        majority_line_ending,
         had_errors,
     }
 }
@@ -756,5 +802,36 @@ mod tests {
         assert_eq!(back, [0x81, 0x8D, b'a', b'b', b'\n']);
         assert_eq!(lossy, 0);
         assert!(looks_binary("\u{7F}\u{7F}\u{7F}\u{7F}text"));
+    }
+    #[test]
+    fn proof4_sniff_contradicted_by_tail_is_not_clean() {
+        let mut bytes = b"a\0".repeat(4096);
+        bytes.extend_from_slice(&b"hello world\n".repeat(10_000));
+        let d = decode(&bytes);
+        assert!(
+            d.had_errors,
+            "ASCII tail contradicts UTF-16 sniff: {:?}",
+            d.encoding
+        );
+    }
+
+    #[test]
+    fn proof10_bomless_utf16_nonascii_tail_not_clean_and_mixed_majority() {
+        // The BOM-less sniff samples the head; the contradiction
+        // guard only flagged a long plain-ASCII tail. A UTF-8
+        // non-ASCII tail contradicts UTF-16 just as much and
+        // decoded to garbage reported as a clean open.
+        let mut bytes = b"a\0".repeat(4096);
+        bytes.extend_from_slice("\u{e9}".repeat(10_000).as_bytes());
+        let d = decode(&bytes);
+        assert!(d.had_errors, "tail contradiction reported clean");
+
+        // Mixed endings: the majority kind must survive decode
+        // so saving does not flip a CRLF-majority file to LF.
+        let d = decode(b"a\r\nb\r\nc\n");
+        assert_eq!(d.line_ending, LineEnding::Mixed);
+        assert_eq!(d.majority_line_ending, LineEnding::CrLf);
+        let (out, _) = encode(&d.text, d.encoding, d.majority_line_ending);
+        assert_eq!(out, b"a\r\nb\r\nc\r\n");
     }
 }

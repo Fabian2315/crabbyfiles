@@ -56,7 +56,10 @@ impl VirtualList {
         if l.row_height <= 0.0 {
             return 0;
         }
-        ((l.viewport_height / l.row_height).floor() as usize).max(1)
+        // Tiny row heights must not saturate to a usize page.
+        let fit = (f64::from(l.viewport_height) / f64::from(l.row_height)).floor();
+        let cap = l.item_count.max(1) as f64;
+        (fit.min(cap) as usize).max(1)
     }
 
     pub fn page_down(&mut self) {
@@ -99,7 +102,7 @@ impl VirtualList {
 
     pub fn total_height(&self) -> f32 {
         // f64 intermediate: item_count can exceed f32 precision.
-        (self.item_count as f64 * f64::from(sane_dim(self.row_height))) as f32
+        ((self.item_count as f64 * f64::from(sane_dim(self.row_height))).min(1.0e18)) as f32
     }
 
     pub fn max_scroll(&self) -> f32 {
@@ -139,7 +142,8 @@ impl VirtualList {
     /// Y position (viewport space) of an item's top edge.
     pub fn item_y(&self, index: usize) -> f32 {
         let l = self.sanitized();
-        index as f32 * l.row_height - l.scroll_offset
+        ((index as f64 * f64::from(l.row_height) - f64::from(l.scroll_offset))
+            .clamp(-1.0e18, 1.0e18)) as f32
     }
 
     /// Scroll the minimum amount so `index` is fully visible.
@@ -250,5 +254,16 @@ mod tests {
         assert_eq!(l.scroll_offset, 0.0);
         // Everything fits: no thumb.
         assert_eq!(VirtualList::new(5, 20.0, 200.0).scrollbar_thumb(), None);
+    }
+    #[test]
+    fn proof85_extreme_counts_stay_finite() {
+        let mut l = VirtualList::new(usize::MAX, 1_000_000.0, 720.0);
+        assert!(l.total_height().is_finite());
+        assert!(l.max_scroll().is_finite());
+        l.scroll_to_bottom();
+        assert!(l.scroll_offset.is_finite());
+        assert!(l.item_y(usize::MAX).is_finite());
+        let tiny = VirtualList::new(10, 1e-30, 1_000_000.0);
+        assert!(tiny.page_size() <= 10);
     }
 }

@@ -116,9 +116,16 @@ impl Key {
             "space" | "spc" => Key::Space,
             _ => {
                 if let Some(rest) = lower.strip_prefix('f') {
-                    if let Ok(n) = rest.parse::<u8>() {
-                        if (1..=24).contains(&n) {
-                            return Some(Key::F(n));
+                    // Canonical digits only: `F+5`/`F05` are
+                    // aliases Rust's parser accepts (proof9).
+                    let canonical = !rest.is_empty()
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && (rest.len() == 1 || !rest.starts_with('0'));
+                    if canonical {
+                        if let Ok(n) = rest.parse::<u8>() {
+                            if (1..=24).contains(&n) {
+                                return Some(Key::F(n));
+                            }
                         }
                     }
                 }
@@ -265,8 +272,8 @@ pub fn parse_stroke(text: &str) -> Result<KeyStroke, String> {
     }
     let key = if rest.chars().count() == 1 {
         let c = rest.chars().next().unwrap();
-        if c.is_control() {
-            return Err("control character is not a key name".into());
+        if crate::unicode_audit::is_display_hostile(c) {
+            return Err("control/format character is not a key name".into());
         }
         // Emacs spellings of named keys as characters.
         match c {
@@ -299,7 +306,10 @@ impl KeySequence {
     /// True when `self` is a proper prefix of `other` — the
     /// chord-ambiguity relation binding analysis reports.
     pub fn is_prefix_of(&self, other: &KeySequence) -> bool {
-        self.strokes.len() < other.strokes.len() && other.strokes.starts_with(&self.strokes)
+        // An empty (forged) sequence shadows nothing.
+        !self.strokes.is_empty()
+            && self.strokes.len() < other.strokes.len()
+            && other.strokes.starts_with(&self.strokes)
     }
 
     pub fn format(&self) -> String {
@@ -1041,6 +1051,32 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
                 }
             }
             continue;
+        }
+
+        // Case operators double with their own spelling:
+        // guu / gUU / g~~ are linewise. Without this the
+        // second key fell through to Undo / toggle-char /
+        // unsupported (proof14).
+        if let Some((pending_op, op_count, reg)) = operator.take() {
+            let spelling = match pending_op {
+                Operator::LowerCase => Some('u'),
+                Operator::UpperCase => Some('U'),
+                Operator::ToggleCase => Some('~'),
+                _ => None,
+            };
+            if spelling == Some(c) {
+                let n = op_count
+                    .saturating_mul(take_count(&mut count))
+                    .min(MAX_COUNT);
+                plan.actions.push(PlannedAction::Operate {
+                    operator: pending_op,
+                    target: Target::Line { to_line_end: false },
+                    count: n,
+                    register: reg,
+                });
+                continue;
+            }
+            operator = Some((pending_op, op_count, reg));
         }
 
         // Operators.
@@ -1815,15 +1851,27 @@ pub struct BindingReport {
     /// (the later one wins in most editors; the earlier is
     /// dead and almost certainly a mistake).
     pub duplicates: Vec<(String, String, String)>,
+    /// Forged rows `parse_bindings` would have refused:
+    /// empty/overlong sequence, empty/overlong command or
+    /// mode. Counted so `is_clean` cannot bless them.
+    pub invalid: usize,
     /// One binding is a proper prefix of another in the
     /// same profile+mode: the shorter one can only fire
     /// after a timeout, so the longer is shadowed.
     pub prefix_shadowed: Vec<(String, String)>,
+    /// Input exceeded [`MAX_BINDINGS`]; only the first
+    /// [`MAX_BINDINGS`] rows were analysed.
+    pub truncated: bool,
 }
 
 impl BindingReport {
     pub fn is_clean(&self) -> bool {
-        self.duplicates.is_empty() && self.prefix_shadowed.is_empty()
+        // Truncated analysis examined only part of the table;
+        // calling it clean was false-ready (proof9).
+        !self.truncated
+            && self.invalid == 0
+            && self.duplicates.is_empty()
+            && self.prefix_shadowed.is_empty()
     }
 }
 
@@ -1909,34 +1957,81 @@ pub fn parse_bindings(text: &str) -> Result<Vec<Binding>, String> {
 
 /// Find duplicate and prefix-shadowed bindings within each
 /// profile+mode group. O(n²) over at most [`MAX_BINDINGS`]
-/// rows — bounded by construction.
+/// rows: the cap is enforced here, not just in
+/// `parse_bindings`, since `Binding` fields are public and a
+/// forged slice otherwise makes the pair loop (and its
+/// formatted report) quadratic-unbounded. Over-cap input
+/// analyses the first [`MAX_BINDINGS`] rows and says so via
+/// [`BindingReport::truncated`].
 pub fn analyze_bindings(bindings: &[Binding]) -> BindingReport {
+    let truncated = bindings.len() > MAX_BINDINGS;
+    let total = bindings.len();
+    let bindings = &bindings[..bindings.len().min(MAX_BINDINGS)];
     let mut report = BindingReport {
-        total: bindings.len(),
+        total,
+        truncated,
         ..BindingReport::default()
     };
+    // Forged bindings bypass parse-time normalisation
+    // (proof9): strokes are re-normalised and modes compared
+    // case-insensitively, so `{shift:false, Char('A')}` vs
+    // `{shift:true, Char('A')}` and `"Normal"` vs `"normal"`
+    // cannot hide a duplicate.
+    report.invalid = bindings
+        .iter()
+        .filter(|b| {
+            b.sequence.strokes.is_empty()
+                || b.sequence.strokes.len() > MAX_SEQUENCE_STROKES
+                || b.command.is_empty()
+                || b.command.len() > 128
+                || !b
+                    .command
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+                || b.mode.is_empty()
+                || b.mode.len() > 32
+                || !b
+                    .mode
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        .count();
+    let normalized: Vec<KeySequence> = bindings
+        .iter()
+        .map(|b| {
+            KeySequence::new(
+                b.sequence
+                    .strokes
+                    .iter()
+                    .map(|s| KeyStroke::new(s.ctrl, s.alt, s.shift, s.meta, s.key))
+                    .collect(),
+            )
+        })
+        .collect();
     for (i, a) in bindings.iter().enumerate() {
-        for b in bindings.iter().skip(i + 1) {
-            if a.profile != b.profile || a.mode != b.mode {
+        for (j, b) in bindings.iter().enumerate().skip(i + 1) {
+            if a.profile != b.profile || !a.mode.eq_ignore_ascii_case(&b.mode) {
                 continue;
             }
-            if a.sequence == b.sequence {
-                if a.command != b.command {
-                    report.duplicates.push((
-                        format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
-                        a.command.clone(),
-                        b.command.clone(),
-                    ));
-                }
-            } else if a.sequence.is_prefix_of(&b.sequence) {
-                report.prefix_shadowed.push((
+            let (a_seq, b_seq) = (&normalized[i], &normalized[j]);
+            if a_seq == b_seq && !a_seq.strokes.is_empty() {
+                // Exact duplicates (same command) are dead
+                // rows too; reporting the table clean hid
+                // them (proof11).
+                report.duplicates.push((
                     format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
-                    format!("{} {} {}", b.profile.name(), b.mode, b.sequence.format()),
+                    a.command.clone(),
+                    b.command.clone(),
                 ));
-            } else if b.sequence.is_prefix_of(&a.sequence) {
+            } else if a_seq.is_prefix_of(b_seq) {
                 report.prefix_shadowed.push((
-                    format!("{} {} {}", b.profile.name(), b.mode, b.sequence.format()),
-                    format!("{} {} {}", a.profile.name(), a.mode, a.sequence.format()),
+                    format!("{} {} {}", a.profile.name(), a.mode, a_seq.format()),
+                    format!("{} {} {}", b.profile.name(), b.mode, b_seq.format()),
+                ));
+            } else if b_seq.is_prefix_of(a_seq) {
+                report.prefix_shadowed.push((
+                    format!("{} {} {}", b.profile.name(), b.mode, b_seq.format()),
+                    format!("{} {} {}", a.profile.name(), a.mode, a_seq.format()),
                 ));
             }
         }
@@ -2356,5 +2451,126 @@ default global Ctrl+Shift+P = command-palette
         let plan = plan_vim("3dw", VimMode::Normal).unwrap();
         assert_eq!(plan.actions[0].describe(), "delete word-forward ×3");
         assert_eq!(plan.actions[0].name(), "operate");
+    }
+    #[test]
+    fn proof7_analyze_bindings_over_cap_truncated() {
+        let seq = parse_sequence("g").unwrap();
+        let bindings: Vec<Binding> = (0..5_000)
+            .map(|i| Binding {
+                profile: KeymapProfile::Vim,
+                mode: "normal".into(),
+                sequence: seq.clone(),
+                command: format!("cmd{i}"),
+            })
+            .collect();
+        let report = analyze_bindings(&bindings);
+        assert!(report.truncated);
+        assert_eq!(report.total, 5_000);
+        assert!(report.duplicates.len() <= MAX_BINDINGS * MAX_BINDINGS);
+    }
+    #[test]
+    fn proof9_is_clean_and_forged_strokes() {
+        // Truncated analysis is not clean.
+        let many: Vec<Binding> = (0..=MAX_BINDINGS)
+            .map(|i| Binding {
+                profile: KeymapProfile::Vim,
+                mode: format!("m{i}"),
+                sequence: KeySequence::new(vec![KeyStroke::plain(Key::Char('a'))]),
+                command: "x".into(),
+            })
+            .collect();
+        let report = analyze_bindings(&many);
+        assert!(report.truncated);
+        assert!(!report.is_clean());
+        // Forged strokes that format identically are duplicates,
+        // and mode case cannot hide a duplicate either.
+        let forged = |shift: bool, mode: &str, command: &str| Binding {
+            profile: KeymapProfile::Vim,
+            mode: mode.into(),
+            sequence: KeySequence::new(vec![KeyStroke {
+                ctrl: false,
+                alt: false,
+                shift,
+                meta: false,
+                key: Key::Char('A'),
+            }]),
+            command: command.into(),
+        };
+        let report = analyze_bindings(&[
+            forged(false, "Normal", "one"),
+            forged(true, "normal", "two"),
+        ]);
+        assert_eq!(report.duplicates.len(), 1, "{report:?}");
+        // Non-canonical F-key numbers and invisible keys refuse.
+        assert!(parse_stroke("F+5").is_err());
+        assert!(parse_stroke("F05").is_err());
+        assert!(parse_stroke("\u{202e}").is_err());
+        assert!(parse_stroke("\u{e0041}").is_err());
+        assert!(parse_stroke("F5").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_exact_duplicate_and_empty_sequence_not_clean() {
+        let binding = |seq: Vec<KeyStroke>, cmd: &str| Binding {
+            profile: KeymapProfile::Vim,
+            mode: "normal".into(),
+            sequence: KeySequence::new(seq),
+            command: cmd.into(),
+        };
+        let d = || vec![KeyStroke::plain(Key::Char('d'))];
+        // Exact duplicate (same command) is still a dead row: not clean.
+        let report = analyze_bindings(&[binding(d(), "delete"), binding(d(), "delete")]);
+        assert!(!report.is_clean(), "exact duplicate reported clean");
+        assert_eq!(report.duplicates.len(), 1);
+        // Forged empty sequence / empty command / overlong sequence.
+        let report = analyze_bindings(&[binding(vec![], "delete")]);
+        assert!(!report.is_clean(), "empty sequence reported clean");
+        let report = analyze_bindings(&[binding(d(), "")]);
+        assert!(!report.is_clean(), "empty command reported clean");
+        let long: Vec<KeyStroke> = (0..MAX_SEQUENCE_STROKES + 1)
+            .map(|_| KeyStroke::plain(Key::Char('d')))
+            .collect();
+        let report = analyze_bindings(&[binding(long, "delete")]);
+        assert!(
+            !report.is_clean(),
+            "overlong forged sequence reported clean"
+        );
+        let report = analyze_bindings(&[binding(d(), "delete")]);
+        assert!(report.is_clean());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_vim_case_operator_linewise_doubling() {
+        for (input, op) in [
+            ("guu", Operator::LowerCase),
+            ("gUU", Operator::UpperCase),
+            ("g~~", Operator::ToggleCase),
+        ] {
+            let plan = plan_vim(input, VimMode::Normal).unwrap();
+            assert!(plan.complete, "{input}: {plan:?}");
+            assert_eq!(
+                plan.actions,
+                vec![PlannedAction::Operate {
+                    operator: op,
+                    target: Target::Line { to_line_end: false },
+                    count: 1,
+                    register: None,
+                }],
+                "{input}"
+            );
+        }
+        let plan = plan_vim("2guu", VimMode::Normal).unwrap();
+        assert!(matches!(
+            plan.actions[0],
+            PlannedAction::Operate { count: 2, .. }
+        ));
     }
 }
