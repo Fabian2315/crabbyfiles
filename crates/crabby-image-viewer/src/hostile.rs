@@ -4947,17 +4947,24 @@ pub fn audit_iptc_stream(data: &[u8]) -> AuditReport {
                 }
             };
             let valid_time = |t: &str| {
-                // HHMMSS±HHMM
+                // HHMMSS±HHMM. Byte-based throughout: a multibyte
+                // char crossing a field boundary must report a bad
+                // shape, never panic on a non-char-boundary slice.
                 let b = t.as_bytes();
-                t.len() == 11
-                    && digits(&t[..6])
+                let num = |i: usize| -> u32 {
+                    b.get(i..i + 2).map_or(99, |p| {
+                        p.iter().fold(0u32, |a, c| a * 10 + u32::from(c - b'0'))
+                    })
+                };
+                b.len() == 11
+                    && b[..6].iter().all(u8::is_ascii_digit)
                     && matches!(b[6], b'+' | b'-')
-                    && digits(&t[7..])
-                    && t[0..2].parse::<u32>().unwrap_or(99) < 24
-                    && t[2..4].parse::<u32>().unwrap_or(99) < 60
-                    && t[4..6].parse::<u32>().unwrap_or(99) <= 60
-                    && t[7..9].parse::<u32>().unwrap_or(99) <= 14
-                    && t[9..11].parse::<u32>().unwrap_or(99) < 60
+                    && b[7..].iter().all(u8::is_ascii_digit)
+                    && num(0) < 24
+                    && num(2) < 60
+                    && num(4) <= 60
+                    && num(7) <= 14
+                    && num(9) < 60
             };
             let shape_ok = match dataset {
                 10 => len == 1 && value[0].is_ascii_digit() && value[0] <= b'8',

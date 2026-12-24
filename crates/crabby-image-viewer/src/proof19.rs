@@ -1543,6 +1543,25 @@ mod tests {
             ("orientation X", iptc_dataset(2, 131, b"X")),
             ("unknown record", iptc_dataset(4, 5, b"Head")),
             ("envelope version junk", iptc_dataset(1, 0, b"xx")),
+            // Multibyte char crossing byte 6 of an 11-byte time
+            // value: bad shape, never a slicing panic
+            // (chief/Glint cross-review blocker on #1000).
+            (
+                "release time multibyte",
+                iptc_dataset(2, 35, "12345\u{e9}1234".as_bytes()),
+            ),
+            (
+                "expiration time multibyte",
+                iptc_dataset(2, 38, "12345\u{e9}1234".as_bytes()),
+            ),
+            (
+                "time created multibyte",
+                iptc_dataset(2, 60, "12345\u{e9}1234".as_bytes()),
+            ),
+            (
+                "time created multibyte tail",
+                iptc_dataset(2, 60, "120000+00\u{e9}".as_bytes()),
+            ),
         ] {
             assert!(
                 crate::hostile::audit_iptc_stream(&stream).has_errors(),
