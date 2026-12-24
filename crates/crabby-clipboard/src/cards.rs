@@ -121,6 +121,9 @@ pub fn fold_line(line: &str) -> String {
 /// Unfold physical lines into logical lines. Accepts CRLF
 /// or LF; a continuation is a line starting with space/tab.
 pub fn unfold_lines(text: &str) -> Result<Vec<String>, String> {
+    // A UTF-8 BOM (Windows contacts/mail exports) is
+    // framing, not content (proof25).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -205,7 +208,22 @@ fn split_unescaped(value: &str, sep: char) -> Vec<String> {
 }
 
 fn parse_property(line: &str) -> Result<CardProperty, String> {
-    let Some(colon) = line.find(':') else {
+    // The value separator is the first colon outside a
+    // quoted parameter value (`X-TAG="work:primary":…`,
+    // proof25); a colon inside quotes is parameter text.
+    let mut in_quotes = false;
+    let mut colon = None;
+    for (at, b) in line.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b':' if !in_quotes => {
+                colon = Some(at);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(colon) = colon else {
         return Err(format!(
             "malformed card line (no colon): {}",
             truncate(line)
@@ -216,7 +234,25 @@ fn parse_property(line: &str) -> Result<CardProperty, String> {
     if value.len() > MAX_CARD_FIELD_BYTES {
         return Err("card field exceeds the size limit".into());
     }
-    let mut segments = head.split(';');
+    // Parameter separators likewise ignore semicolons
+    // inside quoted parameter values.
+    let mut segment_texts: Vec<&str> = Vec::new();
+    {
+        let mut in_quotes = false;
+        let mut start = 0usize;
+        for (at, b) in head.bytes().enumerate() {
+            match b {
+                b'"' => in_quotes = !in_quotes,
+                b';' if !in_quotes => {
+                    segment_texts.push(&head[start..at]);
+                    start = at + 1;
+                }
+                _ => {}
+            }
+        }
+        segment_texts.push(&head[start..]);
+    }
+    let mut segments = segment_texts.into_iter();
     let raw_name = segments.next().unwrap_or("").trim();
     // Group prefix (item1.EMAIL) is dropped to the name.
     let name = raw_name
@@ -283,6 +319,7 @@ pub fn detect_card(text: &str) -> CardKind {
     if text.len() > MAX_CARD_INPUT_BYTES || looks_sensitive(text) {
         return CardKind::Neither;
     }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines().take(8) {
         let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
@@ -625,6 +662,7 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     let mut properties = 0usize;
     let mut seen_singletons: Vec<&str> = Vec::new();
     let mut contact_overflow_warned = false;
+    let mut outside_warned = false;
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
@@ -645,9 +683,21 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             continue;
         }
         if seen_end {
+            // Content after END:VCARD (a concatenated or
+            // truncated payload) must not vanish silently
+            // (proof25); a second BEGIN already warned.
+            if !outside_warned && upper != "BEGIN:VCARD" {
+                outside_warned = true;
+                card.warnings.push("content after END:VCARD ignored".into());
+            }
             continue;
         }
         if !seen_begin {
+            if !outside_warned {
+                outside_warned = true;
+                card.warnings
+                    .push("content before BEGIN:VCARD ignored".into());
+            }
             continue;
         }
         properties += 1;
@@ -685,6 +735,14 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             "FN" => keep_repeat(&mut card.full_name, prop.text(), ", "),
             "N" => {
                 let parts = prop.structured();
+                // Middle/prefix/suffix components are not
+                // modelled; rendering drops them, so say
+                // so instead of silently losing name parts
+                // (proof25).
+                if parts.iter().skip(2).any(|p| !p.trim().is_empty()) {
+                    card.warnings
+                        .push("N additional name components not modelled".into());
+                }
                 card.family_name = parts.first().cloned().unwrap_or_default();
                 card.given_name = parts.get(1).cloned().unwrap_or_default();
             }
@@ -718,6 +776,13 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
                     .strip_prefix("tel:")
                     .unwrap_or(prop.text().trim())
                     .to_string();
+                if phone.is_empty() {
+                    // An empty TEL kept as a contact point
+                    // made render refuse a card parse had
+                    // accepted cleanly (proof25).
+                    card.warnings.push("empty TEL property".into());
+                    continue;
+                }
                 if card.phones.len() < MAX_CARD_CONTACT_POINTS {
                     card.phones.push(phone);
                 } else if !contact_overflow_warned {
@@ -740,6 +805,15 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
                 }
             }
             "NOTE" => keep_repeat(&mut card.note, prop.text(), "\n"),
+            // Meaningful properties the model does not
+            // carry must not vanish into other_properties
+            // without a word (proof25, as DURATION in
+            // proof24).
+            "BDAY" | "ANNIVERSARY" | "ADR" | "GEO" => {
+                card.warnings
+                    .push(format!("{} property not modelled", prop.name));
+                card.other_properties += 1;
+            }
             _ => card.other_properties += 1,
         }
     }
@@ -1245,10 +1319,14 @@ impl CalendarEvent {
         }
     }
     pub fn summary_line(&self) -> String {
-        let when = self
-            .start
-            .map(|s| s.render())
-            .unwrap_or_else(|| "(no start)".into());
+        // Hand-built pub fields can be invalid; never
+        // present a month-13 date as a real start
+        // (proof25).
+        let when = match self.start {
+            Some(s) if s.validate().is_ok() => s.render(),
+            Some(_) => "(invalid start)".into(),
+            None => "(no start)".into(),
+        };
         format!(
             "{} at {}{}",
             if self.summary.is_empty() {
@@ -1286,7 +1364,7 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     let mut nested_depth = 0usize;
     let mut calendar_version: Option<String> = None;
     let mut seen_singletons: Vec<&'static str> = Vec::new();
-    for line in &lines {
+    for (line_at, line) in lines.iter().enumerate() {
         let upper = line.trim().to_ascii_uppercase();
         if nested_depth > 0 {
             if upper.starts_with("BEGIN:") {
@@ -1308,6 +1386,14 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             }
             "END:VCALENDAR" => {
                 closed_calendar = true;
+                // Content after the envelope (a second
+                // calendar, trailing properties) must not
+                // vanish silently (proof25).
+                if lines[line_at + 1..].iter().any(|l| !l.trim().is_empty()) {
+                    event
+                        .warnings
+                        .push("content after END:VCALENDAR ignored".into());
+                }
                 break;
             }
             "BEGIN:VEVENT" => {
@@ -1369,8 +1455,13 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
         match prop.name.as_str() {
             "DTSTAMP" => {
                 // Required by RFC 5545; validate the shape
-                // but keep no value.
-                parse_card_datetime(&prop.value)?;
+                // but keep no value. It must be a UTC
+                // date-time: a floating/date-only stamp is
+                // not the instant it claims (proof25).
+                let stamp = parse_card_datetime(&prop.value)?;
+                if stamp.date_only || !stamp.utc {
+                    event.warnings.push("DTSTAMP is not a UTC date-time".into());
+                }
                 seen_dtstamp = true;
             }
             "UID" => event.uid = prop.text(),
@@ -1399,6 +1490,24 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     ));
                 }
                 let parsed = parse_card_datetime(&prop.value)?;
+                // A VALUE parameter contradicting the
+                // value shape (`VALUE=DATE` with a
+                // date-time) discards the declared type
+                // silently (proof25).
+                if let Some(declared) = prop.param("VALUE") {
+                    let declared = declared.trim().to_ascii_uppercase();
+                    let matches_shape = match declared.as_str() {
+                        "DATE" => parsed.date_only,
+                        "DATE-TIME" => !parsed.date_only,
+                        _ => false,
+                    };
+                    if !matches_shape {
+                        event.warnings.push(format!(
+                            "{} VALUE parameter does not match the value shape",
+                            prop.name
+                        ));
+                    }
+                }
                 if prop.name == "DTSTART" {
                     event.start = Some(parsed);
                 } else {
@@ -1415,6 +1524,20 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                 event.other_properties += 1;
             }
             "RRULE" => event.recurrence = Some(parse_rrule(&prop.value)?),
+            // Meaningful properties the model does not
+            // carry (instance exceptions/additions, the
+            // recurrence instance identity, busy/free,
+            // privacy class, people) must not vanish into
+            // other_properties without a word: rendering
+            // would silently change the event (proof25,
+            // as DURATION in proof24).
+            "EXDATE" | "RDATE" | "RECURRENCE-ID" | "TRANSP" | "CLASS" | "ATTENDEE"
+            | "ORGANIZER" | "GEO" => {
+                event
+                    .warnings
+                    .push(format!("{} property not modelled", prop.name));
+                event.other_properties += 1;
+            }
             _ => event.other_properties += 1,
         }
     }
