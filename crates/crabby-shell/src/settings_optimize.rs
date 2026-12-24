@@ -284,6 +284,12 @@ impl OptimizeSettings {
         if !valid_drive_id(&drive.id)
             || !valid_drive_label(&drive.label)
             || drive.fragmentation_pct.is_some_and(|p| p > 100)
+            // Zero-size is not a drive (proof21): from_text
+            // already refused it, upsert/plan did not.
+            || drive.size_bytes == 0
+            || drive
+                .last_optimized_day
+                .is_some_and(|d| !(-1_000_000..=1_000_000).contains(&d))
         {
             return false;
         }
@@ -938,5 +944,35 @@ mod proof16_tests {
         assert!(s.schedule.enabled, "duplicate enabled last-won");
         assert_eq!(s.schedule.defrag_min_fragmentation_pct, 5);
         assert_eq!(skipped, 2, "duplicates not counted");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_zero_size_drive_not_upserted_or_planned() {
+        let mut s = OptimizeSettings::default();
+        let d = Drive {
+            id: "/".into(),
+            label: "root".into(),
+            media: MediaKind::Ssd,
+            size_bytes: 0,
+            last_optimized_day: None,
+            fragmentation_pct: None,
+            excluded: false,
+        };
+        assert!(!s.upsert_drive(d), "zero-size drive accepted");
+        assert!(s.plan(20_000).is_empty());
+    }
+    #[test]
+    fn proof21_absurd_last_optimized_day_drops_drive() {
+        let text = "optimize.enabled=true\ndrive./.media=ssd\ndrive./.label=root\ndrive./.size_bytes=1000\ndrive./.excluded=false\ndrive./.last_optimized_day=-999999999\n";
+        let (s, skipped) = OptimizeSettings::from_text_counted(text).unwrap();
+        assert!(
+            s.drives.is_empty() && skipped > 0,
+            "absurd day kept: {:?} skipped={skipped}",
+            s.drives
+        );
     }
 }

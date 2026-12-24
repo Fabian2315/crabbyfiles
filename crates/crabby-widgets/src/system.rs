@@ -100,7 +100,9 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
     }
 
     let mut found: Option<CpuTimes> = None;
-    for line in stat.lines() {
+    // Bounded scan like the sibling parsers (proof21): a junk
+    // prefix must not make this walk an unbounded string.
+    for line in stat.lines().take(65_536) {
         let Some(parts) = proc_fields(line) else {
             // A cpu line in a non-kernel spelling poisons the
             // aggregate rather than being skipped for a later one.
@@ -1295,5 +1297,24 @@ mod proof19_tests {
             "control name kept: {ifaces:?}"
         );
         assert!(ifaces.iter().any(|i| i.name == "wlan0"), "{ifaces:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_cpu_times_junk_prefix_bounded() {
+        let mut text = "junk line\n".repeat(100_000);
+        text.push_str("cpu 1 2 3 4 5 6 7 8\n");
+        assert_eq!(
+            parse_cpu_times(&text),
+            None,
+            "unbounded junk prefix scanned to find cpu line"
+        );
+    }
+    #[test]
+    fn proof21_uptime_idle_absurd_refused() {
+        assert_eq!(parse_uptime("100.00 9999999999.00\n"), None);
     }
 }

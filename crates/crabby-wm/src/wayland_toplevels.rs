@@ -2008,8 +2008,11 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         .iter()
         .map(|w| (w.app.clone(), w.title.clone(), w.workspace, w.monitor))
         .collect();
+    // Bound the snapshot like plan_control does: a forged
+    // oversized list must not make sync quadratic/unbounded.
+    let toplevels = &snap.toplevels[..snap.toplevels.len().min(MAX_TOPLEVELS)];
     let mut live: Vec<u64> = Vec::new();
-    for top in &snap.toplevels {
+    for top in toplevels {
         let id = u64::from(top.handle);
         if !live.contains(&id) {
             live.push(id);
@@ -2025,11 +2028,7 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         let _ = wm.close_window(id);
     }
     let mut seen_handles = std::collections::BTreeSet::new();
-    for top in snap
-        .toplevels
-        .iter()
-        .filter(|t| seen_handles.insert(t.handle))
-    {
+    for top in toplevels.iter().filter(|t| seen_handles.insert(t.handle)) {
         let title = if top.title.is_empty() {
             if top.app_id.is_empty() {
                 "(untitled)".to_string()
@@ -2068,6 +2067,11 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
             always_on_top: false,
         });
     }
+    // Quarantine refused records (proof21, mirroring EWMH
+    // sync): a toplevel upsert refused (contradictory flags,
+    // zero/colliding handle, unknown workspace/monitor) never
+    // landed, so it must not enter z-order/MRU/focus.
+    live.retain(|id| wm.window(*id).is_some());
     // No stacking order in the protocol: enumeration order.
     wm.z_order.retain(|id| live.contains(id));
     for id in &live {
@@ -2080,11 +2084,11 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
     // A minimized toplevel cannot hold focus, and with
     // several activated flags the first non-minimized wins
     // deterministically.
-    let activated = snap
-        .toplevels
+    let activated = toplevels
         .iter()
         .find(|t| t.activated && !t.minimized)
-        .map(|t| u64::from(t.handle));
+        .map(|t| u64::from(t.handle))
+        .filter(|id| live.contains(id));
     let mut mru: Vec<u64> = Vec::new();
     if let Some(active) = activated {
         mru.push(active);
@@ -2138,7 +2142,14 @@ pub fn sync_workspaces_into(wm: &mut Wm, snap: &WorkspaceSnapshot) {
         }
     }
     if let Some(active) = snap.workspaces.iter().position(|w| w.active && !w.hidden) {
-        let index = active.min(wm.workspaces.len().saturating_sub(1));
+        // An active index past the model cap names a workspace
+        // that cannot exist here; aliasing it to the last one
+        // switches to a workspace the compositor did not show
+        // (proof21). Only an in-cap active index switches.
+        if active >= wm.workspaces.len() {
+            return;
+        }
+        let index = active;
         if let (Some(monitor), Some(ws)) = (
             wm.primary_monitor().map(|m| m.id),
             wm.workspaces.get(index).map(|w| w.id),
@@ -3764,6 +3775,72 @@ mod proof16_tests {
         assert_eq!(
             WorkspaceSelector::parse("Code").unwrap(),
             WorkspaceSelector::Name("Code".into())
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_sync_refused_toplevel_leaves_no_dangling_focus() {
+        let mut wm = crate::model::demo_wm();
+        let snap = ToplevelSnapshot {
+            toplevels: vec![WaylandToplevel {
+                handle: 0xff00_0001,
+                app_id: "x".into(),
+                title: "X".into(),
+                maximized: true,
+                minimized: false,
+                activated: true,
+                fullscreen: true,
+                outputs: vec![],
+            }],
+            outputs: vec![],
+            seat: None,
+        };
+        sync_into(&mut wm, &snap);
+        assert!(wm.window(0xff00_0001).is_none());
+        assert_ne!(
+            wm.focused,
+            Some(0xff00_0001),
+            "dangling focus on refused toplevel"
+        );
+        assert!(!wm.mru.contains(&0xff00_0001), "refused toplevel in MRU");
+        assert!(
+            !wm.z_order.contains(&0xff00_0001),
+            "refused toplevel in z-order"
+        );
+    }
+    #[test]
+    fn proof21_sync_workspaces_active_past_cap_not_aliased_to_last() {
+        let mut wm = crate::model::demo_wm();
+        let before = wm.primary_monitor().unwrap().workspace;
+        let workspaces = (0..20)
+            .map(|i| WaylandWorkspace {
+                handle: i as u32 + 1,
+                id: None,
+                name: format!("ws{i}"),
+                coordinates: vec![i as u32],
+                active: i == 19,
+                hidden: false,
+                urgent: false,
+                capabilities: None,
+                group: None,
+            })
+            .collect();
+        sync_workspaces_into(
+            &mut wm,
+            &WorkspaceSnapshot {
+                groups: vec![],
+                workspaces,
+            },
+        );
+        assert_eq!(wm.workspaces.len(), crate::model::MAX_WORKSPACES);
+        assert_eq!(
+            wm.primary_monitor().unwrap().workspace,
+            before,
+            "active index past cap aliased to last workspace"
         );
     }
 }

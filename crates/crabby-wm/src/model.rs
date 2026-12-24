@@ -2592,3 +2592,25 @@ mod proof20_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_remove_monitor_repairs_hidden_focus() {
+        let mut wm = demo_wm();
+        let browser = wm
+            .windows
+            .iter()
+            .find(|w| w.app == "Crabby Browser")
+            .unwrap()
+            .id;
+        let second = wm.window(browser).unwrap().monitor;
+        assert!(wm.focus(browser));
+        wm.remove_monitor(second).unwrap();
+        assert_ne!(wm.focused, Some(browser), "focus stranded on hidden window");
+        assert!(wm
+            .focused
+            .is_none_or(|f| wm.window(f).is_some_and(|w| wm.is_visible(w))));
+    }
+}

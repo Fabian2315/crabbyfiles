@@ -1149,3 +1149,19 @@ mod proof13_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_plan_refuses_window_id_that_truncates_on_wire() {
+        let gate = ControlGate::parse("focus").unwrap();
+        let req = ControlRequest::Activate {
+            window: 0x1_0000_0001,
+        };
+        assert!(
+            plan(&req, &gate, false, None).is_err(),
+            "wide window id planned; wire cast truncates to 0x1"
+        );
+    }
+}

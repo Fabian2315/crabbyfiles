@@ -499,20 +499,23 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
     // one, so this also covers the no-focus-move rule.
     if let Some(n) = nodes
         .iter()
-        .find(|n| n.focusable && n.selected && n.role == AccessRole::Window)
+        .find(|n| n.focusable && n.enabled && n.selected && n.role == AccessRole::Window)
     {
         return Some(n.id.clone());
     }
-    if let Some(n) = nodes.iter().find(|n| n.focusable && n.focused) {
+    if let Some(n) = nodes.iter().find(|n| n.focusable && n.enabled && n.focused) {
         return Some(n.id.clone());
     }
     if let Some(n) = nodes
         .iter()
-        .find(|n| n.focusable && n.selected && n.role == AccessRole::WorkspaceTab)
+        .find(|n| n.focusable && n.enabled && n.selected && n.role == AccessRole::WorkspaceTab)
     {
         return Some(n.id.clone());
     }
-    nodes.iter().find(|n| n.focusable).map(|n| n.id.clone())
+    nodes
+        .iter()
+        .find(|n| n.focusable && n.enabled)
+        .map(|n| n.id.clone())
 }
 
 /// Next focusable node id after `current`, wrapping at both
@@ -520,7 +523,10 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
 /// first (or last, moving backwards) focusable node. `None`
 /// when nothing is focusable.
 pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) -> Option<String> {
-    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable).collect();
+    // Disabled nodes never take focus (proof21): a forged/
+    // restored list must not park screen-reader focus on a
+    // dead control announcement() calls "Unavailable".
+    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable && n.enabled).collect();
     if focusable.is_empty() {
         return None;
     }
@@ -1181,6 +1187,40 @@ mod proof7b_tests {
         }
         let nodes = accessibility_tree(&wm);
         assert!(nodes.len() <= MAX_ACCESS_NODES + 1, "{} nodes", nodes.len());
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    fn node(id: &str, role: AccessRole, enabled: bool, selected: bool) -> AccessNode {
+        AccessNode {
+            id: id.into(),
+            role,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled,
+            focusable: true,
+            selected,
+            focused: false,
+        }
+    }
+    #[test]
+    fn proof21_a11y_focus_never_lands_on_disabled_node() {
+        let nodes = vec![
+            node("window:0", AccessRole::Window, false, true),
+            node("workspace:0", AccessRole::WorkspaceTab, true, true),
+        ];
+        assert_eq!(initial_focus(&nodes).as_deref(), Some("workspace:0"));
+        assert_eq!(
+            next_focus(&nodes, Some("workspace:0"), true).as_deref(),
+            Some("workspace:0")
+        );
+        assert_eq!(
+            next_focus(&nodes, None, false).as_deref(),
+            Some("workspace:0")
+        );
     }
 }
 

@@ -511,7 +511,7 @@ pub struct ResolvedPlacement {
 /// with actions after resolve, or presenting the resolution
 /// to a different RuleSet with same name/index, still
 /// consumed once-rules). 0 is the unsealed value.
-fn resolution_seal(set_id: u64, resolved: &ResolvedPlacement) -> u64 {
+fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlacement) -> u64 {
     if resolved.matched_indices.is_empty() && resolved.matched_rules.is_empty() {
         return 0;
     }
@@ -532,6 +532,15 @@ fn resolution_seal(set_id: u64, resolved: &ResolvedPlacement) -> u64 {
         mix(&index.to_le_bytes());
         mix(name.as_bytes());
         mix(&[0xff]);
+        // Bind the matched rule's contents (proof21): swapping
+        // or reordering `rules` (pub) between resolve and
+        // mark_fired must not transfer once-consumption to a
+        // rule that never matched. Debug covers every field.
+        match rules.get(*index) {
+            Some(rule) => mix(format!("{rule:?}").as_bytes()),
+            None => mix(&[0xfd]),
+        }
+        mix(&[0xfc]);
     }
     // Debug form covers every action field deterministically.
     let actions = format!(
@@ -622,22 +631,52 @@ impl RuleSet {
 
     pub fn validate_all(&self) -> Vec<RuleDiagnostic> {
         // `rules` is pub: a forged oversized vec must not
-        // make validation unbounded (proof19: up to
-        // MAX_RULES enabled plus MAX_RULES disabled).
+        // make validation unbounded (proof19). Cap enabled and
+        // disabled separately (proof21, mirroring `new`/
+        // `resolve`): a raw take let disabled junk crowd an
+        // enabled invalid rule out of validation while
+        // `resolve` still used it.
+        let (mut enabled, mut disabled) = (0usize, 0usize);
         let mut out: Vec<RuleDiagnostic> = self
             .rules
             .iter()
-            .take(MAX_RULES * 2)
             .enumerate()
+            .filter(|(_, r)| {
+                let count = if r.enabled {
+                    &mut enabled
+                } else {
+                    &mut disabled
+                };
+                *count += 1;
+                *count <= MAX_RULES
+            })
             .flat_map(|(i, r)| validate_rule(i, r))
             .collect();
         // Duplicate once-rule names are ambiguous in the UI and
         // in name-based reporting; flag every later duplicate.
-        for (i, r) in self.rules.iter().take(MAX_RULES * 2).enumerate() {
+        let (mut enabled, mut disabled) = (0usize, 0usize);
+        let selected: Vec<usize> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                let count = if r.enabled {
+                    &mut enabled
+                } else {
+                    &mut disabled
+                };
+                *count += 1;
+                *count <= MAX_RULES
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for &i in &selected {
+            let r = &self.rules[i];
             if r.once
-                && self.rules[..i]
+                && selected
                     .iter()
-                    .any(|prev| prev.once && prev.name == r.name)
+                    .filter(|&&j| j < i)
+                    .any(|&j| self.rules[j].once && self.rules[j].name == r.name)
             {
                 out.push(RuleDiagnostic {
                     rule_index: i,
@@ -681,7 +720,7 @@ impl RuleSet {
             out.matched_indices.push(i);
             merge_rule(&mut out, rule);
         }
-        out.seal = resolution_seal(self.set_id, &out);
+        out.seal = resolution_seal(self.set_id, &self.rules, &out);
         out
     }
 
@@ -690,7 +729,7 @@ impl RuleSet {
         // Only a placement `resolve` actually produced (seal
         // intact over its matched set) may consume once-rules;
         // a forged or tampered one is ignored (proof13).
-        if resolved.seal != resolution_seal(self.set_id, resolved) {
+        if resolved.seal != resolution_seal(self.set_id, &self.rules, resolved) {
             return;
         }
         if !resolved.matched_indices.is_empty() {
@@ -1457,7 +1496,7 @@ mod proof15_tests {
         resolved.matched_rules.push("chrome-once".into());
         assert_ne!(
             resolved.seal,
-            resolution_seal(set.set_id, &resolved),
+            resolution_seal(set.set_id, &set.rules, &resolved),
             "appended matched name left the seal intact"
         );
     }
@@ -1498,6 +1537,43 @@ mod proof19_tests {
             resolved.matched_rules.len() <= MAX_RULES,
             "resolve matched {} rules past the cap",
             resolved.matched_rules.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_resolution_seal_binds_matched_rule_contents() {
+        let mut rs = RuleSet::new(vec![WindowRule::new("once")
+            .app(Pattern::exact("firefox"))
+            .once(true)]);
+        let resolved = rs.resolve("firefox", "");
+        assert_eq!(resolved.matched_rules.len(), 1);
+        rs.rules[0] = WindowRule::new("once")
+            .app(Pattern::exact("chrome"))
+            .once(true);
+        rs.mark_fired(&resolved);
+        assert_eq!(
+            rs.resolve("chrome", "").matched_rules.len(),
+            1,
+            "stale resolution consumed the replacement rule"
+        );
+    }
+    #[test]
+    fn proof21_validate_all_reaches_enabled_rule_past_disabled_junk() {
+        let mut rs = RuleSet::new(vec![]);
+        for i in 0..(MAX_RULES * 2) {
+            let mut r = WindowRule::new(&format!("off{i}")).app(Pattern::exact("x"));
+            r.enabled = false;
+            rs.rules.push(r);
+        }
+        // No app/title pattern: validate_rule flags it.
+        rs.rules.push(WindowRule::new("bad"));
+        assert!(
+            !rs.validate_all().is_empty(),
+            "enabled invalid rule past disabled junk validated clean"
         );
     }
 }

@@ -1032,6 +1032,17 @@ pub fn execute_plan(
             };
         }
     }
+    // Same for volume (proof21): a forged percent >100 has an
+    // empty argv chain, which fell through to LocalOnly
+    // ("applied (local preference)") without touching audio.
+    if let Change::Slider(Slider::Volume, v) = plan.change {
+        if v > 100 {
+            return BackendOutcome::Unavailable {
+                argv: Vec::new(),
+                reason: format!("volume percent {v} outside 0..=100; refusing"),
+            };
+        }
+    }
     if let Change::Slider(Slider::Brightness, v) = plan.change {
         if let Some(device) = find_backlight(sysfs_root) {
             if dry_run {
@@ -2546,6 +2557,34 @@ mod proof20_tests {
         assert_eq!(
             parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::model::QuickState;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof21_forged_volume_plan_refused_not_local_only() {
+        let state = QuickState::default();
+        let mut p = state.plan(Change::Slider(Slider::Volume, 50)).unwrap();
+        p.change = Change::Slider(Slider::Volume, 250);
+        let outcome = execute_plan(&p, &mut OkRunner, Path::new("/nonexistent"), false);
+        assert!(
+            matches!(outcome, BackendOutcome::Unavailable { .. }),
+            "forged volume plan reported applied/local: {outcome:?}"
+        );
+        let dry = execute_plan(&p, &mut OkRunner, Path::new("/nonexistent"), true);
+        assert!(
+            matches!(dry, BackendOutcome::Unavailable { .. }),
+            "dry-run blessed forged volume: {dry:?}"
         );
     }
 }

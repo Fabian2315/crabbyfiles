@@ -169,7 +169,10 @@ impl WorkspaceManager {
             // id collision silently became a different app).
             if existing.app == app {
                 if let Some(w) = self.wm.window_mut(id) {
-                    w.title = title.into();
+                    // Same sanitisation as upsert (proof21): a
+                    // retitle must not store raw control/bidi
+                    // text or an uncapped title.
+                    w.title = crabby_wm::sanitize_display_text(title, 256);
                 }
             }
             return;
@@ -465,6 +468,28 @@ mod proof14_tests {
             (w.title.as_str(), w.app.as_str(), w.workspace),
             ("Files", "files", Some(0)),
             "identity collision retitled/reassigned"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_retitle_sanitises_like_upsert() {
+        let mut m = WorkspaceManager::new(4);
+        m.add_window(42, "ok", "app", Some(0));
+        let hostile = format!("evil\n\u{202e}spoof{}", "x".repeat(500));
+        m.add_window(42, &hostile, "app", Some(0));
+        let title = m.get(42).unwrap().title;
+        assert!(
+            !title.contains('\n') && !title.contains('\u{202e}'),
+            "raw retitle stored: {title:?}"
+        );
+        assert!(
+            title.chars().count() <= 256,
+            "retitle uncapped: {} chars",
+            title.chars().count()
         );
     }
 }

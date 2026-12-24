@@ -131,9 +131,14 @@ fn valid_row_id(row: &str) -> bool {
 
 impl SettingsDeepLink {
     pub fn to_uri(&self) -> String {
+        // Re-derive the slug from the category and carry only
+        // a valid row (proof21): pub fields let a forged link
+        // mint a URI with extra segments/lines that re-parses
+        // to a different page.
+        let slug = category_slug(self.category);
         match &self.row {
-            Some(row) => format!("crabby-settings://{}/{row}", self.slug),
-            None => format!("crabby-settings://{}", self.slug),
+            Some(row) if valid_row_id(row) => format!("crabby-settings://{slug}/{row}"),
+            _ => format!("crabby-settings://{slug}"),
         }
     }
 }
@@ -668,5 +673,25 @@ mod proof19_tests {
             parse_settings_deeplink("settings://display/EXT.notifications.dnd").is_err(),
             "EXT. row crossed category"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_forged_link_to_uri_cannot_inject_segments() {
+        let forged = SettingsDeepLink {
+            category: Category::Display,
+            slug: "display/../../privacy",
+            row: Some("x\nsettings://privacy".into()),
+        };
+        let uri = forged.to_uri();
+        let back = parse_settings_deeplink(&uri);
+        assert!(
+            back.is_err() || back.unwrap().category == Category::Display,
+            "forged link URI re-parsed to another page: {uri:?}"
+        );
+        assert!(!uri.contains('\n'), "forged row injected a line: {uri:?}");
     }
 }

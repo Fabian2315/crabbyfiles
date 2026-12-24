@@ -372,10 +372,15 @@ pub fn deserialize_with_tray_pins(
                             state.set_persisted_toggle(t, on);
                         }
                     }
-                    _ => repairs.push(format!(
-                        "line {}: malformed toggle record ignored",
-                        lineno + 1
-                    )),
+                    _ => {
+                        if let Some(t) = parts.get(1).and_then(|id| Toggle::from_id(id)) {
+                            let _ = is_duplicate(&format!("toggle {}", t.id()), &mut repairs);
+                        }
+                        repairs.push(format!(
+                            "line {}: malformed toggle record ignored",
+                            lineno + 1
+                        ));
+                    }
                 }
             }
             "slider" => {
@@ -396,10 +401,15 @@ pub fn deserialize_with_tray_pins(
                         }
                         state.set_persisted_slider(s, v as u8);
                     }
-                    _ => repairs.push(format!(
-                        "line {}: malformed slider record ignored",
-                        lineno + 1
-                    )),
+                    _ => {
+                        if let Some(s) = parts.get(1).and_then(|id| Slider::from_id(id)) {
+                            let _ = is_duplicate(&format!("slider {}", s.id()), &mut repairs);
+                        }
+                        repairs.push(format!(
+                            "line {}: malformed slider record ignored",
+                            lineno + 1
+                        ));
+                    }
                 }
             }
             "muted" => {
@@ -412,10 +422,16 @@ pub fn deserialize_with_tray_pins(
                             state.muted = m;
                         }
                     }
-                    None => repairs.push(format!(
-                        "line {}: malformed muted record ignored",
-                        lineno + 1
-                    )),
+                    None => {
+                        // Malformed first record claims its key
+                        // (proof21): an appended valid duplicate
+                        // must not become the declared value.
+                        let _ = is_duplicate("muted", &mut repairs);
+                        repairs.push(format!(
+                            "line {}: malformed muted record ignored",
+                            lineno + 1
+                        ));
+                    }
                 }
             }
             "profile" => {
@@ -428,10 +444,13 @@ pub fn deserialize_with_tray_pins(
                             state.power_profile = p;
                         }
                     }
-                    None => repairs.push(format!(
-                        "line {}: unknown power profile ignored",
-                        lineno + 1
-                    )),
+                    None => {
+                        let _ = is_duplicate("profile", &mut repairs);
+                        repairs.push(format!(
+                            "line {}: unknown power profile ignored",
+                            lineno + 1
+                        ));
+                    }
                 }
             }
             "saved-radios" => {
@@ -448,10 +467,13 @@ pub fn deserialize_with_tray_pins(
                             state.set_saved_radios(Some((w, b)));
                         }
                     }
-                    _ => repairs.push(format!(
-                        "line {}: malformed saved-radios record ignored",
-                        lineno + 1
-                    )),
+                    _ => {
+                        let _ = is_duplicate("saved-radios", &mut repairs);
+                        repairs.push(format!(
+                            "line {}: malformed saved-radios record ignored",
+                            lineno + 1
+                        ));
+                    }
                 }
             }
             "schedule" => {
@@ -483,10 +505,15 @@ pub fn deserialize_with_tray_pins(
                             }
                         }
                     }
-                    _ => repairs.push(format!(
-                        "line {}: malformed schedule record ignored",
-                        lineno + 1
-                    )),
+                    _ => {
+                        if let Some(id) = target {
+                            let _ = is_duplicate(&format!("schedule {id}"), &mut repairs);
+                        }
+                        repairs.push(format!(
+                            "line {}: malformed schedule record ignored",
+                            lineno + 1
+                        ));
+                    }
                 }
             }
             "tray-pin" => {
@@ -1386,6 +1413,24 @@ mod proof20_tests {
         assert!(
             !repairs.is_empty(),
             "saved-radios silently dropped, load clean"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_malformed_first_record_claims_its_key() {
+        let text = "crabby-quicksettings 1\ntoggle wifi garbage\ntoggle wifi off\nslider volume 999\nslider volume 30\n";
+        let (state, repairs) = deserialize(text).unwrap();
+        assert!(
+            state.wifi,
+            "appended toggle applied after malformed first record: {repairs:?}"
+        );
+        assert_ne!(
+            state.volume, 30,
+            "appended slider applied after malformed first record"
         );
     }
 }

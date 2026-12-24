@@ -67,7 +67,9 @@ impl Entry {
             None => Some(i64::MIN),
             // Future-dated attempt (clock step/forged): due
             // now, not when wall time catches up.
-            Some(at) if now >= 0 && at.saturating_sub(now) > 300 => Some(i64::MIN),
+            // No `now >= 0` guard (proof21): a negative/hostile
+            // clock made a future attempt look merely scheduled.
+            Some(at) if at.saturating_sub(now) > 300 => Some(i64::MIN),
             // Saturating: a clock near i64::MAX must not wrap
             // a far-future due time into the distant past.
             Some(at) => Some(at.saturating_add(interval)),
@@ -594,6 +596,45 @@ mod proof7b_tests {
             sched.freshness(id, 1002),
             Freshness::Error,
             "force_due erased error state"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::model::{Board, WidgetInstance};
+    fn sched() -> RefreshScheduler {
+        let board = Board {
+            widgets: vec![WidgetInstance::new(1, WidgetKind::Weather)],
+            next_id: 2,
+        };
+        let mut s = RefreshScheduler::new();
+        s.sync_board(&board);
+        s
+    }
+    #[test]
+    fn proof21_future_success_not_fresh_under_negative_clock() {
+        let mut s = sched();
+        assert!(s.record_success(1, 1_700_000_000));
+        assert_eq!(
+            s.freshness(1, -1),
+            Freshness::Stale,
+            "future success fresh under negative clock"
+        );
+        assert!(
+            s.due(-1).contains(&1),
+            "future attempt not due under negative clock"
+        );
+    }
+    #[test]
+    fn proof21_provider_error_bidi_spoof_stripped() {
+        let mut s = sched();
+        assert!(s.record_failure(1, 100, "failed\u{202e}gnp.exe\u{200b}"));
+        let err = s.last_error(1).unwrap();
+        assert!(
+            !err.contains('\u{202e}') && !err.contains('\u{200b}'),
+            "spoof chars kept in error: {err:?}"
         );
     }
 }

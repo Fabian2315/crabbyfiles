@@ -112,9 +112,12 @@ impl std::error::Error for SpeechError {}
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
-        && name
-            .chars()
-            .all(|c| !c.is_control() && c != '=' && c != ':')
+        && name.chars().all(|c| {
+            !c.is_control()
+                && c != '='
+                && c != ':'
+                && !crate::settings_bundle::is_bidi_or_zero_width(c)
+        })
         && !name.starts_with(' ')
         && !name.ends_with(' ')
 }
@@ -142,7 +145,9 @@ fn valid_language_tag(tag: &str) -> bool {
 fn valid_microphone_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_MICROPHONE_NAME_LEN
-        && name.chars().all(|c| !c.is_control())
+        && name
+            .chars()
+            .all(|c| !c.is_control() && !crate::settings_bundle::is_bidi_or_zero_width(c))
         && !name.starts_with(' ')
         && !name.ends_with(' ')
 }
@@ -911,6 +916,23 @@ mod proof17_tests {
         assert!(
             !forged.has_calibrated_microphone(),
             "empty microphone counted as calibrated"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_speech_bidi_name_and_microphone_refused() {
+        assert!(SpeechProfile::new("Sam\u{202e}evil", "en").is_err());
+        let mut p = SpeechProfile::new("Sam", "en").unwrap();
+        p.microphone_name = Some("Mic\u{200b}Spoof".into());
+        p.calibration = CalibrationState::Calibrated;
+        assert!(p.validate().is_err(), "bidi microphone validated");
+        assert!(
+            !p.has_calibrated_microphone(),
+            "bidi microphone claimed calibrated"
         );
     }
 }

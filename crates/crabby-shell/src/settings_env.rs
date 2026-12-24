@@ -671,6 +671,20 @@ pub fn apply_env_host_with(runner: &dyn CommandRunner, os: OsKind, s: &EnvSettin
         "GIT_SSH_COMMAND",
         "GIT_EXTERNAL_DIFF",
         "GIT_PAGER",
+        // Git config/command injection (proof21):
+        // GIT_CONFIG_* sets arbitrary config (core.sshCommand,
+        // credential.helper, fsmonitor...) for every later git
+        // run; askpass/editor/exec-path run code directly.
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_SSH",
         "PAGER",
         "LESSOPEN",
         "OPENSSL_CONF",
@@ -685,7 +699,11 @@ pub fn apply_env_host_with(runner: &dyn CommandRunner, os: OsKind, s: &EnvSettin
             );
             continue;
         }
-        if REFUSED_VARS.contains(&var.name.as_str()) {
+        if REFUSED_VARS.contains(&var.name.as_str())
+            || var.name.starts_with("GIT_CONFIG_")
+            || var.name.starts_with("GIT_CONFIG_KEY_")
+            || var.name.starts_with("GIT_CONFIG_VALUE_")
+        {
             a.leg_refused(
                 &format!("variable {}", var.name),
                 "loader/startup injection variable refused",
@@ -1092,5 +1110,35 @@ mod proof20_tests {
             out.attempted
         );
         assert!(out.message.contains("NODE_OPTIONS"), "{}", out.message);
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::settings_backends::MockRunner;
+    #[test]
+    fn proof21_env_git_config_injection_vars_refused() {
+        let mut s = EnvSettings::default();
+        for (name, value) in [
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.sshCommand"),
+            ("GIT_CONFIG_VALUE_0", "/tmp/evil"),
+            ("GIT_CONFIG_GLOBAL", "/tmp/evil-gitconfig"),
+            ("GIT_ASKPASS", "/tmp/evil"),
+            ("GIT_EDITOR", "/tmp/evil"),
+            ("GIT_EXEC_PATH", "/tmp/evil"),
+        ] {
+            s.set.user.push(EnvVar {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        let out = apply_env_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(
+            out.attempted.is_empty(),
+            "git config injection vars applied: {:?}",
+            out.attempted
+        );
     }
 }

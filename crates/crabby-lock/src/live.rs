@@ -1031,6 +1031,12 @@ pub fn network_status(
     let Some(iface) = iface else {
         return offline;
     };
+    // A default route via loopback is not connectivity
+    // (proof21): lo's operstate is "unknown", which the check
+    // below accepts, so it claimed Ethernet-online.
+    if iface == "lo" {
+        return offline;
+    }
     // Missing operstate (truncated listing, read failure) is
     // unknown, not online; present-and-down is offline.
     // Every operstate row for the iface must agree it is up:
@@ -4009,5 +4015,23 @@ mod proof20_tests {
             "", &[("wg0".into(), "up".into())]);
         assert!(s.vpn_active);
         assert_ne!(s.kind, NetworkKind::Ethernet, "tunnel labelled Ethernet");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_loopback_default_route_is_not_ethernet_online() {
+        let s = network_status(
+            "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\nlo 00000000 00000000 0001 0 0 100 00000000 0 0 0\n",
+            "",
+            &[("lo".into(), "unknown".into())],
+        );
+        assert_eq!(
+            s.kind,
+            NetworkKind::Offline,
+            "loopback default route claimed online: {s:?}"
+        );
     }
 }
