@@ -515,11 +515,19 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     // Special schemes treat backslash as slash (WHATWG): a
     // `https://example.com\@evil.example/` or
     // `https:\\evil.example` must not parse with a host that
-    // differs from what a server/resolver sees.
+    // differs from what a server/resolver sees. The special
+    // schemes are ftp/file/http/https/ws/wss; non-special
+    // schemes keep backslash as an ordinary character.
     let normalized;
     let raw = {
         let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("file:") {
+        if lower.starts_with("http:")
+            || lower.starts_with("https:")
+            || lower.starts_with("file:")
+            || lower.starts_with("ws:")
+            || lower.starts_with("wss:")
+            || lower.starts_with("ftp:")
+        {
             normalized = raw.replace('\\', "/");
             &normalized
         } else {
@@ -1666,6 +1674,45 @@ mod tests {
             web("C:\\Users\\test\\page.html").display(),
             "file:///C:/Users/test/page.html"
         );
+    }
+
+    #[test]
+    fn special_scheme_backslash_normalization_covers_ws_wss_ftp() {
+        // WHATWG special schemes are ftp/file/http/https/ws/wss:
+        // backslash is a slash for all of them, so authority
+        // confusion spellings must resolve to the real host,
+        // exactly as they already do for http/https/file.
+        for scheme in ["ws", "wss", "ftp"] {
+            assert_eq!(
+                parse_absolute(&format!("{scheme}://example.com\\@evil.example/"))
+                    .unwrap_or_else(|| panic!("{scheme} authority confusion"))
+                    .host,
+                "example.com",
+                "{scheme}"
+            );
+            assert_eq!(
+                parse_absolute(&format!("{scheme}:\\\\evil.example/x"))
+                    .unwrap_or_else(|| panic!("{scheme} backslash authority"))
+                    .host,
+                "evil.example",
+                "{scheme}"
+            );
+            assert_eq!(
+                parse_absolute(&format!("{scheme}://example.com\\pub\\file"))
+                    .unwrap_or_else(|| panic!("{scheme} backslash path"))
+                    .path,
+                "/pub/file",
+                "{scheme}"
+            );
+        }
+        // Scheme matching for the gate is case-insensitive.
+        assert_eq!(
+            parse_absolute("WS:\\\\evil.example/x").unwrap().host,
+            "evil.example"
+        );
+        // Non-special schemes keep backslash as an ordinary
+        // character: no authority is conjured out of `:\\`.
+        assert!(parse_absolute("custom:\\\\evil.example/x").is_none());
     }
 
     #[test]
