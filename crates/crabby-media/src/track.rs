@@ -1302,7 +1302,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// tile data likewise under a whole TileWidth/
 /// TileLength geometry, never more than one layout;
 /// FreeOffsets with matching FreeByteCounts naming
-/// free blocks inside the profile likewise;
+/// free (unused) blocks inside the profile likewise,
+/// overlapping no live range or other free block;
 /// GPS
 /// references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
@@ -1352,6 +1353,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
     let mut visited: Vec<usize> = Vec::new();
     let mut ifd_ranges: Vec<(usize, usize)> = Vec::new();
     let mut value_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut free_ranges: Vec<(usize, usize)> = Vec::new();
     while let Some((at, kind)) = work.pop() {
         if at < 8 || at % 2 != 0 || at + 2 > data.len() || visited.contains(&at) {
             return false;
@@ -2382,9 +2384,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
             }
             _ => return false,
         }
-        // The free-block pair states whole blocks in
-        // whichever IFD states it, as strips do; it
-        // is not a layout, so it combines with any.
+        // The free-block pair states whole unused
+        // blocks in whichever IFD states it, as strips
+        // do; it is not a layout, so it combines with
+        // any, but unused bytes overlap nothing live.
         match (&free_offsets, &free_counts) {
             (None, None) => {}
             (Some(offsets), Some(counts)) => {
@@ -2399,7 +2402,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     {
                         return false;
                     }
-                    value_ranges.push((offset, offset + count));
+                    free_ranges.push((offset, offset + count));
                 }
             }
             _ => return false,
@@ -2417,6 +2420,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
         value_ranges[i + 1..]
             .iter()
             .all(|other| range == other || !overlaps(range, other))
+    }) && free_ranges.iter().enumerate().all(|(i, range)| {
+        // Unused bytes are no live value, IFD, or
+        // other free block, exact alias included.
+        !ifd_ranges.iter().any(|other| overlaps(range, other))
+            && !value_ranges.iter().any(|other| overlaps(range, other))
+            && !free_ranges[i + 1..]
+                .iter()
+                .any(|other| overlaps(range, other))
     })
 }
 
@@ -3788,8 +3799,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// exact and consumed whole. `calt` is a `dtim`
 /// element stating a real calibration date/time.
 /// `rig0` is a `sig`
-/// element stating `prmg`, `rig2` a `sig` element
-/// of exactly one value (its value unpinned), `vued`/`scrd` are `mluc`/
+/// element stating `prmg`, `rig2` likewise (the one
+/// standard reference medium gamut), `vued`/`scrd` are `mluc`/
 /// `desc` descriptions, and `resp`/`devs`/`scrn`/
 /// `bfd ` state their own element types (`resp` an
 /// `rcs2` set with its channel/measurement-count
@@ -4638,18 +4649,12 @@ fn icc_tag_element_exact(
                 && field(4) < 60
                 && field(5) < 60
         }
-        b"rig0" => {
-            // perceptualRenderingIntentGamutTag: a sig
-            // element stating prmg, the perceptual
-            // reference medium gamut.
+        b"rig0" | b"rig2" => {
+            // perceptual/saturationRenderingIntent-
+            // GamutTag: a sig element stating prmg,
+            // the one standard (perceptual) reference
+            // medium gamut either intent names.
             kind == b"sig " && element.len() == 12 && &element[8..12] == b"prmg"
-        }
-        b"rig2" => {
-            // saturationRenderingIntentGamutTag: a sig
-            // element of exactly one value, as rig0
-            // states; its value is not confirmable
-            // here and stays unpinned.
-            kind == b"sig " && element.len() == 12
         }
         b"vued" | b"scrd" => match kind {
             // Viewing-conditions / screening
@@ -26831,9 +26836,8 @@ mod proof223b_tests {
         // rig2 (saturationRenderingIntentGamutTag)
         // is the fixed ICC tag rig0's pair: as rig0
         // (proof246) and ps2i (proof252) state, it is
-        // a sig element of exactly one value. Its
-        // stated value stays unpinned here, as ps2i
-        // intent values do; no other element type
+        // a sig element of exactly one value; which
+        // value is proof254's. No other element type
         // states the tag.
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let items = [
@@ -26867,14 +26871,9 @@ mod proof223b_tests {
             e
         };
         add(
-            &extra(b"rig2", elem(b"sig ", b"srmg")),
+            &extra(b"rig2", elem(b"sig ", b"prmg")),
             true,
             "pin: rig2 sig element",
-        );
-        add(
-            &extra(b"rig2", elem(b"sig ", b"zzzz")),
-            true,
-            "pin: rig2 value unpinned",
         );
         add(
             &extra(b"rig2", elem(b"text", b"rig2\0")),
@@ -26882,7 +26881,7 @@ mod proof223b_tests {
             "rig2 text element",
         );
         add(
-            &extra(b"rig2", elem(b"sig ", b"srmg\0\0\0\0")),
+            &extra(b"rig2", elem(b"sig ", b"prmg\0\0\0\0")),
             false,
             "rig2 sig trailing bytes",
         );
@@ -27103,5 +27102,250 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf free pair cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof254_heif_icc_rig2_value() {
+        // rig2 states the one standard reference
+        // medium gamut, as rig0 does (proof246/253):
+        // the perceptual reference medium gamut
+        // signature prmg. No other value (srmg
+        // included) states it.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], payload: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(payload);
+            e
+        };
+        add(
+            &extra(b"rig2", elem(b"sig ", b"prmg")),
+            true,
+            "pin: rig2 prmg value",
+        );
+        for (value, label) in [
+            (b"srmg" as &[u8; 4], "rig2 srmg value"),
+            (b"zzzz", "rig2 unknown value"),
+            (b"PRMG", "rig2 uppercase value"),
+            (&[0, 0, 0, 0], "rig2 zero value"),
+        ] {
+            add(&extra(b"rig2", elem(b"sig ", value)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC rig2 value cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof254_png_exif_free_block_aliasing() {
+        // FreeOffsets/FreeByteCounts name strings of
+        // contiguous unused bytes (proof253): a free
+        // block therefore overlaps no live range --
+        // strip/tile/JPEG data, an external value,
+        // its own offset/count arrays, an IFD, or
+        // another free block -- not even as an exact
+        // alias, which live values may state.
+        // Adjacent disjoint blocks stay exact.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        // Strip pair + free pair in IFD0: 4 entries
+        // end at 62; strip at 62, free block chosen.
+        let strip_free = |free: u32, extra: &[u8]| {
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0111, 4, 1, lg(62)),
+                        entry(0x0117, 4, 1, lg(4)),
+                        entry(0x0120, 4, 1, lg(free)),
+                        entry(0x0121, 4, 1, lg(4)),
+                    ],
+                    0,
+                ),
+                extra,
+            ))
+        };
+        add(
+            &strip_free(66, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            true,
+            "pin: free adjacent to strip",
+        );
+        add(
+            &strip_free(62, &[1, 2, 3, 4]),
+            false,
+            "free exact alias of strip",
+        );
+        add(
+            &strip_free(64, &[1, 2, 3, 4, 5, 6]),
+            false,
+            "free partial overlap of strip",
+        );
+        // External ASCII Make + free pair: 3 entries
+        // end at 50; Make value at 50 (6 bytes).
+        let make_free = |free: u32, extra: &[u8]| {
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x010F, 2, 6, lg(50)),
+                        entry(0x0120, 4, 1, lg(free)),
+                        entry(0x0121, 4, 1, lg(6)),
+                    ],
+                    0,
+                ),
+                extra,
+            ))
+        };
+        add(
+            &make_free(56, b"Canon\0free!!"),
+            true,
+            "pin: free disjoint from value",
+        );
+        add(
+            &make_free(50, b"Canon\0"),
+            false,
+            "free exact alias of external value",
+        );
+        // Two free blocks: offset array at 38, count
+        // array at 46, blocks from 54.
+        let two_free = |offsets: [u32; 2], counts: [u32; 2], extra: &[u8]| {
+            let mut arrays = lg(offsets[0]).to_vec();
+            arrays.extend_from_slice(&lg(offsets[1]));
+            arrays.extend_from_slice(&lg(counts[0]));
+            arrays.extend_from_slice(&lg(counts[1]));
+            arrays.extend_from_slice(extra);
+            rgb(exif(
+                ifd(
+                    &[entry(0x0120, 4, 2, lg(38)), entry(0x0121, 4, 2, lg(46))],
+                    0,
+                ),
+                &arrays,
+            ))
+        };
+        add(
+            &two_free([54, 58], [4, 4], &[1, 2, 3, 4, 5, 6, 7, 8]),
+            true,
+            "pin: two disjoint free blocks",
+        );
+        add(
+            &two_free([54, 54], [4, 4], &[1, 2, 3, 4]),
+            false,
+            "free blocks exact alias each other",
+        );
+        add(
+            &two_free([38, 62], [8, 4], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            false,
+            "free exact alias of its offset array",
+        );
+        // Cross-IFD: IFD0 strip pair + SubIFDs pointer
+        // (3 entries end at 50; strip at 50, SubIFD at
+        // 54, its 2 entries end at 84) whose free pair
+        // names the main strip or a disjoint block.
+        let sub_free = |free: u32, extra: &[u8]| {
+            let mut d = vec![1, 2, 3, 4];
+            d.extend_from_slice(&ifd(
+                &[entry(0x0120, 4, 1, lg(free)), entry(0x0121, 4, 1, lg(4))],
+                0,
+            ));
+            d.extend_from_slice(extra);
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0111, 4, 1, lg(50)),
+                        entry(0x0117, 4, 1, lg(4)),
+                        entry(0x014A, 4, 1, lg(54)),
+                    ],
+                    0,
+                ),
+                &d,
+            ))
+        };
+        add(
+            &sub_free(84, &[5, 6, 7, 8]),
+            true,
+            "pin: SubIFD free disjoint from strip",
+        );
+        add(
+            &sub_free(50, &[]),
+            false,
+            "SubIFD free exact alias of main strip",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf free aliasing cases wrong: {bad:?}"
+        );
     }
 }
