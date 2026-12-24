@@ -51,6 +51,27 @@
 //!   CRABBY_SETTINGS_CONFIRM=<row-id>  (seed the confirmation dialog
 //!                     for screenshot QA, e.g. storage.empty_trash)
 //!   CRABBY_SETTINGS_QUERY=<text>  (seed Settings search)
+//!   CRABBY_HOSTEXEC_CARD=probes|staterepair|perf|extensions|
+//!     layout|guest|session|cups|indexer|ime|compositor|
+//!     kiosk|sandbox|indexer-deep|dbus|ipp|ext-runtime|
+//!     compositor-deep|session-deep|a11y-deep|indexer-watch|
+//!     dbus-props|wayland-proto|wasm-deep|ipp-hardened|
+//!     session-inhibit|a11y-tree|indexer-inotify|dbus-signals|
+//!     wayland-xdg|wasm-interp|ipp-localhost|session-lockseat|
+//!     a11y-events|kiosk-gate|indexer-recursive|dbus-live|
+//!     wayland-live|wasm-control|ipp-attrs|session-logind|
+//!     a11y-registry|kiosk-ime|indexer-persist|dbus-introspect|
+//!     wayland-surface|wasm-bulk|ipp-jobs|logind-inhibit|
+//!     a11y-component|kiosk-policy|indexer-query|dbus-signal|
+//!     wayland-dnd|wasm-simd|ipp-template|logind-session|
+//!     a11y-hyperlink|kiosk-multi|indexer-scale|dbus-fd|
+//!     wayland-output|wasm-vector|ipp-progress|logind-users|
+//!     a11y-action|kiosk-watchdog|indexer-rank|dbus-variant|
+//!     wayland-input|wasm-global|ipp-finish|logind-schedule|
+//!     a11y-collection|kiosk-allowlist (render-only: run that non-destructive
+//!     host leg in the scoped state dir and show its executed
+//!     rows on the matching card; destructive legs stay
+//!     host-confirmed CLI only)
 //!   CRABBY_SETTINGS_SCROLL=<n>    (seed Settings scroll offset)
 //!   CRABBY_SETTINGS_LINK=settings://<category>/<row-id> (deep-link)
 //!   CRABBY_SEARCH_QUERY=<text>  (seed Search overlay query;
@@ -69,13 +90,38 @@
 //!                     needs CRABBY_BACKEND=wayland, falls back to
 //!                     the ordinary window with a logged reason)
 //!
+//! Shell surfaces CLI (Start/tray/DND/snooze/progress through
+//! the shared shell_surfaces entry points; writes need
+//! --confirm, progress reporting is self-expiring):
+//!   crabby-shell surfaces start list|pin|unpin|layout|dismiss|
+//!     block|unblock|group|ungroup ... |
+//!     tray list|visibility|dnd|dnd-rule ... |
+//!     progress list|report|clear ... |
+//!     notifications groups|snooze|unsnooze ... |
+//!     tray register|unregister|status ... |
+//!     desktop state|sort|mode|show|hide|reset|reconcile ... |
+//!     lock state|set-idle|lock-on-sleep|require|preview|
+//!       media|widgets|dynamic ... |
+//!     windows state|focus|minimize|restore|close|urgent|
+//!       switch|move ... |
+//!     quick state|show|hide|move|reset|toggle|slider ... |
+//!     switcher state|grouping|scope|order|... |
+//!     idle state|lock <secs> | audit state|prune <keep> |
+//!     family state|decision|add-child|screen-time|bedtime|... |
+//!     policy state|set|open-scope | search-privacy state|decide|set-bool|set-number |
+//!     plans stored|optimize|pool|remote|dial|speech (preview only) |
+//!     sound state|decision|master-volume|muted|mic-access|... |
+//!     power state|recommendations|profile|timeout|saver-threshold|... |
+//!     focus state|decision|banners|add-profile|start-session|manual-dnd|... |
+//!     devices state|plan|discoverable|autoplay|default-device|...
+//!
 //! Semantic agent CLI (same row ids as the UI; writes need
 //! Privacy > Agent access, consequential ones need --confirm):
 //!   crabby-shell settings list [category] | get <id> |
 //!     set <id> <value> [--confirm] |
 //!     reset [id|category:Name] [--confirm] | --json
 //!   crabby-shell settings export [path] | import <path> [--confirm] |
-//!     history [n] | undo | redo | journal | reset-all [--confirm] | applets [query] |
+//!     history [n] | undo|redo [--confirm] | journal | reset-all [--confirm] | applets [query] |
 //!     profile list|capture <name>|apply <name> [--confirm]|
 //!     delete <name> [--confirm]
 //!
@@ -207,15 +253,17 @@ use crabby_shell::a11y_input::{
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::config_watch::{ConfigReload, ConfigWatcher, CONFIG_POLL_MS};
 use crabby_shell::core::{
-    approvals_path, desktop_layout_path, launch_history_path, shortcuts_path, spatial_next,
-    taskbar_capacity, taskbar_overflow, ApprovalDecision, ApprovalInbox, ApprovalRequest,
-    ApprovalRisk, Chord, DesktopLayout, LaunchHistory, Panel, PanelState, ShellAction, ShellLocale,
-    ShortcutEditSession, ShortcutRegistry, TaskbarItem,
+    approvals_path, launch_history_path, shortcuts_path, spatial_next, taskbar_capacity,
+    taskbar_overflow, ApprovalDecision, ApprovalInbox, ApprovalRequest, ApprovalRisk, Chord,
+    LaunchHistory, Panel, PanelState, ShellAction, ShellLocale, ShortcutEditSession,
+    ShortcutRegistry, TaskbarItem,
 };
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
+use crabby_shell::desktop_icon_layout::{ArrangeMode, IconMeta, SortKey};
 use crabby_shell::layer_taskbar::{
     crop_taskbar_strip, requested as layer_taskbar_requested, TaskbarAction, TaskbarLayer,
 };
+use crabby_shell::notification_center_model::{HistoryFilter, SnoozePreset};
 use crabby_shell::quick_settings_model::{
     self as quick_model, Availability, FooterAction, PanelContext, SliderKey, SliderKind, TileKind,
     TileLayout,
@@ -233,11 +281,31 @@ use crabby_shell::settings_apply_engine::{self as apply_engine, BatchOptions, Fa
 use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
+use crabby_shell::shell_panels::{parse_panel_action, PanelAction, PanelKind, PanelSurface};
+use crabby_shell::shell_surfaces::{
+    desktop_grid, desktop_metas as shared_desktop_metas, AccessibilityAction, AccessibilitySurface,
+    AccountsAction, AccountsSurface, AdvancedSystemSurface, AppsAction, AppsSurface, ColourSurface,
+    DesktopAction, DesktopSurface, DevicesAction, DevicesSurface, DigestAction, DisplayAction,
+    DisplaySurface, FamilyAction, FamilySurface, FocusAction, FocusSurface, FontsTextSurface,
+    GamingAction, GamingSurface, GroupAction21, IdleAction2, IdleSurface, InputAction,
+    InputSurface, LayoutAction, LayoutSurface, LockSurface, MultitaskingAction,
+    MultitaskingSurface, NetworkAction, NetworkSurface, NotificationAction2, NotificationSurface,
+    PersonalizationAction, PersonalizationSurface, PlanRequest, PlansSurface, PolicyAction,
+    PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface, PrivacyAction,
+    PrivacySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
+    RemoteCastingSurface, SearchAction, SearchSurface, SessionAction, SessionSurface, SoundAction,
+    SoundSurface, SpeechTypingSurface, StartAction, StartSurface, StatusInputs,
+    StorageMaintenanceSurface, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface,
+    TimeLanguageAction, TimeLanguageSurface, ToastVerdict, TraySurface, TraySurfaceAction,
+    UpdateAction, UpdateSurface, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
+};
+use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
     self, AltTabPrefs, StripLayout, SwitcherGrouping, SwitcherIntent, SwitcherKey, SwitcherPrefs,
     SwitcherScope, SwitcherSession,
 };
-use crabby_shell::workspaces::WorkspaceManager;
+use crabby_shell::system_tray_model::{TrayState, TrayVisibility};
+use crabby_shell::taskbar_progress_model::ProgressState;
 use crabby_shell::*;
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::os::{self, ChromeText as _, TrayGlyph};
@@ -360,6 +428,12 @@ enum CtxTarget {
     Pinned(usize),
     Clock,
     Start,
+    /// Start-menu app cell / Recommended row, by exec id.
+    StartApp(String),
+    /// Start-menu folder cell, by folder id.
+    StartFolder(String),
+    /// Taskbar tray icon, by tray id.
+    TrayIcon(String),
 }
 
 struct CtxMenu {
@@ -388,6 +462,17 @@ struct DesktopDrag {
     active: bool,
 }
 
+/// In-progress Start pin drag: press arms it (launch deferred
+/// to release), movement past the threshold makes it a drag;
+/// drop on a cell centre groups, on an edge reorders.
+struct StartDrag {
+    /// Global grid index of the dragged cell.
+    from: usize,
+    start: Point,
+    cur: Point,
+    active: bool,
+}
+
 struct Shell {
     theme: Theme,
     view: View,
@@ -408,7 +493,7 @@ struct Shell {
     pending_clipboard_set: Option<String>,
     want_clipboard_read: bool,
     pending_screenshot: Option<CaptureMode>,
-    workspaces: WorkspaceManager,
+    workspaces: WindowSurface,
     /// Alt-Tab strip session (switcher controller); intents
     /// execute through `workspaces`, never directly.
     alt_tab: Option<SwitcherSession>,
@@ -482,9 +567,9 @@ struct Shell {
     /// Settings back/forward page history (Alt+Left/Right),
     /// persisted across sessions.
     settings_nav: crabby_shell::settings_core::SettingsNavHistory,
-    /// Persisted desktop icon positions (core::DesktopLayout);
-    /// unsaved icons resolve column-major around saved cells.
-    desktop_layout: DesktopLayout,
+    /// Desktop icon surface: core positions + arrange engine
+    /// behind one shared entry point (shell_surfaces).
+    desktop_layout: DesktopSurface,
     /// In-progress desktop icon drag (press candidate until the
     /// pointer moves past the threshold).
     desktop_drag: Option<DesktopDrag>,
@@ -508,6 +593,212 @@ struct Shell {
     search_corpus: SearchCorpus,
     /// First visible flattened Search row (scroll offset).
     search_scroll: usize,
+    /// Start menu surface (pins/folders/layout/Recommended),
+    /// driven only through shell_surfaces::StartSurface::apply.
+    start: StartSurface,
+    /// Open Start folder overlay, by folder id.
+    start_folder_open: Option<String>,
+    /// Folder rename text entry: (folder id, draft name).
+    /// Enter commits through StartSurface, Esc cancels.
+    start_rename: Option<(String, String)>,
+    /// In-progress Start pin drag (group / reorder).
+    start_drag: Option<StartDrag>,
+    /// All-apps letter-jump overlay open.
+    start_letter_jump: bool,
+    /// All-apps grid in alphabetical group order (letter jump).
+    start_all_sorted: bool,
+    /// Notification history search text + filter chips.
+    notif_query: String,
+    notif_filter: HistoryFilter,
+    /// Lock policy surface (Settings/agent/CLI share it).
+    lock: LockSurface,
+    /// Settings change journal (agent set/reset/import write
+    /// it; Settings search "history" shows it, redacted).
+    settings_journal: crabby_shell::settings_change_history::SettingsJournal,
+    /// Cached agenda events (refreshed on calendar open/day change, never loaded in draw).
+    agenda_cache: Vec<crabby_shell::system_tray_model::AgendaEvent>,
+    agenda_cache_day: (i64, u32, u32),
+    /// System tray + DND schedule surface.
+    tray: TraySurface,
+    tray_overflow_open: bool,
+    /// Notification-center presentation (snooze/toast queue).
+    notif_surface: NotificationSurface,
+    /// Taskbar progress seam (reporters write, shell polls).
+    progress: ProgressSurface,
+    /// Taskbar pins/jump lists/badges (shared surface;
+    /// config.pinned is its draw mirror).
+    taskbar: TaskbarSurface,
+    /// Workspace layouts + saved-session restore (shell-next14
+    /// shared surfaces; Settings search "layouts" / "session").
+    layouts: LayoutSurface,
+    session: SessionSurface,
+    /// Quick/switcher/idle/policy-audit shared surfaces
+    /// (shell-next15; Settings search "quick" / "switcher" /
+    /// "idle" / "audit"). quick_layout/switcher_prefs are draw
+    /// mirrors synced after every surface write.
+    quick: QuickSurface,
+    switcher_surface: SwitcherSurface,
+    idle: IdleSurface,
+    policy_audit: PolicyAuditSurface,
+    audit_denied_only: bool,
+    audit_lines: Vec<String>,
+    idle_lines: Vec<String>,
+    /// Family/policy/search/plans shared surfaces
+    /// (shell-next16; Settings search "family" / "policy" /
+    /// "search-privacy" / "plans").
+    family: FamilySurface,
+    policy: PolicySurface,
+    search_prefs: SearchSurface,
+    plans: PlansSurface,
+    family_lines: Vec<String>,
+    policy_lines: Vec<String>,
+    search_lines: Vec<String>,
+    plans_lines: Vec<String>,
+    /// Sound/power/focus/devices shared surfaces (shell-next17;
+    /// Settings search "sound-mic" / "power-battery" / "focus"
+    /// / "devices").
+    sound: SoundSurface,
+    power: PowerSurface,
+    focus: FocusSurface,
+    devices: DevicesSurface,
+    sound_lines: Vec<String>,
+    power_lines: Vec<String>,
+    focus_lines: Vec<String>,
+    devices_lines: Vec<String>,
+    /// Update-recovery / apps-defaults / display-graphics /
+    /// accounts-signin shared surfaces (shell-next18; Settings
+    /// search "update-recovery" / "apps-defaults" /
+    /// "display-graphics" / "accounts-signin").
+    update: UpdateSurface,
+    apps_surface: AppsSurface,
+    display_surface: DisplaySurface,
+    accounts: AccountsSurface,
+    update_lines: Vec<String>,
+    apps_lines: Vec<String>,
+    display_lines: Vec<String>,
+    accounts_lines: Vec<String>,
+    /// Personalization / network-internet / time-language /
+    /// privacy-security shared surfaces (shell-next19; Settings
+    /// search "personalization-theme" / "network-internet" /
+    /// "time-language" / "privacy-security").
+    personalization: PersonalizationSurface,
+    network_surface: NetworkSurface,
+    time_language: TimeLanguageSurface,
+    privacy_surface: PrivacySurface,
+    personalization_lines: Vec<String>,
+    network_lines: Vec<String>,
+    time_language_lines: Vec<String>,
+    privacy_lines: Vec<String>,
+    /// Gaming / accessibility / multitasking / input shared
+    /// surfaces (shell-next20; Settings search "gaming-captures"
+    /// / "accessibility-vision" / "multitasking-windows" /
+    /// "input-devices").
+    gaming: GamingSurface,
+    accessibility: AccessibilitySurface,
+    multitasking: MultitaskingSurface,
+    input_surface: InputSurface,
+    gaming_lines: Vec<String>,
+    accessibility_lines: Vec<String>,
+    multitasking_lines: Vec<String>,
+    input_lines: Vec<String>,
+    /// Remaining applet/registry models grouped (shell-next21;
+    /// Settings search "fonts-text" / "colour-effects" /
+    /// "speech-typing" / "remote-casting" /
+    /// "storage-maintenance" / "advanced-system").
+    fonts_text: FontsTextSurface,
+    colour_surface: ColourSurface,
+    speech_typing: SpeechTypingSurface,
+    remote_casting: RemoteCastingSurface,
+    storage_maintenance: StorageMaintenanceSurface,
+    advanced_system: AdvancedSystemSurface,
+    fonts_text_lines: Vec<String>,
+    colour_lines: Vec<String>,
+    speech_lines: Vec<String>,
+    remote_lines: Vec<String>,
+    storage_lines: Vec<String>,
+    advanced_lines: Vec<String>,
+    /// Non-Settings shell panels (shell-next22; Settings
+    /// search "widgets-board" / "clipboard-history" /
+    /// "emoji-picker" / "snipping-tool").
+    widgets_board: PanelSurface,
+    clipboard_panel: PanelSurface,
+    emoji_picker: PanelSurface,
+    snip_tool: PanelSurface,
+    /// Shell-next23 dedicated panels (Settings search
+    /// "task-view-overview" / "quick-tile-edit" /
+    /// "share-sheet" / "lock-greeter").
+    taskview_overview: PanelSurface,
+    quickedit_tiles: PanelSurface,
+    share_sheet: PanelSurface,
+    lock_greeter: PanelSurface,
+    /// Shell-next24 depth panels (Settings search
+    /// "print-queue-depth" / "flyout-depth" /
+    /// "desktop-menu-depth" / "oobe-depth").
+    print_queue_depth: PanelSurface,
+    flyout_depth: PanelSurface,
+    desktop_menu_depth: PanelSurface,
+    oobe_depth: PanelSurface,
+    /// Shell-next25 depth panels (Settings search
+    /// "start-recommendations-depth" / "taskbar-overflow-depth" /
+    /// "notification-grouping-depth" / "search-provider-depth").
+    start_recommendations_depth: PanelSurface,
+    tray_overflow_depth: PanelSurface,
+    notification_grouping_depth: PanelSurface,
+    search_provider_depth: PanelSurface,
+    /// Shell-next26 panels (Settings search session-power-depth /
+    /// window-rules-depth / input-method-depth / layout-backup-depth /
+    /// kiosk-depth / shell-diagnostics-depth / accessibility-shortcuts-depth).
+    session_power_depth: PanelSurface,
+    window_rules_depth: PanelSurface,
+    input_method_depth: PanelSurface,
+    shell_layout_backup: PanelSurface,
+    kiosk_assigned_access: PanelSurface,
+    shell_diagnostics_depth: PanelSurface,
+    accessibility_shortcuts_depth: PanelSurface,
+    /// Shell-next27 panels (Settings search extension-host-depth /
+    /// host-leg-executor-depth / state-repair-depth /
+    /// consistency-audit-depth / perf-budget-depth /
+    /// guest-session-depth).
+    shell_extension_host: PanelSurface,
+    host_leg_executor: PanelSurface,
+    shell_state_repair: PanelSurface,
+    shell_consistency_audit: PanelSurface,
+    shell_perf_budget: PanelSurface,
+    guest_session_depth: PanelSurface,
+    widgets_lines: Vec<String>,
+    clipboard_lines: Vec<String>,
+    emoji_lines: Vec<String>,
+    snip_lines: Vec<String>,
+    taskview_lines: Vec<String>,
+    quickedit_lines: Vec<String>,
+    share_lines: Vec<String>,
+    greeter_lines: Vec<String>,
+    printqueue_lines: Vec<String>,
+    flyout_lines: Vec<String>,
+    desktopmenu_lines: Vec<String>,
+    oobe_lines: Vec<String>,
+    startrecs_lines: Vec<String>,
+    trayoverflow_lines: Vec<String>,
+    notifgroups_lines: Vec<String>,
+    searchproviders_lines: Vec<String>,
+    sessionpower_lines: Vec<String>,
+    windowrules_lines: Vec<String>,
+    inputmethod_lines: Vec<String>,
+    layoutbackup_lines: Vec<String>,
+    kiosk_lines: Vec<String>,
+    shelldiag_lines: Vec<String>,
+    a11yshortcuts_lines: Vec<String>,
+    extensions_lines: Vec<String>,
+    hostlegs_lines: Vec<String>,
+    staterepair_lines: Vec<String>,
+    consistency_lines: Vec<String>,
+    perfbudget_lines: Vec<String>,
+    guestsession_lines: Vec<String>,
+    /// Selected layout row in the Settings layouts card.
+    layout_sel: usize,
+    /// Layout rename text entry: (old name, draft).
+    layout_rename: Option<(String, String)>,
+    last_surface_poll: Instant,
     cal_year: i64,
     cal_month: u32,
     cal_day: u32,
@@ -528,15 +819,12 @@ struct Shell {
     sni: Option<crabby_quicksettings::SniTransport>,
     sni_started: bool,
     sni_overflow_open: bool,
-    /// Do-Not-Disturb schedule (system_tray_model), persisted.
-    dnd_schedule: crabby_shell::system_tray_model::DndSchedule,
-    /// Start pins/folders + recommended (start_menu_model).
-    start_pins: crabby_shell::start_menu_model::StartPins,
-    start_recommended: crabby_shell::start_menu_model::Recommended,
-    /// Taskbar badges + progress (taskbar_pins/progress models),
-    /// fed by notifications and Unity LauncherEntry signals.
+    /// Unity LauncherEntry badge counts (taskbar_pins); drawn
+    /// maxed with the taskbar surface's notification badges.
+    /// Progress is the single ProgressSurface ledger above;
+    /// Start pins/recommended live in the StartSurface and the
+    /// DND schedule in the TraySurface (same persisted files).
     badges: crabby_shell::taskbar_pins::BadgeStore,
-    progress: crabby_shell::taskbar_progress_model::TaskbarProgress,
     jump_lists: crabby_shell::taskbar_pins::JumpLists,
     last_dnd_sent: bool,
 }
@@ -568,7 +856,9 @@ const SHELL_TOOLS: &[(&str, &str)] = &[
 
 impl Shell {
     fn new(view: View) -> Self {
-        let config = load_config();
+        let mut config = load_config();
+        let taskbar = TaskbarSurface::load(&data_dir(), &config.pinned);
+        config.pinned = taskbar.config_pins();
         let clipboard =
             ClipboardHistory::load_from(&clipboard_history_path(), config.clipboard_history_max);
         let mut settings = Settings::load();
@@ -618,6 +908,13 @@ impl Shell {
             .ok()
             .and_then(|v| Category::from_name(&v))
             .unwrap_or(Category::Display);
+        let apps = merge_launcher_apps(&discover_apps());
+        let start_seed: Vec<(String, String)> = apps
+            .iter()
+            .filter(|a| a.source == AppSource::Suite)
+            .take(12)
+            .map(|a| (a.exec.clone(), a.name.clone()))
+            .collect();
         let mut s = Self {
             config,
             notifications: NotificationCenter::load_from(&notifications_path(), 50),
@@ -626,7 +923,7 @@ impl Shell {
             pending_clipboard_set: None,
             want_clipboard_read: false,
             pending_screenshot: None,
-            workspaces: WorkspaceManager::default(),
+            workspaces: WindowSurface::load(&data_dir()),
             alt_tab: None,
             alt_tab_prefs: {
                 let cfg = settings::load_config_file();
@@ -664,7 +961,7 @@ impl Shell {
             snapshot: settings::snapshot(),
             pending_confirm: None,
             view,
-            apps: merge_launcher_apps(&discover_apps()),
+            apps,
             query: std::env::var("CRABBY_SHELL_QUERY").unwrap_or_default(),
             filter,
             selected: 0,
@@ -703,7 +1000,7 @@ impl Shell {
             settings_nav: crabby_shell::settings_core::SettingsNavHistory::load_from(
                 &crabby_shell::settings_core::settings_nav_path(&data_dir()),
             ),
-            desktop_layout: DesktopLayout::load_from(&desktop_layout_path(&data_dir())),
+            desktop_layout: DesktopSurface::load(&data_dir()),
             desktop_drag: None,
             taskbar_overflow_open: std::env::var("CRABBY_SHELL_OVERFLOW").as_deref() == Ok("1"),
             taskbar_overflow_sel: 0,
@@ -728,6 +1025,147 @@ impl Shell {
             ))),
             search_corpus: SearchCorpus::default(),
             search_scroll: 0,
+            start: StartSurface::load(&data_dir(), &start_seed),
+            start_folder_open: None,
+            start_rename: None,
+            start_drag: None,
+            start_letter_jump: std::env::var("CRABBY_SHELL_LETTER_JUMP").as_deref() == Ok("1"),
+            start_all_sorted: std::env::var("CRABBY_SHELL_LETTER_JUMP").as_deref() == Ok("1"),
+            notif_query: std::env::var("CRABBY_SHELL_NOTIF_QUERY").unwrap_or_default(),
+            notif_filter: HistoryFilter::default(),
+            lock: LockSurface::load(&data_dir()),
+            settings_journal: crabby_shell::settings_change_history::SettingsJournal::load_from(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            ),
+            agenda_cache: Vec::new(),
+            agenda_cache_day: (0, 0, 0),
+            tray: TraySurface::load(&data_dir()),
+            tray_overflow_open: std::env::var("CRABBY_SHELL_TRAY_OVERFLOW").as_deref() == Ok("1"),
+            notif_surface: NotificationSurface::load(&data_dir()),
+            progress: ProgressSurface::load(&data_dir(), unix_now()),
+            taskbar,
+            layouts: LayoutSurface::load(&data_dir()),
+            session: SessionSurface::load(&data_dir()),
+            quick: QuickSurface::load(&data_dir()),
+            switcher_surface: SwitcherSurface::load(&data_dir()),
+            idle: IdleSurface::load(&data_dir()),
+            policy_audit: PolicyAuditSurface::load(),
+            audit_denied_only: false,
+            audit_lines: Vec::new(),
+            idle_lines: Vec::new(),
+            family: FamilySurface::load(),
+            policy: PolicySurface::load(),
+            search_prefs: SearchSurface::load(),
+            plans: PlansSurface::load(),
+            family_lines: Vec::new(),
+            policy_lines: Vec::new(),
+            search_lines: Vec::new(),
+            plans_lines: Vec::new(),
+            sound: SoundSurface::load(),
+            power: PowerSurface::load(),
+            focus: FocusSurface::load(),
+            devices: DevicesSurface::load(),
+            sound_lines: Vec::new(),
+            power_lines: Vec::new(),
+            focus_lines: Vec::new(),
+            devices_lines: Vec::new(),
+            update: UpdateSurface::load(),
+            apps_surface: AppsSurface::load(),
+            display_surface: DisplaySurface::load(),
+            accounts: AccountsSurface::load(),
+            update_lines: Vec::new(),
+            apps_lines: Vec::new(),
+            display_lines: Vec::new(),
+            accounts_lines: Vec::new(),
+            personalization: PersonalizationSurface::load(),
+            network_surface: NetworkSurface::load(),
+            time_language: TimeLanguageSurface::load(),
+            privacy_surface: PrivacySurface::load(),
+            personalization_lines: Vec::new(),
+            network_lines: Vec::new(),
+            time_language_lines: Vec::new(),
+            privacy_lines: Vec::new(),
+            gaming: GamingSurface::load(),
+            accessibility: AccessibilitySurface::load(),
+            multitasking: MultitaskingSurface::load(),
+            input_surface: InputSurface::load(),
+            gaming_lines: Vec::new(),
+            accessibility_lines: Vec::new(),
+            multitasking_lines: Vec::new(),
+            input_lines: Vec::new(),
+            fonts_text: FontsTextSurface::load(),
+            colour_surface: ColourSurface::load(),
+            speech_typing: SpeechTypingSurface::load(),
+            remote_casting: RemoteCastingSurface::load(),
+            storage_maintenance: StorageMaintenanceSurface::load(),
+            advanced_system: AdvancedSystemSurface::load(),
+            fonts_text_lines: Vec::new(),
+            colour_lines: Vec::new(),
+            speech_lines: Vec::new(),
+            remote_lines: Vec::new(),
+            storage_lines: Vec::new(),
+            advanced_lines: Vec::new(),
+            widgets_board: PanelSurface::load(PanelKind::Widgets),
+            clipboard_panel: PanelSurface::load(PanelKind::Clipboard),
+            emoji_picker: PanelSurface::load(PanelKind::Emoji),
+            snip_tool: PanelSurface::load(PanelKind::Snip),
+            taskview_overview: PanelSurface::load(PanelKind::TaskView),
+            quickedit_tiles: PanelSurface::load(PanelKind::QuickEdit),
+            share_sheet: PanelSurface::load(PanelKind::Share),
+            lock_greeter: PanelSurface::load(PanelKind::Greeter),
+            print_queue_depth: PanelSurface::load(PanelKind::PrintQueue),
+            flyout_depth: PanelSurface::load(PanelKind::Flyout),
+            desktop_menu_depth: PanelSurface::load(PanelKind::DesktopMenu),
+            oobe_depth: PanelSurface::load(PanelKind::Oobe),
+            start_recommendations_depth: PanelSurface::load(PanelKind::StartRecs),
+            tray_overflow_depth: PanelSurface::load(PanelKind::TrayOverflow),
+            notification_grouping_depth: PanelSurface::load(PanelKind::NotifGroups),
+            search_provider_depth: PanelSurface::load(PanelKind::SearchProviders),
+            session_power_depth: PanelSurface::load(PanelKind::SessionPower),
+            window_rules_depth: PanelSurface::load(PanelKind::WindowRules),
+            input_method_depth: PanelSurface::load(PanelKind::InputMethod),
+            shell_layout_backup: PanelSurface::load(PanelKind::LayoutBackup),
+            kiosk_assigned_access: PanelSurface::load(PanelKind::Kiosk),
+            shell_diagnostics_depth: PanelSurface::load(PanelKind::Diagnostics),
+            accessibility_shortcuts_depth: PanelSurface::load(PanelKind::A11yShortcuts),
+            shell_extension_host: PanelSurface::load(PanelKind::Extensions),
+            host_leg_executor: PanelSurface::load(PanelKind::HostLegs),
+            shell_state_repair: PanelSurface::load(PanelKind::StateRepair),
+            shell_consistency_audit: PanelSurface::load(PanelKind::Consistency),
+            shell_perf_budget: PanelSurface::load(PanelKind::PerfBudget),
+            guest_session_depth: PanelSurface::load(PanelKind::GuestSession),
+            widgets_lines: Vec::new(),
+            clipboard_lines: Vec::new(),
+            emoji_lines: Vec::new(),
+            snip_lines: Vec::new(),
+            taskview_lines: Vec::new(),
+            quickedit_lines: Vec::new(),
+            share_lines: Vec::new(),
+            greeter_lines: Vec::new(),
+            printqueue_lines: Vec::new(),
+            flyout_lines: Vec::new(),
+            desktopmenu_lines: Vec::new(),
+            oobe_lines: Vec::new(),
+            startrecs_lines: Vec::new(),
+            trayoverflow_lines: Vec::new(),
+            notifgroups_lines: Vec::new(),
+            searchproviders_lines: Vec::new(),
+            sessionpower_lines: Vec::new(),
+            windowrules_lines: Vec::new(),
+            inputmethod_lines: Vec::new(),
+            layoutbackup_lines: Vec::new(),
+            kiosk_lines: Vec::new(),
+            shelldiag_lines: Vec::new(),
+            a11yshortcuts_lines: Vec::new(),
+            extensions_lines: Vec::new(),
+            hostlegs_lines: Vec::new(),
+            staterepair_lines: Vec::new(),
+            consistency_lines: Vec::new(),
+            perfbudget_lines: Vec::new(),
+            guestsession_lines: Vec::new(),
+            layout_sel: 0,
+            layout_rename: None,
+            last_surface_poll: Instant::now(),
             cal_year: 2026,
             cal_month: 1,
             cal_day: 1,
@@ -746,20 +1184,7 @@ impl Shell {
             sni: None,
             sni_started: false,
             sni_overflow_open: false,
-            dnd_schedule: crabby_shell::system_tray_model::DndSchedule::load_from(
-                &crabby_shell::system_tray_model::dnd_path(&data_dir()),
-            ),
-            start_pins: crabby_shell::start_menu_model::StartPins::load_from(
-                &crabby_shell::start_menu_model::start_pins_path(&data_dir()),
-            ),
-            start_recommended: {
-                let path = data_dir().join("start-recommended.txt");
-                std::fs::read_to_string(&path)
-                    .map(|t| crabby_shell::start_menu_model::Recommended::from_text(&t))
-                    .unwrap_or_default()
-            },
             badges: crabby_shell::taskbar_pins::BadgeStore::new(),
-            progress: crabby_shell::taskbar_progress_model::TaskbarProgress::new(),
             jump_lists: crabby_shell::taskbar_pins::JumpLists::load_from(
                 &crabby_shell::taskbar_pins::jump_lists_path(&data_dir()),
             ),
@@ -787,6 +1212,13 @@ impl Shell {
         {
             s.desktop_selected = Some(DesktopSel::File(0));
         }
+        // Screenshot QA: seed Start folder + Recommended + tray
+        // overflow/attention + taskbar progress through the same
+        // surface entry points the GUI/agent use. Isolated data
+        // dirs (CRABBY_SHELL_DATA_DIR) keep this out of real state.
+        if std::env::var("CRABBY_SHELL_SURFACES_DEMO").as_deref() == Ok("1") {
+            s.seed_surfaces_demo();
+        }
         match std::env::var("CRABBY_SHELL_MENU").as_deref() {
             Ok("desktop") => {
                 s.open_context_menu(CtxTarget::EmptyDesktop, 430.0, 300.0, 1280.0, 800.0)
@@ -807,6 +1239,38 @@ impl Shell {
         if s.view == View::Search {
             let q = std::env::var("CRABBY_SEARCH_QUERY").unwrap_or_default();
             s.open_search(&q);
+        }
+        // Screenshot QA: folder rename text entry open.
+        if std::env::var("CRABBY_SHELL_START_RENAME").as_deref() == Ok("1") {
+            if let Some(folder) = s.start.pins.folders().first().cloned() {
+                s.start_folder_open = Some(folder.id.clone());
+                s.start_rename = Some((folder.id, folder.name));
+                s.view = View::Launcher;
+            }
+        }
+        // Screenshot QA: deterministic agenda (render/demo only,
+        // never written to the real Calendar store).
+        if std::env::var("CRABBY_SHELL_AGENDA_DEMO").as_deref() == Ok("1") {
+            let tz = tz_offset();
+            let day_wall = crabby_calendar::Date::new(s.cal_year as i32, s.cal_month, s.cal_day)
+                .map(|d| d.to_days() * 86_400)
+                .unwrap_or(0);
+            let mk = |id: &str, title: &str, start_h: i64, dur_h: i64, all_day: bool| {
+                crabby_shell::system_tray_model::AgendaEvent {
+                    id: id.into(),
+                    title: title.into(),
+                    start_unix: day_wall + start_h * 3600 - tz,
+                    end_unix: day_wall + (start_h + dur_h) * 3600 - tz,
+                    all_day,
+                    calendar: "Personal".into(),
+                }
+            };
+            s.agenda_cache = vec![
+                mk("demo-allday", "Team offsite", 0, 24, true),
+                mk("demo-standup", "Design review", 10, 1, false),
+                mk("demo-lunch", "Lunch with Priya", 13, 1, false),
+            ];
+            s.agenda_cache_day = (s.cal_year, s.cal_month, s.cal_day);
         }
         // Screenshot QA: seed the confirmation dialog for one row.
         if let Ok(id) = std::env::var("CRABBY_SETTINGS_CONFIRM") {
@@ -837,6 +1301,9 @@ impl Shell {
                 }
             }
         }
+        // Surface cards (idle/audit/family/policy/search/plans)
+        // show real state on first paint, not after first poll.
+        s.refresh_surface_caches();
         s
     }
     fn refresh_procs(&mut self) {
@@ -860,12 +1327,19 @@ impl Shell {
         // Prune saved positions for entries that no longer exist
         // (renamed/deleted files) so stale cells never block a
         // drop; positions the user chose for live icons stay.
-        let ids = desktop_ids(self);
-        let refs: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
-        if self.desktop_layout.prune(&refs) > 0 {
-            let _ = self
-                .desktop_layout
-                .save_to(&desktop_layout_path(&data_dir()));
+        let metas = desktop_metas(self);
+        let stale = self
+            .desktop_layout
+            .layout
+            .positions
+            .keys()
+            .any(|id| !metas.iter().any(|m| &m.name == id));
+        if stale {
+            let _ = self.desktop_layout.apply(DesktopAction::Reconcile {
+                cols: 64,
+                rows: 64,
+                metas,
+            });
         }
         if let Some(DesktopSel::File(i)) = self.desktop_selected {
             if i >= self.desktop_entries.len() {
@@ -879,22 +1353,18 @@ impl Shell {
             .settings_nav
             .save_to(&crabby_shell::settings_core::settings_nav_path(&data_dir()));
     }
-    fn persist_desktop_layout(&self) {
-        let _ = self
-            .desktop_layout
-            .save_to(&desktop_layout_path(&data_dir()));
-    }
-
     fn quick_context(&self) -> PanelContext {
         PanelContext::from_snapshot(&self.snapshot)
     }
     fn persist_quick_layout(&mut self, done: String) {
-        self.status = match self
-            .quick_layout
-            .save_to(&quick_model::tile_layout_path(&data_dir()))
-        {
-            Ok(()) => done,
-            Err(e) => format!("Could not save Quick Settings layout: {e}"),
+        // Mirror into the shared surface and persist through it
+        // (atomic 0600); GUI edit gestures mutate the mirror.
+        self.quick.layout = self.quick_layout.clone();
+        let leg = self.quick.persist_layout();
+        self.status = if leg.ok {
+            done
+        } else {
+            format!("Could not save Quick Settings layout: {}", leg.detail)
         };
         // Focus must never point past the edited tile list.
         let n = self.quick_layout.visible().len();
@@ -940,14 +1410,34 @@ impl Shell {
     /// keyboard, wheel, steppers all land here): model clamp
     /// (brightness floor), real backend suffix, persisted.
     fn apply_quick_slider(&mut self, kind: SliderKind, pct: u8) {
+        let journal_id = match kind {
+            SliderKind::Volume => "sound.volume",
+            SliderKind::Brightness => "display.brightness",
+        };
+        let journal_old = self.setting_value(journal_id);
         let pct = kind.clamp_pct(pct as i32);
         let effect = quick_model::apply_slider(kind, &mut self.settings, pct);
         let mut status = format!("{} {}%", kind.label(), kind.pct(&self.settings));
         if let Some(effect) = effect {
             status.push_str(&self.volume_brightness_suffix(effect));
         }
+        let mut saved = true;
         if let Err(e) = self.settings.save() {
+            saved = false;
             status = format!("Could not save settings: {e}");
+        }
+        if saved {
+            if let Some(old) = &journal_old {
+                let new = self.setting_value(journal_id);
+                if new.as_deref() != Some(old.as_str()) {
+                    self.journal_record(
+                        journal_id,
+                        Some(old),
+                        new.as_deref(),
+                        crabby_shell::settings_change_history::ChangeSource::User,
+                    );
+                }
+            }
         }
         self.status = status;
     }
@@ -998,8 +1488,18 @@ impl Shell {
             FooterAction::Lock => {
                 let (name, exec, notice) = suite::lock_preview_action();
                 self.launch(name, exec);
-                self.status = notice.into();
-                self.notify("Lock screen preview", notice, Urgency::Normal);
+                // Lock policy surface drives the preview notice:
+                // redaction per preview mode + policy warnings.
+                let (title, body) = self
+                    .lock
+                    .redact("Crabby Shell", "Lock screen preview", notice);
+                let warnings = self.lock.warnings();
+                self.status = if warnings.is_empty() {
+                    notice.into()
+                } else {
+                    format!("{notice} Policy warning: {}", warnings.join("; "))
+                };
+                self.notify(&title, &body, Urgency::Normal);
             }
             FooterAction::Power => {
                 self.category = Category::Power;
@@ -1064,6 +1564,28 @@ impl Shell {
                     last_opened_unix: e.modified,
                 }),
         );
+        // Shell-owned rows (shortcuts/layouts/session) are
+        // searchable too; activation deep-links to Settings.
+        settings_rows.extend(
+            shell_settings_rows(self)
+                .into_iter()
+                .filter(|r| !r.id.ends_with(".__header"))
+                .map(|r| (Category::Personalization, r)),
+        );
+        let search_cfg = settings::load_config_file();
+        let search_settings = settings_registry::search_settings(&search_cfg);
+        let mut pinned_ids: Vec<String> = self
+            .taskbar
+            .pins
+            .pins()
+            .iter()
+            .map(|p| p.app_id.clone())
+            .collect();
+        for pin in self.start.pins.pins() {
+            if !pinned_ids.contains(&pin.app_id) {
+                pinned_ids.push(pin.app_id.clone());
+            }
+        }
         SearchCorpus {
             installed_apps,
             settings_rows,
@@ -1074,6 +1596,9 @@ impl Shell {
                 let s = settings_registry::journal_status();
                 Some((s.can_undo, s.can_redo))
             },
+            private_mode: search_settings.history.private_mode_by_default
+                || !search_settings.history.record_queries,
+            pinned_ids,
         }
     }
     fn open_search(&mut self, query: &str) {
@@ -1167,25 +1692,21 @@ impl Shell {
     }
 
     /// Effective Do Not Disturb: manual toggle or an active
-    /// schedule rule (system_tray_model::DndSchedule).
+    /// schedule rule. Single ledger: the TraySurface DND
+    /// schedule (same persisted dnd-schedule.txt).
     fn effective_dnd(&self) -> bool {
-        if self.settings.do_not_disturb {
-            return true;
-        }
-        let now = unix_now() + i64::from(tz_offset());
-        let days = now.div_euclid(86_400);
-        // 1970-01-01 was Thursday; weekday 0=Sunday.
-        let weekday = (days + 4).rem_euclid(7) as u8;
-        let minute = (now.rem_euclid(86_400) / 60) as u16;
-        self.dnd_schedule.is_active(weekday, minute)
+        self.tray
+            .dnd_active(unix_now(), tz_offset(), self.settings.do_not_disturb)
     }
 
     fn persist_start(&self) {
         let _ = self
-            .start_pins
+            .start
+            .pins
             .save_to(&crabby_shell::start_menu_model::start_pins_path(&data_dir()));
         let _ = self
-            .start_recommended
+            .start
+            .recommended
             .save_to(&data_dir().join("start-recommended.txt"));
         let _ = self
             .jump_lists
@@ -1345,36 +1866,21 @@ impl Shell {
                 self.status = "Window switch cancelled".into();
             }
             SwitcherIntent::Commit(id) => {
-                let title = self
-                    .workspaces
-                    .get(id)
-                    .map(|w| w.title.clone())
-                    .unwrap_or_default();
-                if self.workspaces.focus(id) {
-                    self.status =
-                        format!("Workspace {} - {}", self.workspaces.current() + 1, title);
-                } else {
-                    self.status = "That window is no longer there".into();
-                }
+                let out = self.workspaces.apply(WindowAction::Focus { id }, false);
+                self.status = out.message;
                 self.close_switcher();
             }
             SwitcherIntent::CloseWindow(id) => {
-                let title = self
-                    .workspaces
-                    .get(id)
-                    .map(|w| w.title.clone())
-                    .unwrap_or_default();
-                if self.workspaces.close_window(id) {
-                    self.status = format!("Closed {title}");
-                } else {
-                    self.status = "That window is no longer there".into();
-                }
+                // Model-only close, labelled Partial by the
+                // surface (no compositor channel yet).
+                let out = self.workspaces.apply(WindowAction::Close { id }, false);
+                self.status = out.message;
                 if self.alt_tab.as_ref().is_some_and(|s| s.tiles().is_empty()) {
                     self.close_switcher();
                 }
             }
             SwitcherIntent::MinimizeWindow(id) => {
-                self.workspaces.set_minimized(id, true);
+                let _ = self.workspaces.apply(WindowAction::Minimize { id }, false);
                 if let Some(session) = &mut self.alt_tab {
                     session.mark_minimized(id);
                 }
@@ -1401,12 +1907,23 @@ impl Shell {
     }
 
     fn persist_switcher_prefs(&mut self) {
-        if let Err(e) = self
-            .switcher_prefs
-            .save_to(&switcher::prefs_path(&data_dir()))
-        {
-            self.status = format!("Could not save switcher preferences: {e}");
+        // Through the shared surface (atomic 0600 store shared
+        // with CLI/agent); the strip mirror stays in sync.
+        self.switcher_surface.prefs = self.switcher_prefs;
+        let leg = self.switcher_surface.persist();
+        if !leg.ok {
+            self.status = format!("Could not save switcher preferences: {}", leg.detail);
         }
+    }
+    /// Window ids for one taskbar app (WM model), for the
+    /// close-window menu entries.
+    fn taskbar_window_ids(&self, exec: &str, name: &str) -> Vec<u64> {
+        self.workspaces
+            .windows()
+            .iter()
+            .filter(|w| w.app == exec || w.app == name)
+            .map(|w| w.id)
+            .collect()
     }
 
     /// Apply a named Settings profile through the batch
@@ -1533,7 +2050,47 @@ impl Shell {
                 }
             }
             SearchIntent::OpenSetting { link } => {
-                if self.open_settings_link(&link) {
+                if link.contains("shell.layouts.open") {
+                    self.view = View::Control;
+                    self.category = Category::Personalization;
+                    self.settings_query = "layouts".into();
+                    self.settings_scroll = 0;
+                } else if link.contains("shell.session.open") {
+                    self.view = View::Control;
+                    self.category = Category::Personalization;
+                    self.settings_query = "session".into();
+                    self.settings_scroll = 0;
+                } else if let Some(term) = [
+                    "quick",
+                    "switcher",
+                    "idle",
+                    "audit",
+                    "family",
+                    "policy",
+                    "search-privacy",
+                    "plans",
+                    "sound-mic",
+                    "power-battery",
+                    "focus",
+                    "devices",
+                    "update-recovery",
+                    "apps-defaults",
+                    "display-graphics",
+                    "accounts-signin",
+                    "personalization-theme",
+                    "network-internet",
+                    "time-language",
+                    "privacy-security",
+                ]
+                .iter()
+                .find(|term| link.contains(&format!("shell.{term}.open")))
+                {
+                    self.view = View::Control;
+                    self.category = Category::Personalization;
+                    self.settings_query = (*term).into();
+                    self.settings_scroll = 0;
+                    self.refresh_surface_caches();
+                } else if self.open_settings_link(&link) {
                     self.view = View::Control;
                 } else {
                     self.view = View::Control;
@@ -1547,18 +2104,29 @@ impl Shell {
                     self.view = View::Desktop;
                 }
                 ShellAction::WorkspacePrev => {
-                    self.workspaces.switch_relative(-1);
+                    let target = (self.workspaces.current() + self.workspaces.count() - 1)
+                        % self.workspaces.count();
+                    let _ = self
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
                     self.view = View::Desktop;
                 }
                 ShellAction::WorkspaceNext => {
-                    self.workspaces.switch_relative(1);
+                    let target = (self.workspaces.current() + 1) % self.workspaces.count();
+                    let _ = self
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
                     self.view = View::Desktop;
                 }
                 ShellAction::Workspace(n) => {
-                    self.workspaces
-                        .switch_workspace((n.saturating_sub(1)) as usize);
+                    let _ = self.workspaces.apply(
+                        WindowAction::SwitchWorkspace {
+                            workspace: (n.saturating_sub(1)) as usize,
+                        },
+                        false,
+                    );
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
                     self.view = View::Desktop;
                 }
@@ -1596,6 +2164,13 @@ impl Shell {
                 // the overlay, so rebuild corpus + state.
                 self.open_search(&query);
             }
+        }
+    }
+    fn refresh_agenda(&mut self) {
+        let day = (self.cal_year, self.cal_month, self.cal_day);
+        if self.agenda_cache_day != day {
+            self.agenda_cache = calendar_agenda_events(self);
+            self.agenda_cache_day = day;
         }
     }
     fn refresh_sys(&mut self) {
@@ -1669,6 +2244,16 @@ impl Shell {
         }
         // Folders prefer CrabbyFiles; files go to the OS opener so
         // the user's default app wins. Honest status on failure.
+        {
+            let known = self.known_app_ids();
+            let _ = self.taskbar.apply(
+                TaskbarPinAction::RecordRecent {
+                    app_id: "crabbyfiles".into(),
+                    item: entry.path.display().to_string(),
+                },
+                &known,
+            );
+        }
         let spawned = if entry.is_dir() {
             let files = resolve_launch_program("crabbyfiles", exe_dir().as_deref());
             Command::new(&files)
@@ -1698,31 +2283,68 @@ impl Shell {
         }
     }
     fn pin_app(&mut self, name: &str, exec: &str) {
-        if self.config.pinned.iter().any(|(_, e)| e == exec) {
+        if self.taskbar.is_pinned(exec) {
             self.status = format!("{name} is already pinned");
             return;
         }
-        if self.config.pinned.len() >= 10 {
-            self.status = "Taskbar is full (10 pins)".into();
-            return;
-        }
-        self.config
-            .pinned
-            .push((name.to_string(), exec.to_string()));
+        let known = self.known_app_ids();
+        let out = self.taskbar.apply(
+            TaskbarPinAction::Pin {
+                app_id: exec.to_string(),
+                label: name.to_string(),
+            },
+            &known,
+        );
+        self.sync_taskbar_pins();
+        self.status = out.message;
+    }
+    fn unpin_app(&mut self, exec: &str) {
+        let known = self.known_app_ids();
+        let out = self.taskbar.apply(
+            TaskbarPinAction::Unpin {
+                app_id: exec.to_string(),
+            },
+            &known,
+        );
+        self.sync_taskbar_pins();
+        self.status = out.message;
+    }
+    fn sync_taskbar_pins(&mut self) {
+        self.config.pinned = self.taskbar.config_pins();
         self.save_config();
-        self.status = format!("Pinned {name} to taskbar");
     }
     fn save_config(&self) {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, self.config.to_text());
+        // Atomic replace, 0600 (was a plain truncating write).
+        let _ = crabby_shell::shell_surfaces::write_atomic(&config_path(), &self.config.to_text());
     }
     fn open_context_menu(&mut self, target: CtxTarget, x: f32, y: f32, w: f32, h: f32) {
         let items = match &target {
             CtxTarget::EmptyDesktop => {
-                desktop::empty_desktop_menu(self.desktop_sort, self.widgets_on)
+                let lang = Lang::from_id(&self.settings.language);
+                let mut items = desktop::empty_desktop_menu(self.desktop_sort, self.widgets_on);
+                items.push(MenuItem::separator());
+                items.push(
+                    MenuItem::new(
+                        "desktop_auto_arrange",
+                        settings_bundle::chrome(Chrome::AutoArrange, lang),
+                    )
+                    .checked(self.desktop_layout.mode == ArrangeMode::AutoArrange),
+                );
+                items.push(
+                    MenuItem::new(
+                        "desktop_snap",
+                        settings_bundle::chrome(Chrome::SnapToGrid, lang),
+                    )
+                    .checked(self.desktop_layout.mode == ArrangeMode::SnapToGrid),
+                );
+                items.push(
+                    MenuItem::new(
+                        "desktop_show_icons",
+                        settings_bundle::chrome(Chrome::DesktopIcons, lang),
+                    )
+                    .checked(self.desktop_layout.show_icons),
+                );
+                items
             }
             CtxTarget::Suite(i) => {
                 let (name, id) = DESKTOP_ICONS[*i];
@@ -1734,15 +2356,139 @@ impl Shell {
                 Some(entry) => desktop::entry_menu(entry),
                 None => return,
             },
-            CtxTarget::Pinned(i) => match self.config.pinned.get(*i) {
-                Some((name, _)) => {
-                    let running = self.launched.iter().any(|n| n == name);
-                    desktop::pinned_menu(name, running)
+            CtxTarget::Pinned(i) => match self.config.pinned.get(*i).cloned() {
+                Some((name, exec)) => {
+                    let running = self.launched.iter().any(|n| n == &name);
+                    let mut items = vec![MenuItem::new("open", format!("Open {name}"))];
+                    let mut recent_idx = 0usize;
+                    let window_ids = self.taskbar_window_ids(&exec, &name);
+                    for entry in self.taskbar.menu_entries_with_windows(&exec, &window_ids) {
+                        use crabby_shell::taskbar_pins::MenuEntry as PinEntry;
+                        match entry {
+                            PinEntry::JumpRecent(item) => {
+                                let label = std::path::Path::new(&item)
+                                    .file_name()
+                                    .map(|f| f.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| item.clone());
+                                // MenuItem ids are &'static str;
+                                // index into a static table
+                                // (dispatch resolves the item
+                                // from the surface by index,
+                                // never trusting an id as a path).
+                                const JUMP_IDS: [&str; 8] = [
+                                    "jump_recent_0",
+                                    "jump_recent_1",
+                                    "jump_recent_2",
+                                    "jump_recent_3",
+                                    "jump_recent_4",
+                                    "jump_recent_5",
+                                    "jump_recent_6",
+                                    "jump_recent_7",
+                                ];
+                                if let Some(id) = JUMP_IDS.get(recent_idx) {
+                                    items.push(MenuItem::new(id, label));
+                                }
+                                recent_idx += 1;
+                            }
+                            PinEntry::JumpTask(task) => {
+                                items.push(MenuItem::new("open", task.label.clone()));
+                            }
+                            PinEntry::Separator => items.push(MenuItem::separator()),
+                            PinEntry::NewWindow => {}
+                            PinEntry::Pin => items.push(MenuItem::new("pin", "Pin to taskbar")),
+                            PinEntry::Unpin => {
+                                items.push(MenuItem::new("unpin", "Unpin from taskbar"))
+                            }
+                            PinEntry::ClearRecent => {
+                                items.push(MenuItem::new("clear_recent", "Clear recent items"))
+                            }
+                            PinEntry::CloseWindow(_) => {
+                                items.push(MenuItem::new("close_window", "Close window"))
+                            }
+                            PinEntry::CloseAllWindows(n) => items.push(MenuItem::new(
+                                "close_all_windows",
+                                format!("Close all {n} windows"),
+                            )),
+                        }
+                    }
+                    items.push(MenuItem::separator());
+                    items.push(MenuItem::new("pin_move_left", "Move left"));
+                    items.push(MenuItem::new("pin_move_right", "Move right"));
+                    items.push(MenuItem::new("tasks", "Task Manager").checked(running));
+                    items
                 }
                 None => return,
             },
             CtxTarget::Clock => desktop::clock_menu(),
             CtxTarget::Start => desktop::start_menu_items(),
+            CtxTarget::StartApp(exec) => {
+                let name = self
+                    .apps
+                    .iter()
+                    .find(|a| &a.exec == exec)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| exec.clone());
+                let pinned = self.start.is_pinned(exec);
+                let lang = Lang::from_id(&self.settings.language);
+                vec![
+                    MenuItem::new("open_start_app", format!("Open {name}")),
+                    MenuItem::new(
+                        if pinned { "start_unpin" } else { "start_pin" },
+                        settings_bundle::chrome(
+                            if pinned {
+                                Chrome::UnpinFromStart
+                            } else {
+                                Chrome::PinToStart
+                            },
+                            lang,
+                        ),
+                    ),
+                    MenuItem::new("start_group_next", "Group into folder with next pin"),
+                    MenuItem::new("pin", "Pin to taskbar"),
+                    MenuItem::separator(),
+                    MenuItem::new(
+                        "start_dismiss",
+                        settings_bundle::chrome(Chrome::Dismiss, lang),
+                    ),
+                    MenuItem::new(
+                        "start_block",
+                        settings_bundle::chrome(Chrome::NeverRecommend, lang),
+                    ),
+                ]
+            }
+            CtxTarget::StartFolder(_) => {
+                let lang = Lang::from_id(&self.settings.language);
+                vec![
+                    MenuItem::new("open_start_folder", "Open folder"),
+                    MenuItem::new(
+                        "start_rename_folder",
+                        settings_bundle::chrome(Chrome::RenameFolder, lang),
+                    ),
+                    MenuItem::new(
+                        "start_ungroup",
+                        settings_bundle::chrome(Chrome::Ungroup, lang),
+                    ),
+                ]
+            }
+            CtxTarget::TrayIcon(id) => {
+                let lang = Lang::from_id(&self.settings.language);
+                let vis = self.tray.store.visibility(id);
+                vec![
+                    MenuItem::new("open_tray_icon", "Open"),
+                    MenuItem::separator(),
+                    MenuItem::new(
+                        "tray_show",
+                        settings_bundle::chrome(Chrome::ShowOnTaskbar, lang),
+                    )
+                    .checked(vis == TrayVisibility::Show),
+                    MenuItem::new(
+                        "tray_overflow",
+                        settings_bundle::chrome(Chrome::MoveToOverflow, lang),
+                    )
+                    .checked(vis == TrayVisibility::Overflow),
+                    MenuItem::new("tray_hide", "Hide").checked(vis == TrayVisibility::Hide),
+                ]
+            }
         };
         let d = crabby_suite_ui::current_density();
         let row_h = menu_row_h();
@@ -1779,17 +2525,590 @@ impl Shell {
             let id = self
                 .notifications
                 .push("Crabby Shell", title, body, urgency, now);
-            if suppressed {
+            let verdict = self
+                .notifications
+                .get(id)
+                .cloned()
+                .map(|n| {
+                    let reason = suppressed.then(|| {
+                        self.tray
+                            .dnd_reason(now, tz_offset(), self.settings.do_not_disturb)
+                    });
+                    self.notif_surface.toast_verdict(&n, now, reason)
+                })
+                .unwrap_or(ToastVerdict::Show);
+            if suppressed
+                || matches!(
+                    verdict,
+                    ToastVerdict::Coalesced
+                        | ToastVerdict::Queued
+                        | ToastVerdict::SuppressedDnd { .. }
+                )
+            {
                 if let Some(n) = self.notifications.items().iter().find(|n| n.id == id) {
                     let mut n = n.clone();
                     n.read = true;
                     self.notifications.upsert(n);
                 }
-            } else {
+            } else if verdict == ToastVerdict::Show {
                 self.toast = Some((id, Instant::now()));
             }
             self.persist_notifications();
         }
+    }
+    fn known_app_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut ids: std::collections::BTreeSet<String> =
+            self.apps.iter().map(|a| a.exec.clone()).collect();
+        for a in SUITE_APPS {
+            ids.insert(a.exec.to_string());
+        }
+        for (_, exec) in &self.config.pinned {
+            ids.insert(exec.clone());
+        }
+        for view in [
+            "@tasks",
+            "@control",
+            "@launcher",
+            "@search",
+            "@notifications",
+            "@clipboard",
+            "@calculator",
+            "@quick",
+            "@calendar",
+            "@approvals",
+        ] {
+            ids.insert(view.to_string());
+        }
+        ids
+    }
+    fn start_apply(&mut self, action: StartAction) {
+        let known = self.known_app_ids();
+        let out = self.start.apply(action, &known);
+        self.status = out.message;
+    }
+
+    fn selected_layout_name(&self) -> Option<String> {
+        self.layouts
+            .list()
+            .get(self.layout_sel)
+            .map(|l| l.name.clone())
+    }
+    /// Layout write through the shared surface; restore/capture
+    /// act on a clone of the WM model committed back through
+    /// WindowSurface so the shared window session persists.
+    fn layout_apply(&mut self, action: LayoutAction) {
+        let known = self.known_app_ids();
+        let needs_wm = matches!(
+            action,
+            LayoutAction::CaptureCurrent { .. } | LayoutAction::Restore { .. }
+        );
+        let out = if needs_wm {
+            let mut wm = self.workspaces.manager().wm().clone();
+            let out = self.layouts.apply(action, Some(&mut wm), &known);
+            if out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = self.workspaces.commit_wm(wm);
+                if !commit.is_applied() {
+                    self.status = format!("{}; window session: {}", out.message, commit.message);
+                    return;
+                }
+            }
+            out
+        } else {
+            self.layouts.apply(action, None, &known)
+        };
+        self.layout_sel = self
+            .layout_sel
+            .min(self.layouts.list().len().saturating_sub(1));
+        self.status = out.message;
+    }
+    fn session_apply_gui(&mut self, action: SessionAction) {
+        let known = self.known_app_ids();
+        let needs_wm = matches!(
+            action,
+            SessionAction::CaptureNow { .. } | SessionAction::RestorePlacements { .. }
+        );
+        let out = if needs_wm {
+            let mut wm = self.workspaces.manager().wm().clone();
+            let out = self.session.apply(action, Some(&mut wm), &known);
+            if out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = self.workspaces.commit_wm(wm);
+                if !commit.is_applied() {
+                    self.status = format!("{}; window session: {}", out.message, commit.message);
+                    return;
+                }
+            }
+            out
+        } else {
+            self.session.apply(action, None, &known)
+        };
+        self.status = out.message;
+    }
+    fn seed_surfaces_demo(&mut self) {
+        let known = self.known_app_ids();
+        let pinned: Vec<String> = self
+            .start
+            .pins
+            .pins()
+            .iter()
+            .map(|p| p.app_id.clone())
+            .collect();
+        if pinned.len() >= 4 {
+            if let crabby_shell::shell_surfaces::SurfaceStatus::Applied
+            | crabby_shell::shell_surfaces::SurfaceStatus::Partial = self
+                .start
+                .apply(
+                    StartAction::Group {
+                        dragged: pinned[3].clone(),
+                        target: pinned[2].clone(),
+                    },
+                    &known,
+                )
+                .status
+            {
+                if let Some(folder) = self.start.pins.folders().first().cloned() {
+                    let _ = self.start.apply(
+                        StartAction::RenameFolder {
+                            folder_id: folder.id,
+                            name: "Productivity".into(),
+                        },
+                        &known,
+                    );
+                }
+            }
+        }
+        for app in self
+            .apps
+            .iter()
+            .filter(|a| a.source == AppSource::Suite)
+            .skip(12)
+            .take(4)
+        {
+            let (id, label) = (app.exec.clone(), app.name.clone());
+            let _ = self.start.apply(
+                StartAction::RecordOpen {
+                    id,
+                    label,
+                    kind: RecentKind::App,
+                    now_unix: unix_now(),
+                },
+                &known,
+            );
+        }
+        let _ = self.tray.apply(TraySurfaceAction::SetVisibility {
+            id: "calculator".into(),
+            visibility: TrayVisibility::Overflow,
+        });
+        let _ = self.tray.apply(TraySurfaceAction::SetState {
+            id: "notifications".into(),
+            state: TrayState::NeedsAttention,
+            badge: self.notifications.unread() as u32,
+        });
+        if let Some((_, exec)) = self.config.pinned.first().cloned() {
+            let _ = self.progress.apply(ProgressAction::Report {
+                window_id: 42,
+                app_id: exec,
+                state: ProgressState::Normal,
+                fraction: 0.42,
+                caption: Some("Copying files".into()),
+                now_unix: unix_now(),
+            });
+        }
+        // Shell-next13 QA seed: settings journal entries (one
+        // restorable, one redacted), digest on with held items,
+        // and a taskbar jump recent, all through the shared
+        // surface entry points. Isolated data dirs only.
+        if self.settings_journal.is_empty() {
+            self.journal_record(
+                "display.brightness",
+                Some("70"),
+                Some("85"),
+                crabby_shell::settings_change_history::ChangeSource::User,
+            );
+            self.journal_record(
+                "account.password",
+                Some("demo-old"),
+                Some("demo-new"),
+                crabby_shell::settings_change_history::ChangeSource::User,
+            );
+            self.journal_record(
+                "sound.volume",
+                Some("40"),
+                Some("55"),
+                crabby_shell::settings_change_history::ChangeSource::User,
+            );
+        }
+        let _ = self.notif_surface.apply_digest(
+            DigestAction::SetEnabled { on: true },
+            unix_now(),
+            tz_offset(),
+        );
+        if self.notif_surface.digest_held.is_empty() {
+            self.notif_surface.digest_held = vec![1, 2];
+            let _ = self.notif_surface.persist_digest();
+        }
+        if let Some(pin) = self.taskbar.pins.pins().first().cloned() {
+            let known = self.known_app_ids();
+            let _ = self.taskbar.apply(
+                TaskbarPinAction::RecordRecent {
+                    app_id: pin.app_id,
+                    item: "/home/demo/Documents/Release notes.txt".into(),
+                },
+                &known,
+            );
+        }
+        // Shell-next14 QA seed: two layouts + a session
+        // snapshot through the shared surfaces (isolated data
+        // dirs only, like the rest of the demo seed).
+        if self.layouts.list().is_empty() {
+            use crabby_shell::workspace_layouts::{Placement, PlacementGeometry, RelativeGeo};
+            let known = self.known_app_ids();
+            let mk = |app: &str, x: u32, w: u32, ws: usize| {
+                Placement::new(
+                    app,
+                    ws,
+                    PlacementGeometry::Relative(RelativeGeo::new(x, 0, w, 1000)),
+                )
+            };
+            let _ = self.layouts.apply(
+                LayoutAction::Save {
+                    name: "Work".into(),
+                    description: "Editor and browser side by side".into(),
+                    placements: vec![
+                        mk("crabby-editor", 0, 500, 0),
+                        mk("crabby-browser", 500, 500, 0),
+                    ],
+                    now: unix_now(),
+                },
+                None,
+                &known,
+            );
+            let _ = self.layouts.apply(
+                LayoutAction::Save {
+                    name: "Focus".into(),
+                    description: "Single window, workspace 2".into(),
+                    placements: vec![mk("crabby-editor", 100, 800, 1)],
+                    now: unix_now(),
+                },
+                None,
+                &known,
+            );
+            let _ = self.layouts.apply(
+                LayoutAction::SetHotkey {
+                    name: "Work".into(),
+                    hotkey: Some("Ctrl+Alt+1".into()),
+                    now: unix_now(),
+                },
+                None,
+                &known,
+            );
+        }
+        if self.session.snapshot.is_none() {
+            let known = self.known_app_ids();
+            let mut wm = self.workspaces.manager().wm().clone();
+            if wm.windows.is_empty() {
+                // Demo windows so the snapshot/health/plan rows
+                // show real counts in screenshots.
+                let ws = wm.workspaces[0].id;
+                let mon = wm.monitors[0].id;
+                for (id, app, title) in [
+                    (9001u64, "crabby-editor", "Release notes"),
+                    (9002, "crabby-browser", "CrabbyFiles"),
+                    (9003, "crabby-terminal", "Terminal"),
+                ] {
+                    wm.upsert_external_window(crabby_wm::ExternalWindow {
+                        id,
+                        title: title.into(),
+                        app: app.into(),
+                        workspace: ws,
+                        monitor: mon,
+                        rect: Some(crabby_wm::model::Geo::new(40, 40, 900, 640)),
+                        sticky: false,
+                        urgent: false,
+                        minimized: false,
+                        maximized: false,
+                        fullscreen: false,
+                        always_on_top: false,
+                    });
+                }
+                wm.focus(9001);
+                let _ = self.workspaces.commit_wm(wm.clone());
+            }
+            let _ = self.session.apply(
+                SessionAction::CaptureNow {
+                    now: unix_now() - 600,
+                    clean_shutdown: true,
+                },
+                Some(&mut wm),
+                &known,
+            );
+        }
+        // Shell-next15 QA seed: quick tiles, switcher grouping,
+        // idle lock timeout, policy audit decisions, all
+        // through the shared surfaces (isolated dirs only).
+        {
+            let ctx = self.quick_context();
+            let mut settings = self.settings.clone();
+            let _ = self.quick.apply(
+                QuickAction::Show {
+                    kind: TileKind::GameMode,
+                },
+                &mut settings,
+                &ctx,
+                false,
+            );
+            let _ = self.quick.apply(
+                QuickAction::Show {
+                    kind: TileKind::HighContrast,
+                },
+                &mut settings,
+                &ctx,
+                false,
+            );
+            self.quick_layout = self.quick.layout.clone();
+            let _ = self.switcher_surface.apply(SwitcherAction::SetGrouping {
+                grouping: SwitcherGrouping::ByApp,
+            });
+            self.switcher_prefs = self.switcher_surface.prefs;
+            let _ = self
+                .idle
+                .apply(IdleAction2::SetLockIdle { secs: 900 }, &mut self.lock, true);
+            let roots = crabby_shell::settings_applet_backends::default_roots();
+            if self
+                .policy_audit
+                .entries()
+                .map(|e| e.is_empty())
+                .unwrap_or(false)
+            {
+                use crabby_shell::settings_applet_consumers::PolicyGate;
+                for (i, gate) in [
+                    PolicyGate::Allowed(None),
+                    PolicyGate::Denied,
+                    PolicyGate::Allowed(Some("on".into())),
+                    PolicyGate::Unconfigured,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let _ = crabby_shell::policy_audit::record_decision(
+                        &roots,
+                        unix_now() - 3600 + i as i64 * 60,
+                        "agent.access",
+                        gate,
+                        "session-services",
+                    );
+                }
+            }
+            // A window for the first pinned app so the taskbar
+            // close-window menu entry renders in QA shots.
+            if let Some((name, exec)) = self.config.pinned.first().cloned() {
+                let mut wm = self.workspaces.manager().wm().clone();
+                if !wm.windows.iter().any(|w| w.app == exec) {
+                    let ws = wm.workspaces[0].id;
+                    let mon = wm.monitors[0].id;
+                    wm.upsert_external_window(crabby_wm::ExternalWindow {
+                        id: 9004,
+                        title: name,
+                        app: exec,
+                        workspace: ws,
+                        monitor: mon,
+                        rect: Some(crabby_wm::model::Geo::new(60, 60, 900, 640)),
+                        sticky: false,
+                        urgent: false,
+                        minimized: false,
+                        maximized: false,
+                        fullscreen: false,
+                        always_on_top: false,
+                    });
+                    let _ = self.workspaces.commit_wm(wm);
+                }
+            }
+            self.refresh_surface_caches();
+        }
+        self.status = "Shell surfaces demo seeded".into();
+    }
+    /// Refresh the file-backed card lines (idle deadlines /
+    /// policy audit) so draw never reads stores per frame.
+    fn refresh_surface_caches(&mut self) {
+        let on_ac = self.snapshot.ac_online.unwrap_or(true);
+        self.idle_lines = self.idle.state_rows(
+            &self.lock.policy,
+            on_ac,
+            crabby_shell::idle_actuators::detect_session_kind_from_env(),
+            false,
+        );
+        self.audit_lines = self
+            .policy_audit
+            .state_rows(
+                self.audit_denied_only
+                    .then_some(crabby_shell::policy_audit::AuditVerdict::Denied),
+                None,
+                None,
+                12,
+            )
+            .unwrap_or_else(|e| vec![format!("audit log unreadable: {e}")]);
+        self.family.reload();
+        self.family_lines = self.family.state_rows();
+        self.policy.reload();
+        self.policy_lines = self.policy.state_rows();
+        self.search_prefs.reload();
+        self.search_lines = self.search_prefs.state_rows();
+        self.plans_lines = self.plans.preview(&PlanRequest::StoredSummary);
+        self.sound.reload();
+        self.sound_lines = self.sound.state_rows();
+        self.power.reload();
+        self.power_lines = self.power.state_rows();
+        self.focus.reload();
+        self.focus_lines = self.focus.state_rows();
+        self.devices.reload();
+        self.devices_lines = self.devices.state_rows();
+        self.update.reload();
+        self.update_lines = self.update.state_rows_at(unix_now());
+        self.apps_surface.reload();
+        self.apps_lines = self.apps_surface.state_rows();
+        self.display_surface.reload();
+        self.display_lines = self.display_surface.state_rows();
+        self.accounts.reload();
+        self.accounts_lines = self.accounts.state_rows();
+        self.personalization.reload();
+        self.personalization_lines = self.personalization.state_rows();
+        self.network_surface.reload();
+        self.network_lines = self.network_surface.state_rows();
+        self.time_language.reload();
+        self.time_language_lines = self.time_language.state_rows_at(unix_now());
+        self.privacy_surface.reload();
+        self.privacy_lines = self.privacy_surface.state_rows_at(unix_now());
+        self.gaming.reload();
+        self.gaming_lines = self.gaming.state_rows();
+        self.accessibility.reload();
+        self.accessibility_lines = self.accessibility.state_rows();
+        self.multitasking.reload();
+        self.multitasking_lines = self.multitasking.state_rows();
+        self.input_surface.reload();
+        self.input_lines = self.input_surface.state_rows();
+        self.fonts_text.reload();
+        self.fonts_text_lines = self.fonts_text.state_rows();
+        self.colour_surface.reload();
+        self.colour_lines = self.colour_surface.state_rows();
+        self.speech_typing.reload();
+        self.speech_lines = self.speech_typing.state_rows();
+        self.remote_casting.reload();
+        self.remote_lines = self.remote_casting.state_rows();
+        self.storage_maintenance.reload();
+        self.storage_lines = self.storage_maintenance.state_rows();
+        self.advanced_system.reload();
+        self.advanced_lines = self.advanced_system.state_rows();
+        self.widgets_board.reload();
+        self.widgets_lines = self.widgets_board.state_rows();
+        self.clipboard_panel.reload();
+        self.clipboard_lines = self.clipboard_panel.state_rows();
+        self.emoji_picker.reload();
+        self.emoji_lines = self.emoji_picker.state_rows();
+        self.snip_tool.reload();
+        self.snip_lines = self.snip_tool.state_rows();
+        self.taskview_overview.reload();
+        self.taskview_lines = self.taskview_overview.state_rows();
+        self.quickedit_tiles.reload();
+        self.quickedit_lines = self.quickedit_tiles.state_rows();
+        self.share_sheet.reload();
+        self.share_lines = self.share_sheet.state_rows();
+        self.lock_greeter.reload();
+        self.greeter_lines = self.lock_greeter.state_rows();
+        self.print_queue_depth.reload();
+        self.printqueue_lines = self.print_queue_depth.state_rows();
+        self.flyout_depth.reload();
+        self.flyout_lines = self.flyout_depth.state_rows();
+        self.desktop_menu_depth.reload();
+        self.desktopmenu_lines = self.desktop_menu_depth.state_rows();
+        self.oobe_depth.reload();
+        self.oobe_lines = self.oobe_depth.state_rows();
+        self.start_recommendations_depth.reload();
+        self.startrecs_lines = self.start_recommendations_depth.state_rows();
+        self.tray_overflow_depth.reload();
+        self.trayoverflow_lines = self.tray_overflow_depth.state_rows();
+        self.notification_grouping_depth.reload();
+        self.notifgroups_lines = self.notification_grouping_depth.state_rows();
+        self.search_provider_depth.reload();
+        self.searchproviders_lines = self.search_provider_depth.state_rows();
+        self.session_power_depth.reload();
+        self.sessionpower_lines = self.session_power_depth.state_rows();
+        self.window_rules_depth.reload();
+        self.windowrules_lines = self.window_rules_depth.state_rows();
+        self.input_method_depth.reload();
+        self.inputmethod_lines = self.input_method_depth.state_rows();
+        self.shell_layout_backup.reload();
+        self.layoutbackup_lines = self.shell_layout_backup.state_rows();
+        self.kiosk_assigned_access.reload();
+        self.kiosk_lines = self.kiosk_assigned_access.state_rows();
+        self.shell_diagnostics_depth.reload();
+        self.shelldiag_lines = self.shell_diagnostics_depth.state_rows();
+        self.accessibility_shortcuts_depth.reload();
+        self.a11yshortcuts_lines = self.accessibility_shortcuts_depth.state_rows();
+        self.shell_extension_host.reload();
+        self.extensions_lines = self.shell_extension_host.state_rows();
+        self.host_leg_executor.reload();
+        self.hostlegs_lines = self.host_leg_executor.state_rows();
+        self.shell_state_repair.reload();
+        self.staterepair_lines = self.shell_state_repair.state_rows();
+        self.shell_consistency_audit.reload();
+        self.consistency_lines = self.shell_consistency_audit.state_rows();
+        self.shell_perf_budget.reload();
+        self.perfbudget_lines = self.shell_perf_budget.state_rows();
+        self.guest_session_depth.reload();
+        self.guestsession_lines = self.guest_session_depth.state_rows();
+    }
+    /// Poll the cross-process seams on the existing tick:
+    /// progress reports, snooze wake-ups, tray attention badge.
+    fn poll_surfaces(&mut self) -> bool {
+        if self.last_surface_poll.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        self.last_surface_poll = Instant::now();
+        let now = unix_now();
+        let before = self.progress.all_apps();
+        self.progress.reload(now);
+        let mut dirty = before != self.progress.all_apps();
+        // Layouts/session may have been written by agent/CLI.
+        self.layouts.reload();
+        self.session.reload();
+        self.quick.reload();
+        self.quick_layout = self.quick.layout.clone();
+        self.switcher_surface.reload();
+        self.switcher_prefs = self.switcher_surface.prefs;
+        self.lock.reload();
+        self.refresh_surface_caches();
+        // Journal may have been written by agent/CLI.
+        self.settings_journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
+            &crabby_shell::settings_change_history::journal_path(&data_dir()),
+        );
+        if let Some(summary) =
+            self.notif_surface
+                .take_digest_due(self.notifications.items(), now, tz_offset())
+        {
+            self.status = summary.clone();
+            let id = self.notifications.push(
+                "Crabby Shell",
+                "Notification digest",
+                &summary,
+                Urgency::Normal,
+                now,
+            );
+            self.toast = Some((id, Instant::now()));
+            dirty = true;
+        }
+        let due = self.notif_surface.take_due(now);
+        for id in due {
+            if let Some(n) = self.notifications.get(id).cloned() {
+                let mut n = n;
+                n.read = false;
+                self.notifications.upsert(n);
+                self.toast = Some((id, Instant::now()));
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.persist_notifications();
+        }
+        dirty
     }
     fn launch_app(&mut self, app: &LauncherApp) {
         let (name, exec, fallback) = (app.name.clone(), app.exec.clone(), app.fallback);
@@ -1801,12 +3120,8 @@ impl Shell {
     }
     fn launch_inner(&mut self, name: &str, exec: &str, fallback: Option<&str>) {
         if !exec.starts_with('@') {
-            self.start_recommended.record_open(
-                exec,
-                name,
-                crabby_shell::start_menu_model::RecentKind::App,
-                unix_now(),
-            );
+            // Recommended frecency is recorded once, through the
+            // Start surface apply below; jump recents persist here.
             self.jump_lists.record_recent(exec, name);
             self.persist_start();
         }
@@ -1814,6 +3129,20 @@ impl Shell {
             let _ = self
                 .launch_history
                 .save_to(&launch_history_path(&data_dir()));
+        }
+        if !exec.starts_with('@') {
+            // Recommended frecency through the shared Start entry
+            // point (dismiss/block state lives in the same store).
+            let known = self.known_app_ids();
+            let _ = self.start.apply(
+                StartAction::RecordOpen {
+                    id: exec.to_string(),
+                    label: name.to_string(),
+                    kind: RecentKind::App,
+                    now_unix: unix_now(),
+                },
+                &known,
+            );
         }
         match exec {
             "@tasks" => {
@@ -1864,7 +3193,7 @@ impl Shell {
                         let wid = self.next_window_id;
                         self.next_window_id += 1;
                         let ws = self.workspaces.current();
-                        self.workspaces.add_window(wid, name, &argv[0], Some(ws));
+                        track_window(&mut self.workspaces, wid, name, &argv[0], Some(ws));
                         self.status = format!("Launched {name}");
                         self.notify(&format!("Launched {name}"), "", Urgency::Low);
                         self.view = View::Desktop;
@@ -2161,6 +3490,128 @@ impl Shell {
             }
         }
     }
+    /// Current descriptor value for journaling (None when the
+    /// id is unknown or not a value row). Read through the same
+    /// facade the agent uses, so old/new strings round-trip
+    /// through the validated set path on undo.
+    fn setting_value(&self, id: &str) -> Option<String> {
+        let api = AgentApi::new(
+            self.settings.clone(),
+            self.snapshot.clone(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        api.get(id).ok().filter(|d| d.writable).map(|d| d.value)
+    }
+    fn journal_record(
+        &mut self,
+        id: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        source: crabby_shell::settings_change_history::ChangeSource,
+    ) {
+        if self
+            .settings_journal
+            .record(id, old, new, source, unix_now())
+            .is_ok()
+        {
+            let _ = self.settings_journal.save_to(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            );
+        }
+    }
+    fn journal_marker(
+        &mut self,
+        id: &str,
+        source: crabby_shell::settings_change_history::ChangeSource,
+    ) {
+        if self
+            .settings_journal
+            .record_marker(id, source, unix_now())
+            .is_ok()
+        {
+            let _ = self.settings_journal.save_to(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            );
+        }
+    }
+    /// GUI Undo/Redo buttons (and Ctrl+Z/Ctrl+Y) for the
+    /// settings journal: the shared journal step re-validates
+    /// through the user's own set path (no agent-access gate),
+    /// redacted/bulk entries are skipped and counted, and a
+    /// refusal restores the cursor exactly.
+    fn journal_step(&mut self, undo: bool) {
+        use crabby_shell::settings_change_history::{apply_journal_step, JournalStep};
+        // Another writer (agent/CLI) may have journaled since
+        // the shell started; never step over a stale cursor.
+        self.settings_journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
+            &crabby_shell::settings_change_history::journal_path(&data_dir()),
+        );
+        let mut api = AgentApi::new(
+            self.settings.clone(),
+            self.snapshot.clone(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        let mut effect = Effect::None;
+        let mut journal = std::mem::take(&mut self.settings_journal);
+        let result = apply_journal_step(&mut journal, undo, |id, value| {
+            api.set_as_user(id, value).map(|(e, status)| {
+                effect = e;
+                status
+            })
+        });
+        self.settings_journal = journal;
+        let verb = if undo { "Undo" } else { "Redo" };
+        match result {
+            Ok(JournalStep::Applied {
+                id,
+                status,
+                skipped_redacted,
+                ..
+            }) => {
+                self.settings = api.settings;
+                self.theme = theme_for(&self.settings.theme);
+                self.settings.publish_density();
+                if effect == Effect::DoNotDisturb {
+                    self.service_send(ServiceCommand::SetDoNotDisturb(
+                        self.settings.do_not_disturb,
+                    ));
+                }
+                self.snapshot = settings::snapshot();
+                let saved = self.settings.save();
+                let _ = self.settings_journal.save_to(
+                    &crabby_shell::settings_change_history::journal_path(&data_dir()),
+                );
+                self.status = match saved {
+                    Ok(()) if skipped_redacted > 0 => format!(
+                        "{verb}: {status} ({id}; {skipped_redacted} hidden change(s) skipped)"
+                    ),
+                    Ok(()) => format!("{verb}: {status} ({id})"),
+                    Err(e) => format!("{verb} applied but could not save settings: {e}"),
+                };
+            }
+            Ok(JournalStep::Nothing { skipped_redacted }) => {
+                self.status = if skipped_redacted > 0 {
+                    format!(
+                        "Nothing to {}: {skipped_redacted} hidden change(s) cannot be restored",
+                        verb.to_ascii_lowercase()
+                    )
+                } else {
+                    format!("Nothing to {}", verb.to_ascii_lowercase())
+                };
+            }
+            Err(e) => {
+                self.status = format!("{verb} refused: {e}");
+            }
+        }
+    }
 
     fn settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
         if let Some(confirmation) =
@@ -2184,14 +3635,30 @@ impl Shell {
             return;
         };
         if let Some(row) = pending.ext_row {
-            self.status = match settings_registry::apply_write(
+            let journal_old = self.setting_value(&row.id);
+            let applied = settings_registry::apply_write(
                 &row,
                 pending.action,
                 pending.choice_value.as_deref(),
-            ) {
+            );
+            let applied_ok = applied.is_ok();
+            self.status = match applied {
                 Ok(s) => s,
                 Err(e) => format!("Could not store setting: {e}"),
             };
+            if applied_ok {
+                if let Some(old) = &journal_old {
+                    let new = self.setting_value(&row.id);
+                    if new.as_deref() != Some(old.as_str()) {
+                        self.journal_record(
+                            &row.id.clone(),
+                            Some(old),
+                            new.as_deref(),
+                            crabby_shell::settings_change_history::ChangeSource::User,
+                        );
+                    }
+                }
+            }
             if settings_registry::core_dispatch_target(&row.id).is_some() {
                 self.settings = Settings::load();
                 self.theme = theme_for(&self.settings.theme);
@@ -2213,6 +3680,11 @@ impl Shell {
             self.status = format!("Reset {n} {} setting(s) to defaults", cat.label());
             if let Err(e) = self.settings.save() {
                 self.status = format!("Could not save settings: {e}");
+            } else {
+                self.journal_marker(
+                    "settings.reset_category",
+                    crabby_shell::settings_change_history::ChangeSource::Reset,
+                );
             }
             return;
         }
@@ -2265,6 +3737,10 @@ impl Shell {
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| profile_id.to_string());
                 self.status = self.apply_profile(&name);
+                self.journal_marker(
+                    "settings.profile.apply",
+                    crabby_shell::settings_change_history::ChangeSource::ProfileApply,
+                );
                 return;
             }
             "shell.clear_launch_history" => {
@@ -2295,6 +3771,7 @@ impl Shell {
     /// interaction, honestly reporting whether a real backend took
     /// it or it is only stored.
     fn execute_settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
+        let journal_old = self.setting_value(id);
         let mut status: String;
         match (id, action) {
             ("storage.empty_trash", Action::Press) => {
@@ -2493,8 +3970,28 @@ impl Shell {
                 }
             }
         }
+        let mut saved = true;
         if let Err(e) = self.settings.save() {
+            saved = false;
             status = format!("Could not save settings: {e}");
+        }
+        if saved {
+            if id == "privacy.reset_all" {
+                self.journal_marker(
+                    "settings.reset_all",
+                    crabby_shell::settings_change_history::ChangeSource::Reset,
+                );
+            } else if let Some(old) = &journal_old {
+                let new = self.setting_value(id);
+                if new.as_deref() != Some(old.as_str()) {
+                    self.journal_record(
+                        id,
+                        Some(old),
+                        new.as_deref(),
+                        crabby_shell::settings_change_history::ChangeSource::User,
+                    );
+                }
+            }
         }
         self.status = status;
     }
@@ -2669,14 +4166,7 @@ fn show_desktop_rect(w: f32, h: f32, bh: f32) -> Rect {
 }
 /// Desktop icon column (left edge, familiar OS layout).
 /// (label, suite app id) — icon/tile/exec resolve via the registry.
-const DESKTOP_ICONS: &[(&str, &str)] = &[
-    ("Files", "crabbyfiles"),
-    ("Browser", "crabby-browser"),
-    ("Terminal", "crabby-terminal"),
-    ("Text Editor", "crabby-text-editor"),
-    ("Settings", "crabby-settings"),
-    ("Store", "crabby-store"),
-];
+const DESKTOP_ICONS: &[(&str, &str)] = DESKTOP_SUITE_ICONS;
 fn desktop_cell_scale() -> f32 {
     let d = crabby_suite_ui::current_density();
     (d.ui() * d.icon_scale_pct as f32 / 100.0).clamp(0.75, 1.35)
@@ -2708,17 +4198,49 @@ fn desktop_ids(shell: &Shell) -> Vec<String> {
     ids.extend(shell.desktop_entries.iter().map(|e| e.name.clone()));
     ids
 }
-fn desktop_cols(w: f32) -> u16 {
-    let s = desktop_cell_scale();
-    (((w - 14.0 * s) / (96.0 * s)).floor() as i32).clamp(1, 64) as u16
+/// Live entry metas in display order for the desktop surface.
+fn desktop_metas(shell: &Shell) -> Vec<IconMeta> {
+    shared_desktop_metas(
+        shell
+            .desktop_entries
+            .iter()
+            .map(|e| IconMeta {
+                name: e.name.clone(),
+                kind_rank: if e.is_dir() { 0 } else { 1 },
+                modified_unix: e.modified,
+                size_bytes: e.size,
+            })
+            .collect(),
+    )
 }
-/// Resolved display cells: saved positions win, unsaved icons
-/// fill column-major around them (core::DesktopLayout).
+
+/// Track a launched/seeded window through the shared
+/// WindowSurface apply path (no DerefMut bypass).
+fn track_window(
+    workspaces: &mut WindowSurface,
+    id: u64,
+    title: &str,
+    app: &str,
+    workspace: Option<usize>,
+) {
+    let _ = workspaces.apply(
+        WindowAction::AddWindow {
+            id,
+            title: title.to_string(),
+            app: app.to_string(),
+            workspace,
+        },
+        false,
+    );
+}
+fn desktop_cols(w: f32) -> u16 {
+    desktop_grid(w, 800.0, 0.0, desktop_cell_scale()).0
+}
+/// Resolved display cells through the shared desktop surface
+/// (auto-arrange repacks; snap/free keep saved positions).
 fn desktop_cells(shell: &Shell, w: f32, h: f32, bh: f32) -> Vec<Option<(u16, u16)>> {
-    let ids = desktop_ids(shell);
-    let refs: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
-    shell.desktop_layout.resolve_cells(
-        &refs,
+    shell.desktop_layout.resolve(
+        &desktop_metas(shell),
         desktop_cols(w),
         desktop_rows(h, bh).clamp(1, 64) as u16,
     )
@@ -2977,33 +4499,20 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 fn tz_offset() -> i64 {
-    // Cached: spawning `date` per frame made renders take seconds.
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(tz_offset_uncached)
-}
-fn tz_offset_uncached() -> i64 {
-    // Local offset via `date +%z` once per call is wasteful; cache in env
-    // is overkill — parse /etc/localtime is out of scope, use TZ offset
-    // from CRABBY_TZ_OFFSET_SECS or fall back to UTC and label honestly
-    // in control center. Distro session sets it from the system.
-    std::env::var("CRABBY_TZ_OFFSET_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| {
-            Command::new("date")
-                .arg("+%z")
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| {
-                    let s = s.trim();
-                    let sign = if s.starts_with('-') { -1 } else { 1 };
-                    let hh: i64 = s.get(1..3)?.parse().ok()?;
-                    let mm: i64 = s.get(3..5)?.parse().ok()?;
-                    Some(sign * (hh * 3600 + mm * 60))
-                })
-                .unwrap_or(0)
-        })
+    // Real local offset (env seam, then TZif /etc/localtime),
+    // cached per minute so DST transitions land without a
+    // process spawn per frame.
+    static CACHE: std::sync::Mutex<Option<(i64, i64)>> = std::sync::Mutex::new(None);
+    let now = unix_now();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, off)) = *cache {
+        if now - at < 60 {
+            return off;
+        }
+    }
+    let off = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+    *cache = Some((now, off));
+    off
 }
 fn now_clock(shell: &Shell) -> (String, String) {
     let (secs, off) = (unix_now(), tz_offset());
@@ -3506,6 +5015,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     draw_taskbar(shell, text, &mut p, w, h, &tok);
     draw_taskbar_overflow(shell, text, &mut p, w, h, &tok);
+    draw_tray_overflow(shell, text, &mut p, w, h, &tok);
     draw_taskbar_tooltip(shell, text, &mut p, w, h, &tok);
     draw_context_menu(shell, text, &mut p, &tok);
     draw_a11y_overlays(shell, text, &mut p, w, h);
@@ -3636,6 +5146,189 @@ fn draw_taskbar_overflow(
         );
         if shell.launched.iter().any(|n| n == name) {
             p.circle(Point::new(r.right() - 14.0, r.center().y), 3.5, tok.accent);
+        }
+    }
+}
+
+/// Draw a live SNI item's real decoded pixmap (attention /
+/// overlay composited) centred at `c` in a `size` box.
+/// Returns false when no usable pixmap arrived, so the
+/// caller draws the initial-tile fallback.
+fn draw_sni_icon(
+    p: &mut Painter,
+    item: &crabby_quicksettings::TrayItem,
+    c: Point,
+    size: f32,
+) -> bool {
+    let Some(icon) = item.display_icon() else {
+        return false;
+    };
+    let dim = icon.width.max(icon.height) as f32;
+    let tw = ((icon.width as f32 / dim) * size).round().max(1.0) as u32;
+    let th = ((icon.height as f32 / dim) * size).round().max(1.0) as u32;
+    let Some(small) = icon.scaled(tw, th) else {
+        return false;
+    };
+    let (x0, y0) = (c.x - tw as f32 / 2.0, c.y - th as f32 / 2.0);
+    for y in 0..th {
+        let mut x = 0;
+        while x < tw {
+            let i = ((y * tw + x) * 4) as usize;
+            let px = &small.rgba[i..i + 4];
+            if px[3] == 0 {
+                x += 1;
+                continue;
+            }
+            let mut run = 1;
+            while x + run < tw {
+                let j = ((y * tw + x + run) * 4) as usize;
+                if &small.rgba[j..j + 4] != px {
+                    break;
+                }
+                run += 1;
+            }
+            p.fill_rect(
+                Rect::new(x0 + x as f32, y0 + y as f32, run as f32, 1.0),
+                Color::rgb(px[0], px[1], px[2]).with_alpha(px[3]),
+            );
+            x += run;
+        }
+    }
+    true
+}
+
+fn draw_tray_glyph_for(p: &mut Painter, id: &str, c: Point, ink: Color, tok: &os::OsTokens) {
+    match id {
+        "notifications" => os::draw_tray_glyph(p, TrayGlyph::Bell, c, 11.0, ink),
+        "clipboard" => draw_suite_icon(p, SuiteIcon::Clipboard, c, 13.0, ink, tok.acrylic),
+        "calculator" => draw_suite_icon(p, SuiteIcon::Calculator, c, 13.0, ink, tok.acrylic),
+        "screenshot" => {
+            p.border(Rect::new(c.x - 12.0, c.y - 8.0, 24.0, 17.0), 4.0, 1.8, ink);
+            p.circle_border(c, 5.0, 1.8, ink);
+            p.rounded_rect(Rect::new(c.x - 5.0, c.y - 12.0, 10.0, 5.0), 2.0, ink);
+        }
+        _ => {
+            // Third-party tray icon: initial tile, never a
+            // fabricated brand glyph.
+            p.rounded_rect(
+                Rect::new(c.x - 11.0, c.y - 11.0, 22.0, 22.0),
+                6.0,
+                tok.surface2,
+            );
+            p.border(
+                Rect::new(c.x - 11.0, c.y - 11.0, 22.0, 22.0),
+                6.0,
+                1.0,
+                tok.stroke,
+            );
+            p.circle(c, 3.0, ink);
+        }
+    }
+}
+
+/// Tray overflow flyout: icons without a taskbar slot, each row
+/// opens the app; the right-hand chip cycles Show/Overflow/Hide
+/// through the tray surface. Header carries the DND state.
+fn draw_tray_overflow(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    tok: &os::OsTokens,
+) {
+    if !shell.tray_overflow_open {
+        return;
+    }
+    let bh = bar_h(shell);
+    let rows = tray_overflow_rows(shell);
+    let fly = tray_overflow_flyout(w, h, bh, rows.len());
+    p.shadow(
+        fly,
+        16.0,
+        Point::new(0.0, 6.0),
+        18.0,
+        Color::BLACK.with_alpha(90),
+    );
+    os::draw_acrylic(p, fly, 16.0, tok, true);
+    let lang = Lang::from_id(&shell.settings.language);
+    text.draw(
+        p,
+        settings_bundle::chrome(Chrome::TrayOverflow, lang),
+        fly.x() + 16.0,
+        fly.y() + 26.0,
+        14.5,
+        tok.text,
+    );
+    let dnd = shell
+        .tray
+        .dnd_reason(unix_now(), tz_offset(), shell.settings.do_not_disturb);
+    text.draw(
+        p,
+        &text.fit(&dnd, 11.5, fly.width() - 32.0),
+        fly.x() + 16.0,
+        fly.y() + 44.0,
+        11.5,
+        tok.muted,
+    );
+    if rows.is_empty() {
+        text.draw(
+            p,
+            "Every tray icon is on the taskbar.",
+            fly.x() + 16.0,
+            fly.y() + 76.0,
+            13.0,
+            tok.muted,
+        );
+    }
+    for (row, icon) in rows.iter().enumerate() {
+        let r = Rect::new(
+            fly.x() + 8.0,
+            fly.y() + 52.0 + row as f32 * 44.0,
+            fly.width() - 16.0,
+            40.0,
+        );
+        if r.contains(shell.hover) {
+            p.rounded_rect(r, 10.0, tok.hover);
+        }
+        draw_tray_glyph_for(
+            p,
+            &icon.id,
+            Point::new(r.x() + 22.0, r.center().y),
+            tok.text,
+            tok,
+        );
+        text.draw(
+            p,
+            &text.fit(&icon.label, 13.5, r.width() - 150.0),
+            r.x() + 44.0,
+            r.center().y + 4.5,
+            13.5,
+            tok.text,
+        );
+        let vis = shell.tray.store.visibility(&icon.id);
+        let chip_label = match vis {
+            TrayVisibility::Show => "Show",
+            TrayVisibility::Overflow => "Overflow",
+            TrayVisibility::Hide => "Hidden",
+        };
+        let chip = Rect::new(r.right() - 92.0, r.center().y - 13.0, 84.0, 26.0);
+        p.rounded_rect(chip, 13.0, tok.surface2.with_alpha(160));
+        p.border(chip, 13.0, 1.0, tok.stroke);
+        text.draw(
+            p,
+            chip_label,
+            chip.center().x - text.width(chip_label, 11.5) / 2.0,
+            chip.center().y + 4.0,
+            11.5,
+            tok.text,
+        );
+        if icon.state == TrayState::NeedsAttention {
+            p.circle(
+                Point::new(r.x() + 10.0, r.y() + 8.0),
+                3.5,
+                Color::rgb(0xdc, 0x26, 0x26),
+            );
         }
     }
 }
@@ -4198,6 +5891,72 @@ fn draw_context_menu(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTo
     }
 }
 
+/// Live status inputs for the tray cluster (settings + battery).
+fn status_inputs(shell: &Shell) -> StatusInputs {
+    StatusInputs {
+        // Real hardware first: no interface and no gateway is
+        // Absent, never a fabricated Wi-Fi state; otherwise the
+        // settings toggle plus a live gateway reads as on.
+        wifi: if shell.snapshot.interfaces.is_empty() && shell.snapshot.gateway.is_none() {
+            None
+        } else {
+            Some(shell.settings.wifi && shell.snapshot.gateway.is_some())
+        },
+        volume_pct: shell.settings.volume_pct,
+        muted: shell.settings.muted,
+        battery_pct: shell
+            .sys
+            .battery_pct
+            .or_else(|| shell.snapshot.battery.as_ref().map(|(_, pct, _)| *pct)),
+        charging: shell
+            .sys
+            .battery
+            .as_deref()
+            .map(|b| b.to_lowercase().contains("charg"))
+            .unwrap_or(false)
+            || shell
+                .snapshot
+                .battery
+                .as_ref()
+                .is_some_and(|(_, _, status)| status.eq_ignore_ascii_case("charging")),
+        bluetooth: Some(shell.settings.bluetooth_enabled),
+        dnd_active: shell.effective_dnd(),
+    }
+}
+
+/// Agenda events from the real Calendar store for the selected
+/// day window (occurrences expanded by the calendar model).
+/// Missing/corrupt store = honestly empty.
+fn calendar_agenda_events(shell: &Shell) -> Vec<crabby_shell::system_tray_model::AgendaEvent> {
+    let Ok(store) = crabby_calendar::load_store(&crabby_calendar::default_store_path()) else {
+        return Vec::new();
+    };
+    let tz = tz_offset();
+    // Selected day as wall time; expand a 3-day window around it.
+    let day_wall =
+        crabby_calendar::Date::new(shell.cal_year as i32, shell.cal_month, shell.cal_day)
+            .map(|d| d.to_days() * 86_400)
+            .unwrap_or(0);
+    let range_start = crabby_calendar::DateTime::from_epoch_seconds_utc(day_wall - 86_400);
+    let range_end = crabby_calendar::DateTime::from_epoch_seconds_utc(day_wall + 2 * 86_400);
+    store
+        .occurrences_between(range_start, range_end)
+        .into_iter()
+        .take(512)
+        .map(|o| crabby_shell::system_tray_model::AgendaEvent {
+            id: format!("{}:{}", o.event_id, o.start.epoch_seconds_as_utc()),
+            title: o.title,
+            start_unix: o.start.epoch_seconds_as_utc() - tz,
+            end_unix: o.end.epoch_seconds_as_utc() - tz,
+            all_day: o.all_day,
+            calendar: store
+                .calendar(&o.calendar_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| o.calendar_id.clone()),
+        })
+        .collect()
+}
+
 /// Taskbar hover tooltip (pinned apps, tray, workspaces, clock…).
 fn draw_taskbar_tooltip(
     shell: &Shell,
@@ -4228,31 +5987,34 @@ fn draw_taskbar_tooltip(
         label = Some(format!("{date} · Calendar"));
         anchor_x = clock_rect(w, h, bh).center().x;
     } else if status_rect(w, h, bh).contains(pt) {
-        label = Some(match &shell.sys.battery {
-            Some(b) => format!("Quick settings · {b}"),
-            None => "Quick settings".into(),
-        });
+        label = Some(format!(
+            "Quick settings · {}",
+            shell.tray.status_cluster(&status_inputs(shell)).summary()
+        ));
         anchor_x = status_rect(w, h, bh).center().x;
     } else {
-        for (i, name) in ["Notifications", "Clipboard", "Calculator", "Screenshot"]
-            .iter()
-            .enumerate()
-        {
+        let (tray_bar, _) = shell.tray.layout(4);
+        for (slot, icon) in tray_bar.iter().enumerate() {
+            let i = 4 - tray_bar.len() + slot;
             if tray_rect(i, w, h, bh).contains(pt) {
-                label = Some(name.to_string());
+                label = Some(if icon.tooltip.is_empty() {
+                    icon.label.clone()
+                } else {
+                    icon.tooltip.clone()
+                });
                 anchor_x = tray_rect(i, w, h, bh).center().x;
             }
         }
         let (visible_pins, overflow_pins, chevron) = taskbar_pin_layout(shell, w, h, bh);
         for (slot, i) in visible_pins.iter().enumerate() {
-            let (name, _) = &shell.config.pinned[*i];
+            let (name, exec) = &shell.config.pinned[*i];
             let r = pinned_rect(slot, h, bh);
             if r.contains(pt) {
                 let running = shell.launched.iter().any(|n| n == name);
-                label = Some(if running {
-                    format!("{name} · running")
-                } else {
-                    name.clone()
+                label = Some(match shell.progress.app_progress(exec) {
+                    Some(prog) => format!("{name} · {}", prog.tooltip()),
+                    None if running => format!("{name} · running"),
+                    None => name.clone(),
                 });
                 anchor_x = r.center().x;
             }
@@ -4405,41 +6167,53 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         if running || focused {
             os::draw_running_indicator(p, r, tok, focused);
         }
-        // Badge (notifications + Unity count) and progress bar.
-        let badge_count = shell.badges.count(exec).max(shell.badges.count(name));
+        // Badge: max of Unity/notification counts (BadgeStore,
+        // exec- or name-keyed) and the taskbar surface derivation
+        // from the notification center; one badge, never two.
+        let badge_count = shell.badges.count(exec).max(shell.badges.count(name)).max(
+            shell
+                .taskbar
+                .badges(shell.notifications.items())
+                .count(exec),
+        );
         if badge_count > 0 {
-            let badge = Rect::new(r.right() - 18.0, r.y() + 1.0, 17.0, 16.0);
-            p.rounded_rect(badge, 8.0, Color::rgb(0xdc, 0x26, 0x26));
-            let n = badge_count.min(99).to_string();
+            let label = crabby_shell::core::badge_label(badge_count);
+            let bw = (text.width(&label, 10.5) + 10.0).max(18.0);
+            let br = Rect::new(r.right() - bw - 1.0, r.y() + 1.0, bw, 16.0);
+            p.rounded_rect(br, 8.0, Color::rgb(0xd9, 0x2b, 0x2b));
             text.draw(
                 p,
-                &n,
-                badge.center().x - text.width(&n, 10.0) / 2.0,
-                badge.center().y + 3.5,
-                10.0,
+                &label,
+                br.center().x - text.width(&label, 10.5) / 2.0,
+                br.center().y + 3.5,
+                10.5,
                 Color::WHITE,
             );
         }
+        // Progress bar (single ProgressSurface ledger): exec-keyed
+        // first, name-keyed fallback; error fills the bar,
+        // indeterminate shows a centred slug.
         if let Some(prog) = shell
             .progress
             .app_progress(exec)
             .or_else(|| shell.progress.app_progress(name))
         {
-            use crabby_shell::taskbar_progress_model::ProgressState;
-            let bar = Rect::new(r.x() + 6.0, r.bottom() - 5.0, r.width() - 12.0, 3.0);
-            p.rounded_rect(bar, 1.5, tok.stroke);
+            let bar = Rect::new(r.x() + 5.0, r.bottom() - 5.0, r.width() - 10.0, 4.0);
+            p.rounded_rect(bar, 2.0, tok.stroke);
             let (frac, color) = match prog.state {
                 ProgressState::Error => (1.0, Color::rgb(0xdc, 0x26, 0x26)),
                 ProgressState::Paused => (prog.fraction, Color::rgb(0xd9, 0x77, 0x06)),
                 ProgressState::Indeterminate => (0.35, tok.accent),
                 _ => (prog.fraction, tok.accent),
             };
-            if frac > 0.0 {
-                p.rounded_rect(
-                    Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 3.0),
-                    1.5,
-                    color,
-                );
+            let fill_w = bar.width() * frac.clamp(0.0, 1.0);
+            let fill_x = if prog.state == ProgressState::Indeterminate {
+                bar.x() + (bar.width() - fill_w) / 2.0
+            } else {
+                bar.x()
+            };
+            if fill_w > 1.0 {
+                p.rounded_rect(Rect::new(fill_x, bar.y(), fill_w, 4.0), 2.0, color);
             }
         }
     }
@@ -4515,23 +6289,26 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             if r.contains(shell.hover) {
                 p.rounded_rect(r, 10.0, tok.hover);
             }
-            let initial = item
-                .title
-                .chars()
-                .next()
-                .unwrap_or('?')
-                .to_uppercase()
-                .to_string();
-            p.circle(r.center(), 13.0, tok.surface2);
-            p.circle_border(r.center(), 13.0, 1.0, tok.stroke);
-            text.draw(
-                p,
-                &initial,
-                r.center().x - text.width(&initial, 13.0) / 2.0,
-                r.center().y + 4.5,
-                13.0,
-                tok.text,
-            );
+            if !draw_sni_icon(p, item, r.center(), 26.0) {
+                // No usable IconPixmap: initial tile fallback.
+                let initial = item
+                    .title
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                p.circle(r.center(), 13.0, tok.surface2);
+                p.circle_border(r.center(), 13.0, 1.0, tok.stroke);
+                text.draw(
+                    p,
+                    &initial,
+                    r.center().x - text.width(&initial, 13.0) / 2.0,
+                    r.center().y + 4.5,
+                    13.0,
+                    tok.text,
+                );
+            }
             if item.status == crabby_quicksettings::TrayStatus::NeedsAttention {
                 p.circle(
                     Point::new(r.right() - 6.0, r.y() + 6.0),
@@ -4570,10 +6347,12 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
                 if row.contains(shell.hover) {
                     p.rounded_rect(row, 8.0, tok.hover);
                 }
+                let drew_icon =
+                    draw_sni_icon(p, item, Point::new(row.x() + 20.0, row.center().y), 22.0);
                 text.draw(
                     p,
-                    &text.fit(&item.title, 13.5, fw - 90.0),
-                    row.x() + 12.0,
+                    &text.fit(&item.title, 13.5, fw - 118.0),
+                    row.x() + if drew_icon { 40.0 } else { 12.0 },
                     row.center().y + 4.5,
                     13.5,
                     tok.text,
@@ -4589,12 +6368,20 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             }
         }
     }
-    // Tray icon buttons.
-    for i in 0..4 {
+    // Tray icon buttons: the tray surface decides which icons
+    // earn a taskbar slot (attention first, then Show prefs);
+    // the rest live in the overflow flyout behind the status
+    // pill chevron. Slots are right-aligned in the fixed tray
+    // area so geometry never shifts under the pointer.
+    let (tray_bar, _) = shell.tray.layout(4);
+    for (slot, icon) in tray_bar.iter().enumerate() {
+        let i = 4 - tray_bar.len() + slot;
         let r = tray_rect(i, w, h, bh);
         let on = matches!(
-            (i, shell.view),
-            (0, View::Notifications) | (1, View::Clipboard) | (2, View::Calculator)
+            (icon.id.as_str(), shell.view),
+            ("notifications", View::Notifications)
+                | ("clipboard", View::Clipboard)
+                | ("calculator", View::Calculator)
         );
         if on {
             p.rounded_rect(r, 10.0, tok.accent);
@@ -4602,23 +6389,17 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             p.rounded_rect(r, 10.0, tok.hover);
         }
         let ink = if on { Color::WHITE } else { tok.text };
-        match i {
-            0 => os::draw_tray_glyph(p, TrayGlyph::Bell, r.center(), 11.0, ink),
-            1 => draw_suite_icon(p, SuiteIcon::Clipboard, r.center(), 13.0, ink, tok.acrylic),
-            2 => draw_suite_icon(p, SuiteIcon::Calculator, r.center(), 13.0, ink, tok.acrylic),
-            _ => {
-                // Camera glyph for screenshot.
-                let c = r.center();
-                p.border(Rect::new(c.x - 12.0, c.y - 8.0, 24.0, 17.0), 4.0, 1.8, ink);
-                p.circle_border(c, 5.0, 1.8, ink);
-                p.rounded_rect(Rect::new(c.x - 5.0, c.y - 12.0, 10.0, 5.0), 2.0, ink);
-            }
-        }
-        if i == 0 && shell.notifications.unread() > 0 {
+        draw_tray_glyph_for(p, &icon.id, r.center(), ink, tok);
+        let badge_n = if icon.id == "notifications" {
+            shell.notifications.unread()
+        } else {
+            icon.badge as usize
+        };
+        if badge_n > 0 {
             let badge = Rect::new(r.right() - 17.0, r.y() + 1.0, 16.0, 16.0);
             p.rounded_rect(badge, 8.0, Color::rgb(0xdc, 0x26, 0x26));
             p.border(badge, 8.0, 1.0, Color::WHITE.with_alpha(120));
-            let n = shell.notifications.unread().min(99).to_string();
+            let n = badge_n.min(99).to_string();
             text.draw(
                 p,
                 &n,
@@ -4626,6 +6407,13 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
                 badge.center().y + 3.5,
                 10.0,
                 Color::WHITE,
+            );
+        }
+        if icon.state == TrayState::NeedsAttention {
+            p.circle(
+                Point::new(r.x() + 6.0, r.y() + 6.0),
+                3.5,
+                Color::rgb(0xdc, 0x26, 0x26),
             );
         }
     }
@@ -4643,90 +6431,69 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         8.0,
         tok.muted,
     );
-    // Real status: wifi only with a gateway/interface, volume
-    // muted state, battery only when hardware reports one,
-    // DND (manual or scheduled) replaces the chevron slot dot.
-    let cluster = {
-        use crabby_shell::system_tray_model::{
-            IndicatorKind, IndicatorState, StatusCluster, StatusIndicator,
-        };
-        let mut indicators = vec![
-            StatusIndicator {
-                kind: IndicatorKind::Network,
-                state: if shell.snapshot.gateway.is_some() {
-                    IndicatorState::Ok
-                } else if shell.snapshot.interfaces.is_empty() {
-                    IndicatorState::Absent
-                } else {
-                    IndicatorState::Notice
-                },
-                label: shell
-                    .snapshot
-                    .gateway
-                    .clone()
-                    .unwrap_or_else(|| "no gateway".into()),
-            },
-            StatusIndicator {
-                kind: IndicatorKind::Volume,
-                state: if shell.settings.muted {
-                    IndicatorState::Notice
-                } else {
-                    IndicatorState::Ok
-                },
-                label: format!("{}%", shell.settings.volume_pct),
-            },
-        ];
-        if let Some((_, pct, status)) = &shell.snapshot.battery {
-            indicators.push(crabby_shell::system_tray_model::StatusCluster::battery(
-                Some(*pct),
-                status.eq_ignore_ascii_case("charging"),
-            ));
-        }
-        StatusCluster { indicators }
-    };
-    let ink_for = |kind: crabby_shell::system_tray_model::IndicatorKind| {
-        use crabby_shell::system_tray_model::IndicatorState;
-        match cluster
+    if shell.tray.attention_count() > 0 {
+        p.circle(
+            Point::new(st.x() + 26.0, st.y() + 7.0),
+            4.0,
+            Color::rgb(0xdc, 0x26, 0x26),
+        );
+    }
+    if shell.effective_dnd() {
+        // Crescent: filled circle cut by an offset acrylic disc.
+        // (Single DND indicator; the tray schedule + manual
+        // toggle are one ledger via effective_dnd.)
+        let c = Point::new(st.x() + 16.0, st.bottom() - 8.0);
+        p.circle(c, 5.0, tok.muted);
+        p.circle(Point::new(c.x + 2.5, c.y - 1.5), 4.2, tok.acrylic);
+    }
+    // Status-indicator cluster from the tray model over live
+    // inputs (real gateway/interfaces, muted, battery): glyph
+    // ink reflects each indicator state; absent battery is
+    // faint and its glyph is only drawn when hardware reports.
+    {
+        use crabby_shell::system_tray_model::{IndicatorKind, IndicatorState};
+        let cluster = shell.tray.status_cluster(&status_inputs(shell));
+        let ink = |kind: IndicatorKind| match cluster
             .indicators
             .iter()
             .find(|i| i.kind == kind)
             .map(|i| i.state)
         {
-            Some(IndicatorState::Absent) | None => tok.faint,
-            Some(IndicatorState::Notice) => Color::rgb(0xd9, 0x77, 0x06),
             Some(IndicatorState::Problem) => Color::rgb(0xdc, 0x26, 0x26),
+            Some(IndicatorState::Notice) => Color::rgb(0xd9, 0x77, 0x06),
+            Some(IndicatorState::Absent) | None => tok.faint,
             _ => tok.text,
-        }
-    };
-    os::draw_tray_glyph(
-        p,
-        TrayGlyph::Wifi,
-        Point::new(st.x() + 42.0, st.center().y),
-        10.0,
-        ink_for(crabby_shell::system_tray_model::IndicatorKind::Network),
-    );
-    os::draw_tray_glyph(
-        p,
-        TrayGlyph::Volume,
-        Point::new(st.x() + 68.0, st.center().y),
-        10.0,
-        ink_for(crabby_shell::system_tray_model::IndicatorKind::Volume),
-    );
-    if shell.snapshot.battery.is_some() {
+        };
         os::draw_tray_glyph(
             p,
-            TrayGlyph::Battery,
-            Point::new(st.x() + 96.0, st.center().y),
+            TrayGlyph::Wifi,
+            Point::new(st.x() + 42.0, st.center().y),
             10.0,
-            ink_for(crabby_shell::system_tray_model::IndicatorKind::Battery),
+            ink(IndicatorKind::Network),
         );
-    }
-    if shell.effective_dnd() {
-        p.circle(
-            Point::new(st.right() - 8.0, st.y() + 8.0),
-            4.0,
-            Color::rgb(0x7c, 0x3a, 0xed),
+        os::draw_tray_glyph(
+            p,
+            TrayGlyph::Volume,
+            Point::new(st.x() + 68.0, st.center().y),
+            10.0,
+            ink(IndicatorKind::Volume),
         );
+        if shell.snapshot.battery.is_some() || shell.sys.battery_pct.is_some() {
+            os::draw_tray_glyph(
+                p,
+                TrayGlyph::Battery,
+                Point::new(st.x() + 96.0, st.center().y),
+                10.0,
+                ink(IndicatorKind::Battery),
+            );
+        }
+        if cluster.worst() == IndicatorState::Problem {
+            p.circle(
+                Point::new(st.right() - 6.0, st.y() + 7.0),
+                4.0,
+                Color::rgb(0xdc, 0x26, 0x26),
+            );
+        }
     }
     // Clock + date.
     if shell.config.show_clock && shell.settings.show_taskbar_clock {
@@ -5783,17 +7550,43 @@ fn handle_quick_key(shell: &mut Shell, key: Key, modifiers: platform::Modifiers)
 /// grouped by app with a header row per group. Returns
 /// (item index, card rect) plus (app, count, header rect).
 fn notif_panel_layout(
+    shell: &Shell,
     body: Rect,
     items: &[Notification],
 ) -> (Vec<(usize, Rect)>, Vec<(String, usize, Rect)>) {
+    // Grouping/snooze/search through the shared notification
+    // surface: critical groups first, snoozed hidden, history
+    // search + filter chips narrow the set before grouping.
+    let filtered: Vec<Notification> = if shell.notif_query.trim().is_empty()
+        && !shell.notif_filter.unread_only
+        && !shell.notif_filter.critical_only
+    {
+        items.to_vec()
+    } else {
+        shell
+            .notif_surface
+            .search(items, &shell.notif_query, shell.notif_filter, unix_now())
+            .into_iter()
+            .cloned()
+            .collect()
+    };
     let mut cards = Vec::new();
     let mut headers = Vec::new();
-    let mut y = body.y() + 48.0;
-    for (app, idxs) in group_notifications_by_app(items) {
+    let mut y = body.y() + 148.0;
+    for group in shell.notif_surface.groups(&filtered, unix_now()) {
         if y + 30.0 > body.bottom() - 36.0 {
             break;
         }
-        headers.push((app, idxs.len(), Rect::new(body.x(), y, body.width(), 26.0)));
+        let idxs: Vec<usize> = group
+            .items
+            .iter()
+            .filter_map(|n| items.iter().position(|m| m.id == n.id))
+            .collect();
+        headers.push((
+            format!("{} · {}", group.app, group.summary()),
+            idxs.len(),
+            Rect::new(body.x(), y, body.width(), 26.0),
+        ));
         y += 30.0;
         for i in idxs {
             if y + 92.0 > body.bottom() - 36.0 {
@@ -5824,6 +7617,31 @@ fn notif_card_action_rects(card: Rect, labels: &[&str]) -> Vec<Rect> {
 fn notif_dismiss_rect(card: Rect) -> Rect {
     Rect::new(card.right() - 40.0, card.y() + 8.0, 28.0, 28.0)
 }
+/// Snooze (remind in 1 hour) button left of the dismiss X.
+fn notif_snooze_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 124.0, card.y() + 8.0, 76.0, 28.0)
+}
+fn notif_search_rect(body: Rect) -> Rect {
+    Rect::new(body.x(), body.y() + 40.0, body.width() - 260.0, 38.0)
+}
+fn digest_bar_rect(body: Rect) -> Rect {
+    Rect::new(body.x(), body.y() + 88.0, body.width(), 46.0)
+}
+fn digest_button_rects(body: Rect) -> (Rect, Rect) {
+    let bar = digest_bar_rect(body);
+    (
+        Rect::new(bar.right() - 252.0, bar.y() + 7.0, 118.0, 32.0),
+        Rect::new(bar.right() - 126.0, bar.y() + 7.0, 118.0, 32.0),
+    )
+}
+fn notif_chip_rects(body: Rect) -> [Rect; 3] {
+    let x = body.right() - 244.0;
+    [
+        Rect::new(x, body.y() + 40.0, 72.0, 38.0),
+        Rect::new(x + 80.0, body.y() + 40.0, 80.0, 38.0),
+        Rect::new(x + 168.0, body.y() + 40.0, 76.0, 38.0),
+    ]
+}
 fn clip_row_rect(body: Rect, i: usize) -> Rect {
     Rect::new(
         body.x(),
@@ -5833,17 +7651,22 @@ fn clip_row_rect(body: Rect, i: usize) -> Rect {
     )
 }
 
-/// Start grid order: search ranking when querying; otherwise
+/// Panel launcher order: search ranking when querying (the
+/// Start surface ranking via launcher_visible_apps); otherwise
 /// Start-pinned apps first (pin order, folders flattened),
-/// then the category filter order. Pins persist via
-/// start_menu_model::StartPins.
+/// then the filtered catalogue. Single pin ledger: the Start
+/// surface. The Start menu itself draws the surface grid
+/// (folders/layout) in pinned mode.
 fn start_apps(shell: &Shell) -> Vec<LauncherApp> {
-    let base = launcher_apps(&shell.apps, shell.filter, &shell.query);
-    if !shell.query.trim().is_empty() || shell.start_pins.pins().is_empty() {
-        return base.into_iter().cloned().collect();
+    let base = launcher_visible_apps(shell);
+    if !shell.query.trim().is_empty()
+        || shell.start_all_sorted
+        || shell.start.pins.pins().is_empty()
+    {
+        return base;
     }
     let mut out: Vec<LauncherApp> = Vec::new();
-    for pin in shell.start_pins.pins() {
+    for pin in shell.start.pins.pins() {
         if let Some(app) = shell.apps.iter().find(|a| a.exec == pin.app_id) {
             if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
                 out.push(app.clone());
@@ -5852,59 +7675,76 @@ fn start_apps(shell: &Shell) -> Vec<LauncherApp> {
     }
     for app in base {
         if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
-            out.push(app.clone());
+            out.push(app);
         }
     }
     out
 }
 
-/// Toggle Start pin for the selected launcher app.
+/// Toggle Start pin for the selected launcher app (Ctrl+P).
+/// Selection resolves against what the Start menu shows:
+/// the pinned grid (folders refuse) or the visible catalogue.
+/// Writes go through the Start surface entry point, the same
+/// one the context menu pin/unpin uses.
 fn toggle_start_pin(shell: &mut Shell) {
-    let apps = start_apps(&shell);
-    let Some(app) = apps.get(shell.selected).or_else(|| apps.first()).cloned() else {
+    let app = if start_pinned_mode(shell) {
+        match shell.start.grid().get(shell.selected).cloned() {
+            Some(GridCell::App(pin)) => shell.apps.iter().find(|a| a.exec == pin.app_id).cloned(),
+            Some(GridCell::Folder(folder)) => {
+                shell.status = format!("{} is a folder; ungroup it to unpin apps", folder.name);
+                return;
+            }
+            None => None,
+        }
+    } else {
+        let apps = launcher_visible_apps(shell);
+        apps.get(shell.selected).or_else(|| apps.first()).cloned()
+    };
+    let Some(app) = app else {
         return;
     };
-    if shell.start_pins.is_pinned(&app.exec) {
-        let _ = shell.start_pins.unpin(&app.exec);
-        shell.status = format!("Unpinned {} from Start", app.name);
+    if shell.start.is_pinned(&app.exec) {
+        shell.start_apply(StartAction::Unpin { app_id: app.exec });
     } else {
-        match shell.start_pins.pin(&app.exec, &app.name) {
-            Ok(()) => shell.status = format!("Pinned {} to Start", app.name),
-            Err(e) => shell.status = e,
-        }
+        shell.start_apply(StartAction::Pin {
+            app_id: app.exec,
+            label: app.name,
+        });
     }
-    shell.persist_start();
 }
 
-/// Recommended apps for Start's right pane: recently launched
-/// first, then everyday suite picks, de-duplicated.
+/// Recommended apps for Start's right pane: the Start
+/// surface's frecency model first (dismissed/blocked/pinned
+/// excluded), then the persisted launch history and this
+/// session's launches under the same exclusions, then
+/// everyday suite picks, so the pane is never empty on
+/// first run and never shows an app the user told Start
+/// to stop recommending.
 fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
+    let limit = shell.start.layout().visible_recommended().max(4);
     let mut out: Vec<LauncherApp> = Vec::new();
     let push = |app: &LauncherApp, out: &mut Vec<LauncherApp>| {
-        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+        if !shell.start.is_pinned(&app.exec)
+            && !shell.start.recommended.is_blocked(&app.exec)
+            && !out.iter().any(|a: &LauncherApp| a.exec == app.exec)
+        {
             out.push(app.clone());
         }
     };
-    // Persisted frecency first (exec-keyed, survives restarts),
-    // then this session's launches, then the everyday picks.
+    // Start surface frecency (dismiss/block/pinned aware) first.
+    for item in shell.start.recommended_top(unix_now(), limit) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == item.id) {
+            push(app, &mut out);
+        }
+    }
+    // Persisted launch history, then this session's launches,
+    // under the same pinned/blocked exclusions.
     let pinned: Vec<&str> = shell
         .config
         .pinned
         .iter()
         .map(|(_, e)| e.as_str())
         .collect();
-    // start_menu_model Recommended (dismiss/block aware) first.
-    let exclude: std::collections::BTreeSet<String> = shell
-        .start_pins
-        .pins()
-        .iter()
-        .map(|p| p.app_id.clone())
-        .collect();
-    for item in shell.start_recommended.top(unix_now(), 6, &exclude) {
-        if let Some(app) = shell.apps.iter().find(|a| a.exec == item.id) {
-            push(app, &mut out);
-        }
-    }
     for record in shell.launch_history.ranked(unix_now(), 6, &pinned) {
         if let Some(app) = shell.apps.iter().find(|a| a.exec == record.exec) {
             push(app, &mut out);
@@ -5915,6 +7755,7 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
             push(app, &mut out);
         }
     }
+    // Everyday picks follow in the shared tail below.
     for id in [
         "crabbyfiles",
         "crabby-terminal",
@@ -5924,19 +7765,168 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
         "crabby-store",
         "crabby-browser",
     ] {
+        if out.len() >= limit {
+            break;
+        }
         if let Some(app) = shell
             .apps
             .iter()
             .find(|a| suite_app_by_exec(&a.exec).is_some_and(|s| s.id == id))
         {
-            push(app, &mut out);
-        }
-        if out.len() >= 6 {
-            break;
+            if !shell.start.is_pinned(&app.exec)
+                && !shell.start.recommended.is_blocked(&app.exec)
+                && !out.iter().any(|a: &LauncherApp| a.exec == app.exec)
+            {
+                out.push(app.clone());
+            }
         }
     }
-    out.truncate(6);
+    out.truncate(limit);
     out
+}
+
+/// Apps for the launcher grid outside pinned mode. With a query,
+/// Start search ranking (exact/prefix/word/substring/subsequence
+/// over labels) leads, then keyword/category matches from the
+/// launcher catalogue follow, de-duplicated.
+fn launcher_visible_apps(shell: &Shell) -> Vec<LauncherApp> {
+    if shell.start_all_sorted && shell.query.trim().is_empty() {
+        return start_all_apps_sorted(shell);
+    }
+    let base: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
+        .into_iter()
+        .cloned()
+        .collect();
+    if shell.query.trim().is_empty() {
+        return base;
+    }
+    let catalogue: Vec<crabby_shell::start_menu_model::AllApp> = shell
+        .apps
+        .iter()
+        .map(|a| crabby_shell::start_menu_model::AllApp {
+            app_id: a.exec.clone(),
+            label: a.name.clone(),
+        })
+        .collect();
+    let mut out: Vec<LauncherApp> = Vec::new();
+    for hit in shell.start.search(&shell.query, &catalogue, 48) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == hit.app_id) {
+            if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+                out.push(app.clone());
+            }
+        }
+    }
+    for app in base {
+        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+            out.push(app);
+        }
+    }
+    out
+}
+
+/// Pinned mode: All chip + no query shows the Start pins grid
+/// (folders included) instead of the whole suite.
+fn start_pinned_mode(shell: &Shell) -> bool {
+    shell.filter == LauncherFilter::All && shell.query.trim().is_empty() && !shell.start_all_sorted
+}
+fn start_layout_rect(menu: Rect) -> Rect {
+    Rect::new(menu.x() + 356.0, menu.y() + 118.0, 216.0, 28.0)
+}
+fn start_layout_label(layout: StartLayout) -> &'static str {
+    match layout {
+        StartLayout::MorePins => "Layout: More pins",
+        StartLayout::Balanced => "Layout: Balanced",
+        StartLayout::MoreRecommendations => "Layout: More recommendations",
+    }
+}
+fn recommended_action_rects(menu: Rect, i: usize) -> (Rect, Rect) {
+    let r = recommended_rect(menu, i);
+    (
+        Rect::new(r.right() - 66.0, r.y() + 14.0, 28.0, 28.0),
+        Rect::new(r.right() - 34.0, r.y() + 14.0, 28.0, 28.0),
+    )
+}
+/// Letter-jump button beside the layout cycle (all-apps mode).
+fn start_letter_btn_rect(menu: Rect) -> Rect {
+    Rect::new(menu.x() + 292.0, menu.y() + 118.0, 56.0, 28.0)
+}
+/// Letter-jump overlay plate over the left pane.
+fn start_letter_rect(menu: Rect) -> Rect {
+    let body = launcher_body(menu);
+    Rect::new(
+        body.x() + 40.0,
+        body.y() + 110.0,
+        body.width() - 80.0,
+        300.0,
+    )
+}
+fn start_letter_cell(menu: Rect, i: usize) -> Rect {
+    let r = start_letter_rect(menu);
+    let cols = 7usize;
+    let cw = (r.width() - 32.0) / cols as f32;
+    Rect::new(
+        r.x() + 16.0 + (i % cols) as f32 * cw,
+        r.y() + 56.0 + (i / cols) as f32 * 56.0,
+        cw - 8.0,
+        48.0,
+    )
+}
+/// All-apps catalogue in alphabetical group order (letter-jump
+/// target order), via the Start surface grouping.
+fn start_all_apps_sorted(shell: &Shell) -> Vec<LauncherApp> {
+    let catalogue: Vec<crabby_shell::start_menu_model::AllApp> = shell
+        .apps
+        .iter()
+        .map(|a| crabby_shell::start_menu_model::AllApp {
+            app_id: a.exec.clone(),
+            label: a.name.clone(),
+        })
+        .collect();
+    let (groups, _) = shell.start.all_apps(catalogue);
+    let mut out = Vec::new();
+    for (_, apps) in groups {
+        for hit in apps {
+            if let Some(app) = shell.apps.iter().find(|a| a.exec == hit.app_id) {
+                out.push(app.clone());
+            }
+        }
+    }
+    out
+}
+/// Folder overlay inside the Start left pane + its buttons.
+fn start_folder_rect(menu: Rect) -> Rect {
+    let body = launcher_body(menu);
+    Rect::new(
+        body.x(),
+        body.y() + 96.0,
+        body.width(),
+        body.height() - 110.0,
+    )
+}
+fn start_folder_btn_rects(menu: Rect) -> (Rect, Rect) {
+    let r = start_folder_rect(menu);
+    (
+        Rect::new(r.right() - 196.0, r.y() + 14.0, 88.0, 32.0),
+        Rect::new(r.right() - 100.0, r.y() + 14.0, 84.0, 32.0),
+    )
+}
+/// Tray overflow flyout above the status pill: every icon not on
+/// the taskbar, with its visibility state. Rows are 44px.
+fn tray_overflow_flyout(w: f32, h: f32, bh: f32, count: usize) -> Rect {
+    let st = status_rect(w, h, bh);
+    let fh = 52.0 + count.max(1) as f32 * 44.0 + 12.0;
+    Rect::new((st.right() - 300.0).max(8.0), h - bh - fh - 10.0, 300.0, fh)
+}
+fn tray_overflow_rows(shell: &Shell) -> Vec<crabby_shell::system_tray_model::TrayIcon> {
+    let (bar, _) = shell.tray.layout(4);
+    shell
+        .tray
+        .store
+        .icons()
+        .iter()
+        .filter(|i| !bar.iter().any(|b| b.id == i.id))
+        .cloned()
+        .collect()
 }
 
 // ---------- Search overlay layout (shared by draw + click) ----------
@@ -6410,65 +8400,242 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
             if on { Color::WHITE } else { tok.muted },
         );
     }
+    let lang = Lang::from_id(&shell.settings.language);
+    let pinned_mode = start_pinned_mode(shell);
     text.draw(
         p,
-        "Pinned",
+        if pinned_mode {
+            settings_bundle::chrome(Chrome::Pinned, lang)
+        } else if shell.query.trim().is_empty() {
+            settings_bundle::chrome(Chrome::AllApps, lang)
+        } else {
+            "Results"
+        },
         body.x() + 4.0,
-        body.y() + 122.0,
+        body.y() + 118.0,
         14.0,
         tok.muted,
     );
-    // Pinned grid: transparent cells, hover/selected plate only.
-    let apps = start_apps(&shell);
-    let per_page = launcher_per_page(body);
-    let pages = apps.len().div_ceil(per_page).max(1);
-    let page = shell.page.min(pages - 1);
-    for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
-        let cell = launcher_cell(body, i);
-        if cell.bottom() > body.bottom() + 6.0 {
-            continue;
-        }
-        let sel = page * per_page + i == shell.selected;
-        if sel {
-            p.rounded_rect(cell, 14.0, tok.selected);
-            p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
-        } else if cell.contains(shell.hover) {
-            p.rounded_rect(cell, 14.0, tok.hover);
-        }
-        draw_app_tile(
-            p,
-            text,
-            app.icon,
-            app.tile_rgb,
-            &app.name,
-            Point::new(cell.center().x, cell.y() + 26.0),
-            44.0,
-        );
-        let label = text.fit(&app.name, 12.5, cell.width() - 6.0);
-        text.draw(
-            p,
-            &label,
-            cell.center().x - text.width(&label, 12.5) / 2.0,
-            cell.y() + 62.0,
-            12.5,
-            tok.text,
-        );
+    // Layout cycle (More pins / Balanced / More recommendations)
+    // through the Start surface; persisted immediately.
+    let layout_r = start_layout_rect(menu);
+    if layout_r.contains(shell.hover) {
+        p.rounded_rect(layout_r, 15.0, tok.hover);
     }
-    if apps.is_empty() {
+    p.border(layout_r, 15.0, 1.0, tok.stroke);
+    let layout_label = start_layout_label(shell.start.layout());
+    text.draw(
+        p,
+        &text.fit(layout_label, 12.0, layout_r.width() - 16.0),
+        layout_r.center().x - text.width(layout_label, 12.0) / 2.0,
+        layout_r.center().y + 4.0,
+        12.0,
+        tok.muted,
+    );
+    // Letter-jump entry (all-apps mode): opens the jump overlay.
+    if !pinned_mode && shell.query.trim().is_empty() {
+        let lr = start_letter_btn_rect(menu);
+        if lr.contains(shell.hover) || shell.start_letter_jump {
+            p.rounded_rect(lr, 15.0, tok.hover);
+        }
+        p.border(lr, 15.0, 1.0, tok.stroke);
         text.draw(
             p,
-            "No apps match your search.",
-            body.x() + 4.0,
-            body.y() + 170.0,
-            15.0,
+            "A-Z",
+            lr.center().x - text.width("A-Z", 12.0) / 2.0,
+            lr.center().y + 4.0,
+            12.0,
             tok.muted,
         );
+    }
+    // Grid: pinned cells (apps + folders) in pinned mode, the
+    // filtered/ranked catalogue otherwise. Transparent cells,
+    // hover/selected plate only.
+    let cells = shell.start.grid();
+    let apps = launcher_visible_apps(shell);
+    let per_page = if pinned_mode {
+        shell
+            .start
+            .layout()
+            .visible_pins()
+            .min(launcher_per_page(body))
+            .max(1)
+    } else {
+        launcher_per_page(body)
+    };
+    let total = if pinned_mode { cells.len() } else { apps.len() };
+    let pages = total.div_ceil(per_page).max(1);
+    let page = shell.page.min(pages - 1);
+    if pinned_mode {
+        for (i, cell_item) in cells
+            .iter()
+            .skip(page * per_page)
+            .take(per_page)
+            .enumerate()
+        {
+            let cell = launcher_cell(body, i);
+            if cell.bottom() > body.bottom() + 6.0 {
+                continue;
+            }
+            let sel = page * per_page + i == shell.selected;
+            if sel {
+                p.rounded_rect(cell, 14.0, tok.selected);
+                p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
+            } else if cell.contains(shell.hover) {
+                p.rounded_rect(cell, 14.0, tok.hover);
+            }
+            // Drag drop target: centre groups, edge reorders.
+            if let Some(drag) = &shell.start_drag {
+                if drag.active && cell.contains(drag.cur) && page * per_page + i != drag.from {
+                    let centre = Rect::new(
+                        cell.x() + cell.width() * 0.25,
+                        cell.y() + cell.height() * 0.25,
+                        cell.width() * 0.5,
+                        cell.height() * 0.5,
+                    );
+                    if centre.contains(drag.cur) {
+                        p.rounded_rect(cell, 14.0, tok.accent.with_alpha(70));
+                        p.border(cell, 14.0, 2.0, tok.accent);
+                    } else {
+                        let edge_x = if drag.cur.x < cell.center().x {
+                            cell.x() + 2.0
+                        } else {
+                            cell.right() - 5.0
+                        };
+                        p.rounded_rect(
+                            Rect::new(edge_x, cell.y() + 6.0, 3.0, cell.height() - 12.0),
+                            1.5,
+                            tok.accent,
+                        );
+                    }
+                }
+            }
+            match cell_item {
+                GridCell::App(pin) => {
+                    let app = shell.apps.iter().find(|a| a.exec == pin.app_id);
+                    let (icon, tile) = app
+                        .map(|a| (a.icon, a.tile_rgb))
+                        .unwrap_or((SuiteIcon::Generic, 0x64748b));
+                    draw_app_tile(
+                        p,
+                        text,
+                        icon,
+                        tile,
+                        &pin.label,
+                        Point::new(cell.center().x, cell.y() + 26.0),
+                        44.0,
+                    );
+                    let label = text.fit(&pin.label, 12.5, cell.width() - 6.0);
+                    text.draw(
+                        p,
+                        &label,
+                        cell.center().x - text.width(&label, 12.5) / 2.0,
+                        cell.y() + 62.0,
+                        12.5,
+                        tok.text,
+                    );
+                }
+                GridCell::Folder(folder) => {
+                    // Folder plate with a 2x2 mini-tile preview.
+                    let plate = Rect::new(cell.center().x - 24.0, cell.y() + 4.0, 48.0, 44.0);
+                    p.rounded_rect(plate, 12.0, tok.surface2.with_alpha(200));
+                    p.border(plate, 12.0, 1.0, tok.stroke);
+                    for (j, app_id) in folder.app_ids.iter().take(4).enumerate() {
+                        let app = shell.apps.iter().find(|a| &a.exec == app_id);
+                        let (icon, tile) = app
+                            .map(|a| (a.icon, a.tile_rgb))
+                            .unwrap_or((SuiteIcon::Generic, 0x64748b));
+                        let name = app.map(|a| a.name.as_str()).unwrap_or(app_id);
+                        draw_app_tile(
+                            p,
+                            text,
+                            icon,
+                            tile,
+                            name,
+                            Point::new(
+                                plate.x() + 13.0 + (j % 2) as f32 * 22.0,
+                                plate.y() + 12.0 + (j / 2) as f32 * 20.0,
+                            ),
+                            18.0,
+                        );
+                    }
+                    let label = text.fit(&folder.name, 12.5, cell.width() - 6.0);
+                    text.draw(
+                        p,
+                        &label,
+                        cell.center().x - text.width(&label, 12.5) / 2.0,
+                        cell.y() + 62.0,
+                        12.5,
+                        tok.text,
+                    );
+                }
+            }
+        }
+        if cells.is_empty() {
+            text.draw(
+                p,
+                "Nothing pinned. Right-click an app to pin it to Start.",
+                body.x() + 4.0,
+                body.y() + 170.0,
+                14.0,
+                tok.muted,
+            );
+        }
+    } else {
+        for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+            let cell = launcher_cell(body, i);
+            if cell.bottom() > body.bottom() + 6.0 {
+                continue;
+            }
+            let sel = page * per_page + i == shell.selected;
+            if sel {
+                p.rounded_rect(cell, 14.0, tok.selected);
+                p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
+            } else if cell.contains(shell.hover) {
+                p.rounded_rect(cell, 14.0, tok.hover);
+            }
+            draw_app_tile(
+                p,
+                text,
+                app.icon,
+                app.tile_rgb,
+                &app.name,
+                Point::new(cell.center().x, cell.y() + 26.0),
+                44.0,
+            );
+            let label = text.fit(&app.name, 12.5, cell.width() - 6.0);
+            text.draw(
+                p,
+                &label,
+                cell.center().x - text.width(&label, 12.5) / 2.0,
+                cell.y() + 62.0,
+                12.5,
+                tok.text,
+            );
+            if shell.start.is_pinned(&app.exec) {
+                p.circle(
+                    Point::new(cell.right() - 10.0, cell.y() + 10.0),
+                    3.5,
+                    tok.accent,
+                );
+            }
+        }
+        if apps.is_empty() {
+            text.draw(
+                p,
+                "No apps match your search.",
+                body.x() + 4.0,
+                body.y() + 170.0,
+                15.0,
+                tok.muted,
+            );
+        }
     }
     // Paging dots + count, bottom of the pinned pane.
     let footer_y = body.bottom() + 2.0;
     text.draw(
         p,
-        &format!("{} apps", apps.len()),
+        &format!("{} {}", total, if pinned_mode { "pinned" } else { "apps" }),
         body.x() + 4.0,
         footer_y + 14.0,
         12.0,
@@ -6495,7 +8662,14 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         1.0,
         tok.stroke,
     );
-    text.draw(p, "Recommended", rx, menu.y() + 44.0, 15.0, tok.text);
+    text.draw(
+        p,
+        settings_bundle::chrome(Chrome::Recommended, lang),
+        rx,
+        menu.y() + 44.0,
+        15.0,
+        tok.text,
+    );
     text.draw(
         p,
         "Recently used and everyday apps",
@@ -6551,12 +8725,223 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         );
         text.draw(
             p,
-            &text.fit(&app.category_label, 11.5, r.width() - 66.0),
+            &text.fit(&app.category_label, 11.5, r.width() - 130.0),
             r.x() + 56.0,
             r.y() + 42.0,
             11.5,
             tok.faint,
         );
+        // Dismiss (x) / never-recommend (circle-slash) on hover.
+        if r.contains(shell.hover) {
+            let (dismiss_r, block_r) = recommended_action_rects(menu, i);
+            for br in [dismiss_r, block_r] {
+                p.rounded_rect(br, 8.0, tok.surface2.with_alpha(200));
+                p.border(br, 8.0, 1.0, tok.stroke);
+            }
+            let c = dismiss_r.center();
+            p.line(
+                Point::new(c.x - 4.5, c.y - 4.5),
+                Point::new(c.x + 4.5, c.y + 4.5),
+                1.7,
+                tok.muted,
+            );
+            p.line(
+                Point::new(c.x + 4.5, c.y - 4.5),
+                Point::new(c.x - 4.5, c.y + 4.5),
+                1.7,
+                tok.muted,
+            );
+            let c = block_r.center();
+            p.circle_border(c, 6.5, 1.7, tok.muted);
+            p.line(
+                Point::new(c.x - 4.6, c.y + 4.6),
+                Point::new(c.x + 4.6, c.y - 4.6),
+                1.7,
+                tok.muted,
+            );
+        }
+    }
+    // Folder overlay (opaque plate over the left pane).
+    if let Some(folder_id) = &shell.start_folder_open {
+        if let Some(folder) = shell
+            .start
+            .pins
+            .folders()
+            .iter()
+            .find(|f| &f.id == folder_id)
+            .cloned()
+        {
+            let fr = start_folder_rect(menu);
+            p.shadow(
+                fr,
+                18.0,
+                Point::new(0.0, 8.0),
+                24.0,
+                Color::BLACK.with_alpha(100),
+            );
+            p.rounded_rect(fr, 18.0, tok.surface1.with_alpha(252));
+            p.border(fr, 18.0, 1.0, tok.stroke);
+            // Rename text entry: draft + caret in an opaque
+            // field; Enter commits, Esc cancels (key handler).
+            if let Some((rid, draft)) = &shell.start_rename {
+                if rid == folder_id {
+                    let field = Rect::new(fr.x() + 16.0, fr.y() + 12.0, fr.width() - 340.0, 36.0);
+                    // Opaque plate in every theme (Glass surface2 is near-white).
+                    p.rounded_rect(field, 10.0, tok.surface1.with_alpha(252));
+                    p.border(field, 10.0, 1.6, tok.accent);
+                    let shown = text.fit(draft, 16.0, field.width() - 28.0);
+                    text.draw(
+                        p,
+                        &shown,
+                        field.x() + 12.0,
+                        field.center().y + 6.0,
+                        16.0,
+                        tok.text,
+                    );
+                    let caret_x = field.x() + 14.0 + text.width(&shown, 16.0);
+                    p.line(
+                        Point::new(caret_x, field.y() + 8.0),
+                        Point::new(caret_x, field.bottom() - 8.0),
+                        1.6,
+                        tok.accent,
+                    );
+                }
+            } else {
+                text.draw(
+                    p,
+                    &text.fit(&folder.name, 16.0, fr.width() - 320.0),
+                    fr.x() + 20.0,
+                    fr.y() + 34.0,
+                    16.0,
+                    tok.text,
+                );
+            }
+            text.draw(
+                p,
+                &format!(
+                    "{} {}",
+                    folder.app_ids.len(),
+                    settings_bundle::chrome(Chrome::AllApps, lang)
+                ),
+                fr.x() + 20.0,
+                fr.y() + 64.0,
+                12.0,
+                tok.faint,
+            );
+            let (ungroup_r, close_r) = start_folder_btn_rects(menu);
+            let rename_r = Rect::new(ungroup_r.x() - 112.0, ungroup_r.y(), 104.0, 32.0);
+            let rename_label = settings_bundle::chrome(Chrome::RenameFolder, lang);
+            let ungroup_label = settings_bundle::chrome(Chrome::Ungroup, lang);
+            let close_label = settings_bundle::chrome(Chrome::Close, lang);
+            for (br, label) in [
+                (rename_r, rename_label),
+                (ungroup_r, ungroup_label),
+                (close_r, close_label),
+            ] {
+                if br.contains(shell.hover) {
+                    p.rounded_rect(br, 10.0, tok.hover);
+                }
+                p.border(br, 10.0, 1.0, tok.stroke);
+                let fitted = text.fit(label, 12.5, br.width() - 12.0);
+                text.draw(
+                    p,
+                    &fitted,
+                    br.center().x - text.width(&fitted, 12.5) / 2.0,
+                    br.center().y + 4.5,
+                    12.5,
+                    tok.text,
+                );
+            }
+            for (i, app_id) in folder.app_ids.iter().enumerate() {
+                let cell = Rect::new(
+                    fr.x() + 16.0 + (i % 5) as f32 * ((fr.width() - 32.0) / 5.0),
+                    fr.y() + 72.0 + (i / 5) as f32 * 84.0,
+                    (fr.width() - 32.0) / 5.0 - 8.0,
+                    78.0,
+                );
+                if cell.bottom() > fr.bottom() - 8.0 {
+                    break;
+                }
+                if cell.contains(shell.hover) {
+                    p.rounded_rect(cell, 14.0, tok.hover);
+                }
+                let app = shell.apps.iter().find(|a| &a.exec == app_id);
+                let (icon, tile, name) = app
+                    .map(|a| (a.icon, a.tile_rgb, a.name.clone()))
+                    .unwrap_or((SuiteIcon::Generic, 0x64748b, app_id.clone()));
+                draw_app_tile(
+                    p,
+                    text,
+                    icon,
+                    tile,
+                    &name,
+                    Point::new(cell.center().x, cell.y() + 28.0),
+                    44.0,
+                );
+                let label = text.fit(&name, 12.5, cell.width() - 6.0);
+                text.draw(
+                    p,
+                    &label,
+                    cell.center().x - text.width(&label, 12.5) / 2.0,
+                    cell.y() + 66.0,
+                    12.5,
+                    tok.text,
+                );
+            }
+        }
+    }
+    // All-apps letter-jump overlay (opaque plate; letters with
+    // no apps render disabled through the model's jump set).
+    if shell.start_letter_jump && !pinned_mode {
+        let catalogue: Vec<crabby_shell::start_menu_model::AllApp> = shell
+            .apps
+            .iter()
+            .map(|a| crabby_shell::start_menu_model::AllApp {
+                app_id: a.exec.clone(),
+                label: a.name.clone(),
+            })
+            .collect();
+        let (_, letters) = shell.start.all_apps(catalogue);
+        let lr = start_letter_rect(menu);
+        p.shadow(
+            lr,
+            18.0,
+            Point::new(0.0, 8.0),
+            24.0,
+            Color::BLACK.with_alpha(100),
+        );
+        p.rounded_rect(lr, 18.0, tok.surface1.with_alpha(252));
+        p.border(lr, 18.0, 1.0, tok.stroke);
+        text.draw(
+            p,
+            settings_bundle::chrome(Chrome::JumpToLetter, lang),
+            lr.x() + 20.0,
+            lr.y() + 36.0,
+            16.0,
+            tok.text,
+        );
+        for i in 0..27usize {
+            let ch = if i == 0 {
+                '#'
+            } else {
+                (b'A' + (i as u8 - 1)) as char
+            };
+            let cell = start_letter_cell(menu, i);
+            let enabled = letters.contains(&ch);
+            if enabled && cell.contains(shell.hover) {
+                p.rounded_rect(cell, 12.0, tok.hover);
+            }
+            p.border(cell, 12.0, 1.0, tok.stroke);
+            let label = ch.to_string();
+            text.draw(
+                p,
+                &label,
+                cell.center().x - text.width(&label, 18.0) / 2.0,
+                cell.center().y + 7.0,
+                18.0,
+                if enabled { tok.text } else { tok.faint },
+            );
+        }
     }
     // Footer: user + settings + power.
     p.line(
@@ -6609,6 +8994,105 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
     }
 }
 
+/// Commit the folder rename draft through the Start surface.
+fn commit_start_rename(shell: &mut Shell) {
+    if let Some((folder_id, draft)) = shell.start_rename.take() {
+        let name = draft.trim().to_string();
+        if name.is_empty() {
+            shell.status = "Folder name cannot be empty".into();
+            shell.start_rename = Some((folder_id, draft));
+            return;
+        }
+        shell.start_apply(StartAction::RenameFolder { folder_id, name });
+    }
+}
+
+/// Global pinned-grid index under a point, if any.
+fn start_cell_at(shell: &Shell, pt: Point, w: f32, h: f32) -> Option<usize> {
+    if !start_pinned_mode(shell) || shell.start_folder_open.is_some() {
+        return None;
+    }
+    let menu = start_menu_rect(w, h, bar_h(shell));
+    if !menu.contains(pt) {
+        return None;
+    }
+    let body = launcher_body(menu);
+    let per_page = shell
+        .start
+        .layout()
+        .visible_pins()
+        .min(launcher_per_page(body))
+        .max(1);
+    let page = shell
+        .page
+        .min(shell.start.grid().len().div_ceil(per_page).max(1) - 1);
+    for i in 0..per_page {
+        if launcher_cell(body, i).contains(pt) {
+            let idx = page * per_page + i;
+            if idx < shell.start.grid().len() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Drop a Start pin drag: centre of another cell groups (app
+/// onto app/folder), edge reorders (MoveCell). All writes go
+/// through StartSurface::apply.
+fn drop_start_drag(shell: &mut Shell, drag: StartDrag, w: f32, h: f32) {
+    let Some(target) = start_cell_at(shell, drag.cur, w, h) else {
+        shell.status = "Drag cancelled".into();
+        return;
+    };
+    if target == drag.from {
+        return;
+    }
+    let cells = shell.start.grid();
+    let (Some(from_cell), Some(to_cell)) = (cells.get(drag.from), cells.get(target)) else {
+        return;
+    };
+    let menu = start_menu_rect(w, h, bar_h(shell));
+    let body = launcher_body(menu);
+    let per_page = shell
+        .start
+        .layout()
+        .visible_pins()
+        .min(launcher_per_page(body))
+        .max(1);
+    let cell = launcher_cell(body, target % per_page);
+    let centre = Rect::new(
+        cell.x() + cell.width() * 0.25,
+        cell.y() + cell.height() * 0.25,
+        cell.width() * 0.5,
+        cell.height() * 0.5,
+    );
+    if centre.contains(drag.cur) {
+        match (from_cell, to_cell) {
+            (GridCell::App(pin), GridCell::App(other)) => {
+                let (dragged, target_id) = (pin.app_id.clone(), other.app_id.clone());
+                shell.start_apply(StartAction::Group {
+                    dragged,
+                    target: target_id,
+                });
+            }
+            (GridCell::App(pin), GridCell::Folder(folder)) => {
+                let (app_id, folder_id) = (pin.app_id.clone(), folder.id.clone());
+                shell.start_apply(StartAction::AddToFolder { app_id, folder_id });
+            }
+            _ => {
+                shell.status = "Only an app can be dragged into a folder".into();
+            }
+        }
+    } else {
+        shell.start_apply(StartAction::MoveCell {
+            from: drag.from,
+            to: target,
+        });
+        shell.selected = target;
+    }
+}
+
 fn panel_body_rect(r: Rect) -> Rect {
     let m = crabby_suite_ui::density_metrics();
     Rect::new(
@@ -6639,7 +9123,7 @@ fn panel_subtitle(view: View) -> &'static str {
         View::Clipboard => "Clipboard history",
         View::Calculator => "Standard calculator",
         View::Quick => "Quick settings",
-        View::Calendar => "Month, today and notifications",
+        View::Calendar => "Month, today and agenda",
         View::Approvals => "Agent actions waiting for your decision",
         View::Launcher => "Start",
         View::Search => "Apps, settings, actions and recents",
@@ -7175,27 +9659,190 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 &format!(
-                    "{} notifications \u{b7} {} unread",
+                    "{} notifications \u{b7} {} unread{}",
                     shell.notifications.items().len(),
-                    shell.notifications.unread()
+                    shell.notifications.unread(),
+                    if shell.notif_surface.snooze.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" \u{b7} {} snoozed", shell.notif_surface.snooze.len())
+                    }
                 ),
                 body.x(),
                 body.y() + 24.0,
                 15.0,
                 pal.muted,
             );
+            // History search field + filter chips (shared
+            // notification surface search/filter model).
+            {
+                let lang = Lang::from_id(&shell.settings.language);
+                let sr = notif_search_rect(body);
+                p.rounded_rect(sr, 12.0, pal.card);
+                p.border(sr, 12.0, 1.2, accent(shell).with_alpha(150));
+                os::draw_tray_glyph(
+                    p,
+                    TrayGlyph::Search,
+                    Point::new(sr.x() + 20.0, sr.center().y),
+                    9.0,
+                    pal.muted,
+                );
+                let q = if shell.notif_query.is_empty() {
+                    settings_bundle::chrome(Chrome::SearchNotifications, lang)
+                } else {
+                    &shell.notif_query
+                };
+                text.draw(
+                    p,
+                    &text.fit(q, 14.0, sr.width() - 56.0),
+                    sr.x() + 40.0,
+                    sr.center().y + 5.0,
+                    14.0,
+                    if shell.notif_query.is_empty() {
+                        pal.faint
+                    } else {
+                        pal.text
+                    },
+                );
+                let chips = notif_chip_rects(body);
+                let states = [
+                    !shell.notif_filter.unread_only && !shell.notif_filter.critical_only,
+                    shell.notif_filter.unread_only,
+                    shell.notif_filter.critical_only,
+                ];
+                for (i, label) in ["All", "Unread", "Critical"].iter().enumerate() {
+                    let r = chips[i];
+                    p.rounded_rect(
+                        r,
+                        12.0,
+                        if states[i] {
+                            accent(shell)
+                        } else if r.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    if !states[i] {
+                        p.border(r, 12.0, 1.0, pal.border);
+                    }
+                    text.draw(
+                        p,
+                        label,
+                        r.center().x - text.width(label, 13.0) / 2.0,
+                        r.center().y + 4.5,
+                        13.0,
+                        if states[i] { Color::WHITE } else { pal.muted },
+                    );
+                }
+            }
+            // Scheduled digest bar (shared surface): opt-in
+            // holding, held count, next release, release now.
+            {
+                let bar = digest_bar_rect(body);
+                p.rounded_rect(bar, 12.0, pal.card);
+                p.border(bar, 12.0, 1.0, pal.border);
+                let plan = shell.notif_surface.digest_plan(
+                    shell.notifications.items(),
+                    unix_now(),
+                    tz_offset(),
+                );
+                let schedules: Vec<String> = shell
+                    .notif_surface
+                    .digest
+                    .schedules
+                    .iter()
+                    .filter(|sc| sc.enabled)
+                    .map(|sc| sc.label())
+                    .collect();
+                let label = if shell.notif_surface.digest.enabled {
+                    format!(
+                        "Digest on \u{b7} {} held \u{b7} releases {}{}",
+                        shell.notif_surface.digest_held.len(),
+                        schedules.join(", "),
+                        match plan.next_release_in_secs {
+                            Some(secs) if !plan.due_now =>
+                                format!(" \u{b7} next in {} min", secs / 60),
+                            _ if plan.due_now => " \u{b7} release due".to_string(),
+                            _ => String::new(),
+                        }
+                    )
+                } else {
+                    format!(
+                        "Digest off \u{b7} releases {} when on \u{b7} critical always shows",
+                        schedules.join(", ")
+                    )
+                };
+                text.draw(
+                    p,
+                    &text.fit(&label, 13.0, bar.width() - 280.0),
+                    bar.x() + 16.0,
+                    bar.center().y + 4.5,
+                    13.0,
+                    pal.text,
+                );
+                let (toggle, release) = digest_button_rects(body);
+                for (btn, text_label, enabled) in [
+                    (
+                        toggle,
+                        if shell.notif_surface.digest.enabled {
+                            "Turn off"
+                        } else {
+                            "Turn on"
+                        },
+                        true,
+                    ),
+                    (
+                        release,
+                        "Release now",
+                        !shell.notif_surface.digest_held.is_empty(),
+                    ),
+                ] {
+                    p.rounded_rect(
+                        btn,
+                        9.0,
+                        if enabled && btn.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    p.border(btn, 9.0, 1.0, pal.border);
+                    text.draw(
+                        p,
+                        text_label,
+                        btn.center().x - text.width(text_label, 12.5) / 2.0,
+                        btn.center().y + 4.5,
+                        12.5,
+                        if enabled { pal.text } else { pal.faint },
+                    );
+                }
+            }
             if shell.notifications.items().is_empty() {
                 text.draw(
                     p,
                     "No notifications. Launches and screenshots will appear here.",
                     body.x(),
-                    body.y() + 80.0,
+                    body.y() + 180.0,
+                    15.0,
+                    pal.faint,
+                );
+            } else if notif_panel_layout(shell, body, shell.notifications.items())
+                .0
+                .is_empty()
+            {
+                let lang = Lang::from_id(&shell.settings.language);
+                text.draw(
+                    p,
+                    settings_bundle::chrome(Chrome::NoNotificationsMatch, lang),
+                    body.x(),
+                    body.y() + 180.0,
                     15.0,
                     pal.faint,
                 );
             }
             let items = shell.notifications.items();
-            let (cards, headers) = notif_panel_layout(body, items);
+            let (cards, headers) = notif_panel_layout(shell, body, items);
             for (app, count, hr) in &headers {
                 text.draw(p, app, hr.x() + 2.0, hr.y() + 18.0, 13.5, pal.muted);
                 let label = format!("{count}");
@@ -7263,12 +9910,25 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text.draw(
                     p,
                     &age,
-                    row.right() - 48.0 - text.width(&age, 12.0),
+                    row.right() - 132.0 - text.width(&age, 12.0),
                     row.y() + 26.0,
                     12.0,
                     pal.faint,
                 );
-                // Dismiss X.
+                // Snooze (remind in 1 hour) + dismiss X.
+                let sr = notif_snooze_rect(*row);
+                if sr.contains(shell.hover) {
+                    p.rounded_rect(sr, 8.0, pal.card_hover);
+                }
+                p.border(sr, 8.0, 1.0, pal.border);
+                text.draw(
+                    p,
+                    "Snooze 1h",
+                    sr.center().x - text.width("Snooze 1h", 11.5) / 2.0,
+                    sr.center().y + 4.0,
+                    11.5,
+                    pal.muted,
+                );
                 let dr = notif_dismiss_rect(*row);
                 if dr.contains(shell.hover) {
                     p.rounded_rect(dr, 8.0, pal.card_hover);
@@ -7333,7 +9993,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
             text.draw(
                 p,
-                "Click a notification to open it \u{b7} X dismisses \u{b7} actions run in the sending app",
+                "Click to open \u{b7} Snooze 1h reminds later \u{b7} X dismisses \u{b7} actions run in the sending app",
                 body.x(),
                 body.bottom() - 10.0,
                 12.0,
@@ -7983,55 +10643,106 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 14.0,
                 pal.muted,
             );
-            text.draw_bold(
-                p,
-                "Notifications",
-                agenda.x() + 20.0,
-                agenda.y() + 104.0,
-                14.0,
-                pal.text,
-            );
-            let items: Vec<_> = shell.notifications.items().iter().rev().take(5).collect();
-            if items.is_empty() {
-                text.draw(
-                    p,
-                    "Nothing new. You're all caught up.",
-                    agenda.x() + 20.0,
-                    agenda.y() + 132.0,
-                    13.5,
-                    pal.muted,
-                );
-            }
-            for (i, n) in items.iter().enumerate() {
-                let row = Rect::new(
-                    agenda.x() + 14.0,
-                    agenda.y() + 118.0 + i as f32 * 58.0,
-                    agenda.width() - 28.0,
-                    50.0,
-                );
-                p.rounded_rect(row, 12.0, pal.panel);
-                p.border(row, 12.0, 1.0, pal.border);
-                p.rounded_rect(
-                    Rect::new(row.x(), row.y() + 10.0, 5.0, 30.0),
-                    2.5,
-                    tok.accent,
-                );
+            {
+                let lang = Lang::from_id(&shell.settings.language);
                 text.draw_bold(
                     p,
-                    &text.fit(&n.title, 13.5, row.width() - 36.0),
-                    row.x() + 16.0,
-                    row.y() + 22.0,
-                    13.5,
+                    settings_bundle::chrome(Chrome::Agenda, lang),
+                    agenda.x() + 20.0,
+                    agenda.y() + 104.0,
+                    14.0,
                     pal.text,
                 );
-                text.draw(
-                    p,
-                    &text.fit(&format!("{} · {}", n.app, n.body), 12.0, row.width() - 36.0),
-                    row.x() + 16.0,
-                    row.y() + 40.0,
-                    12.0,
-                    pal.muted,
-                );
+                // Real Calendar-store events for the selected day,
+                // merged through the tray agenda model.
+                let tz = tz_offset();
+                let day_wall = crabby_calendar::Date::new(
+                    shell.cal_year as i32,
+                    shell.cal_month,
+                    shell.cal_day,
+                )
+                .map(|d| d.to_days() * 86_400)
+                .unwrap_or(0);
+                let events =
+                    shell
+                        .tray
+                        .agenda(&shell.agenda_cache, day_wall - tz, day_wall + 86_400 - tz);
+                if events.is_empty() {
+                    text.draw(
+                        p,
+                        settings_bundle::chrome(Chrome::NoEventsToday, lang),
+                        agenda.x() + 20.0,
+                        agenda.y() + 132.0,
+                        13.5,
+                        pal.muted,
+                    );
+                }
+                for (i, ev) in events.iter().take(5).enumerate() {
+                    let row = Rect::new(
+                        agenda.x() + 14.0,
+                        agenda.y() + 118.0 + i as f32 * 58.0,
+                        agenda.width() - 28.0,
+                        50.0,
+                    );
+                    p.rounded_rect(row, 12.0, pal.panel);
+                    p.border(row, 12.0, 1.0, pal.border);
+                    p.rounded_rect(
+                        Rect::new(row.x(), row.y() + 10.0, 5.0, 30.0),
+                        2.5,
+                        tok.accent,
+                    );
+                    text.draw_bold(
+                        p,
+                        &text.fit(&ev.title, 13.5, row.width() - 36.0),
+                        row.x() + 16.0,
+                        row.y() + 22.0,
+                        13.5,
+                        pal.text,
+                    );
+                    let when = if ev.all_day {
+                        "All day".to_string()
+                    } else {
+                        let local = ev.start_unix + tz;
+                        let mins = local.rem_euclid(86_400) / 60;
+                        format!("{:02}:{:02}", mins / 60, mins % 60)
+                    };
+                    text.draw(
+                        p,
+                        &text.fit(
+                            &format!("{} \u{b7} {}", when, ev.calendar),
+                            12.0,
+                            row.width() - 36.0,
+                        ),
+                        row.x() + 16.0,
+                        row.y() + 40.0,
+                        12.0,
+                        pal.muted,
+                    );
+                }
+                let timed: Vec<_> = shell
+                    .agenda_cache
+                    .iter()
+                    .filter(|e| !e.all_day)
+                    .cloned()
+                    .collect();
+                if let Some(next) = shell.tray.next_agenda_event(&timed, unix_now()) {
+                    text.draw(
+                        p,
+                        &text.fit(
+                            &format!(
+                                "{}: {}",
+                                settings_bundle::chrome(Chrome::NextEvent, lang),
+                                next.title
+                            ),
+                            12.0,
+                            agenda.width() - 40.0,
+                        ),
+                        agenda.x() + 20.0,
+                        agenda.bottom() - 112.0,
+                        12.0,
+                        pal.muted,
+                    );
+                }
             }
             let open_btn = cal_open_app_rect(body);
             p.rounded_rect(open_btn, 11.0, tok.accent);
@@ -8045,7 +10756,11 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                "Events live in the Calendar app; no account is read here.",
+                &text.fit(
+                    "Agenda reads the local Calendar store.",
+                    11.5,
+                    agenda.width() - 40.0,
+                ),
                 agenda.x() + 20.0,
                 agenda.bottom() - 14.0,
                 11.5,
@@ -8362,6 +11077,533 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             });
         }
     }
+
+    // Workspace layouts + session restore (shell-next14):
+    // searchable rows opening the shared-surface cards
+    // (Settings search "layouts" / "session").
+    rows.push(settings::Row {
+        id: "shell.layouts.__header".into(),
+        label: shell.locale.t("workspace_layouts").into(),
+        desc: "Named window arrangements: capture, restore, duplicate, rename, hotkeys".into(),
+        kind: RowKind::Info(format!("{} layout(s)", shell.layouts.list().len())),
+    });
+    rows.push(settings::Row {
+        id: "shell.layouts.open".into(),
+        label: shell.locale.t("workspace_layouts").into(),
+        desc: match shell.layouts.active_name() {
+            Some(active) => format!("Workspace layouts: active {active}; search layouts to manage"),
+            None => "Workspace layouts: search layouts to capture or restore".into(),
+        },
+        kind: RowKind::Button {
+            label: "Open".into(),
+            danger: false,
+        },
+    });
+    rows.push(settings::Row {
+        id: "shell.session.open".into(),
+        label: shell.locale.t("session_restore").into(),
+        desc: match &shell.session.snapshot {
+            Some(snap) => format!(
+                "Session restore: {} saved window(s); search session to restore or clear",
+                snap.windows.len()
+            ),
+            None => "Session restore: no saved snapshot; search session to save one".into(),
+        },
+        kind: RowKind::Button {
+            label: "Open".into(),
+            danger: false,
+        },
+    });
+    // Quick/switcher/idle/audit cards (shell-next15).
+    for (id, label, desc) in [
+        (
+            "shell.quick.open",
+            shell.locale.t("quick_settings").to_string(),
+            format!(
+                "Quick Settings tiles: {} visible; search quick to edit tiles, sliders and health",
+                shell.quick.layout.visible().len()
+            ),
+        ),
+        (
+            "shell.switcher.open",
+            shell.locale.t("window_switcher").to_string(),
+            format!(
+                "Alt-Tab switcher: {} grouping, {} scope; search switcher to change prefs",
+                shell.switcher_surface.prefs.grouping.id(),
+                shell.switcher_surface.prefs.scope.id()
+            ),
+        ),
+        (
+            "shell.idle.open",
+            shell.locale.t("idle_timeouts").to_string(),
+            format!(
+                "Idle deadlines and actuator preview; lock after {}s; search idle to review",
+                shell.lock.policy.idle_timeout_secs
+            ),
+        ),
+        (
+            "shell.audit.open",
+            shell.locale.t("policy_audit").to_string(),
+            "Policy decisions recorded by session services; search audit to review or prune".into(),
+        ),
+        (
+            "shell.family.open",
+            shell.locale.t("family_safety").to_string(),
+            format!(
+                "Family safety: {} child profile(s); search family for limits and bedtime",
+                shell.family.settings.children.len()
+            ),
+        ),
+        (
+            "shell.policy.open",
+            shell.locale.t("group_policy").to_string(),
+            "Group policy catalog with effective scope; search policy to review or set".into(),
+        ),
+        (
+            "shell.search-privacy.open",
+            shell.locale.t("search_privacy").to_string(),
+            "Search index, web and history privacy prefs; search search-privacy to review".into(),
+        ),
+        (
+            "shell.plans.open",
+            shell.locale.t("applet_plans").to_string(),
+            "Applet plan previews (optimize, pool, remote); search plans - preview only".into(),
+        ),
+        (
+            "shell.sound-mic.open",
+            shell.locale.t("sound_mic").to_string(),
+            format!(
+                "Sound and microphone: master {}%, mic {}; search sound-mic for mixer and mic privacy",
+                shell.sound.settings.master_volume.percent,
+                shell.sound.settings.mic_privacy.access_mode.name()
+            ),
+        ),
+        (
+            "shell.power-battery.open",
+            shell.locale.t("power_battery").to_string(),
+            format!(
+                "Power and battery: saver at {}%, battery profile {}; search power-battery for timeouts and recommendations",
+                shell.power.settings.saver.threshold_pct,
+                shell.power.settings.profile.on_battery.name()
+            ),
+        ),
+        (
+            "shell.focus.open",
+            shell.locale.t("notifications_focus").to_string(),
+            format!(
+                "Notifications and focus: {} focus profile(s), {} configured app(s); search focus for banners and do-not-disturb",
+                shell.focus.settings.focus.profiles.len(),
+                shell.focus.settings.apps.len()
+            ),
+        ),
+        (
+            "shell.devices.open",
+            shell.locale.t("devices_autoplay").to_string(),
+            format!(
+                "Devices and autoplay: Bluetooth {}, discoverable {}; search devices for defaults and autoplay",
+                if shell.devices.config.bluetooth_enabled {
+                    "on"
+                } else {
+                    "off"
+                },
+                shell.devices.config.bluetooth_discoverable
+            ),
+        ),
+        (
+            "shell.update-recovery.open",
+            shell.locale.t("update_recovery").to_string(),
+            format!(
+                "Update and recovery: {} channel, auto check {}; search update-recovery for pause, active hours and recovery plans",
+                shell.update.state.settings.update.channel.key(),
+                shell.update.state.settings.update.auto_check
+            ),
+        ),
+        (
+            "shell.apps-defaults.open",
+            shell.locale.t("apps_defaults").to_string(),
+            format!(
+                "Apps and defaults: {} installed record(s), {} default(s); search apps-defaults for slots, startup and aliases",
+                shell.apps_surface.state.inventory.len(),
+                shell.apps_surface.state.settings.defaults.assignments().len()
+            ),
+        ),
+        (
+            "shell.display-graphics.open",
+            shell.locale.t("display_graphics").to_string(),
+            format!(
+                "Display and graphics: {} display(s), {} arrangement; search display-graphics for night light, HDR and graphics prefs",
+                shell.display_surface.state.settings.monitors.len(),
+                shell.display_surface.state.settings.arrangement.name()
+            ),
+        ),
+        (
+            "shell.accounts-signin.open",
+            shell.locale.t("accounts_signin").to_string(),
+            format!(
+                "Accounts and sign-in: require sign-in {}, dynamic lock {}; search accounts-signin for sign-in options and sync",
+                shell.accounts.state.require_signin,
+                shell.accounts.state.dynamic_lock
+            ),
+        ),
+        (
+            "shell.personalization-theme.open",
+            shell.locale.t("personalization_theme").to_string(),
+            format!(
+                "Personalization: {} theme, {} accent; search personalization-theme for wallpaper, lock screen, Start and taskbar",
+                shell.personalization.state.settings.theme.as_str(),
+                shell.personalization.state.settings.accent.as_config_str()
+            ),
+        ),
+        (
+            "shell.network-internet.open",
+            shell.locale.t("network_internet").to_string(),
+            format!(
+                "Network: Wi-Fi {}, airplane {}; search network-internet for known networks, VPN, proxy and data usage",
+                shell.network_surface.state.settings.wifi_enabled,
+                shell.network_surface.state.settings.airplane_mode
+            ),
+        ),
+        (
+            "shell.time-language.open",
+            shell.locale.t("time_language").to_string(),
+            format!(
+                "Time and language: {}, {}; search time-language for region, keyboard layouts and additional clocks",
+                shell.time_language.state.settings.time.timezone,
+                shell.time_language.state.settings.language.display_language().code()
+            ),
+        ),
+        (
+            "shell.gaming-captures.open",
+            shell.locale.t("gaming_captures").to_string(),
+            format!(
+                "Gaming: game mode {}, captures {}, {} game profile(s); search gaming-captures for game bar, overlay, captures and controller",
+                shell.gaming.state.settings.game_mode.enabled,
+                shell.gaming.state.settings.captures.enabled,
+                shell.gaming.state.settings.games.len()
+            ),
+        ),
+        (
+            "shell.accessibility-vision.open",
+            shell.locale.t("accessibility_vision").to_string(),
+            format!(
+                "Accessibility: text {}%, magnifier {}, narrator {}; search accessibility-vision for contrast, captions, sticky keys and voice access",
+                shell.accessibility.state.settings.vision.text_scale_pct,
+                shell.accessibility.state.settings.vision.magnifier.enabled,
+                shell.accessibility.state.settings.vision.narrator.enabled
+            ),
+        ),
+        (
+            "shell.multitasking-windows.open",
+            shell.locale.t("multitasking_windows").to_string(),
+            format!(
+                "Multitasking: snap {}, {} desktop(s), Alt-Tab {}; search multitasking-windows for snap layouts, desktops and timeline",
+                shell.multitasking.state.settings.snap.enabled,
+                shell.multitasking.state.settings.workspaces.count,
+                shell.multitasking.state.settings.alt_tab.scope.as_str()
+            ),
+        ),
+        (
+            "shell.input-devices.open",
+            shell.locale.t("input_devices").to_string(),
+            format!(
+                "Input: pointer {}%, layout {}, {} shortcut(s); search input-devices for mouse, touchpad, pen and touch",
+                shell.input_surface.state.settings.pointer.speed_pct,
+                shell.input_surface.state.settings.keyboard.layout,
+                shell.input_surface.state.settings.keyboard.shortcuts.len()
+            ),
+        ),
+        (
+            "shell.fonts-text.open",
+            shell.locale.t("fonts_text").to_string(),
+            format!(
+                "Fonts: UI {}, mono {}; search fonts-text for font families, smoothing, fallback and character map",
+                shell.fonts_text.state.extra("ui_font_family"),
+                shell.fonts_text.state.extra("mono_font_family")
+            ),
+        ),
+        (
+            "shell.colour-effects.open",
+            shell.locale.t("colour_effects").to_string(),
+            format!(
+                "Colour: transparency {}, visual effects {}; search colour-effects for ICC profiles, accent history and cursor theme",
+                shell.colour_surface.state.extra("transparency_effects"),
+                shell.colour_surface.state.extra("visual_effects")
+            ),
+        ),
+        (
+            "shell.speech-typing.open",
+            shell.locale.t("speech_typing").to_string(),
+            format!(
+                "Speech: language {}, TTS {} wpm; search speech-typing for dictation, voices and typing suggestions",
+                shell.speech_typing.state.extra("recognition_language"),
+                shell.speech_typing.state.extra("tts_rate_wpm")
+            ),
+        ),
+        (
+            "shell.remote-casting.open",
+            shell.locale.t("remote_casting").to_string(),
+            format!(
+                "Remote: casting {}, PIN required {}; search remote-casting for remote desktop, assistance and phone link",
+                shell.remote_casting.state.extra("casting_enabled"),
+                shell.remote_casting.state.extra("casting_require_pin")
+            ),
+        ),
+        (
+            "shell.storage-maintenance.open",
+            shell.locale.t("storage_maintenance").to_string(),
+            "Storage: cleanup rules preview only; search storage-maintenance for storage sense, pools and optimize".to_string(),
+        ),
+        (
+            "shell.advanced-system.open",
+            shell.locale.t("advanced_system").to_string(),
+            format!(
+                "Advanced: developer mode {}, clipboard sync {}; search advanced-system for environment, scheduler, explorer options and about",
+                shell.advanced_system.state.extra("developer_mode"),
+                shell.advanced_system.state.extra("clipboard_sync")
+            ),
+        ),
+        (
+            "shell.widgets-board.open",
+            shell.locale.t("widgets_board").to_string(),
+            format!(
+                "Widgets: {} on the board, refresh {}; search widgets-board for clock, weather, calendar and system widgets",
+                shell.widgets_board.state.items.len(),
+                shell.widgets_board.state.pref("refresh_policy")
+            ),
+        ),
+        (
+            "shell.clipboard-history.open",
+            shell.locale.t("clipboard_history").to_string(),
+            format!(
+                "Clipboard: {} entr(ies), history {}, sync {}; search clipboard-history for pinned and masked entries",
+                shell.clipboard_panel.state.items.len(),
+                shell.clipboard_panel.state.pref("history_enabled"),
+                shell.clipboard_panel.state.pref("sync_enabled")
+            ),
+        ),
+        (
+            "shell.emoji-picker.open",
+            shell.locale.t("emoji_picker").to_string(),
+            format!(
+                "Emoji: tab {}, skin tone {}; search emoji-picker for emoji, symbols, kaomoji and GIFs",
+                shell.emoji_picker.state.pref("tab"),
+                shell.emoji_picker.state.pref("skin_tone")
+            ),
+        ),
+        (
+            "shell.snipping-tool.open",
+            shell.locale.t("snipping_tool").to_string(),
+            format!(
+                "Snip: mode {}, delay {} s, tool {}; search snipping-tool for screenshot modes and annotation",
+                shell.snip_tool.state.pref("mode"),
+                shell.snip_tool.state.pref("delay_secs"),
+                shell.snip_tool.state.pref("tool")
+            ),
+        ),
+        (
+            "shell.task-view-overview.open",
+            shell.locale.t("task_view_overview").to_string(),
+            format!(
+                "Task view: {} desktop(s), active {}; search task-view-overview for desktops, thumbnails and timeline",
+                shell.taskview_overview.state.items.len(),
+                shell.taskview_overview.state.pref("active_desktop")
+            ),
+        ),
+        (
+            "shell.quick-tile-edit.open",
+            shell.locale.t("quick_tile_edit").to_string(),
+            format!(
+                "Quick tiles: {} tile(s), brightness {}%, volume {}%; search quick-tile-edit for tile order and sliders",
+                shell.quickedit_tiles.state.items.len(),
+                shell.quickedit_tiles.state.pref("brightness_pct"),
+                shell.quickedit_tiles.state.pref("volume_pct")
+            ),
+        ),
+        (
+            "shell.share-sheet.open",
+            shell.locale.t("share_sheet").to_string(),
+            format!(
+                "Share: {} target(s), nearby {}, discoverability {}; search share-sheet for nearby sharing and accept flow",
+                shell.share_sheet.state.items.len(),
+                shell.share_sheet.state.pref("nearby_enabled"),
+                shell.share_sheet.state.pref("discoverability")
+            ),
+        ),
+        (
+            "shell.lock-greeter.open",
+            shell.locale.t("lock_greeter").to_string(),
+            format!(
+                "Lock screen: {} user(s), notifications {}; search lock-greeter for sign-in options and lock privacy",
+                shell.lock_greeter.state.items.len(),
+                shell.lock_greeter.state.pref("show_notifications")
+            ),
+        ),
+
+        (
+            "shell.print-queue-depth.open",
+            shell.locale.t("print_queue_depth").to_string(),
+            format!(
+                "Print queue: {} job(s), sharing {}; search print-queue-depth for jobs, duplex and supplies",
+                shell.print_queue_depth.state.items.len(),
+                shell.print_queue_depth.state.pref("sharing_enabled")
+            ),
+        ),
+        (
+            "shell.flyout-depth.open",
+            shell.locale.t("flyout_depth").to_string(),
+            format!(
+                "Flyout: {} device(s), volume {}% cap {}%; search flyout-depth for battery, network and mixer",
+                shell.flyout_depth.state.items.len(),
+                shell.flyout_depth.state.pref("volume_pct"),
+                shell.flyout_depth.state.pref("volume_cap_pct")
+            ),
+        ),
+        (
+            "shell.desktop-menu-depth.open",
+            shell.locale.t("desktop_menu_depth").to_string(),
+            format!(
+                "Desktop: sort {}, {} menu entr(ies); search desktop-menu-depth for arrangement and context menu",
+                shell.desktop_menu_depth.state.pref("sort_by"),
+                shell.desktop_menu_depth.state.items.len()
+            ),
+        ),
+        (
+            "shell.oobe-depth.open",
+            shell.locale.t("oobe_depth").to_string(),
+            format!(
+                "First-run: step {}, progress {}%, completed {}; search oobe-depth for setup steps and privacy",
+                shell.oobe_depth.state.pref("current_step"),
+                shell.oobe_depth.state.pref("progress_pct"),
+                shell.oobe_depth.state.pref("completed")
+            ),
+        ),
+
+        (
+            "shell.start-recommendations-depth.open",
+            shell.locale.t("start_recommendations_depth").to_string(),
+            format!(
+                "Start recommendations: {} item(s), files {}, websites {}; search start-recommendations-depth for recent, most-used and pinned folders",
+                shell.start_recommendations_depth.state.items.len(),
+                shell.start_recommendations_depth.state.pref("show_files"),
+                shell.start_recommendations_depth.state.pref("show_websites")
+            ),
+        ),
+        (
+            "shell.taskbar-overflow-depth.open",
+            shell.locale.t("taskbar_overflow_depth").to_string(),
+            format!(
+                "Taskbar overflow: {} icon(s), combine {}, alignment {}; search taskbar-overflow-depth for tray, badges and jump lists",
+                shell.tray_overflow_depth.state.items.len(),
+                shell.tray_overflow_depth.state.pref("combine_mode"),
+                shell.tray_overflow_depth.state.pref("alignment")
+            ),
+        ),
+        (
+            "shell.notification-grouping-depth.open",
+            shell.locale.t("notification_grouping_depth").to_string(),
+            format!(
+                "Notification grouping: {} group(s), group by {}, quiet hours {}; search notification-grouping-depth for priority and breakthrough",
+                shell.notification_grouping_depth.state.items.len(),
+                shell.notification_grouping_depth.state.pref("group_by"),
+                shell.notification_grouping_depth.state.pref("quiet_hours_enabled")
+            ),
+        ),
+        (
+            "shell.search-provider-depth.open",
+            shell.locale.t("search_provider_depth").to_string(),
+            format!(
+                "Search providers: {} provider(s), web {}, safe search {}; search search-provider-depth for provider order and caps",
+                shell.search_provider_depth.state.items.len(),
+                shell.search_provider_depth.state.pref("web_enabled"),
+                shell.search_provider_depth.state.pref("safe_search")
+            ),
+        ),
+        (
+            "shell.session-power-depth.open",
+            shell.locale.t("session_power_depth").to_string(),
+            format!("Session and power: {} entr(ies), restore {}, fast switching {}; search session-power-depth for power menu and confirmations", shell.session_power_depth.state.items.len(), shell.session_power_depth.state.pref("session_restore"), shell.session_power_depth.state.pref("fast_user_switching")),
+        ),
+        (
+            "shell.window-rules-depth.open",
+            shell.locale.t("window_rules_depth").to_string(),
+            format!("Window rules: {} rule(s), conflicts {}, focus {}; search window-rules-depth for desktop, opacity and focus rules", shell.window_rules_depth.state.items.len(), shell.window_rules_depth.state.pref("conflict_strategy"), shell.window_rules_depth.state.pref("focus_mode")),
+        ),
+        (
+            "shell.input-method-depth.open",
+            shell.locale.t("input_method_depth").to_string(),
+            format!("Input methods: {} method(s), per-app {}, prediction {}; search input-method-depth for candidate and composition options", shell.input_method_depth.state.items.len(), shell.input_method_depth.state.pref("per_app_memory"), shell.input_method_depth.state.pref("prediction")),
+        ),
+        (
+            "shell.layout-backup-depth.open",
+            shell.locale.t("shell_layout_backup").to_string(),
+            format!("Shell layout backup: {} snapshot(s), conflict {}, auto {}; search layout-backup-depth for export, import and diff plans", shell.shell_layout_backup.state.items.len(), shell.shell_layout_backup.state.pref("conflict_strategy"), shell.shell_layout_backup.state.pref("auto_backup")),
+        ),
+        (
+            "shell.kiosk-depth.open",
+            shell.locale.t("kiosk_assigned_access").to_string(),
+            format!("Kiosk: enabled {}, mode {}, exit admin {}; search kiosk-depth for allowed apps and lockdown", shell.kiosk_assigned_access.state.pref("enabled"), shell.kiosk_assigned_access.state.pref("mode"), shell.kiosk_assigned_access.state.pref("exit_requires_admin")),
+        ),
+        (
+            "shell.shell-diagnostics-depth.open",
+            shell.locale.t("shell_diagnostics_depth").to_string(),
+            format!("Shell diagnostics: {} component(s), counters {}, redacted {}; search shell-diagnostics-depth for health and state-file reports", shell.shell_diagnostics_depth.state.items.len(), shell.shell_diagnostics_depth.state.pref("counters_enabled"), shell.shell_diagnostics_depth.state.pref("export_redacted")),
+        ),
+        (
+            "shell.accessibility-shortcuts-depth.open",
+            shell.locale.t("accessibility_shortcuts_depth").to_string(),
+            format!("Accessibility shortcuts: {} shortcut(s), contrast {}, conflict check {}; search accessibility-shortcuts-depth for magnifier and narrator bindings", shell.accessibility_shortcuts_depth.state.items.len(), shell.accessibility_shortcuts_depth.state.pref("high_contrast"), shell.accessibility_shortcuts_depth.state.pref("conflict_check")),
+        ),
+        (
+            "shell.extension-host-depth.open",
+            shell.locale.t("shell_extension_host").to_string(),
+            format!("Extension host: {} manifest(s), host {}, signature {}; search extension-host-depth for sandbox and trust", shell.shell_extension_host.state.items.len(), shell.shell_extension_host.state.pref("enabled"), shell.shell_extension_host.state.pref("require_signature")),
+        ),
+        (
+            "shell.host-leg-executor-depth.open",
+            shell.locale.t("host_leg_executor").to_string(),
+            format!("Host-leg executor: {} leg(s), probes {}, journal {}; search host-leg-executor-depth to run allowlisted probes and see executor results", shell.host_leg_executor.state.items.len(), shell.host_leg_executor.state.pref("probe_mode"), shell.host_leg_executor.state.pref("journal_enabled")),
+        ),
+        (
+            "shell.state-repair-depth.open",
+            shell.locale.t("shell_state_repair").to_string(),
+            format!("State repair: {} state file(s), quarantine {}, backup {}; search state-repair-depth to run the real integrity scan", shell.shell_state_repair.state.items.len(), shell.shell_state_repair.state.pref("quarantine_mode"), shell.shell_state_repair.state.pref("backup_before_repair")),
+        ),
+        (
+            "shell.consistency-audit-depth.open",
+            shell.locale.t("shell_consistency_audit").to_string(),
+            format!("Consistency audit: {} surface(s), severity floor {}, auto-fix {}; search consistency-audit-depth for seams, orphans and parity", shell.shell_consistency_audit.state.items.len(), shell.shell_consistency_audit.state.pref("severity_floor"), shell.shell_consistency_audit.state.pref("auto_fix")),
+        ),
+        (
+            "shell.perf-budget-depth.open",
+            shell.locale.t("shell_perf_budget").to_string(),
+            format!("Performance budgets: {} surface(s), memory {}MB, startup {}ms; search perf-budget-depth for estimates and measured timings", shell.shell_perf_budget.state.items.len(), shell.shell_perf_budget.state.pref("memory_budget_mb"), shell.shell_perf_budget.state.pref("startup_budget_ms")),
+        ),
+        (
+            "shell.guest-session-depth.open",
+            shell.locale.t("guest_session_depth").to_string(),
+            format!("Guest and multi-user: guest sessions {}, isolation {}, wipe {}; search guest-session-depth for shared-device and switching plans", shell.guest_session_depth.state.pref("guest_sessions"), shell.guest_session_depth.state.pref("isolate_state"), shell.guest_session_depth.state.pref("wipe_on_signout")),
+        ),
+        (
+            "shell.privacy-security.open",
+            shell.locale.t("privacy_security").to_string(),
+            format!(
+                "Privacy: camera {}, microphone {}, location {}; search privacy-security for app permissions and diagnostics",
+                shell.privacy_surface.state.settings.camera,
+                shell.privacy_surface.state.settings.microphone,
+                shell.privacy_surface.state.settings.location
+            ),
+        ),
+    ] {
+        rows.push(settings::Row {
+            id: id.into(),
+            label,
+            desc,
+            kind: RowKind::Button {
+                label: "Open".into(),
+                danger: false,
+            },
+        });
+    }
     rows.push(settings::Row {
         id: "shell.clear_launch_history".into(),
         label: "Clear Recommended history".into(),
@@ -8592,6 +11834,3200 @@ impl SettingsLayout {
             plus.x() - minus.right() - 24.0,
             10.0,
         )
+    }
+}
+
+/// Settings change-history card + Undo/Redo button rects,
+/// shared by draw and click so they cannot drift. The card is
+/// opaque in every theme (Glass included).
+fn history_card_rect(lay: &SettingsLayout, panel: Rect, entries: usize) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        158.0 + entries.min(7) as f32 * 28.0,
+    )
+}
+fn history_button_rects(card: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(card.x() + 20.0, card.y() + 66.0, 215.0, 38.0),
+        Rect::new(card.x() + 247.0, card.y() + 66.0, 215.0, 38.0),
+    )
+}
+fn history_open(shell: &Shell) -> bool {
+    shell.settings_query.trim().eq_ignore_ascii_case("history")
+}
+
+/// Workspace-layouts / session-restore cards (shell-next14),
+/// opened by Settings search "layouts" / "session" like the
+/// history card. Opaque in every theme (Glass included);
+/// rects shared by draw and click so they cannot drift.
+fn layouts_open(shell: &Shell) -> bool {
+    matches!(
+        shell.settings_query.trim().to_ascii_lowercase().as_str(),
+        "layouts" | "layout" | "workspace layouts"
+    )
+}
+fn session_open(shell: &Shell) -> bool {
+    matches!(
+        shell.settings_query.trim().to_ascii_lowercase().as_str(),
+        "session" | "session restore"
+    )
+}
+fn layouts_card_rect(lay: &SettingsLayout, panel: Rect, entries: usize) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        196.0 + entries.min(6) as f32 * 36.0,
+    )
+}
+fn layouts_button_rects(card: Rect) -> [Rect; 5] {
+    let w = (card.width() - 40.0 - 4.0 * 10.0) / 5.0;
+    std::array::from_fn(|i| {
+        Rect::new(
+            card.x() + 20.0 + i as f32 * (w + 10.0),
+            card.y() + 62.0,
+            w,
+            38.0,
+        )
+    })
+}
+fn layouts_row_rect(card: Rect, i: usize) -> Rect {
+    Rect::new(
+        card.x() + 20.0,
+        card.y() + 112.0 + i as f32 * 36.0,
+        card.width() - 40.0,
+        32.0,
+    )
+}
+fn session_card_rect(lay: &SettingsLayout, panel: Rect) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        356.0,
+    )
+}
+fn session_button_rects(card: Rect) -> [Rect; 5] {
+    let w3 = (card.width() - 40.0 - 2.0 * 10.0) / 3.0;
+    let w2 = (card.width() - 40.0 - 10.0) / 2.0;
+    [
+        Rect::new(card.x() + 20.0, card.y() + 196.0, w3, 38.0),
+        Rect::new(card.x() + 20.0 + w3 + 10.0, card.y() + 196.0, w3, 38.0),
+        Rect::new(
+            card.x() + 20.0 + 2.0 * (w3 + 10.0),
+            card.y() + 196.0,
+            w3,
+            38.0,
+        ),
+        Rect::new(card.x() + 20.0, card.y() + 246.0, w2, 38.0),
+        Rect::new(card.x() + 20.0 + w2 + 10.0, card.y() + 246.0, w2, 38.0),
+    ]
+}
+fn card_button(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    btn: Rect,
+    label: &str,
+    enabled: bool,
+    accent: Color,
+) {
+    let pal = palette(&shell.theme);
+    let hover = enabled && btn.contains(shell.hover);
+    p.rounded_rect(
+        btn,
+        10.0,
+        if enabled {
+            accent.with_alpha(if hover { 255 } else { 225 })
+        } else {
+            pal.card_hover
+        },
+    );
+    p.border(btn, 10.0, 1.0, pal.border);
+    let fg_btn = if enabled { Color::WHITE } else { pal.faint };
+    let mut font = 13.5f32;
+    while font > 9.0 && text.width(label, font) > btn.width() - 16.0 {
+        font -= 0.5;
+    }
+    let label = text.fit(label, font, btn.width() - 16.0);
+    text.draw(
+        p,
+        &label,
+        btn.center().x - text.width(&label, font) / 2.0,
+        btn.y() + 24.0,
+        font,
+        fg_btn,
+    );
+}
+fn draw_layouts_card(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    lay: &SettingsLayout,
+    panel: Rect,
+) {
+    let pal = palette(&shell.theme);
+    let accent = accent_color(&shell.settings);
+    let layouts = shell.layouts.list();
+    let card = layouts_card_rect(lay, panel, layouts.len());
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect(card, 14.0, pal.card);
+    p.border(card, 14.0, 1.0, pal.border);
+    text.draw(
+        p,
+        shell.locale.t("workspace_layouts"),
+        card.x() + 20.0,
+        card.y() + 34.0,
+        17.0,
+        pal.text,
+    );
+    let sub = match &shell.layouts.load_error {
+        Some(e) => format!("Store unreadable: {e}"),
+        None => format!(
+            "{} layout(s){} - restore moves open windows; missing apps are reported, never spawned here",
+            layouts.len(),
+            shell
+                .layouts
+                .active_name()
+                .map(|a| format!(", active {a}"))
+                .unwrap_or_default()
+        ),
+    };
+    text.draw(
+        p,
+        &text.fit(&sub, 12.0, card.width() - 40.0),
+        card.x() + 20.0,
+        card.y() + 54.0,
+        12.0,
+        pal.muted,
+    );
+    let has_sel = !layouts.is_empty();
+    let labels = [
+        shell.locale.t("capture_layout"),
+        shell.locale.t("restore"),
+        shell.locale.t("duplicate"),
+        shell.locale.t("rename"),
+        shell.locale.t("delete"),
+    ];
+    for (i, btn) in layouts_button_rects(card).iter().enumerate() {
+        card_button(shell, text, p, *btn, labels[i], i == 0 || has_sel, accent);
+    }
+    if layouts.is_empty() {
+        text.draw(
+            p,
+            shell.locale.t("no_layouts"),
+            card.x() + 20.0,
+            card.y() + 140.0,
+            14.0,
+            pal.muted,
+        );
+    }
+    for (i, layout) in layouts.iter().take(6).enumerate() {
+        let row = layouts_row_rect(card, i);
+        let sel = i == shell.layout_sel.min(layouts.len().saturating_sub(1));
+        p.rounded_rect(row, 9.0, if sel { pal.selected } else { pal.card_hover });
+        if sel {
+            p.border(row, 9.0, 1.5, accent);
+        }
+        let name = match &shell.layout_rename {
+            Some((old, draft)) if sel && *old == layout.name => format!("{draft}|"),
+            _ => layout.name.clone(),
+        };
+        text.draw(
+            p,
+            &text.fit(&name, 14.5, 220.0),
+            row.x() + 14.0,
+            row.y() + 21.0,
+            14.5,
+            pal.text,
+        );
+        let detail = format!(
+            "{} window(s){}{} - restored {}x",
+            layout.placements.len(),
+            layout
+                .hotkey
+                .as_ref()
+                .map(|h| format!(", {}", h.canonical()))
+                .unwrap_or_default(),
+            if shell.layouts.active_name().as_deref() == Some(layout.name.as_str()) {
+                ", active"
+            } else {
+                ""
+            },
+            layout.restore_count
+        );
+        text.draw(
+            p,
+            &text.fit(&detail, 12.5, row.width() - 260.0),
+            row.x() + 240.0,
+            row.y() + 21.0,
+            12.5,
+            pal.muted,
+        );
+    }
+    if let Some(name) = shell.selected_layout_name() {
+        let known = shell.known_app_ids();
+        let preview = shell
+            .layouts
+            .preview_restore(&name, shell.workspaces.manager().wm(), &known)
+            .map(|plan| plan.summary())
+            .unwrap_or_else(|e| e);
+        let diff = shell
+            .layouts
+            .diff_against_wm(&name, shell.workspaces.manager().wm())
+            .map(|d| format!("vs current {}", d.summary()))
+            .unwrap_or_default();
+        let line = format!("Preview: {preview} ({diff})");
+        text.draw(
+            p,
+            &text.fit(&line, 12.5, card.width() - 40.0),
+            card.x() + 20.0,
+            card.bottom() - 18.0,
+            12.5,
+            pal.muted,
+        );
+    }
+}
+fn draw_session_card(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    lay: &SettingsLayout,
+    panel: Rect,
+) {
+    let pal = palette(&shell.theme);
+    let accent = accent_color(&shell.settings);
+    let card = session_card_rect(lay, panel);
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect(card, 14.0, pal.card);
+    p.border(card, 14.0, 1.0, pal.border);
+    text.draw(
+        p,
+        shell.locale.t("session_restore"),
+        card.x() + 20.0,
+        card.y() + 34.0,
+        17.0,
+        pal.text,
+    );
+    let now = unix_now();
+    let mut lines: Vec<String> = Vec::new();
+    match (&shell.session.snapshot, shell.session.health(now)) {
+        (Some(snap), Some(health)) => {
+            lines.push(format!(
+                "Saved snapshot: {} window(s), {} shutdown, age {}s",
+                snap.windows.len(),
+                if snap.clean_shutdown {
+                    "clean"
+                } else {
+                    "unclean"
+                },
+                health.age_secs.max(0)
+            ));
+            lines.push(format!(
+                "Health {} / 100{}",
+                health.score,
+                if health.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" - {}", health.notes.join("; "))
+                }
+            ));
+            let known = shell.known_app_ids();
+            match shell
+                .session
+                .preview_plan(shell.workspaces.manager().wm(), &known, now)
+            {
+                Ok(plan) => {
+                    lines.push(format!("Preview: {}", plan.summary()));
+                    for skip in plan.skips.iter().take(2) {
+                        lines.push(skip.label());
+                    }
+                    for warning in plan.warnings.iter().take(2) {
+                        lines.push(warning.clone());
+                    }
+                }
+                Err(e) => lines.push(e),
+            }
+        }
+        _ => {
+            lines.push("No saved session snapshot yet.".into());
+            lines.push("Save one now, or it is captured at clean shutdown.".into());
+        }
+    }
+    if let Some(e) = &shell.session.load_error {
+        lines.push(format!("Store unreadable: {e}"));
+    }
+    lines.push(
+        "Restore places running windows; missing apps are a host launch leg, never spawned here."
+            .into(),
+    );
+    for (i, line) in lines.iter().take(6).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, card.width() - 40.0),
+            card.x() + 20.0,
+            card.y() + 66.0 + i as f32 * 22.0,
+            13.0,
+            if i == 0 { pal.text } else { pal.muted },
+        );
+    }
+    let has = shell.session.snapshot.is_some();
+    let labels = [
+        shell.locale.t("save_snapshot").to_string(),
+        shell.locale.t("restore").to_string(),
+        shell.locale.t("clear_snapshot").to_string(),
+        format!(
+            "Minimized: {}",
+            if shell.session.policy.restore_minimized {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        format!(
+            "Focus: {}",
+            if shell.session.policy.restore_focus {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+    ];
+    for (i, btn) in session_button_rects(card).iter().enumerate() {
+        card_button(
+            shell,
+            text,
+            p,
+            *btn,
+            &labels[i],
+            i == 0 || i >= 3 || has,
+            accent,
+        );
+    }
+    let policy = format!(
+        "Policy: max age {}d, {} parallel launch(es), crash-loop quarantine at {}",
+        shell.session.policy.max_age_secs / 86_400,
+        shell.session.policy.max_parallel_launches,
+        shell.session.policy.crash_loop_threshold
+    );
+    text.draw(
+        p,
+        &text.fit(&policy, 12.5, card.width() - 40.0),
+        card.x() + 20.0,
+        card.bottom() - 22.0,
+        12.5,
+        pal.muted,
+    );
+}
+
+/// Quick/switcher/idle/audit cards (shell-next15), opened by
+/// Settings search like layouts/session. Opaque in every theme
+/// (Glass included); rects shared by draw and click.
+fn surface_card_term(shell: &Shell) -> Option<&'static str> {
+    match shell.settings_query.trim().to_ascii_lowercase().as_str() {
+        "quick" | "quick settings" => Some("quick"),
+        "switcher" | "alt-tab" | "window switcher" => Some("switcher"),
+        "idle" | "idle timeouts" => Some("idle"),
+        "audit" | "policy audit" => Some("audit"),
+        "family" | "family safety" => Some("family"),
+        "policy" | "group policy" => Some("policy"),
+        "search-privacy" | "search privacy" => Some("search-privacy"),
+        "plans" | "applet plans" => Some("plans"),
+        "sound-mic" | "sound" | "microphone" | "mic" => Some("sound-mic"),
+        "power-battery" | "power" | "battery" => Some("power-battery"),
+        "focus" | "notifications-focus" | "notifications and focus" => Some("focus"),
+        "devices" | "autoplay" | "bluetooth devices" => Some("devices"),
+        "update-recovery" | "update and recovery" | "recovery" => Some("update-recovery"),
+        "apps-defaults" | "installed apps" | "default apps" => Some("apps-defaults"),
+        "display-graphics" | "night light" | "graphics preference" => Some("display-graphics"),
+        "accounts-signin" | "sign-in options" | "accounts and sign-in" => Some("accounts-signin"),
+        "personalization-theme" | "personalization and theme" | "wallpaper" => {
+            Some("personalization-theme")
+        }
+        "network-internet" | "network and internet" | "known networks" => Some("network-internet"),
+        "time-language" | "time and language" | "additional clocks" => Some("time-language"),
+        "privacy-security" | "privacy and security" | "app permissions" => Some("privacy-security"),
+        "gaming-captures" | "gaming" | "game mode" | "game bar" => Some("gaming-captures"),
+        "accessibility-vision" | "accessibility" | "magnifier" | "narrator" => {
+            Some("accessibility-vision")
+        }
+        "multitasking-windows" | "multitasking" | "snap windows" | "virtual desktops" => {
+            Some("multitasking-windows")
+        }
+        "input-devices" | "input" | "touchpad" | "pen settings" => Some("input-devices"),
+        "fonts-text" | "fonts" | "character map" | "font smoothing" => Some("fonts-text"),
+        "colour-effects" | "colour" | "color management" | "visual effects" => {
+            Some("colour-effects")
+        }
+        "speech-typing" | "speech" | "dictation" | "voice typing" => Some("speech-typing"),
+        "remote-casting" | "remote desktop" | "casting" | "phone link" => Some("remote-casting"),
+        "storage-maintenance" | "storage sense" | "storage spaces" | "optimize drives" => {
+            Some("storage-maintenance")
+        }
+        "advanced-system" | "advanced" | "developer options" | "about" => Some("advanced-system"),
+        "widgets-board" | "widgets" | "widget board" => Some("widgets-board"),
+        "clipboard-history" | "clipboard" | "clipboard panel" => Some("clipboard-history"),
+        "emoji-picker" | "emoji" | "symbols" | "kaomoji" => Some("emoji-picker"),
+        "snipping-tool" | "snip" | "screenshot tool" => Some("snipping-tool"),
+        "task-view-overview" | "task view" | "desktop overview" => Some("task-view-overview"),
+        "quick-tile-edit" | "edit tiles" | "quick tiles" => Some("quick-tile-edit"),
+        "share-sheet" | "share" | "nearby sharing" => Some("share-sheet"),
+        "lock-greeter" | "lock screen" | "greeter" | "sign-in screen" => Some("lock-greeter"),
+        "print-queue-depth" | "print queue" | "printer queue" | "print jobs" => {
+            Some("print-queue-depth")
+        }
+        "flyout-depth" | "battery flyout" | "network flyout" | "volume flyout" => {
+            Some("flyout-depth")
+        }
+        "desktop-menu-depth" | "desktop menu" | "desktop icons" | "arrange icons" => {
+            Some("desktop-menu-depth")
+        }
+        "oobe-depth" | "first-run setup" | "oobe" | "setup steps" => Some("oobe-depth"),
+        "start-recommendations-depth" | "start recommendations" | "recommended" | "most used" => {
+            Some("start-recommendations-depth")
+        }
+        "taskbar-overflow-depth" | "taskbar overflow" | "tray overflow" | "jump lists" => {
+            Some("taskbar-overflow-depth")
+        }
+        "notification-grouping-depth" | "notification grouping" | "group notifications" => {
+            Some("notification-grouping-depth")
+        }
+        "search-provider-depth" | "search providers" | "web search" | "safe search" => {
+            Some("search-provider-depth")
+        }
+        "session-power-depth" | "session and power" | "power menu" | "switch user" | "sign out" => {
+            Some("session-power-depth")
+        }
+        "window-rules-depth" | "window rules" | "always on top" | "window opacity" => {
+            Some("window-rules-depth")
+        }
+        "input-method-depth" | "input methods" | "ime" | "candidate window" => {
+            Some("input-method-depth")
+        }
+        "layout-backup-depth" | "layout backup" | "export layout" | "restore layout" => {
+            Some("layout-backup-depth")
+        }
+        "kiosk-depth" | "kiosk" | "assigned access" | "single app" => Some("kiosk-depth"),
+        "shell-diagnostics-depth" | "shell diagnostics" | "shell health" | "state file health" => {
+            Some("shell-diagnostics-depth")
+        }
+        "accessibility-shortcuts-depth"
+        | "accessibility shortcuts"
+        | "magnifier shortcut"
+        | "narrator shortcut" => Some("accessibility-shortcuts-depth"),
+        "extension-host-depth" | "extension host" | "shell extensions" | "plugin host" => {
+            Some("extension-host-depth")
+        }
+        "host-leg-executor-depth" | "host legs" | "executor legs" | "probe plans" => {
+            Some("host-leg-executor-depth")
+        }
+        "state-repair-depth" | "state repair" | "quarantine state" | "schema migration" => {
+            Some("state-repair-depth")
+        }
+        "consistency-audit-depth" | "consistency audit" | "orphan state" | "i18n parity" => {
+            Some("consistency-audit-depth")
+        }
+        "perf-budget-depth" | "performance budgets" | "resource budget" | "frame budget" => {
+            Some("perf-budget-depth")
+        }
+        "guest-session-depth" | "guest session" | "multi-user" | "shared device" => {
+            Some("guest-session-depth")
+        }
+
+        _ => None,
+    }
+}
+fn surface_card_rect(lay: &SettingsLayout, panel: Rect) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        396.0,
+    )
+}
+fn surface_button_rects(card: Rect, n: usize) -> Vec<Rect> {
+    let w = (card.width() - 40.0 - (n.saturating_sub(1)) as f32 * 10.0) / n.max(1) as f32;
+    (0..n)
+        .map(|i| {
+            Rect::new(
+                card.x() + 20.0 + i as f32 * (w + 10.0),
+                card.bottom() - 58.0,
+                w,
+                38.0,
+            )
+        })
+        .collect()
+}
+
+/// Human labels for the shared-surface state rows shown on
+/// Settings cards (the wire rows stay machine-readable for
+/// agent/CLI; cards must not read like a debug dump).
+fn humanize_surface_row(row: &str) -> String {
+    let (key, rest) = row.split_once(':').unwrap_or((row, ""));
+    match key {
+        "header" => rest.to_string(),
+        "visible" => format!("Tiles shown: {}", rest.replace(',', ", ")),
+        "addable" => format!("Can add: {}", rest.replace(',', ", ")),
+        "tile" => {
+            let mut it = rest.splitn(3, ':');
+            let (id, state, detail) = (
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+            );
+            let detail = detail.split(':').next().unwrap_or("");
+            let label = id.replace('-', " ");
+            let mut label = label.chars();
+            let label = match label.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + label.as_str(),
+                None => String::new(),
+            };
+            if detail.is_empty() {
+                format!("{label}: {state}")
+            } else {
+                format!("{label}: {state} - {detail}")
+            }
+        }
+        "slider" => {
+            let mut it = rest.split(':');
+            let (id, pct) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            format!("{} slider: {pct}%", id.replace('-', " "))
+        }
+        "health" => format!("Settings health: {}", rest.trim()),
+        "scope" => format!("Scope: {}", rest.replace('-', " ")),
+        "grouping" => format!("Grouping: {}", rest.replace('-', " ")),
+        "order" => format!("Order: {rest}"),
+        "include_minimized" => format!(
+            "Include minimized: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "wrap_around" => format!("Wrap around: {}", if rest == "true" { "yes" } else { "no" }),
+        "show_thumbnails" => format!(
+            "Thumbnails: {}",
+            if rest == "true" {
+                "shown when available"
+            } else {
+                "off"
+            }
+        ),
+        "thumbnail_width_px" => format!("Thumbnail width: {rest} px"),
+        "quick_switch_ms" => format!("Quick switch: {rest} ms"),
+        "thumbnails" => {
+            "Thumbnails are labels only until a compositor capture channel exists".into()
+        }
+        "tiles" => format!("Windows in switcher now: {rest}"),
+        "tile_preview" => rest.replace(':', " - "),
+        "on_ac" => format!(
+            "Power: {}",
+            match rest {
+                "true" => "plugged in",
+                "false" => "on battery",
+                _ => "unknown (no adapter reported)",
+            }
+        ),
+        "session_kind" => format!("Session: {rest}"),
+        "display_off_mins" => format!("Display off after: {rest} min"),
+        "sleep_mins" => format!("Sleep after: {rest} min"),
+        "hibernate_mins" => format!("Hibernate after: {rest} min (0 = never)"),
+        "lock_idle_secs" => {
+            if rest == "0" {
+                "Auto-lock: never".into()
+            } else {
+                format!(
+                    "Auto-lock after: {} min idle",
+                    rest.parse::<u64>().unwrap_or(0) / 60
+                )
+            }
+        }
+        "lock_on_sleep" => format!(
+            "Lock on sleep: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "deadline" => {
+            let (what, secs) = rest.rsplit_once(':').unwrap_or((rest, "0"));
+            format!(
+                "Next {} in {} min",
+                what.replace('-', " "),
+                secs.parse::<u64>().unwrap_or(0) / 60
+            )
+        }
+        "plan_preview" => format!("Would run: {rest}"),
+        "plan_refused" => format!("Not planned: {}", rest.split(':').nth(1).unwrap_or(rest)),
+        "execution" => rest.to_string(),
+        "loop_state" => format!("Session services loop: {}", rest.replace('-', " ")),
+        "total" => format!("Decisions recorded: {rest}"),
+        "allowed" | "denied" | "unconfigured" => format!("{}: {rest}", key),
+        "policy" => format!("Policy {}", rest.replace(':', " - ")),
+        "entry" => rest.replace(':', " - "),
+        "shown" => format!("Showing newest {rest}"),
+        "children" => format!("Child profiles: {rest}"),
+        "purchase_approval" => format!(
+            "Parent approval for purchases: {}",
+            if rest == "true" {
+                "required"
+            } else {
+                "not required"
+            }
+        ),
+        "child" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 5 {
+                format!(
+                    "{} ({}) - screen time {}, bedtime {}, {}",
+                    parts[0],
+                    parts[1].replace('-', " "),
+                    if parts[2] == "unlimited" {
+                        "unlimited".to_string()
+                    } else {
+                        format!("{} min/day", parts[2])
+                    },
+                    if parts[3] == "none" {
+                        "none".to_string()
+                    } else {
+                        parts[3].replace('-', ":00-") + ":00"
+                    },
+                    parts[4].replace('-', " ")
+                )
+            } else {
+                rest.to_string()
+            }
+        }
+        "open_scope" => format!("Editor scope: {rest}"),
+        "configured_computer" => format!("Configured (computer): {rest}"),
+        "configured_user" => format!("Configured (user): {rest}"),
+        "shadowed" => {
+            if rest.is_empty() {
+                "Shadowed user entries: none".into()
+            } else {
+                format!("Shadowed by computer scope: {rest}")
+            }
+        }
+        "index_roots" => format!("Indexed folders enabled: {rest}"),
+        "index_exclusions" => format!("Index exclusions: {rest}"),
+        "semantic_mode" => format!("Semantic search: {rest}"),
+        "web_provider" => format!("Web provider: {rest}"),
+        "share_query" => format!("Query sharing: {rest}"),
+        "pref" => {
+            let mut it = rest.splitn(3, ':');
+            let (_key, state, label) = (
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+            );
+            format!("{label}: {state}")
+        }
+        "number" => rest.replace(':', ": ").replace('_', " "),
+        "stored" => {
+            let (module, state) = rest.rsplit_once(':').unwrap_or((rest, ""));
+            format!("Stored {} state: {state}", module.replace('_', " "))
+        }
+        "enforcement"
+        | "history_content"
+        | "remote_auth_assumption"
+        | "optimize_pool_color"
+        | "facts" => rest.to_string(),
+        "output_device" => format!("Output device: {}", rest.replace('-', " ")),
+        "input_device" => format!("Input device: {}", rest.replace('-', " ")),
+        "master_volume" => format!("Master volume: {rest}%"),
+        "muted" => format!(
+            "Output muted: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "input_volume" => format!("Input volume: {rest}%"),
+        "input_muted" => format!("Input muted: {}", if rest == "true" { "yes" } else { "no" }),
+        "spatial" => format!("Spatial sound: {}", rest.replace('-', " ")),
+        "system_sounds" => format!(
+            "System sounds: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "alert_sound" => format!("Alert sound: {rest}"),
+        "mono_audio" => format!("Mono audio: {}", if rest == "true" { "on" } else { "off" }),
+        "microphone_enabled" => {
+            format!(
+                "Microphone: {}",
+                if rest == "true" {
+                    "enabled"
+                } else {
+                    "off for all apps"
+                }
+            )
+        }
+        "mic_access" => format!("Mic access: {}", rest.replace('-', " ")),
+        "capture_indicator" => {
+            format!(
+                "Capture indicator: {}",
+                if rest == "true" { "shown" } else { "hidden" }
+            )
+        }
+        "per_app_apps" => format!("Apps in mixer: {rest}"),
+        "app_volume" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 3 {
+                format!(
+                    "{} volume: {}%{}",
+                    parts[0],
+                    parts[1],
+                    if parts[2] == "true" { " (muted)" } else { "" }
+                )
+            } else {
+                rest.to_string()
+            }
+        }
+        "mic_app" => format!("Mic grant: {}", rest.replace(':', " ")),
+        "battery" => rest.to_string(),
+        "has_battery" => format!(
+            "Battery present: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "saver_active" => format!(
+            "Battery saver active: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "profile_ac" => format!("Profile plugged in: {rest}"),
+        "profile_battery" => format!("Profile on battery: {rest}"),
+        "effective_profile" => format!("Effective profile: {rest}"),
+        "timeout_ac_screen" => format!("Screen off plugged in: {rest} min"),
+        "timeout_ac_sleep" => format!("Sleep plugged in: {rest} min"),
+        "timeout_battery_screen" => format!("Screen off on battery: {rest} min"),
+        "timeout_battery_sleep" => format!("Sleep on battery: {rest} min"),
+        "lid_ac" => format!("Lid close plugged in: {}", rest.replace('-', " ")),
+        "lid_battery" => format!("Lid close on battery: {}", rest.replace('-', " ")),
+        "power_button" => format!("Power button: {}", rest.replace('-', " ")),
+        "saver_threshold" => format!("Battery saver at: {rest}%"),
+        "saver_auto" => format!(
+            "Saver auto-enable: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "saver_override" => format!("Saver override: {rest}"),
+        "critical_low" => format!("Low battery warning: {rest}%"),
+        "critical_pct" => format!("Critical battery: {rest}%"),
+        "critical_action" => format!("Critical action: {rest}"),
+        "charge_limit_enabled" => format!(
+            "Charge limit: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "charge_limit_pct" => format!("Charge limit level: {rest}%"),
+        "require_sign_in_on_wake" => {
+            format!(
+                "Sign-in on wake: {}",
+                if rest == "true" {
+                    "required"
+                } else {
+                    "not required"
+                }
+            )
+        }
+        "dynamic_lock" => format!(
+            "Dynamic lock: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "app_policies" => format!("Per-app battery policies: {rest}"),
+        "app_policy" => format!("App policy: {}", rest.replace(':', " ")),
+        "global_enabled" => format!(
+            "Notifications: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "banners" => format!("Banners: {}", if rest == "true" { "on" } else { "off" }),
+        "sounds" => format!(
+            "Notification sounds: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "badges" => format!("Badges: {}", if rest == "true" { "on" } else { "off" }),
+        "history" => format!("History: {}", if rest == "true" { "on" } else { "off" }),
+        "history_retention_days" => format!("History retention: {rest} days"),
+        "group_by_app" => format!(
+            "Group by app: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "allow_critical_in_dnd" => {
+            format!(
+                "Critical in do-not-disturb: {}",
+                if rest == "true" { "allowed" } else { "blocked" }
+            )
+        }
+        "new_app_policy" => format!("New apps: {rest}"),
+        "lock_preview" => format!("Lock screen preview: {}", rest.replace('-', " ")),
+        "configured_apps" => format!("Configured apps: {rest}"),
+        "focus_profiles" => format!("Focus profiles: {rest}"),
+        "focus_session" => format!("Focus session: {rest}"),
+        "manual_dnd_until" => format!("Do not disturb until: {rest}"),
+        "app" => format!("App: {}", rest.replace(':', " - ")),
+        "focus_profile" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 4 {
+                format!(
+                    "Focus profile: {} ({}, critical {}, {} allowed apps)",
+                    parts[0],
+                    parts[1],
+                    if parts[2].ends_with("true") {
+                        "allowed"
+                    } else {
+                        "silenced"
+                    },
+                    parts[3].trim_start_matches("allowed_apps=")
+                )
+            } else {
+                format!("Focus profile: {}", rest.replace(':', " - "))
+            }
+        }
+        "bluetooth_enabled" => format!("Bluetooth: {}", if rest == "true" { "on" } else { "off" }),
+        "bluetooth_discoverable" => {
+            format!(
+                "Discoverable: {}",
+                if rest == "true" { "yes" } else { "no" }
+            )
+        }
+        "bluetooth_adapters" => format!("Bluetooth adapters: {rest}"),
+        "bluetooth_blocked" => format!("Bluetooth radio blocked: {rest}"),
+        "scan_timeout_secs" => format!("Scan timeout: {rest}s"),
+        "usb_devices" => format!("USB devices: {rest}"),
+        "printers" => format!("Printers: {rest}"),
+        "scanners" => format!("Scanners: {rest}"),
+        "cameras" => format!("Cameras: {rest}"),
+        "pens" => format!("Pens: {rest}"),
+        "default_printer" => format!("Default printer: {}", rest.replace('-', " ")),
+        "default_scanner" => format!("Default scanner: {}", rest.replace('-', " ")),
+        "default_camera" => format!("Default camera: {}", rest.replace('-', " ")),
+        "default_pen" => format!("Default pen: {}", rest.replace('-', " ")),
+        "autoplay_enabled" => format!("Autoplay: {}", if rest == "true" { "on" } else { "off" }),
+        "autoplay" => format!("Autoplay: {}", rest.replace(':', " - ").replace('_', " ")),
+        "inventory_note" => rest.to_string(),
+        "channel" => format!("Update channel: {rest}"),
+        "auto_check" => format!(
+            "Automatic check: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "active_hours" => format!("Active hours: {rest}"),
+        "pause_active" => format!(
+            "Updates paused: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "pending_restart" => format!("Pending restart: {rest}"),
+        "delivery_enabled" => format!(
+            "Delivery optimization: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "optional_updates" => format!("Optional/driver updates listed: {rest}"),
+        "history_entries" => format!("Update history entries: {rest}"),
+        "restore_points" => format!("Restore points known: {rest}"),
+        "status" => rest.to_string(),
+        "installed_apps" => format!("Installed app records: {rest}"),
+        "total_storage" => format!("App storage: {rest}"),
+        "defaults" => format!("Default handlers set: {rest}"),
+        "startup_enabled" => format!("Startup entries enabled: {rest}"),
+        "boot_impact" => format!("Startup boot impact: {rest}"),
+        "conflicts" => format!("Default conflicts: {rest}"),
+        "slot" => format!("Default {}", rest.replace(':', ": ")),
+        "monitors" => format!("Displays registered: {rest}"),
+        "arrangement" => format!("Multiple displays: {}", rest.replace('-', " ")),
+        "primary" => format!("Main display: {rest}"),
+        "night_light_enabled" => {
+            format!("Night light: {}", if rest == "true" { "on" } else { "off" })
+        }
+        "night_light_schedule" => format!("Night light schedule: {}", rest.replace('-', " ")),
+        "text_size_pct" => format!("Text size: {rest}%"),
+        "density_preset" => format!("Density preset: {rest}"),
+        "monitor" => format!("Display {}", rest.replace(':', " - ")),
+        "current_user" => format!("Signed in: {}", rest.replace(':', " - ")),
+        "other_users" => format!("Other users: {rest}"),
+        "require_signin" => format!("Require sign-in: {}", rest.replace('-', " ")),
+        "guest_enabled" => format!(
+            "Guest account: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "signin_method" => format!("Sign-in {}", rest.replace(':', ": ")),
+        "theme" => format!("Theme: {rest}"),
+        "accent" => format!("Accent: {rest}"),
+        "accent_contrast" => format!("Accent contrast: {}", rest.replace(':', " - ")),
+        "wallpaper" => format!("Wallpaper: {rest}"),
+        "wallpaper_fit" => format!("Wallpaper fit: {rest}"),
+        "lock_background" => format!("Lock background: {}", rest.replace('_', " ")),
+        "lock_fun_facts" => format!(
+            "Lock fun facts: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "start_layout" => format!("Start layout: {}", rest.replace('_', " ")),
+        "taskbar_alignment" => format!("Taskbar alignment: {rest}"),
+        "taskbar_badges" => format!(
+            "Taskbar badges: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "saved_themes" => format!("Saved themes: {rest}"),
+        "wifi_enabled" => format!("Wi-Fi: {}", if rest == "true" { "on" } else { "off" }),
+        "airplane_mode" => format!(
+            "Airplane mode: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "connectivity" => rest.to_string(),
+        "saved_wifi" => format!("Known networks: {rest}"),
+        "vpn_profiles" => format!("VPN profiles: {rest}"),
+        "proxy_mode" => format!("Proxy: {rest}"),
+        "data_limit" => format!("Data limit: {rest}"),
+        "data_used" => format!("Data used: {rest}"),
+        "hotspot_enabled" => format!("Hotspot: {}", if rest == "true" { "on" } else { "off" }),
+        "timezone" => format!("Time zone: {rest}"),
+        "sync" => format!("Clock sync: {rest}"),
+        "hour_cycle" => format!("Hour cycle: {rest}"),
+        "time_preview" => format!("Time preview: {rest}"),
+        "region" => format!("Region: {rest}"),
+        "display_language" => format!("Display language: {rest}"),
+        "keyboard_layouts" => format!("Keyboard layouts: {rest}"),
+        "additional_clocks" => format!("Additional clocks: {rest}"),
+        "camera" => format!(
+            "Camera access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "microphone" => format!(
+            "Microphone access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "location" => format!(
+            "Location access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "contacts" => format!(
+            "Contacts access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "diagnostics_level" => format!("Diagnostics level: {rest}"),
+        "advertising_id" => format!(
+            "Advertising ID: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "app_grants" => format!("App permission grants: {rest}"),
+        "encryption" => rest.to_string(),
+        "protection_health" => format!("Protection health: {rest}"),
+        "game_mode" => format!("Game mode: {}", if rest == "true" { "on" } else { "off" }),
+        "game_bar" => format!("Game bar: {}", if rest == "true" { "on" } else { "off" }),
+        "overlay" => format!("Overlay: {}", if rest == "true" { "on" } else { "off" }),
+        "captures" => format!("Captures: {}", if rest == "true" { "on" } else { "off" }),
+        "background_record" => format!(
+            "Background recording: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "max_record_mins" => format!("Max recording: {rest} min"),
+        "gpu_preference" => format!("GPU preference: {}", rest.replace('-', " ")),
+        "games" => format!("Game profiles: {rest}"),
+        "network_latency" => format!("Network latency: {rest}"),
+        "contrast_mode" => format!("Contrast: {rest}"),
+        "text_scale_pct" => format!("Text size: {rest}%"),
+        "magnifier" => format!("Magnifier: {}", if rest == "true" { "on" } else { "off" }),
+        "color_filter_kind" => format!("Colour filter: {rest}"),
+        "narrator" => format!("Narrator: {}", if rest == "true" { "on" } else { "off" }),
+        "captions" => format!("Captions: {}", if rest == "true" { "on" } else { "off" }),
+        "sticky_keys" => format!("Sticky keys: {}", if rest == "true" { "on" } else { "off" }),
+        "eye_control" => format!("Eye control: {}", if rest == "true" { "on" } else { "off" }),
+        "snap" => format!(
+            "Snap windows: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "snap_assist" => format!("Snap assist: {}", if rest == "true" { "on" } else { "off" }),
+        "alt_tab_scope" => format!("Alt-Tab scope: {}", rest.replace('-', " ")),
+        "alt_tab_tabs" => format!("Alt-Tab tabs: {}", rest.replace('-', " ")),
+        "desktops" => format!("Virtual desktops: {rest}"),
+        "desktop_names" => format!("Desktop names: {}", rest.replace(',', ", ")),
+        "tiling" => format!("Tiling: {rest}"),
+        "timeline" => format!(
+            "Activity timeline: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "cross_device_resume" => format!(
+            "Cross-device resume: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "pointer_speed_pct" => format!("Pointer speed: {rest}%"),
+        "primary_button" => format!("Primary button: {rest}"),
+        "scroll_mode" => format!("Scroll by: {rest}"),
+        "keyboard_layout" => format!("Keyboard layout: {rest}"),
+        "repeat_delay_ms" => format!("Key repeat delay: {rest} ms"),
+        "shortcuts" => format!("Shortcuts: {rest}"),
+        "touchpad" => format!("Touchpad: {}", if rest == "true" { "on" } else { "off" }),
+        "pen_handedness" => format!("Pen handedness: {rest}"),
+        "touch_keyboard" => format!(
+            "Touch keyboard: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "ui_font" => format!("UI font: {rest}"),
+        "mono_font" => format!("Monospace font: {rest}"),
+        "serif_font" => format!("Serif font: {rest}"),
+        "font_smoothing" => format!("Font smoothing: {rest}"),
+        "font_hinting" => format!("Font hinting: {rest}"),
+        "fallback_order" => format!("Fallback order: {rest}"),
+        "show_hidden_fonts" => format!(
+            "Show hidden fonts: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "charmap_block" => format!("Character map block: {rest}"),
+        "font_faces" => format!("Font faces stored: {rest}"),
+        "colour_intent" => format!("Rendering intent: {rest}"),
+        "accent_history" => format!("Accent history: {rest}"),
+        "transparency_effects" => format!(
+            "Transparency effects: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "animation_effects" => format!(
+            "Animation effects: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "visual_effects" => format!("Visual effects: {rest}"),
+        "cursor_theme" => format!("Cursor theme: {rest}"),
+        "cursor_size_px" => format!("Cursor size: {rest} px"),
+        "colour_profiles" => format!("Colour profiles stored: {rest}"),
+        "speech_enabled" => format!(
+            "Speech recognition: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "dictation" => format!("Dictation: {}", if rest == "true" { "on" } else { "off" }),
+        "voice_commands" => format!(
+            "Voice commands: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "push_to_talk" => format!(
+            "Push to talk: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "recognition_language" => format!("Recognition language: {rest}"),
+        "tts_voice" => format!("Text-to-speech voice: {rest}"),
+        "tts_rate_wpm" => format!("Speech rate: {rest} wpm"),
+        "typing_suggestions" => format!(
+            "Typing suggestions: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "voice_typing" => format!(
+            "Voice typing: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "recordings_retained" => format!("Recordings retained: {rest}"),
+        "remote_desktop" => format!(
+            "Remote desktop: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "remote_port" => format!("Remote port: {rest}"),
+        "network_level_auth" => format!(
+            "Network-level auth: {}",
+            if rest == "true" { "required" } else { "off" }
+        ),
+        "remote_assistance" => format!(
+            "Remote assistance: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "casting" => format!("Casting: {}", if rest == "true" { "on" } else { "off" }),
+        "casting_discoverable" => format!(
+            "Casting discoverable: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "casting_require_pin" => format!(
+            "Casting PIN: {}",
+            if rest == "true" {
+                "required"
+            } else {
+                "not required"
+            }
+        ),
+        "phone_link" => format!("Phone link: {}", if rest == "true" { "on" } else { "off" }),
+        "current_dialing_location" => format!(
+            "Dialing location: {}",
+            if rest.is_empty() { "none" } else { rest }
+        ),
+        "storage_sense" => format!(
+            "Storage sense: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "storage_sense_cadence" => format!("Cleanup cadence: {rest}"),
+        "temp_days" => format!("Delete temp after: {rest} days"),
+        "trash_days" => format!("Empty trash after: {rest} days"),
+        "low_space_warn_pct" => format!("Low-space warning: {rest}%"),
+        "cleanup_confirm_required" => format!(
+            "Cleanup confirmation: {}",
+            if rest == "true" { "required" } else { "off" }
+        ),
+        "optimize_enabled" => format!(
+            "Optimize schedule: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "optimize_cadence" => format!("Optimize cadence: {rest}"),
+        "warn_overcommit" => format!(
+            "Pool overcommit warning: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "volumes" => format!("Volumes seen: {rest}"),
+        "developer_mode" => format!(
+            "Developer mode: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "device_discovery" => format!(
+            "Device discovery: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "terminal_default" => format!("Terminal default: {rest}"),
+        "clipboard_history" => format!(
+            "Clipboard history: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "clipboard_sync" => format!(
+            "Clipboard sync: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "rotation_lock" => format!(
+            "Rotation lock: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "tablet_mode" => format!("Tablet mode: {}", if rest == "true" { "on" } else { "off" }),
+        "sensor_access" => format!("Sensor access: {rest}"),
+        "scheduler_enabled" => format!(
+            "Task scheduler: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "active_power_plan" => format!("Active power plan: {rest}"),
+        "about" => format!("About: {rest}"),
+        "load_error" => format!("State file problem: {rest}"),
+        "executor" => format!("Executor: {rest}"),
+        "scan" => format!("Scan executed: {rest}"),
+        "finding" => format!("Finding: {rest}"),
+        "probes" => format!("Probes executed: {rest}"),
+        "probe" => format!("Probe {rest}"),
+        "perf" => format!("Measured: {rest}"),
+        "measured" => format!("Measured {rest}"),
+        "budget-compare" => format!("Budget compare: {rest}"),
+        "extension-verify" => format!("Verify executed: {rest}"),
+        "extension-detail" => format!("Detail: {rest}"),
+        "grant-ledger" => format!("Grant ledger: {rest}"),
+        "layout-diff" => format!("Layout diff executed: {rest}"),
+        "diff" => format!("Diff {rest}"),
+        "guest-isolation" => format!("Isolation proof executed: {rest}"),
+        "honesty" => format!("Honesty: {rest}"),
+        _ => row.replace('_', " "),
+    }
+}
+
+/// Grouped applet/registry card content (shell-next21): pick
+/// the human summary rows, append the honest host-leg note.
+/// Scoped host-executor state dir (shell-next28): the
+/// guarded applet-backend state dir, or CRABBY_HOSTEXEC_DIR
+/// for isolated QA. Executors refuse anything outside it.
+fn hostexec_state_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_HOSTEXEC_DIR") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    crabby_shell::settings_applet_backends::default_roots().state_dir
+}
+
+/// Run a non-destructive host leg from a card button and
+/// return its executed rows. Destructive legs (quarantine,
+/// migrate, reset, layout apply/rollback, grant recording,
+/// guest wipe) are host-confirmed CLI only.
+fn hostexec_card_rows(leg: &str) -> Vec<String> {
+    use crabby_shell::host_exec;
+    let dir = hostexec_state_dir();
+    let now = unix_now();
+    let result = match leg {
+        "probes" => {
+            let outcomes = host_exec::run_probes(&|k| std::env::var(k).ok());
+            let available = outcomes.iter().filter(|o| o.status == "available").count();
+            host_exec::journal(
+                &dir,
+                "probes",
+                "run",
+                &format!("{available} of {} probes available", outcomes.len()),
+                now,
+            );
+            Ok(host_exec::probe_rows(&outcomes))
+        }
+        "staterepair" => host_exec::scan_state_dir(&dir).map(|scan| {
+            host_exec::journal(
+                &dir,
+                "staterepair",
+                "scan",
+                &format!(
+                    "{} ok, {} migration-available, {} corrupt",
+                    scan.count("ok"),
+                    scan.count("migration-available"),
+                    scan.count("corrupt")
+                ),
+                now,
+            );
+            scan.rows()
+        }),
+        "perf" => host_exec::measure_perf(&dir, 25, now),
+        "extensions" => {
+            host_exec::verify_extension(&dir.join("extensions").join("demo")).map(|verify| {
+                host_exec::journal(
+                    &dir,
+                    "extensions",
+                    "verify",
+                    &format!("{} trust {}", verify.id, verify.trust),
+                    now,
+                );
+                let mut rows = verify.rows();
+                rows.extend(host_exec::ledger_rows(&dir));
+                rows
+            })
+        }
+        "layout" => std::fs::read_to_string(dir.join("layout_export.txt"))
+            .ok()
+            .filter(|b| !b.trim().is_empty())
+            .map(Ok)
+            .unwrap_or_else(|| host_exec::export_layout(&dir))
+            .and_then(|bundle| host_exec::diff_layout(&dir, &bundle))
+            .map(|diff| {
+                host_exec::journal(
+                    &dir,
+                    "layout",
+                    "diff",
+                    &format!("{} surface(s) would change", diff.changed),
+                    now,
+                );
+                diff.rows
+            }),
+        "guest" => host_exec::guest_proof(&dir.join("users")).map(|rows| {
+            host_exec::journal(
+                &dir.join("users"),
+                "guest",
+                "proof",
+                "isolation proof executed",
+                now,
+            );
+            rows
+        }),
+        // Shell-next29 legs: read-only probes and scoped
+        // model/index execution; nothing destructive, no
+        // power/print/compositor/kiosk/code execution.
+        "session" => {
+            let rows = host_exec::session_power_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(
+                &dir,
+                "session",
+                "probe",
+                "session/power probes executed read-only",
+                now,
+            );
+            Ok(rows)
+        }
+        "cups" => {
+            let rows = host_exec::cups_rows();
+            host_exec::journal(&dir, "cups", "probe", "CUPS probes executed read-only", now);
+            Ok(rows)
+        }
+        "indexer" => {
+            let corpus = dir.join("indexer").join("corpus");
+            let seeded = if corpus.is_dir() {
+                Ok(Vec::new())
+            } else {
+                host_exec::seed_demo_corpus(&dir)
+            };
+            seeded.and_then(|mut rows| {
+                let build = host_exec::build_index(&dir, &corpus, now)?;
+                rows.extend(build.rows());
+                rows.extend(host_exec::query_index(&dir, "indexer", false)?);
+                Ok(rows)
+            })
+        }
+        "ime" => Ok(host_exec::ime_a11y_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "compositor" => {
+            let rows = host_exec::compositor_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(
+                &dir,
+                "compositor",
+                "probe",
+                "compositor probes executed read-only",
+                now,
+            );
+            Ok(rows)
+        }
+        "kiosk" => host_exec::kiosk_proof(&dir, now),
+        "sandbox" => {
+            let ext = dir.join("extensions").join("demo");
+            let seeded = if ext.join("manifest.txt").is_file() {
+                Ok(Vec::new())
+            } else {
+                host_exec::seed_demo_extension(&ext)
+            };
+            seeded.and_then(|mut rows| {
+                rows.extend(host_exec::sandbox_proof(&dir, now)?);
+                Ok(rows)
+            })
+        }
+        // Shell-next30 depth legs: scoped/fixture/read-only
+        // execution; no power/print/code/compositor control.
+        "indexer-deep" => crabby_shell::host_deep::indexer_deep_proof(&dir, now),
+        "dbus" => Ok(crabby_shell::host_deep::dbus_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "ipp" => Ok(crabby_shell::host_deep::ipp_rows(&dir, now)),
+        "ext-runtime" => crabby_shell::host_deep::extension_runtime_proof(&dir, now),
+        "compositor-deep" => Ok(crabby_shell::host_deep::compositor_deep_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "session-deep" => crabby_shell::host_deep::session_deep_rows(&dir, now),
+        "a11y-deep" => {
+            crabby_shell::host_deep::a11y_deep_rows(&dir, &|k| std::env::var(k).ok(), now)
+        }
+        // Shell-next31 next-depth legs: scoped/fixture/
+        // read-only execution; no power/print/code/
+        // compositor/session control.
+        "indexer-watch" => crabby_shell::host_next::indexer_watch_proof(&dir, now),
+        "dbus-props" => Ok(crabby_shell::host_next::dbus_props_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wayland-proto" => Ok(crabby_shell::host_next::wayland_proto_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wasm-deep" => crabby_shell::host_next::extension_wasm_deep_proof(&dir, now),
+        "ipp-hardened" => Ok(crabby_shell::host_next::ipp_hardened_rows(&dir, now)),
+        "session-inhibit" => crabby_shell::host_next::session_inhibit_rows(&dir, now),
+        "a11y-tree" => crabby_shell::host_next::a11y_tree_rows(&dir, now),
+        // Shell-next32 next2-depth legs: scoped/fixture/
+        // loopback-fake-server execution; no power/print/
+        // third-party-code/compositor/session control.
+        "indexer-inotify" => crabby_shell::host_next2::inotify_watch_proof(&dir, now),
+        "dbus-signals" => Ok(crabby_shell::host_next2::dbus_signals_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wayland-xdg" => Ok(crabby_shell::host_next2::wayland_xdg_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wasm-interp" => crabby_shell::host_next2::wasm_interp_proof(&dir, now),
+        "ipp-localhost" => Ok(crabby_shell::host_next2::ipp_localhost_rows(&dir, now)),
+        "session-lockseat" => crabby_shell::host_next2::session_lockseat_rows(&dir, now),
+        "a11y-events" => crabby_shell::host_next2::a11y_events_rows(&dir, now),
+        "kiosk-gate" => crabby_shell::host_next2::kiosk_gate_proof(&dir, now),
+        // Shell-next33 next3-depth legs: scoped/fixture/
+        // loopback-fake-server/fake-socket execution; no
+        // power/print/third-party-code/compositor/session
+        // control, live services read-only if present.
+        "indexer-recursive" => crabby_shell::host_next3::recursive_watch_proof(&dir, now),
+        "dbus-live" => Ok(crabby_shell::host_next3::dbus_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wayland-live" => Ok(crabby_shell::host_next3::wayland_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wasm-control" => crabby_shell::host_next3::wasm_control_proof(&dir, now),
+        "ipp-attrs" => Ok(crabby_shell::host_next3::ipp_attrs_rows(&dir, now)),
+        "session-logind" => crabby_shell::host_next3::session_logind_rows(&dir, now),
+        "a11y-registry" => crabby_shell::host_next3::a11y_registry_rows(&dir, now),
+        "kiosk-ime" => crabby_shell::host_next3::kiosk_ime_proof(&dir, now),
+        // Shell-next34 next4-depth legs: scoped/fixture/
+        // loopback-fake-server/fake-socket execution; no
+        // power/print/third-party-code/compositor/session
+        // control, job creation plan-only with send refusal.
+        "indexer-persist" => crabby_shell::host_next4::indexer_persist_proof(&dir, now),
+        "dbus-introspect" => Ok(crabby_shell::host_next4::dbus_introspect_rows(&dir, now)),
+        "wayland-surface" => Ok(crabby_shell::host_next4::wayland_surface_rows(&dir, now)),
+        "wasm-bulk" => crabby_shell::host_next4::wasm_bulk_proof(&dir, now),
+        "ipp-jobs" => Ok(crabby_shell::host_next4::ipp_jobs_rows(&dir, now)),
+        "logind-inhibit" => crabby_shell::host_next4::logind_inhibit_rows(&dir, now),
+        "a11y-component" => crabby_shell::host_next4::a11y_component_rows(&dir, now),
+        "kiosk-policy" => crabby_shell::host_next4::kiosk_policy_proof(&dir, now),
+        // Shell-next35 next5-depth legs: scoped/fixture/
+        // loopback-fake-server/fake-socket execution; no
+        // power/print/third-party-code/compositor/session
+        // control, signal emission model + fake peer only.
+        "indexer-query" => crabby_shell::host_next5::indexer_query_proof(&dir, now),
+        "dbus-signal" => Ok(crabby_shell::host_next5::dbus_signal_rows(&dir, now)),
+        "wayland-dnd" => Ok(crabby_shell::host_next5::wayland_dnd_rows(&dir, now)),
+        "wasm-simd" => crabby_shell::host_next5::wasm_simd_proof(&dir, now),
+        "ipp-template" => Ok(crabby_shell::host_next5::ipp_template_rows(&dir, now)),
+        "logind-session" => crabby_shell::host_next5::logind_session_rows(&dir, now),
+        "a11y-hyperlink" => crabby_shell::host_next5::a11y_hyperlink_rows(&dir, now),
+        "kiosk-multi" => crabby_shell::host_next5::kiosk_multi_proof(&dir, now),
+        // Shell-next36 next6-depth legs: scoped/generated/
+        // fixture/loopback-fake-server/fake-socket execution;
+        // no power/print/third-party-code/compositor/session
+        // control, fd-passing model + fake bus only.
+        "indexer-scale" => crabby_shell::host_next6::indexer_scale_proof(&dir, now),
+        "dbus-fd" => Ok(crabby_shell::host_next6::dbus_fd_rows(&dir, now)),
+        "wayland-output" => Ok(crabby_shell::host_next6::wayland_output_rows(&dir, now)),
+        "wasm-vector" => crabby_shell::host_next6::wasm_vector_proof(&dir, now),
+        "ipp-progress" => Ok(crabby_shell::host_next6::ipp_progress_rows(&dir, now)),
+        "logind-users" => crabby_shell::host_next6::logind_users_rows(&dir, now),
+        "a11y-action" => crabby_shell::host_next6::a11y_action_rows(&dir, now),
+        "kiosk-watchdog" => crabby_shell::host_next6::kiosk_watchdog_proof(&dir, now),
+        // Shell-next37 next7-depth legs: scoped/generated/
+        // fixture/loopback-fake-server execution; no power/
+        // print/third-party-code/compositor/session control,
+        // variant/match-rule model + fake server only.
+        "indexer-rank" => crabby_shell::host_next7::indexer_rank_proof(&dir, now),
+        "dbus-variant" => Ok(crabby_shell::host_next7::dbus_variant_rows(&dir, now)),
+        "wayland-input" => Ok(crabby_shell::host_next7::wayland_input_rows(&dir, now)),
+        "wasm-global" => crabby_shell::host_next7::wasm_global_proof(&dir, now),
+        "ipp-finish" => Ok(crabby_shell::host_next7::ipp_finish_rows(&dir, now)),
+        "logind-schedule" => crabby_shell::host_next7::logind_schedule_rows(&dir, now),
+        "a11y-collection" => crabby_shell::host_next7::a11y_collection_rows(&dir, now),
+        "kiosk-allowlist" => crabby_shell::host_next7::kiosk_allowlist_proof(&dir, now),
+        _ => Err(format!("unknown host leg {leg}")),
+    };
+    match result {
+        Ok(rows) => rows,
+        Err(e) => vec![format!("executor:refused: {e}")],
+    }
+}
+
+fn group_card21(
+    lines: &[String],
+    prefixes: &[&str],
+    title: String,
+    buttons: Vec<String>,
+    note: &str,
+    empty: &str,
+) -> (String, Vec<String>, Vec<String>) {
+    let rows: Vec<String> = if lines.is_empty() {
+        vec![empty.to_string()]
+    } else if lines.iter().any(|r| {
+        r.starts_with("scan:")
+            || r.starts_with("probes:")
+            || r.starts_with("perf:")
+            || r.starts_with("extension-verify:")
+            || r.starts_with("layout-diff:")
+            || r.starts_with("guest-isolation:")
+            || r.starts_with("session-power:")
+            || r.starts_with("cups-print:")
+            || r.starts_with("indexer-build:")
+            || r.starts_with("ime-accessibility:")
+            || r.starts_with("compositor:")
+            || r.starts_with("kiosk-lockdown:")
+            || r.starts_with("sandbox-proof:")
+            || r.starts_with("indexer-deep:")
+            || r.starts_with("dbus-wire:")
+            || r.starts_with("ipp-encode:")
+            || r.starts_with("ext-runtime:")
+            || r.starts_with("compositor-deep:")
+            || r.starts_with("session-deep:")
+            || r.starts_with("a11y-deep:")
+            || r.starts_with("watch-index:")
+            || r.starts_with("dbus-props:")
+            || r.starts_with("wayland-proto:")
+            || r.starts_with("wasm-deep:")
+            || r.starts_with("ipp-hardened:")
+            || r.starts_with("session-inhibit:")
+            || r.starts_with("a11y-tree:")
+            || r.starts_with("inotify-watch:")
+            || r.starts_with("dbus-signals:")
+            || r.starts_with("wayland-xdg:")
+            || r.starts_with("wasm-interp:")
+            || r.starts_with("ipp-localhost:")
+            || r.starts_with("session-lockseat:")
+            || r.starts_with("a11y-events:")
+            || r.starts_with("kiosk-gate:")
+            || r.starts_with("inotify-recursive:")
+            || r.starts_with("dbus-live:")
+            || r.starts_with("wayland-live:")
+            || r.starts_with("wasm-control:")
+            || r.starts_with("ipp-attrs:")
+            || r.starts_with("session-logind:")
+            || r.starts_with("a11y-registry:")
+            || r.starts_with("kiosk-ime:")
+            || r.starts_with("indexer-persist:")
+            || r.starts_with("dbus-introspect:")
+            || r.starts_with("wayland-surface:")
+            || r.starts_with("wasm-bulk:")
+            || r.starts_with("ipp-jobs:")
+            || r.starts_with("logind-inhibit:")
+            || r.starts_with("a11y-component:")
+            || r.starts_with("kiosk-policy:")
+            || r.starts_with("indexer-query:")
+            || r.starts_with("dbus-signal:")
+            || r.starts_with("wayland-dnd:")
+            || r.starts_with("wasm-simd:")
+            || r.starts_with("ipp-template:")
+            || r.starts_with("logind-session:")
+            || r.starts_with("a11y-hyperlink:")
+            || r.starts_with("kiosk-multi:")
+            || r.starts_with("indexer-scale:")
+            || r.starts_with("dbus-fd:")
+            || r.starts_with("wayland-output:")
+            || r.starts_with("wasm-vector:")
+            || r.starts_with("ipp-progress:")
+            || r.starts_with("logind-users:")
+            || r.starts_with("a11y-action:")
+            || r.starts_with("kiosk-watchdog:")
+            || r.starts_with("indexer-rank:")
+            || r.starts_with("dbus-variant:")
+            || r.starts_with("wayland-input:")
+            || r.starts_with("wasm-global:")
+            || r.starts_with("ipp-finish:")
+            || r.starts_with("logind-schedule:")
+            || r.starts_with("a11y-collection:")
+            || r.starts_with("kiosk-allowlist:")
+    }) {
+        // Shell-next28 executor result view: real executed
+        // rows (scan findings, probe outcomes incl.
+        // unavailable, measured timings, verify trust, diff,
+        // isolation proof), confirm tokens hidden from cards.
+        lines
+            .iter()
+            .filter(|r| {
+                !r.starts_with("confirm_token:")
+                    && !r.starts_with("plan_hash:")
+                    && !r.starts_with("diff_hash:")
+                    && !r.starts_with("verify_hash:")
+                    && !r.starts_with("wipe_plan_hash:")
+            })
+            .take(9)
+            .map(|r| humanize_surface_row(r))
+            .collect()
+    } else if lines.iter().any(|r| r.starts_with("plan")) {
+        lines
+            .iter()
+            .take(9)
+            .map(|r| humanize_surface_row(r))
+            .collect()
+    } else {
+        let mut picked: Vec<String> = lines
+            .iter()
+            .filter(|r| prefixes.iter().any(|k| r.starts_with(k)) || r.starts_with("executor:"))
+            .map(|r| humanize_surface_row(r))
+            .collect();
+        // Keep the executor journal tail visible on the card.
+        if let Some(pos) = picked.iter().position(|r| r.starts_with("Executor:")) {
+            let entry = picked.remove(pos);
+            picked.insert(1.min(picked.len()), entry);
+        }
+        picked.truncate(9);
+        picked.push(note.to_string());
+        picked
+    };
+    (title, rows, buttons)
+}
+
+fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<String>) {
+    match term {
+        "quick" => {
+            let ctx = shell.quick_context();
+            let rows = shell.quick.state_rows(&shell.settings, &ctx);
+            let mut lines: Vec<String> = rows
+                .iter()
+                .filter(|r| {
+                    r.starts_with("header:")
+                        || r.starts_with("visible:")
+                        || r.starts_with("tile:")
+                        || r.starts_with("slider:")
+                        || r.starts_with("health:")
+                })
+                .take(9)
+                .map(|r| humanize_surface_row(r))
+                .collect();
+            if !lines.iter().any(|l| l.starts_with("Settings health:")) {
+                lines.push("Settings health: no contradictions found".into());
+            }
+            lines.push(
+                "Panel edits run host backends; agent/CLI writes are stored preferences (Partial)."
+                    .into(),
+            );
+            (
+                shell.locale.t("quick_settings").into(),
+                lines,
+                vec![
+                    shell.locale.t("add_tile").into(),
+                    shell.locale.t("remove_tile").into(),
+                    shell.locale.t("reset").into(),
+                    "Night light".into(),
+                ],
+            )
+        }
+        "switcher" => {
+            let mgr = shell.workspaces.manager();
+            let rows = shell.switcher_surface.state_rows(
+                mgr.windows(),
+                mgr.mru(),
+                mgr.current(),
+                mgr.focused(),
+            );
+            let lines: Vec<String> = rows
+                .into_iter()
+                .filter(|r| !r.starts_with("attached:"))
+                .take(10)
+                .map(|r| humanize_surface_row(&r))
+                .collect();
+            (
+                shell.locale.t("window_switcher").into(),
+                lines,
+                vec![
+                    shell.locale.t("grouping").into(),
+                    shell.locale.t("scope").into(),
+                    shell.locale.t("order").into(),
+                    shell.locale.t("reset").into(),
+                ],
+            )
+        }
+        "idle" => {
+            let lines: Vec<String> = if shell.idle_lines.is_empty() {
+                vec!["Idle state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .idle_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("idle_timeouts").into(),
+                lines,
+                vec![
+                    "Lock 5 min".into(),
+                    "Lock 15 min".into(),
+                    "Lock never".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+
+        "family" => {
+            let lines: Vec<String> = if shell.family_lines.is_empty() {
+                vec!["Family state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .family_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("family_safety").into(),
+                lines,
+                vec![
+                    "Purchase approval".into(),
+                    "Limit first child 2h".into(),
+                    "Bedtime 21-7".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "policy" => {
+            let lines: Vec<String> = if shell.policy_lines.is_empty() {
+                vec!["Policy state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .policy_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("group_policy").into(),
+                lines,
+                vec![
+                    "Scope: computer".into(),
+                    "Scope: user".into(),
+                    "Agent access off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "search-privacy" => {
+            let lines: Vec<String> = if shell.search_lines.is_empty() {
+                vec!["Search prefs load on the next surface poll.".into()]
+            } else {
+                shell
+                    .search_lines
+                    .iter()
+                    .filter(|r| {
+                        !r.starts_with("attached:")
+                            && !r.starts_with("pref:file_search")
+                            && !r.starts_with("pref:index.follow")
+                            && !r.starts_with("pref:index.include")
+                            && !r.starts_with("pref:semantic.ask")
+                            && !r.starts_with("pref:semantic.redact")
+                            && !r.starts_with("pref:agent.require")
+                            && !r.starts_with("pref:agent.allow")
+                            && !r.starts_with("pref:history.record_opened")
+                            && !r.starts_with("pref:history.clear")
+                            && !r.starts_with("pref:web.personalized")
+                            && !r.starts_with("pref:web.search")
+                    })
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("search_privacy").into(),
+                lines,
+                vec![
+                    "Private by default".into(),
+                    "Record queries".into(),
+                    "Web search".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "plans" => {
+            let lines: Vec<String> = if shell.plans_lines.is_empty() {
+                vec!["Applet plans load on the next surface poll.".into()]
+            } else {
+                shell
+                    .plans_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("applet_plans").into(),
+                lines,
+                vec![
+                    "Stored summary".into(),
+                    "Optimize preview".into(),
+                    "Remote preview".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "sound-mic" => {
+            let lines: Vec<String> = if shell.sound_lines.is_empty() {
+                vec!["Sound state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .sound_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "output_device:",
+                            "master_volume:",
+                            "muted:",
+                            "spatial:",
+                            "microphone_enabled:",
+                            "mic_access:",
+                            "capture_indicator:",
+                            "per_app_apps:",
+                            "app_volume:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; host audio leg applies them, mic enforcement is the portal leg.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("sound_mic").into(),
+                lines,
+                vec![
+                    if shell.sound.settings.muted {
+                        "Unmute".into()
+                    } else {
+                        "Mute".into()
+                    },
+                    "Mic deny all".into(),
+                    "Spatial toggle".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "power-battery" => {
+            let lines: Vec<String> = if shell.power_lines.is_empty() {
+                vec!["Power state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .power_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "battery:",
+                            "on_ac:",
+                            "saver_active:",
+                            "profile_battery:",
+                            "effective_profile:",
+                            "timeout_battery_sleep:",
+                            "saver_threshold:",
+                            "critical_pct:",
+                            "charge_limit_pct:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; host power leg applies them, nothing sleeps or shuts down here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("power_battery").into(),
+                lines,
+                vec![
+                    "Saver at 20%".into(),
+                    "Battery balanced".into(),
+                    "Sleep 15 min".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "focus" => {
+            let lines: Vec<String> = if shell.focus_lines.is_empty() {
+                vec!["Focus state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .focus_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "global_enabled:",
+                            "banners:",
+                            "badges:",
+                            "history:",
+                            "group_by_app:",
+                            "lock_preview:",
+                            "focus_profiles:",
+                            "focus_session:",
+                            "focus_profile:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; daemon leg enforces delivery, no notification content is read.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("notifications_focus").into(),
+                lines,
+                vec![
+                    "DND 1 hour".into(),
+                    if shell.focus.settings.global.banners_enabled {
+                        "Banners off".into()
+                    } else {
+                        "Banners on".into()
+                    },
+                    "Group by app".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "devices" => {
+            let lines: Vec<String> = if shell.devices_lines.is_empty() {
+                vec!["Devices state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .devices_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "bluetooth_enabled:",
+                            "bluetooth_discoverable:",
+                            "bluetooth_adapters:",
+                            "printers:",
+                            "scanners:",
+                            "cameras:",
+                            "default_printer:",
+                            "autoplay_enabled:",
+                            "autoplay:removable_drive:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs plus read-only inventory; nothing pairs, prints or scans here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("devices_autoplay").into(),
+                lines,
+                vec![
+                    if shell.devices.config.bluetooth_discoverable {
+                        "Discoverable off".into()
+                    } else {
+                        "Discoverable on".into()
+                    },
+                    "Autoplay ask".into(),
+                    "USB notices".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "update-recovery" => {
+            let lines: Vec<String> = if shell.update_lines.is_empty() {
+                vec!["Update state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .update_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "channel:",
+                            "auto_check:",
+                            "active_hours:",
+                            "pause_active:",
+                            "pending_restart:",
+                            "delivery_enabled:",
+                            "optional_updates:",
+                            "history_entries:",
+                            "restore_points:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; update backend leg checks and installs, recovery is preview only.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("update_recovery").into(),
+                lines,
+                vec![
+                    "Pause 7 days".into(),
+                    "Active 8-22".into(),
+                    "Check now".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "apps-defaults" => {
+            let lines: Vec<String> = if shell.apps_lines.is_empty() {
+                vec!["Apps state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .apps_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "installed_apps:",
+                            "total_storage:",
+                            "defaults:",
+                            "startup_enabled:",
+                            "boot_impact:",
+                            "conflicts:",
+                            "slot:browser:",
+                            "slot:mail:",
+                            "slot:photo:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored records; registry/xdg-mime leg applies defaults, uninstall is preview only.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("apps_defaults").into(),
+                lines,
+                vec![
+                    "Reset defaults".into(),
+                    "Recommended plan".into(),
+                    "Conflicts".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "display-graphics" => {
+            let lines: Vec<String> = if shell.display_lines.is_empty() {
+                vec!["Display state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .display_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "monitors:",
+                            "arrangement:",
+                            "primary:",
+                            "night_light_enabled:",
+                            "night_light_schedule:",
+                            "text_size_pct:",
+                            "density_preset:",
+                            "monitor:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; compositor leg applies arrangement, modes and night light."
+                            .into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("display_graphics").into(),
+                lines,
+                vec![
+                    if shell.display_surface.state.settings.night_light.enabled {
+                        "Night light off".into()
+                    } else {
+                        "Night light on".into()
+                    },
+                    "Text 115%".into(),
+                    "Extend displays".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "accounts-signin" => {
+            let lines: Vec<String> = if shell.accounts_lines.is_empty() {
+                vec!["Accounts state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .accounts_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "current_user:",
+                            "other_users:",
+                            "require_signin:",
+                            "dynamic_lock:",
+                            "guest_enabled:",
+                            "signin_method:password:",
+                            "signin_method:pin:",
+                            "signin_method:security-key:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs plus read-only inventory; no credential is stored or handled here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("accounts_signin").into(),
+                lines,
+                vec![
+                    if shell.accounts.state.dynamic_lock {
+                        "Dynamic lock off".into()
+                    } else {
+                        "Dynamic lock on".into()
+                    },
+                    "Require always".into(),
+                    "Guest off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "personalization-theme" => {
+            let lines: Vec<String> = if shell.personalization_lines.is_empty() {
+                vec!["Personalization state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .personalization_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "theme:",
+                            "accent:",
+                            "accent_contrast:",
+                            "wallpaper:",
+                            "wallpaper_fit:",
+                            "lock_background:",
+                            "lock_fun_facts:",
+                            "start_layout:",
+                            "taskbar_alignment:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; compositor leg applies theme and wallpaper.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("personalization_theme").into(),
+                lines,
+                vec![
+                    "Glass theme".into(),
+                    "Accent blue".into(),
+                    "Export plan".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "network-internet" => {
+            let lines: Vec<String> = if shell.network_lines.is_empty() {
+                vec!["Network state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .network_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "wifi_enabled:",
+                            "airplane_mode:",
+                            "connectivity:",
+                            "saved_wifi:",
+                            "vpn_profiles:",
+                            "proxy_mode:",
+                            "data_limit:",
+                            "data_used:",
+                            "hotspot_enabled:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs plus inventory; host leg connects, no password stored."
+                            .into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("network_internet").into(),
+                lines,
+                vec![
+                    if shell.network_surface.state.settings.airplane_mode {
+                        "Airplane off".into()
+                    } else {
+                        "Airplane on".into()
+                    },
+                    "Scan plan".into(),
+                    "Metered on".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "time-language" => {
+            let lines: Vec<String> = if shell.time_language_lines.is_empty() {
+                vec!["Time and language state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .time_language_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "timezone:",
+                            "sync:",
+                            "hour_cycle:",
+                            "time_preview:",
+                            "region:",
+                            "display_language:",
+                            "keyboard_layouts:",
+                            "additional_clocks:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; timedate and keyboard legs apply them.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("time_language").into(),
+                lines,
+                vec![
+                    "24h clock".into(),
+                    "Sync plan".into(),
+                    "Typing off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "privacy-security" => {
+            let lines: Vec<String> = if shell.privacy_lines.is_empty() {
+                vec!["Privacy state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .privacy_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "camera:",
+                            "microphone:",
+                            "location:",
+                            "contacts:",
+                            "diagnostics_level:",
+                            "advertising_id:",
+                            "app_grants:",
+                            "encryption:",
+                            "protection_health:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; portal leg enforces, telemetry stays off.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("privacy_security").into(),
+                lines,
+                vec![
+                    "Camera off".into(),
+                    "Decide plan".into(),
+                    "Tracking off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "gaming-captures" => {
+            let lines: Vec<String> = if shell.gaming_lines.is_empty() {
+                vec!["Gaming state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .gaming_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "game_mode:",
+                            "game_bar:",
+                            "overlay:",
+                            "captures:",
+                            "background_record:",
+                            "max_record_mins:",
+                            "gpu_preference:",
+                            "games:",
+                            "network_latency:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; host legs launch and record, nothing runs from here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("gaming_captures").into(),
+                lines,
+                vec![
+                    if shell.gaming.state.settings.game_mode.enabled {
+                        "Game mode off".into()
+                    } else {
+                        "Game mode on".into()
+                    },
+                    "Capture plan".into(),
+                    "Overlay preview".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "accessibility-vision" => {
+            let lines: Vec<String> = if shell.accessibility_lines.is_empty() {
+                vec!["Accessibility state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .accessibility_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "contrast_mode:",
+                            "text_scale_pct:",
+                            "magnifier:",
+                            "color_filter_kind:",
+                            "narrator:",
+                            "captions:",
+                            "mono_audio:",
+                            "sticky_keys:",
+                            "eye_control:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; magnifier, filter and narrator legs apply them.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("accessibility_vision").into(),
+                lines,
+                vec![
+                    "Text 125%".into(),
+                    "Contrast plan".into(),
+                    "Magnifier on".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "multitasking-windows" => {
+            let lines: Vec<String> = if shell.multitasking_lines.is_empty() {
+                vec!["Multitasking state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .multitasking_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "snap:",
+                            "snap_assist:",
+                            "alt_tab_scope:",
+                            "alt_tab_tabs:",
+                            "desktops:",
+                            "desktop_names:",
+                            "tiling:",
+                            "timeline:",
+                            "cross_device_resume:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; compositor leg snaps and switches desktops.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("multitasking_windows").into(),
+                lines,
+                vec![
+                    if shell.multitasking.state.settings.snap.snap_assist {
+                        "Snap assist off".into()
+                    } else {
+                        "Snap assist on".into()
+                    },
+                    "Snap plan".into(),
+                    "Desktop plan".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "input-devices" => {
+            let lines: Vec<String> = if shell.input_lines.is_empty() {
+                vec!["Input state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .input_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "pointer_speed_pct:",
+                            "primary_button:",
+                            "scroll_mode:",
+                            "keyboard_layout:",
+                            "repeat_delay_ms:",
+                            "shortcuts:",
+                            "touchpad:",
+                            "pen_handedness:",
+                            "touch_keyboard:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; libinput leg applies them to real devices.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("input_devices").into(),
+                lines,
+                vec![
+                    "Pointer 100%".into(),
+                    "Conflicts plan".into(),
+                    "Repeat plan".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "fonts-text" => group_card21(
+            &shell.fonts_text_lines,
+            &[
+                "ui_font:",
+                "mono_font:",
+                "serif_font:",
+                "font_smoothing:",
+                "font_hinting:",
+                "fallback_order:",
+                "show_hidden_fonts:",
+                "charmap_block:",
+                "font_faces:",
+            ],
+            shell.locale.t("fonts_text").into(),
+            vec![
+                "Smoothing grayscale".into(),
+                "Fallback plan".into(),
+                "Install plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; fontconfig leg installs and renders, nothing runs from here.",
+            "Fonts state loads on the next surface poll.",
+        ),
+        "colour-effects" => group_card21(
+            &shell.colour_lines,
+            &[
+                "colour_intent:",
+                "accent_history:",
+                "transparency_effects:",
+                "animation_effects:",
+                "visual_effects:",
+                "cursor_theme:",
+                "cursor_size_px:",
+                "colour_profiles:",
+            ],
+            shell.locale.t("colour_effects").into(),
+            vec![
+                "Transparency off".into(),
+                "Profile plan".into(),
+                "Effects plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; colord and compositor legs apply them, nothing repaints here.",
+            "Colour state loads on the next surface poll.",
+        ),
+        "speech-typing" => group_card21(
+            &shell.speech_lines,
+            &[
+                "speech_enabled:",
+                "dictation:",
+                "voice_commands:",
+                "push_to_talk:",
+                "recognition_language:",
+                "tts_voice:",
+                "tts_rate_wpm:",
+                "typing_suggestions:",
+                "recordings_retained:",
+            ],
+            shell.locale.t("speech_typing").into(),
+            vec![
+                "Dictation off".into(),
+                "TTS plan".into(),
+                "Dictation plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; speech engine leg hears and speaks, recordings never retained.",
+            "Speech state loads on the next surface poll.",
+        ),
+        "remote-casting" => group_card21(
+            &shell.remote_lines,
+            &[
+                "remote_desktop:",
+                "remote_port:",
+                "network_level_auth:",
+                "remote_assistance:",
+                "casting:",
+                "casting_discoverable:",
+                "casting_require_pin:",
+                "phone_link:",
+                "current_dialing_location:",
+            ],
+            shell.locale.t("remote_casting").into(),
+            vec![
+                "Remote off".into(),
+                "Remote plan".into(),
+                "Casting plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; remote host leg connects and casts, nothing listens here.",
+            "Remote state loads on the next surface poll.",
+        ),
+        "storage-maintenance" => group_card21(
+            &shell.storage_lines,
+            &[
+                "storage_sense:",
+                "storage_sense_cadence:",
+                "temp_days:",
+                "trash_days:",
+                "low_space_warn_pct:",
+                "cleanup_confirm_required:",
+                "optimize_enabled:",
+                "warn_overcommit:",
+                "volumes:",
+            ],
+            shell.locale.t("storage_maintenance").into(),
+            vec![
+                "Storage sense off".into(),
+                "Cleanup plan".into(),
+                "Optimize plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; cleanup is preview only and never deletes from here.",
+            "Storage state loads on the next surface poll.",
+        ),
+        "advanced-system" => group_card21(
+            &shell.advanced_lines,
+            &[
+                "developer_mode:",
+                "device_discovery:",
+                "terminal_default:",
+                "clipboard_history:",
+                "clipboard_sync:",
+                "rotation_lock:",
+                "tablet_mode:",
+                "sensor_access:",
+                "active_power_plan:",
+            ],
+            shell.locale.t("advanced_system").into(),
+            vec![
+                "Developer off".into(),
+                "About plan".into(),
+                "Diagnostics".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; host legs apply them, no task or fix runs from here.",
+            "Advanced state loads on the next surface poll.",
+        ),
+        "widgets-board" => group_card21(
+            &shell.widgets_lines,
+            &[
+                "widgets:",
+                "widget:",
+                "refresh_policy:",
+                "location_mode:",
+                "weather_source:",
+                "privacy:",
+            ],
+            shell.locale.t("widgets_board").into(),
+            vec![
+                "Add weather".into(),
+                "Board plan".into(),
+                "Weather plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Seeded local data; compositor leg renders the board, nothing fetched.",
+            "Widgets state loads on the next surface poll.",
+        ),
+        "clipboard-history" => group_card21(
+            &shell.clipboard_lines,
+            &[
+                "history_enabled:",
+                "sync_enabled:",
+                "entries:",
+                "pinned:",
+                "sensitive_masked:",
+                "entry:",
+                "mask_sensitive:",
+                "privacy:",
+            ],
+            shell.locale.t("clipboard_history").into(),
+            vec![
+                "History off".into(),
+                "Sync plan".into(),
+                "Retention plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Masked previews; clipboard portal leg pastes, nothing captured here.",
+            "Clipboard state loads on the next surface poll.",
+        ),
+        "emoji-picker" => group_card21(
+            &shell.emoji_lines,
+            &[
+                "enabled:",
+                "tab:",
+                "skin_tone:",
+                "recents:",
+                "recent_names:",
+                "favourites:",
+                "favourite_names:",
+                "catalogue_gifs:",
+            ],
+            shell.locale.t("emoji_picker").into(),
+            vec![
+                "Symbols tab".into(),
+                "Search smile".into(),
+                "GIF plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Local catalogue; input-method leg inserts, no network GIF fetch.",
+            "Emoji state loads on the next surface poll.",
+        ),
+        "snipping-tool" => group_card21(
+            &shell.snip_lines,
+            &[
+                "enabled:",
+                "mode:",
+                "delay_secs:",
+                "tool:",
+                "auto_copy:",
+                "capture_count:",
+                "capture:",
+                "annotation_tools:",
+            ],
+            shell.locale.t("snipping_tool").into(),
+            vec![
+                "Window mode".into(),
+                "Capture plan".into(),
+                "Recording plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Preview plans only; capture pipeline leg takes the screenshot.",
+            "Snip state loads on the next surface poll.",
+        ),
+        "task-view-overview" => group_card21(
+            &shell.taskview_lines,
+            &[
+                "desktops:",
+                "desktop:",
+                "active_desktop:",
+                "show_timeline:",
+                "timeline_days:",
+                "wallpaper_link:",
+                "privacy:",
+            ],
+            shell.locale.t("task_view_overview").into(),
+            vec![
+                "Add desktop".into(),
+                "Overview plan".into(),
+                "Timeline plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Desktop model stored; compositor leg renders live thumbnails.",
+            "Task view state loads on the next surface poll.",
+        ),
+        "quick-tile-edit" => group_card21(
+            &shell.quickedit_lines,
+            &[
+                "tile_count:",
+                "tile:",
+                "brightness_pct:",
+                "volume_pct:",
+                "edit_mode:",
+                "sliders_link:",
+            ],
+            shell.locale.t("quick_tile_edit").into(),
+            vec![
+                "Add VPN tile".into(),
+                "Edit plan".into(),
+                "Sliders plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Tile layout stored; host leg toggles radios and sliders live.",
+            "Quick tile state loads on the next surface poll.",
+        ),
+        "share-sheet" => group_card21(
+            &shell.share_lines,
+            &[
+                "targets:",
+                "target:",
+                "nearby_enabled:",
+                "discoverability:",
+                "require_pin:",
+                "transfer_encryption:",
+                "nearby_state:",
+                "privacy:",
+            ],
+            shell.locale.t("share_sheet").into(),
+            vec![
+                "Nearby off".into(),
+                "Nearby plan".into(),
+                "Accept plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "No radio discovery has run; nothing is sent from here.",
+            "Share state loads on the next surface poll.",
+        ),
+        "lock-greeter" => group_card21(
+            &shell.greeter_lines,
+            &[
+                "users:",
+                "user:",
+                "show_notifications:",
+                "signin_options:",
+                "accessibility_shortcuts:",
+                "wallpaper_link:",
+                "privacy:",
+            ],
+            shell.locale.t("lock_greeter").into(),
+            vec![
+                "Notifications count".into(),
+                "Sign-in plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Presence flags only; greeter leg signs in, no credential handled here.",
+            "Greeter state loads on the next surface poll.",
+        ),
+        "print-queue-depth" => group_card21(
+            &shell.printqueue_lines,
+            &[
+                "jobs:",
+                "queued:",
+                "job:",
+                "printer_status:",
+                "supplies_warn:",
+                "devices_link:",
+                "privacy:",
+            ],
+            shell.locale.t("print_queue_depth").into(),
+            vec![
+                shell.locale.t("probe_cups").into(),
+                shell.locale.t("probe_ipp").into(),
+                shell.locale.t("hardened_ipp").into(),
+                shell.locale.t("localhost_ipp").into(),
+                shell.locale.t("attrs_ipp").into(),
+                shell.locale.t("jobs_ipp").into(),
+                shell.locale.t("template_ipp").into(),
+                shell.locale.t("progress_ipp").into(),
+                shell.locale.t("finish_ipp").into(),
+                "Supplies plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Read-only CUPS probes execute (counts only); nothing printed, paused or cancelled from here.",
+            "Print queue state loads on the next surface poll.",
+        ),
+        "flyout-depth" => group_card21(
+            &shell.flyout_lines,
+            &[
+                "devices:",
+                "device:",
+                "battery_estimate:",
+                "volume_cap:",
+                "links:",
+                "privacy:",
+            ],
+            shell.locale.t("flyout_depth").into(),
+            vec![
+                "Battery saver".into(),
+                "Network plan".into(),
+                "Mixer plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "One flyout model; host leg changes radios and audio live.",
+            "Flyout state loads on the next surface poll.",
+        ),
+        "desktop-menu-depth" => group_card21(
+            &shell.desktopmenu_lines,
+            &[
+                "menu_entries:",
+                "entry:",
+                "arrangement:",
+                "system_icons:",
+                "links:",
+                "privacy:",
+            ],
+            shell.locale.t("desktop_menu_depth").into(),
+            vec![
+                "Sort by name".into(),
+                "Arrange plan".into(),
+                "Menu plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Arrangement model stored; compositor leg moves real icons.",
+            "Desktop menu state loads on the next surface poll.",
+        ),
+        "oobe-depth" => group_card21(
+            &shell.oobe_lines,
+            &[
+                "steps:",
+                "step:",
+                "resume:",
+                "account_presence:",
+                "privacy:",
+            ],
+            shell.locale.t("oobe_depth").into(),
+            vec![
+                "Resume plan".into(),
+                "Privacy plan".into(),
+                "Steps plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Privacy step never skippable; session leg runs real setup.",
+            "First-run state loads on the next surface poll.",
+        ),
+        "start-recommendations-depth" => group_card21(
+            &shell.startrecs_lines,
+            &[
+                "recommendations:",
+                "recommendation:",
+                "most_used:",
+                "layout_link:",
+                "privacy:",
+            ],
+            shell.locale.t("start_recommendations_depth").into(),
+            vec![
+                "Hide files".into(),
+                "Recommended plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Reasons are labelled heuristics; compositor Start leg renders, nothing launched.",
+            "Start recommendations state loads on the next surface poll.",
+        ),
+        "taskbar-overflow-depth" => group_card21(
+            &shell.trayoverflow_lines,
+            &["icons:", "icon:", "buttons:", "multi_monitor:", "privacy:"],
+            shell.locale.t("taskbar_overflow_depth").into(),
+            vec![
+                "Overflow plan".into(),
+                "Buttons plan".into(),
+                "Jump plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Overflow model stored; compositor taskbar leg renders tray and jump lists.",
+            "Taskbar overflow state loads on the next surface poll.",
+        ),
+        "notification-grouping-depth" => group_card21(
+            &shell.notifgroups_lines,
+            &["groups:", "group:", "ordering:", "links:", "privacy:"],
+            shell.locale.t("notification_grouping_depth").into(),
+            vec![
+                "Grouping plan".into(),
+                "Quiet plan".into(),
+                "Banner plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Counts only, contents never stored; daemon leg groups live notifications.",
+            "Notification grouping state loads on the next surface poll.",
+        ),
+        "search-provider-depth" => group_card21(
+            &shell.searchproviders_lines,
+            &[
+                "providers:",
+                "provider:",
+                "web_privacy:",
+                "indexing_link:",
+                "privacy:",
+            ],
+            shell.locale.t("search_provider_depth").into(),
+            vec![
+                shell.locale.t("build_index").into(),
+                shell.locale.t("deep_index").into(),
+                shell.locale.t("watch_index").into(),
+                shell.locale.t("inotify_index").into(),
+                shell.locale.t("recursive_index").into(),
+                shell.locale.t("persist_index").into(),
+                shell.locale.t("query_index").into(),
+                shell.locale.t("scale_index").into(),
+                shell.locale.t("rank_index").into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Scoped indexer + deep rename/tombstone/rank/verify executes locally; queries never logged.",
+            "Search provider state loads on the next surface poll.",
+        ),
+        "session-power-depth" => group_card21(
+            &shell.sessionpower_lines,
+            &["session:", "entry:", "confirmations:", "privacy:"],
+            shell.locale.t("session_power_depth").into(),
+            vec![
+                shell.locale.t("probe_session").into(),
+                shell.locale.t("deep_session").into(),
+                shell.locale.t("inhibit_session").into(),
+                shell.locale.t("lockseat_session").into(),
+                shell.locale.t("logind_session").into(),
+                shell.locale.t("inhibit_logind").into(),
+                shell.locale.t("class_logind").into(),
+                shell.locale.t("users_logind").into(),
+                shell.locale.t("schedule_logind").into(),
+                "Lock plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Session probes + deep logind/idle model execute; action plans never execute from here.",
+            "Session and power state loads on the next surface poll.",
+        ),
+        "window-rules-depth" => group_card21(
+            &shell.windowrules_lines,
+            &["rules:", "rule:", "memory:", "privacy:"],
+            shell.locale.t("window_rules_depth").into(),
+            vec![
+                shell.locale.t("probe_compositor").into(),
+                shell.locale.t("deep_compositor").into(),
+                shell.locale.t("proto_wayland").into(),
+                shell.locale.t("xdg_wayland").into(),
+                shell.locale.t("live_wayland").into(),
+                shell.locale.t("surface_wayland").into(),
+                shell.locale.t("dnd_wayland").into(),
+                shell.locale.t("output_wayland").into(),
+                shell.locale.t("input_wayland").into(),
+                "Apply plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Display probes + deep socket/DRM/window-sync execute; no window moved or launched live.",
+            "Window rules state loads on the next surface poll.",
+        ),
+        "input-method-depth" => group_card21(
+            &shell.inputmethod_lines,
+            &["methods:", "method:", "switching:", "privacy:"],
+            shell.locale.t("input_method_depth").into(),
+            vec![
+                shell.locale.t("probe_ime").into(),
+                "Candidate plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "IME/AT-SPI probes + candidate model execute; typed content never stored.",
+            "Input methods state loads on the next surface poll.",
+        ),
+        "layout-backup-depth" => group_card21(
+            &shell.layoutbackup_lines,
+            &["snapshots:", "snapshot:", "scope:", "privacy:"],
+            shell.locale.t("shell_layout_backup").into(),
+            vec![
+                shell.locale.t("layout_diff").into(),
+                "Diff plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Layout export/diff execute on scoped state; apply/rollback host-confirmed, contents counts-only.",
+            "Shell layout backup state loads on the next surface poll.",
+        ),
+        "kiosk-depth" => group_card21(
+            &shell.kiosk_lines,
+            &["kiosk:", "app:", "lockdown:", "enforcement:"],
+            shell.locale.t("kiosk_assigned_access").into(),
+            vec![
+                shell.locale.t("kiosk_proof").into(),
+                shell.locale.t("gate_kiosk").into(),
+                shell.locale.t("ime_kiosk").into(),
+                shell.locale.t("policy_kiosk").into(),
+                shell.locale.t("multi_kiosk").into(),
+                shell.locale.t("watchdog_kiosk").into(),
+                shell.locale.t("allowlist_kiosk").into(),
+                "Lockdown plan".into(),
+                "Exit plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Launch-plan + exit-gesture model executes in scoped state; no real lockdown.",
+            "Kiosk and assigned access state loads on the next surface poll.",
+        ),
+        "shell-diagnostics-depth" => group_card21(
+            &shell.shelldiag_lines,
+            &["components:", "component:", "state_files:", "privacy:"],
+            shell.locale.t("shell_diagnostics_depth").into(),
+            vec![
+                "Health plan".into(),
+                "State files plan".into(),
+                "Export plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Counters are labelled estimates; no telemetry or contents.",
+            "Shell diagnostics state loads on the next surface poll.",
+        ),
+        "accessibility-shortcuts-depth" => group_card21(
+            &shell.a11yshortcuts_lines,
+            &["shortcuts:", "shortcut:", "contrast:", "conflicts:"],
+            shell.locale.t("accessibility_shortcuts_depth").into(),
+            vec![
+                shell.locale.t("deep_a11y").into(),
+                shell.locale.t("tree_a11y").into(),
+                shell.locale.t("events_a11y").into(),
+                shell.locale.t("registry_a11y").into(),
+                shell.locale.t("component_a11y").into(),
+                shell.locale.t("hyperlink_a11y").into(),
+                shell.locale.t("action_a11y").into(),
+                shell.locale.t("collection_a11y").into(),
+                "Conflicts plan".into(),
+                "Contrast plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Deep AT-SPI/announce/magnify model + conflict re-check execute; no shortcut binds live.",
+            "Accessibility shortcuts state loads on the next surface poll.",
+        ),
+        "extension-host-depth" => group_card21(
+            &shell.extensions_lines,
+            &["extensions:", "extension:", "sandbox:", "privacy:"],
+            shell.locale.t("shell_extension_host").into(),
+            vec![
+                shell.locale.t("verify_extension").into(),
+                shell.locale.t("sandbox_proof").into(),
+                shell.locale.t("runtime_gate").into(),
+                shell.locale.t("wasm_deep").into(),
+                shell.locale.t("wasm_interp").into(),
+                shell.locale.t("control_wasm").into(),
+                shell.locale.t("bulk_wasm").into(),
+                shell.locale.t("simd_wasm").into(),
+                shell.locale.t("vector_wasm").into(),
+                shell.locale.t("global_wasm").into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Verify + sandbox + runtime gate + WASM depth execute; no third-party code runs, deny by default.",
+            "Extension host state loads on the next surface poll.",
+        ),
+        "host-leg-executor-depth" => group_card21(
+            &shell.hostlegs_lines,
+            &["legs:", "leg:", "journal:", "privacy:"],
+            shell.locale.t("host_leg_executor").into(),
+            vec![
+                shell.locale.t("run_probes").into(),
+                shell.locale.t("probe_dbus").into(),
+                shell.locale.t("props_dbus").into(),
+                shell.locale.t("signals_dbus").into(),
+                shell.locale.t("live_dbus").into(),
+                shell.locale.t("introspect_dbus").into(),
+                shell.locale.t("signal_dbus").into(),
+                shell.locale.t("fd_dbus").into(),
+                shell.locale.t("variant_dbus").into(),
+                "Journal plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Probes + D-Bus read-only client execute; absent services report unavailable, never fake-healthy.",
+            "Host-leg executor state loads on the next surface poll.",
+        ),
+        "state-repair-depth" => group_card21(
+            &shell.staterepair_lines,
+            &["state_files:", "statefile:", "repair:", "privacy:"],
+            shell.locale.t("shell_state_repair").into(),
+            vec![
+                shell.locale.t("run_scan").into(),
+                "Quarantine plan".into(),
+                "Migration plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Real scan executes; quarantine/migrate/reset are host-confirmed CLI, rename-aside, never deletes.",
+            "State repair state loads on the next surface poll.",
+        ),
+        "consistency-audit-depth" => group_card21(
+            &shell.consistency_lines,
+            &["surfaces:", "surface:", "findings:", "privacy:"],
+            shell.locale.t("shell_consistency_audit").into(),
+            vec![
+                "Inventory plan".into(),
+                "Seams plan".into(),
+                "Gallery plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Report-only findings with severity; nothing is auto-fixed.",
+            "Consistency audit state loads on the next surface poll.",
+        ),
+        "perf-budget-depth" => group_card21(
+            &shell.perfbudget_lines,
+            &["budgets:", "budget:", "warnings:", "privacy:"],
+            shell.locale.t("shell_perf_budget").into(),
+            vec![
+                shell.locale.t("measure_perf").into(),
+                "Startup plan".into(),
+                "Warnings plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Measured harness executes locally with labelled methodology; panel figures stay estimates.",
+            "Performance budget state loads on the next surface poll.",
+        ),
+        "guest-session-depth" => group_card21(
+            &shell.guestsession_lines,
+            &["accounts:", "account:", "isolation:", "privacy:"],
+            shell.locale.t("guest_session_depth").into(),
+            vec![
+                shell.locale.t("guest_proof").into(),
+                "Isolation plan".into(),
+                "Switching plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Isolation proof executes in the scoped users root; wipe is host-confirmed CLI only.",
+            "Guest session state loads on the next surface poll.",
+        ),
+        _ => {
+            let lines: Vec<String> = if shell.audit_lines.is_empty() {
+                vec!["Policy audit loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .audit_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("policy_audit").into(),
+                lines,
+                vec![
+                    if shell.audit_denied_only {
+                        "Show all".into()
+                    } else {
+                        "Denied only".into()
+                    },
+                    "Keep newest 100".into(),
+                    "Keep newest 10".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+    }
+}
+fn draw_surface_card(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    lay: &SettingsLayout,
+    panel: Rect,
+    term: &str,
+) {
+    let pal = palette(&shell.theme);
+    let accent = accent_color(&shell.settings);
+    let (title, lines, buttons) = surface_card_content(shell, term);
+    let card = surface_card_rect(lay, panel);
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    // Opaque card in every theme, Glass included.
+    p.rounded_rect(card, 14.0, pal.card);
+    p.border(card, 14.0, 1.0, pal.border);
+    text.draw(p, &title, card.x() + 20.0, card.y() + 34.0, 17.0, pal.text);
+    for (i, line) in lines.iter().take(10).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 12.5, card.width() - 40.0),
+            card.x() + 20.0,
+            card.y() + 66.0 + i as f32 * 24.0,
+            12.5,
+            if i == 0 { pal.text } else { pal.muted },
+        );
+    }
+    for (btn, label) in surface_button_rects(card, buttons.len())
+        .iter()
+        .zip(&buttons)
+    {
+        card_button(shell, text, p, *btn, label, true, accent);
     }
 }
 
@@ -9035,6 +15471,122 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             }
         }
     }
+    // Settings change history: searching "history" opens the
+    // journal panel (opaque card in every theme, sensitive
+    // values were never journaled) with working Undo/Redo
+    // buttons (Ctrl+Z/Ctrl+Y) through the shared journal step.
+    if history_open(shell) {
+        let card = history_card_rect(&lay, panel, shell.settings_journal.entries().len());
+        p.shadow(
+            card,
+            14.0,
+            Point::new(0.0, 6.0),
+            16.0,
+            Color::BLACK.with_alpha(80),
+        );
+        p.rounded_rect(card, 14.0, pal.card);
+        p.border(card, 14.0, 1.0, pal.border);
+        text.draw(
+            p,
+            shell.locale.t("settings_history"),
+            card.x() + 20.0,
+            card.y() + 34.0,
+            17.0,
+            pal.text,
+        );
+        let (undo_btn, redo_btn) = history_button_rects(card);
+        for (btn, label, enabled, next) in [
+            (
+                undo_btn,
+                shell.locale.t("undo"),
+                shell.settings_journal.can_undo_change(),
+                shell.settings_journal.next_undo_entry(),
+            ),
+            (
+                redo_btn,
+                shell.locale.t("redo"),
+                shell.settings_journal.can_redo_change(),
+                shell.settings_journal.next_redo_entry(),
+            ),
+        ] {
+            let hover = enabled && btn.contains(shell.hover);
+            p.rounded_rect(
+                btn,
+                10.0,
+                if enabled {
+                    accent.with_alpha(if hover { 255 } else { 225 })
+                } else {
+                    pal.card_hover
+                },
+            );
+            p.border(btn, 10.0, 1.0, pal.border);
+            let fg_btn = if enabled { Color::WHITE } else { pal.faint };
+            text.draw(p, label, btn.x() + 16.0, btn.y() + 24.0, 14.5, fg_btn);
+            let sub = match next {
+                Some(e) => text.fit(&e.key, 11.0, btn.width() - 78.0),
+                None => "-".to_string(),
+            };
+            text.draw(
+                p,
+                &sub,
+                btn.right() - 12.0 - text.width(&sub, 11.0),
+                btn.y() + 23.0,
+                11.0,
+                fg_btn,
+            );
+        }
+        let hidden = shell.settings_journal.skipped_redacted(true)
+            + shell.settings_journal.skipped_redacted(false);
+        if hidden > 0 {
+            let note = format!("{hidden} hidden change(s) cannot be restored");
+            text.draw(
+                p,
+                &text.fit(&note, 12.0, card.width() - 364.0),
+                card.x() + 348.0,
+                card.y() + 90.0,
+                12.0,
+                pal.muted,
+            );
+        }
+        let entries: Vec<_> = shell
+            .settings_journal
+            .entries()
+            .iter()
+            .rev()
+            .take(7)
+            .collect();
+        if entries.is_empty() {
+            text.draw(
+                p,
+                shell.locale.t("no_changes"),
+                card.x() + 20.0,
+                card.y() + 136.0,
+                14.0,
+                pal.muted,
+            );
+        }
+        for (i, e) in entries.iter().enumerate() {
+            let y = card.y() + 132.0 + i as f32 * 28.0;
+            let line = format!("#{} [{}] {}", e.seq, e.source.as_str(), e.describe());
+            text.draw(
+                p,
+                &text.fit(&line, 13.5, card.width() - 40.0),
+                card.x() + 20.0,
+                y,
+                13.5,
+                pal.text,
+            );
+        }
+    }
+    if layouts_open(shell) {
+        draw_layouts_card(shell, text, p, &lay, panel);
+    }
+    if session_open(shell) {
+        draw_session_card(shell, text, p, &lay, panel);
+    }
+    if let Some(term) = surface_card_term(shell) {
+        draw_surface_card(shell, text, p, &lay, panel, term);
+    }
     let hint = if shell.status.is_empty() {
         "Type to search - PgUp/PgDn scroll - Up/Down category - Ctrl+Z undo - Ctrl+Shift+Z redo - R resets"
             .to_string()
@@ -9177,8 +15729,49 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
     if let Some(mode) = SortMode::from_id(id) {
         shell.desktop_sort = mode;
         shell.refresh_desktop();
-        shell.status = mode.label().to_string();
+        // Sort repacks through the shared desktop surface.
+        let key = match mode {
+            SortMode::Name => SortKey::Name,
+            SortMode::Type => SortKey::KindThenName,
+            SortMode::Date => SortKey::ModifiedDesc,
+            SortMode::Size => SortKey::SizeDesc,
+        };
+        let metas = desktop_metas(shell);
+        let out = shell.desktop_layout.apply(DesktopAction::SortBy {
+            key,
+            cols: 12,
+            rows: 8,
+            metas,
+        });
+        shell.status = out.message;
         return;
+    }
+    match id {
+        "desktop_auto_arrange" | "desktop_snap" => {
+            let mode = if id == "desktop_auto_arrange" {
+                ArrangeMode::AutoArrange
+            } else {
+                ArrangeMode::SnapToGrid
+            };
+            let metas = desktop_metas(shell);
+            let out = shell.desktop_layout.apply(DesktopAction::SetMode {
+                mode,
+                cols: 12,
+                rows: 8,
+                metas,
+            });
+            shell.status = out.message;
+            return;
+        }
+        "desktop_show_icons" => {
+            let show = !shell.desktop_layout.show_icons;
+            let out = shell
+                .desktop_layout
+                .apply(DesktopAction::SetShowIcons { show });
+            shell.status = out.message;
+            return;
+        }
+        _ => {}
     }
     match id {
         "refresh" => {
@@ -9269,6 +15862,33 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
             }
             _ => {}
         },
+        "close_window" | "close_all_windows" => match target {
+            CtxTarget::Pinned(i) => {
+                if let Some((name, exec)) = shell.config.pinned.get(i).cloned() {
+                    let ids = shell.taskbar_window_ids(&exec, &name);
+                    let targets: &[u64] = if id == "close_window" {
+                        &ids[..ids.len().min(1)]
+                    } else {
+                        &ids
+                    };
+                    if targets.is_empty() {
+                        shell.status = format!("{name} has no open windows");
+                    } else {
+                        let mut last = String::new();
+                        for wid in targets {
+                            // Model-only close, Partial without a
+                            // compositor channel (never faked).
+                            last = shell
+                                .workspaces
+                                .apply(WindowAction::Close { id: *wid }, false)
+                                .message;
+                        }
+                        shell.status = last;
+                    }
+                }
+            }
+            _ => {}
+        },
         "pin" => match target {
             CtxTarget::Suite(i) => {
                 let (name, id) = DESKTOP_ICONS[i];
@@ -9277,6 +15897,15 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                     .unwrap_or(id)
                     .to_string();
                 shell.pin_app(name, &exec);
+            }
+            CtxTarget::StartApp(exec) => {
+                let name = shell
+                    .apps
+                    .iter()
+                    .find(|a| a.exec == exec)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| exec.clone());
+                shell.pin_app(&name, &exec);
             }
             CtxTarget::File(i) => {
                 if let Some(entry) = shell.desktop_entries.get(i).cloned() {
@@ -9306,9 +15935,58 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                 _ => None,
             };
             if let Some(exec) = exec {
-                shell.config.pinned.retain(|(_, e)| e != &exec);
-                shell.save_config();
-                shell.status = "Unpinned from taskbar".into();
+                shell.unpin_app(&exec);
+            }
+        }
+        "pin_move_left" | "pin_move_right" => {
+            if let CtxTarget::Pinned(i) = target {
+                if let Some((_, exec)) = shell.config.pinned.get(i).cloned() {
+                    let known = shell.known_app_ids();
+                    let out = shell.taskbar.apply(
+                        TaskbarPinAction::Move {
+                            app_id: exec,
+                            delta: if id == "pin_move_left" { -1 } else { 1 },
+                        },
+                        &known,
+                    );
+                    shell.sync_taskbar_pins();
+                    shell.status = out.message;
+                }
+            }
+        }
+        "clear_recent" => {
+            if let CtxTarget::Pinned(i) = target {
+                if let Some((_, exec)) = shell.config.pinned.get(i).cloned() {
+                    let known = shell.known_app_ids();
+                    let out = shell
+                        .taskbar
+                        .apply(TaskbarPinAction::ClearRecent { app_id: exec }, &known);
+                    shell.status = out.message;
+                }
+            }
+        }
+        id if id.starts_with("jump_recent_") => {
+            if let CtxTarget::Pinned(i) = target {
+                if let Some((name, exec)) = shell.config.pinned.get(i).cloned() {
+                    let idx: usize = id
+                        .trim_start_matches("jump_recent_")
+                        .parse()
+                        .unwrap_or(usize::MAX);
+                    let item = shell
+                        .taskbar
+                        .jump
+                        .get(&exec)
+                        .and_then(|l| l.recent.get(idx))
+                        .cloned();
+                    if let Some(item) = item {
+                        let path = std::path::PathBuf::from(&item);
+                        if path.exists() {
+                            open_path(shell, &path, &item);
+                        } else {
+                            shell.status = format!("{name} recent item no longer exists: {item}");
+                        }
+                    }
+                }
             }
         }
         "open_parent" => {
@@ -9357,6 +16035,128 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                 }
             }
         }
+        "open_start_app" => {
+            if let CtxTarget::StartApp(exec) = target {
+                if let Some(app) = shell.apps.iter().find(|a| a.exec == exec).cloned() {
+                    shell.launch_app(&app);
+                }
+            }
+        }
+        "start_pin" => {
+            if let CtxTarget::StartApp(exec) = target {
+                let label = shell
+                    .apps
+                    .iter()
+                    .find(|a| a.exec == exec)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| exec.clone());
+                shell.start_apply(StartAction::Pin {
+                    app_id: exec,
+                    label,
+                });
+            }
+        }
+        "start_unpin" => {
+            if let CtxTarget::StartApp(exec) = target {
+                shell.start_apply(StartAction::Unpin { app_id: exec });
+            }
+        }
+        "start_group_next" => {
+            if let CtxTarget::StartApp(exec) = target {
+                // Group with the next pinned app (previous when
+                // last); the surface refuses honestly otherwise.
+                let pins: Vec<String> = shell
+                    .start
+                    .pins
+                    .pins()
+                    .iter()
+                    .map(|p| p.app_id.clone())
+                    .collect();
+                let partner = pins
+                    .iter()
+                    .position(|p| p == &exec)
+                    .and_then(|i| pins.get(i + 1).or_else(|| pins.get(i.wrapping_sub(1))))
+                    .cloned();
+                match partner {
+                    Some(partner) if partner != exec => {
+                        shell.start_apply(StartAction::Group {
+                            dragged: exec,
+                            target: partner,
+                        });
+                    }
+                    _ => {
+                        shell.status = "Pin at least two apps to Start before grouping".into();
+                    }
+                }
+            }
+        }
+        "start_dismiss" => {
+            if let CtxTarget::StartApp(exec) = target {
+                shell.start_apply(StartAction::DismissRecommended { id: exec });
+            }
+        }
+        "start_block" => {
+            if let CtxTarget::StartApp(exec) = target {
+                shell.start_apply(StartAction::BlockRecommended { id: exec });
+            }
+        }
+        "open_start_folder" => {
+            if let CtxTarget::StartFolder(id) = target {
+                shell.start_folder_open = Some(id);
+                shell.view = View::Launcher;
+            }
+        }
+        "start_ungroup" => {
+            if let CtxTarget::StartFolder(id) = target {
+                shell.start_folder_open = None;
+                shell.start_rename = None;
+                shell.start_apply(StartAction::Ungroup { folder_id: id });
+            }
+        }
+        "start_rename_folder" => {
+            if let CtxTarget::StartFolder(id) = target {
+                let name = shell
+                    .start
+                    .pins
+                    .folders()
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default();
+                shell.start_folder_open = Some(id.clone());
+                shell.start_rename = Some((id, name));
+                shell.view = View::Launcher;
+                shell.status = "Type a folder name, Enter to save, Esc to cancel".into();
+            }
+        }
+        "open_tray_icon" => {
+            if let CtxTarget::TrayIcon(id) = target {
+                if let Some(icon) = shell
+                    .tray
+                    .store
+                    .icons()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .cloned()
+                {
+                    shell.launch(&icon.label, &icon.app_id);
+                }
+            }
+        }
+        "tray_show" | "tray_overflow" | "tray_hide" => {
+            if let CtxTarget::TrayIcon(icon_id) = target {
+                let visibility = match id {
+                    "tray_show" => TrayVisibility::Show,
+                    "tray_overflow" => TrayVisibility::Overflow,
+                    _ => TrayVisibility::Hide,
+                };
+                let out = shell.tray.apply(TraySurfaceAction::SetVisibility {
+                    id: icon_id,
+                    visibility,
+                });
+                shell.status = out.message;
+            }
+        }
         _ => {}
     }
 }
@@ -9371,6 +16171,15 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let bh = bar_h(shell);
     if pt.y >= h - bh {
+        let (tray_bar, _) = shell.tray.layout(4);
+        for (slot, icon) in tray_bar.iter().enumerate() {
+            let i = 4 - tray_bar.len() + slot;
+            if tray_rect(i, w, h, bh).contains(pt) {
+                let id = icon.id.clone();
+                shell.open_context_menu(CtxTarget::TrayIcon(id), x, y - 8.0, w, h);
+                return;
+            }
+        }
         let (visible_pins, _, _) = taskbar_pin_layout(shell, w, h, bh);
         for (slot, i) in visible_pins.iter().enumerate() {
             if pinned_rect(slot, h, bh).contains(pt) {
@@ -9442,20 +16251,63 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if shell.view == View::Launcher {
-        // Right-click a Start tile toggles its Start pin.
         let menu = start_menu_rect(w, h, bh);
-        let body = launcher_body(menu);
-        let apps = start_apps(&shell);
-        let per_page = launcher_per_page(body);
-        let page = shell.page.min(apps.len().div_ceil(per_page).max(1) - 1);
-        for i in 0..per_page {
-            if launcher_cell(body, i).contains(pt) {
-                if let Some(app) = apps.get(page * per_page + i).cloned() {
-                    shell.selected = page * per_page + i;
-                    toggle_start_pin(shell);
-                    let _ = app;
+        if menu.contains(pt) {
+            for (i, app) in recommended_apps(shell).iter().enumerate() {
+                if recommended_rect(menu, i).contains(pt) {
+                    let exec = app.exec.clone();
+                    shell.open_context_menu(CtxTarget::StartApp(exec), x, y, w, h);
+                    return;
                 }
-                return;
+            }
+            let body = launcher_body(menu);
+            if start_pinned_mode(shell) {
+                let per_page = shell
+                    .start
+                    .layout()
+                    .visible_pins()
+                    .min(launcher_per_page(body))
+                    .max(1);
+                let page = shell.page;
+                for (i, cell) in shell
+                    .start
+                    .grid()
+                    .iter()
+                    .skip(page * per_page)
+                    .take(per_page)
+                    .enumerate()
+                {
+                    if launcher_cell(body, i).contains(pt) {
+                        shell.selected = page * per_page + i;
+                        match cell {
+                            GridCell::App(pin) => {
+                                let exec = pin.app_id.clone();
+                                shell.open_context_menu(CtxTarget::StartApp(exec), x, y, w, h);
+                            }
+                            GridCell::Folder(folder) => {
+                                let id = folder.id.clone();
+                                shell.open_context_menu(CtxTarget::StartFolder(id), x, y, w, h);
+                            }
+                        }
+                        return;
+                    }
+                }
+            } else {
+                let apps = launcher_visible_apps(shell);
+                let per_page = launcher_per_page(body);
+                for (i, app) in apps
+                    .iter()
+                    .skip(shell.page * per_page)
+                    .take(per_page)
+                    .enumerate()
+                {
+                    if launcher_cell(body, i).contains(pt) {
+                        shell.selected = shell.page * per_page + i;
+                        let exec = app.exec.clone();
+                        shell.open_context_menu(CtxTarget::StartApp(exec), x, y, w, h);
+                        return;
+                    }
+                }
             }
         }
         shell.context_menu = None;
@@ -10242,7 +17094,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     }
     for i in 0..shell.workspaces.count() {
         if workspace_chip_rect(i, w, h, bh, shell.workspaces.count()).contains(pt) {
-            shell.workspaces.switch_workspace(i);
+            let _ = shell
+                .workspaces
+                .apply(WindowAction::SwitchWorkspace { workspace: i }, false);
             shell.status = format!("Workspace {}", i + 1);
             return;
         }
@@ -10276,11 +17130,17 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if status_rect(w, h, bh).contains(pt) {
-        shell.view = if shell.view == View::Quick {
-            View::Desktop
+        // Chevron zone: tray overflow flyout. Rest: Quick Settings.
+        if pt.x < status_rect(w, h, bh).x() + 34.0 {
+            shell.tray_overflow_open = !shell.tray_overflow_open;
         } else {
-            View::Quick
-        };
+            shell.tray_overflow_open = false;
+            shell.view = if shell.view == View::Quick {
+                View::Desktop
+            } else {
+                View::Quick
+            };
+        }
         return;
     }
     // Live SNI tray icons: click activates, overflow chevron
@@ -10344,24 +17204,63 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
     }
-    for (i, exec) in ["@notifications", "@clipboard", "@calculator", "@screenshot"]
-        .iter()
-        .enumerate()
     {
-        if tray_rect(i, w, h, bh).contains(pt) {
-            if shell.view
-                == [
-                    View::Notifications,
-                    View::Clipboard,
-                    View::Calculator,
-                    View::Desktop,
-                ][i]
-                && i < 3
-            {
-                shell.view = View::Desktop;
-            } else {
-                shell.launch("Tray", exec);
+        let (tray_bar, _) = shell.tray.layout(4);
+        for (slot, icon) in tray_bar.iter().enumerate() {
+            let i = 4 - tray_bar.len() + slot;
+            if tray_rect(i, w, h, bh).contains(pt) {
+                let already = matches!(
+                    (icon.id.as_str(), shell.view),
+                    ("notifications", View::Notifications)
+                        | ("clipboard", View::Clipboard)
+                        | ("calculator", View::Calculator)
+                );
+                if already {
+                    shell.view = View::Desktop;
+                } else {
+                    let (label, app_id) = (icon.label.clone(), icon.app_id.clone());
+                    shell.launch(&label, &app_id);
+                }
+                return;
             }
+        }
+    }
+    // Tray overflow flyout consumes the click while open: the
+    // visibility chip cycles Show -> Overflow -> Hide, the row
+    // body opens the icon's app.
+    if shell.tray_overflow_open {
+        let rows = tray_overflow_rows(shell);
+        let fly = tray_overflow_flyout(w, h, bh, rows.len());
+        if fly.contains(pt) {
+            let row = ((pt.y - fly.y() - 52.0) / 44.0).floor() as i32;
+            if row >= 0 && (row as usize) < rows.len() {
+                let icon = rows[row as usize].clone();
+                let chip = Rect::new(
+                    fly.right() - 104.0,
+                    fly.y() + 52.0 + row as f32 * 44.0 + 8.0,
+                    92.0,
+                    28.0,
+                );
+                if chip.contains(pt) {
+                    let next = match shell.tray.store.visibility(&icon.id) {
+                        TrayVisibility::Show => TrayVisibility::Overflow,
+                        TrayVisibility::Overflow => TrayVisibility::Hide,
+                        TrayVisibility::Hide => TrayVisibility::Show,
+                    };
+                    let out = shell.tray.apply(TraySurfaceAction::SetVisibility {
+                        id: icon.id.clone(),
+                        visibility: next,
+                    });
+                    shell.status = out.message;
+                } else {
+                    shell.tray_overflow_open = false;
+                    shell.launch(&icon.label, &icon.app_id);
+                }
+            }
+            return;
+        }
+        shell.tray_overflow_open = false;
+        if status_rect(w, h, bh).contains(pt) {
             return;
         }
     }
@@ -10451,7 +17350,117 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     if shell.view == View::Launcher {
         let menu = start_menu_rect(w, h, bh);
         if !menu.contains(pt) {
+            shell.start_folder_open = None;
             shell.view = View::Desktop;
+            return;
+        }
+        // Letter-jump overlay consumes clicks while open.
+        if shell.start_letter_jump {
+            let lr = start_letter_rect(menu);
+            if lr.contains(pt) {
+                for i in 0..27usize {
+                    if start_letter_cell(menu, i).contains(pt) {
+                        let ch = if i == 0 {
+                            '#'
+                        } else {
+                            (b'A' + (i as u8 - 1)) as char
+                        };
+                        let apps = start_all_apps_sorted(shell);
+                        if let Some(idx) = apps.iter().position(|a| {
+                            a.name
+                                .trim()
+                                .chars()
+                                .next()
+                                .map(|c| {
+                                    if c.is_ascii_alphabetic() {
+                                        c.to_ascii_uppercase()
+                                    } else {
+                                        '#'
+                                    }
+                                })
+                                .unwrap_or('#')
+                                == ch
+                        }) {
+                            let body = launcher_body(menu);
+                            let per_page = launcher_per_page(body).max(1);
+                            shell.selected = idx;
+                            shell.page = idx / per_page;
+                            shell.start_letter_jump = false;
+                            shell.status = format!("Jumped to {ch}");
+                        } else {
+                            shell.status = format!("No apps start with {ch}");
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
+            shell.start_letter_jump = false;
+            return;
+        }
+        // Folder overlay consumes clicks while open.
+        if let Some(folder_id) = shell.start_folder_open.clone() {
+            let fr = start_folder_rect(menu);
+            let (ungroup_r, close_r) = start_folder_btn_rects(menu);
+            let rename_r = Rect::new(ungroup_r.x() - 112.0, ungroup_r.y(), 104.0, 32.0);
+            if rename_r.contains(pt) {
+                if shell.start_rename.is_some() {
+                    commit_start_rename(shell);
+                } else {
+                    let name = shell
+                        .start
+                        .pins
+                        .folders()
+                        .iter()
+                        .find(|f| f.id == folder_id)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_default();
+                    shell.start_rename = Some((folder_id.clone(), name));
+                    shell.status = "Type a folder name, Enter to save, Esc to cancel".into();
+                }
+                return;
+            }
+            if close_r.contains(pt) {
+                shell.start_folder_open = None;
+                shell.start_rename = None;
+                return;
+            }
+            if ungroup_r.contains(pt) {
+                shell.start_folder_open = None;
+                shell.start_rename = None;
+                shell.start_apply(StartAction::Ungroup { folder_id });
+                return;
+            }
+            if fr.contains(pt) {
+                if let Some(folder) = shell
+                    .start
+                    .pins
+                    .folders()
+                    .iter()
+                    .find(|f| f.id == folder_id)
+                    .cloned()
+                {
+                    for (i, app_id) in folder.app_ids.iter().enumerate() {
+                        let cell = Rect::new(
+                            fr.x() + 16.0 + (i % 5) as f32 * ((fr.width() - 32.0) / 5.0),
+                            fr.y() + 72.0 + (i / 5) as f32 * 84.0,
+                            (fr.width() - 32.0) / 5.0 - 8.0,
+                            78.0,
+                        );
+                        if cell.contains(pt) {
+                            if let Some(app) =
+                                shell.apps.iter().find(|a| &a.exec == app_id).cloned()
+                            {
+                                shell.start_folder_open = None;
+                                shell.launch_app(&app);
+                            }
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            shell.start_folder_open = None;
             return;
         }
         let body0 = launcher_body(menu);
@@ -10459,6 +17468,24 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         if search_field.contains(pt) {
             let q = shell.query.clone();
             shell.open_search(&q);
+            return;
+        }
+        if !start_pinned_mode(shell)
+            && shell.query.trim().is_empty()
+            && start_letter_btn_rect(menu).contains(pt)
+        {
+            shell.start_all_sorted = true;
+            shell.start_letter_jump = true;
+            return;
+        }
+        if start_layout_rect(menu).contains(pt) {
+            let next = match shell.start.layout() {
+                StartLayout::Balanced => StartLayout::MorePins,
+                StartLayout::MorePins => StartLayout::MoreRecommendations,
+                StartLayout::MoreRecommendations => StartLayout::Balanced,
+            };
+            shell.page = 0;
+            shell.start_apply(StartAction::SetLayout(next));
             return;
         }
         let (user_r, settings_r, power_r) = start_footer_rects(menu);
@@ -10473,8 +17500,19 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
         for (i, app) in recommended_apps(shell).iter().enumerate() {
             if recommended_rect(menu, i).contains(pt) {
-                let app = app.clone();
-                shell.launch_app(&app);
+                let (dismiss_r, block_r) = recommended_action_rects(menu, i);
+                if dismiss_r.contains(pt) {
+                    shell.start_apply(StartAction::DismissRecommended {
+                        id: app.exec.clone(),
+                    });
+                } else if block_r.contains(pt) {
+                    shell.start_apply(StartAction::BlockRecommended {
+                        id: app.exec.clone(),
+                    });
+                } else {
+                    let app = app.clone();
+                    shell.launch_app(&app);
+                }
                 return;
             }
         }
@@ -10482,15 +17520,29 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
             if chip_rects(body)[i].contains(pt) {
                 shell.filter = *chip;
+                shell.start_all_sorted = false;
+                shell.start_letter_jump = false;
                 shell.query.clear();
                 shell.selected = 0;
                 shell.page = 0;
                 return;
             }
         }
-        let apps: Vec<LauncherApp> = start_apps(&shell);
-        let per_page = launcher_per_page(body);
-        let pages = apps.len().div_ceil(per_page).max(1);
+        let pinned_mode = start_pinned_mode(shell);
+        let cells = shell.start.grid();
+        let apps = launcher_visible_apps(shell);
+        let per_page = if pinned_mode {
+            shell
+                .start
+                .layout()
+                .visible_pins()
+                .min(launcher_per_page(body))
+                .max(1)
+        } else {
+            launcher_per_page(body)
+        };
+        let total = if pinned_mode { cells.len() } else { apps.len() };
+        let pages = total.div_ceil(per_page).max(1);
         // Paging dots row: left half prev, right half next.
         let dots = Rect::new(body.center().x - 80.0, body.bottom() - 6.0, 160.0, 28.0);
         if pages > 1 && dots.contains(pt) {
@@ -10502,17 +17554,41 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             shell.selected = shell.page * per_page;
             return;
         }
-        for (i, app) in apps
-            .iter()
-            .skip(shell.page.min(pages - 1) * per_page)
-            .take(per_page)
-            .enumerate()
-        {
-            if launcher_cell(body, i).contains(pt) {
-                shell.selected = shell.page.min(pages - 1) * per_page + i;
-                let app = app.clone();
-                shell.launch_app(&app);
-                return;
+        let page = shell.page.min(pages - 1);
+        if pinned_mode {
+            for (i, cell) in cells
+                .iter()
+                .skip(page * per_page)
+                .take(per_page)
+                .enumerate()
+            {
+                if launcher_cell(body, i).contains(pt) {
+                    shell.selected = page * per_page + i;
+                    match cell {
+                        GridCell::App(pin) => {
+                            if let Some(app) =
+                                shell.apps.iter().find(|a| a.exec == pin.app_id).cloned()
+                            {
+                                shell.launch_app(&app);
+                            } else {
+                                shell.status = format!("{} is no longer installed", pin.label);
+                            }
+                        }
+                        GridCell::Folder(folder) => {
+                            shell.start_folder_open = Some(folder.id.clone());
+                        }
+                    }
+                    return;
+                }
+            }
+        } else {
+            for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+                if launcher_cell(body, i).contains(pt) {
+                    shell.selected = page * per_page + i;
+                    let app = app.clone();
+                    shell.launch_app(&app);
+                    return;
+                }
             }
         }
         return;
@@ -10642,6 +17718,1859 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     return;
                 }
             }
+            if history_open(shell) {
+                let card = history_card_rect(&lay, r, shell.settings_journal.entries().len());
+                let (undo_btn, redo_btn) = history_button_rects(card);
+                if undo_btn.contains(pt) {
+                    if shell.settings_journal.can_undo_change() {
+                        shell.journal_step(true);
+                    } else {
+                        shell.status = "Nothing to undo".into();
+                    }
+                    return;
+                }
+                if redo_btn.contains(pt) {
+                    if shell.settings_journal.can_redo_change() {
+                        shell.journal_step(false);
+                    } else {
+                        shell.status = "Nothing to redo".into();
+                    }
+                    return;
+                }
+                if card.contains(pt) {
+                    return;
+                }
+            }
+
+            if layouts_open(shell) {
+                let card = layouts_card_rect(&lay, r, shell.layouts.list().len());
+                if card.contains(pt) {
+                    for (i, btn) in layouts_button_rects(card).iter().enumerate() {
+                        if btn.contains(pt) {
+                            let now = unix_now();
+                            match i {
+                                0 => {
+                                    let name = format!("Layout {}", shell.layouts.list().len() + 1);
+                                    shell.layout_apply(LayoutAction::CaptureCurrent {
+                                        name,
+                                        description: String::new(),
+                                        now,
+                                    });
+                                }
+                                1 => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_apply(LayoutAction::Restore { name, now });
+                                    }
+                                }
+                                2 => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_apply(LayoutAction::Duplicate {
+                                            name,
+                                            new_name: None,
+                                            now,
+                                        });
+                                    }
+                                }
+                                3 => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_rename = Some((name.clone(), name));
+                                        shell.status =
+                                            "Type the new layout name - Enter confirms, Esc cancels"
+                                                .into();
+                                    }
+                                }
+                                _ => {
+                                    if let Some(name) = shell.selected_layout_name() {
+                                        shell.layout_apply(LayoutAction::Delete { name });
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    for i in 0..shell.layouts.list().len().min(6) {
+                        if layouts_row_rect(card, i).contains(pt) {
+                            shell.layout_sel = i;
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+            if session_open(shell) {
+                let card = session_card_rect(&lay, r);
+                if card.contains(pt) {
+                    for (i, btn) in session_button_rects(card).iter().enumerate() {
+                        if btn.contains(pt) {
+                            let now = unix_now();
+                            match i {
+                                0 => shell.session_apply_gui(SessionAction::CaptureNow {
+                                    now,
+                                    clean_shutdown: true,
+                                }),
+                                1 => shell
+                                    .session_apply_gui(SessionAction::RestorePlacements { now }),
+                                2 => shell.session_apply_gui(SessionAction::Clear),
+                                3 => {
+                                    let on = !shell.session.policy.restore_minimized;
+                                    shell.session_apply_gui(SessionAction::SetRestoreMinimized {
+                                        on,
+                                    });
+                                }
+                                _ => {
+                                    let on = !shell.session.policy.restore_focus;
+                                    shell.session_apply_gui(SessionAction::SetRestoreFocus { on });
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+
+            if let Some(term) = surface_card_term(shell) {
+                let card = surface_card_rect(&lay, r);
+                if card.contains(pt) {
+                    let (_, _, buttons) = surface_card_content(shell, term);
+                    for (i, btn) in surface_button_rects(card, buttons.len()).iter().enumerate() {
+                        if btn.contains(pt) {
+                            match (term, i) {
+                                ("quick", 0) => {
+                                    if let Some(kind) =
+                                        shell.quick.layout.addable().first().copied()
+                                    {
+                                        let ctx = shell.quick_context();
+                                        let mut settings = shell.settings.clone();
+                                        let out = shell.quick.apply(
+                                            QuickAction::Show { kind },
+                                            &mut settings,
+                                            &ctx,
+                                            false,
+                                        );
+                                        shell.quick_layout = shell.quick.layout.clone();
+                                        shell.status = out.message;
+                                    } else {
+                                        shell.status = "Every Quick Settings tile is shown".into();
+                                    }
+                                }
+                                ("quick", 1) => {
+                                    if let Some(kind) = shell.quick.layout.visible().last().copied()
+                                    {
+                                        let ctx = shell.quick_context();
+                                        let mut settings = shell.settings.clone();
+                                        let out = shell.quick.apply(
+                                            QuickAction::Hide { kind },
+                                            &mut settings,
+                                            &ctx,
+                                            false,
+                                        );
+                                        shell.quick_layout = shell.quick.layout.clone();
+                                        shell.status = out.message;
+                                    }
+                                }
+                                ("quick", 2) => {
+                                    let ctx = shell.quick_context();
+                                    let mut settings = shell.settings.clone();
+                                    let out = shell.quick.apply(
+                                        QuickAction::ResetLayout,
+                                        &mut settings,
+                                        &ctx,
+                                        false,
+                                    );
+                                    shell.quick_layout = shell.quick.layout.clone();
+                                    shell.status = out.message;
+                                }
+                                ("quick", _) => shell.quick_toggle(TileKind::NightLight),
+                                ("switcher", 0) => {
+                                    let grouping = match shell.switcher_surface.prefs.grouping {
+                                        SwitcherGrouping::Flat => SwitcherGrouping::ByApp,
+                                        SwitcherGrouping::ByApp => SwitcherGrouping::Flat,
+                                    };
+                                    let out = shell
+                                        .switcher_surface
+                                        .apply(SwitcherAction::SetGrouping { grouping });
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("switcher", 1) => {
+                                    let scope = match shell.switcher_surface.prefs.scope {
+                                        SwitcherScope::All => SwitcherScope::CurrentWorkspace,
+                                        SwitcherScope::CurrentWorkspace => SwitcherScope::App,
+                                        SwitcherScope::App => SwitcherScope::All,
+                                    };
+                                    let out = shell
+                                        .switcher_surface
+                                        .apply(SwitcherAction::SetScope { scope });
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("switcher", 2) => {
+                                    let order = match shell.switcher_surface.prefs.order {
+                                        crabby_shell::switcher::SwitcherOrder::Mru => {
+                                            crabby_shell::switcher::SwitcherOrder::Alphabetical
+                                        }
+                                        crabby_shell::switcher::SwitcherOrder::Alphabetical => {
+                                            crabby_shell::switcher::SwitcherOrder::Creation
+                                        }
+                                        crabby_shell::switcher::SwitcherOrder::Creation => {
+                                            crabby_shell::switcher::SwitcherOrder::Mru
+                                        }
+                                    };
+                                    let out = shell
+                                        .switcher_surface
+                                        .apply(SwitcherAction::SetOrder { order });
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("switcher", _) => {
+                                    let out =
+                                        shell.switcher_surface.apply(SwitcherAction::ResetPrefs);
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("idle", 0..=2) => {
+                                    let secs = [300, 900, 0][i];
+                                    // Confirmed user in Settings may
+                                    // weaken; agent path cannot.
+                                    let out = shell.idle.apply(
+                                        IdleAction2::SetLockIdle { secs },
+                                        &mut shell.lock,
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("idle", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Idle state refreshed".into();
+                                }
+                                ("audit", 0) => {
+                                    shell.audit_denied_only = !shell.audit_denied_only;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("audit", 1) => {
+                                    let out = shell
+                                        .policy_audit
+                                        .apply(PolicyAuditAction::Prune { keep: 100 });
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("audit", 2) => {
+                                    let out = shell
+                                        .policy_audit
+                                        .apply(PolicyAuditAction::Prune { keep: 10 });
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("family", 0) => {
+                                    let on = !shell
+                                        .family
+                                        .settings
+                                        .require_parent_approval_for_purchases;
+                                    let out = shell
+                                        .family
+                                        .apply(FamilyAction::SetPurchaseApproval { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("family", 1) => {
+                                    match shell
+                                        .family
+                                        .settings
+                                        .children
+                                        .first()
+                                        .map(|c| c.name.clone())
+                                    {
+                                        Some(name) => {
+                                            let out = shell.family.apply(
+                                                FamilyAction::SetScreenTime {
+                                                    name,
+                                                    mins: Some(120),
+                                                },
+                                                true,
+                                            );
+                                            shell.status = out.message;
+                                        }
+                                        None => {
+                                            shell.status =
+                                                "No child profile yet; add one with: crabby-shell surfaces family add-child <name> teen --confirm"
+                                                    .into()
+                                        }
+                                    }
+                                    shell.refresh_surface_caches();
+                                }
+                                ("family", 2) => {
+                                    match shell
+                                        .family
+                                        .settings
+                                        .children
+                                        .first()
+                                        .map(|c| c.name.clone())
+                                    {
+                                        Some(name) => {
+                                            let out = shell.family.apply(
+                                                FamilyAction::SetBedtime {
+                                                    name,
+                                                    window: crabby_shell::settings_family::BedtimeWindow::new(21, 7).ok(),
+                                                },
+                                                true,
+                                            );
+                                            shell.status = out.message;
+                                        }
+                                        None => {
+                                            shell.status =
+                                                "No child profile yet; add one with the family CLI"
+                                                    .into()
+                                        }
+                                    }
+                                    shell.refresh_surface_caches();
+                                }
+                                ("family", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Family safety refreshed".into();
+                                }
+                                ("policy", 0..=1) => {
+                                    let scope = if i == 0 {
+                                        crabby_shell::settings_policy::PolicyScope::Computer
+                                    } else {
+                                        crabby_shell::settings_policy::PolicyScope::User
+                                    };
+                                    let out = shell
+                                        .policy
+                                        .apply(PolicyAction::SetOpenScope { scope }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("policy", 2) => {
+                                    let out = shell.policy.apply(
+                                        PolicyAction::Set {
+                                            scope: shell.policy.settings.open_scope,
+                                            id: "agent.access".into(),
+                                            state: crabby_shell::settings_policy::PolicyState::Disabled,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("policy", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Group policy refreshed".into();
+                                }
+                                ("search-privacy", 0..=2) => {
+                                    let key = [
+                                        "history.private_mode_by_default",
+                                        "history.record_queries",
+                                        "web.enabled",
+                                    ][i];
+                                    let current = shell.search_lines.iter().any(|r| {
+                                        r == &format!("pref:{key}:on")
+                                            || r.starts_with(&format!("pref:{key}:on:"))
+                                    });
+                                    let out = shell.search_prefs.apply(
+                                        SearchAction::SetBool {
+                                            key: key.into(),
+                                            on: !current,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("search-privacy", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Search privacy refreshed".into();
+                                }
+                                ("plans", 1) => {
+                                    shell.plans_lines =
+                                        shell.plans.preview(&PlanRequest::Optimize {
+                                            mount: "/".into(),
+                                            filesystem: "ext4".into(),
+                                            media: "unknown".into(),
+                                            size_bytes: 0,
+                                            free_bytes: 0,
+                                        });
+                                    shell.status =
+                                        "Optimize preview: unknown media is skipped, never guessed"
+                                            .into();
+                                }
+                                ("plans", 2) => {
+                                    shell.plans_lines =
+                                        shell.plans.preview(&PlanRequest::RemoteSession {
+                                            peer_ip: "192.168.1.10".into(),
+                                            offered_auth: "password".into(),
+                                            active_sessions: 0,
+                                        });
+                                    shell.status =
+                                        "Remote preview only; no connection was made".into();
+                                }
+                                ("plans", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Applet plans refreshed".into();
+                                }
+                                ("sound-mic", 0) => {
+                                    let on = !shell.sound.settings.muted;
+                                    let out = shell.sound.apply(SoundAction::SetMuted { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("sound-mic", 1) => {
+                                    let out = shell.sound.apply(
+                                        SoundAction::SetMicAccess {
+                                            mode: crabby_shell::settings_sound::MicAccessMode::DenyAll,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("sound-mic", 2) => {
+                                    use crabby_shell::settings_sound::SpatialMode;
+                                    let mode = if shell.sound.settings.enhancements.spatial
+                                        == SpatialMode::Off
+                                    {
+                                        SpatialMode::Spatial
+                                    } else {
+                                        SpatialMode::Off
+                                    };
+                                    let out =
+                                        shell.sound.apply(SoundAction::SetSpatial { mode }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("sound-mic", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Sound refreshed".into();
+                                }
+                                ("power-battery", 0) => {
+                                    let out = shell.power.apply(
+                                        PowerAction::SetSaverThreshold { percent: 20 },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("power-battery", 1) => {
+                                    let out = shell.power.apply(
+                                        PowerAction::SetProfile {
+                                            source: crabby_shell::settings_power::PowerSource::Battery,
+                                            profile: crabby_shell::settings_power::PowerProfile::Balanced,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("power-battery", 2) => {
+                                    let out = shell.power.apply(
+                                        PowerAction::SetTimeout {
+                                            source:
+                                                crabby_shell::settings_power::PowerSource::Battery,
+                                            field: "sleep".into(),
+                                            minutes: Some(15),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("power-battery", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Power refreshed".into();
+                                }
+                                ("focus", 0) => {
+                                    let out = shell.focus.apply(
+                                        FocusAction::SetManualDnd {
+                                            minutes: Some(60),
+                                            now_unix: unix_now(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("focus", 1) => {
+                                    let on = !shell.focus.settings.global.banners_enabled;
+                                    let out =
+                                        shell.focus.apply(FocusAction::SetBanners { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("focus", 2) => {
+                                    let on = !shell.focus.settings.global.group_by_app;
+                                    let out =
+                                        shell.focus.apply(FocusAction::SetGroupByApp { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("focus", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Focus refreshed".into();
+                                }
+                                ("devices", 0) => {
+                                    let on = !shell.devices.config.bluetooth_discoverable;
+                                    let out = shell
+                                        .devices
+                                        .apply(DevicesAction::SetDiscoverable { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("devices", 1) => {
+                                    let out = shell.devices.apply(
+                                        DevicesAction::SetAutoplay {
+                                            media: crabby_shell::settings_devices::AutoplayMedia::RemovableDrive,
+                                            action: crabby_shell::settings_devices::AutoplayAction::Ask,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("devices", 2) => {
+                                    let on = !shell.devices.config.show_usb_notifications;
+                                    let out = shell
+                                        .devices
+                                        .apply(DevicesAction::SetUsbNotifications { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("devices", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Devices refreshed".into();
+                                }
+                                ("update-recovery", 0) => {
+                                    let out = shell.update.apply(
+                                        UpdateAction::Pause {
+                                            days: 7,
+                                            now_unix: unix_now(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("update-recovery", 1) => {
+                                    let out = shell.update.apply(
+                                        UpdateAction::SetActiveHours { start: 8, end: 22 },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("update-recovery", 2) => {
+                                    let out = shell.update.apply(
+                                        UpdateAction::CheckNow {
+                                            now_unix: unix_now(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("update-recovery", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Update refreshed".into();
+                                }
+                                ("apps-defaults", 0) => {
+                                    let out =
+                                        shell.apps_surface.apply(AppsAction::ResetDefaults, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("apps-defaults", 1) => {
+                                    shell.apps_lines =
+                                        shell.apps_surface.plan_rows("reset-recommended", "");
+                                    shell.status = "Recommended defaults plan: preview only".into();
+                                }
+                                ("apps-defaults", 2) => {
+                                    let conflicts = shell.apps_surface.state.conflicts();
+                                    shell.status = if conflicts.is_empty() {
+                                        "No default conflicts".into()
+                                    } else {
+                                        format!("{} default conflict(s)", conflicts.len())
+                                    };
+                                    shell.refresh_surface_caches();
+                                }
+                                ("apps-defaults", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Apps refreshed".into();
+                                }
+                                ("display-graphics", 0) => {
+                                    let on =
+                                        !shell.display_surface.state.settings.night_light.enabled;
+                                    let temp = shell
+                                        .display_surface
+                                        .state
+                                        .settings
+                                        .night_light
+                                        .temperature_k;
+                                    let out = shell.display_surface.apply(
+                                        DisplayAction::SetNightLight {
+                                            on,
+                                            temperature_k: temp,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("display-graphics", 1) => {
+                                    let out = shell
+                                        .display_surface
+                                        .apply(DisplayAction::SetTextSize { percent: 115 }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("display-graphics", 2) => {
+                                    let out = shell.display_surface.apply(
+                                        DisplayAction::SetArrangement {
+                                            mode: crabby_shell::settings_display::ArrangementMode::Extend,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("display-graphics", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Display refreshed".into();
+                                }
+                                ("accounts-signin", 0) => {
+                                    let on = !shell.accounts.state.dynamic_lock;
+                                    let delay = shell.accounts.state.dynamic_lock_delay_secs;
+                                    let out = shell.accounts.apply(
+                                        AccountsAction::SetDynamicLock {
+                                            on,
+                                            delay_secs: delay,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accounts-signin", 1) => {
+                                    let out = shell.accounts.apply(
+                                        AccountsAction::SetRequireSignin {
+                                            policy: "always".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accounts-signin", 2) => {
+                                    let out = shell
+                                        .accounts
+                                        .apply(AccountsAction::SetGuest { on: false }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accounts-signin", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Accounts refreshed".into();
+                                }
+                                ("personalization-theme", 0) => {
+                                    let out = shell.personalization.apply(
+                                        PersonalizationAction::SetTheme {
+                                            mode: crabby_shell::settings_personalization::ThemeMode::Glass,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("personalization-theme", 1) => {
+                                    let out = shell.personalization.apply(
+                                        PersonalizationAction::SetAccent {
+                                            accent: "blue".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("personalization-theme", 2) => {
+                                    shell.personalization_lines =
+                                        shell.personalization.plan_rows("export-theme", "");
+                                    shell.status = "Theme export plan: preview only".into();
+                                }
+                                ("personalization-theme", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Personalization refreshed".into();
+                                }
+                                ("network-internet", 0) => {
+                                    let on = !shell.network_surface.state.settings.airplane_mode;
+                                    let out = shell
+                                        .network_surface
+                                        .apply(NetworkAction::SetAirplane { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("network-internet", 1) => {
+                                    shell.network_lines =
+                                        shell.network_surface.plan_rows("scan-wifi", "");
+                                    shell.status = "Wi-Fi scan plan: preview only".into();
+                                }
+                                ("network-internet", 2) => {
+                                    let out = shell.network_surface.apply(
+                                        NetworkAction::SetMetered {
+                                            interface: None,
+                                            on: true,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("network-internet", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Network refreshed".into();
+                                }
+                                ("time-language", 0) => {
+                                    let out = shell.time_language.apply(
+                                        TimeLanguageAction::SetHourCycle {
+                                            cycle: crabby_shell::settings_time_language::HourCycle::H24,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("time-language", 1) => {
+                                    shell.time_language_lines =
+                                        shell.time_language.plan_rows("sync-now", "");
+                                    shell.status = "Clock sync plan: preview only".into();
+                                }
+                                ("time-language", 2) => {
+                                    let out = shell.time_language.apply(
+                                        TimeLanguageAction::SetTypingSuggestions { on: false },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("time-language", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Time and language refreshed".into();
+                                }
+                                ("privacy-security", 0) => {
+                                    let out = shell.privacy_surface.apply(
+                                        PrivacyAction::SetMaster {
+                                            kind: "camera".into(),
+                                            on: false,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("privacy-security", 1) => {
+                                    shell.privacy_lines = shell
+                                        .privacy_surface
+                                        .plan_rows("decide", "example.app:camera");
+                                    shell.status = "Permission decision: preview only".into();
+                                }
+                                ("privacy-security", 2) => {
+                                    let out = shell.privacy_surface.apply(
+                                        PrivacyAction::SetLaunchTracking { on: false },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("privacy-security", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Privacy refreshed".into();
+                                }
+                                ("gaming-captures", 0) => {
+                                    let on = !shell.gaming.state.settings.game_mode.enabled;
+                                    let out = shell.gaming.apply(
+                                        GamingAction::Set {
+                                            key: "game_mode.enabled".into(),
+                                            value: on.to_string(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("gaming-captures", 1) => {
+                                    shell.gaming_lines = shell.gaming.plan_rows("capture-plan", "");
+                                    shell.status = "Capture plan: preview only".into();
+                                }
+                                ("gaming-captures", 2) => {
+                                    shell.gaming_lines =
+                                        shell.gaming.plan_rows("overlay-preview", "");
+                                    shell.status = "Overlay preview: preview only".into();
+                                }
+                                ("gaming-captures", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Gaming refreshed".into();
+                                }
+                                ("accessibility-vision", 0) => {
+                                    let out = shell.accessibility.apply(
+                                        AccessibilityAction::Set {
+                                            key: "vision.text_scale_pct".into(),
+                                            value: "125".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accessibility-vision", 1) => {
+                                    shell.accessibility_lines =
+                                        shell.accessibility.plan_rows("contrast-preview", "");
+                                    shell.status = "Contrast preview: preview only".into();
+                                }
+                                ("accessibility-vision", 2) => {
+                                    let out = shell.accessibility.apply(
+                                        AccessibilityAction::Set {
+                                            key: "vision.magnifier.enabled".into(),
+                                            value: "true".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accessibility-vision", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Accessibility refreshed".into();
+                                }
+                                ("multitasking-windows", 0) => {
+                                    let on = !shell.multitasking.state.settings.snap.snap_assist;
+                                    let out = shell.multitasking.apply(
+                                        MultitaskingAction::Set {
+                                            key: "snap.snap_assist".into(),
+                                            value: on.to_string(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("multitasking-windows", 1) => {
+                                    shell.multitasking_lines =
+                                        shell.multitasking.plan_rows("snap-plan", "halves");
+                                    shell.status = "Snap plan: preview only".into();
+                                }
+                                ("multitasking-windows", 2) => {
+                                    shell.multitasking_lines =
+                                        shell.multitasking.plan_rows("desktop-plan", "");
+                                    shell.status = "Desktop plan: preview only".into();
+                                }
+                                ("multitasking-windows", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Multitasking refreshed".into();
+                                }
+                                ("input-devices", 0) => {
+                                    let out = shell.input_surface.apply(
+                                        InputAction::Set {
+                                            key: "pointer.speed_pct".into(),
+                                            value: "100".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("input-devices", 1) => {
+                                    shell.input_lines =
+                                        shell.input_surface.plan_rows("shortcut-conflicts", "");
+                                    shell.status = "Shortcut conflicts: preview only".into();
+                                }
+                                ("input-devices", 2) => {
+                                    shell.input_lines =
+                                        shell.input_surface.plan_rows("repeat-preview", "");
+                                    shell.status = "Repeat preview: preview only".into();
+                                }
+                                ("input-devices", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Input refreshed".into();
+                                }
+                                ("fonts-text", 0) => {
+                                    let out = shell.fonts_text.apply(
+                                        GroupAction21::Set {
+                                            key: "surface.font_smoothing".into(),
+                                            value: "grayscale".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("fonts-text", 1) => {
+                                    shell.fonts_text_lines =
+                                        shell.fonts_text.plan_rows("fallback-plan", "");
+                                    shell.status = "Fallback plan: preview only".into();
+                                }
+                                ("fonts-text", 2) => {
+                                    shell.fonts_text_lines =
+                                        shell.fonts_text.plan_rows("install-plan", "example-font");
+                                    shell.status = "Install plan: preview only".into();
+                                }
+                                ("fonts-text", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Fonts refreshed".into();
+                                }
+                                ("colour-effects", 0) => {
+                                    let out = shell.colour_surface.apply(
+                                        GroupAction21::Set {
+                                            key: "surface.transparency_effects".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("colour-effects", 1) => {
+                                    shell.colour_lines =
+                                        shell.colour_surface.plan_rows("profile-plan", "");
+                                    shell.status = "Profile plan: preview only".into();
+                                }
+                                ("colour-effects", 2) => {
+                                    shell.colour_lines =
+                                        shell.colour_surface.plan_rows("effects-plan", "");
+                                    shell.status = "Effects plan: preview only".into();
+                                }
+                                ("colour-effects", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Colour refreshed".into();
+                                }
+                                ("speech-typing", 0) => {
+                                    let out = shell.speech_typing.apply(
+                                        GroupAction21::Set {
+                                            key: "speech:speech.dictation_enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("speech-typing", 1) => {
+                                    shell.speech_lines =
+                                        shell.speech_typing.plan_rows("tts-plan", "");
+                                    shell.status = "TTS plan: preview only".into();
+                                }
+                                ("speech-typing", 2) => {
+                                    shell.speech_lines =
+                                        shell.speech_typing.plan_rows("dictation-plan", "");
+                                    shell.status = "Dictation plan: preview only".into();
+                                }
+                                ("speech-typing", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Speech refreshed".into();
+                                }
+                                ("remote-casting", 0) => {
+                                    let out = shell.remote_casting.apply(
+                                        GroupAction21::Set {
+                                            key: "remote:remote.desktop.enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("remote-casting", 1) => {
+                                    shell.remote_lines =
+                                        shell.remote_casting.plan_rows("remote-plan", "");
+                                    shell.status = "Remote plan: preview only".into();
+                                }
+                                ("remote-casting", 2) => {
+                                    shell.remote_lines =
+                                        shell.remote_casting.plan_rows("casting-plan", "");
+                                    shell.status = "Casting plan: preview only".into();
+                                }
+                                ("remote-casting", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Remote refreshed".into();
+                                }
+                                ("storage-maintenance", 0) => {
+                                    let out = shell.storage_maintenance.apply(
+                                        GroupAction21::Set {
+                                            key: "storage:storage_sense.enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("storage-maintenance", 1) => {
+                                    shell.storage_lines =
+                                        shell.storage_maintenance.plan_rows("cleanup-plan", "");
+                                    shell.status = "Cleanup plan: preview only".into();
+                                }
+                                ("storage-maintenance", 2) => {
+                                    shell.storage_lines =
+                                        shell.storage_maintenance.plan_rows("optimize-plan", "");
+                                    shell.status = "Optimize plan: preview only".into();
+                                }
+                                ("storage-maintenance", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Storage refreshed".into();
+                                }
+                                ("advanced-system", 0) => {
+                                    let out = shell.advanced_system.apply(
+                                        GroupAction21::Set {
+                                            key: "surface.developer_mode".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("advanced-system", 1) => {
+                                    shell.advanced_lines =
+                                        shell.advanced_system.plan_rows("about-plan", "");
+                                    shell.status = "About: read-only".into();
+                                }
+                                ("advanced-system", 2) => {
+                                    shell.advanced_lines =
+                                        shell.advanced_system.plan_rows("diag-report", "");
+                                    shell.status = "Diagnostics: backend report only".into();
+                                }
+                                ("advanced-system", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Advanced refreshed".into();
+                                }
+                                ("widgets-board", 0) => {
+                                    let out = shell.widgets_board.apply(
+                                        PanelAction::Add {
+                                            value: "weather".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("widgets-board", 1) => {
+                                    shell.widgets_lines =
+                                        shell.widgets_board.plan_rows("board-plan", "");
+                                    shell.status = "Widgets board: preview only".into();
+                                }
+                                ("widgets-board", 2) => {
+                                    shell.widgets_lines =
+                                        shell.widgets_board.plan_rows("weather-plan", "");
+                                    shell.status = "Weather: seeded local data".into();
+                                }
+                                ("clipboard-history", 0) => {
+                                    let out = shell.clipboard_panel.apply(
+                                        PanelAction::Set {
+                                            key: "history_enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("clipboard-history", 1) => {
+                                    shell.clipboard_lines =
+                                        shell.clipboard_panel.plan_rows("sync-plan", "");
+                                    shell.status = "Clipboard sync: preview only".into();
+                                }
+                                ("clipboard-history", 2) => {
+                                    shell.clipboard_lines =
+                                        shell.clipboard_panel.plan_rows("retention-plan", "");
+                                    shell.status = "Clipboard retention: preview only".into();
+                                }
+                                ("emoji-picker", 0) => {
+                                    let out = shell.emoji_picker.apply(
+                                        PanelAction::Set {
+                                            key: "tab".into(),
+                                            value: "symbols".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("emoji-picker", 1) => {
+                                    shell.emoji_lines =
+                                        shell.emoji_picker.plan_rows("search", "smile");
+                                    shell.status = "Emoji search: local catalogue".into();
+                                }
+                                ("emoji-picker", 2) => {
+                                    shell.emoji_lines =
+                                        shell.emoji_picker.plan_rows("gif-plan", "");
+                                    shell.status = "GIFs: local seeded, no fetch".into();
+                                }
+                                ("snipping-tool", 0) => {
+                                    let out = shell.snip_tool.apply(
+                                        PanelAction::Set {
+                                            key: "mode".into(),
+                                            value: "window".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("snipping-tool", 1) => {
+                                    shell.snip_lines =
+                                        shell.snip_tool.plan_rows("capture-plan", "");
+                                    shell.status = "Capture: preview only".into();
+                                }
+                                ("snipping-tool", 2) => {
+                                    shell.snip_lines =
+                                        shell.snip_tool.plan_rows("recording-plan", "");
+                                    shell.status = "Recording: preview only".into();
+                                }
+                                ("task-view-overview", 0) => {
+                                    let out = shell.taskview_overview.apply(
+                                        PanelAction::Add {
+                                            value: "Desktop".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("task-view-overview", 1) => {
+                                    shell.taskview_lines =
+                                        shell.taskview_overview.plan_rows("overview-plan", "");
+                                    shell.status = "Task view: preview only".into();
+                                }
+                                ("task-view-overview", 2) => {
+                                    shell.taskview_lines =
+                                        shell.taskview_overview.plan_rows("timeline-plan", "");
+                                    shell.status = "Timeline: preview only".into();
+                                }
+                                ("quick-tile-edit", 0) => {
+                                    let out = shell.quickedit_tiles.apply(
+                                        PanelAction::Add {
+                                            value: "vpn".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("quick-tile-edit", 1) => {
+                                    shell.quickedit_lines =
+                                        shell.quickedit_tiles.plan_rows("edit-plan", "");
+                                    shell.status = "Tile edit: preview only".into();
+                                }
+                                ("quick-tile-edit", 2) => {
+                                    shell.quickedit_lines =
+                                        shell.quickedit_tiles.plan_rows("sliders-plan", "");
+                                    shell.status = "Sliders: preview only".into();
+                                }
+                                ("share-sheet", 0) => {
+                                    let out = shell.share_sheet.apply(
+                                        PanelAction::Set {
+                                            key: "nearby_enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("share-sheet", 1) => {
+                                    shell.share_lines =
+                                        shell.share_sheet.plan_rows("nearby-plan", "");
+                                    shell.status = "Nearby: no radio discovery".into();
+                                }
+                                ("share-sheet", 2) => {
+                                    shell.share_lines =
+                                        shell.share_sheet.plan_rows("accept-plan", "");
+                                    shell.status = "Accept flow: preview only".into();
+                                }
+                                ("lock-greeter", 0) => {
+                                    let out = shell.lock_greeter.apply(
+                                        PanelAction::Set {
+                                            key: "show_notifications".into(),
+                                            value: "count".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("lock-greeter", 1) => {
+                                    shell.greeter_lines =
+                                        shell.lock_greeter.plan_rows("signin-plan", "");
+                                    shell.status = "Sign-in options: presence only".into();
+                                }
+                                ("lock-greeter", 2) => {
+                                    shell.greeter_lines =
+                                        shell.lock_greeter.plan_rows("privacy-plan", "");
+                                    shell.status = "Lock privacy: preview only".into();
+                                }
+
+                                ("print-queue-depth", 0) => {
+                                    shell.printqueue_lines = hostexec_card_rows("cups");
+                                    shell.status =
+                                        "CUPS probes executed read-only; nothing printed".into();
+                                }
+                                ("print-queue-depth", 1) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp");
+                                    shell.status =
+                                        "IPP fixture + localhost probe executed; nothing printed"
+                                            .into();
+                                }
+                                ("print-queue-depth", 2) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-hardened");
+                                    shell.status = "IPP hardening executed; nothing printed".into();
+                                }
+                                ("print-queue-depth", 3) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-localhost");
+                                    shell.status =
+                                        "IPP localhost fake-server roundtrip executed".into();
+                                }
+                                ("print-queue-depth", 4) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-attrs");
+                                    shell.status =
+                                        "IPP attrs/jobs fake-server roundtrip executed".into();
+                                }
+                                ("print-queue-depth", 5) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-jobs");
+                                    shell.status = "IPP jobs plan + fake-server roundtrip executed; nothing printed".into();
+                                }
+                                ("print-queue-depth", 6) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-template");
+                                    shell.status = "IPP template + fake-server roundtrip executed; nothing printed".into();
+                                }
+                                ("print-queue-depth", 7) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-progress");
+                                    shell.status =
+                                        "IPP progress polling executed; nothing printed".into();
+                                }
+                                ("print-queue-depth", 8) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-finish");
+                                    shell.status =
+                                        "IPP finishing negotiation executed; nothing printed"
+                                            .into();
+                                }
+                                ("print-queue-depth", 9) => {
+                                    shell.printqueue_lines =
+                                        shell.print_queue_depth.plan_rows("supplies-plan", "");
+                                    shell.status = "Supplies: modelled levels".into();
+                                }
+                                ("flyout-depth", 0) => {
+                                    let out = shell.flyout_depth.apply(
+                                        PanelAction::Set {
+                                            key: "battery_saver".into(),
+                                            value: "true".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("flyout-depth", 1) => {
+                                    shell.flyout_lines =
+                                        shell.flyout_depth.plan_rows("network-plan", "");
+                                    shell.status = "Network flyout: preview only".into();
+                                }
+                                ("flyout-depth", 2) => {
+                                    shell.flyout_lines =
+                                        shell.flyout_depth.plan_rows("mixer-plan", "");
+                                    shell.status = "Mixer: preview only".into();
+                                }
+                                ("desktop-menu-depth", 0) => {
+                                    let out = shell.desktop_menu_depth.apply(
+                                        PanelAction::Set {
+                                            key: "sort_by".into(),
+                                            value: "name".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("desktop-menu-depth", 1) => {
+                                    shell.desktopmenu_lines =
+                                        shell.desktop_menu_depth.plan_rows("arrange-plan", "");
+                                    shell.status = "Desktop arrangement: preview only".into();
+                                }
+                                ("desktop-menu-depth", 2) => {
+                                    shell.desktopmenu_lines =
+                                        shell.desktop_menu_depth.plan_rows("menu-plan", "");
+                                    shell.status = "Context menu: preview only".into();
+                                }
+                                ("oobe-depth", 0) => {
+                                    shell.oobe_lines =
+                                        shell.oobe_depth.plan_rows("resume-plan", "");
+                                    shell.status = "First-run resume: preview only".into();
+                                }
+                                ("oobe-depth", 1) => {
+                                    shell.oobe_lines =
+                                        shell.oobe_depth.plan_rows("privacy-plan", "");
+                                    shell.status = "Privacy step: never skippable".into();
+                                }
+                                ("oobe-depth", 2) => {
+                                    shell.oobe_lines = shell.oobe_depth.plan_rows("steps-plan", "");
+                                    shell.status = "Setup steps: preview only".into();
+                                }
+                                ("start-recommendations-depth", 0) => {
+                                    let out = shell.start_recommendations_depth.apply(
+                                        PanelAction::Set {
+                                            key: "show_files".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("start-recommendations-depth", 1) => {
+                                    shell.startrecs_lines = shell
+                                        .start_recommendations_depth
+                                        .plan_rows("recommended-plan", "");
+                                    shell.status = "Start recommendations: preview only".into();
+                                }
+                                ("start-recommendations-depth", 2) => {
+                                    shell.startrecs_lines = shell
+                                        .start_recommendations_depth
+                                        .plan_rows("privacy-plan", "");
+                                    shell.status =
+                                        "Recommendation privacy: heuristic, no telemetry".into();
+                                }
+                                ("taskbar-overflow-depth", 0) => {
+                                    shell.trayoverflow_lines =
+                                        shell.tray_overflow_depth.plan_rows("overflow-plan", "");
+                                    shell.status = "Taskbar overflow: preview only".into();
+                                }
+                                ("taskbar-overflow-depth", 1) => {
+                                    shell.trayoverflow_lines =
+                                        shell.tray_overflow_depth.plan_rows("buttons-plan", "");
+                                    shell.status = "Taskbar buttons: preview only".into();
+                                }
+                                ("taskbar-overflow-depth", 2) => {
+                                    shell.trayoverflow_lines =
+                                        shell.tray_overflow_depth.plan_rows("jump-plan", "");
+                                    shell.status = "Jump lists: counts only".into();
+                                }
+                                ("notification-grouping-depth", 0) => {
+                                    shell.notifgroups_lines = shell
+                                        .notification_grouping_depth
+                                        .plan_rows("grouping-plan", "");
+                                    shell.status = "Notification grouping: preview only".into();
+                                }
+                                ("notification-grouping-depth", 1) => {
+                                    shell.notifgroups_lines = shell
+                                        .notification_grouping_depth
+                                        .plan_rows("quiet-plan", "");
+                                    shell.status = "Quiet hours: Focus link".into();
+                                }
+                                ("notification-grouping-depth", 2) => {
+                                    shell.notifgroups_lines = shell
+                                        .notification_grouping_depth
+                                        .plan_rows("banner-plan", "");
+                                    shell.status = "Banner actions: preview only".into();
+                                }
+                                ("search-provider-depth", 0) => {
+                                    shell.searchproviders_lines = hostexec_card_rows("indexer");
+                                    shell.status = "Scoped index built and queried locally".into();
+                                }
+                                ("search-provider-depth", 1) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-deep");
+                                    shell.status =
+                                        "Deep index executed in scoped demo corpus".into();
+                                }
+                                ("search-provider-depth", 2) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-watch");
+                                    shell.status = "Watcher executed in scoped corpus".into();
+                                }
+                                ("search-provider-depth", 3) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-inotify");
+                                    shell.status = "Inotify watch executed in scoped corpus".into();
+                                }
+                                ("search-provider-depth", 4) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-recursive");
+                                    shell.status =
+                                        "Recursive inotify executed in scoped tree".into();
+                                }
+                                ("search-provider-depth", 5) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-persist");
+                                    shell.status =
+                                        "Index persistence executed in scoped corpus".into();
+                                }
+                                ("search-provider-depth", 6) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-query");
+                                    shell.status =
+                                        "Index query/merge executed in scoped corpus".into();
+                                }
+                                ("search-provider-depth", 7) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-scale");
+                                    shell.status =
+                                        "Index scale/compaction executed in generated corpus"
+                                            .into();
+                                }
+                                ("search-provider-depth", 8) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-rank");
+                                    shell.status =
+                                        "BM25 ranking executed in generated corpus".into();
+                                }
+                                ("search-provider-depth", 9) => {
+                                    shell.searchproviders_lines =
+                                        shell.search_provider_depth.plan_rows("privacy-plan", "");
+                                    shell.status = "Search privacy: queries never logged".into();
+                                }
+                                ("session-power-depth", 0) => {
+                                    shell.sessionpower_lines = hostexec_card_rows("session");
+                                    shell.status =
+                                        "Session/power probes executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 1) => {
+                                    shell.sessionpower_lines = hostexec_card_rows("session-deep");
+                                    shell.status =
+                                        "Session depth executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 2) => {
+                                    shell.sessionpower_lines =
+                                        hostexec_card_rows("session-inhibit");
+                                    shell.status =
+                                        "Inhibitor model executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 3) => {
+                                    shell.sessionpower_lines =
+                                        hostexec_card_rows("session-lockseat");
+                                    shell.status =
+                                        "Lock/seat models executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 4) => {
+                                    shell.sessionpower_lines = hostexec_card_rows("session-logind");
+                                    shell.status =
+                                        "Logind models executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 5) => {
+                                    shell.sessionpower_lines = hostexec_card_rows("logind-inhibit");
+                                    shell.status =
+                                        "Inhibitor timing executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 6) => {
+                                    shell.sessionpower_lines = hostexec_card_rows("logind-session");
+                                    shell.status =
+                                        "Session class models executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 7) => {
+                                    shell.sessionpower_lines = hostexec_card_rows("logind-users");
+                                    shell.status =
+                                        "User/seat models executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 8) => {
+                                    shell.sessionpower_lines =
+                                        hostexec_card_rows("logind-schedule");
+                                    shell.status =
+                                        "Inhibit/schedule models executed; plans never execute"
+                                            .into();
+                                }
+                                ("session-power-depth", 9) => {
+                                    shell.sessionpower_lines =
+                                        shell.session_power_depth.plan_rows("lock-plan", "");
+                                    shell.status = "Lock: preview only".into();
+                                }
+                                ("window-rules-depth", 0) => {
+                                    shell.windowrules_lines = hostexec_card_rows("compositor");
+                                    shell.status = "Display probes executed read-only".into();
+                                }
+                                ("window-rules-depth", 1) => {
+                                    shell.windowrules_lines = hostexec_card_rows("compositor-deep");
+                                    shell.status = "Compositor depth executed read-only".into();
+                                }
+                                ("window-rules-depth", 2) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-proto");
+                                    shell.status =
+                                        "Wayland protocol models executed read-only".into();
+                                }
+                                ("window-rules-depth", 3) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-xdg");
+                                    shell.status = "Wayland xdg models executed read-only".into();
+                                }
+                                ("window-rules-depth", 4) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-live");
+                                    shell.status =
+                                        "Wayland live/fake roundtrip executed read-only".into();
+                                }
+                                ("window-rules-depth", 5) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-surface");
+                                    shell.status =
+                                        "Wayland surface models executed read-only".into();
+                                }
+                                ("window-rules-depth", 6) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-dnd");
+                                    shell.status = "Wayland drag models executed read-only".into();
+                                }
+                                ("window-rules-depth", 7) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-output");
+                                    shell.status =
+                                        "Wayland output models executed read-only".into();
+                                }
+                                ("window-rules-depth", 8) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-input");
+                                    shell.status =
+                                        "Wayland input/layer models executed read-only".into();
+                                }
+                                ("window-rules-depth", 9) => {
+                                    shell.windowrules_lines =
+                                        shell.window_rules_depth.plan_rows("apply-plan", "");
+                                    shell.status = "Window rules apply: preview only".into();
+                                }
+                                ("input-method-depth", 0) => {
+                                    shell.inputmethod_lines = hostexec_card_rows("ime");
+                                    shell.status =
+                                        "IME/AT-SPI probes + candidate model executed".into();
+                                }
+                                ("input-method-depth", 1) => {
+                                    shell.inputmethod_lines =
+                                        shell.input_method_depth.plan_rows("candidate-plan", "");
+                                    shell.status = "Candidate window: preview only".into();
+                                }
+                                ("input-method-depth", 2) => {
+                                    shell.inputmethod_lines =
+                                        shell.input_method_depth.plan_rows("privacy-plan", "");
+                                    shell.status =
+                                        "Input privacy: typed content never logged".into();
+                                }
+                                ("layout-backup-depth", 0) => {
+                                    shell.layoutbackup_lines = hostexec_card_rows("layout");
+                                    shell.status = "Layout export/diff executed".into();
+                                }
+                                ("layout-backup-depth", 1) => {
+                                    shell.layoutbackup_lines =
+                                        shell.shell_layout_backup.plan_rows("diff-plan", "");
+                                    shell.status = "Layout diff: preview only".into();
+                                }
+                                ("layout-backup-depth", 2) => {
+                                    shell.layoutbackup_lines =
+                                        shell.shell_layout_backup.plan_rows("privacy-plan", "");
+                                    shell.status = "Layout backup: secrets excluded".into();
+                                }
+                                ("kiosk-depth", 0) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk");
+                                    shell.status =
+                                        "Kiosk model proof executed; no real lockdown".into();
+                                }
+                                ("kiosk-depth", 1) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-gate");
+                                    shell.status =
+                                        "Kiosk gate + IME models executed; no lockdown".into();
+                                }
+                                ("kiosk-depth", 2) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-ime");
+                                    shell.status =
+                                        "Kiosk allowlist + IME machine executed; no lockdown"
+                                            .into();
+                                }
+                                ("kiosk-depth", 3) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-policy");
+                                    shell.status =
+                                        "Kiosk policy + IME paging executed; no lockdown".into();
+                                }
+                                ("kiosk-depth", 4) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-multi");
+                                    shell.status =
+                                        "Kiosk multi-app + IME switching executed; no lockdown"
+                                            .into();
+                                }
+                                ("kiosk-depth", 5) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-watchdog");
+                                    shell.status =
+                                        "Kiosk watchdog policy executed; no lockdown".into();
+                                }
+                                ("kiosk-depth", 6) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-allowlist");
+                                    shell.status =
+                                        "Kiosk allowlist policy executed; no lockdown".into();
+                                }
+                                ("kiosk-depth", 7) => {
+                                    shell.kiosk_lines =
+                                        shell.kiosk_assigned_access.plan_rows("lockdown-plan", "");
+                                    shell.status = "Kiosk lockdown: preview only".into();
+                                }
+                                ("kiosk-depth", 8) => {
+                                    shell.kiosk_lines =
+                                        shell.kiosk_assigned_access.plan_rows("exit-plan", "");
+                                    shell.status = "Kiosk exit: admin plan only".into();
+                                }
+                                ("shell-diagnostics-depth", 0) => {
+                                    shell.shelldiag_lines =
+                                        shell.shell_diagnostics_depth.plan_rows("health-plan", "");
+                                    shell.status = "Shell health: estimates only".into();
+                                }
+                                ("shell-diagnostics-depth", 1) => {
+                                    shell.shelldiag_lines = shell
+                                        .shell_diagnostics_depth
+                                        .plan_rows("state-files-plan", "");
+                                    shell.status = "State files: report only".into();
+                                }
+                                ("shell-diagnostics-depth", 2) => {
+                                    shell.shelldiag_lines =
+                                        shell.shell_diagnostics_depth.plan_rows("export-plan", "");
+                                    shell.status = "Diagnostics export: redacted plan".into();
+                                }
+                                ("accessibility-shortcuts-depth", 0) => {
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("a11y-deep");
+                                    shell.status =
+                                        "Accessibility depth model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 1) => {
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("a11y-tree");
+                                    shell.status = "A11y tree model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 2) => {
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("a11y-events");
+                                    shell.status = "A11y event model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 3) => {
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("a11y-registry");
+                                    shell.status =
+                                        "A11y registry model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 4) => {
+                                    shell.a11yshortcuts_lines =
+                                        hostexec_card_rows("a11y-component");
+                                    shell.status =
+                                        "A11y component model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 5) => {
+                                    shell.a11yshortcuts_lines =
+                                        hostexec_card_rows("a11y-hyperlink");
+                                    shell.status =
+                                        "A11y hyperlink model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 6) => {
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("a11y-action");
+                                    shell.status = "A11y action model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 7) => {
+                                    shell.a11yshortcuts_lines =
+                                        hostexec_card_rows("a11y-collection");
+                                    shell.status =
+                                        "A11y collection model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 8) => {
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("ime");
+                                    shell.status = "Shortcut conflict re-check executed".into();
+                                }
+                                ("accessibility-shortcuts-depth", 9) => {
+                                    shell.a11yshortcuts_lines = shell
+                                        .accessibility_shortcuts_depth
+                                        .plan_rows("contrast-plan", "");
+                                    shell.status = "High contrast: preview only".into();
+                                }
+                                ("extension-host-depth", 0) => {
+                                    shell.extensions_lines = hostexec_card_rows("extensions");
+                                    shell.status = "Extension verify executed offline".into();
+                                }
+                                ("extension-host-depth", 1) => {
+                                    shell.extensions_lines = hostexec_card_rows("sandbox");
+                                    shell.status = "Sandbox proof executed; deny by default".into();
+                                }
+                                ("extension-host-depth", 2) => {
+                                    shell.extensions_lines = hostexec_card_rows("ext-runtime");
+                                    shell.status =
+                                        "Runtime gate executed; no third-party code ran".into();
+                                }
+                                ("extension-host-depth", 3) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-deep");
+                                    shell.status =
+                                        "WASM depth executed; no third-party code ran".into();
+                                }
+                                ("extension-host-depth", 4) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-interp");
+                                    shell.status =
+                                        "WASM interp executed; first-party modules only".into();
+                                }
+                                ("extension-host-depth", 5) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-control");
+                                    shell.status =
+                                        "WASM control executed; first-party modules only".into();
+                                }
+                                ("extension-host-depth", 6) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-bulk");
+                                    shell.status =
+                                        "WASM bulk executed; first-party modules only".into();
+                                }
+                                ("extension-host-depth", 7) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-simd");
+                                    shell.status =
+                                        "WASM SIMD executed; first-party modules only".into();
+                                }
+                                ("extension-host-depth", 8) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-vector");
+                                    shell.status =
+                                        "WASM vector executed; first-party modules only".into();
+                                }
+                                ("extension-host-depth", 9) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-global");
+                                    shell.status =
+                                        "WASM globals executed; first-party modules only".into();
+                                }
+                                ("host-leg-executor-depth", 0) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("probes");
+                                    shell.status = "Allowlisted probes executed read-only".into();
+                                }
+                                ("host-leg-executor-depth", 1) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus");
+                                    shell.status =
+                                        "D-Bus read-only probe executed; counts only".into();
+                                }
+                                ("host-leg-executor-depth", 2) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-props");
+                                    shell.status =
+                                        "D-Bus properties fixture executed; counts only".into();
+                                }
+                                ("host-leg-executor-depth", 3) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-signals");
+                                    shell.status =
+                                        "D-Bus signal fixtures executed; counts only".into();
+                                }
+                                ("host-leg-executor-depth", 4) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-live");
+                                    shell.status =
+                                        "D-Bus live/fake-bus executed read-only; counts only"
+                                            .into();
+                                }
+                                ("host-leg-executor-depth", 5) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-introspect");
+                                    shell.status =
+                                        "D-Bus introspection executed read-only; counts only"
+                                            .into();
+                                }
+                                ("host-leg-executor-depth", 6) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-signal");
+                                    shell.status =
+                                        "D-Bus signal model executed read-only; counts only".into();
+                                }
+                                ("host-leg-executor-depth", 7) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-fd");
+                                    shell.status =
+                                        "D-Bus fd model executed read-only; counts only".into();
+                                }
+                                ("host-leg-executor-depth", 8) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-variant");
+                                    shell.status =
+                                        "D-Bus variant model executed read-only; counts only"
+                                            .into();
+                                }
+                                ("host-leg-executor-depth", 9) => {
+                                    shell.hostlegs_lines =
+                                        shell.host_leg_executor.plan_rows("journal-plan", "");
+                                    shell.status = "Executor journal: preview only".into();
+                                }
+                                ("state-repair-depth", 0) => {
+                                    shell.staterepair_lines = hostexec_card_rows("staterepair");
+                                    shell.status = "State integrity scan executed".into();
+                                }
+                                ("state-repair-depth", 1) => {
+                                    shell.staterepair_lines =
+                                        shell.shell_state_repair.plan_rows("quarantine-plan", "");
+                                    shell.status =
+                                        "Quarantine plan; execute is host-confirmed CLI".into();
+                                }
+                                ("state-repair-depth", 2) => {
+                                    shell.staterepair_lines =
+                                        shell.shell_state_repair.plan_rows("migration-plan", "");
+                                    shell.status = "Schema migration: preview only".into();
+                                }
+                                ("consistency-audit-depth", 0) => {
+                                    shell.consistency_lines = shell
+                                        .shell_consistency_audit
+                                        .plan_rows("inventory-plan", "");
+                                    shell.status = "Consistency inventory: report only".into();
+                                }
+                                ("consistency-audit-depth", 1) => {
+                                    shell.consistency_lines =
+                                        shell.shell_consistency_audit.plan_rows("seams-plan", "");
+                                    shell.status = "Seam completeness: report only".into();
+                                }
+                                ("consistency-audit-depth", 2) => {
+                                    shell.consistency_lines =
+                                        shell.shell_consistency_audit.plan_rows("gallery-plan", "");
+                                    shell.status = "Gallery coverage: report only".into();
+                                }
+                                ("perf-budget-depth", 0) => {
+                                    shell.perfbudget_lines = hostexec_card_rows("perf");
+                                    shell.status = "Performance measured locally".into();
+                                }
+                                ("perf-budget-depth", 1) => {
+                                    shell.perfbudget_lines =
+                                        shell.shell_perf_budget.plan_rows("startup-plan", "");
+                                    shell.status =
+                                        "Startup budget estimate; Measure runs the harness".into();
+                                }
+                                ("perf-budget-depth", 2) => {
+                                    shell.perfbudget_lines =
+                                        shell.shell_perf_budget.plan_rows("warnings-plan", "");
+                                    shell.status = "Budget warnings: preview only".into();
+                                }
+                                ("guest-session-depth", 0) => {
+                                    shell.guestsession_lines = hostexec_card_rows("guest");
+                                    shell.status = "Guest isolation proof executed".into();
+                                }
+                                ("guest-session-depth", 1) => {
+                                    shell.guestsession_lines =
+                                        shell.guest_session_depth.plan_rows("isolation-plan", "");
+                                    shell.status =
+                                        "Guest isolation plan; proof executes in scope".into();
+                                }
+                                ("guest-session-depth", 2) => {
+                                    shell.guestsession_lines =
+                                        shell.guest_session_depth.plan_rows("switching-plan", "");
+                                    shell.status = "Account switching: preview only".into();
+                                }
+                                ("widgets-board", _)
+                                | ("clipboard-history", _)
+                                | ("emoji-picker", _)
+                                | ("snipping-tool", _)
+                                | ("task-view-overview", _)
+                                | ("quick-tile-edit", _)
+                                | ("share-sheet", _)
+                                | ("lock-greeter", _)
+                                | ("print-queue-depth", _)
+                                | ("flyout-depth", _)
+                                | ("desktop-menu-depth", _)
+                                | ("oobe-depth", _)
+                                | ("start-recommendations-depth", _)
+                                | ("taskbar-overflow-depth", _)
+                                | ("notification-grouping-depth", _)
+                                | ("search-provider-depth", _)
+                                | ("session-power-depth", _)
+                                | ("window-rules-depth", _)
+                                | ("input-method-depth", _)
+                                | ("layout-backup-depth", _)
+                                | ("kiosk-depth", _)
+                                | ("shell-diagnostics-depth", _)
+                                | ("accessibility-shortcuts-depth", _)
+                                | ("extension-host-depth", _)
+                                | ("host-leg-executor-depth", _)
+                                | ("state-repair-depth", _)
+                                | ("consistency-audit-depth", _)
+                                | ("perf-budget-depth", _)
+                                | ("guest-session-depth", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Panel refreshed".into();
+                                }
+                                _ => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Policy audit refreshed".into();
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
             let searching = !shell.settings_query.trim().is_empty();
             for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
                 let rr = lay.rows[i];
@@ -10675,7 +19604,80 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                         return;
                     }
                     if lay.button_rect(rr).contains(pt) {
-                        if let Some(action) = row
+                        if row.id == "shell.layouts.open" {
+                            shell.settings_query = "layouts".into();
+                            shell.settings_scroll = 0;
+                        } else if row.id == "shell.session.open" {
+                            shell.settings_query = "session".into();
+                            shell.settings_scroll = 0;
+                        } else if let Some(term) = [
+                            "quick",
+                            "switcher",
+                            "idle",
+                            "audit",
+                            "family",
+                            "policy",
+                            "search-privacy",
+                            "plans",
+                            "sound-mic",
+                            "power-battery",
+                            "focus",
+                            "devices",
+                            "update-recovery",
+                            "apps-defaults",
+                            "display-graphics",
+                            "accounts-signin",
+                            "personalization-theme",
+                            "network-internet",
+                            "time-language",
+                            "privacy-security",
+                            "gaming-captures",
+                            "accessibility-vision",
+                            "multitasking-windows",
+                            "input-devices",
+                            "fonts-text",
+                            "colour-effects",
+                            "speech-typing",
+                            "remote-casting",
+                            "storage-maintenance",
+                            "advanced-system",
+                            "widgets-board",
+                            "clipboard-history",
+                            "emoji-picker",
+                            "snipping-tool",
+                            "task-view-overview",
+                            "quick-tile-edit",
+                            "share-sheet",
+                            "lock-greeter",
+                            "print-queue-depth",
+                            "flyout-depth",
+                            "desktop-menu-depth",
+                            "oobe-depth",
+                            "start-recommendations-depth",
+                            "taskbar-overflow-depth",
+                            "notification-grouping-depth",
+                            "search-provider-depth",
+                            "session-power-depth",
+                            "window-rules-depth",
+                            "input-method-depth",
+                            "layout-backup-depth",
+                            "kiosk-depth",
+                            "shell-diagnostics-depth",
+                            "accessibility-shortcuts-depth",
+                            "extension-host-depth",
+                            "host-leg-executor-depth",
+                            "state-repair-depth",
+                            "consistency-audit-depth",
+                            "perf-budget-depth",
+                            "guest-session-depth",
+                        ]
+                        .iter()
+                        .find(|term| row.id == format!("shell.{term}.open"))
+                        {
+                            shell.settings_query = (*term).into();
+                            shell.settings_scroll = 0;
+                            shell.refresh_surface_caches();
+                        } else if let Some(action) = row
                             .id
                             .strip_prefix("shell.shortcut.")
                             .and_then(ShellAction::from_id)
@@ -10854,6 +19856,43 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Notifications => {
+            let chips = notif_chip_rects(body);
+            if chips[0].contains(pt) {
+                shell.notif_filter = HistoryFilter::default();
+                return;
+            }
+            if chips[1].contains(pt) {
+                shell.notif_filter.unread_only = !shell.notif_filter.unread_only;
+                shell.notif_filter.critical_only = false;
+                return;
+            }
+            if chips[2].contains(pt) {
+                shell.notif_filter.critical_only = !shell.notif_filter.critical_only;
+                shell.notif_filter.unread_only = false;
+                return;
+            }
+            {
+                let (toggle, release) = digest_button_rects(body);
+                if toggle.contains(pt) {
+                    let on = !shell.notif_surface.digest.enabled;
+                    let out = shell.notif_surface.apply_digest(
+                        DigestAction::SetEnabled { on },
+                        unix_now(),
+                        tz_offset(),
+                    );
+                    shell.status = out.message;
+                    return;
+                }
+                if release.contains(pt) {
+                    let out = shell.notif_surface.apply_digest(
+                        DigestAction::ReleaseNow,
+                        unix_now(),
+                        tz_offset(),
+                    );
+                    shell.status = out.message;
+                    return;
+                }
+            }
             if clear_btn_rect(body).contains(pt) {
                 for n in shell.notifications.items() {
                     shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
@@ -10864,12 +19903,29 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
             let items: Vec<Notification> = shell.notifications.items().to_vec();
-            let (cards, _) = notif_panel_layout(body, &items);
+            let (cards, _) = notif_panel_layout(shell, body, &items);
             for (i, row) in cards {
                 if !row.contains(pt) {
                     continue;
                 }
                 let n = &items[i];
+                if notif_snooze_rect(row).contains(pt) {
+                    let live: Vec<u64> = items.iter().map(|m| m.id).collect();
+                    let out = shell.notif_surface.apply(
+                        NotificationAction2::Snooze {
+                            id: n.id,
+                            preset: SnoozePreset::OneHour,
+                            now_unix: unix_now(),
+                            tz_offset_secs: tz_offset(),
+                        },
+                        &live,
+                    );
+                    shell.status = out.message;
+                    if shell.toast.is_some_and(|(tid, _)| tid == n.id) {
+                        shell.toast = None;
+                    }
+                    return;
+                }
                 if notif_dismiss_rect(row).contains(pt) {
                     shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
                     shell.notifications.dismiss(n.id);
@@ -11289,6 +20345,17 @@ fn validate_settings_cli_args<'a>(args: &'a [String]) -> Result<(Vec<&'a str>, b
             at_most(&rest, 1, "reset [id|category:Name] [--confirm]")?;
             (rest, confirmed)
         }
+        "undo" | "redo" => {
+            // Bare: extension-write journal step. --confirm:
+            // settings change-history journal step.
+            let (rest, confirmed) = split_confirm(rest, 0);
+            exact(&rest, 0, "undo|redo [--confirm]")?;
+            (rest, confirmed)
+        }
+        "journal" => {
+            exact(rest, 0, "journal")?;
+            (rest.to_vec(), false)
+        }
         "applets" => {
             at_most(rest, 1, "applets [query]")?;
             (rest.to_vec(), false)
@@ -11344,7 +20411,7 @@ fn validate_settings_cli_args<'a>(args: &'a [String]) -> Result<(Vec<&'a str>, b
         }
         other => {
             return Err(format!(
-                "unknown settings command: {other} (list|get|set|reset|export|import|history|reset-all|applets|applet-plan|pages|search|profile|shortcuts|clear-history|--json)"
+                "unknown settings command: {other} (list|get|set|reset|export|import|history|undo|redo|journal|reset-all|applets|applet-plan|pages|search|profile|shortcuts|clear-history|--json)"
             ));
         }
     };
@@ -11881,6 +20948,25 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
     }
 }
 
+fn cli_journal_record(
+    id: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    source: crabby_shell::settings_change_history::ChangeSource,
+    marker: bool,
+) {
+    let path = crabby_shell::settings_change_history::journal_path(&data_dir());
+    let mut journal = crabby_shell::settings_change_history::SettingsJournal::load_from(&path);
+    let ok = if marker {
+        journal.record_marker(id, source, unix_now()).is_ok()
+    } else {
+        journal.record(id, old, new, source, unix_now()).is_ok()
+    };
+    if ok {
+        let _ = journal.save_to(&path);
+    }
+}
+
 fn settings_cli(args: &[String]) -> i32 {
     let (args, confirmed) = match validate_settings_cli_args(args) {
         Ok(parsed) => parsed,
@@ -12078,22 +21164,40 @@ fn settings_cli(args: &[String]) -> i32 {
             }
         },
         Some("set") => match (args.get(1), args.get(2)) {
-            (Some(id), Some(value)) => match api.set(id, value, confirmed) {
-                Ok((_, status)) => match api.settings.save() {
-                    Ok(()) => {
-                        println!("{status}");
-                        0
-                    }
+            (Some(id), Some(value)) => {
+                // The user's own CLI: --confirm is the
+                // confirmation and the agent-access gate does
+                // not apply (same path as GUI journal undo).
+                if !confirmed {
+                    eprintln!("settings set: refused: re-run with --confirm");
+                    return 1;
+                }
+                let old_value = api.get(id).ok().map(|d| d.value);
+                match api.set_as_user(id, value) {
+                    Ok((_, status)) => match api.settings.save() {
+                        Ok(()) => {
+                            let new_value = api.get(id).ok().map(|d| d.value);
+                            cli_journal_record(
+                                id,
+                                old_value.as_deref(),
+                                new_value.as_deref(),
+                                crabby_shell::settings_change_history::ChangeSource::User,
+                                false,
+                            );
+                            println!("{status}");
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("could not save settings: {e}");
+                            1
+                        }
+                    },
                     Err(e) => {
-                        eprintln!("could not save settings: {e}");
+                        eprintln!("{e}");
                         1
                     }
-                },
-                Err(e) => {
-                    eprintln!("{e}");
-                    1
                 }
-            },
+            }
             _ => {
                 eprintln!("usage: crabby-shell settings set <id> <value> [--confirm]");
                 2
@@ -12289,6 +21393,13 @@ fn settings_cli(args: &[String]) -> i32 {
                                             "settings.import",
                                             &format!("{} keys", applied.changed.len()),
                                         );
+                                        cli_journal_record(
+                                            "settings.import",
+                                            None,
+                                            None,
+                                            crabby_shell::settings_change_history::ChangeSource::Import,
+                                            true,
+                                        );
                                         println!("imported {} setting(s)", applied.changed.len());
                                         // Resync every applet module
                                         // the import touched (backend
@@ -12396,24 +21507,69 @@ fn settings_cli(args: &[String]) -> i32 {
                 2
             }
         },
-        Some("undo") | Some("redo") => {
-            // Journal undo/redo of confirmed extension writes.
-            // No --confirm: the step is itself reversible (the
-            // opposite step re-applies), and host pages re-apply
-            // through their executor inside the registry.
-            let undo = args.first().copied() == Some("undo");
-            match if undo {
-                settings_registry::undo_last_ext_write()
-            } else {
-                settings_registry::redo_last_ext_write()
-            } {
-                Ok(message) => {
-                    println!("{message}");
-                    0
+        Some(op @ ("undo" | "redo")) => {
+            if confirmed {
+                // --confirm: settings change-history journal step,
+                // re-validated through the user's own set path.
+                let path = crabby_shell::settings_change_history::journal_path(&data_dir());
+                let mut journal =
+                    crabby_shell::settings_change_history::SettingsJournal::load_from(&path);
+                let result = crabby_shell::settings_change_history::apply_journal_step(
+                    &mut journal,
+                    op == "undo",
+                    |id, value| api.set_as_user(id, value).map(|(_, status)| status),
+                );
+                match result {
+                    Ok(crabby_shell::settings_change_history::JournalStep::Applied {
+                        id,
+                        status,
+                        skipped_redacted,
+                        ..
+                    }) => match api.settings.save() {
+                        Ok(()) => {
+                            let _ = journal.save_to(&path);
+                            println!(
+                                "{op}: {status} ({id}; {skipped_redacted} hidden change(s) skipped)"
+                            );
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("could not save settings: {e}");
+                            1
+                        }
+                    },
+                    Ok(crabby_shell::settings_change_history::JournalStep::Nothing {
+                        skipped_redacted,
+                    }) => {
+                        println!(
+                            "nothing to {op} ({skipped_redacted} hidden change(s) cannot be restored)"
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("{op} refused: {e}");
+                        1
+                    }
                 }
-                Err(e) => {
-                    eprintln!("{e}");
-                    1
+            } else {
+                // Bare: journal undo/redo of confirmed extension
+                // writes. No --confirm needed: the step is itself
+                // reversible (the opposite step re-applies), and
+                // host pages re-apply through their executor
+                // inside the registry.
+                match if op == "undo" {
+                    settings_registry::undo_last_ext_write()
+                } else {
+                    settings_registry::redo_last_ext_write()
+                } {
+                    Ok(message) => {
+                        println!("{message}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
                 }
             }
         }
@@ -12432,6 +21588,23 @@ fn settings_cli(args: &[String]) -> i32 {
         }
         Some("history") => {
             let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(20);
+            let journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            );
+            println!(
+                "journal can-undo={} can-redo={}",
+                journal.can_undo_change(),
+                journal.can_redo_change()
+            );
+            for e in journal.entries().iter().rev().take(n.min(200)) {
+                println!(
+                    "#{}\t{}\t[{}]\t{}",
+                    e.seq,
+                    e.at_unix,
+                    e.source.as_str(),
+                    e.describe()
+                );
+            }
             for e in settings_bundle::recent_history(n.min(200)) {
                 println!("{}\t{}\t{}", e.unix_secs, e.id, e.value);
             }
@@ -12465,6 +21638,13 @@ fn settings_cli(args: &[String]) -> i32 {
                     let _ = settings_bundle::record_history(
                         "settings.reset_all",
                         &format!("{ext} ext overrides cleared"),
+                    );
+                    cli_journal_record(
+                        "settings.reset_all",
+                        None,
+                        None,
+                        crabby_shell::settings_change_history::ChangeSource::Reset,
+                        true,
                     );
                     println!("all settings reset ({ext} extension override(s) cleared)");
                     for note in settings_registry::resync_cleared_applets(&cleared) {
@@ -12521,6 +21701,13 @@ fn settings_cli(args: &[String]) -> i32 {
         Some("reset") => match api.reset(args.get(1).copied(), confirmed) {
             Ok(status) => match api.settings.save() {
                 Ok(()) => {
+                    cli_journal_record(
+                        "settings.reset",
+                        None,
+                        None,
+                        crabby_shell::settings_change_history::ChangeSource::Reset,
+                        true,
+                    );
                     println!("{status}");
                     0
                 }
@@ -12536,7 +21723,7 @@ fn settings_cli(args: &[String]) -> i32 {
         },
         _ => {
             eprintln!(
-                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | undo | redo | journal | reset-all [--confirm] | applets [query] | applet-plan <module> | pages [--ext] | search <query> | profile ... | shortcuts ... | clear-history [--confirm] | --json"
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | undo|redo [--confirm] | journal | reset-all [--confirm] | applets [query] | applet-plan <module> | pages [--ext] | search <query> | profile ... | shortcuts ... | clear-history [--confirm] | --json"
             );
             2
         }
@@ -14303,6 +23490,3398 @@ fn view_from_name(name: &str) -> Option<View> {
     })
 }
 
+/// `crabby-shell surfaces ...` — Start / tray+DND / notification
+/// snooze / taskbar-progress through the same shell_surfaces
+/// entry points as the GUI and agent verbs. Reads print state;
+/// writes need `--confirm` (progress reporting is self-expiring
+/// and does not). Exit 0 applied/read, 1 refused, 2 usage.
+fn surfaces_cli(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: crabby-shell surfaces \
+        start list | start pin <exec> <label> --confirm | start unpin <exec> --confirm | \
+        start layout <more-pins|balanced|more-recommendations> --confirm | \
+        start dismiss|block|unblock <exec> --confirm | \
+        tray list | tray visibility <id> <show|overflow|hide> --confirm | \
+        tray dnd <on|off> --confirm | tray dnd-rule <name> <days-mask> <start-min> <end-min> --confirm | \
+        progress list | progress report <window> <app> <state> <percent> [caption] | \
+        progress clear <window> | notifications groups | \
+        notifications snooze <id> <15m|1h|3h|tomorrow> --confirm | \
+        notifications unsnooze <id> --confirm | \
+        tray register <id> <app> <label> --confirm | tray unregister <id> --confirm | \
+        tray status | desktop state | desktop sort <name|kind|modified|size> --confirm | \
+        desktop mode <snap|auto|free> --confirm | desktop show|hide|reset|reconcile --confirm | \
+        lock state | lock set-idle <secs> --confirm | lock lock-on-sleep <on|off> --confirm | \
+        lock require <always|if-away|never> --confirm | lock preview <hide|sender|show> --confirm | \
+        lock media|widgets|dynamic <on|off> --confirm | \
+        windows state | windows focus|minimize|restore|close|urgent <id> --confirm | \
+        windows switch <n> --confirm | windows move <id> <n|sticky> --confirm | \
+        taskbar list | taskbar pin <exec> <label> --confirm | taskbar unpin <exec> --confirm | \
+        taskbar move-left|move-right <exec> --confirm | taskbar clear-recent <exec> --confirm | \
+        notifications digest | notifications digest on|off|release --confirm | \
+        notifications digest schedule <id> <HH:MM> <days-mask> --confirm | \
+        layouts list|export|diff <name>|preview <name> | \
+        layouts capture|restore|duplicate|delete <name> --confirm | \
+        layouts rename <name> <new-name> --confirm | layouts hotkey <name> <chord|none> --confirm | \
+        layouts clear-active --confirm | session state|preview | \
+        session capture|clear|restore --confirm | session minimized|focus <on|off> --confirm | \
+        quick state | quick show|hide|toggle <tile> --confirm | quick move <tile> <index> --confirm | \
+        quick reset --confirm | quick slider <volume|brightness> <pct> --confirm | \
+        switcher state | switcher grouping <flat|by-app> --confirm | switcher scope <all|workspace|app> --confirm | \
+        switcher order <mru|alphabetical|creation> --confirm | switcher minimized|wrap|thumbnails <on|off> --confirm | \
+        switcher quick-ms <ms> --confirm | switcher width <px> --confirm | switcher reset --confirm | \
+        idle state | idle lock <secs> --confirm | audit state [allowed|denied|unconfigured] | \
+        audit prune <keep> --confirm | family state | family decision <name> <hour> [used-mins] [category] | \
+        family add-child <name> <under-13|teen> --confirm | family remove-child <name> --confirm | \
+        family screen-time <name> <mins|unlimited> --confirm | family bedtime <name> <START-END|none> --confirm | \
+        family block|unblock <name> <category> --confirm | family web-filter <name> <on|off> --confirm | \
+        family purchase-approval <on|off> --confirm | policy state | \
+        policy set <computer|user> <id> <disabled|not-configured|enabled|value> --confirm | \
+        policy open-scope <computer|user> --confirm | search-privacy state | \
+        search-privacy decide <action> [path] | search-privacy set-bool <key> <on|off> --confirm | \
+        search-privacy set-number <key> <value> --confirm | plans stored | \
+        plans optimize <mount> <filesystem:media> <size> <free> | \
+        plans pool <simple|mirror|parity> <id:size:media:flags,...> [ack] | \
+        plans remote <peer-ip> <key|password|key+password> [active] | \
+        plans dial <number> | plans speech <voice> <rate> <pitch> | \
+        sound state | sound decision <app> | \
+        sound master-volume|input-volume <pct> --confirm | sound muted|input-muted <on|off> --confirm | \
+        sound output-device|input-device <id|default> --confirm | sound app-volume <app> <pct> --confirm | \
+        sound app-muted <app> <on|off> --confirm | sound spatial <off|spatial|spatial-head-tracking> --confirm | \
+        sound system-sounds|mono-audio|mic-enabled|capture-indicator <on|off> --confirm | \
+        sound alert-sound <name> --confirm | sound mic-access <allow-per-app|ask-each-time|deny-all> --confirm | \
+        sound mic-app <app> <on|off> --confirm | power state | power recommendations | \
+        power profile <ac|battery> <saver|balanced|performance> --confirm | \
+        power timeout <ac|battery> <dim|screen|lock|sleep|hibernate> <mins|never> --confirm | \
+        power button <lid-ac|lid-battery|power|sleep> <action> --confirm | \
+        power saver-threshold <pct> --confirm | power saver-auto <on|off> --confirm | \
+        power saver-override <auto|on|off> --confirm | power critical <low> <critical> --confirm | \
+        power charge-limit <on|off> <pct> --confirm | power require-sign-in|dynamic-lock <on|off> --confirm | \
+        power app-policy <app> <optimized|restricted|unrestricted> --confirm | \
+        focus state | focus decision <app> [priority] [locked] | \
+        focus global-enabled|banners|sounds|badges|group-by-app|allow-critical-dnd <on|off> --confirm | \
+        focus history <on|off> <days> --confirm | focus new-app-policy <allow|deny> --confirm | \
+        focus lock-preview <always|when-unlocked|never> --confirm | \
+        focus app-enabled|app-breakthrough <app> <on|off> --confirm | \
+        focus app-banner <app> <none|temporary|persistent> --confirm | \
+        focus app-min-priority <app> <low|normal|high|critical> --confirm | \
+        focus add-profile <id> <kind> --confirm | focus focus-allow-critical <id> <on|off> --confirm | \
+        focus focus-allow-app <id> <app> --confirm | focus start-session <id> <mins> --confirm | \
+        focus end-session --confirm | focus manual-dnd <mins|off> --confirm | \
+        devices state | devices plan <pair|test-page|scan> [id] | \
+        devices bluetooth-enabled|discoverable|autoplay-enabled <on|off> --confirm | \
+        devices scan-timeout <secs> --confirm | devices autoplay <media> <action> --confirm | \
+        devices default-device <printer|scanner|camera|pen|bluetooth-audio> <id|default> --confirm | \
+        devices system-manage-printer|usb-notifications|pen-pressure|pen-left-handed|camera-indicator <on|off> --confirm | \
+        update state | update plan <check|reset-keep-files|reset-remove-everything|reset-settings|advanced-startup|restore-points|create-restore-point|go-back> [arg] | \
+        update channel <stable|beta|dev> --confirm | update auto-check|auto-download|allow-metered <on|off> --confirm | \
+        update check-interval <hours> --confirm | update active-hours <start> <end> --confirm | \
+        update restart-policy <manual|schedule|notify_only> --confirm | update pause <days> --confirm | \
+        update resume|cancel-restart|check-now --confirm | update schedule-restart <unix> --confirm | \
+        update delivery <on|off> <lan|no-lan> <kbps> --confirm | \
+        update register-optional <id> <driver:Title|optional:Title> --confirm | \
+        update optional-selected <id> <on|off> --confirm | \
+        apps state | apps plan <uninstall|modify|reset-recommended|capable> [app|ext:key] | \
+        apps register-app <id> <Name|exec|exts|protocols|mimes> --confirm | \
+        apps set-default <ext|protocol|mime> <key:app> --confirm | apps clear-default <kind> <key> --confirm | \
+        apps set-slot <browser|mail|music|video|photo|maps> <app> --confirm | apps clear-slot <slot> --confirm | \
+        apps reset-defaults --confirm | apps startup-enabled <id> <on|off> --confirm | \
+        apps startup-delay <id> <secs> --confirm | apps startup-add <id> <Name|command|impact> <on|off> --confirm | \
+        apps set-alias <alias> <app> --confirm | apps remove-alias <alias> --confirm | \
+        apps offline-bytes <app> <bytes> --confirm | apps feature-installed <id> <on|off> --confirm | \
+        display state | display plan <arrangement|hdr> | \
+        display register-monitor <id> <WxH@Hz> <hdr on|off> --confirm | display remove-monitor|primary <id> --confirm | \
+        display mode <id> <WxH@Hz> --confirm | display scale <id> <pct> --confirm | \
+        display orientation <id> <landscape|portrait|landscape-flipped|portrait-flipped> --confirm | \
+        display position <id> <x,y> --confirm | display enabled <id> <on|off> --confirm | \
+        display arrangement <extend|mirror|primary-only> --confirm | \
+        display night-light <on|off> <kelvin> --confirm | display night-schedule <manual|sunset|custom:S-E> --confirm | \
+        display night-location <off|approximate> --confirm | display hdr <id> <off|auto|always> --confirm | \
+        display color-profile <id> <space|custom-icc:name> --confirm | \
+        display graphics <app> <power-saving|high-performance|default> --confirm | \
+        display text-size <pct> --confirm | display density <preset> --confirm | \
+        display sleep <mins> <lock on|off> --confirm | \
+        accounts state | accounts plan <add-user|remove-user|change-role|picture|family> [user] | \
+        accounts display-name <name> --confirm | accounts picture <initials|file> --confirm | \
+        accounts require-signin <always|if-away|never> --confirm | \
+        accounts dynamic-lock <on|off> <secs> --confirm | accounts guest|auto-login|require-on-wake <on|off> --confirm | \
+        accounts pin-length <digits> --confirm | accounts sync <theme|wallpaper|settings> <on|off> --confirm | \
+        accounts presence <password|pin|picture|security-key|fingerprint|face> <on|off> --confirm | \
+        accounts work-school-add <label> <domain> --confirm | accounts work-school-remove <label> --confirm | \
+        accounts email-add <label> <address|provider> --confirm | accounts email-remove <address> --confirm | \
+        accounts family-member <user> <on|off> --confirm | \
+        personalization state | personalization plan <export-theme|import-theme|apply-host> [arg] | \
+        personalization theme <light|dark|system|glass> --confirm | personalization accent <preset|#rrggbb> --confirm | \
+        personalization wallpaper <builtin:name|solid:#hex|picture:path|slideshow:folder> --confirm | \
+        personalization wallpaper-fit <fill|fit|stretch|tile|center|span> --confirm | \
+        personalization slideshow <secs> <shuffle on|off> --confirm | personalization wallpaper-color <#hex> --confirm | \
+        personalization monitor-wallpaper <monitor> <source|-> --confirm | \
+        personalization lock-background <same_as_desktop|builtin:name|solid:#hex|picture:path> --confirm | \
+        personalization lock-bool <clock|date|notifications> <on|off> --confirm | \
+        personalization lock-blur-dim <blur> <dim> --confirm | personalization lock-status-app <app> --confirm | \
+        personalization lock-fun-facts <on|off> --confirm | personalization start-style|start-layout <value> --confirm | \
+        personalization start-bool <pinned|recent|recommended> <on|off> --confirm | \
+        personalization taskbar-place <position:alignment> --confirm | \
+        personalization taskbar-bool <auto-hide|labels|combine|clock|badges|widgets|weather> <on|off> --confirm | \
+        personalization taskbar-thickness <px> --confirm | personalization taskbar-pin <app> <label> <on|off> --confirm | \
+        personalization font <family|mono|weight|text|ui> --confirm | personalization cursor <theme|size|color|-> --confirm | \
+        personalization effects <transparency|opacity|blur|animations|reduce> --confirm | \
+        personalization color-filter <kind|intensity> --confirm | personalization titlebar-accent <on|off> --confirm | \
+        personalization save-theme|apply-theme|remove-theme <name> --confirm | \
+        personalization app-override <app> <theme:accent> --confirm | personalization remove-override <app> --confirm | \
+        personalization reset-section <section> --confirm | \
+        network state | network plan <scan-wifi|connect-wifi|disconnect|vpn-connect|hotspot-start|adapter> [arg] | \
+        network wifi|ethernet|airplane|mobile-data|wifi-auto-connect <on|off> --confirm | \
+        network mac-randomization <off|on|per-network> --confirm | \
+        network add-wifi <ssid> <security|auto|metered|hidden> --confirm | network remove-wifi <ssid> --confirm | \
+        network wifi-bool <ssid> <auto-connect|metered|hidden> <on|off> --confirm | \
+        network add-vpn <id> <name|kind|endpoint> --confirm | network remove-vpn <id> --confirm | \
+        network desired-vpn <id|-> --confirm | network vpn-bool <id> <auto-connect|kill-switch|split-tunnel> <on|off> --confirm | \
+        network vpn-always-on <on|off> --confirm | network proxy <mode|http|https|socks|pac> --confirm | \
+        network proxy-bypass <csv> <use-for-all on|off> --confirm | network dns <mode|servers|search|url> --confirm | \
+        network ip <iface|v4mode|v4addr|v4gw|v6mode|v6addr|v6gw> --confirm | \
+        network firewall <enabled|profile|inbound|outbound|notify> --confirm | \
+        network hotspot <enabled|ssid|band|channel|security|max> --confirm | \
+        network data-usage <limit-bytes|0> <warn|reset-day> --confirm | network data-baseline <rx> <tx> --confirm | \
+        network metered <interface|default> <on|off> --confirm | \
+        time-language state | time-language plan <sync-now|set-time|install-language|download-voice> [arg] | \
+        time-language timezone <Area/City> --confirm | time-language auto-timezone <on|off> --confirm | \
+        time-language sync <automatic|manual|off> --confirm | time-language ntp-servers <csv> --confirm | \
+        time-language sync-interval <mins> <drift-secs> --confirm | time-language manual-datetime <text|-> --confirm | \
+        time-language hour-cycle <12h|24h> --confirm | time-language date-format <iso|mdy|dmy|ymd|long> --confirm | \
+        time-language first-weekday <day> --confirm | time-language time-bool <seconds|weekday> <on|off> --confirm | \
+        time-language region <country|locale|currency|units|temperature|paper> --confirm | \
+        time-language add-language|remove-language|display-language <locale> --confirm | \
+        time-language move-language <locale:delta> --confirm | time-language apply-to-login <on|off> --confirm | \
+        time-language add-layout|remove-layout|active-layout <id> --confirm | \
+        time-language keyboard-bool <per-window|autocorrect|spellcheck|ime-prediction|numlock> <on|off> --confirm | \
+        time-language switch-shortcut <value> --confirm | time-language ime <engine|page> --confirm | \
+        time-language repeat <delay-ms> <rate> --confirm | \
+        time-language speech-bool <tts|dictation|offline-only|retain> <on|off> --confirm | \
+        time-language tts <locale|voice|rate|pitch|volume> --confirm | time-language dictation <locale|shortcut> --confirm | \
+        time-language typing-suggestions <on|off> --confirm | time-language add-clock <label> <Area/City> --confirm | \
+        time-language remove-clock <label> --confirm | \
+        privacy state | privacy plan <decide|find-my-device|encryption|antivirus-scan|search-permissions|reset-all> [app:kind] | \
+        privacy master <camera|microphone|location|files|contacts|calendar> <on|off> --confirm | \
+        privacy default-policy <kind> <ask|deny> --confirm | privacy app-decision <app> <kind:decision[:scope]> --confirm | \
+        privacy remove-decision <app> <kind> --confirm | privacy reset-permissions --confirm | \
+        privacy diagnostics <local|retention|level> --confirm | privacy activity <enabled|retention|max> --confirm | \
+        privacy auto-lock <minutes> --confirm | privacy password-on-wake <on|off> --confirm | \
+        privacy access-log <enabled|retention> --confirm | privacy advertising-id|launch-tracking|find-my-device <on|off> --confirm | \
+        privacy grant-temporary <app> <kind> <minutes> --confirm | privacy revoke-temporary <app> <kind> --confirm | \
+        gaming state | gaming plan <launch-plan|capture-plan|overlay-preview|apply-host> [game-id] | \
+        gaming set <canonical-key> <value> --confirm | gaming add-game <id> <title|executable|gpu|compat-or--> [fps] --confirm | \
+        gaming remove-game <id> --confirm | gaming reset --confirm | \
+        accessibility state | accessibility plan <contrast-preview|narrator-plan|magnifier-plan|eye-control-plan|voice-access-plan|apply-host> | \
+        accessibility set <canonical-key> <value> --confirm | accessibility preset <low-vision|hearing|mobility> --confirm | accessibility reset --confirm | \
+        multitasking state | multitasking plan <snap-plan|desktop-plan|alt-tab-plan|resume-plan|apply-host> [layout] | \
+        multitasking set <canonical-key> <value> --confirm | multitasking rename-desktop <index> <name> --confirm | multitasking reset --confirm | \
+        input state | input plan <shortcut-conflicts|pressure-preview|repeat-preview|apply-host> | \
+        input set <canonical-key> <value> --confirm | input add-shortcut <id> <chord|action> --confirm | \
+        input remove-shortcut <id> --confirm | input reset --confirm | \
+        fonts-text state | fonts-text plan <install-plan|remove-plan|fallback-plan|apply-host> [font] | \
+        colour state | colour plan <profile-plan|effects-plan|apply-host> | \
+        speech state | speech plan <dictation-plan|tts-plan|calibration-plan|apply-host> | \
+        remote state | remote plan <remote-plan|casting-plan|phone-link-plan|apply-host> | \
+        storage state | storage plan <cleanup-plan|optimize-plan|pool-plan|apply-host> | \
+        advanced state | advanced plan <about-plan|developer-plan|diag-report|scheduler-plan|apply-host> | \
+        fonts-text|colour|speech|remote|storage|advanced set <module:canonical-key|surface.extra> <value> --confirm | \
+        fonts-text|colour|speech|remote|storage|advanced add-lines <module> <key=value[;key=value]> --confirm | \
+        fonts-text|colour|speech|remote|storage|advanced remove-line <module> <key=value> --confirm | \
+        fonts-text|colour|speech|remote|storage|advanced reset --confirm | \
+        widgets|clipboard|emoji|snip state | \
+        widgets plan <board-plan|refresh-plan|weather-plan|privacy-plan> | \
+        clipboard plan <keyboard-plan|sync-plan|retention-plan|paste-plan> [entry] | \
+        emoji plan <search|insert-plan|gif-plan|categories> [query|glyph] | \
+        snip plan <capture-plan|annotate-plan|recording-plan|share-plan> | \
+        widgets|clipboard|emoji|snip set <key> <value> --confirm | \
+        widgets add <widget> --confirm | clipboard add <kind:bytes:age:source:preview> --confirm | \
+        emoji add <glyph> --confirm | snip add <mode:WxH:age> --confirm | \
+        widgets|clipboard|emoji|snip remove <id|glyph> --confirm | \
+        widgets|clipboard|emoji|snip move <id|glyph> <delta> --confirm | \
+        widgets|emoji|snip clear --confirm | clipboard clear confirm-clear --confirm | \
+        widgets|clipboard|emoji|snip reset --confirm | \
+        taskview|quickedit|share|greeter state | \
+        taskview plan <overview-plan|desktop-plan|timeline-plan|shortcuts-plan|wallpaper-plan> [desktop] | \
+        quickedit plan <edit-plan|sliders-plan|tile-plan|persistence-plan> [tile] | \
+        share plan <targets-plan|nearby-plan|accept-plan|transfer-plan|privacy-plan> | \
+        greeter plan <greeter-plan|signin-plan|privacy-plan|accessibility-plan|power-plan|wallpaper-plan> | \
+        taskview|quickedit|share|greeter set <key> <value> --confirm | \
+        taskview add <name> --confirm | quickedit add <tile> --confirm | \
+        share add <id:kind:state> --confirm | greeter add <label:role> --confirm | \
+        taskview|quickedit|share|greeter remove <id> --confirm | \
+        taskview|quickedit|share|greeter move <id> <delta> --confirm | \
+        quickedit|share clear --confirm | \
+        taskview|quickedit|share|greeter reset --confirm | \
+        printqueue|flyout|desktopmenu|oobe state | \
+        printqueue plan <queue-plan|job-plan|pause-plan|reorder-plan|printer-plan|supplies-plan|sharing-plan> [job] | \
+        flyout plan <battery-plan|network-plan|volume-plan|mixer-plan|saver-plan|privacy-plan> | \
+        desktopmenu plan <arrange-plan|icons-plan|menu-plan|templates-plan|locations-plan|grid-plan> | \
+        oobe plan <steps-plan|resume-plan|privacy-plan|account-plan|network-plan|finish-plan> | \
+        printqueue|flyout|desktopmenu|oobe set <key> <value> --confirm | \
+        printqueue add <title:pages:copies:duplex:colour:printer> --confirm | \
+        flyout add <kind:label:level:state> --confirm | \
+        desktopmenu add <catalogue-id|label:kind> --confirm | oobe add <label> --confirm | \
+        printqueue|flyout|desktopmenu|oobe remove <id> --confirm | \
+        printqueue|flyout|desktopmenu|oobe move <id> <delta> --confirm | \
+        printqueue|desktopmenu clear --confirm | \
+        printqueue|flyout|desktopmenu|oobe reset --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders state | \
+        startrecs plan <recommended-plan|recent-plan|most-used-plan|folders-plan|layout-plan|privacy-plan> | \
+        trayoverflow plan <overflow-plan|tray-plan|buttons-plan|jump-plan|alignment-plan|monitors-plan> | \
+        notifgroups plan <grouping-plan|expand-plan|priority-plan|quiet-plan|history-plan|banner-plan> | \
+        searchproviders plan <providers-plan|web-plan|privacy-plan|indexing-plan|highlights-plan|caps-plan> | \
+        startrecs|trayoverflow|notifgroups|searchproviders set <key> <value> --confirm | \
+        startrecs add <kind:label:reason> --confirm | trayoverflow add <kind:label:visibility> --confirm | \
+        notifgroups add <app:priority> --confirm | searchproviders add <catalogue-id|kind:label:cap> --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders remove <id> --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders move <id> <delta> --confirm | \
+        startrecs clear confirm-clear --confirm | trayoverflow|notifgroups clear --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders reset --confirm | \
+        sessionpower plan <power-plan|switch-plan|restore-plan|confirm-plan|lock-plan|users-plan> | \
+        windowrules plan <rules-plan|conflicts-plan|memory-plan|focus-plan|opacity-plan|apply-plan> | \
+        inputmethod plan <methods-plan|candidate-plan|composition-plan|per-app-plan|switching-plan|privacy-plan> | \
+        layoutbackup plan <export-plan|import-plan|diff-plan|conflicts-plan|retention-plan|privacy-plan> | \
+        kiosk plan <kiosk-plan|apps-plan|exit-plan|lockdown-plan|idle-plan|honesty-plan> | \
+        shelldiag plan <health-plan|state-files-plan|counters-plan|export-plan|inventory-plan|privacy-plan> | \
+        a11yshortcuts plan <shortcuts-plan|conflicts-plan|contrast-plan|magnifier-plan|narrator-plan|sticky-plan> | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts state | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts set <key> <value> --confirm | \
+        sessionpower add <action|restore|user>:<label> --confirm | \
+        windowrules add <app>:<desktop> --confirm | \
+        inputmethod add <label>:<kind> --confirm | \
+        layoutbackup add <label>:<scope> --confirm | \
+        kiosk add <app> --confirm | \
+        shelldiag add <component> --confirm | \
+        a11yshortcuts add <label>:<binding> --confirm | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts remove <id> --confirm | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts move <id> <delta> --confirm | \
+        sessionpower|windowrules clear --confirm | layoutbackup clear confirm-clear --confirm | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts reset --confirm | \
+        extensions plan <inventory-plan|manifest-plan|sandbox-plan|install-plan|enable-plan|trust-plan> | \
+        hostlegs plan <registry-plan|probe-plan|health-plan|fallback-plan|journal-plan|executor-plan> | \
+        staterepair plan <scan-plan|quarantine-plan|migration-plan|reset-plan|backup-plan|integrity-plan> | \
+        consistency plan <inventory-plan|seams-plan|orphans-plan|verbs-plan|i18n-plan|gallery-plan> | \
+        perfbudget plan <budget-plan|startup-plan|frame-plan|warnings-plan|surfaces-plan|honesty-plan> | \
+        guestsession plan <guest-plan|isolation-plan|shared-plan|switching-plan|wipe-plan|privacy-plan> | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession state | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession set <key> <value> --confirm | \
+        extensions add <label>:<x.y.z> --confirm | hostlegs add <label>:<probe-kind> --confirm | \
+        staterepair add <label>:<schema> --confirm | consistency add <label>:<finding-kind> --confirm | \
+        perfbudget add <label> --confirm | guestsession add <label>:<kind> --confirm | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession remove <id> --confirm | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession move <id> <delta> --confirm | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession reset --confirm | \
+        hostexec repair scan|execute <confirm-token>|reset-plan <module>|reset <module> <confirm-token> | \
+        hostexec probes run | hostexec layout export|diff|apply <confirm-token>|rollback-plan <backup>|rollback <backup> <confirm-token> | \
+        hostexec perf measure | hostexec extensions seed-demo|verify|grant <capability> <confirm-token>|revoke-grant <capability> <confirm-token>|ledger | \
+        hostexec guest seed-demo|proof|wipe <confirm-token> | hostexec session probe | hostexec cups probe | \
+        hostexec indexer seed-demo|build [abs-root]|query <term>|counts | hostexec ime probe | \
+        hostexec compositor probe | hostexec kiosk proof | hostexec sandbox proof | \
+        hostexec indexer deep|deep-counts | hostexec dbus probe | hostexec ipp probe | hostexec ext-runtime gate | \
+        hostexec compositor deep | hostexec session deep | hostexec a11y deep | \
+        hostexec indexer watch|watch-counts | hostexec dbus props | hostexec wayland proto | hostexec wasm deep | \
+        hostexec ipp hardened | hostexec session inhibit | hostexec a11y tree | \
+        hostexec indexer inotify|inotify-counts | hostexec dbus signals | hostexec wayland xdg | hostexec wasm interp | \
+        hostexec ipp localhost | hostexec session lockseat | hostexec a11y events | hostexec kiosk gate | \
+        hostexec indexer recursive|recursive-counts | hostexec dbus live | hostexec wayland live | hostexec wasm control | \
+        hostexec ipp attrs | hostexec session logind | hostexec a11y registry | hostexec kiosk ime | \
+        hostexec indexer persist|persist-counts | hostexec dbus introspect | hostexec wayland surface | hostexec wasm bulk | \
+        hostexec ipp jobs | hostexec session inhibit-depth | hostexec a11y component | hostexec kiosk policy | \
+        hostexec indexer query|query-counts | hostexec dbus signal | hostexec wayland dnd | hostexec wasm simd | \
+        hostexec ipp template | hostexec session class | hostexec a11y hyperlink | hostexec kiosk multi | \
+        hostexec indexer scale|scale-counts | hostexec dbus fd | hostexec wayland output | hostexec wasm vector | \
+        hostexec ipp progress | hostexec session users | hostexec a11y action | hostexec kiosk watchdog | \
+        hostexec indexer rank|rank-counts | hostexec dbus variant | hostexec wayland input | hostexec wasm global | \
+        hostexec ipp finish | hostexec session schedule | hostexec a11y collection | hostexec kiosk allowlist | \
+        hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan|indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan|indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan|indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan|indexer-recursive-plan|dbus-live-plan|wayland-live-plan|wasm-control-plan|ipp-attrs-plan|session-logind-plan|a11y-registry-plan|kiosk-ime-plan|indexer-persist-plan|dbus-introspect-plan|wayland-surface-plan|wasm-bulk-plan|ipp-jobs-plan|logind-inhibit-plan|a11y-component-plan|kiosk-policy-plan|indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan|indexer-scale-plan|dbus-fd-plan|wayland-output-plan|wasm-vector-plan|ipp-progress-plan|logind-users-plan|a11y-action-plan|kiosk-watchdog-plan|indexer-rank-plan|dbus-variant-plan|wayland-input-plan|wasm-global-plan|ipp-finish-plan|logind-schedule-plan|a11y-collection-plan|kiosk-allowlist-plan>";
+    let confirm = args.iter().any(|a| a == "--confirm");
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--confirm")
+        .collect();
+    let dir = data_dir();
+    let now = unix_now();
+    let need_confirm = |what: &str| -> Option<i32> {
+        if confirm {
+            None
+        } else {
+            eprintln!("surfaces {what}: refused: re-run with --confirm");
+            Some(1)
+        }
+    };
+    let outcome_code = |out: &crabby_shell::shell_surfaces::SurfaceOutcome| -> i32 {
+        println!("{}: {}", out.status.as_str(), out.message);
+        if out.is_applied() {
+            0
+        } else {
+            1
+        }
+    };
+    match args.as_slice() {
+        ["start", "list"] => {
+            let start = StartSurface::load(&dir, &[]);
+            println!("layout {}", start.layout().as_str());
+            for cell in start.grid() {
+                match cell {
+                    GridCell::App(pin) => println!("pin {} {}", pin.app_id, pin.label),
+                    GridCell::Folder(f) => {
+                        println!("folder {} {} {}", f.id, f.name, f.app_ids.join(","))
+                    }
+                }
+            }
+            for item in start.recommended_top(now, 12) {
+                println!("recommended {} {}", item.id, item.label);
+            }
+            0
+        }
+        ["start", op, rest @ ..] => {
+            if let Some(code) = need_confirm("start") {
+                return code;
+            }
+            let (app_id, label, target) = match (*op, rest) {
+                ("pin", [exec, label]) => (*exec, *label, ""),
+                ("unpin" | "dismiss" | "block" | "unblock", [exec]) => (*exec, "", ""),
+                ("layout", [layout]) => ("", *layout, ""),
+                ("group", [dragged, target]) => (*dragged, "", *target),
+                ("ungroup", [folder]) => ("", "", *folder),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_start_action(
+                op, app_id, label, target, now,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces start: {e}");
+                    return 2;
+                }
+            };
+            let mut start = StartSurface::load(&dir, &[]);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            outcome_code(&start.apply(action, &known))
+        }
+        ["tray", "list"] => {
+            let tray = TraySurface::load(&dir);
+            let (bar, over) = tray.layout(4);
+            for icon in &bar {
+                println!("taskbar {} {}", icon.id, icon.label);
+            }
+            for icon in &over {
+                println!("overflow {} {}", icon.id, icon.label);
+            }
+            for icon in tray.store.icons() {
+                if tray.store.visibility(&icon.id) == TrayVisibility::Hide
+                    && !bar.iter().any(|b| b.id == icon.id)
+                {
+                    println!("hidden {} {}", icon.id, icon.label);
+                }
+            }
+            println!(
+                "dnd {}",
+                tray.dnd_reason(now, tz_offset(), Settings::load().do_not_disturb)
+            );
+            for rule in &tray.dnd.rules {
+                println!(
+                    "dnd-rule {} days={} {}-{} {}",
+                    rule.name,
+                    rule.days_mask,
+                    rule.start_minute,
+                    rule.end_minute,
+                    if rule.enabled { "on" } else { "off" }
+                );
+            }
+            0
+        }
+        ["tray", "visibility", id, vis] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let Some(visibility) = TrayVisibility::parse(vis) else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::SetVisibility {
+                id: (*id).into(),
+                visibility,
+            }))
+        }
+        ["tray", "dnd", on_off] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::SetManualDnd {
+                on: *on_off == "on",
+            }))
+        }
+        ["tray", "dnd-rule", name, days, start, end] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let (Ok(days), Ok(start), Ok(end)) =
+                (days.parse::<u8>(), start.parse::<u16>(), end.parse::<u16>())
+            else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::AddDndRule {
+                name: (*name).into(),
+                days_mask: days,
+                start_minute: start,
+                end_minute: end,
+            }))
+        }
+        ["progress", "list"] => {
+            let progress = ProgressSurface::load(&dir, now);
+            for app in progress.all_apps() {
+                println!("{} {} {}", app.app_id, app.state.label(), app.tooltip());
+            }
+            0
+        }
+        ["progress", "report", window, app, state, percent, caption @ ..] => {
+            let (Ok(window), Ok(percent)) = (window.parse::<u64>(), percent.parse::<u32>()) else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let state = match *state {
+                "none" => ProgressState::None,
+                "indeterminate" => ProgressState::Indeterminate,
+                "normal" => ProgressState::Normal,
+                "paused" => ProgressState::Paused,
+                "error" => ProgressState::Error,
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut progress = ProgressSurface::load(&dir, now);
+            outcome_code(&progress.apply(ProgressAction::Report {
+                window_id: window,
+                app_id: (*app).into(),
+                state,
+                fraction: percent.min(100) as f32 / 100.0,
+                caption: (!caption.is_empty()).then(|| caption.join(" ")),
+                now_unix: now,
+            }))
+        }
+        ["progress", "clear", window] => {
+            let Ok(window) = window.parse::<u64>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut progress = ProgressSurface::load(&dir, now);
+            outcome_code(&progress.apply(ProgressAction::WindowClosed { window_id: window }))
+        }
+        ["notifications", "groups"] => {
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let surface = NotificationSurface::load(&dir);
+            for group in surface.groups(center.items(), now) {
+                println!("{}: {}", group.app, group.summary());
+            }
+            0
+        }
+        ["notifications", "snooze", id, preset] => {
+            if let Some(code) = need_confirm("notifications") {
+                return code;
+            }
+            let (Ok(id), preset) = (
+                id.parse::<u64>(),
+                match *preset {
+                    "15m" => Some(SnoozePreset::FifteenMinutes),
+                    "1h" => Some(SnoozePreset::OneHour),
+                    "3h" => Some(SnoozePreset::ThreeHours),
+                    "tomorrow" => Some(SnoozePreset::TomorrowMorning),
+                    _ => None,
+                },
+            ) else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let Some(preset) = preset else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let live: Vec<u64> = center.items().iter().map(|n| n.id).collect();
+            let mut surface = NotificationSurface::load(&dir);
+            outcome_code(&surface.apply(
+                NotificationAction2::Snooze {
+                    id,
+                    preset,
+                    now_unix: now,
+                    tz_offset_secs: tz_offset(),
+                },
+                &live,
+            ))
+        }
+        ["notifications", "unsnooze", id] => {
+            if let Some(code) = need_confirm("notifications") {
+                return code;
+            }
+            let Ok(id) = id.parse::<u64>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut surface = NotificationSurface::load(&dir);
+            outcome_code(&surface.apply(NotificationAction2::Unsnooze { id }, &[]))
+        }
+        ["tray", "register", id, app, label] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::RegisterIcon {
+                id: (*id).into(),
+                app_id: (*app).into(),
+                label: (*label).into(),
+            }))
+        }
+        ["tray", "unregister", id] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::UnregisterIcon { id: (*id).into() }))
+        }
+        ["tray", "status"] => {
+            let tray = TraySurface::load(&dir);
+            let settings = Settings::load();
+            let battery = desktop::read_battery();
+            let inputs = StatusInputs {
+                wifi: Some(settings.wifi),
+                volume_pct: settings.volume_pct,
+                muted: settings.muted,
+                battery_pct: battery.as_ref().map(|(pct, _)| *pct),
+                charging: battery
+                    .as_ref()
+                    .map(|(_, label)| label.to_lowercase().contains("charg"))
+                    .unwrap_or(false),
+                bluetooth: Some(settings.bluetooth_enabled),
+                dnd_active: tray.dnd_active(now, tz_offset(), settings.do_not_disturb),
+            };
+            let cluster = tray.status_cluster(&inputs);
+            for ind in &cluster.indicators {
+                println!("{:?} {:?} {}", ind.kind, ind.state, ind.label);
+            }
+            println!("summary {}", cluster.summary());
+            0
+        }
+        ["desktop", "state"] => {
+            let desktop = DesktopSurface::load(&dir);
+            println!(
+                "mode {} sort {} show-icons {}",
+                desktop.mode.token(),
+                desktop.sort.token(),
+                desktop.show_icons
+            );
+            for (id, (col, row)) in &desktop.layout.positions {
+                println!("icon {id} {col} {row}");
+            }
+            0
+        }
+        ["desktop", op, rest @ ..] => {
+            if let Some(code) = need_confirm("desktop") {
+                return code;
+            }
+            let entries = desktop::scan_desktop(
+                &desktop::desktop_dir(),
+                crabby_shell::desktop::SortMode::Name,
+            );
+            // Suite icons + files, same metas as GUI/bus.
+            let metas = shared_desktop_metas(
+                entries
+                    .iter()
+                    .map(|e| IconMeta {
+                        name: e.name.clone(),
+                        kind_rank: if e.is_dir() { 0 } else { 1 },
+                        modified_unix: e.modified,
+                        size_bytes: e.size,
+                    })
+                    .collect(),
+            );
+            let (op_name, value) = match (*op, rest) {
+                ("sort", [v]) => ("sort", *v),
+                ("mode", [v]) => ("set_mode", *v),
+                ("show", []) => ("show_icons", ""),
+                ("hide", []) => ("hide_icons", ""),
+                ("reset", []) => ("reset_positions", ""),
+                ("reconcile", []) => ("reconcile", ""),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            // Grid from stored resolution/scale, GUI geometry.
+            let settings = Settings::load();
+            let (vw, vh) = settings
+                .display_resolution
+                .split_once('x')
+                .and_then(|(w, h)| {
+                    Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+                })
+                .filter(|(w, h)| (320.0..=16384.0).contains(w) && (240.0..=16384.0).contains(h))
+                .unwrap_or((1920.0, 1080.0));
+            let scale = (f32::from(settings.ui_scale_pct.max(1)) / 100.0
+                * f32::from(settings.icon_scale_pct.max(1))
+                / 100.0)
+                .clamp(0.75, 1.35);
+            let (cols, rows) = desktop_grid(vw, vh, 56.0, scale);
+            let action = match crabby_shell::agent::AgentApi::parse_desktop_action(
+                op_name, value, metas, cols, rows,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces desktop: {e}");
+                    return 2;
+                }
+            };
+            let mut desktop = DesktopSurface::load(&dir);
+            outcome_code(&desktop.apply(action))
+        }
+        ["lock", "state"] => {
+            let lock = LockSurface::load(&dir);
+            let pol = &lock.policy;
+            println!(
+                "idle-timeout {} lock-on-sleep {} require {} preview {} media {} widgets {} dynamic {}",
+                pol.idle_timeout_secs,
+                pol.lock_on_sleep,
+                pol.require_sign_in_after_sleep.as_str(),
+                pol.preview_mode.as_str(),
+                pol.media_controls_on_lock,
+                pol.widgets_on_lock,
+                pol.dynamic_lock
+            );
+            for warning in lock.warnings() {
+                println!("warning {warning}");
+            }
+            0
+        }
+        ["lock", op, value] => {
+            if let Some(code) = need_confirm("lock") {
+                return code;
+            }
+            let (op_name, val, on) = match *op {
+                "set-idle" => ("set_idle_timeout", *value, false),
+                "lock-on-sleep" => ("set_lock_on_sleep", "", *value == "on"),
+                "require" => ("set_require_sign_in", *value, false),
+                "preview" => ("set_preview_mode", *value, false),
+                "media" => ("set_media_controls", "", *value == "on"),
+                "widgets" => ("set_widgets", "", *value == "on"),
+                "dynamic" => ("set_dynamic_lock", "", *value == "on"),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_lock_action(op_name, val, on) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces lock: {e}");
+                    return 2;
+                }
+            };
+            let mut lock = LockSurface::load(&dir);
+            // Confirmed user CLI may weaken; warnings surface.
+            outcome_code(&lock.apply(action, true))
+        }
+        ["windows", "state"] => {
+            let windows = WindowSurface::load(&dir);
+            println!(
+                "workspaces {} current {}",
+                windows.count(),
+                windows.current() + 1
+            );
+            for win in windows.windows() {
+                println!(
+                    "window {} {} {} workspace={:?} minimized={} urgent={}",
+                    win.id, win.app, win.title, win.workspace, win.minimized, win.urgent
+                );
+            }
+            0
+        }
+        ["windows", op, rest @ ..] => {
+            if let Some(code) = need_confirm("windows") {
+                return code;
+            }
+            let (op_name, id, workspace) = match (*op, rest) {
+                ("focus" | "minimize" | "restore" | "close", [id]) => {
+                    let Ok(id) = id.parse::<u64>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    (*op, id, None)
+                }
+                ("urgent", [id]) => {
+                    let Ok(id) = id.parse::<u64>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    ("set_urgent", id, None)
+                }
+                ("switch", [n]) => {
+                    let Ok(n) = n.parse::<usize>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    ("switch_workspace", 0, Some(n.saturating_sub(1)))
+                }
+                ("move", [id, n]) => {
+                    let Ok(id) = id.parse::<u64>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    let ws = if *n == "sticky" {
+                        None
+                    } else {
+                        match n.parse::<usize>() {
+                            Ok(n) => Some(n.saturating_sub(1)),
+                            Err(_) => {
+                                eprintln!("{USAGE}");
+                                return 2;
+                            }
+                        }
+                    };
+                    ("move_to_workspace", id, ws)
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_window_action(op_name, id, workspace) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces windows: {e}");
+                        return 2;
+                    }
+                };
+            let mut windows = WindowSurface::load(&dir);
+            // No compositor channel in CLI: close reports Partial.
+            outcome_code(&windows.apply(action, false))
+        }
+        ["taskbar", "list"] => {
+            let config = load_config();
+            let surface = TaskbarSurface::load(&dir, &config.pinned);
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let badges = surface.badges(center.items());
+            for (i, pin) in surface.pins.pins().iter().enumerate() {
+                println!(
+                    "pin {} {} {} badge={}",
+                    i + 1,
+                    pin.app_id,
+                    pin.label,
+                    badges.count(&pin.app_id)
+                );
+                if let Some(jump) = surface.jump.get(&pin.app_id) {
+                    for recent in &jump.recent {
+                        println!("recent {} {}", pin.app_id, recent);
+                    }
+                }
+            }
+            0
+        }
+        ["taskbar", op, rest @ ..] => {
+            if let Some(code) = need_confirm("taskbar") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("pin", [exec, label]) => TaskbarPinAction::Pin {
+                    app_id: (*exec).into(),
+                    label: (*label).into(),
+                },
+                ("unpin", [exec]) => TaskbarPinAction::Unpin {
+                    app_id: (*exec).into(),
+                },
+                ("move-left", [exec]) => TaskbarPinAction::Move {
+                    app_id: (*exec).into(),
+                    delta: -1,
+                },
+                ("move-right", [exec]) => TaskbarPinAction::Move {
+                    app_id: (*exec).into(),
+                    delta: 1,
+                },
+                ("clear-recent", [exec]) => TaskbarPinAction::ClearRecent {
+                    app_id: (*exec).into(),
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let config = load_config();
+            let mut surface = TaskbarSurface::load(&dir, &config.pinned);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .chain(surface.pins.pins().iter().map(|p| p.app_id.clone()))
+                .collect();
+            outcome_code(&surface.apply(action, &known))
+        }
+        ["notifications", "digest"] => {
+            let surface = NotificationSurface::load(&dir);
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let plan = surface.digest_plan(center.items(), now, tz_offset());
+            println!(
+                "digest {} held={} {}",
+                if surface.digest.enabled { "on" } else { "off" },
+                surface.digest_held.len(),
+                plan.summary()
+            );
+            for sc in &surface.digest.schedules {
+                println!(
+                    "schedule {} {} mask={} {}",
+                    sc.id,
+                    sc.label(),
+                    sc.weekday_mask,
+                    if sc.enabled { "on" } else { "off" }
+                );
+            }
+            0
+        }
+        ["notifications", "digest", op, rest @ ..] => {
+            if let Some(code) = need_confirm("notifications digest") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("on", []) => DigestAction::SetEnabled { on: true },
+                ("off", []) => DigestAction::SetEnabled { on: false },
+                ("release", []) => DigestAction::ReleaseNow,
+                ("schedule", [id, hhmm, mask]) => {
+                    let parsed = hhmm.split_once(':').and_then(|(h, m)| {
+                        Some((
+                            h.parse::<u16>().ok()?,
+                            m.parse::<u16>().ok()?,
+                            mask.parse::<u8>().ok()?,
+                        ))
+                    });
+                    let Some((h, m, mask)) = parsed else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    DigestAction::SetSchedule {
+                        id: (*id).into(),
+                        minute_of_day: h.saturating_mul(60).saturating_add(m),
+                        weekday_mask: mask,
+                        enabled: true,
+                    }
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut surface = NotificationSurface::load(&dir);
+            outcome_code(&surface.apply_digest(action, now, tz_offset()))
+        }
+        ["layouts", "list"] => {
+            let surface = LayoutSurface::load(&dir);
+            if let Some(e) = &surface.load_error {
+                eprintln!("layouts store unreadable: {e}");
+                return 1;
+            }
+            for layout in surface.list() {
+                println!(
+                    "layout {} {} window(s) hotkey={} restores={}{}",
+                    layout.name,
+                    layout.placements.len(),
+                    layout
+                        .hotkey
+                        .as_ref()
+                        .map(|h| h.canonical())
+                        .unwrap_or_else(|| "-".into()),
+                    layout.restore_count,
+                    if surface.active_name().as_deref() == Some(layout.name.as_str()) {
+                        " active"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            0
+        }
+        ["layouts", "export"] => {
+            let surface = LayoutSurface::load(&dir);
+            print!("{}", surface.store.export_text());
+            0
+        }
+        ["layouts", "diff", name] => {
+            let surface = LayoutSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            match surface.diff_against_wm(name, windows.manager().wm()) {
+                Ok(diff) => {
+                    println!("diff {name} vs current {}", diff.summary());
+                    for p in &diff.added {
+                        println!("added {}", p.app_id);
+                    }
+                    for p in &diff.removed {
+                        println!("removed {}", p.app_id);
+                    }
+                    for c in &diff.changed {
+                        println!("changed {} {}", c.app_id, c.changes.join("; "));
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces layouts: {e}");
+                    1
+                }
+            }
+        }
+        ["layouts", "preview", name] => {
+            let surface = LayoutSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            match surface.preview_restore(name, windows.manager().wm(), &known) {
+                Ok(plan) => {
+                    println!("{}", plan.summary());
+                    for step in &plan.steps {
+                        println!("step {}", step.label());
+                    }
+                    for warning in &plan.warnings {
+                        println!("warning {warning}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces layouts: {e}");
+                    1
+                }
+            }
+        }
+        ["layouts", op, rest @ ..] => {
+            if let Some(code) = need_confirm("layouts") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("capture", [name]) => LayoutAction::CaptureCurrent {
+                    name: (*name).into(),
+                    description: String::new(),
+                    now,
+                },
+                ("restore", [name]) => LayoutAction::Restore {
+                    name: (*name).into(),
+                    now,
+                },
+                ("duplicate", [name]) => LayoutAction::Duplicate {
+                    name: (*name).into(),
+                    new_name: None,
+                    now,
+                },
+                ("rename", [name, new_name]) => LayoutAction::Rename {
+                    name: (*name).into(),
+                    new_name: (*new_name).into(),
+                    now,
+                },
+                ("delete", [name]) => LayoutAction::Delete {
+                    name: (*name).into(),
+                },
+                ("hotkey", [name, hotkey]) => LayoutAction::SetHotkey {
+                    name: (*name).into(),
+                    hotkey: (*hotkey != "none").then(|| (*hotkey).to_string()),
+                    now,
+                },
+                ("clear-active", []) => LayoutAction::ClearActive,
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut surface = LayoutSurface::load(&dir);
+            let mut windows = WindowSurface::load(&dir);
+            let mut wm = windows.manager().wm().clone();
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            let needs_wm = matches!(
+                action,
+                LayoutAction::CaptureCurrent { .. } | LayoutAction::Restore { .. }
+            );
+            let out = surface.apply(action, if needs_wm { Some(&mut wm) } else { None }, &known);
+            if needs_wm && out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = windows.commit_wm(wm);
+                if !commit.is_applied() {
+                    println!(
+                        "partial: {}; window session: {}",
+                        out.message, commit.message
+                    );
+                    return 1;
+                }
+            }
+            outcome_code(&out)
+        }
+        ["session", "state"] => {
+            let surface = SessionSurface::load(&dir);
+            if let Some(e) = &surface.load_error {
+                println!("load-error {e}");
+            }
+            match (&surface.snapshot, surface.health(now)) {
+                (Some(snap), Some(health)) => {
+                    println!(
+                        "snapshot windows={} saved_at={} clean={} age_secs={} health={} stale={}",
+                        snap.windows.len(),
+                        snap.saved_at,
+                        snap.clean_shutdown,
+                        health.age_secs,
+                        health.score,
+                        health.stale
+                    );
+                    for note in &health.notes {
+                        println!("note {note}");
+                    }
+                }
+                _ => println!("snapshot none"),
+            }
+            println!(
+                "policy restore_minimized={} restore_focus={} max_age_secs={} max_parallel={} crash_threshold={}",
+                surface.policy.restore_minimized,
+                surface.policy.restore_focus,
+                surface.policy.max_age_secs,
+                surface.policy.max_parallel_launches,
+                surface.policy.crash_loop_threshold
+            );
+            0
+        }
+        ["session", "preview"] => {
+            let surface = SessionSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            match surface.preview_plan(windows.manager().wm(), &known, now) {
+                Ok(plan) => {
+                    println!("{}", plan.summary());
+                    for (i, wave) in plan.waves.iter().enumerate() {
+                        println!("wave {} delay_ms={}", i + 1, wave.delay_ms);
+                        for step in &wave.steps {
+                            println!("step {}", step.label());
+                        }
+                    }
+                    for skip in &plan.skips {
+                        println!("step {}", skip.label());
+                    }
+                    for warning in &plan.warnings {
+                        println!("warning {warning}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces session: {e}");
+                    1
+                }
+            }
+        }
+        ["session", op, rest @ ..] => {
+            if let Some(code) = need_confirm("session") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("capture", []) => SessionAction::CaptureNow {
+                    now,
+                    clean_shutdown: true,
+                },
+                ("clear", []) => SessionAction::Clear,
+                ("restore", []) => SessionAction::RestorePlacements { now },
+                ("minimized", [on_off]) => SessionAction::SetRestoreMinimized {
+                    on: *on_off == "on",
+                },
+                ("focus", [on_off]) => SessionAction::SetRestoreFocus {
+                    on: *on_off == "on",
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut surface = SessionSurface::load(&dir);
+            let mut windows = WindowSurface::load(&dir);
+            let mut wm = windows.manager().wm().clone();
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            let needs_wm = matches!(
+                action,
+                SessionAction::CaptureNow { .. } | SessionAction::RestorePlacements { .. }
+            );
+            let out = surface.apply(action, if needs_wm { Some(&mut wm) } else { None }, &known);
+            if needs_wm && out.status != crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                let commit = windows.commit_wm(wm);
+                if !commit.is_applied() {
+                    println!(
+                        "partial: {}; window session: {}",
+                        out.message, commit.message
+                    );
+                    return 1;
+                }
+            }
+            outcome_code(&out)
+        }
+        ["quick", "state"] => {
+            let surface = QuickSurface::load(&dir);
+            let settings = Settings::load();
+            for row in surface.state_rows(&settings, &PanelContext::default()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["quick", op, rest @ ..] => {
+            if let Some(code) = need_confirm("quick") {
+                return code;
+            }
+            let (value, pct, index) = match (*op, rest) {
+                ("show" | "hide" | "toggle", [tile]) => (*tile, 0u8, 0usize),
+                ("move", [tile, idx]) => match idx.parse::<usize>() {
+                    Ok(n) => (*tile, 0, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("reset", []) => ("", 0, 0),
+                ("slider", [kind, pct]) => match pct.parse::<u8>() {
+                    Ok(n) => (*kind, n, 0),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_quick_action(op, value, pct, index) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces quick: {e}");
+                        return 2;
+                    }
+                };
+            let mut surface = QuickSurface::load(&dir);
+            let mut settings = Settings::load();
+            // Stored preference only: host backend leg Partial,
+            // nothing spawns from the CLI either.
+            outcome_code(&surface.apply(action, &mut settings, &PanelContext::default(), true))
+        }
+        ["switcher", "state"] => {
+            let surface = SwitcherSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            let mgr = windows.manager();
+            for row in surface.state_rows(mgr.windows(), mgr.mru(), mgr.current(), mgr.focused()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["switcher", op, rest @ ..] => {
+            if let Some(code) = need_confirm("switcher") {
+                return code;
+            }
+            let (op2, value, on, number) = match (*op, rest) {
+                ("grouping" | "scope" | "order", [v]) => (*op, *v, false, 0u64),
+                ("minimized", [v]) => ("include_minimized", "", *v == "on", 0),
+                ("wrap", [v]) => ("wrap_around", "", *v == "on", 0),
+                ("thumbnails", [v]) => ("show_thumbnails", "", *v == "on", 0),
+                ("quick-ms", [v]) => match v.parse::<u64>() {
+                    Ok(n) => ("quick_switch_ms", "", false, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("width", [v]) => match v.parse::<u64>() {
+                    Ok(n) => ("thumbnail_width", "", false, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("reset", []) => ("reset", "", false, 0),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_switcher_action(
+                op2, value, on, number,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces switcher: {e}");
+                    return 2;
+                }
+            };
+            let mut surface = SwitcherSurface::load(&dir);
+            outcome_code(&surface.apply(action))
+        }
+        ["idle", "state"] => {
+            let idle = IdleSurface::load(&dir);
+            let lock = LockSurface::load(&dir);
+            let on_ac = settings::snapshot().ac_online.unwrap_or(true);
+            for row in idle.state_rows(
+                &lock.policy,
+                on_ac,
+                crabby_shell::idle_actuators::detect_session_kind_from_env(),
+                false,
+            ) {
+                println!("{row}");
+            }
+            0
+        }
+        ["idle", "lock", secs] => {
+            if let Some(code) = need_confirm("idle") {
+                return code;
+            }
+            let Ok(secs) = secs.parse::<i64>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let idle = IdleSurface::load(&dir);
+            let mut lock = LockSurface::load(&dir);
+            // Confirmed user CLI may weaken, like Settings;
+            // the agent verb is tighten-only.
+            outcome_code(&idle.apply(IdleAction2::SetLockIdle { secs }, &mut lock, true))
+        }
+        ["audit", "state"] | ["audit", "state", _] => {
+            let verdict = match args.as_slice() {
+                ["audit", "state", v] => {
+                    match crabby_shell::policy_audit::AuditVerdict::from_id(v) {
+                        Some(v) => Some(v),
+                        None => {
+                            eprintln!("{USAGE}");
+                            return 2;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let audit = PolicyAuditSurface::load();
+            match audit.state_rows(verdict, None, None, 50) {
+                Ok(rows) => {
+                    for row in rows {
+                        println!("{row}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces audit: {e}");
+                    1
+                }
+            }
+        }
+        ["audit", "prune", keep] => {
+            if let Some(code) = need_confirm("audit") {
+                return code;
+            }
+            let Ok(keep) = keep.parse::<usize>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let audit = PolicyAuditSurface::load();
+            outcome_code(&audit.apply(PolicyAuditAction::Prune { keep }))
+        }
+
+        ["family", "state"] => {
+            for row in FamilySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["family", "decision", name, hour, rest @ ..] => {
+            let Ok(hour) = hour.parse::<u8>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let used = rest
+                .first()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            for row in FamilySurface::load().decision_rows(name, hour, used, rest.get(1).copied()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["family", op, rest @ ..] => {
+            if let Some(code) = need_confirm("family") {
+                return code;
+            }
+            let (op2, name, value, number, on) = match (*op, rest) {
+                ("add-child", [name, band]) => ("add_child", *name, *band, 0u64, false),
+                ("remove-child", [name]) => ("remove_child", *name, "", 0, false),
+                ("screen-time", [name, mins]) => {
+                    if *mins == "unlimited" {
+                        ("screen_time", *name, "unlimited", 0, false)
+                    } else {
+                        match mins.parse::<u64>() {
+                            Ok(n) => ("screen_time", *name, "", n, false),
+                            Err(_) => {
+                                eprintln!("{USAGE}");
+                                return 2;
+                            }
+                        }
+                    }
+                }
+                ("bedtime", [name, window]) => ("bedtime", *name, *window, 0, false),
+                ("block", [name, category]) => ("block", *name, *category, 0, false),
+                ("unblock", [name, category]) => ("unblock", *name, *category, 0, false),
+                ("web-filter", [name, v]) => ("web_filter", *name, "", 0, *v == "on"),
+                ("purchase-approval", [v]) => ("purchase_approval", "", "", 0, *v == "on"),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_family_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces family: {e}");
+                    return 2;
+                }
+            };
+            // Confirmed user CLI may loosen, like Settings;
+            // the agent verb is tighten-only.
+            outcome_code(&FamilySurface::load().apply(action, true))
+        }
+        ["policy", "state"] => {
+            for row in PolicySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["policy", op, rest @ ..] => {
+            if let Some(code) = need_confirm("policy") {
+                return code;
+            }
+            let (op2, scope, id, value) = match (*op, rest) {
+                ("set", [scope, id, value]) => ("set", *scope, *id, *value),
+                ("open-scope", [scope]) => ("open_scope", *scope, "", ""),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_policy_action(op2, scope, id, value) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces policy: {e}");
+                        return 2;
+                    }
+                };
+            outcome_code(&PolicySurface::load().apply(action, true))
+        }
+        ["search-privacy", "state"] => {
+            for row in SearchSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["search-privacy", "decide", action, rest @ ..] => {
+            for row in SearchSurface::load().decision_rows(action, rest.first().copied()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["search-privacy", op, rest @ ..] => {
+            if let Some(code) = need_confirm("search-privacy") {
+                return code;
+            }
+            let (op2, key, on, number) = match (*op, rest) {
+                ("set-bool", [key, v]) => ("set_bool", *key, *v == "on", 0u64),
+                ("set-number", [key, v]) => match v.parse::<u64>() {
+                    Ok(n) => ("set_number", *key, false, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_search_action(op2, key, on, number) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces search-privacy: {e}");
+                        return 2;
+                    }
+                };
+            outcome_code(&SearchSurface::load().apply(action, true))
+        }
+        ["plans", op, rest @ ..] => {
+            // Preview only: no --confirm, nothing executes.
+            let (value, extra, number, number2, on) = match (*op, rest) {
+                ("stored", []) => ("", "", 0u64, 0u64, false),
+                ("optimize", [mount, fs_media, size, free]) => {
+                    match (size.parse::<u64>(), free.parse::<u64>()) {
+                        (Ok(a), Ok(b)) => (*mount, *fs_media, a, b, false),
+                        _ => {
+                            eprintln!("{USAGE}");
+                            return 2;
+                        }
+                    }
+                }
+                ("pool", [resiliency, members]) => (*resiliency, *members, 0, 0, false),
+                ("pool", [resiliency, members, ack]) => {
+                    (*resiliency, *members, 0, 0, *ack == "ack")
+                }
+                ("remote", [peer, auth]) => (*peer, *auth, 0, 0, false),
+                ("remote", [peer, auth, active]) => match active.parse::<u64>() {
+                    Ok(n) => (*peer, *auth, n, 0, false),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("dial", [number]) => (*number, "", 0, 0, false),
+                ("speech", [voice, rate, pitch]) => {
+                    match (rate.parse::<u64>(), pitch.parse::<u64>()) {
+                        (Ok(a), Ok(b)) => (*voice, "", a, b, false),
+                        _ => {
+                            eprintln!("{USAGE}");
+                            return 2;
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let request = match crabby_shell::agent::AgentApi::parse_plan_request(
+                op, value, extra, number, number2, on,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("surfaces plans: {e}");
+                    return 2;
+                }
+            };
+            for row in PlansSurface::load().preview(&request) {
+                println!("{row}");
+            }
+            0
+        }
+        ["sound", "state"] => {
+            for row in SoundSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["sound", "decision", app] => {
+            for row in SoundSurface::load().decision_rows(app) {
+                println!("{row}");
+            }
+            0
+        }
+        ["sound", op, rest @ ..] => {
+            if let Some(code) = need_confirm("sound") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("master-volume", [n]) => {
+                    n.parse().ok().map(|n| ("master_volume", "", "", n, false))
+                }
+                ("muted", [v]) => on_off(v).map(|on| ("muted", "", "", 0, on)),
+                ("input-volume", [n]) => n.parse().ok().map(|n| ("input_volume", "", "", n, false)),
+                ("input-muted", [v]) => on_off(v).map(|on| ("input_muted", "", "", 0, on)),
+                ("output-device", [id]) => Some(("output_device", "", *id, 0, false)),
+                ("input-device", [id]) => Some(("input_device", "", *id, 0, false)),
+                ("app-volume", [app, n]) => {
+                    n.parse().ok().map(|n| ("app_volume", *app, "", n, false))
+                }
+                ("app-muted", [app, v]) => on_off(v).map(|on| ("app_muted", *app, "", 0, on)),
+                ("spatial", [mode]) => Some(("spatial", "", *mode, 0, false)),
+                ("system-sounds", [v]) => on_off(v).map(|on| ("system_sounds", "", "", 0, on)),
+                ("alert-sound", [sound]) => Some(("alert_sound", "", *sound, 0, false)),
+                ("mono-audio", [v]) => on_off(v).map(|on| ("mono_audio", "", "", 0, on)),
+                ("mic-enabled", [v]) => on_off(v).map(|on| ("mic_enabled", "", "", 0, on)),
+                ("mic-access", [mode]) => Some(("mic_access", "", *mode, 0, false)),
+                ("mic-app", [app, v]) => on_off(v).map(|on| ("mic_app", *app, "", 0, on)),
+                ("capture-indicator", [v]) => {
+                    on_off(v).map(|on| ("capture_indicator", "", "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_sound_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces sound: {e}");
+                    return 2;
+                }
+            };
+            // Confirmed user CLI may loosen, like Settings;
+            // the agent verb is tighten-only.
+            outcome_code(&SoundSurface::load().apply(action, true))
+        }
+        ["power", "state"] => {
+            for row in PowerSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["power", "recommendations"] => {
+            let surface = PowerSurface::load();
+            let snapshot = crabby_shell::settings_power::read_power_snapshot(None);
+            for row in surface.recommendation_rows(&snapshot) {
+                println!("{row}");
+            }
+            0
+        }
+        ["power", op, rest @ ..] => {
+            if let Some(code) = need_confirm("power") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("profile", [source, profile]) => Some(("profile", *source, *profile, 0, false)),
+                ("timeout", [source, field, mins]) => {
+                    if *mins == "never" {
+                        Some(("timeout", *source, *field, 0, true))
+                    } else {
+                        mins.parse()
+                            .ok()
+                            .map(|n| ("timeout", *source, *field, n, false))
+                    }
+                }
+                ("button", [which, action]) => Some(("button", *which, *action, 0, false)),
+                ("saver-threshold", [n]) => n
+                    .parse()
+                    .ok()
+                    .map(|n| ("saver_threshold", "", "", n, false)),
+                ("saver-auto", [v]) => on_off(v).map(|on| ("saver_auto", "", "", 0, on)),
+                ("saver-override", [v]) => Some(("saver_override", "", *v, 0, false)),
+                ("critical", [low, crit]) => {
+                    low.parse().ok().map(|n| ("critical", "", *crit, n, false))
+                }
+                ("charge-limit", [v, n]) => match (on_off(v), n.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("charge_limit", "", "", n, on)),
+                    _ => None,
+                },
+                ("require-sign-in", [v]) => on_off(v).map(|on| ("require_sign_in", "", "", 0, on)),
+                ("dynamic-lock", [v]) => on_off(v).map(|on| ("dynamic_lock", "", "", 0, on)),
+                ("app-policy", [app, policy]) => Some(("app_policy", *app, *policy, 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_power_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces power: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&PowerSurface::load().apply(action, true))
+        }
+        ["focus", "state"] => {
+            for row in FocusSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["focus", "decision", app, rest @ ..] => {
+            let priority = rest
+                .first()
+                .and_then(|v| crabby_shell::settings_notifications::Priority::from_name(v))
+                .unwrap_or(crabby_shell::settings_notifications::Priority::Normal);
+            let locked = rest.get(1).is_some_and(|v| *v == "locked");
+            for row in FocusSurface::load().decision_rows(app, priority, locked, now) {
+                println!("{row}");
+            }
+            0
+        }
+        ["focus", op, rest @ ..] => {
+            if let Some(code) = need_confirm("focus") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("global-enabled", [v]) => on_off(v).map(|on| ("global_enabled", "", "", 0, on)),
+                ("banners", [v]) => on_off(v).map(|on| ("banners", "", "", 0, on)),
+                ("sounds", [v]) => on_off(v).map(|on| ("sounds", "", "", 0, on)),
+                ("badges", [v]) => on_off(v).map(|on| ("badges", "", "", 0, on)),
+                ("history", [v, days]) => match (on_off(v), days.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("history", "", "", n, on)),
+                    _ => None,
+                },
+                ("group-by-app", [v]) => on_off(v).map(|on| ("group_by_app", "", "", 0, on)),
+                ("allow-critical-dnd", [v]) => {
+                    on_off(v).map(|on| ("allow_critical_dnd", "", "", 0, on))
+                }
+                ("new-app-policy", [v]) => Some(("new_app_policy", "", *v, 0, false)),
+                ("lock-preview", [v]) => Some(("lock_preview", "", *v, 0, false)),
+                ("app-enabled", [app, v]) => on_off(v).map(|on| ("app_enabled", *app, "", 0, on)),
+                ("app-banner", [app, style]) => Some(("app_banner", *app, *style, 0, false)),
+                ("app-breakthrough", [app, v]) => {
+                    on_off(v).map(|on| ("app_breakthrough", *app, "", 0, on))
+                }
+                ("app-min-priority", [app, priority]) => {
+                    Some(("app_min_priority", *app, *priority, 0, false))
+                }
+                ("add-profile", [id, kind]) => Some(("add_profile", *id, *kind, 0, false)),
+                ("focus-allow-critical", [id, v]) => {
+                    on_off(v).map(|on| ("focus_allow_critical", *id, "", 0, on))
+                }
+                ("focus-allow-app", [id, app]) => Some(("focus_allow_app", *id, *app, 0, false)),
+                ("start-session", [id, mins]) => mins
+                    .parse()
+                    .ok()
+                    .map(|n| ("start_session", *id, "", n, false)),
+                ("end-session", []) => Some(("end_session", "", "", 0, false)),
+                ("manual-dnd", [v]) => {
+                    if *v == "off" {
+                        Some(("manual_dnd", "", "", 0, true))
+                    } else {
+                        v.parse().ok().map(|n| ("manual_dnd", "", "", n, false))
+                    }
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_focus_action(
+                op2, name, value, number, on, now,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces focus: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&FocusSurface::load().apply(action, true))
+        }
+        ["devices", "state"] => {
+            for row in DevicesSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["devices", "plan", what, rest @ ..] => {
+            // Preview only: no --confirm, nothing executes.
+            let surface = DevicesSurface::load();
+            let rows = surface.plan_rows(
+                what,
+                rest.first().copied().unwrap_or(""),
+                &crabby_shell::settings_devices::snapshot(),
+            );
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["devices", op, rest @ ..] => {
+            if let Some(code) = need_confirm("devices") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("bluetooth-enabled", [v]) => {
+                    on_off(v).map(|on| ("bluetooth_enabled", "", "", 0, on))
+                }
+                ("discoverable", [v]) => on_off(v).map(|on| ("discoverable", "", "", 0, on)),
+                ("scan-timeout", [n]) => n.parse().ok().map(|n| ("scan_timeout", "", "", n, false)),
+                ("autoplay-enabled", [v]) => {
+                    on_off(v).map(|on| ("autoplay_enabled", "", "", 0, on))
+                }
+                ("autoplay", [media, action]) => Some(("autoplay", *media, *action, 0, false)),
+                ("default-device", [kind, id]) => Some(("default_device", *kind, *id, 0, false)),
+                ("system-manage-printer", [v]) => {
+                    on_off(v).map(|on| ("system_manage_printer", "", "", 0, on))
+                }
+                ("usb-notifications", [v]) => {
+                    on_off(v).map(|on| ("usb_notifications", "", "", 0, on))
+                }
+                ("pen-pressure", [v]) => on_off(v).map(|on| ("pen_pressure", "", "", 0, on)),
+                ("pen-left-handed", [v]) => on_off(v).map(|on| ("pen_left_handed", "", "", 0, on)),
+                ("camera-indicator", [v]) => {
+                    on_off(v).map(|on| ("camera_indicator", "", "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_devices_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces devices: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&DevicesSurface::load().apply(action, true))
+        }
+        ["update", "state"] => {
+            for row in UpdateSurface::load().state_rows_at(now) {
+                println!("{row}");
+            }
+            0
+        }
+        ["update", "plan", what, rest @ ..] => {
+            // Preview only: no --confirm, nothing executes.
+            let rows = UpdateSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["update", op, rest @ ..] => {
+            if let Some(code) = need_confirm("update") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("channel", [v]) => Some(("channel", "", *v, 0, false)),
+                ("auto-check", [v]) => on_off(v).map(|on| ("auto_check", "", "", 0, on)),
+                ("auto-download", [v]) => on_off(v).map(|on| ("auto_download", "", "", 0, on)),
+                ("check-interval", [n]) => {
+                    n.parse().ok().map(|n| ("check_interval", "", "", n, false))
+                }
+                ("active-hours", [start, end]) => start
+                    .parse()
+                    .ok()
+                    .map(|n| ("active_hours", "", *end, n, false)),
+                ("restart-policy", [v]) => Some(("restart_policy", "", *v, 0, false)),
+                ("allow-metered", [v]) => on_off(v).map(|on| ("allow_metered", "", "", 0, on)),
+                ("pause", [days]) => days.parse().ok().map(|n| ("pause", "", "", n, false)),
+                ("resume", []) => Some(("resume", "", "", 0, false)),
+                ("schedule-restart", [at]) => at
+                    .parse()
+                    .ok()
+                    .map(|n| ("schedule_restart", "", "", n, false)),
+                ("cancel-restart", []) => Some(("cancel_restart", "", "", 0, false)),
+                ("check-now", []) => Some(("check_now", "", "", 0, false)),
+                ("delivery", [v, lan, kbps]) => match (on_off(v), kbps.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("delivery", "", *lan, n, on)),
+                    _ => None,
+                },
+                ("register-optional", [id, kind_title]) => {
+                    Some(("register_optional", *id, *kind_title, 0, false))
+                }
+                ("optional-selected", [id, v]) => {
+                    on_off(v).map(|on| ("optional_selected", *id, "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_update_action(
+                op2, name, value, number, on, now,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces update: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&UpdateSurface::load().apply(action, true))
+        }
+        ["apps", "state"] => {
+            for row in AppsSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["apps", "plan", what, rest @ ..] => {
+            let rows = AppsSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["apps", op, rest @ ..] => {
+            if let Some(code) = need_confirm("apps") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("register-app", [id, spec]) => Some(("register_app", *id, *spec, 0, false)),
+                ("set-default", [kind, key_app]) => {
+                    Some(("set_default", *kind, *key_app, 0, false))
+                }
+                ("clear-default", [kind, key]) => Some(("clear_default", *kind, *key, 0, false)),
+                ("set-slot", [slot, app]) => Some(("set_slot", *slot, *app, 0, false)),
+                ("clear-slot", [slot]) => Some(("clear_slot", *slot, "", 0, false)),
+                ("reset-defaults", []) => Some(("reset_defaults", "", "", 0, false)),
+                ("startup-enabled", [id, v]) => {
+                    on_off(v).map(|on| ("startup_enabled", *id, "", 0, on))
+                }
+                ("startup-delay", [id, secs]) => secs
+                    .parse()
+                    .ok()
+                    .map(|n| ("startup_delay", *id, "", n, false)),
+                ("startup-add", [id, spec, v]) => {
+                    on_off(v).map(|on| ("startup_add", *id, *spec, 0, on))
+                }
+                ("set-alias", [alias, app]) => Some(("set_alias", *alias, *app, 0, false)),
+                ("remove-alias", [alias]) => Some(("remove_alias", *alias, "", 0, false)),
+                ("offline-bytes", [app, bytes]) => bytes
+                    .parse()
+                    .ok()
+                    .map(|n| ("offline_bytes", *app, "", n, false)),
+                ("feature-installed", [id, v]) => {
+                    on_off(v).map(|on| ("feature_installed", *id, "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_apps_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces apps: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&AppsSurface::load().apply(action, true))
+        }
+        ["display", "state"] => {
+            for row in DisplaySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["display", "plan", what] => {
+            let rows = DisplaySurface::load().plan_rows(what);
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["display", op, rest @ ..] => {
+            if let Some(code) = need_confirm("display") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("register-monitor", [id, mode, hdr]) => {
+                    on_off(hdr).map(|on| ("register_monitor", *id, *mode, 0, on))
+                }
+                ("remove-monitor", [id]) => Some(("remove_monitor", *id, "", 0, false)),
+                ("mode", [id, mode]) => Some(("mode", *id, *mode, 0, false)),
+                ("scale", [id, pct]) => pct.parse().ok().map(|n| ("scale", *id, "", n, false)),
+                ("orientation", [id, v]) => Some(("orientation", *id, *v, 0, false)),
+                ("position", [id, xy]) => Some(("position", *id, *xy, 0, false)),
+                ("primary", [id]) => Some(("primary", *id, "", 0, false)),
+                ("enabled", [id, v]) => on_off(v).map(|on| ("enabled", *id, "", 0, on)),
+                ("arrangement", [v]) => Some(("arrangement", "", *v, 0, false)),
+                ("night-light", [v, kelvin]) => match (on_off(v), kelvin.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("night_light", "", "", n, on)),
+                    _ => None,
+                },
+                ("night-schedule", [v]) => Some(("night_schedule", "", *v, 0, false)),
+                ("night-location", [v]) => Some(("night_location", "", *v, 0, false)),
+                ("hdr", [id, v]) => Some(("hdr", *id, *v, 0, false)),
+                ("color-profile", [id, v]) => Some(("color_profile", *id, *v, 0, false)),
+                ("graphics", [app, pref]) => Some(("graphics", *app, *pref, 0, false)),
+                ("text-size", [pct]) => pct.parse().ok().map(|n| ("text_size", "", "", n, false)),
+                ("density", [v]) => Some(("density", "", *v, 0, false)),
+                ("sleep", [mins, lock]) => match (mins.parse::<u64>(), on_off(lock)) {
+                    (Ok(n), Some(on)) => Some(("sleep", "", "", n, on)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_display_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces display: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&DisplaySurface::load().apply(action, true))
+        }
+        ["accounts", "state"] => {
+            for row in AccountsSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["accounts", "plan", what, rest @ ..] => {
+            let rows = AccountsSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["accounts", op, rest @ ..] => {
+            if let Some(code) = need_confirm("accounts") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("display-name", [v]) => Some(("display_name", "", *v, 0, false)),
+                ("picture", [v]) => Some(("picture", "", *v, 0, false)),
+                ("require-signin", [v]) => Some(("require_signin", "", *v, 0, false)),
+                ("dynamic-lock", [v, secs]) => match (on_off(v), secs.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("dynamic_lock", "", "", n, on)),
+                    _ => None,
+                },
+                ("guest", [v]) => on_off(v).map(|on| ("guest", "", "", 0, on)),
+                ("auto-login", [v]) => on_off(v).map(|on| ("auto_login", "", "", 0, on)),
+                ("require-on-wake", [v]) => on_off(v).map(|on| ("require_on_wake", "", "", 0, on)),
+                ("pin-length", [n]) => n.parse().ok().map(|n| ("pin_length", "", "", n, false)),
+                ("sync", [which, v]) => on_off(v).map(|on| ("sync", *which, "", 0, on)),
+                ("presence", [method, v]) => on_off(v).map(|on| ("presence", *method, "", 0, on)),
+                ("work-school-add", [label, domain]) => {
+                    Some(("work_school_add", *label, *domain, 0, false))
+                }
+                ("work-school-remove", [label]) => {
+                    Some(("work_school_remove", *label, "", 0, false))
+                }
+                ("email-add", [label, spec]) => Some(("email_add", *label, *spec, 0, false)),
+                ("email-remove", [address]) => Some(("email_remove", "", *address, 0, false)),
+                ("family-member", [user, v]) => {
+                    on_off(v).map(|on| ("family_member", *user, "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_accounts_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces accounts: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&AccountsSurface::load().apply(action, true))
+        }
+        ["personalization", "state"] => {
+            for row in PersonalizationSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["personalization", "plan", what, rest @ ..] => {
+            let rows =
+                PersonalizationSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["personalization", op, rest @ ..] => {
+            if let Some(code) = need_confirm("personalization") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("theme", [v]) => Some(("theme", "", *v, 0, false)),
+                ("accent", [v]) => Some(("accent", "", *v, 0, false)),
+                ("wallpaper", [v]) => Some(("wallpaper", "", *v, 0, false)),
+                ("wallpaper-fit", [v]) => Some(("wallpaper_fit", "", *v, 0, false)),
+                ("slideshow", [secs, v]) => match (secs.parse::<u64>(), on_off(v)) {
+                    (Ok(n), Some(on)) => Some(("slideshow", "", "", n, on)),
+                    _ => None,
+                },
+                ("wallpaper-color", [v]) => Some(("wallpaper_color", "", *v, 0, false)),
+                ("monitor-wallpaper", [m, v]) => Some(("monitor_wallpaper", *m, *v, 0, false)),
+                ("lock-background", [v]) => Some(("lock_background", "", *v, 0, false)),
+                ("lock-bool", [which, v]) => on_off(v).map(|on| ("lock_bool", *which, "", 0, on)),
+                ("lock-blur-dim", [blur, dim]) => blur
+                    .parse()
+                    .ok()
+                    .map(|n| ("lock_blur_dim", "", *dim, n, false)),
+                ("lock-status-app", [v]) => Some(("lock_status_app", "", *v, 0, false)),
+                ("lock-fun-facts", [v]) => on_off(v).map(|on| ("lock_fun_facts", "", "", 0, on)),
+                ("start-style", [v]) => Some(("start_style", "", *v, 0, false)),
+                ("start-layout", [v]) => Some(("start_layout", "", *v, 0, false)),
+                ("start-bool", [which, v]) => on_off(v).map(|on| ("start_bool", *which, "", 0, on)),
+                ("taskbar-place", [v]) => Some(("taskbar_place", "", *v, 0, false)),
+                ("taskbar-bool", [which, v]) => {
+                    on_off(v).map(|on| ("taskbar_bool", *which, "", 0, on))
+                }
+                ("taskbar-thickness", [n]) => n
+                    .parse()
+                    .ok()
+                    .map(|n| ("taskbar_thickness", "", "", n, false)),
+                ("taskbar-pin", [app, label, v]) => {
+                    on_off(v).map(|on| ("taskbar_pin", *app, *label, 0, on))
+                }
+                ("font", [v]) => Some(("font", "", *v, 0, false)),
+                ("cursor", [v]) => Some(("cursor", "", *v, 0, false)),
+                ("effects", [v]) => Some(("effects", "", *v, 0, false)),
+                ("color-filter", [v]) => Some(("color_filter", "", *v, 0, false)),
+                ("titlebar-accent", [v]) => on_off(v).map(|on| ("titlebar_accent", "", "", 0, on)),
+                ("save-theme", [name]) => Some(("save_theme", *name, "", 0, false)),
+                ("apply-theme", [name]) => Some(("apply_theme", *name, "", 0, false)),
+                ("remove-theme", [name]) => Some(("remove_theme", *name, "", 0, false)),
+                ("app-override", [app, v]) => Some(("app_override", *app, *v, 0, false)),
+                ("remove-override", [app]) => Some(("remove_override", *app, "", 0, false)),
+                ("reset-section", [v]) => Some(("reset_section", "", *v, 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_personalization_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces personalization: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&PersonalizationSurface::load().apply(action, true))
+        }
+        ["network", "state"] => {
+            for row in NetworkSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["network", "plan", what, rest @ ..] => {
+            let rows = NetworkSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["network", op, rest @ ..] => {
+            if let Some(code) = need_confirm("network") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("wifi", [v]) => on_off(v).map(|on| ("wifi", "", "", 0, on)),
+                ("ethernet", [v]) => on_off(v).map(|on| ("ethernet", "", "", 0, on)),
+                ("airplane", [v]) => on_off(v).map(|on| ("airplane", "", "", 0, on)),
+                ("mobile-data", [v]) => on_off(v).map(|on| ("mobile_data", "", "", 0, on)),
+                ("wifi-auto-connect", [v]) => {
+                    on_off(v).map(|on| ("wifi_auto_connect", "", "", 0, on))
+                }
+                ("mac-randomization", [v]) => Some(("mac_randomization", "", *v, 0, false)),
+                ("add-wifi", [ssid, v]) => Some(("add_wifi", *ssid, *v, 0, false)),
+                ("remove-wifi", [ssid]) => Some(("remove_wifi", *ssid, "", 0, false)),
+                ("wifi-bool", [ssid, which, v]) => {
+                    on_off(v).map(|on| ("wifi_bool", *ssid, *which, 0, on))
+                }
+                ("add-vpn", [id, v]) => Some(("add_vpn", *id, *v, 0, false)),
+                ("remove-vpn", [id]) => Some(("remove_vpn", *id, "", 0, false)),
+                ("desired-vpn", [v]) => Some(("desired_vpn", "", *v, 0, false)),
+                ("vpn-bool", [id, which, v]) => {
+                    on_off(v).map(|on| ("vpn_bool", *id, *which, 0, on))
+                }
+                ("vpn-always-on", [v]) => on_off(v).map(|on| ("vpn_always_on", "", "", 0, on)),
+                ("proxy", [v]) => Some(("proxy", "", *v, 0, false)),
+                ("proxy-bypass", [v, all]) => on_off(all).map(|on| ("proxy_bypass", "", *v, 0, on)),
+                ("dns", [v]) => Some(("dns", "", *v, 0, false)),
+                ("ip", [v]) => Some(("ip", "", *v, 0, false)),
+                ("firewall", [v]) => Some(("firewall", "", *v, 0, false)),
+                ("hotspot", [v]) => Some(("hotspot", "", *v, 0, false)),
+                ("data-usage", [limit, v]) => match limit.parse::<u64>() {
+                    Ok(0) => Some(("data_usage", "", *v, 0, false)),
+                    Ok(n) => Some(("data_usage", "", *v, n, true)),
+                    Err(_) => None,
+                },
+                ("data-baseline", [rx, tx]) => rx
+                    .parse()
+                    .ok()
+                    .map(|n| ("data_baseline", "", *tx, n, false)),
+                ("metered", [iface, v]) => on_off(v).map(|on| ("metered", *iface, "", 0, on)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_network_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces network: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&NetworkSurface::load().apply(action, true))
+        }
+        ["time-language", "state"] => {
+            for row in TimeLanguageSurface::load().state_rows_at(unix_now()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["time-language", "plan", what, rest @ ..] => {
+            let rows =
+                TimeLanguageSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["time-language", op, rest @ ..] => {
+            if let Some(code) = need_confirm("time-language") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("timezone", [v]) => Some(("timezone", "", *v, 0, false)),
+                ("auto-timezone", [v]) => on_off(v).map(|on| ("auto_timezone", "", "", 0, on)),
+                ("sync", [v]) => Some(("sync", "", *v, 0, false)),
+                ("ntp-servers", [v]) => Some(("ntp_servers", "", *v, 0, false)),
+                ("sync-interval", [mins, drift]) => mins
+                    .parse()
+                    .ok()
+                    .map(|n| ("sync_interval", "", *drift, n, false)),
+                ("manual-datetime", [v]) => Some(("manual_datetime", "", *v, 0, false)),
+                ("hour-cycle", [v]) => Some(("hour_cycle", "", *v, 0, false)),
+                ("date-format", [v]) => Some(("date_format", "", *v, 0, false)),
+                ("first-weekday", [v]) => Some(("first_weekday", "", *v, 0, false)),
+                ("time-bool", [which, v]) => on_off(v).map(|on| ("time_bool", *which, "", 0, on)),
+                ("region", [v]) => Some(("region", "", *v, 0, false)),
+                ("add-language", [v]) => Some(("add_language", "", *v, 0, false)),
+                ("remove-language", [v]) => Some(("remove_language", "", *v, 0, false)),
+                ("display-language", [v]) => Some(("display_language", "", *v, 0, false)),
+                ("move-language", [v]) => Some(("move_language", "", *v, 0, false)),
+                ("apply-to-login", [v]) => on_off(v).map(|on| ("apply_to_login", "", "", 0, on)),
+                ("add-layout", [v]) => Some(("add_layout", "", *v, 0, false)),
+                ("remove-layout", [v]) => Some(("remove_layout", "", *v, 0, false)),
+                ("active-layout", [v]) => Some(("active_layout", "", *v, 0, false)),
+                ("keyboard-bool", [which, v]) => {
+                    on_off(v).map(|on| ("keyboard_bool", *which, "", 0, on))
+                }
+                ("switch-shortcut", [v]) => Some(("switch_shortcut", "", *v, 0, false)),
+                ("ime", [v]) => Some(("ime", "", *v, 0, false)),
+                ("repeat", [delay, rate]) => {
+                    delay.parse().ok().map(|n| ("repeat", "", *rate, n, false))
+                }
+                ("speech-bool", [which, v]) => {
+                    on_off(v).map(|on| ("speech_bool", *which, "", 0, on))
+                }
+                ("tts", [v]) => Some(("tts", "", *v, 0, false)),
+                ("dictation", [v]) => Some(("dictation", "", *v, 0, false)),
+                ("typing-suggestions", [v]) => {
+                    on_off(v).map(|on| ("typing_suggestions", "", "", 0, on))
+                }
+                ("add-clock", [label, tz]) => Some(("add_clock", *label, *tz, 0, false)),
+                ("remove-clock", [label]) => Some(("remove_clock", *label, "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_time_language_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces time-language: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&TimeLanguageSurface::load().apply(action, true))
+        }
+        ["privacy", "state"] => {
+            for row in PrivacySurface::load().state_rows_at(unix_now()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["privacy", "plan", what, rest @ ..] => {
+            let rows = PrivacySurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["privacy", op, rest @ ..] => {
+            if let Some(code) = need_confirm("privacy") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("master", [kind, v]) => on_off(v).map(|on| ("master", *kind, "", 0, on)),
+                ("default-policy", [kind, v]) => Some(("default_policy", *kind, *v, 0, false)),
+                ("app-decision", [app, v]) => Some(("app_decision", *app, *v, 0, false)),
+                ("remove-decision", [app, kind]) => {
+                    Some(("remove_decision", *app, *kind, 0, false))
+                }
+                ("reset-permissions", []) => Some(("reset_permissions", "", "", 0, false)),
+                ("diagnostics", [v]) => Some(("diagnostics", "", *v, 0, false)),
+                ("activity", [v]) => Some(("activity", "", *v, 0, false)),
+                ("auto-lock", [n]) => n.parse().ok().map(|n| ("auto_lock", "", "", n, false)),
+                ("password-on-wake", [v]) => {
+                    on_off(v).map(|on| ("password_on_wake", "", "", 0, on))
+                }
+                ("access-log", [v]) => Some(("access_log", "", *v, 0, false)),
+                ("advertising-id", [v]) => on_off(v).map(|on| ("advertising_id", "", "", 0, on)),
+                ("launch-tracking", [v]) => on_off(v).map(|on| ("launch_tracking", "", "", 0, on)),
+                ("find-my-device", [v]) => on_off(v).map(|on| ("find_my_device", "", "", 0, on)),
+                ("grant-temporary", [app, kind, mins]) => mins
+                    .parse()
+                    .ok()
+                    .map(|n| ("grant_temporary", *app, *kind, n, false)),
+                ("revoke-temporary", [app, kind]) => {
+                    Some(("revoke_temporary", *app, *kind, 0, false))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_privacy_action(
+                op2,
+                name,
+                value,
+                number,
+                on,
+                unix_now(),
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces privacy: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&PrivacySurface::load().apply(action, true))
+        }
+        ["gaming", "state"] => {
+            for row in GamingSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["gaming", "plan", what, rest @ ..] => {
+            let rows = GamingSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["gaming", op, rest @ ..] => {
+            if let Some(code) = need_confirm("gaming") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("add-game", [id, value]) => Some(("add_game", *id, *value, 0, false)),
+                ("add-game", [id, value, fps]) => fps
+                    .parse()
+                    .ok()
+                    .map(|n| ("add_game", *id, *value, n, false)),
+                ("remove-game", [id]) => Some(("remove_game", *id, "", 0, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_gaming_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces gaming: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&GamingSurface::load().apply(action, true))
+        }
+        ["accessibility", "state"] => {
+            for row in AccessibilitySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["accessibility", "plan", what, rest @ ..] => {
+            let rows =
+                AccessibilitySurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["accessibility", op, rest @ ..] => {
+            if let Some(code) = need_confirm("accessibility") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("preset", [which]) => Some(("preset", "", *which, 0, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_accessibility_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces accessibility: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&AccessibilitySurface::load().apply(action, true))
+        }
+        ["multitasking", "state"] => {
+            for row in MultitaskingSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["multitasking", "plan", what, rest @ ..] => {
+            let rows =
+                MultitaskingSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["multitasking", op, rest @ ..] => {
+            if let Some(code) = need_confirm("multitasking") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("rename-desktop", [index, name]) => index
+                    .parse()
+                    .ok()
+                    .map(|n| ("rename_desktop", *name, "", n, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_multitasking_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces multitasking: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&MultitaskingSurface::load().apply(action, true))
+        }
+        ["input", "state"] => {
+            for row in InputSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["input", "plan", what, rest @ ..] => {
+            let rows = InputSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["input", op, rest @ ..] => {
+            if let Some(code) = need_confirm("input") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("add-shortcut", [id, value]) => Some(("add_shortcut", *id, *value, 0, false)),
+                ("remove-shortcut", [id]) => Some(("remove_shortcut", *id, "", 0, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_input_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces input: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&InputSurface::load().apply(action, true))
+        }
+        [group @ ("fonts-text" | "colour" | "speech" | "remote" | "storage" | "advanced"), "state"] =>
+        {
+            let rows = match *group {
+                "fonts-text" => FontsTextSurface::load().state_rows(),
+                "colour" => ColourSurface::load().state_rows(),
+                "speech" => SpeechTypingSurface::load().state_rows(),
+                "remote" => RemoteCastingSurface::load().state_rows(),
+                "storage" => StorageMaintenanceSurface::load().state_rows(),
+                _ => AdvancedSystemSurface::load().state_rows(),
+            };
+            for row in rows {
+                println!("{row}");
+            }
+            0
+        }
+        [group @ ("fonts-text" | "colour" | "speech" | "remote" | "storage" | "advanced"), "plan", what, rest @ ..] =>
+        {
+            let arg = rest.first().copied().unwrap_or("");
+            let rows = match *group {
+                "fonts-text" => FontsTextSurface::load().plan_rows(what, arg),
+                "colour" => ColourSurface::load().plan_rows(what, arg),
+                "speech" => SpeechTypingSurface::load().plan_rows(what, arg),
+                "remote" => RemoteCastingSurface::load().plan_rows(what, arg),
+                "storage" => StorageMaintenanceSurface::load().plan_rows(what, arg),
+                _ => AdvancedSystemSurface::load().plan_rows(what, arg),
+            };
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        [group @ ("fonts-text" | "colour" | "speech" | "remote" | "storage" | "advanced"), op, rest @ ..] =>
+        {
+            if let Some(code) = need_confirm(group) {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value)),
+                ("add-lines", [module, lines]) => Some(("add_lines", *module, *lines)),
+                ("remove-line", [module, line]) => Some(("remove_line", *module, *line)),
+                ("reset", []) => Some(("reset", "", "")),
+                _ => None,
+            };
+            let Some((op2, name, value)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_group21_action(
+                group, op2, name, value,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces {group}: {e}");
+                    return 2;
+                }
+            };
+            match *group {
+                "fonts-text" => outcome_code(&FontsTextSurface::load().apply(action, true)),
+                "colour" => outcome_code(&ColourSurface::load().apply(action, true)),
+                "speech" => outcome_code(&SpeechTypingSurface::load().apply(action, true)),
+                "remote" => outcome_code(&RemoteCastingSurface::load().apply(action, true)),
+                "storage" => outcome_code(&StorageMaintenanceSurface::load().apply(action, true)),
+                _ => outcome_code(&AdvancedSystemSurface::load().apply(action, true)),
+            }
+        }
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
+        | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
+        | "shelldiag" | "a11yshortcuts" | "extensions" | "hostlegs" | "staterepair"
+        | "consistency" | "perfbudget" | "guestsession"), "state"] => {
+            let kind = match *panel {
+                "widgets" => PanelKind::Widgets,
+                "clipboard" => PanelKind::Clipboard,
+                "emoji" => PanelKind::Emoji,
+                "snip" => PanelKind::Snip,
+                "taskview" => PanelKind::TaskView,
+                "quickedit" => PanelKind::QuickEdit,
+                "share" => PanelKind::Share,
+                "greeter" => PanelKind::Greeter,
+                "printqueue" => PanelKind::PrintQueue,
+                "flyout" => PanelKind::Flyout,
+                "desktopmenu" => PanelKind::DesktopMenu,
+                "oobe" => PanelKind::Oobe,
+                "startrecs" => PanelKind::StartRecs,
+                "trayoverflow" => PanelKind::TrayOverflow,
+                "notifgroups" => PanelKind::NotifGroups,
+                "searchproviders" => PanelKind::SearchProviders,
+                "sessionpower" => PanelKind::SessionPower,
+                "windowrules" => PanelKind::WindowRules,
+                "inputmethod" => PanelKind::InputMethod,
+                "layoutbackup" => PanelKind::LayoutBackup,
+                "kiosk" => PanelKind::Kiosk,
+                "shelldiag" => PanelKind::Diagnostics,
+                "a11yshortcuts" => PanelKind::A11yShortcuts,
+                "extensions" => PanelKind::Extensions,
+                "hostlegs" => PanelKind::HostLegs,
+                "staterepair" => PanelKind::StateRepair,
+                "consistency" => PanelKind::Consistency,
+                "perfbudget" => PanelKind::PerfBudget,
+                _ => PanelKind::GuestSession,
+            };
+            for row in PanelSurface::load(kind).state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
+        | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
+        | "shelldiag" | "a11yshortcuts" | "extensions" | "hostlegs" | "staterepair"
+        | "consistency" | "perfbudget" | "guestsession"), "plan", what, rest @ ..] => {
+            let kind = match *panel {
+                "widgets" => PanelKind::Widgets,
+                "clipboard" => PanelKind::Clipboard,
+                "emoji" => PanelKind::Emoji,
+                "snip" => PanelKind::Snip,
+                "taskview" => PanelKind::TaskView,
+                "quickedit" => PanelKind::QuickEdit,
+                "share" => PanelKind::Share,
+                "greeter" => PanelKind::Greeter,
+                "printqueue" => PanelKind::PrintQueue,
+                "flyout" => PanelKind::Flyout,
+                "desktopmenu" => PanelKind::DesktopMenu,
+                "oobe" => PanelKind::Oobe,
+                "startrecs" => PanelKind::StartRecs,
+                "trayoverflow" => PanelKind::TrayOverflow,
+                "notifgroups" => PanelKind::NotifGroups,
+                "searchproviders" => PanelKind::SearchProviders,
+                "sessionpower" => PanelKind::SessionPower,
+                "windowrules" => PanelKind::WindowRules,
+                "inputmethod" => PanelKind::InputMethod,
+                "layoutbackup" => PanelKind::LayoutBackup,
+                "kiosk" => PanelKind::Kiosk,
+                "shelldiag" => PanelKind::Diagnostics,
+                "a11yshortcuts" => PanelKind::A11yShortcuts,
+                "extensions" => PanelKind::Extensions,
+                "hostlegs" => PanelKind::HostLegs,
+                "staterepair" => PanelKind::StateRepair,
+                "consistency" => PanelKind::Consistency,
+                "perfbudget" => PanelKind::PerfBudget,
+                _ => PanelKind::GuestSession,
+            };
+            let arg = rest.join(" ");
+            let rows = PanelSurface::load(kind).plan_rows(what, &arg);
+            let refused = rows.iter().any(|r| r.contains("execution:refused"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
+        | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
+        | "shelldiag" | "a11yshortcuts" | "extensions" | "hostlegs" | "staterepair"
+        | "consistency" | "perfbudget" | "guestsession"), op, rest @ ..] => {
+            if let Some(code) = need_confirm(panel) {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, i64)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0)),
+                ("add", [value]) => Some(("add", "", *value, 0)),
+                ("remove", [value]) => Some(("remove", "", *value, 0)),
+                ("move", [value, delta]) => {
+                    delta.parse::<i64>().ok().map(|d| ("move", "", *value, d))
+                }
+                ("clear", []) => Some(("clear", "", "", 0)),
+                ("clear", [token]) => Some(("clear", "", *token, 0)),
+                ("reset", []) => Some(("reset", "", "", 0)),
+                _ => None,
+            };
+            let Some((op2, name, value, number)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match parse_panel_action(op2, name, value, number) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces {panel}: {e}");
+                    return 2;
+                }
+            };
+            let kind = match *panel {
+                "widgets" => PanelKind::Widgets,
+                "clipboard" => PanelKind::Clipboard,
+                "emoji" => PanelKind::Emoji,
+                "snip" => PanelKind::Snip,
+                "taskview" => PanelKind::TaskView,
+                "quickedit" => PanelKind::QuickEdit,
+                "share" => PanelKind::Share,
+                "greeter" => PanelKind::Greeter,
+                "printqueue" => PanelKind::PrintQueue,
+                "flyout" => PanelKind::Flyout,
+                "desktopmenu" => PanelKind::DesktopMenu,
+                "oobe" => PanelKind::Oobe,
+                "startrecs" => PanelKind::StartRecs,
+                "trayoverflow" => PanelKind::TrayOverflow,
+                "notifgroups" => PanelKind::NotifGroups,
+                "searchproviders" => PanelKind::SearchProviders,
+                "sessionpower" => PanelKind::SessionPower,
+                "windowrules" => PanelKind::WindowRules,
+                "inputmethod" => PanelKind::InputMethod,
+                "layoutbackup" => PanelKind::LayoutBackup,
+                "kiosk" => PanelKind::Kiosk,
+                "shelldiag" => PanelKind::Diagnostics,
+                "a11yshortcuts" => PanelKind::A11yShortcuts,
+                "extensions" => PanelKind::Extensions,
+                "hostlegs" => PanelKind::HostLegs,
+                "staterepair" => PanelKind::StateRepair,
+                "consistency" => PanelKind::Consistency,
+                "perfbudget" => PanelKind::PerfBudget,
+                _ => PanelKind::GuestSession,
+            };
+            outcome_code(&PanelSurface::load(kind).apply(action, true))
+        }
+        ["hostexec", rest @ ..] => hostexec_cli(rest, now),
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
+    }
+}
+
+/// Host-leg executor CLI (shell-next28). Destructive ops
+/// need the confirm token bound to the exact plan hash that
+/// the scan/diff/proof/verify step printed; there is no
+/// --confirm shortcut and no agent path to any of this.
+fn hostexec_cli(args: &[&str], now: i64) -> i32 {
+    use crabby_shell::host_exec;
+    let dir = hostexec_state_dir();
+    let print = |rows: Vec<String>| -> i32 {
+        for row in rows {
+            println!("{row}");
+        }
+        0
+    };
+    let fail = |e: String| -> i32 {
+        eprintln!("surfaces hostexec: {e}");
+        1
+    };
+    let usage = || -> i32 {
+        eprintln!("surfaces hostexec: usage: hostexec repair scan|execute <token>|reset-plan <module>|reset <module> <token> | probes run | layout export|diff|apply <token>|rollback-plan <backup>|rollback <backup> <token> | perf measure | extensions seed-demo|verify|grant <cap> <token>|revoke-grant <cap> <token>|ledger | guest seed-demo|proof|wipe <token> | session probe | cups probe | indexer seed-demo|build [abs-root]|query <term>|counts | ime probe | compositor probe|deep | kiosk proof | sandbox proof | indexer deep|deep-counts | dbus probe | ipp probe | ext-runtime gate | session deep | a11y deep | indexer watch|watch-counts | dbus props | wayland proto | wasm deep | ipp hardened | session inhibit | a11y tree | indexer inotify|inotify-counts | dbus signals | wayland xdg | wasm interp | ipp localhost | session lockseat | a11y events | kiosk gate | indexer recursive|recursive-counts | dbus live | wayland live | wasm control | ipp attrs | session logind | a11y registry | kiosk ime | indexer persist|persist-counts | dbus introspect | wayland surface | wasm bulk | ipp jobs | session inhibit-depth | a11y component | kiosk policy | indexer query|query-counts | dbus signal | wayland dnd | wasm simd | ipp template | session class | a11y hyperlink | kiosk multi | indexer scale|scale-counts | dbus fd | wayland output | wasm vector | ipp progress | session users | a11y action | kiosk watchdog | assess <plan>");
+        2
+    };
+    match args {
+        ["repair", "scan"] => match host_exec::scan_state_dir(&dir) {
+            Ok(scan) => {
+                host_exec::journal(&dir, "staterepair", "scan", &format!("{} ok, {} migration-available, {} corrupt", scan.count("ok"), scan.count("migration-available"), scan.count("corrupt")), now);
+                print(scan.rows())
+            }
+            Err(e) => fail(e),
+        },
+        ["repair", "execute", token] => match host_exec::execute_repair(&dir, token, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["repair", "reset-plan", module] => match host_exec::reset_plan(&dir, module) {
+            Ok((_, plan)) => print(vec![
+                format!("reset-plan:{module}:reset to defaults with backup first; nothing deleted"),
+                format!("plan_hash:{plan}"),
+                format!("confirm_token:{}", host_exec::confirm_token(&plan)),
+            ]),
+            Err(e) => fail(e),
+        },
+        ["repair", "reset", module, token] => {
+            match host_exec::execute_reset(&dir, module, token, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["probes", "run"] => {
+            let outcomes = host_exec::run_probes(&|k| std::env::var(k).ok());
+            let available = outcomes.iter().filter(|o| o.status == "available").count();
+            host_exec::journal(&dir, "probes", "run", &format!("{available} of {} probes available", outcomes.len()), now);
+            print(host_exec::probe_rows(&outcomes))
+        }
+        ["layout", "export"] => match host_exec::export_layout(&dir) {
+            Ok(bundle) => {
+                let path = dir.join("layout_export.txt");
+                match crabby_shell::settings_applet_backends::write_atomic_0600(&path, &bundle) {
+                    Ok(()) => {
+                        host_exec::journal(&dir, "layout", "export", "layout bundle exported to scoped dir", now);
+                        print(vec!["layout-export:executed; bundle written to layout_export.txt in the scoped state dir (0600); contents stay local".into()])
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+            Err(e) => fail(e),
+        },
+        ["layout", "diff"] => {
+            let bundle = std::fs::read_to_string(dir.join("layout_export.txt")).unwrap_or_default();
+            if bundle.is_empty() {
+                return fail("layout diff refused: no layout_export.txt in the scoped state dir; run hostexec layout export first".into());
+            }
+            match host_exec::diff_layout(&dir, &bundle) {
+                Ok(diff) => {
+                    host_exec::journal(&dir, "layout", "diff", &format!("{} surface(s) would change", diff.changed), now);
+                    print(diff.rows)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        ["layout", "apply", token] => {
+            let bundle = std::fs::read_to_string(dir.join("layout_export.txt")).unwrap_or_default();
+            if bundle.is_empty() {
+                return fail("layout apply refused: no layout_export.txt in the scoped state dir".into());
+            }
+            match host_exec::apply_layout(&dir, &bundle, token, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["layout", "rollback-plan", backup] => match host_exec::rollback_plan(&dir, backup) {
+            Ok(plan) => print(vec![
+                format!("rollback-plan:{backup}:restore backup-before-apply state; current state backed up first"),
+                format!("plan_hash:{plan}"),
+                format!("confirm_token:{}", host_exec::confirm_token(&plan)),
+            ]),
+            Err(e) => fail(e),
+        },
+        ["layout", "rollback", backup, token] => {
+            match host_exec::rollback_layout(&dir, backup, token, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["perf", "measure"] => match host_exec::measure_perf(&dir, 25, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["extensions", "seed-demo"] => {
+            match host_exec::seed_demo_extension(&dir.join("extensions").join("demo")) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "verify"] => {
+            match host_exec::verify_extension(&dir.join("extensions").join("demo")) {
+                Ok(verify) => {
+                    host_exec::journal(&dir, "extensions", "verify", &format!("{} trust {}", verify.id, verify.trust), now);
+                    let mut rows = verify.rows();
+                    for cap in &verify.capabilities {
+                        rows.push(format!("grant_token:{cap}:{} (host-confirmed grant recording)", host_exec::grant_token(&verify, cap, true)));
+                    }
+                    print(rows)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "grant", cap, token] => {
+            match host_exec::verify_extension(&dir.join("extensions").join("demo")) {
+                Ok(verify) => match host_exec::record_grant(&dir, &verify, cap, true, token, now) {
+                    Ok(rows) => print(rows),
+                    Err(e) => fail(e),
+                },
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "revoke-grant", cap, token] => {
+            match host_exec::verify_extension(&dir.join("extensions").join("demo")) {
+                Ok(verify) => match host_exec::record_grant(&dir, &verify, cap, false, token, now) {
+                    Ok(rows) => print(rows),
+                    Err(e) => fail(e),
+                },
+                Err(e) => fail(e),
+            }
+        }
+        ["extensions", "ledger"] => print(host_exec::ledger_rows(&dir)),
+        ["guest", "seed-demo"] => match host_exec::seed_demo_guest(&dir.join("users")) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["guest", "proof"] => match host_exec::guest_proof(&dir.join("users")) {
+            Ok(rows) => {
+                host_exec::journal(&dir.join("users"), "guest", "proof", "isolation proof executed", now);
+                print(rows)
+            }
+            Err(e) => fail(e),
+        },
+        ["guest", "wipe", token] => match host_exec::guest_wipe(&dir.join("users"), token, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next29 legs. Probes are read-only; indexer/
+        // candidate/kiosk/sandbox execution is scoped-state
+        // only. No power/print/compositor/kiosk/code execution
+        // arm exists.
+        ["session", "probe"] => {
+            let rows = host_exec::session_power_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(&dir, "session", "probe", "session/power probes executed read-only", now);
+            print(rows)
+        }
+        ["cups", "probe"] => {
+            let rows = host_exec::cups_rows();
+            host_exec::journal(&dir, "cups", "probe", "CUPS probes executed read-only", now);
+            print(rows)
+        }
+        ["indexer", "seed-demo"] => match host_exec::seed_demo_corpus(&dir) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["indexer", "build"] => {
+            let corpus = dir.join("indexer").join("corpus");
+            match host_exec::build_index(&dir, &corpus, now) {
+                Ok(build) => print(build.rows()),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "build", root] => {
+            match host_exec::build_index(&dir, std::path::Path::new(root), now) {
+                Ok(build) => print(build.rows()),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "query", term] => match host_exec::query_index(&dir, term, false) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["indexer", "counts"] => print(host_exec::index_counts(&dir)),
+        ["ime", "probe"] => print(host_exec::ime_a11y_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["compositor", "probe"] => {
+            let rows = host_exec::compositor_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(&dir, "compositor", "probe", "compositor probes executed read-only", now);
+            print(rows)
+        }
+        ["kiosk", "proof"] => match host_exec::kiosk_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["sandbox", "proof"] => match host_exec::sandbox_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next30 depth legs (scoped/fixture/read-only).
+        ["indexer", "deep"] => match crabby_shell::host_deep::indexer_deep_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["indexer", "deep-counts"] => {
+            print(crabby_shell::host_deep::indexer_deep_counts(&dir))
+        }
+        ["dbus", "probe"] => print(crabby_shell::host_deep::dbus_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["ipp", "probe"] => print(crabby_shell::host_deep::ipp_rows(&dir, now)),
+        ["ext-runtime", "gate"] => {
+            match crabby_shell::host_deep::extension_runtime_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["compositor", "deep"] => print(crabby_shell::host_deep::compositor_deep_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["session", "deep"] => match crabby_shell::host_deep::session_deep_rows(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["a11y", "deep"] => match crabby_shell::host_deep::a11y_deep_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        ) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next31 next-depth legs (scoped/fixture/read-only).
+        ["indexer", "watch"] => {
+            match crabby_shell::host_next::indexer_watch_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "watch-counts"] => {
+            print(crabby_shell::host_next::indexer_watch_counts(&dir))
+        }
+        ["dbus", "props"] => print(crabby_shell::host_next::dbus_props_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wayland", "proto"] => print(crabby_shell::host_next::wayland_proto_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wasm", "deep"] => {
+            match crabby_shell::host_next::extension_wasm_deep_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["ipp", "hardened"] => {
+            print(crabby_shell::host_next::ipp_hardened_rows(&dir, now))
+        }
+        ["session", "inhibit"] => {
+            match crabby_shell::host_next::session_inhibit_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "tree"] => match crabby_shell::host_next::a11y_tree_rows(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next32 next2-depth legs (scoped/fixture/loopback).
+        ["indexer", "inotify"] => {
+            match crabby_shell::host_next2::inotify_watch_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "inotify-counts"] => {
+            print(crabby_shell::host_next2::inotify_watch_counts(&dir))
+        }
+        ["dbus", "signals"] => print(crabby_shell::host_next2::dbus_signals_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wayland", "xdg"] => print(crabby_shell::host_next2::wayland_xdg_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wasm", "interp"] => {
+            match crabby_shell::host_next2::wasm_interp_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["ipp", "localhost"] => {
+            print(crabby_shell::host_next2::ipp_localhost_rows(&dir, now))
+        }
+        ["session", "lockseat"] => {
+            match crabby_shell::host_next2::session_lockseat_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "events"] => match crabby_shell::host_next2::a11y_events_rows(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["kiosk", "gate"] => match crabby_shell::host_next2::kiosk_gate_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next33 next3-depth legs (scoped/fixture/loopback/fake-socket).
+        ["indexer", "recursive"] => {
+            match crabby_shell::host_next3::recursive_watch_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "recursive-counts"] => {
+            print(crabby_shell::host_next3::recursive_watch_counts(&dir))
+        }
+        ["dbus", "live"] => print(crabby_shell::host_next3::dbus_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wayland", "live"] => print(crabby_shell::host_next3::wayland_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wasm", "control"] => {
+            match crabby_shell::host_next3::wasm_control_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["ipp", "attrs"] => {
+            print(crabby_shell::host_next3::ipp_attrs_rows(&dir, now))
+        }
+        ["session", "logind"] => {
+            match crabby_shell::host_next3::session_logind_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "registry"] => match crabby_shell::host_next3::a11y_registry_rows(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["kiosk", "ime"] => match crabby_shell::host_next3::kiosk_ime_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next34 next4-depth legs (scoped/fixture/loopback/fake-socket).
+        ["indexer", "persist"] => {
+            match crabby_shell::host_next4::indexer_persist_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "persist-counts"] => {
+            print(crabby_shell::host_next4::indexer_persist_counts(&dir))
+        }
+        ["dbus", "introspect"] => {
+            print(crabby_shell::host_next4::dbus_introspect_rows(&dir, now))
+        }
+        ["wayland", "surface"] => {
+            print(crabby_shell::host_next4::wayland_surface_rows(&dir, now))
+        }
+        ["wasm", "bulk"] => match crabby_shell::host_next4::wasm_bulk_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["ipp", "jobs"] => print(crabby_shell::host_next4::ipp_jobs_rows(&dir, now)),
+        ["session", "inhibit-depth"] => {
+            match crabby_shell::host_next4::logind_inhibit_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "component"] => {
+            match crabby_shell::host_next4::a11y_component_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["kiosk", "policy"] => match crabby_shell::host_next4::kiosk_policy_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next35 next5-depth legs (scoped/fixture/loopback/fake-socket).
+        ["indexer", "query"] => {
+            match crabby_shell::host_next5::indexer_query_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "query-counts"] => {
+            print(crabby_shell::host_next5::indexer_query_counts(&dir))
+        }
+        ["dbus", "signal"] => {
+            print(crabby_shell::host_next5::dbus_signal_rows(&dir, now))
+        }
+        ["wayland", "dnd"] => {
+            print(crabby_shell::host_next5::wayland_dnd_rows(&dir, now))
+        }
+        ["wasm", "simd"] => match crabby_shell::host_next5::wasm_simd_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["ipp", "template"] => print(crabby_shell::host_next5::ipp_template_rows(&dir, now)),
+        ["session", "class"] => {
+            match crabby_shell::host_next5::logind_session_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "hyperlink"] => {
+            match crabby_shell::host_next5::a11y_hyperlink_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["kiosk", "multi"] => match crabby_shell::host_next5::kiosk_multi_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next36 next6-depth legs (scoped/generated/fixture/loopback/fake-socket).
+        ["indexer", "scale"] => {
+            match crabby_shell::host_next6::indexer_scale_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "scale-counts"] => {
+            print(crabby_shell::host_next6::indexer_scale_counts(&dir))
+        }
+        ["dbus", "fd"] => {
+            print(crabby_shell::host_next6::dbus_fd_rows(&dir, now))
+        }
+        ["wayland", "output"] => {
+            print(crabby_shell::host_next6::wayland_output_rows(&dir, now))
+        }
+        ["wasm", "vector"] => match crabby_shell::host_next6::wasm_vector_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["ipp", "progress"] => print(crabby_shell::host_next6::ipp_progress_rows(&dir, now)),
+        ["session", "users"] => {
+            match crabby_shell::host_next6::logind_users_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "action"] => {
+            match crabby_shell::host_next6::a11y_action_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["kiosk", "watchdog"] => match crabby_shell::host_next6::kiosk_watchdog_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next37 next7-depth legs (scoped/generated/fixture/loopback).
+        ["indexer", "rank"] => {
+            match crabby_shell::host_next7::indexer_rank_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "rank-counts"] => {
+            print(crabby_shell::host_next7::indexer_rank_counts(&dir))
+        }
+        ["dbus", "variant"] => {
+            print(crabby_shell::host_next7::dbus_variant_rows(&dir, now))
+        }
+        ["wayland", "input"] => {
+            print(crabby_shell::host_next7::wayland_input_rows(&dir, now))
+        }
+        ["wasm", "global"] => match crabby_shell::host_next7::wasm_global_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["ipp", "finish"] => print(crabby_shell::host_next7::ipp_finish_rows(&dir, now)),
+        ["session", "schedule"] => {
+            match crabby_shell::host_next7::logind_schedule_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "collection"] => {
+            match crabby_shell::host_next7::a11y_collection_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["kiosk", "allowlist"] => match crabby_shell::host_next7::kiosk_allowlist_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["assess", op] => match crabby_shell::host_next7::agent_assess10(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next6::agent_assess9(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next5::agent_assess8(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next4::agent_assess7(op) {
+
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next3::agent_assess6(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next2::agent_assess5(op) {
+
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next::agent_assess4(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_deep::agent_assess3(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+                None => match host_exec::agent_assess(op) {
+                    Ok(rows) => print(rows),
+                    Err(e) => fail(e),
+                },
+            },
+            },
+            },
+            },
+            },
+            },
+            },
+        },
+        _ => usage(),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Before the global --help check: session-services parses
@@ -14395,6 +26974,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("settings") {
         std::process::exit(settings_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("surfaces") {
+        std::process::exit(surfaces_cli(&args[1..]));
     }
     let mut arg_view: Option<View> = None;
     let mut layer_taskbar_flag = false;
@@ -14508,6 +27090,324 @@ fn main() {
                 );
             }
         }
+        // QA seed (render only): run a non-destructive host
+        // leg for real in the scoped (isolated) state dir and
+        // show its executed rows on the matching card.
+        if let Ok(leg) = std::env::var("CRABBY_HOSTEXEC_CARD") {
+            let rows = hostexec_card_rows(&leg);
+            match leg.as_str() {
+                "probes" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "staterepair" => {
+                    shell.staterepair_lines = rows;
+                    shell.settings_query = "state-repair-depth".into();
+                }
+                "perf" => {
+                    shell.perfbudget_lines = rows;
+                    shell.settings_query = "perf-budget-depth".into();
+                }
+                "extensions" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "layout" => {
+                    shell.layoutbackup_lines = rows;
+                    shell.settings_query = "layout-backup-depth".into();
+                }
+                "guest" => {
+                    shell.guestsession_lines = rows;
+                    shell.settings_query = "guest-session-depth".into();
+                }
+                // Shell-next29 legs.
+                "session" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "cups" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "indexer" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "ime" => {
+                    shell.inputmethod_lines = rows;
+                    shell.settings_query = "input-method-depth".into();
+                }
+                "compositor" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "kiosk" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                "sandbox" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                // Shell-next30 depth legs.
+                "indexer-deep" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "ipp" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "ext-runtime" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "compositor-deep" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "session-deep" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-deep" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                // Shell-next31 next-depth legs.
+                "indexer-watch" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-props" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-proto" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-deep" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-hardened" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "session-inhibit" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-tree" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                // Shell-next32 next2-depth legs.
+                "indexer-inotify" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-signals" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-xdg" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-interp" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-localhost" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "session-lockseat" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-events" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-gate" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                // Shell-next33 next3-depth legs.
+                "indexer-recursive" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-live" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-live" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-control" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-attrs" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "session-logind" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-registry" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-ime" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                // Shell-next34 next4-depth legs.
+                "indexer-persist" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-introspect" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-surface" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-bulk" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-jobs" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "logind-inhibit" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-component" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-policy" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                // Shell-next35 next5-depth legs.
+                "indexer-query" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-signal" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-dnd" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-simd" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-template" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "logind-session" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-hyperlink" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-multi" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                // Shell-next36 next6-depth legs.
+                "indexer-scale" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-fd" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-output" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-vector" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-progress" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "logind-users" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-action" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-watchdog" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                // Shell-next37 next7-depth legs.
+                "indexer-rank" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-variant" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-input" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-global" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-finish" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "logind-schedule" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-collection" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-allowlist" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                _ => {}
+            }
+        }
         shell.clipboard.push("https://crabbyfiles.com");
         shell.clipboard.push("cargo test -p crabby-shell");
         shell.clipboard.push("Meeting notes: ship the shell basics");
@@ -14520,27 +27420,51 @@ fn main() {
             shell.calc.press(k);
         }
         // QA seed: workspaces + Alt-Tab + toast with actions.
-        shell
+        track_window(
+            &mut shell.workspaces,
+            101,
+            "Files - Documents",
+            "crabbyfiles",
+            Some(0),
+        );
+        track_window(&mut shell.workspaces, 102, "Terminal", "xterm", Some(0));
+        track_window(
+            &mut shell.workspaces,
+            103,
+            "Browser - CrabbyFiles",
+            "firefox",
+            Some(1),
+        );
+        let _ = shell
             .workspaces
-            .add_window(1, "Files - Documents", "crabbyfiles", Some(0));
-        shell.workspaces.add_window(2, "Terminal", "xterm", Some(0));
-        shell
+            .apply(WindowAction::Focus { id: 101 }, false);
+        let _ = shell
             .workspaces
-            .add_window(3, "Browser - CrabbyFiles", "firefox", Some(1));
-        shell.workspaces.focus(1);
-        shell.workspaces.set_urgent(3);
+            .apply(WindowAction::SetUrgent { id: 103 }, false);
         if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("alttab") {
             // Richer strip seed: same-app pair, minimized and
             // urgent windows, sticky window, second workspace.
-            shell
+            track_window(
+                &mut shell.workspaces,
+                104,
+                "Files - Downloads",
+                "crabbyfiles",
+                Some(0),
+            );
+            track_window(&mut shell.workspaces, 105, "Mail - Inbox", "mail", None);
+            track_window(
+                &mut shell.workspaces,
+                106,
+                "Notes - Release plan",
+                "editor",
+                Some(1),
+            );
+            let _ = shell
                 .workspaces
-                .add_window(4, "Files - Downloads", "crabbyfiles", Some(0));
-            shell.workspaces.add_window(5, "Mail - Inbox", "mail", None);
-            shell
+                .apply(WindowAction::Minimize { id: 106 }, false);
+            let _ = shell
                 .workspaces
-                .add_window(6, "Notes - Release plan", "editor", Some(1));
-            shell.workspaces.set_minimized(6, true);
-            shell.workspaces.focus(1);
+                .apply(WindowAction::Focus { id: 101 }, false);
             shell.begin_switcher(false, false, None);
             if let Ok(filter) = std::env::var("CRABBY_SWITCHER_FILTER") {
                 for c in filter.chars() {
@@ -14572,6 +27496,7 @@ fn main() {
             shell.toast = Some((900, Instant::now()));
         }
     }
+    shell.refresh_agenda();
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let mut fb = Framebuffer::new(w, h);
@@ -14682,6 +27607,12 @@ fn main() {
                         drag.active = true;
                     }
                 }
+                if let Some(drag) = &mut shell.start_drag {
+                    drag.cur = shell.hover;
+                    if (drag.cur.x - drag.start.x).abs() + (drag.cur.y - drag.start.y).abs() > 8.0 {
+                        drag.active = true;
+                    }
+                }
             }
             Some(Event::Wheel { delta_y, .. }) if shell.view == View::Control => {
                 let lines = delta_y.round() as i32;
@@ -14750,7 +27681,29 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
-                click(&mut shell, x as f32, y as f32, w as f32, h as f32);
+                // Start pin press arms a drag candidate and
+                // defers launch/open to release, so drag-to-
+                // group/reorder never launches the app first.
+                let start_press = if shell.view == View::Launcher
+                    && shell.context_menu.is_none()
+                    && shell.pending_confirm.is_none()
+                    && !shell.start_letter_jump
+                {
+                    start_cell_at(&shell, Point::new(x as f32, y as f32), w as f32, h as f32)
+                } else {
+                    None
+                };
+                if let Some(from) = start_press {
+                    shell.selected = from;
+                    shell.start_drag = Some(StartDrag {
+                        from,
+                        start: Point::new(x as f32, y as f32),
+                        cur: Point::new(x as f32, y as f32),
+                        active: false,
+                    });
+                } else {
+                    click(&mut shell, x as f32, y as f32, w as f32, h as f32);
+                }
                 // Arm a desktop-icon drag candidate (selection /
                 // double-click already handled by click()).
                 if shell.view == View::Desktop
@@ -14785,36 +27738,33 @@ fn main() {
                         }
                     }
                 }
+                if let Some(drag) = shell.start_drag.take() {
+                    if drag.active {
+                        drop_start_drag(&mut shell, drag, w as f32, h as f32);
+                    } else {
+                        // Plain press-release: launch/open as before.
+                        click(&mut shell, x as f32, y as f32, w as f32, h as f32);
+                    }
+                }
                 if let Some(drag) = shell.desktop_drag.take() {
                     if drag.active && shell.view == View::Desktop {
                         let pt = Point::new(x as f32, y as f32);
                         let bh = bar_h(&shell);
                         if pt.y < h as f32 - bh {
-                            // Materialize current resolved cells so
-                            // unsaved icons keep their places, then
-                            // drop (swap on an occupied cell).
                             let ids = desktop_ids(&shell);
-                            let cells = desktop_cells(&shell, w as f32, h as f32, bh);
-                            for (id, cell) in ids.iter().zip(cells.iter()) {
-                                if let Some(cell) = cell {
-                                    shell
-                                        .desktop_layout
-                                        .positions
-                                        .entry(id.clone())
-                                        .or_insert(*cell);
-                                }
-                            }
                             let (col, row) = desktop_cell_at(pt, w as f32, h as f32, bh);
                             let cols = desktop_cols(w as f32);
                             let rows = desktop_rows(h as f32, bh).clamp(1, 64) as u16;
-                            if shell
-                                .desktop_layout
-                                .drop_swap(&ids[drag.index], col, row, cols, rows)
-                                .is_some()
-                            {
-                                shell.persist_desktop_layout();
-                                shell.status = "Desktop layout saved".into();
-                            }
+                            let metas = desktop_metas(&shell);
+                            let out = shell.desktop_layout.apply(DesktopAction::DropSwap {
+                                id: ids[drag.index].clone(),
+                                col,
+                                row,
+                                cols,
+                                rows,
+                                metas,
+                            });
+                            shell.status = out.message;
                         }
                     }
                 }
@@ -14842,10 +27792,29 @@ fn main() {
                     q.push_str(&s);
                     shell.search.set_query(&q);
                     shell.search_scroll = 0;
+                } else if shell.view == View::Launcher && shell.start_rename.is_some() {
+                    if let Some((_, draft)) = &mut shell.start_rename {
+                        for ch in s.chars().filter(|c| !c.is_control()) {
+                            if draft.chars().count() < 48 {
+                                draft.push(ch);
+                            }
+                        }
+                    }
+                } else if shell.view == View::Notifications {
+                    shell.notif_query.push_str(&s);
                 } else if shell.view == View::Launcher {
                     shell.query.push_str(&s);
+                    shell.start_all_sorted = false;
                     shell.selected = 0;
                     shell.page = 0;
+                } else if shell.view == View::Control && shell.layout_rename.is_some() {
+                    if let Some((_, draft)) = &mut shell.layout_rename {
+                        for ch in s.chars().filter(|c| !c.is_control()) {
+                            if draft.chars().count() < 64 {
+                                draft.push(ch);
+                            }
+                        }
+                    }
                 } else if shell.view == View::Control && shell.shortcut_edit.is_none() {
                     shell.settings_query.push_str(&s);
                     shell.settings_scroll = 0;
@@ -15017,7 +27986,11 @@ fn main() {
                         .unwrap(),
                     ) == Some(ShellAction::WorkspacePrev) =>
                 {
-                    shell.workspaces.switch_relative(-1);
+                    let target = (shell.workspaces.current() + shell.workspaces.count() - 1)
+                        % shell.workspaces.count();
+                    let _ = shell
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Right
@@ -15032,7 +28005,10 @@ fn main() {
                         .unwrap(),
                     ) == Some(ShellAction::WorkspaceNext) =>
                 {
-                    shell.workspaces.switch_relative(1);
+                    let target = (shell.workspaces.current() + 1) % shell.workspaces.count();
+                    let _ = shell
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Char(c @ '1'..='9')
@@ -15050,8 +28026,53 @@ fn main() {
                         Some(ShellAction::Workspace(_))
                     ) =>
                 {
-                    shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
+                    let _ = shell.workspaces.apply(
+                        WindowAction::SwitchWorkspace {
+                            workspace: (c as u8 - b'1') as usize,
+                        },
+                        false,
+                    );
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
+                }
+                // Folder rename text entry is modal in Start.
+                Key::Enter if shell.start_rename.is_some() => commit_start_rename(&mut shell),
+                Key::Escape if shell.start_rename.is_some() => {
+                    shell.start_rename = None;
+                    shell.status = "Rename cancelled".into();
+                }
+                Key::Backspace if shell.start_rename.is_some() => {
+                    if let Some((_, draft)) = &mut shell.start_rename {
+                        draft.pop();
+                    }
+                }
+                // Layout rename text entry is modal in Settings.
+                Key::Enter if shell.layout_rename.is_some() => {
+                    if let Some((old, draft)) = shell.layout_rename.take() {
+                        shell.layout_apply(LayoutAction::Rename {
+                            name: old,
+                            new_name: draft,
+                            now: unix_now(),
+                        });
+                    }
+                }
+                Key::Escape if shell.layout_rename.is_some() => {
+                    shell.layout_rename = None;
+                    shell.status = "Rename cancelled".into();
+                }
+                Key::Backspace if shell.layout_rename.is_some() => {
+                    if let Some((_, draft)) = &mut shell.layout_rename {
+                        draft.pop();
+                    }
+                }
+                Key::Escape if shell.start_letter_jump => shell.start_letter_jump = false,
+                Key::Backspace if shell.view == View::Notifications => {
+                    shell.notif_query.pop();
+                }
+                Key::Escape
+                    if shell.view == View::Notifications && !shell.notif_query.is_empty() =>
+                {
+                    shell.notif_query.clear();
+                    shell.notif_filter = HistoryFilter::default();
                 }
                 Key::Escape if shell.context_menu.is_some() => shell.context_menu = None,
                 Key::F(n)
@@ -15153,6 +28174,24 @@ fn main() {
                     shell.cal_year = y;
                     shell.cal_month = m;
                 }
+                Key::Char('z' | 'Z')
+                    if shell.view == View::Control
+                        && history_open(&shell)
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.journal_step(!modifiers.shift);
+                }
+                Key::Char('y' | 'Y')
+                    if shell.view == View::Control
+                        && history_open(&shell)
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.journal_step(false);
+                }
                 Key::Escape if shell.view == View::Control && !shell.settings_query.is_empty() => {
                     shell.settings_query.clear();
                     shell.settings_scroll = 0;
@@ -15241,10 +28280,26 @@ fn main() {
                     toggle_start_pin(&mut shell);
                 }
                 Key::Enter if shell.view == View::Launcher => {
-                    let apps: Vec<LauncherApp> = start_apps(&shell);
-                    if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
-                        let app = app.clone();
-                        shell.launch_app(&app);
+                    if start_pinned_mode(&shell) {
+                        match shell.start.grid().get(shell.selected).cloned() {
+                            Some(GridCell::App(pin)) => {
+                                if let Some(app) =
+                                    shell.apps.iter().find(|a| a.exec == pin.app_id).cloned()
+                                {
+                                    shell.launch_app(&app);
+                                }
+                            }
+                            Some(GridCell::Folder(folder)) => {
+                                shell.start_folder_open = Some(folder.id.clone());
+                            }
+                            None => {}
+                        }
+                    } else {
+                        let apps = launcher_visible_apps(&shell);
+                        if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
+                            let app = app.clone();
+                            shell.launch_app(&app);
+                        }
                     }
                 }
                 Key::Down | Key::Right | Key::Left | Key::Up | Key::PageDown | Key::PageUp
@@ -15252,7 +28307,11 @@ fn main() {
                 {
                     let body = launcher_body(start_menu_rect(w as f32, h as f32, bar_h(&shell)));
                     let (cols, per_page) = (launcher_cols(body), launcher_per_page(body));
-                    let count = start_apps(&shell).len();
+                    let count = if start_pinned_mode(&shell) {
+                        shell.start.grid().len()
+                    } else {
+                        launcher_visible_apps(&shell).len()
+                    };
                     if count > 0 {
                         let delta: i32 = match key {
                             Key::Down => cols as i32,
@@ -15280,8 +28339,22 @@ fn main() {
                         suppressed,
                     } => {
                         let id = notification.id;
+                        let verdict = {
+                            let now = unix_now();
+                            let dnd = shell.effective_dnd();
+                            let reason = (suppressed || dnd).then(|| {
+                                shell.tray.dnd_reason(
+                                    now,
+                                    tz_offset(),
+                                    shell.settings.do_not_disturb,
+                                )
+                            });
+                            shell
+                                .notif_surface
+                                .toast_verdict(&notification, now, reason)
+                        };
                         shell.notifications.upsert(notification);
-                        if !suppressed {
+                        if verdict == ToastVerdict::Show {
                             shell.toast = Some((id, Instant::now()));
                         }
                         shell.persist_notifications();
@@ -15330,14 +28403,14 @@ fn main() {
                         let window_id = app_id
                             .bytes()
                             .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(u64::from(b)));
-                        let _ = shell.progress.report(
+                        let _ = shell.progress.apply(ProgressAction::Report {
                             window_id,
-                            &app_id,
+                            app_id: app_id.clone(),
                             state,
-                            progress as f32,
-                            None,
-                            unix_now(),
-                        );
+                            fraction: progress as f32,
+                            caption: None,
+                            now_unix: unix_now(),
+                        });
                         dirty = true;
                     }
                 }
@@ -15431,6 +28504,9 @@ fn main() {
         {
             shell.refresh_desktop();
             shell.refresh_sys();
+            dirty = true;
+        }
+        if shell.poll_surfaces() {
             dirty = true;
         }
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {
@@ -15543,6 +28619,9 @@ fn main() {
             }
         }
         if dirty {
+            if shell.view == View::Calendar {
+                shell.refresh_agenda();
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
@@ -15763,11 +28842,31 @@ mod layout_tests {
         let mut shell = Shell::new(View::Control);
         shell.category = Category::Personalization;
         let rows = shell_settings_rows(&shell);
-        // Shortcut rows + reset/clear + profiles header (+ one
-        // apply row per saved profile on this machine).
+        // Shortcut header/rows + reset + profiles header (+ one
+        // apply row per saved profile) + layouts header/open +
+        // session + quick/switcher/idle/audit + family/policy/
+        // search-privacy/plans + sound-mic/power-battery/focus/
+        // devices + update-recovery/apps-defaults/
+        // display-graphics/accounts-signin +
+        // personalization-theme/network-internet/time-language/
+        // privacy-security + gaming-captures/
+        // accessibility-vision/multitasking-windows/
+        // input-devices + fonts-text/colour-effects/
+        // speech-typing/remote-casting/storage-maintenance/
+        // advanced-system + widgets-board/clipboard-history/
+        // emoji-picker/snipping-tool + task-view-overview/
+        // quick-tile-edit/share-sheet/lock-greeter + print-queue-depth/
+        // flyout-depth/desktop-menu-depth/oobe-depth + start-recommendations-depth/
+        // taskbar-overflow-depth/notification-grouping-depth/search-provider-depth
+        // + session-power-depth/window-rules-depth/input-method-depth/
+        // layout-backup-depth/kiosk-depth/shell-diagnostics-depth/
+        // accessibility-shortcuts-depth + extension-host-depth/
+        // host-leg-executor-depth/state-repair-depth/
+        // consistency-audit-depth/perf-budget-depth/
+        // guest-session-depth + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 4 + shell.profiles.len()
+            ShellAction::all().len() + 66 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));
@@ -16149,20 +29248,28 @@ mod layout_tests {
     #[test]
     fn switcher_strip_wiring_intents_and_chips() {
         let mut shell = Shell::new(View::Desktop);
-        shell
+        track_window(
+            &mut shell.workspaces,
+            101,
+            "Files - Home",
+            "crabbyfiles",
+            Some(0),
+        );
+        track_window(&mut shell.workspaces, 102, "Terminal", "terminal", Some(0));
+        track_window(
+            &mut shell.workspaces,
+            103,
+            "Files - Downloads",
+            "crabbyfiles",
+            Some(0),
+        );
+        let _ = shell
             .workspaces
-            .add_window(1, "Files - Home", "crabbyfiles", Some(0));
-        shell
-            .workspaces
-            .add_window(2, "Terminal", "terminal", Some(0));
-        shell
-            .workspaces
-            .add_window(3, "Files - Downloads", "crabbyfiles", Some(0));
-        shell.workspaces.focus(1);
+            .apply(WindowAction::Focus { id: 101 }, false);
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");
         assert!(session.strip_shown());
-        assert_eq!(session.selected_tile().unwrap().window_id, 3);
+        assert_eq!(session.selected_tile().unwrap().window_id, 103);
         let layout = StripLayout::for_session(session, 1280.0, 800.0);
         let chips = switcher_chips(&layout);
         assert_eq!(chips.len(), 5);
@@ -16180,11 +29287,11 @@ mod layout_tests {
         shell.switcher_key(SwitcherKey::Escape);
         assert_eq!(shell.alt_tab.as_ref().unwrap().tiles().len(), 3);
         shell.switcher_key(SwitcherKey::Char('m'));
-        assert!(shell.workspaces.get(3).unwrap().minimized);
+        assert!(shell.workspaces.get(103).unwrap().minimized);
         assert!(shell.alt_tab.is_some(), "strip stays open");
         shell.switcher_key(SwitcherKey::Enter);
         assert!(shell.alt_tab.is_none());
-        assert_eq!(shell.workspaces.focused(), Some(3));
+        assert_eq!(shell.workspaces.focused(), Some(103));
         shell.begin_switcher(false, true, Some(SwitcherScope::App));
         let session = shell.alt_tab.as_ref().expect("app strip");
         assert_eq!(session.scope(), SwitcherScope::App);
@@ -16196,9 +29303,11 @@ mod layout_tests {
     #[test]
     fn multitasking_prefs_drive_switcher() {
         let mut shell = Shell::new(View::Desktop);
-        shell.workspaces.add_window(1, "Zeta", "beta", Some(0));
-        shell.workspaces.add_window(2, "Alpha", "alpha", Some(0));
-        shell.workspaces.focus(1);
+        track_window(&mut shell.workspaces, 101, "Zeta", "crabbyfiles", Some(0));
+        track_window(&mut shell.workspaces, 103, "Alpha", "crabbyfiles", Some(0));
+        let _ = shell
+            .workspaces
+            .apply(WindowAction::Focus { id: 101 }, false);
         // Thumbnails off + alphabetical + no wrap, as stored
         // by Settings overrides.
         shell.alt_tab_prefs = AltTabPrefs {
@@ -16210,7 +29319,7 @@ mod layout_tests {
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");
         assert!(!session.prefs().show_thumbnails);
-        assert_eq!(session.tiles()[0].window_id, 2, "alphabetical first");
+        assert_eq!(session.tiles()[0].window_id, 103, "alphabetical first");
         let gate = switcher::thumbnail_availability_for(
             switcher::probe_thumbnail_channel(switcher::ThumbnailProbe {
                 wayland_display: true,
@@ -16271,14 +29380,18 @@ mod layout_tests {
     #[test]
     fn external_edit_resizes_open_strip_live() {
         let mut shell = Shell::new(View::Desktop);
-        shell
+        track_window(&mut shell.workspaces, 101, "Files", "crabbyfiles", Some(0));
+        track_window(&mut shell.workspaces, 102, "Terminal", "terminal", Some(0));
+        track_window(
+            &mut shell.workspaces,
+            103,
+            "Files - Downloads",
+            "crabbyfiles",
+            Some(0),
+        );
+        let _ = shell
             .workspaces
-            .add_window(1, "Files", "crabbyfiles", Some(0));
-        shell
-            .workspaces
-            .add_window(2, "Terminal", "terminal", Some(0));
-        shell.workspaces.add_window(3, "Mail", "mail", Some(0));
-        shell.workspaces.focus(1);
+            .apply(WindowAction::Focus { id: 101 }, false);
         shell.viewport_w = 1280.0;
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");

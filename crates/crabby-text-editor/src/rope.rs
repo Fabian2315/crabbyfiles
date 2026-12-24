@@ -511,6 +511,10 @@ impl Rope {
             self.chunks.splice(first..=last, parts);
         }
         self.bytes -= removed;
+        // A span covering a whole chunk (e.g. seam..end) can
+        // leave it empty; an empty chunk is legal only as the
+        // sole chunk (see `validate`).
+        self.chunks.retain(|c| !c.text.is_empty());
         if self.chunks.is_empty() {
             self.chunks.push(Chunk::new(String::new()));
         }
@@ -1063,5 +1067,284 @@ mod tests {
         let mut joined = Rope::default();
         joined.concat(Rope::from_str("x").unwrap()).unwrap();
         assert_eq!(joined.to_string(), "x");
+    }
+
+    /// SplitMix64: tiny seeded PRNG so the sweep below is
+    /// deterministic with no dependency.
+    struct SweepRng(u64);
+
+    impl SweepRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() % n as u64) as usize
+            }
+        }
+    }
+
+    /// Pieces mixing ASCII, 2/3/4-byte scalars, combining
+    /// marks, ZWJ emoji sequences, CRLF, lone CR and empties.
+    const SWEEP_PIECES: &[&str] = &[
+        "",
+        "a",
+        "\n",
+        "\r\n",
+        "\r",
+        "é",
+        "e\u{301}",
+        "→",
+        "😀",
+        "👩\u{200d}💻",
+        "🇹🇷",
+        "\r\n\r\n",
+        "line one\r\nline two\n",
+        "mixed 漢字 and 🦀\n",
+        "\n\n\n",
+    ];
+
+    /// Model helper: snap a byte offset down to a char boundary
+    /// of `s`, clamped to `s.len()` (the rope's documented rule).
+    fn model_snap(s: &str, off: usize) -> usize {
+        let mut off = off.min(s.len());
+        while off > 0 && !s.is_char_boundary(off) {
+            off -= 1;
+        }
+        off
+    }
+
+    fn model_offset_of_line(s: &str, line: usize) -> Option<usize> {
+        if line == 0 {
+            return Some(0);
+        }
+        s.match_indices('\n').nth(line - 1).map(|(i, _)| i + 1)
+    }
+
+    fn model_line(s: &str, line: usize) -> Option<String> {
+        s.split('\n').nth(line).map(str::to_string)
+    }
+
+    /// Any byte offset, deliberately including mid-scalar and
+    /// past-the-end values so the snap/clamp rules are swept too.
+    fn sweep_offset(rng: &mut SweepRng, len: usize) -> usize {
+        match rng.below(10) {
+            0 => usize::MAX,
+            1 => len + rng.below(8),
+            _ => rng.below(len + 1),
+        }
+    }
+
+    fn sweep_piece(rng: &mut SweepRng) -> String {
+        match rng.below(40) {
+            // Rare large insert: exercises the multi-chunk
+            // splice path (> MAX_CHUNK_BYTES).
+            0 => "ab\r\nçd😀\n".repeat(MAX_CHUNK_BYTES / 6),
+            1 => {
+                let n = 1 + rng.below(6);
+                (0..n)
+                    .map(|_| SWEEP_PIECES[rng.below(SWEEP_PIECES.len())])
+                    .collect()
+            }
+            _ => SWEEP_PIECES[rng.below(SWEEP_PIECES.len())].to_string(),
+        }
+    }
+
+    /// Assert every metric/line query against the String model,
+    /// plus byte <-> (line, column) and byte <-> char round-trips.
+    fn assert_matches_model(rope: &Rope, model: &str, rng: &mut SweepRng, ctx: &str) {
+        assert_eq!(rope.to_string(), model, "{ctx}: text");
+        assert_eq!(rope.len_bytes(), model.len(), "{ctx}: bytes");
+        assert_eq!(rope.is_empty(), model.is_empty(), "{ctx}: empty");
+        assert_eq!(rope.len_chars(), model.chars().count(), "{ctx}: chars");
+        let lines = model.matches('\n').count() + 1;
+        assert_eq!(rope.len_lines(), lines, "{ctx}: lines");
+        assert_eq!(rope.offset_of_line(lines), None, "{ctx}: past last line");
+        assert_eq!(rope.line(lines), None, "{ctx}: past last line text");
+        for _ in 0..6 {
+            let raw = sweep_offset(rng, model.len());
+            let off = model_snap(model, raw);
+            assert_eq!(
+                rope.char_at(raw),
+                model[off..].chars().next(),
+                "{ctx}: char_at({raw})"
+            );
+            let line = model[..off].matches('\n').count();
+            assert_eq!(rope.line_of_offset(raw), line, "{ctx}: line_of({raw})");
+            let start = model_offset_of_line(model, line).unwrap();
+            assert_eq!(rope.offset_of_line(line), Some(start), "{ctx}: line {line}");
+            let col = model[start..off].chars().count();
+            assert_eq!(rope.column_of_offset(raw), col, "{ctx}: col({raw})");
+            // (line, column) -> byte lands back on the snapped offset.
+            let back: usize = start
+                + model[start..]
+                    .chars()
+                    .take(col)
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+            assert_eq!(back, off, "{ctx}: line/col round-trip");
+            // byte -> char index -> byte via the rope's own chars.
+            let char_idx = rope.slice(0, raw).unwrap().chars().count();
+            assert_eq!(char_idx, model[..off].chars().count(), "{ctx}: char idx");
+            let byte_back: usize = rope
+                .to_string()
+                .chars()
+                .take(char_idx)
+                .map(char::len_utf8)
+                .sum();
+            assert_eq!(byte_back, off, "{ctx}: char round-trip");
+            let raw_end = sweep_offset(rng, model.len());
+            let end = model_snap(model, raw_end.max(off));
+            assert_eq!(
+                rope.slice(raw, raw_end).unwrap(),
+                model[off..end.max(off)],
+                "{ctx}: slice({raw},{raw_end})"
+            );
+            // Every line start maps back to its own line.
+            let l = rng.below(lines);
+            let ls = model_offset_of_line(model, l).unwrap();
+            assert_eq!(rope.offset_of_line(l), Some(ls), "{ctx}: offset_of {l}");
+            assert_eq!(
+                rope.line_of_offset(ls),
+                l,
+                "{ctx}: line/offset round-trip {l}"
+            );
+            assert_eq!(rope.line(l), model_line(model, l), "{ctx}: line {l} text");
+        }
+        rope.validate()
+            .unwrap_or_else(|e| panic!("{ctx}: invalid rope: {e}"));
+    }
+
+    fn sweep_seed(seed: u64, ops: usize) {
+        let mut rng = SweepRng(seed);
+        let mut rope = Rope::new();
+        let mut model = String::new();
+        assert_matches_model(&rope, &model, &mut rng, "empty");
+        for step in 0..ops {
+            let ctx = format!("seed {seed:#x} step {step}");
+            let len = model.len();
+            match rng.below(100) {
+                0..=39 => {
+                    let raw = sweep_offset(&mut rng, len);
+                    let piece = sweep_piece(&mut rng);
+                    rope.insert(raw, &piece).unwrap();
+                    model.insert_str(model_snap(&model, raw), &piece);
+                }
+                40..=64 => {
+                    let raw_start = sweep_offset(&mut rng, len);
+                    let raw_end = match rng.below(4) {
+                        // Reversed range: must be a no-op.
+                        0 => rng.below(raw_start.min(len) + 1),
+                        _ => raw_start.saturating_add(rng.below(64)),
+                    };
+                    let start = model_snap(&model, raw_start);
+                    let end = model_snap(&model, raw_end.max(start));
+                    assert_eq!(
+                        rope.delete(raw_start, raw_end),
+                        end - start,
+                        "{ctx}: removed"
+                    );
+                    model.drain(start..end);
+                }
+                65..=89 => {
+                    let raw_start = sweep_offset(&mut rng, len);
+                    let raw_end = raw_start.saturating_add(rng.below(48));
+                    let piece = sweep_piece(&mut rng);
+                    let start = model_snap(&model, raw_start);
+                    let end = model_snap(&model, raw_end.max(start));
+                    rope.replace(raw_start, raw_end, &piece).unwrap();
+                    model.replace_range(start..end, &piece);
+                }
+                90..=94 => {
+                    // Split then re-join: the rope-defining ops.
+                    let raw = sweep_offset(&mut rng, len);
+                    let at = model_snap(&model, raw);
+                    let (left, right) = std::mem::take(&mut rope).split_at(raw);
+                    assert_eq!(left.to_string(), model[..at], "{ctx}: split left");
+                    assert_eq!(right.to_string(), model[at..], "{ctx}: split right");
+                    left.validate().unwrap();
+                    right.validate().unwrap();
+                    rope = left;
+                    rope.concat(right).unwrap();
+                }
+                95..=96 => {
+                    rope.rebalance();
+                }
+                _ => {
+                    // Delete everything: back to the empty doc.
+                    assert_eq!(rope.delete(0, usize::MAX), model.len(), "{ctx}: clear");
+                    model.clear();
+                }
+            }
+            // Keep the doc small enough that full-text checks
+            // every step stay cheap.
+            if model.len() > 48 * 1024 {
+                let cut = model_snap(&model, model.len() / 2);
+                rope.delete(cut, usize::MAX);
+                model.truncate(cut);
+            }
+            assert_matches_model(&rope, &model, &mut rng, &ctx);
+        }
+    }
+
+    #[test]
+    fn rope_sweep_matches_string_model_across_seeds() {
+        // Acceptance (#765): >= 1000 random ops x >= 3 seeds.
+        for seed in [0x765, 0xc0ff_ee00_d00d_f00d, 0xdead_beef_0bad_cafe, 1] {
+            sweep_seed(seed, 1500);
+        }
+    }
+
+    #[test]
+    fn rope_sweep_from_crlf_multibyte_seed_text() {
+        // Same sweep, but starting from a non-empty CRLF and
+        // multi-byte document built by `from_str` (multi-chunk).
+        let seed_text: String = (0..400)
+            .map(|i| format!("r{i} é→😀 👩\u{200d}💻\r\n"))
+            .collect();
+        let mut rng = SweepRng(0x5eed);
+        let mut rope = Rope::from_str(&seed_text).unwrap();
+        assert!(rope.chunk_count() > 1);
+        let mut model = seed_text;
+        assert_matches_model(&rope, &model, &mut rng, "crlf start");
+        for step in 0..1000 {
+            let ctx = format!("crlf step {step}");
+            let raw_start = sweep_offset(&mut rng, model.len());
+            let raw_end = raw_start.saturating_add(rng.below(80));
+            let piece = sweep_piece(&mut rng);
+            let start = model_snap(&model, raw_start);
+            let end = model_snap(&model, raw_end.max(start));
+            rope.replace(raw_start, raw_end, &piece).unwrap();
+            model.replace_range(start..end, &piece);
+            assert_matches_model(&rope, &model, &mut rng, &ctx);
+        }
+    }
+
+    #[test]
+    fn delete_whole_chunk_leaves_no_empty_chunk() {
+        // Regression (#765 sweep): deleting exactly one whole
+        // chunk (seam..end) left an empty chunk among others,
+        // failing `validate`.
+        let text = "x".repeat(MAX_CHUNK_BYTES + 10);
+        let mut rope = Rope::from_str(&text).unwrap();
+        assert_eq!(rope.chunk_count(), 2);
+        let seam = rope.chunks().next().unwrap().len();
+        assert_eq!(rope.delete(seam, usize::MAX), 10);
+        assert_eq!(rope.chunk_count(), 1);
+        rope.validate().unwrap();
+        // Same through the multi-chunk branch: a span from a
+        // seam to the end covering several whole chunks.
+        let mut rope = Rope::from_str(&"y".repeat(3 * MAX_CHUNK_BYTES)).unwrap();
+        assert!(rope.chunk_count() >= 3);
+        let seam = rope.chunks().next().unwrap().len();
+        rope.delete(seam, usize::MAX);
+        assert_eq!(rope.to_string(), "y".repeat(seam));
+        rope.validate().unwrap();
     }
 }

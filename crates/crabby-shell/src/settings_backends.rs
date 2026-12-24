@@ -303,6 +303,12 @@ pub fn execute_plan(
     }
     let mut last_reason = String::new();
     for (via, steps) in &plan.alternatives {
+        // A vacuous alternative ran no backend at all; it can
+        // never count as applied.
+        if steps.is_empty() || steps.iter().any(|step| step.is_empty()) {
+            last_reason = format!("{via} plan has no steps; nothing ran");
+            continue;
+        }
         let mut ok = true;
         for step in steps {
             match runner.run(step) {
@@ -359,34 +365,102 @@ impl AudioState {
 /// `wpctl get-volume @DEFAULT_AUDIO_SINK@` -> "Volume: 0.60" or
 /// "Volume: 0.60 [MUTED]".
 pub fn parse_wpctl_volume(text: &str) -> Option<(u8, bool)> {
-    let muted = text.contains("[MUTED]");
-    let frac: f64 = text
-        .split_whitespace()
-        .find_map(|t| t.parse::<f64>().ok())?;
-    Some((((frac * 100.0).round()).clamp(0.0, 100.0) as u8, muted))
+    // Exact readback shape: `Volume: 0.60` / `Volume: 0.60
+    // [MUTED]` (optional trailing newline). Over-range is
+    // refused, never clamped into a false 100%.
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let (value, muted) = match text.strip_suffix(" [MUTED]") {
+        Some(v) => (v, true),
+        None => (text, false),
+    };
+    let frac = value.strip_prefix("Volume: ")?;
+    let (whole, digits) = frac.split_once('.')?;
+    if !matches!(whole, "0" | "1")
+        || digits.is_empty()
+        || digits.len() > 4
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value: f64 = frac.parse().ok()?;
+    if !(0.0..=1.0).contains(&value) {
+        return None;
+    }
+    Some((((value * 100.0).round()) as u8, muted))
 }
 
-/// `pactl get-sink-volume @DEFAULT_SINK@` first "NN%" and
+/// `pactl get-sink-volume @DEFAULT_SINK@` "NN%" and
 /// `pactl get-sink-mute` "Mute: yes|no".
 pub fn parse_pactl_volume(volume_text: &str, mute_text: &str) -> Option<(u8, bool)> {
-    let pct = volume_text.split_whitespace().find_map(|t| {
-        t.trim_end_matches('%')
-            .parse::<i64>()
-            .ok()
-            .filter(|_| t.ends_with('%'))
-    })?;
-    let muted = mute_text.to_ascii_lowercase().contains("mute: yes");
-    Some((pct.clamp(0, 100) as u8, muted))
+    let muted = match mute_text.strip_suffix('\n').unwrap_or(mute_text) {
+        "Mute: yes" => true,
+        "Mute: no" => false,
+        _ => return None,
+    };
+    if !volume_text.starts_with("Volume: ") {
+        return None;
+    }
+    // Every channel percent must agree and be in range;
+    // an over-range or conflicting channel is not a readout.
+    let mut pct: Option<u8> = None;
+    for token in volume_text.split_whitespace() {
+        if let Some(num) = token.strip_suffix('%') {
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let value: u32 = num.parse().ok()?;
+            if value > 100 {
+                return None;
+            }
+            match pct {
+                None => pct = Some(value as u8),
+                Some(prev) if prev != value as u8 => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((pct?, muted))
 }
 
 /// `amixer sget Master` -> "... [60%] [on]" / "[off]" when muted.
 pub fn parse_amixer_volume(text: &str) -> Option<(u8, bool)> {
-    let pct = text.split('[').find_map(|seg| {
-        let inner = seg.split(']').next()?;
-        inner.strip_suffix('%').and_then(|v| v.parse::<i64>().ok())
-    })?;
-    let muted = text.contains("[off]") && !text.contains("[on]");
-    Some((pct.clamp(0, 100) as u8, muted))
+    // Exactly one percent and exactly one on/off marker:
+    // both markers (or an over-range percent) is ambiguous.
+    let mut pct: Option<u8> = None;
+    let mut state: Option<bool> = None; // muted
+    for seg in text.split('[').skip(1) {
+        let Some(inner) = seg.split(']').next() else {
+            continue;
+        };
+        if let Some(num) = inner.strip_suffix('%') {
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let value: u32 = num.parse().ok()?;
+            if value > 100 {
+                return None;
+            }
+            match pct {
+                None => pct = Some(value as u8),
+                Some(prev) if prev != value as u8 => return None,
+                _ => {}
+            }
+        } else if inner == "on" || inner == "off" {
+            let muted = inner == "off";
+            match state {
+                None => state = Some(muted),
+                Some(prev) if prev != muted => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((pct?, state?))
 }
 
 /// Read live volume/mute from the first backend that answers.
@@ -516,7 +590,17 @@ pub struct Backlight {
 }
 
 fn read_u64(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    // Canonical sysfs decimal only (proof19): signed or
+    // leading-zero spellings are not a reading.
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// First backlight under `root` (production: `/sys/class/backlight`;
@@ -615,11 +699,25 @@ pub fn parse_nmcli_radio(text: &str) -> RadioState {
     if lines.len() >= 2 && lines[0].contains("WIFI") {
         let heads: Vec<&str> = lines[0].split_whitespace().collect();
         let vals: Vec<&str> = lines[1].split_whitespace().collect();
+        let mut seen_wifi = false;
+        let mut seen_wwan = false;
         for (h, v) in heads.iter().zip(vals.iter()) {
-            let on = *v == "enabled";
+            // Only the tool's own vocabulary is definite state;
+            // any other value is unknown, never read as "off".
+            let on = match *v {
+                "enabled" => Some(true),
+                "disabled" => Some(false),
+                _ => None,
+            };
             match *h {
-                "WIFI" => st.wifi = Some(on),
-                "WWAN" => st.wwan = Some(on),
+                "WIFI" if !seen_wifi => {
+                    seen_wifi = true;
+                    st.wifi = on;
+                }
+                "WWAN" if !seen_wwan => {
+                    seen_wwan = true;
+                    st.wwan = on;
+                }
                 _ => {}
             }
         }
@@ -631,38 +729,94 @@ pub fn parse_nmcli_radio(text: &str) -> RadioState {
 }
 
 /// `rfkill list` blocks; reports whether any wlan/bluetooth device
-/// is soft-blocked (first match per type wins).
+/// is soft-blocked (first block per type wins). Only `yes`/`no`
+/// are definite: a garbage soft/hard value is unknown state, and
+/// a hard-blocked wlan never reads as on.
 pub fn parse_rfkill(text: &str) -> RadioState {
-    let mut st = RadioState::default();
+    // Outer None = not seen yet; inner None = seen but garbage.
+    let mut wlan_soft: Option<Option<bool>> = None;
+    let mut wlan_hard: Option<Option<bool>> = None;
+    let mut bt_soft: Option<Option<bool>> = None;
     let mut kind = "";
+    let mut kind_is_first_block = false;
+    let mut seen_kinds: Vec<&str> = Vec::new();
     for line in text.lines() {
         let l = line.trim();
-        if l.contains(": wlan") || l.ends_with("Wireless LAN") {
-            kind = "wlan";
+        let header = if l.contains(": wlan") || l.ends_with("Wireless LAN") {
+            Some("wlan")
         } else if l.contains(": bluetooth") || l.ends_with("Bluetooth") {
-            kind = "bluetooth";
-        } else if let Some(v) = l.strip_prefix("Soft blocked:") {
-            let blocked = v.trim() == "yes";
+            Some("bluetooth")
+        } else {
+            None
+        };
+        if let Some(k) = header {
+            kind = k;
+            kind_is_first_block = !seen_kinds.contains(&k);
+            if kind_is_first_block {
+                seen_kinds.push(k);
+            }
+            continue;
+        }
+        if !kind_is_first_block {
+            continue;
+        }
+        let parse_blocked = |v: &str| match v.trim() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        };
+        if let Some(v) = l.strip_prefix("Soft blocked:") {
             match kind {
-                "wlan" if st.wifi.is_none() => st.wifi = Some(!blocked),
-                "bluetooth" if st.bluetooth_soft_blocked.is_none() => {
-                    st.bluetooth_soft_blocked = Some(blocked)
-                }
+                "wlan" if wlan_soft.is_none() => wlan_soft = Some(parse_blocked(v)),
+                "bluetooth" if bt_soft.is_none() => bt_soft = Some(parse_blocked(v)),
                 _ => {}
+            }
+        } else if let Some(v) = l.strip_prefix("Hard blocked:") {
+            if kind == "wlan" && wlan_hard.is_none() {
+                wlan_hard = Some(parse_blocked(v));
             }
         }
     }
+    let mut st = RadioState::default();
+    st.wifi = match (wlan_soft, wlan_hard) {
+        // Hard-blocked is definitely off whatever soft says.
+        (_, Some(Some(true))) => Some(false),
+        (Some(Some(soft)), Some(Some(false))) => Some(!soft),
+        // Soft known but hard state missing/garbage: the radio
+        // could still be hard-blocked, so "on" is not definite;
+        // soft-blocked alone is definitely off.
+        (Some(Some(true)), _) => Some(false),
+        _ => None,
+    };
+    st.bluetooth_soft_blocked = bt_soft.flatten();
     st
 }
 
 /// `ip -brief addr` -> (interface, state) pairs, loopback excluded.
 pub fn parse_ip_brief(text: &str) -> Vec<(String, String)> {
+    // Loopback aliases (lo0, lo:0) excluded and duplicate
+    // interfaces first-wins (proof24).
+    let is_loopback = |name: &str| {
+        if name == "lo" {
+            return true;
+        }
+        let Some(rest) = name.strip_prefix("lo") else {
+            return false;
+        };
+        let digits = rest.strip_prefix(':').unwrap_or(rest);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut seen: Vec<String> = Vec::new();
     text.lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let name = f.next()?.split('@').next()?.to_string();
             let state = f.next()?.to_string();
-            (name != "lo").then_some((name, state))
+            if is_loopback(&name) || seen.contains(&name) {
+                return None;
+            }
+            seen.push(name.clone());
+            Some((name, state))
         })
         .collect()
 }
@@ -783,6 +937,7 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
     names.sort();
     let mut detail: Option<BatteryDetail> = None;
     let mut ac_online = None;
+    let mut ac_conflict = false;
     for name in names {
         let dir = root.join(&name);
         let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
@@ -790,7 +945,13 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
             "Battery" if detail.is_none() => {
                 let ratio = |full: &str, design: &str| -> Option<u8> {
                     let (f, d) = (read_u64(&dir.join(full))?, read_u64(&dir.join(design))?);
-                    (d > 0).then(|| ((f as u128 * 100) / d as u128).min(100) as u8)
+                    if d == 0 {
+                        return None;
+                    }
+                    // Health past 100% is incoherent, not
+                    // clamped to a perfect battery (proof19).
+                    let pct = (f as u128 * 100) / d as u128;
+                    (pct <= 100).then_some(pct as u8)
                 };
                 detail = Some(BatteryDetail {
                     name: std::fs::read_to_string(dir.join("model_name"))
@@ -798,10 +959,21 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
                         .ok()
                         .filter(|m| !m.is_empty())
                         .unwrap_or_else(|| name.clone()),
-                    pct: read_u64(&dir.join("capacity")).map(|v| v.min(100) as u8),
+                    // Capacity past 100 is unknown, not
+                    // clamped to full (proof19).
+                    pct: read_u64(&dir.join("capacity"))
+                        .filter(|v| *v <= 100)
+                        .map(|v| v as u8),
                     status: std::fs::read_to_string(dir.join("status"))
                         .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| "Unknown".into()),
+                        .ok()
+                        .filter(|s| {
+                            matches!(
+                                s.as_str(),
+                                "Charging" | "Discharging" | "Full" | "Not charging" | "Unknown"
+                            )
+                        })
+                        .unwrap_or_else(|| "Unknown".into()),
                     health_pct: ratio("energy_full", "energy_full_design")
                         .or_else(|| ratio("charge_full", "charge_full_design")),
                     cycle_count: read_u64(&dir.join("cycle_count")).filter(|c| *c > 0),
@@ -809,7 +981,25 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
                 });
             }
             "Mains" => {
-                ac_online = read_u64(&dir.join("online")).map(|v| v != 0).or(ac_online);
+                // Only canonical 0/1, and conflicting Mains
+                // entries are ambiguous (proof19).
+                let value = match read_u64(&dir.join("online")) {
+                    Some(0) => Some(false),
+                    Some(1) => Some(true),
+                    _ => None,
+                };
+                match (ac_online, value) {
+                    (Some(prev), Some(v)) if prev != v => {
+                        ac_online = None;
+                        // Poison: a later entry must not
+                        // resurrect a definite answer.
+                        // (Encoded by clearing and relying on
+                        // the conflict flag below.)
+                        ac_conflict = true;
+                    }
+                    (None, Some(v)) if !ac_conflict => ac_online = Some(v),
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -822,23 +1012,51 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
 
 /// `upower -i /org/freedesktop/UPower/devices/battery_BAT0` text.
 pub fn parse_upower(text: &str) -> Option<BatteryDetail> {
-    let get = |key: &str| -> Option<String> {
-        text.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            (k.trim() == key).then(|| v.trim().to_string())
-        })
+    // Duplicate keys are ambiguous, and percentages are
+    // canonical 0..=100 with a single % (proof19): 250%,
+    // inf% and 55%% must not clamp/cast into a reading.
+    let get = |key: &str| -> Option<Option<String>> {
+        let mut found: Option<String> = None;
+        for l in text.lines() {
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
+            if k.trim() == key {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v.trim().to_string());
+            }
+        }
+        Some(found)
     };
-    let pct = get("percentage")?
-        .trim_end_matches('%')
-        .parse::<f64>()
-        .ok()?;
+    let percent = |raw: &str| -> Option<u8> {
+        let digits = raw.strip_suffix('%')?;
+        let (whole, frac) = match digits.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (digits, None),
+        };
+        if whole.is_empty()
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || (whole.len() > 1 && whole.starts_with('0'))
+            || frac.is_some_and(|f| {
+                f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return None;
+        }
+        let value: f64 = digits.parse().ok()?;
+        (0.0..=100.0).contains(&value).then_some(value as u8)
+    };
+    let pct = percent(&get("percentage")??)?;
     Some(BatteryDetail {
-        name: get("model").unwrap_or_else(|| "Battery".into()),
-        pct: Some(pct.clamp(0.0, 100.0) as u8),
-        status: get("state").unwrap_or_else(|| "Unknown".into()),
-        health_pct: get("capacity")
-            .and_then(|v| v.trim_end_matches('%').parse::<f64>().ok())
-            .map(|v| v.clamp(0.0, 100.0) as u8),
+        name: get("model")?.unwrap_or_else(|| "Battery".into()),
+        pct: Some(pct),
+        status: get("state")?.unwrap_or_else(|| "Unknown".into()),
+        health_pct: match get("capacity")? {
+            Some(v) => Some(percent(&v)?),
+            None => None,
+        },
         cycle_count: None,
         ac_online: None,
     })
@@ -1019,9 +1237,18 @@ pub fn plan_display_mode(
     let (w, h) = mode
         .split_once('x')
         .ok_or_else(|| format!("invalid mode: {mode}"))?;
-    if w.parse::<u32>().map(|v| v == 0).unwrap_or(true)
-        || h.parse::<u32>().map(|v| v == 0).unwrap_or(true)
-    {
+    // Canonical dimensions only (proof19): signed or
+    // leading-zero spellings are not a mode.
+    let dim = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse::<u32>().ok().filter(|n| (1..=16384).contains(n))
+    };
+    if dim(w).is_none() || dim(h).is_none() {
         return Err(format!("invalid mode: {mode}"));
     }
     if let Some(k) = known {
@@ -1031,7 +1258,21 @@ pub fn plan_display_mode(
     }
     let mut steps = vec!["xrandr", "--output", output, "--mode", mode];
     if let Some(r) = rate {
-        if r.parse::<f64>().map(|v| v <= 0.0).unwrap_or(true) {
+        // Canonical plain decimal in a plausible range
+        // (proof19): NaN/inf/scientific/signed spellings
+        // passed the old <= 0 check into the xrandr plan.
+        let (whole, frac) = match r.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (r, None),
+        };
+        let plain = !whole.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && !(whole.len() > 1 && whole.starts_with('0'))
+            && frac.is_none_or(|f| {
+                !f.is_empty() && f.len() <= 3 && f.bytes().all(|b| b.is_ascii_digit())
+            });
+        let value = if plain { r.parse::<f64>().ok() } else { None };
+        if value.is_none_or(|v| !v.is_finite() || !(0.0 < v && v <= 1000.0)) {
             return Err(format!("invalid refresh rate: {r}"));
         }
         steps.push("--rate");
@@ -2101,5 +2342,137 @@ mod host_core_tests {
         assert!(valid_host_path("/home/ros/Documents"));
         assert!(!valid_host_path("relative/path"));
         assert!(!valid_host_path("/tmp/it's"));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_volume_readback_exact_shape() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.60\n"), Some((60, false)));
+        assert_eq!(
+            parse_wpctl_volume("Volume: 1.50"),
+            None,
+            "over-range clamped"
+        );
+        assert_eq!(parse_wpctl_volume("junk 1.0 [MUTED] Volume: 0.10"), None);
+        assert_eq!(parse_wpctl_volume("Volume: 0.60 [MUTED] extra"), None);
+        assert_eq!(parse_wpctl_volume("Volume: nan"), None);
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 1 / 150% / 0 dB", "Mute: no"),
+            None,
+            "pactl over-range clamped"
+        );
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 1 / 60% / 0 dB", "junk Mute: yes"),
+            None
+        );
+        assert_eq!(
+            parse_amixer_volume("Front Left: Playback 1 [150%] [off] [on]"),
+            None
+        );
+        assert_eq!(
+            parse_amixer_volume("Front Left: Playback 1 [60%] [off] [on]"),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_vacuous_plan_must_not_report_applied() {
+        // An alternative with no steps ran no backend at all; it
+        // must not report Applied (the verified-success outcome).
+        let plan = BackendPlan {
+            id: "proof15.vacuous",
+            label: "vacuous".into(),
+            alternatives: vec![("nmcli", Vec::new())],
+            confirmation_required: false,
+        };
+        let outcome = execute_plan(&MockRunner::new(), &plan, true);
+        assert!(
+            !outcome.applied(),
+            "empty-steps alternative reported applied: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn proof15_radio_parsers_garbage_values_not_definite() {
+        // Garbage tool values are unknown state, never a definite
+        // on/off: nmcli "bogus" is neither enabled nor disabled.
+        let st = parse_nmcli_radio(
+            "WIFI-HW  WIFI     WWAN-HW  WWAN\nenabled  bogus    enabled  bogus\n",
+        );
+        assert_eq!(st.wifi, None, "nmcli bogus wifi read as definite: {st:?}");
+        assert_eq!(st.wwan, None, "nmcli bogus wwan read as definite: {st:?}");
+        assert_eq!(st.airplane, None, "airplane derived from garbage: {st:?}");
+        // rfkill "Soft blocked: maybe" is likewise unknown.
+        let st = parse_rfkill(
+            "0: phy0: Wireless LAN\n\tSoft blocked: maybe\n\tHard blocked: no\n\
+             1: hci0: Bluetooth\n\tSoft blocked: maybe\n\tHard blocked: no\n",
+        );
+        assert_eq!(st.wifi, None, "rfkill maybe wifi read as definite: {st:?}");
+        assert_eq!(
+            st.bluetooth_soft_blocked, None,
+            "rfkill maybe bluetooth read as definite: {st:?}"
+        );
+        // Soft-unblocked but hard-blocked must not read as on.
+        let st = parse_rfkill("0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes\n");
+        assert_ne!(st.wifi, Some(true), "hard-blocked wifi read as on: {st:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_upower_forged_percent_is_not_clamped() {
+        // 250% / inf / NaN percentages clamped or cast into
+        // plausible battery readings.
+        for pct in ["250%", "inf%", "-5%", "55%%"] {
+            let text = format!("model: BAT0\nstate: discharging\npercentage: {pct}\n");
+            assert!(
+                parse_upower(&text).map(|b| b.pct) != Some(Some(100)),
+                "forged percentage {pct} clamped to 100"
+            );
+            assert!(
+                parse_upower(&text).is_none() || parse_upower(&text).unwrap().pct.is_none(),
+                "forged percentage {pct} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn proof19_display_mode_nan_or_inf_rate_refused() {
+        // NaN <= 0 is false and inf > 0, so both passed the
+        // refresh-rate check into the xrandr plan.
+        let caps = Capabilities::default();
+        for rate in ["NaN", "inf", "1e9", "+60", "060"] {
+            assert!(
+                plan_display_mode(&caps, "HDMI-1", "1920x1080", Some(rate), None).is_err(),
+                "rate {rate} accepted"
+            );
+        }
+        assert!(plan_display_mode(&caps, "HDMI-1", "1920x1080", Some("59.94"), None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_ip_brief_loopback_aliases_and_dupes() {
+        let ifaces = parse_ip_brief("lo UNKNOWN 127.0.0.1/8\nlo0 UP 127.0.0.1/8\nlo:0 UP 127.0.0.1/8\nwlan0 UP 192.168.1.5/24\nwlan0 DOWN\n");
+        assert_eq!(
+            ifaces,
+            vec![("wlan0".to_string(), "UP".to_string())],
+            "{ifaces:?}"
+        );
     }
 }

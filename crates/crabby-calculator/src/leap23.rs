@@ -55,6 +55,7 @@
 //! the caller's learning rate and epoch budget.
 
 use crate::leap8::SplitMix64;
+use crate::numeric::ScaledFloat;
 
 fn fin(x: f64) -> bool {
     x.is_finite()
@@ -79,11 +80,27 @@ fn ok(x: f64) -> Option<f64> {
 /// Gaussian elimination with partial pivoting. Refuses ragged,
 /// non-finite, empty, or (numerically) singular systems.
 fn solve_linear(a: Vec<Vec<f64>>, b: Vec<f64>) -> Option<Vec<f64>> {
+    if b.iter().any(|v| !v.is_finite()) || a.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let a: Vec<Vec<ScaledFloat>> = a
+        .iter()
+        .map(|row| row.iter().map(|v| ScaledFloat::from_f64(*v)).collect())
+        .collect();
+    let b: Vec<ScaledFloat> = b.iter().map(|v| ScaledFloat::from_f64(*v)).collect();
+    solve_linear_scaled(a, b)
+}
+
+fn solve_linear_scaled(a: Vec<Vec<ScaledFloat>>, b: Vec<ScaledFloat>) -> Option<Vec<f64>> {
     let n = b.len();
     if n == 0 || n > 512 || a.len() != n {
         return None;
     }
-    let mut m: Vec<Vec<f64>> = Vec::with_capacity(n);
+    // ScaledFloat entries: raw susceptances 1/x overflowed
+    // for subnormal reactance in the DC power flow (and
+    // stiffness entries underflowed at tiny scale),
+    // refusing systems whose solution is representable.
+    let mut m: Vec<Vec<ScaledFloat>> = Vec::with_capacity(n);
     for (row, &rhs) in a.iter().zip(b.iter()) {
         if row.len() != n || !rhs.is_finite() || row.iter().any(|v| !v.is_finite()) {
             return None;
@@ -92,30 +109,39 @@ fn solve_linear(a: Vec<Vec<f64>>, b: Vec<f64>) -> Option<Vec<f64>> {
         r.push(rhs);
         m.push(r);
     }
-    let scale = m
-        .iter()
-        .flat_map(|r| r.iter().take(n))
-        .fold(0.0f64, |s, v| s.max(v.abs()));
-    if scale == 0.0 {
+    let scale =
+        m.iter()
+            .flat_map(|r| r.iter().take(n))
+            .copied()
+            .fold(ScaledFloat::zero(), |s, v| {
+                if v.cmp_abs(s) == std::cmp::Ordering::Greater {
+                    v.abs()
+                } else {
+                    s
+                }
+            });
+    if scale.is_zero() {
         return None;
     }
+    let pivot_floor = scale.mul_f64(1e-12);
     for col in 0..n {
         let mut pivot = col;
         for r in col + 1..n {
-            if m[r][col].abs() > m[pivot][col].abs() {
+            if m[r][col].cmp_abs(m[pivot][col]) == std::cmp::Ordering::Greater {
                 pivot = r;
             }
         }
-        if m[pivot][col].abs() <= 1e-12 * scale {
+        if m[pivot][col].cmp_abs(pivot_floor) != std::cmp::Ordering::Greater {
             return None;
         }
         m.swap(col, pivot);
         let d = m[col][col];
         for r in col + 1..n {
-            let f = m[r][col] / d;
-            if f != 0.0 {
+            let f = m[r][col].div(d);
+            if !f.is_zero() {
                 for c in col..=n {
-                    m[r][c] -= f * m[col][c];
+                    let term = f.mul(m[col][c]);
+                    m[r][c] = m[r][c].sub(term);
                 }
             }
         }
@@ -124,9 +150,9 @@ fn solve_linear(a: Vec<Vec<f64>>, b: Vec<f64>) -> Option<Vec<f64>> {
     for i in (0..n).rev() {
         let mut s = m[i][n];
         for j in i + 1..n {
-            s -= m[i][j] * x[j];
+            s = s.sub(m[i][j].mul(ScaledFloat::from_f64(x[j])));
         }
-        x[i] = s / m[i][i];
+        x[i] = s.div(m[i][i]).to_f64()?;
         if !x[i].is_finite() {
             return None;
         }
@@ -199,9 +225,33 @@ impl SectionProps {
             None
         }
     }
+    /// Like `sf_new` but with caller-supplied radii of
+    /// gyration: i_x/i_y themselves can underflow to 0 at
+    /// tiny scale although sqrt(i/area) is representable
+    /// (circle d = 1e-160: radius d/4).
+    fn sf_new_radii(
+        area: f64,
+        cx: f64,
+        cy: f64,
+        i_x: f64,
+        i_y: f64,
+        i_xy: f64,
+        radius_gyration_x: f64,
+        radius_gyration_y: f64,
+    ) -> Option<Self> {
+        let mut s = Self::sf_new(area, cx, cy, i_x, i_y, i_xy)?;
+        if !nonneg(radius_gyration_x) || !nonneg(radius_gyration_y) {
+            return None;
+        }
+        s.radius_gyration_x = radius_gyration_x;
+        s.radius_gyration_y = radius_gyration_y;
+        Some(s)
+    }
     /// Elastic section modulus about x, `i_x / c` (m^3), `c` = distance from centroidal x-axis to the extreme fibre (m, positive).
     pub fn section_modulus_x(&self, c: f64) -> Option<f64> {
-        if sf_pos_bounded(c) {
+        // Public fields: a forged negative second moment must
+        // not dress up as a (negative) section modulus.
+        if sf_pos_bounded(c) && nonneg(self.i_x) {
             ok(self.i_x / c)
         } else {
             None
@@ -209,7 +259,7 @@ impl SectionProps {
     }
     /// Elastic section modulus about y, `i_y / c` (m^3).
     pub fn section_modulus_y(&self, c: f64) -> Option<f64> {
-        if sf_pos_bounded(c) {
+        if sf_pos_bounded(c) && nonneg(self.i_y) {
             ok(self.i_y / c)
         } else {
             None
@@ -221,13 +271,15 @@ pub fn section_rectangle(b: f64, h: f64) -> Option<SectionProps> {
     if !sf_pos_bounded(b) || !sf_pos_bounded(h) {
         return None;
     }
-    SectionProps::sf_new(
+    SectionProps::sf_new_radii(
         b * h,
         0.0,
         0.0,
         b * h.powi(3) / 12.0,
         h * b.powi(3) / 12.0,
         0.0,
+        h / 12.0f64.sqrt(),
+        b / 12.0f64.sqrt(),
     )
 }
 /// Solid circle of diameter `d`, centroid at origin. `i_x = i_y = pi d^4 / 64`, `polar_j = pi d^4 / 32`.
@@ -236,7 +288,7 @@ pub fn section_circle(d: f64) -> Option<SectionProps> {
         return None;
     }
     let i = SF_PI * d.powi(4) / 64.0;
-    SectionProps::sf_new(SF_PI * d * d / 4.0, 0.0, 0.0, i, i, 0.0)
+    SectionProps::sf_new_radii(SF_PI * d * d / 4.0, 0.0, 0.0, i, i, 0.0, d / 4.0, d / 4.0)
 }
 /// Simple polygon section from vertices `(x, y)` in order (either winding; the closing vertex may be repeated or omitted). Area, centroid and
 /// second moments use the shoelace / line-integral formulas, then the parallel-axis theorem shifts moments to the centroid. Degenerate
@@ -252,12 +304,25 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     if pts.len() < 3 || pts.len() > MAX_SECTION_POLYGON_VERTICES {
         return None;
     }
+    // Translate to the first vertex before accumulating:
+    // raw line-integral moments cancel catastrophically
+    // for a small section far from the origin (a unit
+    // square at 1e6 reported i_x = 21.08, not 1/12). The
+    // centroid is shifted back at the end; centroidal
+    // moments are translation-invariant.
+    let (ox, oy) = pts[0];
+    if !sf_bounded(ox, 1.0e7) || !sf_bounded(oy, 1.0e7) {
+        return None;
+    }
     let (mut cross_sum, mut cx_sum, mut cy_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
     let (mut ix_sum, mut iy_sum, mut ixy_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
     for i in 0..pts.len() {
-        let (x1, y1) = pts[i];
-        let (x2, y2) = pts[(i + 1) % pts.len()];
-        if !sf_bounded(x1, 1.0e7) || !sf_bounded(y1, 1.0e7) {
+        let (x1, y1) = (pts[i].0 - ox, pts[i].1 - oy);
+        let (x2, y2) = (
+            pts[(i + 1) % pts.len()].0 - ox,
+            pts[(i + 1) % pts.len()].1 - oy,
+        );
+        if !sf_bounded(pts[i].0, 1.0e7) || !sf_bounded(pts[i].1, 1.0e7) {
             return None;
         }
         let cross = x1 * y2 - x2 * y1;
@@ -274,6 +339,9 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     }
     let cx = cx_sum / (6.0 * signed_area);
     let cy = cy_sum / (6.0 * signed_area);
+    // Centroid in the original frame (moments below use the
+    // translated cx/cy, as the parallel-axis shift requires).
+    let (centroid_x, centroid_y) = (cx + ox, cy + oy);
     // Raw moments carry the winding sign; normalise after the axis shift.
     let sign = signed_area.signum();
     let i_x = sign * (ix_sum / 12.0 - signed_area * cy * cy);
@@ -282,7 +350,7 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     if i_x < 0.0 || i_y < 0.0 {
         return None;
     }
-    SectionProps::sf_new(signed_area.abs(), cx, cy, i_x, i_y, i_xy)
+    SectionProps::sf_new(signed_area.abs(), centroid_x, centroid_y, i_x, i_y, i_xy)
 }
 
 // ---- Structural mechanics: stress state, buckling, torsion, axial ----
@@ -304,8 +372,39 @@ pub fn mohr_circle(sigma_x: f64, sigma_y: f64, tau_xy: f64) -> Option<MohrCircle
         return None;
     }
     let center = 0.5 * (sigma_x + sigma_y);
-    let radius = (0.25 * (sigma_x - sigma_y).powi(2) + tau_xy * tau_xy).sqrt();
-    let (s1, s2) = (center + radius, center - radius);
+    // hypot: squared terms underflowed at 1e-200 stress.
+    let radius = (0.5 * (sigma_x - sigma_y)).hypot(tau_xy);
+    // Smaller-magnitude principal stress via the product
+    // sigma1 * sigma2 = sigma_x sigma_y - tau^2: center +/-
+    // radius cancelled to exactly 0 for (-1e15, 0, 1),
+    // whose sigma1 is 1e-15.
+    let (s1, s2) = if center >= 0.0 {
+        let s1 = center + radius;
+        let s2 = if s1 != 0.0 {
+            ScaledFloat::from_f64(sigma_x)
+                .mul(ScaledFloat::from_f64(sigma_y))
+                .sub(ScaledFloat::from_f64(tau_xy).mul(ScaledFloat::from_f64(tau_xy)))
+                .div(ScaledFloat::from_f64(s1))
+                .to_f64()
+                .unwrap_or(center - radius)
+        } else {
+            center - radius
+        };
+        (s1, s2)
+    } else {
+        let s2 = center - radius;
+        let s1 = if s2 != 0.0 {
+            ScaledFloat::from_f64(sigma_x)
+                .mul(ScaledFloat::from_f64(sigma_y))
+                .sub(ScaledFloat::from_f64(tau_xy).mul(ScaledFloat::from_f64(tau_xy)))
+                .div(ScaledFloat::from_f64(s2))
+                .to_f64()
+                .unwrap_or(center + radius)
+        } else {
+            center + radius
+        };
+        (s1, s2)
+    };
     let tau_abs = radius.max(s1.abs() / 2.0).max(s2.abs() / 2.0);
     let m = MohrCircle {
         center,
@@ -353,12 +452,24 @@ pub fn von_mises_plane(sigma_x: f64, sigma_y: f64, tau_xy: f64) -> Option<f64> {
     if !sf_bounded(sigma_x, 1.0e15) || !sf_bounded(sigma_y, 1.0e15) || !sf_bounded(tau_xy, 1.0e15) {
         return None;
     }
-    ok((sigma_x * sigma_x - sigma_x * sigma_y + sigma_y * sigma_y + 3.0 * tau_xy * tau_xy).sqrt())
+    // Prescale: squares underflowed at 1e-200 stress,
+    // reporting zero equivalent stress.
+    let scale = sigma_x.abs().max(sigma_y.abs()).max(tau_xy.abs());
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let (a, b, t) = (sigma_x / scale, sigma_y / scale, tau_xy / scale);
+    ok(scale * (a * a - a * b + b * b + 3.0 * t * t).sqrt())
 }
 /// Slenderness ratio `K L / r` (dimensionless): effective-length factor `k_factor`, length `length` (m), radius of gyration `r` (m).
 pub fn slenderness_ratio(k_factor: f64, length: f64, r: f64) -> Option<f64> {
     if sf_pos_bounded(k_factor) && sf_pos_bounded(length) && sf_pos_bounded(r) {
-        ok(k_factor * length / r)
+        // ScaledFloat: k*length underflowed before the
+        // division at tiny scale.
+        ScaledFloat::from_f64(k_factor)
+            .mul(ScaledFloat::from_f64(length))
+            .div(ScaledFloat::from_f64(r))
+            .to_f64()
     } else {
         None
     }
@@ -377,8 +488,24 @@ pub fn euler_buckling_load(
     {
         return None;
     }
-    let eff = k_factor * length;
-    ok(SF_PI * SF_PI * e_modulus * i_moment / (eff * eff))
+    // ScaledFloat: pi^2 E I and (K L)^2 both underflowed to
+    // 0 at tiny scale, refusing a representable load (0/0).
+    let eff = ScaledFloat::from_f64(k_factor).mul(ScaledFloat::from_f64(length));
+    ScaledFloat::from_f64(SF_PI * SF_PI)
+        .mul(ScaledFloat::from_f64(e_modulus))
+        .mul(ScaledFloat::from_f64(i_moment))
+        .div(eff.mul(eff))
+        .to_f64()
+}
+/// `lambda / lambda_c` for the Johnson/Euler tangent point
+/// `lambda_c = sqrt(2 pi^2 E / yield)`, in ScaledFloat:
+/// yield^2 underflowed to 0 while slenderness^2 overflowed
+/// to inf (0 * inf refused a representable stress), and
+/// lambda_c itself overflowed for subnormal yield.
+fn johnson_ratio(yield_strength: f64, e_modulus: f64, slenderness: f64) -> ScaledFloat {
+    ScaledFloat::from_f64(slenderness)
+        .mul(ScaledFloat::from_f64(yield_strength).sqrt())
+        .div(ScaledFloat::from_f64(SF_PI).mul(ScaledFloat::from_f64(2.0 * e_modulus).sqrt()))
 }
 /// Johnson parabolic critical stress (Pa) for intermediate columns: `sigma_y - (sigma_y^2 / (4 pi^2 E)) lambda^2`. Refused beyond the
 /// tangent slenderness `sqrt(2 pi^2 E / sigma_y)`, where Euler governs.
@@ -390,13 +517,14 @@ pub fn johnson_parabolic_critical_stress(
     if !sf_pos_bounded(yield_strength) || !sf_pos_bounded(e_modulus) || !nonneg(slenderness) {
         return None;
     }
-    let lambda_c = (2.0 * SF_PI * SF_PI * e_modulus / yield_strength).sqrt();
-    if slenderness > lambda_c {
+    // sigma = yield (1 - r^2/2), r = lambda/lambda_c;
+    // r > 1 is past the tangent point.
+    let r = johnson_ratio(yield_strength, e_modulus, slenderness);
+    if r.cmp_abs(ScaledFloat::from_f64(1.0)) == std::cmp::Ordering::Greater {
         return None;
     }
-    ok(yield_strength
-        - yield_strength * yield_strength * slenderness * slenderness
-            / (4.0 * SF_PI * SF_PI * e_modulus))
+    let r = r.to_f64()?;
+    ok(yield_strength * (1.0 - 0.5 * r * r))
 }
 /// Column critical stress (Pa) selecting Johnson below the tangent slenderness and Euler above it; the two agree at the transition (both equal `sigma_y / 2`).
 pub fn column_critical_stress(
@@ -407,11 +535,21 @@ pub fn column_critical_stress(
     if !sf_pos_bounded(yield_strength) || !sf_pos_bounded(e_modulus) || !nonneg(slenderness) {
         return None;
     }
-    let lambda_c = (2.0 * SF_PI * SF_PI * e_modulus / yield_strength).sqrt();
-    if slenderness <= lambda_c {
+    // Ratio form, as in Johnson: lambda_c overflowed to
+    // inf for subnormal yield, routing every slenderness
+    // to Johnson (which then refused past the tangent
+    // point instead of Euler governing).
+    let r = johnson_ratio(yield_strength, e_modulus, slenderness);
+    if r.cmp_abs(ScaledFloat::from_f64(1.0)) != std::cmp::Ordering::Greater {
         johnson_parabolic_critical_stress(yield_strength, e_modulus, slenderness)
     } else {
-        ok(SF_PI * SF_PI * e_modulus / (slenderness * slenderness))
+        // Euler pi^2 E / lambda^2 in ScaledFloat: lambda^2
+        // overflowed before the division could shrink it.
+        let lambda = ScaledFloat::from_f64(slenderness);
+        ScaledFloat::from_f64(SF_PI * SF_PI)
+            .mul(ScaledFloat::from_f64(e_modulus))
+            .div(lambda.mul(lambda))
+            .to_f64()
     }
 }
 // ---- Structural mechanics: 2D truss finite-element solver ----
@@ -909,8 +1047,11 @@ pub fn open_channel_rectangular_normal_depth(
     })
 }
 fn sf_normal_depth<F: Fn(f64) -> Option<f64>>(target_flow: f64, flow_at: F) -> Option<f64> {
-    // Bracket: double the upper depth until it carries the target flow.
-    let mut lo = 1.0e-12_f64;
+    // Bracket: double the upper depth until it carries the
+    // target flow. lo starts at 0 (zero depth, zero flow):
+    // an absolute 1e-12 floor returned depths carrying
+    // orders of magnitude more than a tiny target flow.
+    let mut lo = 0.0_f64;
     let mut hi = 1.0_f64;
     loop {
         let q_hi = flow_at(hi)?;
@@ -929,7 +1070,7 @@ fn sf_normal_depth<F: Fn(f64) -> Option<f64>>(target_flow: f64, flow_at: F) -> O
         } else {
             hi = mid;
         }
-        if hi - lo <= 1.0e-12 * hi.max(1.0) {
+        if hi - lo <= 1.0e-12 * hi {
             break;
         }
     }
@@ -984,8 +1125,17 @@ pub fn pump_operating_point(
     {
         return None;
     }
-    let q = ((shutoff_head - static_head) / (pump_k + system_k)).sqrt();
-    let head = static_head + system_k * q * q;
+    // Scaled ratio: (shutoff - static)/(pump_k + system_k)
+    // overflowed for system_k ~ 1e-297 although q and head
+    // are ordinary. head = static + diff * system_k/(sum)
+    // avoids q^2 entirely.
+    let diff = ScaledFloat::from_f64(shutoff_head).sub(ScaledFloat::from_f64(static_head));
+    let k_sum = ScaledFloat::from_f64(pump_k).add(ScaledFloat::from_f64(system_k));
+    let q = diff.div(k_sum).sqrt().to_f64().unwrap_or(f64::INFINITY);
+    let head = ScaledFloat::from_f64(static_head)
+        .add(diff.mul(ScaledFloat::from_f64(system_k).div(k_sum)))
+        .to_f64()
+        .unwrap_or(f64::INFINITY);
     if fin(q) && fin(head) {
         Some(PumpOperatingPoint { flow: q, head })
     } else {
@@ -1011,14 +1161,20 @@ pub fn heat_composite_wall_heat_rate(layers: &[WallLayer], area: f64, delta_t: f
     if !sf_wall_layers_valid(layers) || !sf_pos_bounded(area) || !sf_bounded(delta_t, 1.0e7) {
         return None;
     }
-    let r_total: f64 = layers
-        .iter()
-        .map(|l| l.thickness / (l.conductivity * area))
-        .sum();
-    if pos(r_total) {
-        ok(delta_t / r_total)
-    } else {
+    // ScaledFloat: conductivity * area underflowed to 0,
+    // reading the layer resistance as inf and q as 0
+    // instead of a representable subnormal.
+    let mut r_total = ScaledFloat::zero();
+    for l in layers {
+        r_total = r_total.add(
+            ScaledFloat::from_f64(l.thickness)
+                .div(ScaledFloat::from_f64(l.conductivity).mul(ScaledFloat::from_f64(area))),
+        );
+    }
+    if r_total.is_zero() || r_total.is_negative() {
         None
+    } else {
+        ScaledFloat::from_f64(delta_t).div(r_total).to_f64()
     }
 }
 /// Heat rate (W) through a cylindrical shell (pipe wall / insulation): `2 pi k L delta_t / ln(r_outer/r_inner)`, signed with `delta_t` (K).
@@ -1071,10 +1227,22 @@ pub fn heat_radiation_exchange_gray_plates(
     {
         return None;
     }
-    ok(
-        HEAT_STEFAN_BOLTZMANN_W_M2_K4 * area * (t1_k.powi(4) - t2_k.powi(4))
-            / (1.0 / emissivity1 + 1.0 / emissivity2 - 1.0),
-    )
+    // Factored T1^4 - T2^4: the direct difference cancelled
+    // for near-equal plate temperatures. Denominator as
+    // (e1 + e2 - e1 e2)/(e1 e2) in scaled arithmetic:
+    // 1/e overflowed for subnormal emissivities although
+    // sigma A T^4 e/2 is representable.
+    let e1 = ScaledFloat::from_f64(emissivity1);
+    let e2 = ScaledFloat::from_f64(emissivity2);
+    let denom = e1.add(e2).sub(e1.mul(e2)).div(e1.mul(e2));
+    ScaledFloat::from_f64(HEAT_STEFAN_BOLTZMANN_W_M2_K4)
+        .mul(ScaledFloat::from_f64(area))
+        .mul(ScaledFloat::from_f64(t1_k - t2_k))
+        .mul(ScaledFloat::from_f64(t1_k + t2_k))
+        .mul(ScaledFloat::from_f64(t1_k * t1_k + t2_k * t2_k))
+        .div(denom)
+        .to_f64()
+        .and_then(ok)
 }
 /// Straight-fin efficiency with adiabatic tip, `tanh(m L) / (m L)` (dimensionless, in `(0, 1]`).
 pub fn heat_fin_efficiency(
@@ -1084,14 +1252,38 @@ pub fn heat_fin_efficiency(
     cross_area: f64,
     length: f64,
 ) -> Option<f64> {
-    if !sf_pos_bounded(length) {
+    if !sf_pos_bounded(length)
+        || !sf_pos_bounded(h)
+        || !sf_pos_bounded(k)
+        || !sf_pos_bounded(perimeter)
+        || !sf_pos_bounded(cross_area)
+    {
         return None;
     }
-    let ml = heat_fin_parameter_m(h, k, perimeter, cross_area)? * length;
-    if pos(ml) {
-        ok(ml.tanh() / ml)
-    } else {
-        None
+    // Scaled m*L: m itself can overflow/underflow f64 while
+    // tanh(mL)/(mL) is representable (1 at tiny mL, ~1/(mL)
+    // at huge mL).
+    let m = ScaledFloat::from_f64(h)
+        .mul(ScaledFloat::from_f64(perimeter))
+        .div(ScaledFloat::from_f64(k).mul(ScaledFloat::from_f64(cross_area)))
+        .sqrt();
+    let ml = m.mul(ScaledFloat::from_f64(length));
+    // Branch on the scaled magnitude, not to_f64: tiny mL
+    // (1e-640) underflows to_f64() to 0 and fell into the
+    // huge-mL 1/(mL) fallback, refusing an efficiency of 1.
+    if ml.cmp_abs(ScaledFloat::from_f64(1e-8)) == std::cmp::Ordering::Less {
+        // tanh(v)/v = 1 - v^2/3 + ...; v^2 < 1e-16 here.
+        return Some(1.0);
+    }
+    match ml.to_f64() {
+        // mL > 0 mathematically (all inputs positive), so
+        // an f64 0 is underflow below the smallest
+        // subnormal, where tanh(mL) / (mL) is 1 to f64
+        // precision — not the 1 / (mL) huge-mL route, which
+        // refused.
+        Some(0.0) => Some(1.0),
+        Some(v) if pos(v) && v <= 20.0 => ok(v.tanh() / v),
+        _ => ScaledFloat::from_f64(1.0).div(ml).to_f64(),
     }
 }
 /// Heat-exchanger result from the epsilon-NTU method.
@@ -1109,15 +1301,17 @@ pub fn hx_effectiveness_from_ntu(ntu: f64, cr: f64, counterflow: bool) -> Option
     if !nonneg(ntu) || ntu > 1.0e9 || !nonneg(cr) || cr > 1.0 {
         return None;
     }
+    // expm1 forms: 1 - exp(-tiny NTU) cancelled to 0.
+    // Counterflow denominator 1 - cr*e = (1 - cr) + cr*(1 - e).
     let eps = if counterflow {
         if (1.0 - cr).abs() <= 1.0e-12 {
             ntu / (1.0 + ntu)
         } else {
-            let e = (-ntu * (1.0 - cr)).exp();
-            (1.0 - e) / (1.0 - cr * e)
+            let one_minus_e = -(-ntu * (1.0 - cr)).exp_m1();
+            one_minus_e / ((1.0 - cr) + cr * one_minus_e)
         }
     } else {
-        (1.0 - (-ntu * (1.0 + cr)).exp()) / (1.0 + cr)
+        -(-ntu * (1.0 + cr)).exp_m1() / (1.0 + cr)
     };
     if fin(eps) && (0.0..=1.0).contains(&eps) {
         ok(eps)
@@ -1179,7 +1373,16 @@ pub fn heat_thermal_resistance_cylindrical(
     {
         return None;
     }
-    ok((r_outer / r_inner).ln() / (2.0 * SF_PI * conductivity * length))
+    // ln(r_outer) - ln(r_inner): the ratio itself overflows
+    // for radii at opposite ends of the accepted domain;
+    // ln_1p keeps precision when the radii are close.
+    let ratio_minus_one = (r_outer - r_inner) / r_inner;
+    let log_ratio = if ratio_minus_one < 0.5 {
+        ratio_minus_one.ln_1p()
+    } else {
+        r_outer.ln() - r_inner.ln()
+    };
+    ok(log_ratio / (2.0 * SF_PI * conductivity * length))
 }
 
 /// Fin parameter `m = sqrt(h P / (k A_c))` (1/m) for a straight fin of uniform cross-section: perimeter `perimeter` (m), cross-sectional
@@ -1190,7 +1393,13 @@ pub fn heat_fin_parameter_m(h: f64, k: f64, perimeter: f64, cross_area: f64) -> 
         && sf_pos_bounded(perimeter)
         && sf_pos_bounded(cross_area)
     {
-        ok((h * perimeter / (k * cross_area)).sqrt())
+        // ScaledFloat: h*P and k*A each underflowed to 0 at
+        // opposite ends of the accepted domain.
+        ScaledFloat::from_f64(h)
+            .mul(ScaledFloat::from_f64(perimeter))
+            .div(ScaledFloat::from_f64(k).mul(ScaledFloat::from_f64(cross_area)))
+            .sqrt()
+            .to_f64()
     } else {
         None
     }
@@ -1571,7 +1780,9 @@ pub fn cycle_carnot_efficiency(t_hot_k: f64, t_cold_k: f64) -> Option<f64> {
     if !partb_temp_k(t_hot_k) || !partb_temp_k(t_cold_k) || t_cold_k >= t_hot_k {
         return None;
     }
-    ok(1.0 - t_cold_k / t_hot_k)
+    // (Th - Tc)/Th: 1 - Tc/Th cancelled for near-equal
+    // temperatures.
+    ok((t_hot_k - t_cold_k) / t_hot_k)
 }
 /// Carnot coefficient of performance of a refrigerator between `t_cold_k` (refrigerated space) and `t_hot_k` (heat sink): `COP_R =
 /// T_cold/(T_hot - T_cold)`.
@@ -1590,7 +1801,9 @@ pub fn cycle_otto_efficiency(compression_ratio: f64, gamma: f64) -> Option<f64> 
     {
         return None;
     }
-    ok(1.0 - compression_ratio.powf(1.0 - gamma))
+    // -expm1((1-gamma) ln r): 1 - r^(1-gamma) cancelled
+    // for r barely above 1.
+    ok(-((1.0 - gamma) * (compression_ratio - 1.0).ln_1p()).exp_m1())
 }
 /// Full air-standard Otto-cycle state points, per kg of working fluid.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1669,12 +1882,28 @@ pub fn cycle_diesel_efficiency(
     {
         return None;
     }
-    if (cutoff_ratio - 1.0).abs() < 1.0e-12 {
+    if cutoff_ratio == 1.0 {
         return cycle_otto_efficiency(compression_ratio, gamma);
     }
-    let eta = 1.0
-        - compression_ratio.powf(1.0 - gamma) * (cutoff_ratio.powf(gamma) - 1.0)
-            / (gamma * (cutoff_ratio - 1.0));
+    // ln factor where factor = (rc^gamma - 1)/(gamma (rc - 1)).
+    // An absolute rc - 1 < 1e-12 Otto shortcut returned twice
+    // the true efficiency when r - 1 was equally small (the
+    // correction is O(rc - 1) absolutely but O(1) relative
+    // to eta). Series in w = rc - 1 for small w:
+    // ln factor = ln(expm1(u)/u) + ln(ln_1p(w)/w), u = gamma
+    // ln_1p(w), with ln(expm1(u)/u) = u/2 - u^2/24 + u^4/2880
+    // and ln(ln_1p(w)/w) = -w/2 + 5w^2/24 - w^3/8 + ...;
+    // direct log form otherwise.
+    let w = cutoff_ratio - 1.0;
+    let ln_factor = if w < 1e-4 {
+        let l = w.ln_1p();
+        let u = gamma * l;
+        (u / 2.0 - u * u / 24.0 + u.powi(4) / 2880.0)
+            + (-w / 2.0 + 5.0 * w * w / 24.0 - w * w * w / 8.0)
+    } else {
+        (gamma * w.ln_1p()).exp_m1().ln() - (gamma * w).ln()
+    };
+    let eta = -(((1.0 - gamma) * (compression_ratio - 1.0).ln_1p()) + ln_factor).exp_m1();
     if fin(eta) && (0.0..1.0).contains(&eta) {
         Some(eta)
     } else {
@@ -1872,7 +2101,10 @@ pub fn nozzle_critical_pressure_ratio(gamma: f64) -> Option<f64> {
     if !partb_gamma_ok(gamma) {
         return None;
     }
-    ok((2.0 / (gamma + 1.0)).powf(gamma / (gamma - 1.0)))
+    // exp(-gamma/(gamma-1) * ln_1p((gamma-1)/2)): the base
+    // 2/(gamma+1) rounds to exactly 1 for gamma = 1 + 2^-52,
+    // returning 1 instead of ~e^-1/2.
+    ok((-gamma / (gamma - 1.0) * ((gamma - 1.0) / 2.0).ln_1p()).exp())
 }
 /// Choked (maximum) mass flux, kg/(s*m^2) of throat area, for stagnation pressure `p0_pa`, stagnation temperature `t0_k` and specific
 /// gas constant `r_j_per_kg_k`: `G = p0/sqrt(T0) * sqrt(gamma/R) * (1 + (gamma-1)/2)^(-(gamma+1)/(2(gamma-1)))`.
@@ -1890,10 +2122,10 @@ pub fn nozzle_choked_mass_flux_kg_per_s_m2(
     {
         return None;
     }
-    let exponent = -(gamma + 1.0) / (2.0 * (gamma - 1.0));
+    // Log form for the same gamma -> 1 base rounding.
     ok(p0_pa / t0_k.sqrt()
         * (gamma / r_j_per_kg_k).sqrt()
-        * (1.0 + 0.5 * (gamma - 1.0)).powf(exponent))
+        * (-(gamma + 1.0) / (2.0 * (gamma - 1.0)) * (0.5 * (gamma - 1.0)).ln_1p()).exp())
 }
 /// Ratios across a normal shock wave (state 2 downstream / state 1 upstream).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1915,10 +2147,29 @@ pub fn gas_normal_shock(mach1: f64, gamma: f64) -> Option<NormalShock> {
     let rho_ratio = (gamma + 1.0) * m2_sq / ((gamma - 1.0) * m2_sq + 2.0);
     let t_ratio = p_ratio / rho_ratio;
     let mach2 = (((gamma - 1.0) * m2_sq + 2.0) / (2.0 * gamma * m2_sq - (gamma - 1.0))).sqrt();
-    // Rayleigh pitot formula for p02/p01.
-    let p0_ratio = (((gamma + 1.0) * m2_sq) / ((gamma - 1.0) * m2_sq + 2.0))
-        .powf(gamma / (gamma - 1.0))
-        * ((gamma + 1.0) / (2.0 * gamma * m2_sq - (gamma - 1.0))).powf(1.0 / (gamma - 1.0));
+    // Rayleigh pitot formula for p02/p01 in log form: at
+    // gamma = 1.001 the two factors overflow/underflow to
+    // inf * 0 and refused the whole shock. ln p0 =
+    // [gamma ln A + ln B] / (gamma - 1) with ln A / ln B by
+    // ln_1p; series in eps = gamma - 1 below 1e-4, where
+    // the numerator cancels (it vanishes at eps = 0).
+    let eps = gamma - 1.0;
+    let ln_p0 = if eps < 1e-4 {
+        let m2 = m2_sq;
+        let c = 1.0 - 1.0 / (2.0 * m2);
+        let a1 = (1.0 - m2) / 2.0;
+        let b1 = -0.5 + 1.0 / (2.0 * m2);
+        let a2 = (m2 * m2 - 1.0) / 8.0;
+        let b2 = -1.0 / 8.0 + c * c / 2.0;
+        let a3 = (1.0 - m2 * m2 * m2) / 24.0;
+        let b3 = 1.0 / 24.0 - c * c * c / 3.0;
+        m2.ln() + (a1 + b1) + eps * (a2 + b2 + a1) + eps * eps * (a3 + b3 + a2)
+    } else {
+        let ln_a = ((2.0 * m2_sq - 2.0) / (eps * m2_sq + 2.0)).ln_1p();
+        let ln_b = -(2.0 * gamma * (m2_sq - 1.0) / (gamma + 1.0)).ln_1p();
+        (gamma * ln_a + ln_b) / eps
+    };
+    let p0_ratio = ln_p0.exp();
     if [p_ratio, t_ratio, rho_ratio, mach2, p0_ratio]
         .iter()
         .any(|x| !fin(*x) || *x <= 0.0)
@@ -2042,9 +2293,18 @@ pub fn psychro_mix_streams(
     }
     let h1 = psychro_enthalpy_kj_per_kg_da(t1_c, w1)?;
     let h2 = psychro_enthalpy_kj_per_kg_da(t2_c, w2)?;
-    let m = m1_kg_da_per_s + m2_kg_da_per_s;
-    let w = (m1_kg_da_per_s * w1 + m2_kg_da_per_s * w2) / m;
-    let h = (m1_kg_da_per_s * h1 + m2_kg_da_per_s * h2) / m;
+    // Flow weights formed as ratios first: m_i * h_i
+    // quantised to subnormal steps for subnormal flows,
+    // shifting the mixed state.
+    let (weight1, weight2) = if m1_kg_da_per_s >= m2_kg_da_per_s {
+        let r = m2_kg_da_per_s / m1_kg_da_per_s;
+        (1.0 / (1.0 + r), r / (1.0 + r))
+    } else {
+        let r = m1_kg_da_per_s / m2_kg_da_per_s;
+        (r / (1.0 + r), 1.0 / (1.0 + r))
+    };
+    let w = weight1 * w1 + weight2 * w2;
+    let h = weight1 * h1 + weight2 * h2;
     Some(PsychroState {
         t_c: psychro_temperature_from_enthalpy_c(h, w)?,
         humidity_ratio: w,
@@ -2100,11 +2360,29 @@ fn elec_c_mul(a: ElecPhasor, b: ElecPhasor) -> ElecPhasor {
 }
 /// Complex division `a/b`; `None` if `b` is (near-)zero or inputs non-finite.
 fn elec_c_div(a: ElecPhasor, b: ElecPhasor) -> Option<ElecPhasor> {
-    let den = b.0 * b.0 + b.1 * b.1;
-    if !fin(a.0) || !fin(a.1) || !fin(den) || den <= 1.0e-300 {
+    // Scale both phasors by their largest component first:
+    // the raw denominator squared underflowed at 1e-200
+    // (refusing Zin = ZL at zero length) and overflowed
+    // at 1e200; an absolute threshold cannot serve both.
+    if !fin(a.0) || !fin(a.1) || !fin(b.0) || !fin(b.1) {
         return None;
     }
-    let q = ((a.0 * b.0 + a.1 * b.1) / den, (a.1 * b.0 - a.0 * b.1) / den);
+    let mb = b.0.abs().max(b.1.abs());
+    if mb == 0.0 {
+        return None;
+    }
+    let ma = a.0.abs().max(a.1.abs());
+    if ma == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let (as0, as1) = (a.0 / ma, a.1 / ma);
+    let (bs0, bs1) = (b.0 / mb, b.1 / mb);
+    let den = bs0 * bs0 + bs1 * bs1;
+    let scale = ma / mb;
+    let q = (
+        scale * ((as0 * bs0 + as1 * bs1) / den),
+        scale * ((as1 * bs0 - as0 * bs1) / den),
+    );
     if fin(q.0) && fin(q.1) {
         Some(q)
     } else {
@@ -2289,28 +2567,30 @@ pub fn elec_dc_power_flow(
         }
     };
     let m = n_buses - 1;
-    let mut b_mat = vec![vec![0.0_f64; m]; m];
+    // Scaled susceptances: 1/x overflowed to inf for
+    // subnormal reactance although the angles are tiny.
+    let mut b_mat = vec![vec![ScaledFloat::zero(); m]; m];
     for &(from, to, x) in branches {
         if from >= n_buses || to >= n_buses || from == to || !pos(x) || x > 1.0e9 {
             return None;
         }
-        let susceptance = 1.0 / x;
+        let susceptance = ScaledFloat::from_f64(1.0).div(ScaledFloat::from_f64(x));
         if let Some(i) = idx(from) {
-            b_mat[i][i] += susceptance;
+            b_mat[i][i] = b_mat[i][i].add(susceptance);
         }
         if let Some(j) = idx(to) {
-            b_mat[j][j] += susceptance;
+            b_mat[j][j] = b_mat[j][j].add(susceptance);
         }
         if let (Some(i), Some(j)) = (idx(from), idx(to)) {
-            b_mat[i][j] -= susceptance;
-            b_mat[j][i] -= susceptance;
+            b_mat[i][j] = b_mat[i][j].sub(susceptance);
+            b_mat[j][i] = b_mat[j][i].sub(susceptance);
         }
     }
-    let p_reduced: Vec<f64> = (0..n_buses)
+    let p_reduced: Vec<ScaledFloat> = (0..n_buses)
         .filter(|&bus| bus != slack)
-        .map(|bus| injections_pu[bus])
+        .map(|bus| ScaledFloat::from_f64(injections_pu[bus]))
         .collect();
-    let theta_reduced = solve_linear(b_mat, p_reduced)?;
+    let theta_reduced = solve_linear_scaled(b_mat, p_reduced)?;
     let mut angles = vec![0.0_f64; n_buses];
     for bus in 0..n_buses {
         if let Some(i) = idx(bus) {
@@ -2322,7 +2602,12 @@ pub fn elec_dc_power_flow(
     }
     let mut flows = Vec::with_capacity(branches.len());
     for &(from, to, x) in branches {
-        flows.push(ok((angles[from] - angles[to]) / x)?);
+        flows.push(
+            ScaledFloat::from_f64(angles[from])
+                .sub(ScaledFloat::from_f64(angles[to]))
+                .div(ScaledFloat::from_f64(x))
+                .to_f64()?,
+        );
     }
     Some(DcPowerFlow {
         angles_rad: angles,
@@ -2359,8 +2644,12 @@ pub fn rf_free_space_path_loss_db(distance_m: f64, freq_hz: f64) -> Option<f64> 
     if !pos(distance_m) || distance_m > 1.0e15 || !pos(freq_hz) || freq_hz > RF_MAX_FREQUENCY_HZ {
         return None;
     }
+    // Log-sum: distance * freq overflowed to inf at the
+    // caps although the loss is only ~452 dB.
     ok(20.0
-        * (4.0 * std::f64::consts::PI * distance_m * freq_hz / RF_SPEED_OF_LIGHT_M_PER_S).log10())
+        * ((4.0 * std::f64::consts::PI / RF_SPEED_OF_LIGHT_M_PER_S).log10()
+            + distance_m.log10()
+            + freq_hz.log10()))
 }
 /// Friis received power, W: `Pr = Pt Gt Gr (lambda/(4 pi d))^2`, with linear antenna gains `gt_linear`, `gr_linear` (> 0) and distance
 /// in metres.
@@ -2382,9 +2671,26 @@ pub fn rf_friis_received_power_w(
     {
         return None;
     }
+    if !pos(freq_hz) || freq_hz > RF_MAX_FREQUENCY_HZ {
+        return None;
+    }
+    if pt_w == 0.0 {
+        // Zero transmit power is zero received power even
+        // when lambda/(4 pi d) overflows.
+        return Some(0.0);
+    }
     let lambda = rf_wavelength_m(freq_hz)?;
-    let ratio = lambda / (4.0 * std::f64::consts::PI * distance_m);
-    ok(pt_w * gt_linear * gr_linear * ratio * ratio)
+    // ScaledFloat product: the raw chain over/underflowed
+    // at opposite ends of the accepted domain.
+    let ratio = ScaledFloat::from_f64(lambda).div(
+        ScaledFloat::from_f64(4.0 * std::f64::consts::PI).mul(ScaledFloat::from_f64(distance_m)),
+    );
+    ScaledFloat::from_f64(pt_w)
+        .mul(ScaledFloat::from_f64(gt_linear))
+        .mul(ScaledFloat::from_f64(gr_linear))
+        .mul(ratio)
+        .mul(ratio)
+        .to_f64()
 }
 /// VSWR from reflection-coefficient magnitude `|Gamma| in [0, 1)`: `(1+|Gamma|)/(1-|Gamma|)`. (|Gamma| = 1/3 gives VSWR = 2.)
 pub fn rf_vswr_from_gamma(gamma_mag: f64) -> Option<f64> {
@@ -2426,24 +2732,31 @@ pub fn rf_noise_figure_cascade_db(stages: &[(f64, f64)]) -> Option<f64> {
     if stages.is_empty() || stages.len() > 64 {
         return None;
     }
-    let mut f_total = 0.0_f64;
-    let mut gain_before = 1.0_f64;
+    // Log-domain Friis sum: cumulative linear gain over- or
+    // underflowed after a few +-1000 dB stages, refusing
+    // even a noiseless cascade, and (F - 1) cancelled for
+    // tiny noise figures amplified by a lossy first stage.
+    // Terms are log10 of F1 and of (Fi - 1)/G_before.
+    let mut log_terms: Vec<f64> = Vec::with_capacity(stages.len());
+    let mut gain_log10_before = 0.0f64;
     for (i, &(nf_db, gain_db)) in stages.iter().enumerate() {
         if !nonneg(nf_db) || nf_db > 1000.0 || !partb_bounded(gain_db, 1000.0) {
             return None;
         }
-        let f = rf_db_to_power_ratio(nf_db)?;
         if i == 0 {
-            f_total = f;
-        } else {
-            f_total += (f - 1.0) / gain_before;
+            log_terms.push(nf_db / 10.0);
+        } else if nf_db > 0.0 {
+            let f_minus_one = (std::f64::consts::LN_10 * nf_db / 10.0).exp_m1();
+            log_terms.push(f_minus_one.log10() - gain_log10_before);
         }
-        gain_before *= rf_db_to_power_ratio(gain_db)?;
-        if !fin(f_total) || !fin(gain_before) || gain_before <= 0.0 {
-            return None;
-        }
+        gain_log10_before += gain_db / 10.0;
     }
-    rf_power_ratio_to_db(f_total)
+    let m = log_terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !fin(m) {
+        return None;
+    }
+    let s: f64 = log_terms.iter().map(|t| 10.0f64.powf(t - m)).sum();
+    ok(10.0 * (m + s.log10()))
 }
 #[cfg(test)]
 mod tests_part_b {
@@ -2659,8 +2972,11 @@ fn ml23_normalize_log(scores: &[f64]) -> Option<Vec<f64>> {
     if !pos(s) {
         return None;
     }
-    let lse = m + s.ln();
-    let out: Vec<f64> = scores.iter().map(|v| v - lse).collect();
+    // (v - m) - ln s, not v - (m + ln s): at m ~ -5e307
+    // the sum rounded back to m and every probability
+    // read exp(0) = 1.
+    let log_s = s.ln();
+    let out: Vec<f64> = scores.iter().map(|v| (v - m) - log_s).collect();
     if out.iter().any(|v| !fin(*v)) {
         None
     } else {
@@ -2694,12 +3010,13 @@ fn ml23_uniform(rng: &mut SplitMix64) -> f64 {
 }
 /// Euclidean distance; `None` if the squared sum overflows to non-finite.
 fn ml23_distance(a: &[f64], b: &[f64]) -> Option<f64> {
-    let mut s = 0.0;
+    // hypot accumulation: d*d overflows at |d| ~ 1e200
+    // though the distance itself is representable.
+    let mut dist = 0.0f64;
     for i in 0..a.len() {
-        let d = a[i] - b[i];
-        s += d * d;
+        dist = dist.hypot(a[i] - b[i]);
     }
-    ok(s.sqrt())
+    ok(dist)
 }
 /// Feature standardiser: per-column mean / population standard deviation.
 /// Zero-variance columns get scale 1 (so they map to 0 after centring).
@@ -3116,18 +3433,29 @@ fn ml23_linkage_distance(
             } else {
                 0.0
             };
+            // Average linkage summed in scaled arithmetic:
+            // 16384 pairwise distances of 1e308 overflowed
+            // the f64 accumulator before the division,
+            // refusing a representable mean height.
+            let mut acc_scaled = ScaledFloat::zero();
             for &i in a {
                 for &j in b {
                     let dist = ml23_distance(&points[i], &points[j])?;
                     acc = match linkage {
                         Linkage23::Single => acc.min(dist),
                         Linkage23::Complete => acc.max(dist),
-                        _ => acc + dist, // Average: summed, divided below
+                        _ => acc,
                     };
+                    if linkage == Linkage23::Average {
+                        acc_scaled = acc_scaled.add(ScaledFloat::from_f64(dist));
+                    }
                 }
             }
             if linkage == Linkage23::Average {
-                acc /= (a.len() * b.len()) as f64;
+                return acc_scaled
+                    .div_f64((a.len() * b.len()) as f64)
+                    .to_f64()
+                    .and_then(ok);
             }
             ok(acc)
         }
@@ -3784,14 +4112,20 @@ fn interp23_check_scattered(
     }
     Some((n, d))
 }
-/// Cubic Hermite spline core shared by PCHIP and Akima. Evaluation outside
-/// the node range is refused (`None`), never extrapolated or clamped.
+/// Cubic Hermite spline core for PCHIP. Evaluation outside
+/// the node range is refused (`None`), never extrapolated
+/// or clamped. Nodes are original and slopes are
+/// `ScaledFloat` (proof21): power-of-two node scaling
+/// flushed the middle node of [0, 1e-300, 1e300] onto 0,
+/// and a slope like 1/5e-324 is itself past f64 range
+/// although h*slope in the interpolant is ordinary.
 #[derive(Clone, Debug, PartialEq)]
 struct Hermite23 {
     xs: Vec<f64>,
     ys: Vec<f64>,
-    slopes: Vec<f64>,
+    slopes: Vec<ScaledFloat>,
 }
+
 impl Hermite23 {
     fn segment(&self, x: f64) -> Option<usize> {
         if !fin(x) || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
@@ -3805,43 +4139,74 @@ impl Hermite23 {
             Err(i) => Some(i - 1),
         }
     }
+
+    /// `(t, h)` for segment `i` at `x`: `t` in [0, 1] as f64
+    /// (a ratio, always representable), `h` scaled.
+    fn t_h(&self, i: usize, x: f64) -> (f64, ScaledFloat) {
+        let sf = ScaledFloat::from_f64;
+        let h = sf(self.xs[i + 1]).sub(sf(self.xs[i]));
+        let t = sf(x).sub(sf(self.xs[i])).div(h).to_f64().unwrap_or(0.0);
+        (t, h)
+    }
+
     fn eval(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
-        let h = self.xs[i + 1] - self.xs[i];
-        let t = (x - self.xs[i]) / h;
+        let (t, h) = self.t_h(i, x);
         let (t2, t3) = (t * t, t * t * t);
-        ok((2.0 * t3 - 3.0 * t2 + 1.0) * self.ys[i]
-            + (t3 - 2.0 * t2 + t) * h * self.slopes[i]
-            + (-2.0 * t3 + 3.0 * t2) * self.ys[i + 1]
-            + (t3 - t2) * h * self.slopes[i + 1])
+        let sf = ScaledFloat::from_f64;
+        sf(2.0 * t3 - 3.0 * t2 + 1.0)
+            .mul_f64(self.ys[i])
+            .add(h.mul(self.slopes[i]).mul_f64(t3 - 2.0 * t2 + t))
+            .add(sf(-2.0 * t3 + 3.0 * t2).mul_f64(self.ys[i + 1]))
+            .add(h.mul(self.slopes[i + 1]).mul_f64(t3 - t2))
+            .to_f64()
     }
+
     fn derivative(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
-        let h = self.xs[i + 1] - self.xs[i];
-        let t = (x - self.xs[i]) / h;
-        ok(((6.0 * t * t - 6.0 * t) * self.ys[i]
-            + (3.0 * t * t - 4.0 * t + 1.0) * h * self.slopes[i]
-            + (-6.0 * t * t + 6.0 * t) * self.ys[i + 1]
-            + (3.0 * t * t - 2.0 * t) * h * self.slopes[i + 1])
-            / h)
+        let (t, h) = self.t_h(i, x);
+        let sf = ScaledFloat::from_f64;
+        sf(6.0 * t * t - 6.0 * t)
+            .mul_f64(self.ys[i])
+            .div(h)
+            .add(self.slopes[i].mul_f64(3.0 * t * t - 4.0 * t + 1.0))
+            .add(sf(-6.0 * t * t + 6.0 * t).mul_f64(self.ys[i + 1]).div(h))
+            .add(self.slopes[i + 1].mul_f64(3.0 * t * t - 2.0 * t))
+            .to_f64()
     }
+
     /// Antiderivative from `xs[0]` to `x` (exact for the cubic pieces).
     fn integral_to(&self, x: f64) -> Option<f64> {
         let seg = self.segment(x)?;
-        let mut total = 0.0;
+        let sf = ScaledFloat::from_f64;
+        let mut total = ScaledFloat::zero();
         for i in 0..=seg {
-            let h = self.xs[i + 1] - self.xs[i];
-            let t = if i == seg { (x - self.xs[i]) / h } else { 1.0 };
+            let (t, h) = if i == seg {
+                self.t_h(i, x)
+            } else {
+                (1.0, sf(self.xs[i + 1]).sub(sf(self.xs[i])))
+            };
             let (t2, t3, t4) = (t * t, t * t * t, t * t * t * t);
-            total += h
-                * ((0.5 * t4 - t3 + t) * self.ys[i]
-                    + (0.25 * t4 - (2.0 / 3.0) * t3 + 0.5 * t2) * h * self.slopes[i]
-                    + (-0.5 * t4 + t3) * self.ys[i + 1]
-                    + (0.25 * t4 - t3 / 3.0) * h * self.slopes[i + 1]);
+            total = total.add(
+                h.mul(
+                    sf(0.5 * t4 - t3 + t)
+                        .mul_f64(self.ys[i])
+                        .add(
+                            h.mul(self.slopes[i])
+                                .mul_f64(0.25 * t4 - (2.0 / 3.0) * t3 + 0.5 * t2),
+                        )
+                        .add(sf(-0.5 * t4 + t3).mul_f64(self.ys[i + 1]))
+                        .add(h.mul(self.slopes[i + 1]).mul_f64(0.25 * t4 - t3 / 3.0)),
+                ),
+            );
+            if !total.is_finite() {
+                return None;
+            }
         }
-        ok(total)
+        total.to_f64()
     }
 }
+
 /// PCHIP: monotone piecewise cubic Hermite interpolation with
 /// Fritsch-Carlson slopes. Monotone data give a monotone interpolant (no
 /// overshoot). Evaluation outside the node range is refused.
@@ -3852,30 +4217,36 @@ impl Pchip {
     pub fn new(xs: &[f64], ys: &[f64]) -> Option<Self> {
         interp23_check_nodes(xs, ys, 2)?;
         let n = xs.len();
-        let h: Vec<f64> = (0..n - 1).map(|i| xs[i + 1] - xs[i]).collect();
-        let delta: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
-        if delta.iter().any(|v| !fin(*v)) {
+        let sf = ScaledFloat::from_f64;
+        let h: Vec<ScaledFloat> = (0..n - 1).map(|i| sf(xs[i + 1]).sub(sf(xs[i]))).collect();
+        let delta: Vec<ScaledFloat> = (0..n - 1)
+            .map(|i| sf(ys[i + 1]).sub(sf(ys[i])).div(h[i]))
+            .collect();
+        if delta.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let mut slopes = vec![0.0; n];
+        let mut slopes = vec![ScaledFloat::zero(); n];
         if n == 2 {
             slopes[0] = delta[0];
             slopes[1] = delta[0];
         } else {
             for i in 1..n - 1 {
                 // weighted harmonic mean; 0 at local extrema
-                if delta[i - 1] * delta[i] <= 0.0 {
-                    slopes[i] = 0.0;
+                if delta[i - 1].is_zero()
+                    || delta[i].is_zero()
+                    || delta[i - 1].is_negative() != delta[i].is_negative()
+                {
+                    slopes[i] = ScaledFloat::zero();
                 } else {
-                    let w1 = 2.0 * h[i] + h[i - 1];
-                    let w2 = h[i] + 2.0 * h[i - 1];
-                    slopes[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+                    let w1 = h[i].mul_f64(2.0).add(h[i - 1]);
+                    let w2 = h[i].add(h[i - 1].mul_f64(2.0));
+                    slopes[i] = w1.add(w2).div(w1.div(delta[i - 1]).add(w2.div(delta[i])));
                 }
             }
             slopes[0] = Self::endpoint_slope(h[0], h[1], delta[0], delta[1]);
             slopes[n - 1] = Self::endpoint_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
         }
-        if slopes.iter().any(|v| !fin(*v)) {
+        if slopes.iter().any(|v| !v.is_finite()) {
             return None;
         }
         Some(Self(Hermite23 {
@@ -3884,28 +4255,50 @@ impl Pchip {
             slopes,
         }))
     }
+
     /// One-sided endpoint slope with the Fritsch-Carlson limiter.
-    fn endpoint_slope(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
-        let mut m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
-        if m * d0 <= 0.0 {
-            m = 0.0;
-        } else if d0 * d1 < 0.0 && m.abs() > 3.0 * d0.abs() {
-            m = 3.0 * d0;
+    fn endpoint_slope(
+        h0: ScaledFloat,
+        h1: ScaledFloat,
+        d0: ScaledFloat,
+        d1: ScaledFloat,
+    ) -> ScaledFloat {
+        let mut m = h0
+            .mul_f64(2.0)
+            .add(h1)
+            .mul(d0)
+            .sub(h0.mul(d1))
+            .div(h0.add(h1));
+        if m.is_zero() || m.is_negative() != d0.is_negative() {
+            m = ScaledFloat::zero();
+        } else if !d1.is_zero()
+            && d0.is_negative() != d1.is_negative()
+            && m.abs().cmp_abs(d0.abs().mul_f64(3.0)) == std::cmp::Ordering::Greater
+        {
+            m = d0.mul_f64(3.0);
         }
         m
     }
+
     /// Interpolated value at `x`; `None` outside `[xs[0], xs[last]]`.
     pub fn eval(&self, x: f64) -> Option<f64> {
         self.0.eval(x)
     }
+
     /// Derivative at `x`; `None` outside the node range.
     pub fn derivative(&self, x: f64) -> Option<f64> {
         self.0.derivative(x)
     }
+
     /// Definite integral from `a` to `b`, both within the node range
     /// (`a > b` gives the negated integral, as usual).
     pub fn integral(&self, a: f64, b: f64) -> Option<f64> {
-        ok(self.0.integral_to(b)? - self.0.integral_to(a)?)
+        // Scaled difference: each antiderivative may overflow
+        // f64 although their difference is ordinary.
+        let sf = ScaledFloat::from_f64;
+        sf(self.0.integral_to(b)?)
+            .sub(sf(self.0.integral_to(a)?))
+            .to_f64()
     }
 }
 
@@ -3923,21 +4316,46 @@ pub fn idw_interpolate(
     }
     let (n, d) = interp23_check_scattered(points, values, MAX_INTERP23_POINTS)?;
     ml23_check_row(query, d)?;
-    let (mut num, mut den) = (0.0, 0.0);
+    // Scale weights by the nearest distance: raw d^-power
+    // overflows for a very close point and underflows to
+    // all-zero for very far ones, though the weighted
+    // average is representable either way.
+    let mut dists = Vec::with_capacity(n);
+    let mut d_min = f64::INFINITY;
     for i in 0..n {
         let dist = ml23_distance(&points[i], query)?;
         if dist == 0.0 {
             return ok(values[i]);
         }
-        let w = dist.powf(-power);
+        d_min = d_min.min(dist);
+        dists.push(dist);
+    }
+    // Scale values by their magnitude too: w * 1e308 summed
+    // over two points overflows although the average is
+    // 1e308 (and cancelling extremes gave inf - inf).
+    let scale = values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let (mut num, mut den) = (0.0, 0.0);
+    for i in 0..n {
+        // Log form when the ratio underflows: d_min/d = 0
+        // zeroed a far point whose weight is ~1 at tiny
+        // power (exp(power * ln(d_min/d)) ~ 1).
+        let ratio = d_min / dists[i];
+        let w = if ratio < 1e-8 {
+            (power * (d_min.ln() - dists[i].ln())).exp()
+        } else {
+            ratio.powf(power)
+        };
         if !fin(w) {
             return None;
         }
-        num += w * values[i];
+        num += w * (values[i] / scale);
         den += w;
     }
     if pos(den) {
-        ok(num / den)
+        ok(num / den * scale)
     } else {
         None
     }
@@ -4065,22 +4483,57 @@ pub fn variogram_value(
     if h == 0.0 {
         return Some(0.0);
     }
+    // 1 - rho formed without cancellation: rho rounded to
+    // exactly 1 at tiny h/range, zeroing the semivariance
+    // however large the sill. At tiny t the product
+    // sill * (1 - rho) is formed in scaled arithmetic from
+    // h and range separately: t itself underflows to 0 for
+    // h = 1e-300, range = 1e308 although sill * 3h/range
+    // is representable.
     let t = h / range;
-    let rho = match model {
+    if t < 1e-8 {
+        let hs = ScaledFloat::from_f64(h);
+        let rs = ScaledFloat::from_f64(range);
+        let sill_sf = ScaledFloat::from_f64(sill);
+        let term = match model {
+            VariogramModel23::Spherical => sill_sf.mul(hs).div(rs).mul_f64(1.5),
+            VariogramModel23::Exponential => sill_sf.mul(hs).div(rs).mul_f64(3.0 * (1.0 - 1.5 * t)),
+            VariogramModel23::Gaussian => sill_sf.mul(hs).mul(hs).div(rs).div(rs).mul_f64(3.0),
+        };
+        return ScaledFloat::from_f64(nugget)
+            .add(term)
+            .to_f64()
+            .and_then(ok);
+    }
+    let one_minus_rho = match model {
         VariogramModel23::Spherical => {
             if t >= 1.0 {
-                0.0
+                1.0
             } else {
-                1.0 - 1.5 * t + 0.5 * t * t * t
+                t * (1.5 - 0.5 * t * t)
             }
         }
-        VariogramModel23::Exponential => (-3.0 * t).exp(),
-        VariogramModel23::Gaussian => (-3.0 * t * t).exp(),
+        VariogramModel23::Exponential => -(-3.0 * t).exp_m1(),
+        VariogramModel23::Gaussian => {
+            if t < 1e-100 {
+                // 3t^2 itself underflows; sill * 3t^2 is
+                // still representable in scaled arithmetic.
+                return ScaledFloat::from_f64(nugget)
+                    .add(
+                        ScaledFloat::from_f64(sill)
+                            .mul_f64(3.0)
+                            .mul(ScaledFloat::from_f64(t))
+                            .mul(ScaledFloat::from_f64(t)),
+                    )
+                    .to_f64();
+            }
+            -(-3.0 * t * t).exp_m1()
+        }
     };
-    ok(nugget + sill * (1.0 - rho))
+    ok(nugget + sill * one_minus_rho)
 }
 /// Covariance implied by a variogram: `C(0) = nugget + sill`,
-/// `C(h) = (nugget + sill) - gamma(h)` for `h > 0`.
+/// `C(h) = sill * rho(h)` for `h > 0` (the nugget cancels).
 fn interp23_covariance(
     model: VariogramModel23,
     h: f64,
@@ -4089,10 +4542,23 @@ fn interp23_covariance(
     range: f64,
 ) -> Option<f64> {
     if h == 0.0 {
-        ok(nugget + sill)
-    } else {
-        ok(nugget + sill - variogram_value(model, h, nugget, sill, range)?)
+        return ok(nugget + sill);
     }
+    // Direct sill * rho: (nugget + sill) - gamma cancelled
+    // to 0 when the nugget dwarfed the sill.
+    let t = h / range;
+    let rho = match model {
+        VariogramModel23::Spherical => {
+            if t >= 1.0 {
+                0.0
+            } else {
+                (1.0 - t) * (1.0 - t) * (1.0 + 0.5 * t)
+            }
+        }
+        VariogramModel23::Exponential => (-3.0 * t).exp(),
+        VariogramModel23::Gaussian => (-3.0 * t * t).exp(),
+    };
+    ok(sill * rho)
 }
 /// Ordinary kriging with a known variogram (unknown constant mean). With
 /// `nugget == 0` it interpolates the data exactly and the kriging variance

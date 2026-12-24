@@ -123,8 +123,13 @@ impl Guid {
     /// Parse the canonical form (braces optional, any case).
     /// Anything else is `None`, never a partially-parsed GUID.
     pub fn parse(text: &str) -> Option<Self> {
-        let text = text.strip_prefix('{').unwrap_or(text);
-        let text = text.strip_suffix('}').unwrap_or(text);
+        // Braces are a matched pair or absent; a lone brace is
+        // not repaired into the canonical form.
+        let text = match (text.strip_prefix('{'), text.strip_suffix('}')) {
+            (Some(_), Some(_)) => &text[1..text.len() - 1],
+            (None, None) => text,
+            _ => return None,
+        };
         let mut parts = text.split('-');
         let hex = |s: &str, len: usize| -> Option<u64> {
             if s.len() != len || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2756,5 +2761,23 @@ mod tests {
             argb: vec![0; 4]
         }
         .validate(4096));
+    }
+}
+
+#[cfg(test)]
+mod proof165_tests {
+    use super::*;
+    #[test]
+    fn proof165_guid_mismatched_braces_refused() {
+        let bare = "7E3A9C41-5B2D-4F08-A6E1-9D2C4B8F1057";
+        assert!(Guid::parse(bare).is_some());
+        assert!(Guid::parse(&format!("{{{bare}}}")).is_some());
+        for bad in [
+            format!("{{{bare}"),
+            format!("{bare}}}"),
+            format!("{{{{{bare}}}}}"),
+        ] {
+            assert_eq!(Guid::parse(&bad), None, "{bad}");
+        }
     }
 }

@@ -1,687 +1,33 @@
-//! Folder compare/sync and auto-organize dialogs, on the core
-//! library plans (`compare_trees` / `plan_sync` / `plan_organize`).
-//! Both are dry-run first: nothing is copied, deleted, or moved until
-//! the user reviews the plan and confirms. Sync deletes require a
-//! second explicit confirm click and are permanent (not trash) —
-//! that is stated in the dialog. Conflicts in bidirectional mode are
-//! listed and skipped, never silently resolved.
+//! Auto-organize dialog on the core organize-rules planner
+//! (`organize_plan`). Dry-run first: nothing is moved until the
+//! user reviews the exact plan and confirms twice.
 //!
-//! Debug hooks: `CRABBY_COMPARE=<left>|<right>` opens compare
-//! prefilled (add `CRABBY_COMPARE_RUN=1` to run it),
-//! `CRABBY_ORGANIZE=1` opens auto-organize for the current folder
-//! (add `CRABBY_ORGANIZE_RUN=1` to preview the default rules).
+//! The old dialog ran the library planner synchronously and its
+//! executor silently unique-ified collisions at move time. This
+//! one plans on a worker from a bounded candidate/existing
+//! snapshot: rule validation, per-rule matched/ready/shadowed/
+//! unused diagnostics, collision policy (block / skip /
+//! plan-time rename-suffix with the resolved name previewed),
+//! blocked rows with reasons, folders-to-create, optional
+//! date+sequence rename template, and a confirmation token
+//! binding execution to the previewed plan. Execution creates
+//! folders, moves ready rows in plan order with a no-overwrite
+//! guard (temp staging for cycles), and records one
+//! `RenameBatch` undo step. A blocked or truncated plan never
+//! executes.
+//!
+//! Debug hook: `CRABBY_ORGANIZE=1` opens auto-organize for the
+//! current folder (add `CRABBY_ORGANIZE_RUN=1` to preview the
+//! default rules).
 
-use crate::migration::{draw_button, draw_checkbox, draw_modal_frame, draw_segment, modal_rect};
+use crate::migration::{draw_button, draw_checkbox, draw_modal_frame, modal_rect};
 use crate::*;
-use crabby_core::library::{
-    compare_trees, plan_organize, plan_sync, CompareOptions, DiffEntry, DiffKind, OrganizePlan,
-    OrganizeRule, SyncDirection, SyncPlan,
+use crabby_core::organize_plan::{
+    format_organize_plan_text, plan_organize_rules, OrganizeCandidate, OrganizeCollision,
+    OrganizeKind, OrganizeMoveStatus, OrganizeOptions, OrganizePlanReport, OrganizeRuleSpec,
 };
-
-// ---------------------------------------------------------------------------
-// Compare / sync
-// ---------------------------------------------------------------------------
-
-pub(crate) struct CompareDlg {
-    pub left: TextField,
-    pub right: TextField,
-    pub focus_right: bool,
-    pub direction: SyncDirection,
-    pub delete_extras: bool,
-    pub hash: bool,
-    pub show_same: bool,
-    pub diff: Vec<DiffEntry>,
-    pub plan: Option<SyncPlan>,
-    pub scroll: f32,
-    pub status: String,
-    pub ran: bool,
-    /// Second-click guard when the plan contains deletes.
-    pub confirm_delete: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum CmpAct {
-    LeftField,
-    RightField,
-    Swap,
-    Run,
-    Direction(SyncDirection),
-    ToggleDelete,
-    ToggleHash,
-    ToggleSame,
-    Execute,
-    Close,
-}
-
-fn compare_layout(dlg: &CompareDlg, w: f32, h: f32) -> (Rect, Vec<(CmpAct, Rect)>) {
-    let r = modal_rect(w, h);
-    let cx = r.left() + 24.0;
-    let cw = r.width() - 48.0;
-    let mut acts = Vec::new();
-    // left field | 8 | swap 40 | 8 | right field | 8 | Compare 96
-    let field_w = (cw - 160.0) / 2.0;
-    acts.push((
-        CmpAct::LeftField,
-        Rect::new(cx, r.top() + 96.0, field_w, 36.0),
-    ));
-    acts.push((
-        CmpAct::Swap,
-        Rect::new(cx + field_w + 8.0, r.top() + 96.0, 40.0, 36.0),
-    ));
-    acts.push((
-        CmpAct::RightField,
-        Rect::new(cx + field_w + 56.0, r.top() + 96.0, field_w, 36.0),
-    ));
-    acts.push((
-        CmpAct::Run,
-        Rect::new(r.right() - 24.0 - 96.0, r.top() + 96.0, 96.0, 36.0),
-    ));
-    let y = r.top() + 148.0;
-    for (i, dir) in [
-        SyncDirection::LeftToRight,
-        SyncDirection::RightToLeft,
-        SyncDirection::Bidirectional,
-    ]
-    .iter()
-    .enumerate()
-    {
-        acts.push((
-            CmpAct::Direction(*dir),
-            Rect::new(cx + i as f32 * 176.0, y, 164.0, 36.0),
-        ));
-    }
-    acts.push((CmpAct::ToggleDelete, Rect::new(cx + 540.0, y, 284.0, 36.0)));
-    let y2 = y + 48.0;
-    acts.push((CmpAct::ToggleHash, Rect::new(cx, y2, 300.0, 34.0)));
-    acts.push((CmpAct::ToggleSame, Rect::new(cx + 320.0, y2, 260.0, 34.0)));
-    let fy = r.bottom() - 60.0;
-    acts.push((CmpAct::Close, Rect::new(cx, fy, 110.0, 36.0)));
-    let exec_label_w = if dlg.confirm_delete { 220.0 } else { 180.0 };
-    acts.push((
-        CmpAct::Execute,
-        Rect::new(r.right() - 24.0 - exec_label_w, fy, exec_label_w, 36.0),
-    ));
-    (r, acts)
-}
-
-fn diff_rows_visible(r: Rect) -> usize {
-    let top = r.top() + 244.0;
-    let bottom = r.bottom() - 116.0;
-    (((bottom - top) / 30.0).floor() as usize).max(1)
-}
-
-impl CompareDlg {
-    fn visible_diff(&self) -> Vec<&DiffEntry> {
-        self.diff
-            .iter()
-            .filter(|d| self.show_same || d.kind != DiffKind::Same)
-            .collect()
-    }
-    fn replan(&mut self) {
-        if !self.ran {
-            self.plan = None;
-            return;
-        }
-        let left = crate::settings::expand_home(self.left.text().trim());
-        let right = crate::settings::expand_home(self.right.text().trim());
-        self.plan = Some(plan_sync(
-            &self.diff,
-            &left,
-            &right,
-            self.direction,
-            self.delete_extras,
-        ));
-        self.confirm_delete = false;
-    }
-    fn plan_summary(&self) -> String {
-        match &self.plan {
-            None => crate::i18n::t("cmp.press_compare"),
-            Some(plan) => crate::i18n::tf(
-                "cmp.plan",
-                &[
-                    ("copy", &crate::i18n::fmt_int(plan.copies() as i64)),
-                    ("delete", &crate::i18n::fmt_int(plan.deletes() as i64)),
-                    ("conflicts", &crate::i18n::fmt_int(plan.conflicts() as i64)),
-                ],
-            ),
-        }
-    }
-}
-
-impl App {
-    pub(crate) fn open_compare(&mut self) {
-        // Prefill: two selected folders, else current + dual pane,
-        // else current + its parent.
-        let selected_dirs: Vec<PathBuf> = self
-            .selected_entries()
-            .into_iter()
-            .filter(|e| e.is_dir)
-            .map(|e| e.path)
-            .collect();
-        let (left, right) = if selected_dirs.len() >= 2 {
-            (selected_dirs[0].clone(), selected_dirs[1].clone())
-        } else if let Some(pane) = &self.pane_b {
-            (self.tab_ref().current.clone(), pane.current.clone())
-        } else if selected_dirs.len() == 1 {
-            (self.tab_ref().current.clone(), selected_dirs[0].clone())
-        } else {
-            let cur = self.tab_ref().current.clone();
-            let parent = cur.parent().map(|p| p.to_path_buf()).unwrap_or(cur.clone());
-            (cur, parent)
-        };
-        let (left, right) = match std::env::var("CRABBY_COMPARE") {
-            Ok(spec) => match spec.split_once('|') {
-                Some((l, r)) => (PathBuf::from(l), PathBuf::from(r)),
-                None => (left, right),
-            },
-            Err(_) => (left, right),
-        };
-        let field = |id: u32, placeholder: &str, value: &Path| {
-            let mut f = TextField::new(ui::WidgetId(id), placeholder);
-            f.set_text(value.display().to_string());
-            f
-        };
-        self.compare = Some(CompareDlg {
-            left: field(70, &crate::i18n::t("cmp.left_folder"), &left),
-            right: field(71, &crate::i18n::t("cmp.right_folder"), &right),
-            focus_right: false,
-            direction: SyncDirection::LeftToRight,
-            delete_extras: false,
-            hash: false,
-            show_same: false,
-            diff: Vec::new(),
-            plan: None,
-            scroll: 0.0,
-            status: String::new(),
-            ran: false,
-            confirm_delete: false,
-        });
-        self.focus = Focus::None;
-        if std::env::var_os("CRABBY_COMPARE_RUN").is_some() {
-            self.compare_run();
-        }
-    }
-
-    fn compare_run(&mut self) {
-        let Some(dlg) = &mut self.compare else { return };
-        let left = crate::settings::expand_home(dlg.left.text().trim());
-        let right = crate::settings::expand_home(dlg.right.text().trim());
-        if !left.is_dir() || !right.is_dir() {
-            dlg.status = crate::i18n::tf(
-                "cmp.both_folders",
-                &[
-                    (
-                        "left",
-                        &crate::i18n::t(if left.is_dir() {
-                            "cmp.ok"
-                        } else {
-                            "cmp.missing"
-                        }),
-                    ),
-                    (
-                        "right",
-                        &crate::i18n::t(if right.is_dir() {
-                            "cmp.ok"
-                        } else {
-                            "cmp.missing"
-                        }),
-                    ),
-                ],
-            );
-            dlg.ran = false;
-            dlg.diff.clear();
-            dlg.plan = None;
-            return;
-        }
-        dlg.diff = compare_trees(
-            &left,
-            &right,
-            CompareOptions {
-                hash: dlg.hash,
-                mtime_tolerance_secs: 2,
-            },
-        );
-        dlg.ran = true;
-        dlg.scroll = 0.0;
-        let count = |kind: DiffKind| dlg.diff.iter().filter(|d| d.kind == kind).count();
-        dlg.status = crate::i18n::tf(
-            "cmp.status",
-            &[
-                (
-                    "left",
-                    &crate::i18n::fmt_int(count(DiffKind::OnlyLeft) as i64),
-                ),
-                (
-                    "right",
-                    &crate::i18n::fmt_int(count(DiffKind::OnlyRight) as i64),
-                ),
-                (
-                    "changed",
-                    &crate::i18n::fmt_int(count(DiffKind::Changed) as i64),
-                ),
-                ("same", &crate::i18n::fmt_int(count(DiffKind::Same) as i64)),
-                (
-                    "hash",
-                    &if dlg.hash {
-                        crate::i18n::t("cmp.hash_compared")
-                    } else {
-                        String::new()
-                    },
-                ),
-            ],
-        );
-        dlg.replan();
-    }
-
-    fn compare_execute(&mut self) {
-        let Some(dlg) = &mut self.compare else { return };
-        let Some(plan) = dlg.plan.clone() else {
-            dlg.status = crate::i18n::t("cmp.run_first");
-            return;
-        };
-        if plan.copies() == 0 && plan.deletes() == 0 {
-            dlg.status = crate::i18n::t("cmp.nothing");
-            return;
-        }
-        if plan.deletes() > 0 && !dlg.confirm_delete {
-            dlg.confirm_delete = true;
-            dlg.status = crate::i18n::tf(
-                "cmp.confirm_delete",
-                &[("count", &crate::i18n::fmt_int(plan.deletes() as i64))],
-            );
-            return;
-        }
-        match plan.execute() {
-            Ok(done) => {
-                let conflicts = plan.conflicts();
-                self.compare_run();
-                if let Some(dlg) = &mut self.compare {
-                    dlg.status = crate::i18n::tf(
-                        "cmp.sync_done",
-                        &[
-                            ("done", &crate::i18n::fmt_int(done as i64)),
-                            (
-                                "conflicts",
-                                &if conflicts > 0 {
-                                    crate::i18n::tf(
-                                        "cmp.conflicts_left",
-                                        &[("count", &crate::i18n::fmt_int(conflicts as i64))],
-                                    )
-                                } else {
-                                    String::new()
-                                },
-                            ),
-                        ],
-                    );
-                }
-                self.reload();
-            }
-            Err(e) => {
-                if let Some(dlg) = &mut self.compare {
-                    dlg.status = crate::i18n::tf("cmp.sync_failed", &[("error", &e.to_string())]);
-                    dlg.confirm_delete = false;
-                }
-                self.reload();
-            }
-        }
-    }
-
-    fn compare_act(&mut self, act: CmpAct) {
-        match act {
-            CmpAct::LeftField => {
-                if let Some(d) = &mut self.compare {
-                    d.focus_right = false;
-                }
-            }
-            CmpAct::RightField => {
-                if let Some(d) = &mut self.compare {
-                    d.focus_right = true;
-                }
-            }
-            CmpAct::Swap => {
-                if let Some(d) = &mut self.compare {
-                    let l = d.left.text().to_string();
-                    let r = d.right.text().to_string();
-                    d.left.set_text(r);
-                    d.right.set_text(l);
-                    if d.ran {
-                        self.compare_run();
-                    }
-                }
-            }
-            CmpAct::Run => self.compare_run(),
-            CmpAct::Direction(dir) => {
-                if let Some(d) = &mut self.compare {
-                    d.direction = dir;
-                    d.replan();
-                }
-            }
-            CmpAct::ToggleDelete => {
-                if let Some(d) = &mut self.compare {
-                    d.delete_extras = !d.delete_extras;
-                    d.replan();
-                }
-            }
-            CmpAct::ToggleHash => {
-                if let Some(d) = &mut self.compare {
-                    d.hash = !d.hash;
-                    if d.ran {
-                        self.compare_run();
-                    }
-                }
-            }
-            CmpAct::ToggleSame => {
-                if let Some(d) = &mut self.compare {
-                    d.show_same = !d.show_same;
-                    d.scroll = 0.0;
-                }
-            }
-            CmpAct::Execute => self.compare_execute(),
-            CmpAct::Close => self.compare = None,
-        }
-    }
-
-    pub(crate) fn compare_key(&mut self, key: Key, mods: Modifiers) -> bool {
-        if self.compare.is_none() {
-            return false;
-        }
-        match key {
-            Key::Escape => self.compare = None,
-            Key::Enter => self.compare_run(),
-            Key::Tab => {
-                if let Some(d) = &mut self.compare {
-                    d.focus_right = !d.focus_right;
-                }
-            }
-            Key::Down => {
-                if let Some(d) = &mut self.compare {
-                    d.scroll += 30.0;
-                }
-            }
-            Key::Up => {
-                if let Some(d) = &mut self.compare {
-                    d.scroll = (d.scroll - 30.0).max(0.0);
-                }
-            }
-            _ => {
-                if let Some(d) = &mut self.compare {
-                    let field = if d.focus_right {
-                        &mut d.right
-                    } else {
-                        &mut d.left
-                    };
-                    Self::edit_field_key(field, key, mods);
-                }
-            }
-        }
-        true
-    }
-
-    pub(crate) fn compare_text(&mut self, s: &str) -> bool {
-        let Some(d) = &mut self.compare else {
-            return false;
-        };
-        if d.focus_right {
-            d.right.insert(s);
-        } else {
-            d.left.insert(s);
-        }
-        true
-    }
-
-    pub(crate) fn compare_wheel(&mut self, delta_y: f32) -> bool {
-        let Some(d) = &mut self.compare else {
-            return false;
-        };
-        let max = (d.visible_diff().len() as f32 * 30.0 - 240.0).max(0.0);
-        d.scroll = (d.scroll + delta_y * 30.0).clamp(0.0, max);
-        true
-    }
-
-    pub(crate) fn compare_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
-        let Some(dlg) = &self.compare else {
-            return false;
-        };
-        let (_, acts) = compare_layout(dlg, w, h);
-        let pt = Point::new(x, y);
-        for (act, rect) in acts {
-            if rect.contains(pt) {
-                self.compare_act(act);
-                return true;
-            }
-        }
-        true
-    }
-
-    pub(crate) fn draw_compare(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
-        let Some(dlg) = &self.compare else { return };
-        let t = &self.theme;
-        let r = draw_modal_frame(
-            self,
-            p,
-            text,
-            w,
-            h,
-            &crate::i18n::t("cmp.title"),
-            &crate::i18n::t("cmp.subtitle"),
-        );
-        let cx = r.left() + 24.0;
-        let cw = r.width() - 48.0;
-        let field_w = (cw - 160.0) / 2.0;
-        self.draw_field(
-            p,
-            text,
-            Rect::new(cx, r.top() + 96.0, field_w, 36.0),
-            &dlg.left,
-            !dlg.focus_right,
-        );
-        draw_button(
-            self,
-            p,
-            text,
-            Rect::new(cx + field_w + 8.0, r.top() + 96.0, 40.0, 36.0),
-            "⇄",
-            false,
-            true,
-        );
-        self.draw_field(
-            p,
-            text,
-            Rect::new(cx + field_w + 56.0, r.top() + 96.0, field_w, 36.0),
-            &dlg.right,
-            dlg.focus_right,
-        );
-        draw_button(
-            self,
-            p,
-            text,
-            Rect::new(r.right() - 24.0 - 96.0, r.top() + 96.0, 96.0, 36.0),
-            &crate::i18n::t("cmp.compare"),
-            true,
-            true,
-        );
-        text.draw(
-            p,
-            &crate::i18n::t("cmp.left"),
-            cx,
-            r.top() + 88.0,
-            11.0,
-            t.text_muted,
-        );
-        text.draw(
-            p,
-            &crate::i18n::t("cmp.right"),
-            cx + field_w + 56.0,
-            r.top() + 88.0,
-            11.0,
-            t.text_muted,
-        );
-        let y = r.top() + 148.0;
-        for (i, (dir, label)) in [
-            (SyncDirection::LeftToRight, "cmp.left_to_right"),
-            (SyncDirection::RightToLeft, "cmp.right_to_left"),
-            (SyncDirection::Bidirectional, "cmp.both_ways"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            draw_segment(
-                self,
-                p,
-                text,
-                Rect::new(cx + i as f32 * 176.0, y, 164.0, 36.0),
-                &crate::i18n::t(label),
-                dlg.direction == *dir,
-            );
-        }
-        draw_checkbox(
-            self,
-            p,
-            text,
-            cx + 540.0,
-            y + 18.0,
-            dlg.delete_extras,
-            &crate::i18n::t("cmp.delete_extras"),
-        );
-        let y2 = y + 48.0;
-        draw_checkbox(
-            self,
-            p,
-            text,
-            cx,
-            y2 + 17.0,
-            dlg.hash,
-            &crate::i18n::t("cmp.compare_contents"),
-        );
-        draw_checkbox(
-            self,
-            p,
-            text,
-            cx + 320.0,
-            y2 + 17.0,
-            dlg.show_same,
-            &crate::i18n::t("cmp.show_identical"),
-        );
-        // Diff list.
-        let list_top = r.top() + 244.0;
-        let rows = diff_rows_visible(r);
-        let visible = dlg.visible_diff();
-        let offset = ((dlg.scroll / 30.0).floor() as usize).min(visible.len().saturating_sub(1));
-        if dlg.ran && visible.is_empty() {
-            text.draw(
-                p,
-                &text.fit(&crate::i18n::t("cmp.no_differences"), 13.5, cw),
-                cx,
-                list_top + 22.0,
-                13.5,
-                t.text_muted,
-            );
-        }
-        for (row, entry) in visible.iter().skip(offset).take(rows).enumerate() {
-            let y = list_top + row as f32 * 30.0;
-            if row % 2 == 0 {
-                p.rounded_rect(Rect::new(cx, y, cw, 28.0), 6.0, t.background);
-            }
-            let (symbol, color) = match entry.kind {
-                DiffKind::OnlyLeft => (crate::i18n::t("cmp.only_left"), t.accent),
-                DiffKind::OnlyRight => (crate::i18n::t("cmp.only_right"), t.accent),
-                DiffKind::Changed => (crate::i18n::t("cmp.changed"), t.danger),
-                DiffKind::Same => (crate::i18n::t("cmp.same"), t.text_muted),
-            };
-            text.draw(p, &symbol, cx + 10.0, y + 19.0, 12.5, color);
-            let name = format!(
-                "{}{}",
-                entry.rel_path.display(),
-                if entry.is_dir { "/" } else { "" }
-            );
-            text.draw(
-                p,
-                &text.fit(&name, 13.0, (cw - 270.0).max(40.0)),
-                cx + 130.0,
-                y + 19.0,
-                13.0,
-                t.text,
-            );
-            let sizes = format!(
-                "{}  |  {}",
-                entry
-                    .left_size
-                    .map(crate::i18n::fmt_size)
-                    .unwrap_or_else(|| "—".into()),
-                entry
-                    .right_size
-                    .map(crate::i18n::fmt_size)
-                    .unwrap_or_else(|| "—".into())
-            );
-            let sw = text.width(&sizes, 12.0);
-            text.draw(
-                p,
-                &sizes,
-                r.right() - 34.0 - sw,
-                y + 19.0,
-                12.0,
-                t.text_muted,
-            );
-        }
-        // Footer: status + plan + buttons.
-        let fy = r.bottom() - 60.0;
-        text.draw(
-            p,
-            &text.fit(&dlg.status, 12.5, cw),
-            cx,
-            fy - 16.0,
-            12.5,
-            if dlg.confirm_delete {
-                t.danger
-            } else {
-                t.text_muted
-            },
-        );
-        draw_button(
-            self,
-            p,
-            text,
-            Rect::new(cx, fy, 110.0, 36.0),
-            &crate::i18n::t("common.close"),
-            false,
-            true,
-        );
-        let plan = dlg.plan_summary();
-        text.draw(
-            p,
-            &text.fit(&plan, 13.0, (cw - 330.0).max(40.0)),
-            cx + 126.0,
-            fy + 23.0,
-            13.0,
-            t.text,
-        );
-        let exec_w = if dlg.confirm_delete { 220.0 } else { 180.0 };
-        let exec_rect = Rect::new(r.right() - 24.0 - exec_w, fy, exec_w, 36.0);
-        if dlg.confirm_delete {
-            p.rounded_rect(exec_rect, 6.0, t.danger);
-            let label = crate::i18n::t("cmp.yes_delete");
-            let tw = text.width(&label, 13.5);
-            text.draw(
-                p,
-                &label,
-                exec_rect.left() + (exec_w - tw) / 2.0,
-                fy + 23.0,
-                13.5,
-                t.danger_text,
-            );
-        } else {
-            draw_button(
-                self,
-                p,
-                text,
-                exec_rect,
-                &crate::i18n::t("cmp.execute"),
-                true,
-                dlg.ran,
-            );
-        }
-    }
-}
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Auto-organize
@@ -689,82 +35,133 @@ impl App {
 
 /// Built-in rule presets offered as toggles. First match wins, so
 /// order matters (specific before general).
-pub(crate) fn organize_presets() -> Vec<(&'static str, OrganizeRule)> {
+pub(crate) fn organize_presets() -> Vec<(&'static str, OrganizeRuleSpec)> {
+    let spec = |name: &str, dest: &str, exts: &[&str]| {
+        OrganizeRuleSpec::new(name, dest).with_extensions(exts)
+    };
     vec![
         (
             "org.preset_images",
-            OrganizeRule::new("Images", "Pictures/{year}")
-                .with_extensions(&["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic"]),
+            spec(
+                "Images",
+                "Pictures/{year}",
+                &["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic"],
+            ),
         ),
         (
             "org.preset_documents",
-            OrganizeRule::new("Documents", "Documents").with_extensions(&[
-                "pdf", "doc", "docx", "odt", "txt", "md", "rtf", "xls", "xlsx", "ppt", "pptx",
-            ]),
+            spec(
+                "Documents",
+                "Documents",
+                &[
+                    "pdf", "doc", "docx", "odt", "txt", "md", "rtf", "xls", "xlsx", "ppt", "pptx",
+                ],
+            ),
         ),
         (
             "org.preset_audio",
-            OrganizeRule::new("Audio", "Music")
-                .with_extensions(&["mp3", "flac", "ogg", "wav", "m4a", "aac"]),
+            spec(
+                "Audio",
+                "Music",
+                &["mp3", "flac", "ogg", "wav", "m4a", "aac"],
+            ),
         ),
         (
             "org.preset_video",
-            OrganizeRule::new("Video", "Videos")
-                .with_extensions(&["mp4", "mkv", "mov", "avi", "webm"]),
+            spec("Video", "Videos", &["mp4", "mkv", "mov", "avi", "webm"]),
         ),
         (
             "org.preset_archives",
-            OrganizeRule::new("Archives", "Archives")
-                .with_extensions(&["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "rar"]),
+            spec(
+                "Archives",
+                "Archives",
+                &["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "rar"],
+            ),
         ),
         (
             "org.preset_installers",
-            OrganizeRule::new("Installers", "Installers")
-                .with_extensions(&["deb", "rpm", "msi", "exe", "appimage", "dmg", "iso"]),
+            spec(
+                "Installers",
+                "Installers",
+                &["deb", "rpm", "msi", "exe", "appimage", "dmg", "iso"],
+            ),
         ),
         (
             "org.preset_code",
-            OrganizeRule::new("Code", "Code/{ext}").with_extensions(&[
-                "rs", "py", "js", "ts", "c", "h", "cpp", "java", "go", "sh", "html", "css", "json",
-                "toml",
-            ]),
+            spec(
+                "Code",
+                "Code/{ext}",
+                &[
+                    "rs", "py", "js", "ts", "c", "h", "cpp", "java", "go", "sh", "html", "css",
+                    "json", "toml",
+                ],
+            ),
         ),
         (
             "org.preset_screenshots",
-            OrganizeRule {
+            OrganizeRuleSpec {
                 name_contains: Some("screenshot".into()),
-                ..OrganizeRule::new("Screenshots", "Pictures/Screenshots")
+                ..OrganizeRuleSpec::new("Screenshots", "Pictures/Screenshots")
             },
         ),
         (
             "org.preset_old",
-            OrganizeRule {
+            OrganizeRuleSpec {
                 older_than_days: Some(90),
-                ..OrganizeRule::new("Old files", "Archive/{year}")
+                ..OrganizeRuleSpec::new("Old files", "Archive/{year}")
             },
         ),
         (
             "org.preset_else",
-            OrganizeRule::new("By extension", "{ext}"),
+            OrganizeRuleSpec::new("By extension", "{ext}"),
         ),
     ]
+}
+
+const COLLISIONS: [OrganizeCollision; 3] = [
+    OrganizeCollision::Block,
+    OrganizeCollision::Skip,
+    OrganizeCollision::RenameSuffix,
+];
+const COLLISION_KEYS: [&str; 3] = [
+    "org.collision_block",
+    "org.collision_skip",
+    "org.collision_rename",
+];
+
+enum OrgMsg {
+    Planned(Result<OrganizePlanReport, String>),
+}
+
+pub(crate) struct OrganizeJob {
+    rx: std::sync::mpsc::Receiver<OrgMsg>,
+    cancel: Arc<AtomicBool>,
 }
 
 pub(crate) struct OrganizeDlg {
     pub dir: PathBuf,
     pub enabled: Vec<bool>,
     pub recursive: bool,
-    pub plan: Option<OrganizePlan>,
+    pub collision_idx: usize,
+    pub rename_dated: bool,
+    pub plan: Option<OrganizePlanReport>,
+    pub token: String,
     pub scroll: f32,
     pub status: String,
+    pub confirm: bool,
+    pub job: Option<OrganizeJob>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum OrgAct {
     Preset(usize),
     ToggleRecursive,
+    CollisionCycle,
+    ToggleRename,
     Preview,
     Execute,
+    Copy,
+    Cancel,
     Close,
 }
 
@@ -788,25 +185,113 @@ fn organize_layout(dlg: &OrganizeDlg, w: f32, h: f32) -> (Rect, Vec<(OrgAct, Rec
         ));
     }
     let y = r.top() + 104.0 + 5.0 * 40.0 + 8.0;
-    acts.push((OrgAct::ToggleRecursive, Rect::new(cx, y, 340.0, 36.0)));
+    acts.push((OrgAct::ToggleRecursive, Rect::new(cx, y, 220.0, 36.0)));
+    acts.push((
+        OrgAct::CollisionCycle,
+        Rect::new(cx + 232.0, y, 260.0, 36.0),
+    ));
     acts.push((
         OrgAct::Preview,
         Rect::new(r.right() - 24.0 - 160.0, y, 160.0, 36.0),
     ));
+    let y2 = y + 44.0;
+    acts.push((OrgAct::ToggleRename, Rect::new(cx, y2, 420.0, 36.0)));
     let fy = r.bottom() - 60.0;
     acts.push((OrgAct::Close, Rect::new(cx, fy, 110.0, 36.0)));
-    acts.push((
-        OrgAct::Execute,
-        Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
-    ));
-    let _ = dlg;
+    acts.push((OrgAct::Copy, Rect::new(cx + 122.0, fy, 150.0, 36.0)));
+    if dlg.job.is_some() {
+        acts.push((
+            OrgAct::Cancel,
+            Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
+        ));
+    } else {
+        acts.push((
+            OrgAct::Execute,
+            Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
+        ));
+    }
     (r, acts)
 }
 
 fn organize_rows_visible(r: Rect) -> usize {
-    let top = r.top() + 104.0 + 5.0 * 40.0 + 56.0;
+    let top = r.top() + 104.0 + 5.0 * 40.0 + 100.0;
     let bottom = r.bottom() - 116.0;
     (((bottom - top) / 28.0).floor() as usize).max(1)
+}
+
+/// Bounded walk collecting planner candidates plus the existing
+/// snapshot (every path + which are dirs) under `dir`. Symlinks
+/// are recorded as existing and as excluded candidates, never
+/// followed. Returns (candidates, existing, existing_dirs,
+/// truncated).
+fn collect_organize_inputs(
+    dir: &Path,
+    recursive: bool,
+    cancel: &AtomicBool,
+) -> (Vec<OrganizeCandidate>, Vec<PathBuf>, Vec<PathBuf>, bool) {
+    const MAX: usize = 100_000;
+    let mut candidates = Vec::new();
+    let mut existing = Vec::new();
+    let mut existing_dirs = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((current, depth)) = stack.pop() {
+        if cancel.load(Ordering::SeqCst) {
+            truncated = true;
+            break;
+        }
+        let Ok(read) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if existing.len() >= MAX {
+                truncated = true;
+                break;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            existing.push(path.clone());
+            let is_link = meta.file_type().is_symlink();
+            let kind = if is_link {
+                OrganizeKind::Symlink
+            } else if meta.is_dir() {
+                OrganizeKind::Directory
+            } else if meta.is_file() {
+                OrganizeKind::File
+            } else {
+                OrganizeKind::Other
+            };
+            if kind == OrganizeKind::Directory {
+                existing_dirs.push(path.clone());
+                if recursive && depth < 32 {
+                    stack.push((path.clone(), depth + 1));
+                }
+            }
+            // Candidates: direct children always; deeper entries
+            // only in recursive mode. Folders themselves are
+            // candidates only at the top level (moving a nested
+            // folder and its contents in one plan is refused by
+            // the planner anyway).
+            if depth == 0 || (recursive && kind != OrganizeKind::Directory) {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64);
+                candidates.push(OrganizeCandidate {
+                    path,
+                    size: meta.len(),
+                    modified_unix: modified,
+                    kind,
+                    protected: false,
+                });
+            }
+        }
+    }
+    (candidates, existing, existing_dirs, truncated)
 }
 
 impl App {
@@ -825,9 +310,14 @@ impl App {
             dir,
             enabled,
             recursive: false,
+            collision_idx: 0,
+            rename_dated: false,
             plan: None,
+            token: String::new(),
             scroll: 0.0,
             status: crate::i18n::t("org.pick_rules"),
+            confirm: false,
+            job: None,
         });
         self.focus = Focus::None;
         if std::env::var_os("CRABBY_ORGANIZE_RUN").is_some() {
@@ -835,79 +325,295 @@ impl App {
         }
     }
 
-    fn organize_preview(&mut self) {
-        let Some(dlg) = &mut self.organize else {
-            return;
+    fn organize_rules(&self) -> Vec<OrganizeRuleSpec> {
+        let Some(dlg) = &self.organize else {
+            return Vec::new();
         };
-        let rules: Vec<OrganizeRule> = organize_presets()
+        organize_presets()
             .into_iter()
             .zip(dlg.enabled.iter())
             .filter(|(_, on)| **on)
-            .map(|((_, rule), _)| rule)
-            .collect();
+            .map(|((_, mut rule), _)| {
+                if dlg.rename_dated {
+                    rule.rename_template = Some("{date}-{n:03}-{name}".to_string());
+                }
+                rule
+            })
+            .collect()
+    }
+
+    pub(crate) fn organize_preview(&mut self) {
+        let rules = self.organize_rules();
+        let Some(dlg) = &mut self.organize else {
+            return;
+        };
+        if dlg.job.is_some() {
+            return;
+        }
         if rules.is_empty() {
             dlg.status = crate::i18n::t("org.enable_rule");
             dlg.plan = None;
             return;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let plan = plan_organize(&dlg.dir, &rules, dlg.recursive, now);
-        dlg.status = crate::i18n::tf(
-            "org.would_move",
-            &[
-                ("moves", &crate::i18n::fmt_int(plan.moves.len() as i64)),
-                (
-                    "unmatched",
-                    &crate::i18n::fmt_int(plan.unmatched.len() as i64),
-                ),
-            ],
-        );
-        dlg.plan = Some(plan);
-        dlg.scroll = 0.0;
+        let dir = dlg.dir.clone();
+        let recursive = dlg.recursive;
+        let collision = COLLISIONS[dlg.collision_idx];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_w = cancel.clone();
+        std::thread::spawn(move || {
+            let (candidates, existing, existing_dirs, truncated) =
+                collect_organize_inputs(&dir, recursive, &cancel_w);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let opts = OrganizeOptions {
+                base: dir.clone(),
+                now_unix: now,
+                include_hidden: false,
+                collision,
+                existing_paths: existing,
+                existing_dirs,
+                ..Default::default()
+            };
+            let mut plan = plan_organize_rules(&candidates, &rules, &opts);
+            if truncated {
+                plan.summary.input_truncated = true;
+            }
+            let _ = tx.send(OrgMsg::Planned(Ok(plan)));
+        });
+        dlg.job = Some(OrganizeJob { rx, cancel });
+        dlg.confirm = false;
+        dlg.status = crate::i18n::tf("sto.scanning", &[("count", "…")]);
+    }
+
+    pub(crate) fn poll_organize(&mut self) -> bool {
+        let msg = match self.organize.as_mut().and_then(|d| d.job.as_ref()) {
+            Some(job) => match job.rx.try_recv() {
+                Ok(msg) => Some(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(dlg) = &mut self.organize {
+                        dlg.job = None;
+                        dlg.status = crate::i18n::t("cmp.worker_lost");
+                    }
+                    return true;
+                }
+            },
+            None => None,
+        };
+        let Some(OrgMsg::Planned(result)) = msg else {
+            return false;
+        };
+        if let Some(dlg) = &mut self.organize {
+            dlg.job = None;
+            match result {
+                Ok(plan) => {
+                    let s = &plan.summary;
+                    let mut status = crate::i18n::tf(
+                        "org.plan_summary",
+                        &[
+                            ("ready", &crate::i18n::fmt_int(s.ready as i64)),
+                            ("blocked", &crate::i18n::fmt_int(s.blocked as i64)),
+                            ("skipped", &crate::i18n::fmt_int(s.skipped as i64)),
+                            ("unchanged", &crate::i18n::fmt_int(s.unchanged as i64)),
+                            ("unmatched", &crate::i18n::fmt_int(s.unmatched as i64)),
+                            ("size", &crate::i18n::fmt_size(s.ready_bytes)),
+                        ],
+                    );
+                    if s.blocked > 0 {
+                        status.push_str(" · ");
+                        status.push_str(&crate::i18n::t("org.blocked_note"));
+                    }
+                    if s.input_truncated || s.output_truncated {
+                        status.push_str(" · ");
+                        status.push_str(&crate::i18n::t("org.truncated"));
+                    }
+                    if !plan.dirs_to_create.is_empty() {
+                        status.push_str(" · ");
+                        status.push_str(&crate::i18n::tf(
+                            "org.folders_create",
+                            &[(
+                                "count",
+                                &crate::i18n::fmt_int(plan.dirs_to_create.len() as i64),
+                            )],
+                        ));
+                    }
+                    dlg.status = status;
+                    dlg.token = plan.confirmation_token();
+                    dlg.plan = Some(plan);
+                    dlg.scroll = 0.0;
+                    dlg.confirm = false;
+                }
+                Err(e) => {
+                    dlg.status = crate::i18n::tf("org.organize_failed", &[("error", &e)]);
+                    dlg.plan = None;
+                }
+            }
+        }
+        true
     }
 
     fn organize_execute(&mut self) {
         let Some(dlg) = &mut self.organize else {
             return;
         };
+        if dlg.job.is_some() {
+            return;
+        }
         let Some(plan) = dlg.plan.clone() else {
             dlg.status = crate::i18n::t("org.preview_first");
             return;
         };
-        if plan.moves.is_empty() {
-            dlg.status = crate::i18n::t("org.nothing_move");
+        if !plan.can_execute() {
+            dlg.status = if plan.summary.ready == 0 {
+                crate::i18n::t("org.nothing_move")
+            } else if plan.summary.blocked > 0 {
+                crate::i18n::t("org.blocked_note")
+            } else {
+                crate::i18n::t("org.truncated")
+            };
             return;
         }
-        match plan.execute() {
-            Ok(done) => {
-                // Keep library metadata attached to moved files.
-                for mv in &plan.moves {
-                    self.library.rename_path(&mv.from, &mv.to);
-                }
-                self.save_library();
-                if let Some(dlg) = &mut self.organize {
-                    dlg.plan = None;
-                    dlg.status = crate::i18n::tf(
-                        "org.organized",
-                        &[("done", &crate::i18n::fmt_int(done as i64))],
-                    );
-                }
-                self.reload();
-            }
-            Err(e) => {
+        if !plan.verify_token(&dlg.token) {
+            dlg.status = crate::i18n::t("org.rules_changed");
+            dlg.plan = None;
+            return;
+        }
+        if !dlg.confirm {
+            dlg.confirm = true;
+            dlg.status = crate::i18n::tf(
+                "org.confirm_execute",
+                &[("count", &crate::i18n::fmt_int(plan.summary.ready as i64))],
+            );
+            return;
+        }
+        dlg.confirm = false;
+        // Create destination folders first (shallowest first).
+        for dir in &plan.dirs_to_create {
+            if let Err(e) = std::fs::create_dir_all(dir) {
                 if let Some(dlg) = &mut self.organize {
                     dlg.status =
                         crate::i18n::tf("org.organize_failed", &[("error", &e.to_string())]);
                 }
-                self.reload();
+                return;
             }
         }
+        let cancel = AtomicBool::new(false);
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut failed = 0usize;
+        let mut first_error = String::new();
+        // Cycle members stage through a temp name in the same
+        // folder so swaps never overwrite.
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for &index in &plan.execution_order {
+            let mv = &plan.moves[index];
+            if mv.needs_temp_staging {
+                let parent = mv.from.parent().unwrap_or_else(|| Path::new("."));
+                let temp = parent.join(format!(".crabby-organize-{}-{index}", std::process::id()));
+                match crabby_core::ops::move_path(
+                    &mv.from,
+                    &temp,
+                    crabby_core::ConflictPolicy::Fail,
+                    &cancel,
+                    &mut |_| {},
+                ) {
+                    Ok(_) => staged.push((temp, mv.to.clone())),
+                    Err(e) => {
+                        failed += 1;
+                        if first_error.is_empty() {
+                            first_error = e.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        for &index in &plan.execution_order {
+            let mv = &plan.moves[index];
+            if mv.needs_temp_staging {
+                continue;
+            }
+            // Re-validate against the live filesystem: source
+            // still there, destination still free. Never
+            // overwrite what appeared since the preview.
+            if mv.from.symlink_metadata().is_err() || mv.to.symlink_metadata().is_ok() {
+                failed += 1;
+                if first_error.is_empty() {
+                    first_error = mv.from.display().to_string();
+                }
+                continue;
+            }
+            match crabby_core::ops::move_path(
+                &mv.from,
+                &mv.to,
+                crabby_core::ConflictPolicy::Fail,
+                &cancel,
+                &mut |_| {},
+            ) {
+                Ok(_) => done.push((mv.from.clone(), mv.to.clone())),
+                Err(e) => {
+                    failed += 1;
+                    if first_error.is_empty() {
+                        first_error = e.to_string();
+                    }
+                }
+            }
+        }
+        for (temp, dest) in staged {
+            if dest.symlink_metadata().is_ok() {
+                failed += 1;
+                continue;
+            }
+            match crabby_core::ops::move_path(
+                &temp,
+                &dest,
+                crabby_core::ConflictPolicy::Fail,
+                &cancel,
+                &mut |_| {},
+            ) {
+                Ok(_) => {
+                    // Undo needs the original source; recover it
+                    // from the plan by destination.
+                    if let Some(mv) = plan.moves.iter().find(|m| m.to == dest) {
+                        done.push((mv.from.clone(), dest));
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    if first_error.is_empty() {
+                        first_error = e.to_string();
+                    }
+                }
+            }
+        }
+        for (from, to) in &done {
+            self.library.rename_path(from, to);
+        }
+        self.save_library();
+        if !done.is_empty() {
+            self.push_undo(ops::UndoAction::RenameBatch {
+                renames: done.clone(),
+            });
+        }
+        if let Some(dlg) = &mut self.organize {
+            dlg.plan = None;
+            dlg.status = if failed == 0 {
+                crate::i18n::tf(
+                    "org.organized",
+                    &[("done", &crate::i18n::fmt_int(done.len() as i64))],
+                )
+            } else {
+                crate::i18n::tf(
+                    "org.organize_failed",
+                    &[("error", &format!("{failed} failed (first: {first_error})"))],
+                )
+            };
+        }
+        self.reload();
     }
 
-    fn organize_act(&mut self, act: OrgAct) {
+    fn organize_act(&mut self, act: OrgAct, window: &mut dyn Window) {
         match act {
             OrgAct::Preset(i) => {
                 if let Some(d) = &mut self.organize {
@@ -915,6 +621,7 @@ impl App {
                         *on = !*on;
                     }
                     d.plan = None;
+                    d.confirm = false;
                     d.status = crate::i18n::t("org.rules_changed");
                 }
             }
@@ -922,11 +629,51 @@ impl App {
                 if let Some(d) = &mut self.organize {
                     d.recursive = !d.recursive;
                     d.plan = None;
+                    d.confirm = false;
+                }
+            }
+            OrgAct::CollisionCycle => {
+                if let Some(d) = &mut self.organize {
+                    d.collision_idx = (d.collision_idx + 1) % COLLISIONS.len();
+                    d.plan = None;
+                    d.confirm = false;
+                }
+            }
+            OrgAct::ToggleRename => {
+                if let Some(d) = &mut self.organize {
+                    d.rename_dated = !d.rename_dated;
+                    d.plan = None;
+                    d.confirm = false;
                 }
             }
             OrgAct::Preview => self.organize_preview(),
             OrgAct::Execute => self.organize_execute(),
-            OrgAct::Close => self.organize = None,
+            OrgAct::Copy => {
+                let text = self
+                    .organize
+                    .as_ref()
+                    .and_then(|d| d.plan.as_ref())
+                    .map(format_organize_plan_text)
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    window.set_primary_text(text.clone());
+                    window.set_clipboard_text(text);
+                    if let Some(dlg) = &mut self.organize {
+                        dlg.status = crate::i18n::t("common.report_copied");
+                    }
+                }
+            }
+            OrgAct::Cancel => {
+                if let Some(job) = self.organize.as_ref().and_then(|d| d.job.as_ref()) {
+                    job.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            OrgAct::Close => {
+                if let Some(job) = self.organize.as_ref().and_then(|d| d.job.as_ref()) {
+                    job.cancel.store(true, Ordering::SeqCst);
+                }
+                self.organize = None;
+            }
         }
     }
 
@@ -935,7 +682,20 @@ impl App {
             return false;
         }
         match key {
-            Key::Escape => self.organize = None,
+            Key::Escape => {
+                let busy = self.organize.as_ref().is_some_and(|d| d.job.is_some());
+                if busy {
+                    if let Some(job) = self.organize.as_ref().and_then(|d| d.job.as_ref()) {
+                        job.cancel.store(true, Ordering::SeqCst);
+                    }
+                } else if self.organize.as_ref().is_some_and(|d| d.confirm) {
+                    if let Some(d) = &mut self.organize {
+                        d.confirm = false;
+                    }
+                } else {
+                    self.organize = None;
+                }
+            }
             Key::Enter => {
                 if self.organize.as_ref().is_some_and(|d| d.plan.is_some()) {
                     self.organize_execute();
@@ -971,7 +731,14 @@ impl App {
         true
     }
 
-    pub(crate) fn organize_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+    pub(crate) fn organize_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
         let Some(dlg) = &self.organize else {
             return false;
         };
@@ -979,7 +746,7 @@ impl App {
         let pt = Point::new(x, y);
         for (act, rect) in acts {
             if rect.contains(pt) {
-                self.organize_act(act);
+                self.organize_act(act, window);
                 return true;
             }
         }
@@ -1003,6 +770,24 @@ impl App {
         for (i, (label, _)) in organize_presets().iter().enumerate() {
             let col = (i % 2) as f32;
             let row = (i / 2) as f32;
+            // Per-rule diagnostics from the last plan, when present.
+            let mut label = crate::i18n::t(label);
+            if let Some(plan) = &dlg.plan {
+                if let Some(report) = plan
+                    .rule_reports
+                    .iter()
+                    .find(|rep| rep.rule_name == organize_presets()[i].1.name)
+                {
+                    label = format!("{} ({}/{})", label, report.ready, report.matched);
+                    if report.shadowed {
+                        label.push_str(" · ");
+                        label.push_str(&crate::i18n::t("org.shadowed"));
+                    } else if report.unused && dlg.enabled.get(i).copied().unwrap_or(false) {
+                        label.push_str(" · ");
+                        label.push_str(&crate::i18n::t("org.unused"));
+                    }
+                }
+            }
             draw_checkbox(
                 self,
                 p,
@@ -1010,7 +795,7 @@ impl App {
                 cx + col * (cw / 2.0 + 8.0),
                 r.top() + 104.0 + row * 40.0 + 18.0,
                 dlg.enabled.get(i).copied().unwrap_or(false),
-                &crate::i18n::t(label),
+                &text.fit(&label, 13.0, cw / 2.0 - 40.0),
             );
         }
         let y = r.top() + 104.0 + 5.0 * 40.0 + 8.0;
@@ -1027,13 +812,35 @@ impl App {
             self,
             p,
             text,
+            Rect::new(cx + 232.0, y, 260.0, 36.0),
+            &text.fit(
+                &crate::i18n::t(COLLISION_KEYS[dlg.collision_idx]),
+                12.5,
+                240.0,
+            ),
+            false,
+            dlg.job.is_none(),
+        );
+        draw_button(
+            self,
+            p,
+            text,
             Rect::new(r.right() - 24.0 - 160.0, y, 160.0, 36.0),
             &crate::i18n::t("org.preview_plan"),
             false,
-            true,
+            dlg.job.is_none(),
+        );
+        draw_checkbox(
+            self,
+            p,
+            text,
+            cx,
+            y + 44.0 + 18.0,
+            dlg.rename_dated,
+            &crate::i18n::t("org.rename_dated"),
         );
         // Plan list.
-        let list_top = y + 56.0;
+        let list_top = y + 100.0;
         let rows = organize_rows_visible(r);
         match &dlg.plan {
             None => {
@@ -1076,38 +883,35 @@ impl App {
                         .unwrap_or(&mv.to)
                         .display()
                         .to_string();
+                    let (line, color) = match &mv.status {
+                        OrganizeMoveStatus::Ready => (format!("{from}  →  {to}"), t.text),
+                        OrganizeMoveStatus::Unchanged => (format!("{from}  =  {to}"), t.text_muted),
+                        OrganizeMoveStatus::SkippedCollision => {
+                            (format!("{from}  →  {to}"), t.text_muted)
+                        }
+                        OrganizeMoveStatus::Blocked(_) => (format!("{from}  →  {to}"), t.danger),
+                    };
                     text.draw(
                         p,
-                        &text.fit(&format!("{from}  →  {to}"), 13.0, cw - 170.0),
+                        &text.fit(&line, 13.0, cw - 300.0),
                         cx + 10.0,
                         y + 18.0,
                         13.0,
-                        t.text,
+                        color,
                     );
-                    let rule = format!(
-                        "[{}]",
-                        match mv.rule.as_str() {
-                            "Images" => crate::i18n::t("org.rule_images"),
-                            "Documents" => crate::i18n::t("org.rule_documents"),
-                            "Audio" => crate::i18n::t("org.rule_audio"),
-                            "Video" => crate::i18n::t("org.rule_video"),
-                            "Archives" => crate::i18n::t("org.rule_archives"),
-                            "Installers" => crate::i18n::t("org.rule_installers"),
-                            "Code" => crate::i18n::t("org.rule_code"),
-                            "Screenshots" => crate::i18n::t("org.rule_screenshots"),
-                            "Old files" => crate::i18n::t("org.rule_old"),
-                            "By extension" => crate::i18n::t("org.rule_by_ext"),
-                            other => other.to_string(),
-                        }
-                    );
-                    let rw = text.width(&rule, 11.5);
+                    let badge = format!("[{}] {}", mv.rule_name, mv.status.label());
+                    let bw = text.width(&badge, 11.5);
                     text.draw(
                         p,
-                        &rule,
-                        r.right() - 34.0 - rw,
+                        &text.fit(&badge, 11.5, 280.0),
+                        r.right() - 34.0 - bw.min(280.0),
                         y + 18.0,
                         11.5,
-                        t.text_muted,
+                        if mv.status.is_blocking() {
+                            t.danger
+                        } else {
+                            t.text_muted
+                        },
                     );
                 }
             }
@@ -1119,7 +923,7 @@ impl App {
             cx,
             fy - 16.0,
             12.5,
-            t.text_muted,
+            if dlg.confirm { t.danger } else { t.text_muted },
         );
         draw_button(
             self,
@@ -1130,16 +934,37 @@ impl App {
             false,
             true,
         );
-        let can_exec = dlg.plan.as_ref().is_some_and(|p| !p.moves.is_empty());
         draw_button(
             self,
             p,
             text,
-            Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
-            &crate::i18n::t("org.execute_moves"),
-            true,
-            can_exec,
+            Rect::new(cx + 122.0, fy, 150.0, 36.0),
+            &crate::i18n::t("common.copy_report"),
+            false,
+            dlg.plan.is_some(),
         );
+        if dlg.job.is_some() {
+            draw_button(
+                self,
+                p,
+                text,
+                Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
+                &crate::i18n::t("common.cancel"),
+                false,
+                true,
+            );
+        } else {
+            let can_exec = dlg.plan.as_ref().is_some_and(|p| p.can_execute());
+            draw_button(
+                self,
+                p,
+                text,
+                Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
+                &crate::i18n::t("org.execute_moves"),
+                true,
+                can_exec,
+            );
+        }
     }
 }
 
@@ -1151,8 +976,6 @@ mod tests {
     fn presets_are_well_formed() {
         let presets = organize_presets();
         assert_eq!(presets.len(), 10);
-        // Every preset except the catch-all restricts what it matches,
-        // so enabling defaults can't vacuum up unrelated files.
         for (label, rule) in &presets[..presets.len() - 1] {
             assert!(
                 !rule.extensions.is_empty()
@@ -1161,11 +984,14 @@ mod tests {
                 "{label} matches everything"
             );
         }
-        // Screenshots rule must precede the images rule? No — images
-        // rule is first by design (year folders); screenshots preset
-        // still catches non-image screenshot names. Document order:
         assert_eq!(presets[0].1.name, "Images");
         assert_eq!(presets[9].1.name, "By extension");
+        // Every preset must validate clean in the planner.
+        let specs: Vec<OrganizeRuleSpec> = presets.into_iter().map(|(_, r)| r).collect();
+        assert!(
+            crabby_core::organize_plan::validate_organize_rules(&specs).is_empty(),
+            "presets must be valid organize rules"
+        );
     }
 
     #[test]
@@ -1179,17 +1005,32 @@ mod tests {
                 .unwrap()
         };
         let now = 1_800_000_000;
-        assert!(rule("Images").matches(Path::new("/d/photo.JPG"), 10, now, now));
-        assert!(!rule("Images").matches(Path::new("/d/song.mp3"), 10, now, now));
-        assert!(rule("Screenshots").matches(Path::new("/d/Screenshot 2026.png"), 10, now, now));
-        assert!(rule("Old files").matches(Path::new("/d/old.bin"), 10, now - 100 * 86_400, now));
-        assert!(!rule("Old files").matches(Path::new("/d/new.bin"), 10, now, now));
-        let dest = rule("Images").destination(
-            Path::new("/home/x/Downloads"),
-            Path::new("/home/x/Downloads/photo.jpg"),
-            now,
-        );
-        assert!(dest.starts_with("/home/x/Downloads/Pictures/"));
-        assert!(dest.ends_with("photo.jpg"));
+        let cand = |path: &str, modified: i64| {
+            OrganizeCandidate::new(PathBuf::from(path), 10).modified(modified)
+        };
+        assert!(rule("Images").matches(&cand("/d/photo.JPG", now), now));
+        assert!(!rule("Images").matches(&cand("/d/song.mp3", now), now));
+        assert!(rule("Screenshots").matches(&cand("/d/Screenshot 2026.png", now), now));
+        assert!(rule("Old files").matches(&cand("/d/old.bin", now - 100 * 86_400), now));
+        assert!(!rule("Old files").matches(&cand("/d/new.bin", now), now));
+    }
+
+    #[test]
+    fn collect_inputs_bounds_and_kinds() {
+        let dir = std::env::temp_dir().join(format!("crabby-org-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"y").unwrap();
+        let cancel = AtomicBool::new(false);
+        let (flat, existing, dirs, truncated) = collect_organize_inputs(&dir, false, &cancel);
+        assert!(!truncated);
+        assert_eq!(existing.len(), 2);
+        assert_eq!(dirs.len(), 1);
+        assert!(flat.iter().any(|c| c.path.ends_with("a.txt")));
+        assert!(!flat.iter().any(|c| c.path.ends_with("b.txt")));
+        let (deep, _, _, _) = collect_organize_inputs(&dir, true, &cancel);
+        assert!(deep.iter().any(|c| c.path.ends_with("b.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

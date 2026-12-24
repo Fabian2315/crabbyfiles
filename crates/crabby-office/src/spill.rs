@@ -31,8 +31,13 @@
 //!   delimiter strings are ignored (Excel refuses them; here
 //!   a formula built from empty cells still splits on the
 //!   other delimiter rather than failing whole).
-//! - No `RANDARRAY`: the model has no entropy source and a
-//!   seeded fake would be a lie in a spreadsheet.
+//! - `RANDARRAY` (Leap-26): the sheet supplies a volatile
+//!   seed (OS time + process + per-recalc generation, stable
+//!   within one recalc so anchor/ghosts/dependents agree);
+//!   this module only expands it deterministically.
+//!   `LINEST`/`TREND` delegate to [`crate::regress`]
+//!   (Swoop-D unified model; collinear variables drop
+//!   Excel-style).
 //!
 //! Caps: one spill is at most [`MAX_SPILL_CELLS`] cells, the
 //! same bound range expansion already uses.
@@ -580,6 +585,89 @@ pub fn trend(
     crate::regress::trend(known_y, known_x, new_x, true)
 }
 
+/// SplitMix64 stream: expands the sheet's volatile seed into
+/// uniform `f64`s in `[0, 1)`. Deterministic given the seed,
+/// which is what makes one recalc self-consistent; the seed
+/// itself changes every volatile recalc (see sheet.rs).
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// One uniform draw in `[0, 1)` from a seed stream (scalar
+/// `RAND()` shares the RANDARRAY stream machinery).
+pub fn random_unit(seed: u64) -> f64 {
+    let mut state = seed;
+    (splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// `RANDARRAY([rows], [columns], [min], [max], [integer])`
+/// (Leap-26). `seed` is the sheet's volatile per-cell seed;
+/// the grid is row-major. Whole-number mode draws integers
+/// from `ceil(min)..=floor(max)` inclusive, as in Excel.
+pub fn rand_array(
+    seed: u64,
+    rows: i64,
+    cols: i64,
+    min: f64,
+    max: f64,
+    integer: bool,
+) -> Result<ArrayGrid, String> {
+    if rows < 1 || cols < 1 || !min.is_finite() || !max.is_finite() || min > max {
+        return Err("#VALUE!".into());
+    }
+    let (rows, cols) = (rows as usize, cols as usize);
+    if rows.saturating_mul(cols) > MAX_SPILL_CELLS {
+        return Err("#VALUE!".into());
+    }
+    let (lo, hi) = if integer {
+        let (lo, hi) = (min.ceil(), max.floor());
+        if lo > hi {
+            return Err("#VALUE!".into());
+        }
+        (lo, hi)
+    } else {
+        (min, max)
+    };
+    let mut state = seed;
+    let mut out = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        let mut line = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            let u = (splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
+            let v = if integer {
+                // Inclusive integer range; u in [0,1) keeps
+                // the draw at or below hi.
+                (lo + (u * (hi - lo + 1.0)).floor()).min(hi)
+            } else {
+                lo + u * (hi - lo)
+            };
+            line.push(CellValue::Number(v));
+        }
+        out.push(line);
+    }
+    ArrayGrid::new(out)
+}
+
+/// `LINEST(known_y, [known_x], [const], [stats])`:
+/// multiple linear regression, delegated to
+/// [`crate::regress`] (Swoop-D model, unified in the
+/// Leap-26/Swoop-D merge: coefficients reversed then
+/// intercept, Excel five-row stats block, collinear
+/// variables dropped Excel-style with coefficient/se 0 —
+/// Leap-26 refused those as `#NUM!`, Swoop-D matches Excel).
+pub fn linest(
+    known_y: &ArrayGrid,
+    known_x: Option<&ArrayGrid>,
+    with_const: bool,
+    stats: bool,
+) -> Result<ArrayGrid, String> {
+    crate::regress::linest(known_y, known_x, with_const, stats)
+}
+
 /// Split `text` on any of `delims` (longest match wins at
 /// each position), optionally case-insensitively.
 fn split_on(text: &str, delims: &[String], ignore_case: bool) -> Vec<String> {
@@ -693,15 +781,28 @@ pub fn is_spill_function(name: &str) -> bool {
             | "CHOOSECOLS"
             | "CHOOSEROWS"
             | "TEXTSPLIT"
+            | "REGEXEXTRACT"
+            | "GROUPBY"
+            | "PIVOTBY"
             | "TRANSPOSE"
             | "MODE.MULT"
             | "TREND"
+            | "RANDARRAY"
             | "LINEST"
             | "LOGEST"
             | "GROWTH"
             | "MMULT"
             | "MINVERSE"
             | "MDETERM"
+            | "MUNIT"
+            // Leap-50 LAMBDA helper family (LET/REDUCE are
+            // anchor-capable in sheet.rs instead: they may
+            // legitimately return a scalar or a LAMBDA).
+            | "MAP"
+            | "BYROW"
+            | "BYCOL"
+            | "SCAN"
+            | "MAKEARRAY"
     )
 }
 
@@ -993,6 +1094,118 @@ mod tests {
         assert_eq!(displays(&ci), vec![vec!["a", "b", "c"]]);
         let keep_empty = text_split("a,,b", &[",".into()], &[], false, false, text("")).unwrap();
         assert_eq!(displays(&keep_empty), vec![vec!["a", "", "b"]]);
+    }
+
+    #[test]
+    fn rand_array_seeded_bounds_and_integer_mode() {
+        let a = rand_array(42, 3, 2, 0.0, 1.0, false).unwrap();
+        // Same seed, same grid (one recalc agrees with itself);
+        // a different seed is a different draw.
+        assert_eq!(a, rand_array(42, 3, 2, 0.0, 1.0, false).unwrap());
+        assert_ne!(a, rand_array(43, 3, 2, 0.0, 1.0, false).unwrap());
+        for v in a.flatten() {
+            match v {
+                CellValue::Number(n) => assert!((0.0..1.0).contains(&n), "{n}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        let ints = rand_array(7, 20, 5, 1.2, 6.9, true).unwrap();
+        for v in ints.flatten() {
+            match v {
+                CellValue::Number(n) => {
+                    assert_eq!(n, n.trunc());
+                    assert!((2.0..=6.0).contains(&n), "{n}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(rand_array(1, 0, 1, 0.0, 1.0, false).is_err());
+        assert!(rand_array(1, 1, 1, 2.0, 1.0, false).is_err());
+        assert!(rand_array(1, 1, 1, 1.2, 1.8, true).is_err());
+        assert!(rand_array(1, 1000, 1000, 0.0, 1.0, false).is_err());
+        assert!((0.0..1.0).contains(&random_unit(9)));
+    }
+
+    #[test]
+    fn linest_simple_multiple_stats_and_refusals() {
+        // y = 0.6x + 2.2 exactly in the least-squares sense
+        // for x=1..5, y=2,4,5,4,5 (hand-computed).
+        let y = nums(vec![vec![2.0], vec![4.0], vec![5.0], vec![4.0], vec![5.0]]);
+        let x = nums(vec![vec![1.0], vec![2.0], vec![3.0], vec![4.0], vec![5.0]]);
+        let plain = linest(&y, Some(&x), true, false).unwrap();
+        assert_eq!(displays(&plain), vec![vec!["0.6", "2.2"]]);
+        let stats = linest(&y, Some(&x), true, true).unwrap();
+        let cell = |r: usize, c: usize| match stats.rows[r][c] {
+            CellValue::Number(n) => n,
+            ref other => panic!("{other:?}"),
+        };
+        assert!((cell(1, 0) - 0.282842712474619).abs() < 1e-12);
+        assert!((cell(1, 1) - 0.938083151964686).abs() < 1e-12);
+        assert!((cell(2, 0) - 0.6).abs() < 1e-12, "R2");
+        assert!((cell(2, 1) - 0.8944271909999159).abs() < 1e-12, "se_y");
+        assert!((cell(3, 0) - 4.5).abs() < 1e-12, "F");
+        assert_eq!(cell(3, 1), 3.0, "df");
+        assert!((cell(4, 0) - 3.6).abs() < 1e-12, "ss_reg");
+        assert!((cell(4, 1) - 2.4).abs() < 1e-12, "ss_res");
+        // Omitted known_x is 1..=n.
+        assert_eq!(linest(&y, None, true, false).unwrap(), plain);
+        // Multiple regression: y = 1 + 2a + 3b exactly;
+        // coefficients come back reversed (b, a, intercept).
+        let x2 = nums(vec![
+            vec![1.0, 1.0],
+            vec![1.0, 2.0],
+            vec![2.0, 2.0],
+            vec![2.0, 3.0],
+        ]);
+        // 1+2+3=6, 1+2+6=9, 1+4+6=11, 1+4+9=14.
+        let y2 = nums(vec![vec![6.0], vec![9.0], vec![11.0], vec![14.0]]);
+        assert_eq!(
+            displays(&linest(&y2, Some(&x2), true, false).unwrap()),
+            vec![vec!["3", "2", "1"]]
+        );
+        // Forced-zero intercept: y = 2x exactly.
+        let y3 = nums(vec![vec![2.0], vec![4.0], vec![6.0]]);
+        let x3 = nums(vec![vec![1.0], vec![2.0], vec![3.0]]);
+        assert_eq!(
+            displays(&linest(&y3, Some(&x3), false, false).unwrap()),
+            vec![vec!["2", "0"]]
+        );
+        // Row-oriented y with row variables.
+        let yr = nums(vec![vec![2.0, 4.0, 6.0]]);
+        let xr = nums(vec![vec![1.0, 2.0, 3.0]]);
+        assert_eq!(
+            displays(&linest(&yr, Some(&xr), false, false).unwrap()),
+            vec![vec!["2", "0"]]
+        );
+        // Collinear design drops the redundant variable
+        // Excel-style (Swoop-D unified model; Leap-26 refused
+        // as #NUM!): x2 = 2*x1, y = 2*x1, so one coefficient
+        // is 0 and the other carries the fit (order reversed:
+        // m2, m1, b). Shape mismatch is #REF!; text refuses
+        // instead of dropping the pair.
+        let xc = nums(vec![vec![1.0, 2.0], vec![2.0, 4.0], vec![3.0, 6.0]]);
+        let dropped = linest(&y3, Some(&xc), true, false).unwrap();
+        let vals: Vec<f64> = dropped.rows[0]
+            .iter()
+            .map(|v| match v {
+                CellValue::Number(n) => *n,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(vals.len(), 3);
+        assert!(vals[2].abs() < 1e-9, "intercept 0: {vals:?}");
+        assert!(
+            (vals[0].abs() < 1e-9 && (vals[1] - 2.0).abs() < 1e-9)
+                || ((vals[0] - 1.0).abs() < 1e-9 && vals[1].abs() < 1e-9),
+            "one collinear coefficient drops to 0: {vals:?}"
+        );
+        assert_eq!(
+            linest(&y3, Some(&nums(vec![vec![1.0]])), true, false),
+            Err("#REF!".to_string())
+        );
+        let yt = grid(vec![vec![text("x")], vec![CellValue::Number(2.0)]]);
+        assert!(linest(&yt, None, true, false).is_err());
+        assert!(is_spill_function("LINEST") && is_spill_function("RANDARRAY"));
     }
 
     #[test]

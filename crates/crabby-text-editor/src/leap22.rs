@@ -2009,6 +2009,63 @@ pub fn fingerprint_message(message: &str) -> String {
                 .chars()
                 .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_' | '.'))
     }
+    // Bare (no `Authorization:` context) scheme words that
+    // arm redaction on their own (main proof23 landing).
+    // Ambiguous additions (`token`, `signature`, `jwt`, …)
+    // are ordinary words outside that context: `token
+    // bucket refilled` must stay readable (proof15 guard),
+    // while `Authorization: Token <x>` still redacts via
+    // `auth_scheme` above.
+    fn bare_auth_scheme(word: &str) -> Option<bool> {
+        let scheme = word
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+                )
+            })
+            .to_ascii_lowercase();
+        match scheme.as_str() {
+            // Rare scheme names are not ordinary prose, so
+            // they arm bare too (proof24 `DPoP <secret>`);
+            // only genuinely ambiguous words (`token`,
+            // `signature`, `jwt`, `certificate`, cloud
+            // names) stay contextual.
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" | "oauth2" | "dpop"
+            | "kerberos" | "saml" | "saml2" | "spnego" | "gssapi" | "wsse" | "x509" | "mtls"
+            | "psk" | "srp" | "eap" | "radius" | "ldap" | "scram" | "chap" | "cram-md5"
+            | "hmac" | "apikey" | "api-key" | "openid" | "oidc" => Some(false),
+            "digest" | "hoba" | "hawk" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
+            | "scram-sha-256" => Some(true),
+            _ => None,
+        }
+    }
+    // Value-shaped token for bare-key adjacency (proof24)
+    // unioned with main's readability guard: a plain
+    // single-case alphabetic word (`password expired`)
+    // stays readable, while digit/symbol/mixed-case or
+    // quoted/bracketed values redact.
+    fn secret_shaped(token: &str) -> bool {
+        if token.starts_with(['"', '\'', '`', '(', '[', '{', '<']) {
+            return true;
+        }
+        let core = token.trim_matches(|c| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+        });
+        if core.is_empty() {
+            return false;
+        }
+        let has_digit = core.chars().any(|c| c.is_ascii_digit());
+        let has_symbol = core
+            .chars()
+            .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'));
+        let mixed_case = core.chars().any(|c| c.is_ascii_lowercase())
+            && core.chars().any(|c| c.is_ascii_uppercase());
+        has_digit || has_symbol || mixed_case
+    }
     fn email_like(value: &str) -> bool {
         // Percent-encoded / fullwidth @, repeated trailing
         // punctuation, and /path or ?query suffixes
@@ -2023,7 +2080,21 @@ pub fn fingerprint_message(message: &str) -> String {
         let core = head.trim_matches(|c| {
             matches!(
                 c,
-                ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>' | '.' | '!' | '"' | '\'' | '`'
+                ',' | ';'
+                    | ':'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | '{'
+                    | '}'
+                    | '.'
+                    | '!'
+                    | '"'
+                    | '\''
+                    | '`'
             )
         });
         match core.split_once('@') {
@@ -2529,6 +2600,18 @@ pub fn fingerprint_message(message: &str) -> String {
             while j < bytes.len() && bytes[j] == b' ' {
                 j += 1;
             }
+            // Union with main's redact-next logic: when the
+            // value is not in this token (`"password":` then
+            // the secret as the next token), emitting a
+            // placeholder here would clear downstream
+            // redaction and leak that next token. Leave the
+            // key token unchanged so the caller's
+            // empty-value branch arms redact_next.
+            if j >= bytes.len() || matches!(bytes[j], b',' | b'}' | b']') {
+                out.push_str(&token[i..j]);
+                i = j;
+                continue;
+            }
             out.push_str(&token[i..j]);
             if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                 let vq = bytes[j];
@@ -2540,6 +2623,11 @@ pub fn fingerprint_message(message: &str) -> String {
                         i = j + 1 + rel + 1;
                     }
                     None => {
+                        // Unterminated quoted value continues
+                        // into following tokens: keep the open
+                        // quote so the caller's continuation
+                        // swallows them instead of leaking.
+                        out.push(vq as char);
                         out.push_str("<redacted>");
                         i = bytes.len();
                     }
@@ -2751,22 +2839,32 @@ pub fn fingerprint_message(message: &str) -> String {
             pending_auth = false;
             let was_cookie = pending_cookie;
             pending_cookie = false;
-            if was_cookie && is_separator(t) {
-                out.push(
-                    t.trim_matches(|c| matches!(c, ',' | ';'))
-                        .to_ascii_lowercase(),
-                );
-                cookie_params = true;
-                cookie_first = true;
-                continue;
-            }
             if is_separator(t) {
                 out.push(
                     t.trim_matches(|c| matches!(c, ',' | ';'))
                         .to_ascii_lowercase(),
                 );
-                redact_next = true;
-                redact_next_auth = was_auth;
+                if was_cookie {
+                    cookie_params = true;
+                    cookie_first = true;
+                } else {
+                    redact_next = true;
+                    redact_next_auth = was_auth;
+                }
+                continue;
+            }
+            if was_cookie {
+                // `Cookie a=1 b=...` adjacency (proof25
+                // union): this token is the first pair;
+                // stay in cookie-params mode for the rest.
+                cookie_params = true;
+                cookie_first = false;
+                if let Some((key, _)) = t.split_once('=') {
+                    let semi = if t.ends_with(';') { ";" } else { "" };
+                    out.push(format!("{}=<redacted>{semi}", map_token(key)));
+                } else {
+                    out.push("<redacted>".into());
+                }
                 continue;
             }
             if let Some(params) = auth_scheme(t) {
@@ -2790,12 +2888,60 @@ pub fn fingerprint_message(message: &str) -> String {
                 redact_next_auth = false;
                 continue;
             }
-            // Plain adjacency: this token is the value.
-            if let Some(delim) = unclosed_delim(t) {
-                redact_quoted = Some(delim);
+            // `password =value` / `password :value`: the
+            // separator is glued to the value (main).
+            if let Some(value) = t.strip_prefix(['=', ':']) {
+                let sep = &t[..1];
+                if value.is_empty() {
+                    out.push(sep.to_string());
+                    redact_next = true;
+                    redact_next_auth = was_auth;
+                } else if let Some(params) = auth_scheme(value) {
+                    out.push(format!(
+                        "{sep}{}",
+                        value
+                            .trim_matches(|c| {
+                                matches!(
+                                    c,
+                                    ',' | ';'
+                                        | ':'
+                                        | '"'
+                                        | '\''
+                                        | '`'
+                                        | '<'
+                                        | '>'
+                                        | '('
+                                        | ')'
+                                        | '['
+                                        | ']'
+                                        | '{'
+                                        | '}'
+                                )
+                            })
+                            .to_ascii_lowercase()
+                    ));
+                    redact_next = true;
+                    auth_params = params;
+                    redact_next_auth = false;
+                } else {
+                    if let Some(delim) = unclosed_delim(value) {
+                        redact_quoted = Some(delim);
+                    }
+                    out.push(format!("{sep}<redacted>"));
+                }
+                continue;
             }
-            out.push("<redacted>".into());
-            continue;
+            // Plain adjacency (proof24): this token is the
+            // value, but only when secret-shaped; a plain
+            // word (`password expired`, proof15 guard on
+            // main) falls through as ordinary prose.
+            if secret_shaped(t) || unclosed_delim(t).is_some() {
+                if let Some(delim) = unclosed_delim(t) {
+                    redact_quoted = Some(delim);
+                }
+                out.push("<redacted>".into());
+                continue;
+            }
         }
         if redact_next {
             if auth_params {
@@ -2921,9 +3067,29 @@ pub fn fingerprint_message(message: &str) -> String {
                 auth_params = params;
             } else {
                 if sensitive_key(core) {
-                    pending_key = true;
-                    pending_auth = authorization_key(core);
-                    pending_cookie = cookie_key(core);
+                    // `"password":` / `"password"=` glue the
+                    // separator to the quoted key: the next
+                    // token is the value whatever its shape
+                    // (main arms redact_next via its
+                    // key=value branch; proof15 form). A
+                    // quoted Cookie key arms cookie-params
+                    // mode instead (proof25 union).
+                    let glued_sep = t
+                        .trim_matches(|c| matches!(c, ',' | ';' | '"' | '\'' | '`'))
+                        .ends_with([':', '=']);
+                    if glued_sep {
+                        if cookie_key(core) {
+                            cookie_params = true;
+                            cookie_first = true;
+                        } else {
+                            redact_next = true;
+                            redact_next_auth = authorization_key(core);
+                        }
+                    } else {
+                        pending_key = true;
+                        pending_auth = authorization_key(core);
+                        pending_cookie = cookie_key(core);
+                    }
                 }
                 if t.starts_with(['"', '`']) {
                     if let Some(delim) = unclosed_delim(t) {
@@ -2940,7 +3106,10 @@ pub fn fingerprint_message(message: &str) -> String {
             let (key, rest) = t.split_at(sep);
             let value = &rest[1..];
             let key_core = key.trim_matches(|c| {
-                matches!(c, ',' | ';' | '(' | '[' | '{' | '"' | '\'' | '`' | '<')
+                matches!(
+                    c,
+                    ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '<' | '>'
+                )
             });
             if !key_core.is_empty() && sensitive_key(key_core) {
                 if cookie_key(key_core) {
@@ -2954,13 +3123,13 @@ pub fn fingerprint_message(message: &str) -> String {
                     continue;
                 }
                 if value.is_empty() {
-                    out.push(format!("{}{}", map_token(key), &rest[..1]));
+                    out.push(format!("{}{}", map_token(key_core), &rest[..1]));
                     redact_next = true;
                     redact_next_auth = authorization_key(key_core);
                 } else if let Some(params) = auth_scheme(value) {
                     out.push(format!(
                         "{}{}{}",
-                        map_token(key),
+                        map_token(key_core),
                         &rest[..1],
                         value
                             .trim_matches(|c| {
@@ -2975,7 +3144,7 @@ pub fn fingerprint_message(message: &str) -> String {
                     if let Some(delim) = unclosed_delim(value) {
                         redact_quoted = Some(delim);
                     }
-                    out.push(format!("{}{}<redacted>", map_token(key), &rest[..1]));
+                    out.push(format!("{}{}<redacted>", map_token(key_core), &rest[..1]));
                     if let Some(params) = raw_arm {
                         redact_next = true;
                         auth_params = params;
@@ -2991,7 +3160,7 @@ pub fn fingerprint_message(message: &str) -> String {
                 continue;
             }
             if !key_core.is_empty() && email_like(value) {
-                out.push(format!("{}{}<email>", map_token(key), &rest[..1]));
+                out.push(format!("{}{}<email>", map_token(key_core), &rest[..1]));
                 continue;
             }
         }
@@ -3011,7 +3180,11 @@ pub fn fingerprint_message(message: &str) -> String {
             continue;
         }
         let mapped = map_token(t);
-        let scheme = auth_scheme(t);
+        // Bare scheme words arm only when unambiguous
+        // (main proof23 landing); ambiguous words like
+        // `token` stay readable outside Authorization
+        // context.
+        let scheme = bare_auth_scheme(t);
         if let Some(params) = scheme {
             redact_next = true;
             auth_params = params;

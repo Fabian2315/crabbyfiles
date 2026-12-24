@@ -28,8 +28,9 @@ pub const MAX_SERIALIZED_BYTES: usize = 16_000_000;
 /// (each up to `MAX_TEXT_BYTES`) in memory at once.
 pub const MAX_SQUASH_TEXT_BYTES: usize = 32_000_000;
 /// Aggregate cap on replay work (bytes memmoved/compared/
-/// copied) when [`UndoTree::deserialize`] reconstructs the
-/// current text: per-node and serialised caps alone allowed
+/// copied) along any root -> node path in a tree accepted
+/// by [`UndoTree::deserialize`]: per-node and serialised
+/// caps alone allowed
 /// 20k one-byte inserts at offset 0 into a 200k text —
 /// ~4 GB of memmove from a ~1 MB file (proof15).
 /// Deserialise refuses past the budget instead of grinding.
@@ -940,6 +941,19 @@ impl UndoTree {
         // every branch); length/position honesty is.
         let mut text_lens: Vec<usize> = vec![0; raw_nodes.len()];
         text_lens[ROOT] = root_text.len();
+        // Replay-work budget (proof15): reconstructing any
+        // node's text applies each delta on the root -> node
+        // path with `replace_range`, memmoving the tail
+        // after the edit. Charge tail + removed + inserted
+        // per node, cumulative root -> node in this same
+        // parent-first pass, and refuse if *any* path
+        // exceeds the cap: budgeting only root -> current
+        // let a forged side chain (current at the root)
+        // deserialize and land quadratic replay on a later
+        // goto/text_at/redo. Inverse replay charges the
+        // same tail, so a goto between two budgeted nodes
+        // is bounded by twice the cap.
+        let mut replay_work: Vec<usize> = vec![0; raw_nodes.len()];
         for i in 1..raw_nodes.len() {
             let parent = raw_nodes[i].parent.unwrap_or(ROOT);
             let parent_len = text_lens[parent];
@@ -952,31 +966,18 @@ impl UndoTree {
                 return Err("history node text exceeds cap".to_string());
             }
             text_lens[i] = len;
+            let tail = parent_len - node.pos - node.removed.len();
+            replay_work[i] = replay_work[parent]
+                .saturating_add(tail)
+                .saturating_add(node.removed.len())
+                .saturating_add(node.inserted.len());
+            if replay_work[i] > MAX_DESERIALIZE_REPLAY_BYTES {
+                return Err("history replay work exceeds cap".to_string());
+            }
         }
         let current = current.ok_or("missing current id")?;
         if current >= raw_nodes.len() {
             return Err("current id out of range".to_string());
-        }
-        // Replay-work budget (proof15): reconstructing the
-        // current text applies each delta on the root ->
-        // current path with `replace_range`, memmoving the
-        // tail after the edit. Charge tail + removed +
-        // inserted per node and refuse past the cap before
-        // doing any of it.
-        let mut replay_work = 0usize;
-        let mut cursor = current;
-        while let Some(parent) = raw_nodes[cursor].parent {
-            let node = &raw_nodes[cursor];
-            let tail =
-                text_lens[parent].saturating_sub(node.pos.saturating_add(node.removed.len()));
-            replay_work = replay_work
-                .saturating_add(tail)
-                .saturating_add(node.removed.len())
-                .saturating_add(node.inserted.len());
-            if replay_work > MAX_DESERIALIZE_REPLAY_BYTES {
-                return Err("history replay work exceeds cap".to_string());
-            }
-            cursor = parent;
         }
         let mut tree = UndoTree {
             nodes: raw_nodes,
@@ -1447,5 +1448,181 @@ mod tests {
             node\t2\t0\t2\t999\tbad\t\t B\n\
             current\t1\n";
         assert!(UndoTree::deserialize(forged).is_err());
+    }
+
+    // A deliberately simple model: a complete immutable text snapshot for
+    // each history node. It never applies or inverts UndoTree's deltas.
+    #[derive(Debug)]
+    struct SnapshotModel {
+        states: Vec<String>,
+        parents: Vec<Option<usize>>,
+        children: Vec<Vec<usize>>,
+        preferred: Vec<Option<usize>>,
+        current: usize,
+    }
+
+    impl SnapshotModel {
+        fn new(text: &str) -> Self {
+            Self {
+                states: vec![text.to_owned()],
+                parents: vec![None],
+                children: vec![Vec::new()],
+                preferred: vec![None],
+                current: 0,
+            }
+        }
+
+        fn edit(&mut self, start: usize, end: usize, replacement: &str) -> usize {
+            if start == end && replacement.is_empty() {
+                return self.current;
+            }
+            let mut text = self.states[self.current].clone();
+            text.replace_range(start..end, replacement);
+            let id = self.states.len();
+            self.states.push(text);
+            self.parents.push(Some(self.current));
+            self.children.push(Vec::new());
+            self.preferred.push(None);
+            self.children[self.current].push(id);
+            self.preferred[self.current] = Some(id);
+            self.current = id;
+            id
+        }
+
+        fn visit(&mut self, target: usize) {
+            // Walking from a target directly to the model root defines
+            // the preferred child of every ancestor on the selected branch.
+            let mut child = target;
+            while let Some(parent) = self.parents[child] {
+                self.preferred[parent] = Some(child);
+                child = parent;
+            }
+            self.current = target;
+        }
+
+        fn undo(&mut self) -> bool {
+            if let Some(parent) = self.parents[self.current] {
+                self.visit(parent);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn redo(&mut self) -> bool {
+            if let Some(child) = self.preferred[self.current] {
+                self.visit(child);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    // Xorshift64: reproducible, no wall clock or new dependency.
+    fn next_index(state: &mut u64, len: usize) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state % len as u64) as usize
+    }
+
+    #[test]
+    fn branching_undo_matches_snapshot_model() {
+        let inserts = ["a", "é", "☕", "\n", "🎉", "xy", "\t"];
+        for seed in [0xA162_2521_u64, 0x6011_0B2B, 0xDEAD_BEEF] {
+            let mut rng = seed;
+            let mut tree = UndoTree::new("café ☕", 0).unwrap();
+            let mut model = SnapshotModel::new("café ☕");
+            let mut counts = [0_usize; 5];
+
+            for step in 0..1500 {
+                let operation = next_index(&mut rng, counts.len());
+                counts[operation] += 1;
+                let context = format!("seed={seed:#x} step={step} op={operation}");
+                match operation {
+                    0 | 1 => {
+                        let text = &model.states[model.current];
+                        let boundaries: Vec<_> = text
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .chain(std::iter::once(text.len()))
+                            .collect();
+                        let from = next_index(&mut rng, boundaries.len());
+                        let (start, end, replacement) = if operation == 0 {
+                            let pos = boundaries[from];
+                            (pos, pos, inserts[next_index(&mut rng, inserts.len())])
+                        } else {
+                            let to = next_index(&mut rng, boundaries.len());
+                            (boundaries[from.min(to)], boundaries[from.max(to)], "")
+                        };
+                        let expected = model.edit(start, end, replacement);
+                        let actual = tree
+                            .commit_range(start, end, replacement, "seeded", step)
+                            .unwrap_or_else(|err| panic!("{context}: {err}"));
+                        assert_eq!(actual, expected, "{context}");
+                    }
+                    2 => assert_eq!(tree.undo().unwrap(), model.undo(), "{context}"),
+                    3 => assert_eq!(tree.redo().unwrap(), model.redo(), "{context}"),
+                    4 => {
+                        let target = next_index(&mut rng, model.states.len());
+                        model.visit(target);
+                        tree.goto(target)
+                            .unwrap_or_else(|err| panic!("{context}: {err}"));
+                    }
+                    _ => unreachable!(),
+                }
+
+                assert_eq!(tree.current(), model.current, "{context}");
+                assert_eq!(tree.text(), model.states[model.current], "{context}");
+                assert_eq!(tree.node_count(), model.states.len(), "{context}");
+                assert_eq!(
+                    tree.can_undo(),
+                    model.parents[model.current].is_some(),
+                    "{context}"
+                );
+                assert_eq!(
+                    tree.can_redo(),
+                    model.preferred[model.current].is_some(),
+                    "{context}"
+                );
+                let sample = next_index(&mut rng, model.states.len());
+                assert_eq!(
+                    tree.text_at(sample).unwrap(),
+                    model.states[sample],
+                    "{context}"
+                );
+            }
+            assert!(counts.iter().all(|&count| count > 0), "seed={seed:#x}");
+            assert!(model.children.iter().any(|c| c.len() > 1), "seed={seed:#x}");
+        }
+    }
+
+    #[test]
+    fn branching_undo_root_and_leaf_are_noops() {
+        let mut tree = UndoTree::new("root", 0).unwrap();
+        let root = tree.current();
+        assert!(!tree.undo().unwrap());
+        assert_eq!(tree.current(), root);
+        assert_eq!(tree.text(), "root");
+
+        let a = tree.commit(4, "", " A", "first", 1).unwrap();
+        assert!(tree.undo().unwrap());
+        let b = tree.commit(4, "", " B", "second", 2).unwrap();
+        assert!(!tree.redo().unwrap());
+        assert_eq!(tree.current(), b);
+        assert_eq!(tree.text(), "root B");
+
+        assert!(tree.undo().unwrap());
+        assert!(tree.redo_to(a).unwrap());
+        assert_eq!(tree.text(), "root A");
+        assert!(!tree.redo().unwrap());
+        assert_eq!(tree.current(), a);
+        assert!(tree.undo().unwrap());
+        assert!(!tree.undo().unwrap());
+        assert_eq!(tree.text(), "root");
+        assert!(tree.redo().unwrap());
+        assert_eq!(tree.current(), a);
+        assert_eq!(tree.text(), "root A");
     }
 }

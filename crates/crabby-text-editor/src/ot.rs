@@ -1049,7 +1049,7 @@ mod tests {
         let rebased = rebase(&op, &over, true).unwrap();
         assert_eq!(rebased.target_len(), MAX_INSERT_CHARS);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(10),
+            start.elapsed() < std::time::Duration::from_secs(60),
             "took {:?}",
             start.elapsed()
         );

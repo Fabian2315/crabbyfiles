@@ -70,7 +70,23 @@ impl LoginUser {
 
     /// Up-to-two-letter avatar initials drawn in a circle.
     pub fn initials(&self) -> String {
-        crabby_auth::initials_for(&self.display_name, &self.username)
+        // A word starting with a format/combining character
+        // (bidi override, stray accent) must not yield that
+        // invisible mark as the avatar initial.
+        let cleaned: String = self
+            .display_name
+            .split_whitespace()
+            .map(|word| {
+                word.trim_start_matches(|c: char| {
+                    c.is_control()
+                        || crabby_auth::is_format_spoof(c)
+                        || ('\u{300}'..='\u{36f}').contains(&c)
+                })
+            })
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        crabby_auth::initials_for(&cleaned, &self.username)
     }
 }
 
@@ -283,7 +299,14 @@ impl PowerMenu {
     /// the dialog resets to idle instead of planning.
     pub fn request_at(&mut self, action: PowerAction, now_unix: i64) {
         self.phase = PowerPhase::Confirming(action);
-        self.confirm_deadline_unix = Some(now_unix.saturating_add(POWER_CONFIRM_TIMEOUT_SECS));
+        // Overflow must not saturate into a never-expiring
+        // confirmation: an unrepresentable deadline is
+        // already expired (proof19).
+        self.confirm_deadline_unix = Some(
+            now_unix
+                .checked_add(POWER_CONFIRM_TIMEOUT_SECS)
+                .unwrap_or(i64::MIN),
+        );
     }
     pub fn cancel(&mut self) {
         self.phase = PowerPhase::Idle;
@@ -294,21 +317,59 @@ impl PowerMenu {
         matches!(self.phase, PowerPhase::Confirming(_))
             && self
                 .confirm_deadline_unix
-                .map(|deadline| now_unix > deadline)
+                .map(|deadline| {
+                    // Confirming before the request time
+                    // (clock stepped back) cannot prove
+                    // freshness either (proof19).
+                    now_unix > deadline
+                        || now_unix < deadline.saturating_sub(POWER_CONFIRM_TIMEOUT_SECS)
+                })
                 .unwrap_or(false)
+    }
+    /// True while a confirmation is still pending at
+    /// `now_unix`: confirming and not past its deadline.
+    /// A deadline-less legacy request stays pending (it
+    /// has no expiry to pass); an expired one is no
+    /// longer confirmable, so snapshot/diagnostics must
+    /// not report it as pending (proof17).
+    pub(crate) fn confirmation_pending(&self, now_unix: i64) -> bool {
+        matches!(self.phase, PowerPhase::Confirming(_)) && !self.confirmation_expired(now_unix)
     }
     /// Confirm, honouring the deadline from `request_at`. An
     /// expired confirmation resets to idle and plans nothing.
     pub fn confirm_at(&mut self, now_unix: i64) -> Option<&'static str> {
+        // A deadline-less (legacy/forged) confirmation cannot
+        // prove freshness against a clock (proof14).
+        if matches!(self.phase, PowerPhase::Confirming(_)) && self.confirm_deadline_unix.is_none() {
+            self.cancel();
+            return None;
+        }
         if self.confirmation_expired(now_unix) {
             self.cancel();
             return None;
         }
-        self.confirm()
+        match self.phase {
+            PowerPhase::Confirming(action) => {
+                self.phase = PowerPhase::PlannedNotExecuted(action);
+                self.confirm_deadline_unix = None;
+                Some(action.plan())
+            }
+            _ => None,
+        }
     }
     /// Confirm the pending action. Returns the plan text. This is
-    /// the terminal state — nothing is executed, ever.
+    /// the terminal state — nothing is executed, ever. A
+    /// deadline-bearing request (`request_at`) cannot be
+    /// confirmed here: this path has no clock, so it cannot
+    /// prove the confirmation is still fresh. It refuses
+    /// (leaving the dialog pending) instead of bypassing the
+    /// deadline; callers with a clock use `confirm_at`.
     pub fn confirm(&mut self) -> Option<&'static str> {
+        // A recorded deadline can only be honoured by
+        // confirm_at(now); the timeless path must not bypass it.
+        if self.confirm_deadline_unix.is_some() {
+            return None;
+        }
         match self.phase {
             PowerPhase::Confirming(action) => {
                 self.phase = PowerPhase::PlannedNotExecuted(action);
@@ -428,10 +489,12 @@ impl LocalePicker {
         self.keyboard = cycle(self.keyboard, KEYBOARDS.len(), forward);
     }
     pub fn locale(&self) -> &'static LocaleOption {
-        &LOCALES[self.locale.min(LOCALES.len() - 1)]
+        // Forged index falls back to default, never clamps to
+        // a real unrelated locale (proof14).
+        LOCALES.get(self.locale).unwrap_or(&LOCALES[0])
     }
     pub fn keyboard(&self) -> &'static KeyboardLayout {
-        &KEYBOARDS[self.keyboard.min(KEYBOARDS.len() - 1)]
+        KEYBOARDS.get(self.keyboard).unwrap_or(&KEYBOARDS[0])
     }
     /// Match a `LANG`-style value to a known locale, if present.
     /// Accepts `de_DE.UTF-8`, `de_DE`, `de_DE@euro` and a bare
@@ -441,17 +504,59 @@ impl LocalePicker {
     /// prefix-match its way to a locale.
     pub fn from_lang(lang: &str) -> Self {
         let mut p = Self::default();
-        let lang = lang.trim();
-        if lang.is_empty() || lang.len() > 64 {
+        // Exact LANG grammar, no trim-repair: a padded,
+        // format-spoofed or junk-suffixed value is not a
+        // locale anyone configured. Shape:
+        //   C | POSIX | lang[_territory][.encoding][@modifier]
+        // with lowercase language, uppercase territory,
+        // encoding of ASCII alphanumerics/'-'/'_' and a
+        // lowercase modifier.
+        if lang.is_empty()
+            || lang.len() > 64
+            || lang.chars().any(|c| c.is_control() || c.is_whitespace())
+            || lang.chars().any(crabby_auth::is_format_spoof)
+        {
+            return p;
+        }
+        if lang == "C" || lang == "POSIX" {
+            return p;
+        }
+        let (rest, modifier) = match lang.split_once('@') {
+            Some((rest, modifier)) => (rest, Some(modifier)),
+            None => (lang, None),
+        };
+        if let Some(m) = modifier {
+            // Only the modifier locale writers emit here
+            // (proof14): `de@anything` is not a selection.
+            if m != "euro" {
+                return p;
+            }
+        }
+        let (base, encoding) = match rest.split_once('.') {
+            Some((base, encoding)) => (base, Some(encoding)),
+            None => (rest, None),
+        };
+        if let Some(e) = encoding {
+            // Canonical UTF-8 spellings only (proof14).
+            if !matches!(e, "UTF-8" | "utf8" | "UTF8") {
+                return p;
+            }
+        }
+        let language_ok =
+            |l: &str| (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase());
+        let base_ok = match base.split_once('_') {
+            Some((language, territory)) => {
+                language_ok(language)
+                    && territory.len() == 2
+                    && territory.bytes().all(|b| b.is_ascii_uppercase())
+            }
+            None => language_ok(base),
+        };
+        if !base_ok {
             return p;
         }
         if let Some(i) = LOCALES.iter().position(|l| l.code == lang) {
             p.locale = i;
-            return p;
-        }
-        // Strip `.encoding` and `@modifier` suffixes.
-        let base = lang.split(['.', '@']).next().unwrap_or("").trim();
-        if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
             return p;
         }
         // Full language_territory match on a component boundary.
@@ -482,9 +587,11 @@ fn cycle(i: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
         return 0;
     }
-    // Normalise first: the picker fields are public, so a stale
-    // or forged index (up to usize::MAX) must not overflow.
-    let i = i % len;
+    // A forged/out-of-range index falls back to the default
+    // (as locale()/keyboard() do, proof14) and steps from
+    // there (proof16): modulo would silently adopt it as an
+    // unrelated real selection.
+    let i = if i >= len { 0 } else { i };
     if forward {
         (i + 1) % len
     } else {
@@ -590,12 +697,19 @@ impl SecureEntry {
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
             CredentialKind::Pin => c.is_ascii_digit(),
+            // Parity with CredentialEntry/SecretAnswer: the
+            // length mirror and the real buffer must accept
+            // exactly the same characters. The shared
+            // crabby_auth::is_format_spoof set is a superset
+            // of proof16's invisible-char list (soft hyphen,
+            // ALM, MVS, variation selectors, CGJ, Khmer
+            // inherent, tags), so this keeps both contracts.
             CredentialKind::Password => {
                 !c.is_control()
-                    && !matches!(c,
-                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
+                    && !crabby_auth::is_format_spoof(c)
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -691,6 +805,11 @@ pub enum SubmitResult {
     },
     EntryTooShort,
     NoUserSelected,
+    /// No desktop session to sign into: a greeter
+    /// configuration fault, not a wrong credential. The
+    /// authenticator is not consulted and no lockout penalty
+    /// is recorded.
+    NoSessionSelected,
     /// Demo flow already signed in; submit again is refused
     /// rather than re-running the authenticator.
     AlreadySignedInDemo,
@@ -828,6 +947,11 @@ impl GreeterController {
     /// Route one typed character: counted-and-discarded normally,
     /// into the secure buffer (length mirror only) in greetd mode.
     pub fn entry_push(&mut self, c: char) -> bool {
+        // Entry only at the greeter with a user selected
+        // (proof24), mirroring crabby-lock.
+        if self.phase != GreeterPhase::Greeter || self.users.is_empty() {
+            return false;
+        }
         match &mut self.secure_entry {
             Some(secure) => {
                 if !secure.push(self.entry.kind, c) {
@@ -855,20 +979,30 @@ impl GreeterController {
         self.entry.clear();
     }
     pub fn entry_set_kind(&mut self, kind: CredentialKind) {
-        if let Some(secure) = &mut self.secure_entry {
-            secure.clear();
-        }
+        // Switching credential kind discards the typed entry
+        // entirely: clearing only the secure buffer left the
+        // mirror length (and, without secure entry, a PIN
+        // typed as a password) submittable under the new kind.
+        self.entry_clear();
         self.entry.set_kind(kind);
     }
     /// Record a greetd/PAM rejection in the per-user lockout
     /// counters. Returns (failures, lockout_secs).
     pub fn note_auth_failure(&mut self, username: &str, now_unix: i64) -> (u32, i64) {
+        // Only known users get lockout state: arbitrary typed
+        // usernames must not grow this vec without bound.
+        if !self.users.iter().any(|u| u.username == username) {
+            return (0, 0);
+        }
         let policy = self.policy;
         let state = self.lockout_mut(username);
         let lockout_secs = state.record_failure(&policy, now_unix);
         (state.consecutive_failures, lockout_secs)
     }
     pub fn note_auth_success(&mut self, username: &str) {
+        if !self.users.iter().any(|u| u.username == username) {
+            return;
+        }
         self.lockout_mut(username).record_success();
     }
     /// Family-limits refusal for starting a greetd conversation
@@ -889,7 +1023,11 @@ impl GreeterController {
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
         self.family_gate = gate;
         self.family_gate_error = None;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     /// Record that an explicitly configured gate file failed
@@ -900,7 +1038,11 @@ impl GreeterController {
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
         self.family_gate = None;
         self.family_gate_error = error;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     pub fn family_gate_error(&self) -> Option<&str> {
@@ -999,7 +1141,10 @@ impl GreeterController {
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(u) = self.current_user() {
-            self.announcement = format!("Signing in as {}. Enter your password.", u.display_name);
+            self.announcement = format!(
+                "Signing in as {}. Enter your password.",
+                crate::shell::sanitize_display_text(&u.display_name, 64)
+            );
         }
         true
     }
@@ -1014,7 +1159,11 @@ impl GreeterController {
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(s) = self.current_session() {
-            self.announcement = format!("Session: {} ({}).", s.name, s.kind.label());
+            self.announcement = format!(
+                "Session: {} ({}).",
+                crate::shell::sanitize_display_text(&s.name, 64),
+                s.kind.label()
+            );
         }
         true
     }
@@ -1058,9 +1207,12 @@ impl GreeterController {
         }
         EntryFeedback::WrongEntry {
             failures: state.consecutive_failures,
+            // The lockout delay clamps free_attempts to 100;
+            // feedback must not promise more than that.
             attempts_before_lockout: self
                 .policy
                 .free_attempts
+                .min(100)
                 .saturating_add(1)
                 .saturating_sub(state.consecutive_failures),
         }
@@ -1104,10 +1256,14 @@ impl GreeterController {
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
-        let session_id = self
-            .current_session()
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
+        let Some(session_id) = self.current_session().map(|s| s.id.clone()) else {
+            // No session selected is not a sign-in target; an
+            // empty session id must not reach the authenticator,
+            // and it is not a credential failure (no lockout).
+            self.entry_clear();
+            self.announcement = "No desktop session is available to sign into.".into();
+            return SubmitResult::NoSessionSelected;
+        };
         let remaining = self.lockout_state(&username).remaining_secs(now_unix);
         if remaining > 0 {
             // A credential typed during lockout must not sit
@@ -1446,9 +1602,11 @@ mod shell_depth_tests {
         assert!(p.confirmation_expired(2_000 + POWER_CONFIRM_TIMEOUT_SECS + 1));
         assert_eq!(p.confirm_at(2_100), None, "stale dialog plans nothing");
         assert_eq!(p.phase, PowerPhase::Idle);
-        // Overflow-safe deadline.
+        // Overflow deadline is already expired, never a
+        // never-expiring confirmation (proof19).
         p.request_at(PowerAction::Sleep, i64::MAX - 1);
-        assert_eq!(p.confirm_deadline_unix, Some(i64::MAX));
+        assert_eq!(p.confirm_deadline_unix, Some(i64::MIN));
+        assert_eq!(p.confirm_at(i64::MAX), None);
     }
 
     #[test]
@@ -1827,5 +1985,400 @@ mod hostile_submit_tests {
         assert_eq!(failures, 1);
         c.note_auth_success("family");
         assert_eq!(c.lockout_state("family").consecutive_failures, 0);
+    }
+
+    #[test]
+    fn proof5_lockout_recording_bounded_to_known_users() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        for i in 0..600 {
+            c.note_auth_failure(&format!("ghost{i}"), 100);
+        }
+        assert_eq!(
+            c.lockout_state("ghost599").consecutive_failures,
+            0,
+            "unknown usernames must not grow lockout state"
+        );
+        let (failures, _) = c.note_auth_failure("roshan", 100);
+        assert_eq!(failures, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn select_announcements_are_sanitised() {
+        let users = vec![
+            LoginUser::new("a", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("b", "Evil\u{202e}\u{1b}[31m", 1001, "/bin/bash", "", false),
+        ];
+        let sessions = vec![
+            DesktopSession::sample("s1", "One", SessionKind::Wayland),
+            DesktopSession::sample("s2", "Evil\u{202e}Session", SessionKind::Wayland),
+        ];
+        let mut c = GreeterController::new(users, sessions, "test".into(), "test".into());
+        assert!(c.select_user(1));
+        assert!(!c.announcement.contains('\u{202e}') && !c.announcement.contains('\u{1b}'));
+        assert!(c.select_session(1));
+        assert!(!c.announcement.contains('\u{202e}'));
+    }
+    #[test]
+    fn entry_set_kind_clears_mirror_and_secure() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "test".into(),
+            "test".into(),
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        c.entry_set_kind(CredentialKind::Pin);
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.secure_entry.as_ref().map(|e| e.char_len()), Some(0));
+    }
+    #[test]
+    fn family_offset_is_clamped_to_real_timezones() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "test".into(),
+            "test".into(),
+        );
+        c.set_family_gate(None, i32::MAX);
+        assert_eq!(c.family_offset_min, 14 * 60);
+        c.set_family_gate_load_error(Some("x".into()), i32::MIN);
+        assert_eq!(c.family_offset_min, -12 * 60);
+    }
+    #[test]
+    fn initials_skip_format_and_combining_leaders() {
+        let u = LoginUser::new("alice", "\u{202e}Alice Smith", 1000, "/bin/bash", "", false);
+        assert_eq!(u.initials(), "AS");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_deadline_bearing_confirmation_cannot_use_confirm() {
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        // confirm() has no clock: it must not bypass the deadline.
+        assert_eq!(p.confirm(), None);
+        // Main (proof70) semantics: the refused clock-less
+        // confirm leaves the dialog pending for confirm_at.
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::ShutDown));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_secure_entry_power_deadline_feedback_and_no_session() {
+        let mut e = SecureEntry::new();
+        for c in [
+            '\u{a0}', '\u{ad}', '\u{61c}', '\u{180e}', '\u{2065}', '\u{206a}', '\u{2800}',
+            '\u{17b4}', '\u{ffa0}', '\u{fe0f}',
+        ] {
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "{c:?} must match CredentialEntry refusal"
+            );
+        }
+        assert!(e.is_empty());
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        assert_eq!(
+            p.confirm(),
+            None,
+            "confirm() must not bypass a recorded deadline"
+        );
+        assert!(p.confirm_at(1_010).is_some());
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.policy.free_attempts = u32::MAX;
+        c.note_auth_failure("roshan", 1_000);
+        match c.feedback(1_000) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => assert!(attempts_before_lockout <= 101, "{attempts_before_lockout}"),
+            other => panic!("{other:?}"),
+        }
+        let mut c = GreeterController::new(sample_users(), Vec::new(), "s".into(), "s".into());
+        for ch in "hunter2!".chars() {
+            assert!(c.entry_push(ch));
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(
+            c.submit(&mut demo, 1_000),
+            SubmitResult::NoSessionSelected,
+            "no session selected is not a sign-in"
+        );
+        assert!(c.entry.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    #[test]
+    fn proof154_from_lang_exact_grammar() {
+        // Canonical LANG shapes still match.
+        for (lang, code) in [
+            ("de_DE.UTF-8", "de_DE.UTF-8"),
+            ("de_DE", "de_DE.UTF-8"),
+            ("de", "de_DE.UTF-8"),
+            ("fr_FR@euro", "fr_FR.UTF-8"),
+            ("de_DE.UTF-8@euro", "de_DE.UTF-8"),
+            ("C", "en_US.UTF-8"),
+            ("POSIX", "en_US.UTF-8"),
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                code,
+                "{lang:?}"
+            );
+        }
+        // Padded, format-spoofed or junk-suffixed values are
+        // not repaired into a locale nobody configured.
+        for lang in [
+            " de_DE.UTF-8",
+            "de_DE.UTF-8 ",
+            "de_DE.UTF-8\n",
+            "\u{a0}de_DE",
+            "de\u{200b}_DE",
+            "de_DE@!!!",
+            "de_DE.",
+            "de@",
+            "de.",
+            "de_DE.UTF-8.junk",
+            "de_DE .UTF-8",
+            "de_DE@euro@x",
+            "de_DE@euro.UTF-8",
+            "de_DE..UTF-8",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                "en_US.UTF-8",
+                "{lang:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_submit_without_session_is_not_credential_failure() {
+        let mut c = GreeterController::new(sample_users(), vec![], "s".into(), "s".into());
+        for ch in "secret".chars() {
+            c.entry_push(ch);
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(c.submit(&mut demo, 1_000), SubmitResult::NoSessionSelected);
+        assert_eq!(
+            c.current_lockout().consecutive_failures,
+            0,
+            "no-session consumed lockout"
+        );
+        assert_eq!(c.phase, GreeterPhase::Greeter);
+    }
+    #[test]
+    fn proof7_lockout_feedback_clamps_free_attempts() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.policy.free_attempts = u32::MAX;
+        let user = c.current_user().unwrap().username.clone();
+        c.note_auth_failure(&user, 1_000);
+        match c.feedback(1_000) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => {
+                assert!(
+                    attempts_before_lockout <= 100,
+                    "claimed {attempts_before_lockout} free attempts"
+                );
+            }
+            other => panic!("expected WrongEntry, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_deadline_less_confirmation_cannot_confirm_at_any_time() {
+        let mut p = PowerMenu::default();
+        p.request(PowerAction::ShutDown);
+        assert_eq!(
+            p.confirm_at(i64::MAX),
+            None,
+            "no-deadline dialog confirmed at i64::MAX"
+        );
+        assert_eq!(p.phase, PowerPhase::Idle);
+    }
+    #[test]
+    fn proof14_forged_locale_index_and_junk_lang_fall_back() {
+        let p = LocalePicker {
+            locale: 999,
+            keyboard: 999,
+        };
+        assert_eq!(p.locale().code, LocalePicker::default().locale().code);
+        assert_eq!(p.keyboard().code, LocalePicker::default().keyboard().code);
+        for lang in [
+            "de_DE.UTF-8;evil",
+            "de@anything",
+            " de_DE ",
+            "de_DE@euro;junk",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                LocalePicker::default().locale().code,
+                "{lang:?} repaired into a locale"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_secure_entry_refuses_invisible_format_chars() {
+        for c in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{fe0f}',
+            '\u{34f}',
+            '\u{17b4}',
+            '\u{e0061}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c) && e.char_len() == 0,
+                "invisible U+{:04X} accepted into secure entry",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn proof16_forged_picker_index_cycles_from_default_not_modulo() {
+        // locale()/keyboard() fall back to the default for a
+        // forged index (proof14); cycling must step from that
+        // default, not adopt the forged index modulo the list.
+        let mut p = LocalePicker {
+            locale: 7,
+            keyboard: usize::MAX,
+        };
+        p.cycle_locale(true);
+        assert_eq!(p.locale, 1, "forged locale index adopted modulo");
+        p.cycle_keyboard(true);
+        assert_eq!(p.keyboard, 1, "forged keyboard index adopted modulo");
+        let mut q = LocalePicker {
+            locale: 7,
+            keyboard: usize::MAX,
+        };
+        q.cycle_locale(false);
+        assert_eq!(
+            q.locale,
+            LOCALES.len() - 1,
+            "backward step not from default"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_secure_entry_refuses_extra_invisible_chars() {
+        // The display sanitiser strips these invisible /
+        // filler characters; a masked credential must not
+        // accept what the screen cannot show either.
+        let mut accepted = Vec::new();
+        for cp in [
+            0x180b, 0x180c, 0x180d, 0xfff9, 0xfffa, 0xfffb, 0x1bca0, 0x1d173, 0x13430, 0xfffc,
+            0x115f, 0x1160, 0x3164, 0xffa0, 0x2800,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            let mut e = SecureEntry::new();
+            if e.push(CredentialKind::Password, c) || e.char_len() != 0 {
+                accepted.push(cp);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "invisible chars accepted into secure entry: {accepted:04x?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_power_confirm_clock_backwards_or_overflow_refuses() {
+        // Confirming at a time before the request (clock
+        // stepped back) cannot prove freshness.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, 1_000_000);
+        assert_eq!(menu.confirm_at(500_000), None);
+        // A request near i64::MAX saturates the deadline to
+        // "never expires" instead of refusing.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, i64::MAX - 1);
+        assert_eq!(menu.confirm_at(i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_ranges_refused_in_entry() {
+        for c in ['\u{fff0}', '\u{e0000}', '\u{e0080}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "invisible {c:?} accepted into masked entry"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_entry_push_refused_after_sign_in_or_no_user() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        c.enable_secure_entry();
+        c.phase = GreeterPhase::SignedInDemo;
+        assert!(!c.entry_push('x'), "secret accepted after sign-in");
+        assert_eq!(c.entry.len(), 0);
+        let mut empty =
+            GreeterController::new(Vec::new(), sample_sessions(), "s".into(), "s".into());
+        empty.enable_secure_entry();
+        assert!(!empty.entry_push('x'), "secret accepted with no user");
+        assert_eq!(empty.entry.len(), 0);
     }
 }

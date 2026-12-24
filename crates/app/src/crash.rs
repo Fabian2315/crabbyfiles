@@ -35,17 +35,26 @@ pub(crate) fn running_marker(session_path: &Path) -> PathBuf {
 
 /// True when a previous run left its marker behind.
 pub(crate) fn previous_exit_unclean(session_path: &Path) -> bool {
-    running_marker(session_path).is_file()
+    // A planted symlink is not a previous run's marker.
+    std::fs::symlink_metadata(running_marker(session_path)).is_ok_and(|m| m.is_file())
 }
 
 pub(crate) fn mark_running(session_path: &Path) {
     if let Some(parent) = session_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(
-        running_marker(session_path),
-        format!("pid={}\n", std::process::id()),
-    );
+    // Never write through a planted symlink: remove whatever is
+    // there (the link itself) and create the marker fresh.
+    let marker = running_marker(session_path);
+    let _ = std::fs::remove_file(&marker);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        use std::io::Write;
+        let _ = write!(file, "pid={}\n", std::process::id());
+    }
 }
 
 pub(crate) fn mark_clean_exit(session_path: &Path) {
@@ -73,6 +82,30 @@ fn unix_now() -> u64 {
 /// actually panicking. Contains no file contents and is never sent
 /// anywhere; command-line arguments are included because they are
 /// usually just a start folder, and the log is local-only.
+/// One report field on one line: escapes cannot forge the next
+/// field, format/bidi chars are stripped, length is bounded.
+fn report_field(s: &str, cap: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if out.len() >= cap {
+            out.push_str("...");
+            break;
+        }
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn format_crash_report(
     version: &str,
     payload: &str,
@@ -81,6 +114,12 @@ pub(crate) fn format_crash_report(
     backtrace: &str,
 ) -> String {
     let args: Vec<String> = std::env::args().collect();
+    let version = report_field(version, 128);
+    let payload = report_field(payload, 2000);
+    let thread = report_field(thread, 256);
+    let location = report_field(location.unwrap_or("unknown"), 512);
+    let args = report_field(&args.join(" "), 2000);
+    let backtrace: String = backtrace.chars().take(65_536).collect();
     format!(
         "CrabbyFiles crash report\n\
          version: {version}\n\
@@ -98,8 +137,8 @@ pub(crate) fn format_crash_report(
         std::env::consts::OS,
         std::env::consts::ARCH,
         unix_now(),
-        location.unwrap_or("unknown"),
-        args.join(" "),
+        location,
+        args,
     )
 }
 
@@ -132,27 +171,76 @@ pub(crate) fn install_panic_hook(crash_dir: PathBuf) {
             &backtrace,
         );
         let _ = std::fs::create_dir_all(&crash_dir);
-        let path = crash_dir.join(format!("crash-{}.log", unix_now()));
-        if std::fs::write(&path, report).is_ok() {
+        // create_new: a same-second crash (or a planted symlink)
+        // never overwrites/truncates an existing file; the pid
+        // suffix is the fallback name latest_crash_log parses.
+        let mut written = None;
+        for name in [
+            format!("crash-{}.log", unix_now()),
+            format!("crash-{}-{}.log", unix_now(), std::process::id()),
+        ] {
+            let path = crash_dir.join(name);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                if file.write_all(report.as_bytes()).is_ok() {
+                    written = Some(path);
+                }
+                break;
+            }
+        }
+        if let Some(path) = written {
             eprintln!("crabbyfiles: crash log written to {}", path.display());
         }
         previous(info);
     }));
 }
 
-/// Newest crash log in the directory, if any.
+/// Newest crash log in the directory, if any. Only exact
+/// `crash-<unix>.log` / `crash-<unix>-<pid>.log` regular files
+/// count, compared numerically (lexicographic order breaks at
+/// digit-length boundaries and accepts planted names).
 pub(crate) fn latest_crash_log(crash_dir: &Path) -> Option<PathBuf> {
-    let mut logs: Vec<PathBuf> = std::fs::read_dir(crash_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().starts_with("crash-"))
-                .unwrap_or(false)
-        })
-        .collect();
-    logs.sort();
-    logs.pop()
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(crash_dir).ok()?.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !entry.metadata().is_ok_and(|m| m.is_file())
+            || std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stamp) = name
+            .strip_prefix("crash-")
+            .and_then(|s| s.strip_suffix(".log"))
+        else {
+            continue;
+        };
+        let (unix, pid) = match stamp.split_once('-') {
+            Some((u, p)) => (u, Some(p)),
+            None => (stamp, None),
+        };
+        let canonical = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
+        if !canonical(unix) || pid.is_some_and(|p| !canonical(p)) {
+            continue;
+        }
+        let Ok(unix) = unix.parse::<u64>() else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| unix >= *b) {
+            best = Some((unix, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 impl App {
@@ -166,9 +254,43 @@ impl App {
                 self.states.get(&tab.id).map(|state| {
                     let mut saved = crabby_core::TabState::new(state.current.clone());
                     saved.pinned = tab.pinned;
+                    saved.locked = tab.locked;
                     saved.title = Some(tab.title.clone());
                     saved.history = state.history.clone();
                     saved.hist_idx = state.hist_idx;
+                    // Per-tab view state: scroll/selection are
+                    // the tab's own; sort/group come from the
+                    // live arrangement for the active folder or
+                    // the folder's remembered view otherwise.
+                    let remembered = if state.current == self.tab_ref().current {
+                        None
+                    } else {
+                        self.folder_views.get(&state.current).cloned()
+                    };
+                    let (sort_spec, group_key, collapsed_groups) = match remembered {
+                        Some(view) => (view.sort_spec, view.group_key, view.collapsed_groups),
+                        None => (
+                            self.sort_spec.clone(),
+                            self.group_key,
+                            self.collapsed_groups.clone(),
+                        ),
+                    };
+                    let mut selected: Vec<PathBuf> = state.selected.iter().cloned().collect();
+                    selected.sort();
+                    saved.view_state = crabby_core::TabViewState {
+                        sort_spec,
+                        group_key,
+                        collapsed_groups,
+                        mode: match self.view {
+                            ViewMode::List => crabby_core::ViewMode::List,
+                            ViewMode::Grid => crabby_core::ViewMode::Grid,
+                            ViewMode::Columns => crabby_core::ViewMode::Columns,
+                            ViewMode::Gallery => crabby_core::ViewMode::Gallery,
+                        },
+                        show_hidden: self.show_hidden,
+                        scroll_px: scroll_px_of(state.scroll),
+                        selected,
+                    };
                     saved.normalize();
                     saved
                 })
@@ -259,23 +381,26 @@ impl App {
             self.states.clear();
             let mut ids = Vec::new();
             for tab in &session.tabs {
-                let path = usable(&tab.path);
-                let title = tab
+                // Dead folders are pruned from history (cursor
+                // remapped to the nearest survivor), not replaced
+                // with home; only a tab with no surviving folder
+                // lands on the fallback.
+                let mut restored = tab.clone();
+                restored.prune_missing(|p| p.is_dir(), &fallback);
+                let path = restored.path.clone();
+                let title = restored
                     .title
                     .clone()
                     .unwrap_or_else(|| path.display().to_string());
                 let id = self.tabs.open(title);
-                self.tabs.set_pinned(id, tab.pinned);
+                self.tabs.set_pinned(id, restored.pinned);
+                self.tabs.set_locked(id, restored.locked);
                 let mut state = TabState::new(path);
-                // Restore back/forward history (dead folders fall
-                // back to home, consecutive duplicates collapse).
-                let mut history: Vec<PathBuf> = tab.history.iter().map(&usable).collect();
-                history.dedup();
-                if !history.is_empty() {
-                    state.hist_idx = tab.hist_idx.min(history.len() - 1);
-                    state.current = history[state.hist_idx].clone();
-                    state.history = history;
-                }
+                state.history = restored.history.clone();
+                state.hist_idx = restored.hist_idx;
+                state.current = restored.path.clone();
+                state.scroll = restored.view_state.scroll_px as f32;
+                state.selected = restored.view_state.selected.iter().cloned().collect();
                 self.states.insert(id, state);
                 ids.push(id);
             }
@@ -287,6 +412,27 @@ impl App {
             self.active_pane = 0;
             if let Some(id) = self.tabs.active_id() {
                 self.states.insert(id, TabState::new(usable(&pane.path)));
+            }
+        }
+        if session.panes.is_empty() {
+            // No pane section (older/hand-written session): the
+            // active tab's own persisted view state still
+            // restores its sort/group/view arrangement.
+            if let Some(tab) = session.tabs.get(session.active_tab) {
+                let view = &tab.view_state;
+                if *view != crabby_core::TabViewState::default() {
+                    self.sort_spec = view.sort_spec.clone();
+                    self.group_key = view.group_key;
+                    self.collapsed_groups = view.collapsed_groups.clone();
+                    self.show_hidden = view.show_hidden;
+                    self.settings.show_hidden = view.show_hidden;
+                    self.view = match view.mode {
+                        crabby_core::ViewMode::Grid => ViewMode::Grid,
+                        crabby_core::ViewMode::Columns => ViewMode::Columns,
+                        crabby_core::ViewMode::Gallery => ViewMode::Gallery,
+                        _ => ViewMode::List,
+                    };
+                }
             }
         }
         if let Some(pane) = session.panes.first() {
@@ -307,7 +453,11 @@ impl App {
                 _ => ViewMode::List,
             };
             if let Some(selected) = &pane.selected {
-                self.tab().selected = HashSet::from([selected.clone()]);
+                // A selection that no longer exists is dropped,
+                // not restored as a phantom highlight.
+                if selected.exists() {
+                    self.tab().selected = HashSet::from([selected.clone()]);
+                }
             }
         }
         self.closed_tabs = session.closed_tabs.clone();
@@ -541,5 +691,55 @@ mod tests {
         // Debug/screenshot hook: deterministic fresh start.
         assert!(!restore_on_startup(false, true));
         assert!(!restore_on_startup(true, true));
+    }
+
+    #[test]
+    fn proof67_crash_hostile() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof67-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Numeric newest, exact crash-<digits>.log regular files only.
+        for name in [
+            "crash-999999999.log",
+            "crash-1000000000.log",
+            "crash-2000000000.log.bak",
+            "crash-evil.log",
+            "crash-3000000000.txt",
+        ] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        std::fs::create_dir(dir.join("crash-4000000000.log")).unwrap();
+        assert_eq!(
+            latest_crash_log(&dir).unwrap().file_name().unwrap(),
+            "crash-1000000000.log"
+        );
+        // Single-line report fields cannot forge report lines.
+        let report = format_crash_report(
+            "0.2.0\nversion: 9.9.9",
+            "boom\nlocation: forged\u{202e}",
+            Some("a.rs:1:1\nargs: x"),
+            "main\rthread: root",
+            "bt",
+        );
+        assert_eq!(report.matches("\nversion:").count(), 1);
+        assert_eq!(report.matches("\nlocation:").count(), 1);
+        assert_eq!(report.matches("\nthread:").count(), 1);
+        assert!(!report.contains('\u{202e}'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof67_marker_symlink_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof67-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let session = dir.join("session.toml");
+        std::os::unix::fs::symlink(&victim, running_marker(&session)).unwrap();
+        mark_running(&session);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

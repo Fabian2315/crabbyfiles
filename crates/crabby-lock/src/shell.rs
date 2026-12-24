@@ -57,13 +57,21 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // joiner, Mongolian vowel separator, variation
                     // selectors, tag characters, object replacement
                     // and Hangul fillers: all invisible spoofing kit.
-                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180E}'
+                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180B}'..='\u{180F}'
+                    | '\u{1D17B}'..='\u{1D182}' | '\u{13430}'..='\u{1343F}'
                     | '\u{17B4}' | '\u{17B5}'
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
-                    | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+                    | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+                    | '\u{FFF0}'..='\u{FFF8}'
+                    | '\u{E0000}'..='\u{E00FF}'
                     | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
                     | '\u{3164}' | '\u{FFA0}'
+                    // Invisible operators, deprecated format
+                    // controls, braille blank, interlinear
+                    // annotation anchors.
+                    | '\u{2061}'..='\u{2065}' | '\u{206A}'..='\u{206F}'
+                    | '\u{2800}' | '\u{FFF9}'..='\u{FFFB}'
             );
         if c.is_whitespace() {
             pending_space = !out.is_empty();
@@ -74,6 +82,12 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         }
         if pending_space {
             if chars >= max_chars {
+                // Truncation through a space is still
+                // truncation (proof23): mark it.
+                if max_chars > 0 {
+                    out.pop();
+                    out.push('\u{2026}');
+                }
                 break;
             }
             out.push(' ');
@@ -180,6 +194,7 @@ fn network_kind_label(kind: NetworkKind) -> &'static str {
     match kind {
         NetworkKind::Wifi => "Wi-Fi",
         NetworkKind::Ethernet => "Ethernet",
+        NetworkKind::Tunnel => "Tunnel",
         NetworkKind::Offline => "Offline",
         NetworkKind::AirplaneMode => "Airplane mode",
     }
@@ -318,8 +333,9 @@ pub fn accessibility_tree(
         "Battery".into(),
         match (battery.state, battery.percent) {
             (BatteryState::NoBattery, _) => "No battery, AC power".into(),
-            (_, Some(p)) => format!("{} percent", p.min(100)),
-            (_, None) => "Battery unknown".into(),
+            // Forged >100% is unknown, not clamped (proof17).
+            (_, Some(p)) if p <= 100 => format!("{p} percent"),
+            (_, _) => "Battery unknown".into(),
         },
         if battery.is_low() {
             "Battery is low".into()
@@ -334,7 +350,14 @@ pub fn accessibility_tree(
         AccessRole::Status,
         "Network".into(),
         network_kind_label(network.kind).into(),
-        if network.vpn_active {
+        if network.vpn_active
+            && matches!(
+                network.kind,
+                crate::model::NetworkKind::Wifi
+                    | crate::model::NetworkKind::Ethernet
+                    | crate::model::NetworkKind::Tunnel
+            )
+        {
             "VPN on".into()
         } else {
             String::new()
@@ -393,7 +416,22 @@ pub fn initial_focus(nodes: &[AccessNode], a11y: &AccessibilitySettings) -> Opti
 /// ends. Unknown/non-focusable `current` starts from the first
 /// (or last, backwards) focusable node.
 pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) -> Option<String> {
-    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable).collect();
+    // Duplicate ids (forged/restored node lists) collapse to
+    // their first occurrence: stepping from "a" must reach the
+    // next distinct node, not land on the second "a" and stick.
+    let mut seen: Vec<&str> = Vec::new();
+    let focusable: Vec<&AccessNode> = nodes
+        .iter()
+        .filter(|n| n.focusable && !n.id.is_empty())
+        .filter(|n| {
+            if seen.contains(&n.id.as_str()) {
+                false
+            } else {
+                seen.push(n.id.as_str());
+                true
+            }
+        })
+        .collect();
     if focusable.is_empty() {
         return None;
     }
@@ -471,9 +509,20 @@ pub fn diagnose(
             "Selected user index is out of range".into(),
         ));
     }
-    let mut seen: Vec<&str> = Vec::new();
-    for user in controller.users.iter().take(MAX_TREE_USERS) {
-        if seen.contains(&user.id.as_str()) {
+    // Duplicate/label checks scan the whole list (proof21,
+    // mirroring login proof19): stopping at the tree cap
+    // diagnosed a duplicate/hostile label past it as clean.
+    // HashSet keeps it linear; the tree builder stays capped.
+    if controller.users.len() > MAX_TREE_USERS {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "too-many-users",
+            "Account list exceeds the lock-screen tree cap".into(),
+        ));
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for user in controller.users.iter() {
+        if !seen.insert(user.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-user-id",
@@ -481,12 +530,10 @@ pub fn diagnose(
             ));
             break;
         }
-        seen.push(&user.id);
     }
     if controller
         .users
         .iter()
-        .take(MAX_TREE_USERS)
         .any(|u| !is_clean_label(&u.display_name, MAX_LABEL_CHARS))
     {
         out.push(diag(
@@ -547,7 +594,7 @@ pub fn diagnose(
         out.push(diag(
             DiagnosticSeverity::Warning,
             "battery-percent-out-of-range",
-            "Battery percent is above 100 and will be clamped".into(),
+            "Battery percent is above 100 and is treated as unknown".into(),
         ));
     }
     if let Some(mins) = battery.minutes_remaining {
@@ -610,6 +657,13 @@ pub fn is_healthy(diagnostics: &[Diagnostic]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_spoof_blocks_not_clean_labels() {
+        for c in ['\u{180b}', '\u{fff9}', '\u{1bca0}', '\u{1d173}', '\u{206a}'] {
+            assert!(!is_clean_label(&format!("a{c}b"), 80), "{c:?}");
+        }
+    }
     use super::*;
     use crate::model::{CredentialKind, UserAccount};
 
@@ -635,6 +689,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         }
     }
 
@@ -816,5 +871,114 @@ mod tests {
             1_000,
         );
         assert!(diags.iter().any(|d| d.code == "no-users"));
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_sanitize_invisible_operators() {
+        assert_eq!(
+            sanitize_display_text("a\u{2061}b\u{2064}c\u{2800}d\u{fff9}e\u{206a}f", 80),
+            "abcdef"
+        );
+        assert!(!is_clean_label("a\u{2800}b", 80));
+    }
+    #[test]
+    fn proof93_sanitize_extended_format_set() {
+        assert_eq!(
+            sanitize_display_text("a\u{180b}b\u{1bca0}c\u{1d173}d\u{e0000}e", 80),
+            "abcde"
+        );
+        assert!(!is_clean_label("a\u{180c}b", 80));
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_invisible_operators_are_stripped() {
+        assert_eq!(
+            sanitize_display_text("Ros\u{2061}han\u{206a}\u{2064}", 64),
+            "Roshan"
+        );
+        assert!(!is_clean_label("Ros\u{2061}han", 64));
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    fn node(id: &str) -> AccessNode {
+        AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        }
+    }
+    #[test]
+    fn proof9_next_focus_duplicate_ids_do_not_stick() {
+        let nodes = vec![node("a"), node("a"), node("b")];
+        assert_eq!(next_focus(&nodes, Some("a"), true).as_deref(), Some("b"));
+        assert_eq!(next_focus(&nodes, Some("b"), true).as_deref(), Some("a"));
+        assert_eq!(next_focus(&nodes, Some("a"), false).as_deref(), Some("b"));
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_braille_blank_not_clean_label() {
+        assert_eq!(sanitize_display_text("a\u{2800}b", 80), "ab");
+        assert!(!is_clean_label("a\u{2800}b", 80));
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+    #[test]
+    fn proof21_diagnose_duplicate_user_past_tree_cap_flagged() {
+        let mut users: Vec<UserAccount> = (0..600)
+            .map(|i| UserAccount::new(format!("u{i}"), format!("User {i}"), "", false))
+            .collect();
+        users[599].id = users[0].id.clone();
+        let c = LockController::new(users, CredentialKind::Pin);
+        let diags = diagnose(
+            &c,
+            None,
+            &BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            1_000,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "duplicate-user-id" || d.code == "too-many-users"),
+            "duplicate past the 512 cap diagnosed healthy: {diags:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_sanitise_truncation_through_space_is_marked() {
+        assert_eq!(sanitize_display_text("ab c", 2), "a\u{2026}");
     }
 }

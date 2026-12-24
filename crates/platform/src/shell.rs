@@ -152,7 +152,7 @@ pub fn validate_http_url(url: &str) -> io::Result<()> {
     }
     if url
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        .any(|c| c.is_whitespace() || c.is_control() || crate::dnd::is_format_char(c) || c == '\\')
     {
         return Err(invalid());
     }
@@ -169,6 +169,7 @@ pub fn validate_http_url(url: &str) -> io::Result<()> {
         return Err(invalid());
     }
     // Host[:port], with [ipv6]:port support.
+    let bracketed = authority.starts_with('[');
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let Some((host, after)) = stripped.split_once(']') else {
             return Err(invalid());
@@ -188,8 +189,53 @@ pub fn validate_http_url(url: &str) -> io::Result<()> {
     if host.is_empty() {
         return Err(invalid());
     }
+    // Host identity is exact: a bracketed host is a real IPv6
+    // literal; a bare host is LDH labels (one trailing root dot
+    // allowed) or a canonical dotted-quad. Percent/underscore/
+    // empty-label spellings and numeric-TLD forms browsers read
+    // as IPs (127.1, 0x7f.1) must not open as a different host
+    // than the one reviewed.
+    if bracketed {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        let labels: Vec<&str> = name.split('.').collect();
+        let ldh = !name.is_empty()
+            && name.len() <= 253
+            && labels.iter().all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !ldh {
+            return Err(invalid());
+        }
+        if labels
+            .last()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let quad = labels.len() == 4
+                && labels.iter().all(|label| {
+                    (label.len() == 1 || !label.starts_with('0')) && label.parse::<u8>().is_ok()
+                });
+            if !quad {
+                return Err(invalid());
+            }
+        }
+    }
     if let Some(port) = port {
-        if port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+        // Canonical decimal port: no sign or leading zeros.
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || (port.len() > 1 && port.starts_with('0'))
+            || port.parse::<u16>().map(|p| p == 0).unwrap_or(true)
+        {
             return Err(invalid());
         }
     }
@@ -344,7 +390,13 @@ pub fn desktop_exec_arg(arg: &str) -> String {
     // than emit an injectable file.
     let arg: String = arg
         .chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| {
+            if c.is_control() || crate::dnd::is_format_char(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
         .collect();
     let escaped = arg.replace('%', "%%");
     if !escaped.is_empty()
@@ -445,7 +497,7 @@ pub fn nemo_action(exe: &Path) -> String {
         .to_string()
         .chars()
         .flat_map(|c| {
-            if c.is_control() {
+            if c.is_control() || crate::dnd::is_format_char(c) {
                 vec!['\u{fffd}']
             } else if matches!(c, '"' | '$' | '`' | '\\') {
                 vec!['\\', c]
@@ -469,27 +521,41 @@ pub fn nemo_action(exe: &Path) -> String {
 /// Read the `[Default Applications]` handler for `mime` from
 /// mimeapps.list content.
 pub fn mimeapps_default(content: &str, mime: &str) -> Option<String> {
+    // Exact grammar (proof149): LF lines only (a CR stays in
+    // the spelling and matches nothing), exact section/key
+    // spellings with no trim-repair, first list entry only
+    // (an empty first entry is an explicit no-default, never
+    // a promotion of the second), format/whitespace-bearing
+    // handler ids refused, and a duplicate key is ambiguous
+    // rather than first-wins.
     let mut in_defaults = false;
-    for line in content.lines() {
-        let line = line.trim();
+    let mut found: Option<Option<String>> = None;
+    for line in content.split('\n') {
         if line.starts_with('[') {
             in_defaults = line == "[Default Applications]";
             continue;
         }
         if in_defaults {
             if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == mime {
-                    // Value may be a ;-separated list; first wins.
-                    return value
-                        .split(';')
-                        .map(str::trim)
-                        .find(|v| !v.is_empty())
-                        .map(str::to_string);
+                if key == mime {
+                    if found.is_some() {
+                        return None; // duplicate key: ambiguous
+                    }
+                    let first = value.split(';').next().unwrap_or("");
+                    let ok = !first.is_empty()
+                        && first.len() <= 255
+                        && !first.chars().any(|c| {
+                            c.is_control()
+                                || c.is_whitespace()
+                                || crate::dnd::is_format_char(c)
+                                || matches!(c, '=' | '[' | ']')
+                        });
+                    found = Some(ok.then(|| first.to_string()));
                 }
             }
         }
     }
-    None
+    found.flatten()
 }
 
 /// Set (or, with `None`, remove) the `[Default Applications]`
@@ -507,9 +573,12 @@ pub fn mimeapps_set_default(
     let token_ok = |s: &str| {
         !s.is_empty()
             && s.len() <= 255
-            && !s
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '=' | ';' | '[' | ']'))
+            && !s.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || crate::dnd::is_format_char(c)
+                    || matches!(c, '=' | ';' | '[' | ']')
+            })
     };
     if !token_ok(mime)
         || desktop_id.is_some_and(|id| !token_ok(id))
@@ -523,7 +592,11 @@ pub fn mimeapps_set_default(
     let mut saw_defaults = false;
     let mut handled = false;
     for raw in content.lines() {
-        let line = raw.trim();
+        // Exact section/key spellings, matching the reader
+        // (proof149): a padded section is preserved as-is and
+        // a fresh exact section is appended instead of writing
+        // an entry the reader would refuse.
+        let line = raw;
         if line.starts_with('[') {
             if in_defaults && !handled {
                 if let Some(id) = desktop_id {
@@ -538,7 +611,7 @@ pub fn mimeapps_set_default(
         }
         if in_defaults {
             if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == mime {
+                if key == mime {
                     if handled {
                         continue; // drop duplicate entries for our mime
                     }
@@ -546,7 +619,7 @@ pub fn mimeapps_set_default(
                     match desktop_id {
                         Some(id) => out.push(format!("{mime}={id}")),
                         None => {
-                            let current = value.split(';').next().unwrap_or("").trim();
+                            let current = value.split(';').next().unwrap_or("");
                             if only_if.map(|o| o != current).unwrap_or(false) {
                                 out.push(raw.to_string());
                             }
@@ -866,7 +939,7 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
         .to_string()
         .chars()
         .map(|c| {
-            if c.is_control() || c == '"' {
+            if c.is_control() || crate::dnd::is_format_char(c) || c == '"' {
                 '\u{fffd}'
             } else {
                 c
@@ -1976,5 +2049,150 @@ mod tests {
         assert!(leftovers.is_empty());
         assert!(recycle_paths(&[PathBuf::from("/")]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof104_tests {
+    use super::*;
+    #[test]
+    fn proof104_url_and_mimeapps_format_spoof_refused() {
+        // 034F/tag/bidi chars are not whitespace/control, so they
+        // rode into the opened URL host/path and into mimeapps
+        // tokens written verbatim (handler impersonation).
+        for url in [
+            "https://exam\u{034f}ple.com/",
+            "https://example.com/\u{e0041}",
+            "https://\u{202e}example.com/",
+        ] {
+            assert!(validate_http_url(url).is_err(), "{url:?} must be refused");
+        }
+        assert!(validate_http_url("https://example.com/path").is_ok());
+        let content = "[Default Applications]\n";
+        assert_eq!(
+            mimeapps_set_default(
+                content,
+                "inode/directory",
+                Some("evil\u{034f}.desktop"),
+                None
+            ),
+            content
+        );
+        assert_eq!(
+            mimeapps_set_default(content, "inode/\u{034f}directory", Some("a.desktop"), None),
+            content
+        );
+    }
+    #[test]
+    fn proof104_exe_format_chars_neutralized() {
+        // Invisible format chars in the exe path passed raw into
+        // Exec=/registry command strings (only controls replaced).
+        for exe in ["/tmp/crab\u{034f}by", "/tmp/crabby\u{e0041}"] {
+            assert!(!desktop_exec_arg(exe).contains('\u{034f}'));
+            assert!(!desktop_exec_arg(exe).contains('\u{e0041}'));
+            assert!(!nemo_action(Path::new(exe)).contains('\u{034f}'));
+            assert!(!nemo_action(Path::new(exe)).contains('\u{e0041}'));
+            let plan = windows_registry_plan(
+                Path::new(exe),
+                ShellOptions {
+                    default_file_manager: true,
+                    context_menus: true,
+                    thumbnail_preview_handlers: true,
+                },
+            );
+            assert!(
+                plan.iter()
+                    .all(|v| !v.value.contains('\u{034f}') && !v.value.contains('\u{e0041}')),
+                "registry plan must not carry format chars raw"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_mimeapps_default_exact_and_unambiguous() {
+        // Pins: canonical section/key/value, first list entry,
+        // trailing separator.
+        assert_eq!(
+            mimeapps_default(
+                "[Default Applications]\ninode/directory=a.desktop;b.desktop;\n",
+                "inode/directory"
+            )
+            .as_deref(),
+            Some("a.desktop")
+        );
+        // Padded/NBSP spellings are not repaired into the
+        // section/key/handler identity; an empty first entry is
+        // an explicit no-default, not a promotion of the second;
+        // duplicate section/key is ambiguous, not first-wins;
+        // format-spoofed handler ids are refused.
+        for content in [
+            " [Default Applications]\ninode/directory=a.desktop\n",
+            "[Default Applications] \ninode/directory=a.desktop\n",
+            "\u{a0}[Default Applications]\ninode/directory=a.desktop\n",
+            "[Default Applications]\n inode/directory=a.desktop\n",
+            "[Default Applications]\ninode/directory =a.desktop\n",
+            "[Default Applications]\ninode/directory= a.desktop\n",
+            "[Default Applications]\ninode/directory=a.desktop \n",
+            "[Default Applications]\ninode/directory=;b.desktop\n",
+            "[Default Applications]\ninode/directory=\n",
+            "[Default Applications]\ninode/directory=a\u{034f}.desktop\n",
+            "[Default Applications]\ninode/directory=a.desktop\ninode/directory=b.desktop\n",
+            "[Default Applications]\ninode/directory=a.desktop\n[Default Applications]\ninode/directory=b.desktop\n",
+            "[Default Applications]\r\ninode/directory=a.desktop\r\n",
+        ] {
+            assert_eq!(
+                mimeapps_default(content, "inode/directory"),
+                None,
+                "{content:?} must mint no default"
+            );
+        }
+        // Writer tokens with whitespace anywhere would write a
+        // padded identity the exact reader then refuses.
+        let content = "[Default Applications]\n";
+        for (mime, id) in [
+            ("inode/directory", "a b.desktop"),
+            ("inode/directory", " a.desktop"),
+            ("inode /directory", "a.desktop"),
+            ("inode/directory", "a\u{a0}.desktop"),
+        ] {
+            assert_eq!(mimeapps_set_default(content, mime, Some(id), None), content);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof165_tests {
+    use super::*;
+    #[test]
+    fn proof165_url_host_and_port_spoofs_refused() {
+        for ok in [
+            "https://example.com/",
+            "https://example.com.:8443/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+        ] {
+            assert!(validate_http_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://example.com:+443/",
+            "https://example.com:0443/",
+            "https://%65xample.com/",
+            "https://exa_mple.com/",
+            "https://.example.com/",
+            "https://example..com/",
+            "https://-example.com/",
+            "https://example-.com/",
+            "https://127.1/",
+            "https://0x7f.1/",
+            "https://[not-an-ip]/",
+            "https://[::1%25eth0]/",
+            "https://a:b:443/",
+        ] {
+            assert!(validate_http_url(bad).is_err(), "{bad}");
+        }
     }
 }
