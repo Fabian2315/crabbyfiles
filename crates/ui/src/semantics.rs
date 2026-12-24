@@ -353,7 +353,9 @@ impl SemanticNode {
             }
         }
         if let (Some(pos), Some(size)) = (self.pos_in_set, self.set_size) {
-            if size > 1 {
+            // Only announce a coherent position; audit_tree flags
+            // the bogus pair, the bridge must not speak it.
+            if size > 1 && pos >= 1 && pos <= size {
                 extras.push(format!("{pos} of {size}"));
             }
         }
@@ -361,12 +363,14 @@ impl SemanticNode {
             extras.push("current".to_string());
         }
         if let Some(level) = self.level {
-            if level > 1 {
+            if (2..=128).contains(&level) {
                 extras.push(format!("level {level}"));
             }
         }
         if let Some(heading) = self.heading_level {
-            extras.push(format!("heading level {heading}"));
+            if (1..=6).contains(&heading) {
+                extras.push(format!("heading level {heading}"));
+            }
         }
         if self.required {
             extras.push("required".to_string());
@@ -989,13 +993,35 @@ impl AnnouncementQueue {
         // verbatim for a screen reader to read for minutes.
         const MAX_ANNOUNCEMENT_CHARS: usize = 500;
         let raw = text.into();
-        let mut text: String = raw
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(MAX_ANNOUNCEMENT_CHARS)
-            .collect();
+        // Bounded build: collecting every word of a hostile
+        // multi-MB announcement before truncating copied it whole.
+        // Format/bidi chars are stripped, as in other AT text.
+        let mut text = String::new();
+        for word in raw.split_whitespace() {
+            let word: String = word
+                .chars()
+                .filter(|c| !crate::accessibility::is_format_char(*c))
+                .take(MAX_ANNOUNCEMENT_CHARS + 1)
+                .collect();
+            if word.is_empty() {
+                continue;
+            }
+            let sep = usize::from(!text.is_empty());
+            if text.chars().count() + sep + word.chars().count() > MAX_ANNOUNCEMENT_CHARS {
+                let room = MAX_ANNOUNCEMENT_CHARS.saturating_sub(text.chars().count() + sep);
+                if room > 0 {
+                    if sep == 1 {
+                        text.push(' ');
+                    }
+                    text.extend(word.chars().take(room));
+                }
+                break;
+            }
+            if sep == 1 {
+                text.push(' ');
+            }
+            text.push_str(&word);
+        }
         if text.trim().is_empty() || politeness == LiveRegion::None {
             return;
         }
@@ -1083,6 +1109,9 @@ impl AnnouncementQueue {
 
     pub fn clear(&mut self) {
         self.pending.clear();
+        // A cleared queue is a fresh context: the same polite
+        // message must not stay suppressed as a "repeat".
+        self.last_spoken = None;
     }
 }
 
@@ -1376,5 +1405,25 @@ mod tests {
         assert!(a11y.shape().1 <= 128);
         let _ = audit_tree(&node);
         std::mem::forget(node);
+    }
+    #[test]
+    fn proof62_a11y_extras_and_announcement_honesty() {
+        // Bogus set-position / heading / level must not be announced via bridge.
+        let mut n = SemanticNode::new(Role::ListItem, "row", rect(0.0, 0.0)).set_position(9, 5);
+        n.heading_level = Some(99);
+        n.level = Some(u32::MAX);
+        let mut next = 0;
+        let a = n.to_a11y_node(&mut next).unwrap();
+        let v = a.value.unwrap_or_default();
+        assert!(!v.contains("9 of 5"), "{v}");
+        assert!(!v.contains("heading level 99"), "{v}");
+        assert!(!v.contains("4294967295"), "{v}");
+        // Announcement: format chars stripped; clear() resets repeat suppression.
+        let mut q = AnnouncementQueue::new();
+        q.announce("Safe\u{202e} now", LiveRegion::Polite, 0);
+        assert_eq!(q.next(0).unwrap().text, "Safe now");
+        q.clear();
+        q.announce("Safe now", LiveRegion::Polite, 1);
+        assert_eq!(q.next(1).map(|a| a.text), Some("Safe now".to_string()));
     }
 }

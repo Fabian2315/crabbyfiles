@@ -36,13 +36,14 @@ use crabby_kernel_core::process::{
     self, AddressSpace, SyscallAction, SyscallContext, UserContext, USER_STACK_PAGES,
     USER_STACK_TOP,
 };
-use crabby_kernel_core::sched::{Scheduler, PRIORITY_IDLE};
+use crabby_kernel_core::sched::{Scheduler, TaskId, PRIORITY_IDLE};
 use crabby_kernel_core::x86::exception_name;
 
 use super::{cpu, Serial};
 
 const MAX_PROCS: usize = 4; // sched ids 1..=3 used; 0 is idle
-const IDLE_ID: usize = 0;
+/// Idle is the first spawn: slot 0, generation 1.
+const IDLE_ID: TaskId = TaskId::from_raw_parts(0, 1);
 
 static INIT_A: &[u8] = include_bytes!("../../user/init-a.elf");
 static INIT_B: &[u8] = include_bytes!("../../user/init-b.elf");
@@ -429,16 +430,19 @@ fn build_proc(
 /// Resume `next` (already made current by the scheduler) by
 /// rewriting the trap frame, or leave userspace if next is idle.
 /// Never returns when leaving.
-fn resume(frame: &mut cpu::InterruptFrame, next: Option<usize>) {
+fn resume(frame: &mut cpu::InterruptFrame, next: Option<TaskId>) {
     match next {
         Some(id) if id != IDLE_ID => {
-            let proc = unsafe { (*core::ptr::addr_of!(PROCS))[id] }.expect("resume with no proc");
+            let proc =
+                unsafe { (*core::ptr::addr_of!(PROCS))[id.slot()] }.expect("resume with no proc");
             if !proc.ctx.validate() {
                 let mut serial = Serial;
                 let _ = writeln!(
                     serial,
-                    "user: refusing to resume pid={id} with invalid context rip={:#x} cs={:#x}",
-                    proc.ctx.rip, proc.ctx.cs
+                    "user: refusing to resume pid={} with invalid context rip={:#x} cs={:#x}",
+                    id.slot(),
+                    proc.ctx.rip,
+                    proc.ctx.cs
                 );
                 leave_userspace();
             }
@@ -464,7 +468,7 @@ fn save_current(frame: &cpu::InterruptFrame) {
     if let Some(cur) = sched().current() {
         if cur != IDLE_ID {
             unsafe {
-                if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur].as_mut() {
+                if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur.slot()].as_mut() {
                     proc.ctx = ctx_from_frame(frame);
                 }
             }
@@ -516,7 +520,7 @@ pub fn handle_user_fault(frame: &mut cpu::InterruptFrame, cr2: Option<u64>) {
     let vector = frame.vector as u8;
     let cur = sched().current().unwrap_or(IDLE_ID);
     let mut serial = Serial;
-    if cur == IDLE_ID || unsafe { (*core::ptr::addr_of!(PROCS))[cur].is_none() } {
+    if cur == IDLE_ID || unsafe { (*core::ptr::addr_of!(PROCS))[cur.slot()].is_none() } {
         // Fault with no user process current: nothing to kill,
         // and killing idle would strand the scheduler.
         let _ = writeln!(
@@ -527,14 +531,15 @@ pub fn handle_user_fault(frame: &mut cpu::InterruptFrame, cr2: Option<u64>) {
     }
     let _ = writeln!(
         serial,
-        "user: pid={cur} killed by vector={vector} ({}) error={:#x} rip={:#x} cr2={:#x}",
+        "user: pid={} killed by vector={vector} ({}) error={:#x} rip={:#x} cr2={:#x}",
+        cur.slot(),
         exception_name(vector),
         frame.error_code,
         frame.rip,
         cr2.unwrap_or(0)
     );
     unsafe {
-        if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur].as_mut() {
+        if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur.slot()].as_mut() {
             proc.killed_by = Some(vector);
         }
     }
@@ -636,18 +641,18 @@ pub fn handle_syscall(frame: &mut cpu::InterruptFrame) {
         return;
     }
     let cur = sched().current().unwrap_or(IDLE_ID);
-    if cur == IDLE_ID || unsafe { (*core::ptr::addr_of!(PROCS))[cur].is_none() } {
+    if cur == IDLE_ID || unsafe { (*core::ptr::addr_of!(PROCS))[cur.slot()].is_none() } {
         frame.rax = process::errno::ENOSYS as u64;
         return;
     }
     let (number, a0, a1, a2) = (frame.rax, frame.rdi, frame.rsi, frame.rdx);
     let action = unsafe {
-        let proc = (*core::ptr::addr_of_mut!(PROCS))[cur]
+        let proc = (*core::ptr::addr_of_mut!(PROCS))[cur.slot()]
             .as_mut()
             .expect("syscall with no proc");
         proc.syscalls += 1;
         let mut ctx = SyscallContext {
-            pid: cur as u64,
+            pid: cur.slot() as u64,
             ticks: cpu::ticks(),
             space: &mut proc.space,
         };
@@ -656,7 +661,7 @@ pub fn handle_syscall(frame: &mut cpu::InterruptFrame) {
     match action {
         SyscallAction::Return(v) => frame.rax = v as u64,
         SyscallAction::Write { ptr, len } => {
-            let root = unsafe { (*core::ptr::addr_of!(PROCS))[cur].unwrap().root_phys };
+            let root = unsafe { (*core::ptr::addr_of!(PROCS))[cur.slot()].unwrap().root_phys };
             let mut buf = [0u8; process::WRITE_MAX as usize];
             if copy_from_user(root, ptr, len, &mut buf) {
                 let serial = Serial;
@@ -680,7 +685,7 @@ pub fn handle_syscall(frame: &mut cpu::InterruptFrame) {
                     }
                 }
                 unsafe {
-                    if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur].as_mut() {
+                    if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur.slot()].as_mut() {
                         proc.writes += 1;
                     }
                 }
@@ -697,17 +702,19 @@ pub fn handle_syscall(frame: &mut cpu::InterruptFrame) {
         }
         SyscallAction::Brk(_) => {
             let value = unsafe {
-                let proc = (*core::ptr::addr_of_mut!(PROCS))[cur].as_mut().unwrap();
+                let proc = (*core::ptr::addr_of_mut!(PROCS))[cur.slot()]
+                    .as_mut()
+                    .unwrap();
                 sync_brk_mappings(proc)
             };
             frame.rax = value;
         }
         SyscallAction::Exit(code) => {
             let mut serial = Serial;
-            let name = unsafe { (*core::ptr::addr_of!(PROCS))[cur].unwrap().name };
-            let _ = writeln!(serial, "user: pid={cur} ({name}) exit code={code}");
+            let name = unsafe { (*core::ptr::addr_of!(PROCS))[cur.slot()].unwrap().name };
+            let _ = writeln!(serial, "user: pid={} ({name}) exit code={code}", cur.slot());
             unsafe {
-                if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur].as_mut() {
+                if let Some(proc) = (*core::ptr::addr_of_mut!(PROCS))[cur.slot()].as_mut() {
                     proc.exit_code = Some(code);
                 }
             }
@@ -768,7 +775,7 @@ pub fn run_self_test(cfg: &UserTestConfig, serial: &mut Serial) -> bool {
         let Some(proc) = build_proc(name, bytes, argv0, cfg, serial) else {
             return false;
         };
-        unsafe { (*core::ptr::addr_of_mut!(PROCS))[id] = Some(proc) };
+        unsafe { (*core::ptr::addr_of_mut!(PROCS))[id.slot()] = Some(proc) };
     }
     let first = sched().pick_next();
     let Some(first_id) = first.filter(|&id| id != IDLE_ID) else {
@@ -779,7 +786,7 @@ pub fn run_self_test(cfg: &UserTestConfig, serial: &mut Serial) -> bool {
         serial,
         "user: tss rsp0={rsp0:#x} syscall gate sel={gate_sel:#x} attr={gate_attr:#x} ist={gate_ist}"
     );
-    let first_proc = unsafe { (*core::ptr::addr_of!(PROCS))[first_id].unwrap() };
+    let first_proc = unsafe { (*core::ptr::addr_of!(PROCS))[first_id.slot()].unwrap() };
     let frame = frame_from_ctx(&first_proc.ctx);
     unsafe {
         *core::ptr::addr_of_mut!(KERNEL_CR3) = cpu::read_cr3();

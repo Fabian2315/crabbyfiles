@@ -26,6 +26,21 @@ pub const MAX_LIBRARY_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_EDIT_SIDECAR_BYTES: u64 = 64 * 1024;
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
+/// Path text for error messages: filesystem-controlled
+/// names must not inject control/bidi bytes into logs or
+/// panels through an error string.
+pub(crate) fn display_sanitized(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .take(512)
+        .collect()
+}
+
 fn too_large(what: &str, cap: u64) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -77,7 +92,7 @@ fn open_regular(path: &Path, follow: bool, what: &str) -> io::Result<std::fs::Fi
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{what} {} is not a regular file", path.display()),
+            format!("{what} {} is not a regular file", display_sanitized(path)),
         ));
     }
     Ok(file)
@@ -146,12 +161,217 @@ pub fn home_config_path(file: &str) -> Option<PathBuf> {
 
 fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option<PathBuf> {
     let home = home.filter(|h| !h.is_empty())?;
+    // Relative HOME scatters config under the launch CWD,
+    // the same failure empty HOME was refused for.
+    if !Path::new(&home).is_absolute() {
+        return None;
+    }
     // `file` must be a bare file name: a separator or `..`
     // would escape the config directory entirely.
-    if file.is_empty() || file.contains('/') || file.contains('\\') || file == "." || file == ".." {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file == "."
+        || file == ".."
+        || file.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+    {
         return None;
     }
     Some(PathBuf::from(home).join(".config/crabby").join(file))
+}
+
+/// Copy extended attributes from `from` to `to` (the temp
+/// about to be renamed over it). Any failure refuses the
+/// save: silently dropping xattrs/ACLs while reporting
+/// success was the false-ready shape. Linux and macOS
+/// listxattr/getxattr/setxattr via libc symbols directly
+/// (no new dependency); other platforms have no xattr
+/// surface wired and keep the previous behaviour.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn copy_xattrs(from: &Path, to: &Path, what: &str) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    extern "C" {
+        fn listxattr(path: *const u8, list: *mut u8, size: usize) -> isize;
+        fn getxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> isize;
+        fn setxattr(
+            path: *const u8,
+            name: *const u8,
+            value: *const u8,
+            size: usize,
+            flags: i32,
+        ) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    extern "C" {
+        fn listxattr(path: *const u8, list: *mut u8, size: usize, options: i32) -> isize;
+        fn getxattr(
+            path: *const u8,
+            name: *const u8,
+            value: *mut u8,
+            size: usize,
+            position: u32,
+            options: i32,
+        ) -> isize;
+        fn setxattr(
+            path: *const u8,
+            name: *const u8,
+            value: *const u8,
+            size: usize,
+            position: u32,
+            options: i32,
+        ) -> i32;
+    }
+    let cfrom = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let cto = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let list_len = unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            listxattr(cfrom.as_ptr() as *const u8, std::ptr::null_mut(), 0)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            listxattr(cfrom.as_ptr() as *const u8, std::ptr::null_mut(), 0, 0)
+        }
+    };
+    if list_len < 0 {
+        // ENOTSUP and friends: the filesystem has no xattr
+        // surface, so nothing can be lost.
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(95) | Some(45) | Some(93)) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    if list_len == 0 {
+        return Ok(());
+    }
+    if list_len > 64 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{what}: refusing to replace file with an oversized xattr name list"),
+        ));
+    }
+    let mut names = vec![0u8; list_len as usize];
+    let got = unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            listxattr(cfrom.as_ptr() as *const u8, names.as_mut_ptr(), names.len())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            listxattr(
+                cfrom.as_ptr() as *const u8,
+                names.as_mut_ptr(),
+                names.len(),
+                0,
+            )
+        }
+    };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    names.truncate(got as usize);
+    for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let cname = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xattr name contains NUL"))?;
+        let value_len = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            }
+        };
+        if value_len < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if value_len > 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{what}: refusing to replace file with an oversized xattr value"),
+            ));
+        }
+        let mut value = vec![0u8; value_len as usize];
+        let got = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_mut_ptr(),
+                    value.len(),
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_mut_ptr(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            }
+        };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        value.truncate(got as usize);
+        let rc = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                setxattr(
+                    cto.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_ptr(),
+                    value.len(),
+                    0,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                setxattr(
+                    cto.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_ptr(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            }
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn copy_xattrs(_from: &Path, _to: &Path, _what: &str) -> io::Result<()> {
+    Ok(())
 }
 
 /// Atomic private write: refuse a symlink at `path` (planted
@@ -181,7 +401,7 @@ pub fn write_atomic_private(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{what}: refusing to write through symlink {}",
-                    path.display()
+                    display_sanitized(path)
                 ),
             ));
         }
@@ -193,9 +413,38 @@ pub fn write_atomic_private(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{what}: refusing to replace non-regular file {}",
-                    path.display()
+                    display_sanitized(path)
                 ),
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.permissions().mode() & 0o222 == 0 {
+                // A read-only target is a deliberate
+                // state: rename would silently replace it
+                // (directory write permission is all rename
+                // needs) while save reports success.
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{what}: refusing to replace read-only file {}",
+                        display_sanitized(path)
+                    ),
+                ));
+            }
+            if meta.nlink() > 1 {
+                // Rename would silently break the hardlink:
+                // the other name keeps stale contents while
+                // save reports success.
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{what}: refusing to replace hardlinked file {}",
+                        display_sanitized(path)
+                    ),
+                ));
+            }
         }
         if meta.len() > max_existing {
             return Err(too_large(
@@ -209,14 +458,27 @@ pub fn write_atomic_private(
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "crabby".into());
+    // Fixed short temp name: embedding the target name
+    // pushed a valid 255-byte sidecar name past the
+    // component limit, so it could never be saved.
+    // Preserve an existing file's permission bits
+    // (special bits included): the temp is created 0600,
+    // and renaming it over a 0644 sidecar silently
+    // tightened access for other readers, or dropped a
+    // setuid/setgid bit outright. New files stay 0600.
+    // Ownership/xattrs do not survive a rename of a fresh
+    // temp: xattrs are copied onto the temp before rename
+    // (failure refuses the save, original intact), and an
+    // owner change refuses outright.
+    #[cfg(unix)]
+    let existing_mode = std::fs::symlink_metadata(path).ok().and_then(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file().then(|| meta.permissions().mode() & 0o7777)
+    });
     let mut last_err = None;
     for _ in 0..16 {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
+        let tmp = dir.join(format!(".crabby-tmp-{}-{n}", std::process::id()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -228,14 +490,44 @@ pub fn write_atomic_private(
             Ok(mut file) => {
                 let result = (|| -> io::Result<()> {
                     file.write_all(contents)?;
+                    #[cfg(unix)]
+                    if let Some(mode) = existing_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    }
+                    #[cfg(unix)]
+                    if existing_mode.is_some() {
+                        // Owner must not change silently: the
+                        // temp is owned by us, so replacing a
+                        // file owned by someone else (writable
+                        // via group/other) would transfer it.
+                        use std::os::unix::fs::MetadataExt;
+                        let old = std::fs::symlink_metadata(path)?;
+                        let new = file.metadata()?;
+                        if old.uid() != new.uid() || old.gid() != new.gid() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "{what}: refusing to replace file owned by {}:{} (save would change ownership)",
+                                    old.uid(),
+                                    old.gid()
+                                ),
+                            ));
+                        }
+                        copy_xattrs(path, &tmp, what)?;
+                    }
                     file.sync_all()?;
                     drop(file);
                     std::fs::rename(&tmp, path)?;
+                    // Durability: a directory fsync failure
+                    // after rename means the new name may
+                    // not survive a crash; reporting Ok
+                    // was a false durability claim. (The
+                    // rename already happened, so a caller
+                    // retry is idempotent.)
                     #[cfg(unix)]
                     {
-                        if let Ok(dir_file) = std::fs::File::open(&dir) {
-                            let _ = dir_file.sync_all();
-                        }
+                        std::fs::File::open(&dir)?.sync_all()?;
                     }
                     Ok(())
                 })();
@@ -274,8 +566,50 @@ pub fn write_edit_sidecar_atomic(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Prefs/recents/settings write: same, with the 64 KiB
-/// no-clobber bound matching the bounded load.
+/// no-clobber bound matching the bounded load. Unlike
+/// sidecars in untrusted folders, the user's own config
+/// path may legitimately be a dotfiles symlink: it loaded
+/// through the link but could never save, silently. Resolve
+/// the link and write atomically over its target (the link
+/// itself is preserved; a target swapped for a symlink or
+/// non-regular file is still refused by the atomic write).
 pub fn write_prefs_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            // Dangling dotfiles link (target not created
+            // yet): canonicalize fails and prefs could
+            // never save. Resolve the link text against
+            // its parent and write the target into being;
+            // write_atomic_private still refuses a target
+            // that is itself a symlink/non-regular. A
+            // chain of dangling links resolves hop by hop
+            // (bounded, so a loop errors instead of
+            // spinning); every link is preserved.
+            let mut target = path.to_path_buf();
+            for _ in 0..16 {
+                match std::fs::symlink_metadata(&target) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if let Ok(resolved) = std::fs::canonicalize(&target) {
+                            target = resolved;
+                            break;
+                        }
+                        let link = std::fs::read_link(&target)?;
+                        target = if link.is_absolute() {
+                            link
+                        } else {
+                            target
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(|p| p.join(&link))
+                                .unwrap_or(link)
+                        };
+                    }
+                    _ => break,
+                }
+            }
+            return write_atomic_private(&target, text.as_bytes(), MAX_PREFS_BYTES, "prefs");
+        }
+    }
     write_atomic_private(path, text.as_bytes(), MAX_PREFS_BYTES, "prefs")
 }
 

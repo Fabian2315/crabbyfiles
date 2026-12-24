@@ -146,7 +146,7 @@ fn fake_qemu_img_path(dir: &std::path::Path) -> std::ffi::OsString {
 #[test]
 fn plan_status_inspect_ready_and_missing() {
     let fx = fixture();
-    let disk_arg = fx.disk.to_str().unwrap().to_string();
+    let disk_arg = fx.disk.to_str().unwrap().replace('\\', "\\\\");
 
     let out = run(&["vm", "disk", &fx.registry, "win", "plan"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -262,7 +262,7 @@ fn no_image_entry_refused_with_remedy() {
     let err = stderr(&out);
     assert!(err.contains("refused:"), "{err}");
     assert!(
-        err.contains(fx.disk.to_str().unwrap()),
+        err.contains(&fx.disk.to_str().unwrap().replace('\\', "\\\\")),
         "remedy names the unregistered disk path: {err}"
     );
     let _ = std::fs::remove_dir_all(&fx.dir);

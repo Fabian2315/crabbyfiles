@@ -229,10 +229,66 @@ impl<V> ThumbCache<V> {
         self.evict_to_bounds();
     }
 
-    pub fn clear(&mut self) {
+    /// Management snapshot for the index/cache dialog: occupancy
+    /// against both bounds plus lifetime counters. Negative
+    /// (undecodable) entries are counted separately so the UI
+    /// can say how much of the cache is known-bad files.
+    pub fn snapshot(&self) -> ThumbCacheSnapshot {
+        ThumbCacheSnapshot {
+            entries: self.map.len(),
+            negative_entries: self.map.values().filter(|s| s.value.is_none()).count(),
+            bytes: self.bytes,
+            budget_bytes: self.budget_bytes,
+            max_entries: self.max_entries,
+            stats: self.stats,
+        }
+    }
+
+    /// Drop every entry, returning `(entries, bytes)` freed so
+    /// the caller can report exactly what was cleared. Lifetime
+    /// stats survive (they describe the session, not occupancy).
+    pub fn clear(&mut self) -> (usize, usize) {
+        let freed = (self.map.len(), self.bytes);
         self.map.clear();
         self.order.clear();
         self.bytes = 0;
+        freed
+    }
+}
+
+/// Occupancy + lifetime counters of a [`ThumbCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbCacheSnapshot {
+    pub entries: usize,
+    pub negative_entries: usize,
+    pub bytes: usize,
+    pub budget_bytes: usize,
+    pub max_entries: usize,
+    pub stats: ThumbCacheStats,
+}
+
+impl ThumbCacheSnapshot {
+    /// Decoded (positive) entries retained.
+    pub fn decoded_entries(&self) -> usize {
+        self.entries - self.negative_entries
+    }
+    /// Occupancy as a percentage of the byte budget (0 when the
+    /// budget is zero, never above 100 by construction).
+    pub fn used_percent(&self) -> u32 {
+        if self.budget_bytes == 0 {
+            return 0;
+        }
+        ((self.bytes as u128 * 100) / self.budget_bytes as u128).min(100) as u32
+    }
+    /// Hit rate over lookups that resolved either way, as a
+    /// percentage; `None` before the first lookup (the UI must
+    /// not invent a rate).
+    pub fn hit_percent(&self) -> Option<u32> {
+        let lookups = self.stats.hits + self.stats.negative_hits + self.stats.misses;
+        if lookups == 0 {
+            return None;
+        }
+        Some(((self.stats.hits + self.stats.negative_hits) * 100 / lookups) as u32)
     }
 }
 
@@ -441,5 +497,27 @@ mod tests {
             assert!(pending.len() <= DEFAULT_THUMB_MAX_PENDING);
         }
         assert_eq!(accepted, DEFAULT_THUMB_MAX_PENDING);
+    }
+
+    #[test]
+    fn snapshot_and_clear_report_exact_occupancy() {
+        let mut cache: ThumbCache<u32> = ThumbCache::new(1000, 10);
+        assert_eq!(cache.snapshot().hit_percent(), None);
+        cache.insert(key(1), 1, 400);
+        cache.insert_negative(key(2));
+        assert!(cache.get(&key(1)).is_some());
+        assert!(cache.get(&key(2)).is_some());
+        assert!(cache.get(&key(3)).is_none());
+        let snap = cache.snapshot();
+        assert_eq!(snap.entries, 2);
+        assert_eq!(snap.negative_entries, 1);
+        assert_eq!(snap.decoded_entries(), 1);
+        assert_eq!(snap.bytes, 400 + NEGATIVE_ENTRY_BYTES);
+        assert_eq!(snap.used_percent(), 46);
+        assert_eq!(snap.hit_percent(), Some(66));
+        assert_eq!(cache.clear(), (2, 400 + NEGATIVE_ENTRY_BYTES));
+        assert!(cache.is_empty());
+        // Lifetime stats survive a clear.
+        assert_eq!(cache.snapshot().stats.hits, 1);
     }
 }

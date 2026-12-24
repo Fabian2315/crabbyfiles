@@ -27,7 +27,7 @@
 
 use super::{generate_token, handle_request, pipe_name_for_dir};
 use crate::host::{Host, SessionId};
-use crate::json::{Json, MAX_JSON_BYTES};
+use crate::json::{frame_trim, Json, MAX_JSON_BYTES};
 use std::ffi::c_void;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -457,8 +457,9 @@ fn read_line_bounded(handle: Handle, timeout_ms: u32) -> io::Result<String> {
         if n == 0 {
             break;
         }
+        let found_newline = chunk[..n].contains(&b'\n');
         buf.extend_from_slice(&chunk[..n]);
-        if buf.contains(&b'\n') || buf.len() >= cap {
+        if found_newline || buf.len() >= cap {
             break;
         }
     }
@@ -633,10 +634,10 @@ impl IpcServer {
     ) -> io::Result<()> {
         // Bounded frame, 10 s read timeout: mirrors Unix.
         let line = read_line_bounded(pipe, 10_000)?;
-        let response = match Json::parse(line.trim()) {
+        let response = match Json::parse(frame_trim(&line)) {
             Ok(request) => handle_request(host, session, &self.token, &request, now()),
             Err(e) => {
-                if !line.trim().is_empty() {
+                if !frame_trim(&line).is_empty() {
                     let actor = host
                         .session_actor(session)
                         .unwrap_or("ipc-client")
@@ -737,5 +738,5 @@ pub fn client_call(pipe_path: &Path, request: &Json) -> io::Result<Json> {
             "IPC reply exceeds the frame cap",
         ));
     }
-    Json::parse(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Json::parse(frame_trim(&line)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
