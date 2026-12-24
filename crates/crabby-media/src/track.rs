@@ -1305,7 +1305,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
 /// Predictor states 1..=3 and ColorMap three SHORT
-/// planes of a power-of-two entry count. GPS
+/// planes of 2^BitsPerSample entries when both state
+/// (every stated sample depth agreeing).
+/// TileWidth/TileLength are multiples of 16, and
+/// StripOffsets states ceil(ImageLength /
+/// RowsPerStrip) strips (times SamplesPerPixel
+/// under planar configuration 2) when that geometry
+/// states. GPS
 /// references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -1392,6 +1398,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut dlat_ref, mut dlat, mut dlon_ref, mut dlon) = (false, false, false, false);
         let (mut bear_ref, mut bear, mut dist_ref, mut dist) = (false, false, false, false);
         let (mut bps_count, mut spp_value) = (None::<u64>, None::<u16>);
+        let (mut bps_values, mut cmap_count) = (None::<Vec<u16>>, None::<u64>);
+        let (mut image_length, mut rows_per_strip, mut planar) =
+            (None::<u64>, None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
             (None::<u16>, None::<u64>, None::<u64>);
         let (mut composite_state, mut source_number, mut source_times) =
@@ -1686,9 +1695,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
             let form = match tag {
                 0x00FE => ty == 4 && n == 1 && longs(value)[0] & !7 == 0,
                 0x00FF => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
-                0x0100 | 0x0101 | 0x0116 => dim(ty, n, value),
+                0x0100 => dim(ty, n, value),
+                0x0101 | 0x0116 => {
+                    let stated = match (ty, n) {
+                        (3, 1) => u64::from(short1(value)),
+                        (4, 1) => u64::from(longs(value)[0]),
+                        _ => 0,
+                    };
+                    if tag == 0x0101 {
+                        image_length = Some(stated);
+                    } else {
+                        rows_per_strip = Some(stated);
+                    }
+                    dim(ty, n, value)
+                }
                 0x0102 => {
                     bps_count = Some(n);
+                    bps_values = (ty == 3).then(|| shorts(value));
                     ty == 3 && shorts(value).iter().all(|v| (1..=32).contains(v))
                 }
                 0x0103 => {
@@ -1749,7 +1772,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = shorts(value);
                     ty == 3 && n == 2 && (v[1] == 0 || v[0] < v[1])
                 }
-                0x011C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
+                0x011C => {
+                    planar = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && matches!(short1(value), 1 | 2)
+                }
                 0x0128 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0x012D => {
                     transfer_count = Some(n);
@@ -1793,15 +1819,26 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // ColorMap: three SHORT colour planes
                 // of 2^BitsPerSample entries each (at
                 // least two entries, as a sample states
-                // at least one bit).
-                0x0140 => ty == 3 && n % 3 == 0 && n / 3 >= 2 && (n / 3).is_power_of_two(),
-                0x0142 => {
-                    tile_width = true;
-                    dim(ty, n, value)
+                // at least one bit); agreement with a
+                // stated BitsPerSample is checked below.
+                0x0140 => {
+                    cmap_count = Some(n);
+                    ty == 3 && n % 3 == 0 && n / 3 >= 2 && (n / 3).is_power_of_two()
                 }
-                0x0143 => {
-                    tile_length = true;
-                    dim(ty, n, value)
+                // TileWidth/TileLength: positive
+                // SHORT-or-LONG multiples of 16.
+                0x0142 | 0x0143 => {
+                    if tag == 0x0142 {
+                        tile_width = true;
+                    } else {
+                        tile_length = true;
+                    }
+                    let stated = match ty {
+                        3 => u64::from(short1(value)),
+                        4 => u64::from(longs(value).first().copied().unwrap_or(0)),
+                        _ => 0,
+                    };
+                    n == 1 && stated > 0 && stated % 16 == 0
                 }
                 0x0144 => {
                     tile_offsets = Some(match ty {
@@ -2291,6 +2328,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+        // ColorMap states 3 * 2^BitsPerSample entries;
+        // differing sample depths state no single
+        // exponent, so only agreeing depths compare.
+        if let (Some(cmap), Some(bps)) = (cmap_count, &bps_values) {
+            if bps.iter().all(|v| *v == bps[0]) && 3u64.checked_shl(u32::from(bps[0])) != Some(cmap)
+            {
+                return false;
+            }
+        }
         // SamplesPerPixel states at least the
         // photometric colour components (gray/palette
         // one, RGB/YCbCr three); ExtraSamples counts
@@ -2327,6 +2373,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     || compression == Some(6)
                 {
                     return false;
+                }
+                // Stated geometry states the strip
+                // count: ceil(ImageLength /
+                // RowsPerStrip), per sample plane
+                // under planar configuration 2.
+                if let (Some(length), Some(rows)) = (image_length, rows_per_strip) {
+                    let mut expected = length.div_ceil(rows);
+                    if planar == Some(2) {
+                        expected *= u64::from(spp_value.unwrap_or(1));
+                    }
+                    if offsets.len() as u64 != expected {
+                        return false;
+                    }
                 }
                 // Strips lie in the profile, in whichever
                 // IFD states the pair, as thumbnail strips
@@ -3820,7 +3879,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// confirmable here and stay unpinned). `crdi` is a
 /// `text` element, `meta` a `dict` element (its
 /// dictionary internals stay unpinned), `ps2i` a
-/// `sig` element (its values stay unpinned), and
+/// `sig` element stating a rendering intent
+/// (`perc`/`relc`/`sat `/`absc`), `clro` a
+/// permutation of every channel, and
 /// `ps2s`/`psd0`..=`psd3` are `data` elements whose
 /// flag states ASCII (0) or binary (1) data. Tags without
 /// a fixed form here (private tags) are opaque and
@@ -4219,12 +4280,14 @@ fn icc_tag_element_exact(
         }
         b"clro" => {
             // colorantOrderType: a count, then that many
-            // channel indices, each stated once.
+            // channel indices naming every channel of
+            // the profile exactly once, in lay-down
+            // order.
             if kind != b"clro" || element.len() < 12 {
                 return false;
             }
             let count = u32_at(8) as usize;
-            count > 0
+            count == channels as usize
                 && element.len() == 12 + count
                 && element[12..].iter().all(|c| *c < channels)
                 && element[12..]
@@ -4700,10 +4763,11 @@ fn icc_tag_element_exact(
         }
         b"ps2i" => {
             // PostScript rendering intent: a sig
-            // element of exactly one value; its values
-            // are not confirmable here and stay
-            // unpinned.
-            kind == b"sig " && element.len() == 12
+            // element stating one of the four
+            // rendering intents by signature.
+            kind == b"sig "
+                && element.len() == 12
+                && matches!(&element[8..12], b"perc" | b"relc" | b"sat " | b"absc")
         }
         b"ps2s" | b"psd0" | b"psd1" | b"psd2" | b"psd3" => {
             // PostScript CSA/CRD tags: data elements
@@ -27626,6 +27690,324 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf Predictor/ColorMap cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof256_heif_icc_ps2i_values_clro_order() {
+        // ps2i states one of the four rendering
+        // intents by signature: perc (perceptual),
+        // relc (relative colorimetric), sat
+        // (saturation), absc (absolute colorimetric).
+        // clro states the order colorants are laid
+        // down, so it names every channel of the
+        // profile exactly once, not a subset.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], payload: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(payload);
+            e
+        };
+        for value in [b"perc" as &[u8; 4], b"relc", b"sat ", b"absc"] {
+            add(
+                &extra(b"ps2i", elem(b"sig ", value)),
+                true,
+                "pin: ps2i intent value",
+            );
+        }
+        for (value, label) in [
+            (b"prmg" as &[u8; 4], "ps2i gamut value"),
+            (b"srmg", "ps2i srmg value"),
+            (b"scoe", "ps2i ciis value"),
+            (b"PERC", "ps2i uppercase value"),
+            (b"sat\0", "ps2i sat NUL padded"),
+            (&[0, 0, 0, 0], "ps2i zero value"),
+        ] {
+            add(&extra(b"ps2i", elem(b"sig ", value)), false, label);
+        }
+        let clro = |order: &[u8]| {
+            let mut body = (order.len() as u32).to_be_bytes().to_vec();
+            body.extend_from_slice(order);
+            elem(b"clro", &body)
+        };
+        add(&extra(b"clro", clro(&[0, 1, 2])), true, "pin: clro RGB");
+        add(
+            &extra(b"clro", clro(&[2, 0, 1])),
+            true,
+            "pin: clro permuted RGB",
+        );
+        for (order, label) in [
+            (&[0u8][..], "clro one of three channels"),
+            (&[0, 1][..], "clro two of three channels"),
+            (&[1, 2][..], "clro subset omitting first"),
+        ] {
+            add(&extra(b"clro", clro(order)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC ps2i/clro cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof256_png_exif_colormap_bps_tile_strips() {
+        // ColorMap holds 3 * 2^BitsPerSample SHORTs,
+        // so when both state in one IFD (and every
+        // stated sample depth agrees) the plane size
+        // is that power. TileWidth/TileLength are
+        // multiples of 16. StripOffsets states
+        // ceil(ImageLength / RowsPerStrip) strips,
+        // times SamplesPerPixel under planar
+        // configuration 2.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // Two entries end at 38; an external
+        // BitsPerSample array sits there, then the
+        // ColorMap table.
+        let cmap_bps = |bps: &[u16], cmap: u32| {
+            let external = bps.len() > 2;
+            let cmap_at = 38 + if external { 2 * bps.len() } else { 0 };
+            let field = if external {
+                lg(38)
+            } else {
+                let mut f = [0u8; 4];
+                for (i, v) in bps.iter().enumerate() {
+                    f[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                f
+            };
+            let mut extra = Vec::new();
+            if external {
+                for v in bps {
+                    extra.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            extra.extend_from_slice(&vec![0u8; 2 * cmap as usize]);
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0102, 3, bps.len() as u32, field),
+                        entry(0x0140, 3, cmap, lg(cmap_at as u32)),
+                    ],
+                    0,
+                ),
+                &extra,
+            ))
+        };
+        for (bps, cmap, label) in [
+            (&[8u16][..], 768u32, "pin: ColorMap 768 for 8 bits"),
+            (&[4][..], 48, "pin: ColorMap 48 for 4 bits"),
+            (&[1][..], 6, "pin: ColorMap 6 for 1 bit"),
+            (&[8, 8, 8][..], 768, "pin: ColorMap for equal depths"),
+            (&[8, 4][..], 768, "pin: differing depths unpinned"),
+        ] {
+            add(&cmap_bps(bps, cmap), true, label);
+        }
+        for (bps, cmap, label) in [
+            (&[8u16][..], 12u32, "ColorMap 12 for 8 bits"),
+            (&[4][..], 768, "ColorMap 768 for 4 bits"),
+            (&[8][..], 384, "ColorMap plane half of 2^8"),
+            (&[8, 8, 8][..], 12, "ColorMap 12 for equal 8 bits"),
+        ] {
+            add(&cmap_bps(bps, cmap), false, label);
+        }
+        // Tile geometry alone: two entries.
+        let tiles = |width: u32, length: u32| {
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0142, 4, 1, lg(width)),
+                        entry(0x0143, 4, 1, lg(length)),
+                    ],
+                    0,
+                ),
+                &[],
+            ))
+        };
+        add(&tiles(16, 16), true, "pin: tile 16x16");
+        add(&tiles(32, 48), true, "pin: tile 32x48");
+        for (width, length, label) in [
+            (15u32, 16u32, "TileWidth 15"),
+            (16, 17, "TileLength 17"),
+            (1, 16, "TileWidth 1"),
+            (16, 8, "TileLength 8"),
+        ] {
+            add(&tiles(width, length), false, label);
+        }
+        // Strip layout with stated geometry.
+        let strip_case =
+            |length: u32, rps: u32, spp: Option<u16>, planar: Option<u16>, nstrips: u32| {
+                let k = 4 + spp.is_some() as usize + planar.is_some() as usize;
+                let ifd_end = 8 + 2 + 12 * k + 4;
+                let arrays = if nstrips > 1 { 8 * nstrips as usize } else { 0 };
+                let data_at = ifd_end + arrays;
+                let mut entries = vec![entry(0x0101, 4, 1, lg(length))];
+                entries.push(if nstrips == 1 {
+                    entry(0x0111, 4, 1, lg(data_at as u32))
+                } else {
+                    entry(0x0111, 4, nstrips, lg(ifd_end as u32))
+                });
+                if let Some(spp) = spp {
+                    entries.push(entry(0x0115, 3, 1, sh(spp)));
+                }
+                entries.push(entry(0x0116, 4, 1, lg(rps)));
+                entries.push(if nstrips == 1 {
+                    entry(0x0117, 4, 1, lg(4))
+                } else {
+                    entry(
+                        0x0117,
+                        4,
+                        nstrips,
+                        lg((ifd_end + 4 * nstrips as usize) as u32),
+                    )
+                });
+                if let Some(planar) = planar {
+                    entries.push(entry(0x011C, 3, 1, sh(planar)));
+                }
+                let mut extra = Vec::new();
+                if nstrips > 1 {
+                    for i in 0..nstrips {
+                        extra.extend_from_slice(&lg(data_at as u32 + 4 * i));
+                    }
+                    for _ in 0..nstrips {
+                        extra.extend_from_slice(&lg(4));
+                    }
+                }
+                extra.extend_from_slice(&vec![7u8; 4 * nstrips as usize]);
+                rgb(exif(ifd(&entries, 0), &extra))
+            };
+        add(
+            &strip_case(32, 32, None, None, 1),
+            true,
+            "pin: one strip for 32 rows",
+        );
+        add(
+            &strip_case(32, 16, None, None, 2),
+            true,
+            "pin: two strips for 32/16 rows",
+        );
+        add(
+            &strip_case(16, u32::MAX, None, None, 1),
+            true,
+            "pin: RowsPerStrip whole image",
+        );
+        add(
+            &strip_case(16, 16, Some(3), Some(2), 3),
+            true,
+            "pin: planar strips per sample",
+        );
+        add(
+            &strip_case(16, 16, Some(3), Some(1), 1),
+            true,
+            "pin: chunky one strip",
+        );
+        for (length, rps, spp, planar, n, label) in [
+            (32u32, 16u32, None, None, 1u32, "one strip for 32/16 rows"),
+            (33, 32, None, None, 1, "one strip for 33/32 rows"),
+            (48, 16, None, None, 2, "two strips for 48/16 rows"),
+            (32, 32, None, None, 2, "two strips for 32/32 rows"),
+            (
+                16,
+                16,
+                Some(3),
+                Some(2),
+                1,
+                "planar one strip for three samples",
+            ),
+            (
+                16,
+                16,
+                Some(3),
+                Some(1),
+                3,
+                "chunky three strips for one plane",
+            ),
+        ] {
+            add(&strip_case(length, rps, spp, planar, n), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ColorMap/tile/strip cases wrong: {bad:?}"
         );
     }
 }
