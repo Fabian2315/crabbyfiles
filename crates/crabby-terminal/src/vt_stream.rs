@@ -139,6 +139,10 @@ pub enum StreamEvent {
         /// Intermediate bytes (`0x20`–`0x2F`), capped.
         intermediates: Vec<u8>,
         final_byte: u8,
+        /// True when a cap dropped parameter/intermediate
+        /// bytes: `params` is a prefix of what was sent, and
+        /// acting on it as the whole sequence is a lie.
+        truncated: bool,
     },
     /// A completed string sequence (OSC/DCS/APC/PM/SOS). Payload
     /// excludes the introducer and terminator.
@@ -155,6 +159,8 @@ pub enum StreamEvent {
         kind: SequenceKind,
         intermediates: Vec<u8>,
         final_byte: u8,
+        /// True when the intermediate cap dropped bytes.
+        truncated: bool,
     },
     /// A unit that exceeded its pending cap. Emitted once, at the
     /// moment the cap is crossed; the stream then drops payload
@@ -169,56 +175,127 @@ pub enum StreamEvent {
 }
 
 impl StreamEvent {
+    /// Recomputed from the event's own fields: the stored
+    /// `kind` is public data and a forged event must not be
+    /// able to claim Text for a query/clipboard payload
+    /// (proof 12).
     pub fn kind(&self) -> SequenceKind {
         match self {
-            StreamEvent::Text(_) => SequenceKind::Text,
-            StreamEvent::Control(_) => SequenceKind::Control,
+            StreamEvent::Text(bytes) => {
+                // Validate per decoded char, not per byte:
+                // UTF-8 continuation bytes live in 0x80..=0xBF,
+                // so a byte-range C1 check misclassifies
+                // ordinary non-ASCII text (é, €) as Malformed.
+                // char::is_control still refuses C0, DEL, and
+                // the decoded C1 controls U+0080..=U+009F.
+                // Empty or over-cap forged Text is also
+                // Malformed: the stream never emits either.
+                match std::str::from_utf8(bytes) {
+                    Ok(s)
+                        if !bytes.is_empty()
+                            && bytes.len() <= MAX_TEXT_PENDING + 4
+                            && s.chars().all(|c| !c.is_control()) =>
+                    {
+                        SequenceKind::Text
+                    }
+                    _ => SequenceKind::Malformed,
+                }
+            }
+            StreamEvent::Control(0x05) => SequenceKind::Query,
+            StreamEvent::Control(b) if *b < 0x20 || *b == 0x7F || (0x80..=0x9F).contains(b) => {
+                SequenceKind::Control
+            }
+            StreamEvent::Control(_) => SequenceKind::Malformed,
+            StreamEvent::InvalidBytes(0) => SequenceKind::Malformed,
             StreamEvent::InvalidBytes(_) => SequenceKind::InvalidBytes,
-            StreamEvent::Csi { kind, .. } => *kind,
-            StreamEvent::Str { kind, .. } => *kind,
-            StreamEvent::Escape { kind, .. } => *kind,
+            StreamEvent::Csi {
+                private_marker,
+                params,
+                intermediates,
+                final_byte,
+                ..
+            } => {
+                let marker = params
+                    .first()
+                    .copied()
+                    .filter(|b| matches!(b, b'?' | b'>' | b'=' | b'<'));
+                if marker != *private_marker
+                    || params.len() > MAX_CSI_PENDING
+                    || intermediates.len() > MAX_ESC_INTERMEDIATES
+                    || !params.iter().all(|b| (0x30..=0x3F).contains(b))
+                    || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
+                    || !(0x40..=0x7E).contains(final_byte)
+                {
+                    SequenceKind::Malformed
+                } else {
+                    classify_csi(params, intermediates, *final_byte)
+                }
+            }
+            StreamEvent::Str {
+                string_kind,
+                osc_command,
+                payload,
+                ..
+            } => {
+                if payload.len() > MAX_STRING_PENDING {
+                    return SequenceKind::Malformed;
+                }
+                match string_kind {
+                    StringKind::Osc => {
+                        let (kind, parsed, _subform) = crate::vt::classify_osc_payload(payload);
+                        if parsed != *osc_command {
+                            SequenceKind::Malformed
+                        } else {
+                            kind
+                        }
+                    }
+                    other => {
+                        if osc_command.is_some() {
+                            SequenceKind::Malformed
+                        } else {
+                            other.sequence_kind()
+                        }
+                    }
+                }
+            }
+            StreamEvent::Escape {
+                intermediates,
+                final_byte,
+                ..
+            } => {
+                if intermediates.len() > MAX_ESC_INTERMEDIATES
+                    || !intermediates.iter().all(|b| (0x20..=0x2F).contains(b))
+                    || !(0x30..=0x7E).contains(final_byte)
+                {
+                    SequenceKind::Malformed
+                } else {
+                    crate::vt::classify_escape(intermediates, *final_byte)
+                }
+            }
             StreamEvent::Oversized { .. } | StreamEvent::Aborted { .. } => SequenceKind::Malformed,
         }
     }
     pub fn risk(&self) -> Risk {
         match self {
             StreamEvent::Oversized { .. } | StreamEvent::Aborted { .. } => Risk::Malformed,
-            StreamEvent::Text(_) | StreamEvent::Control(_) => Risk::Benign,
-            StreamEvent::InvalidBytes(_) => Risk::Stateful,
-            StreamEvent::Csi { kind, .. }
-            | StreamEvent::Str { kind, .. }
-            | StreamEvent::Escape { kind, .. } => kind_risk(*kind),
+            StreamEvent::Csi {
+                truncated: true, ..
+            }
+            | StreamEvent::Escape {
+                truncated: true, ..
+            } => Risk::Malformed,
+            StreamEvent::Str { dropped, .. } if *dropped > 0 => Risk::Malformed,
+            _ => kind_risk(self.kind()),
         }
     }
 }
 
-/// Risk of a sequence kind, mirroring `vt::Sequence::risk`.
+/// Risk of a sequence kind: the shared table in
+/// [`crate::vt::kind_risk`]. (This used to be a second,
+/// divergent copy — DCS/APC read stateful here and
+/// sensitive there; proof round 4.)
 pub fn kind_risk(kind: SequenceKind) -> Risk {
-    match kind {
-        SequenceKind::Text
-        | SequenceKind::Control
-        | SequenceKind::Sgr
-        | SequenceKind::Cursor
-        | SequenceKind::Edit => Risk::Benign,
-        SequenceKind::InvalidBytes
-        | SequenceKind::Mode
-        | SequenceKind::Title
-        | SequenceKind::WorkingDirectory
-        | SequenceKind::Hyperlink
-        | SequenceKind::ShellIntegration
-        | SequenceKind::Color
-        | SequenceKind::Charset
-        | SequenceKind::EscapeOther
-        | SequenceKind::OscOther
-        | SequenceKind::Dcs
-        | SequenceKind::Apc
-        | SequenceKind::StringOther => Risk::Stateful,
-        SequenceKind::Query
-        | SequenceKind::Window
-        | SequenceKind::Clipboard
-        | SequenceKind::Notification => Risk::Sensitive,
-        SequenceKind::Malformed => Risk::Malformed,
-    }
+    crate::vt::kind_risk(kind)
 }
 
 /// Running totals for the life of a stream. All saturating.
@@ -366,9 +443,12 @@ impl VtStream {
         self.stats
     }
 
-    /// True while a sequence (or split UTF-8 character) is open.
+    /// True while a sequence (or split UTF-8 character) is
+    /// open, or text is buffered for coalescing: buffered
+    /// text has not been reported yet, so the stream is not
+    /// idle (proof 13).
     pub fn is_pending(&self) -> bool {
-        self.state != State::Ground || !self.utf8_tail.is_empty()
+        self.state != State::Ground || !self.utf8_tail.is_empty() || !self.text.is_empty()
     }
 
     /// Bytes currently buffered for the open unit (bounded by the
@@ -414,6 +494,7 @@ impl VtStream {
         if self.state != State::Ground {
             let what = self.state.what();
             let buffered = self.state.buffered();
+            self.note_aborted_dropped();
             self.state = State::Ground;
             self.emit(
                 StreamEvent::Aborted {
@@ -460,6 +541,21 @@ impl VtStream {
 
     /// Ground-state byte: text, control, or sequence introducer.
     fn ground(&mut self, byte: u8, report: &mut FeedReport) {
+        // A held UTF-8 lead byte owns the next byte if it is a
+        // continuation (0x80..=0xBF) — even when that byte is
+        // also in the C1 range (Ā, Р, …). Anything else breaks
+        // the character: the lead is invalid *here*, in order,
+        // and must not join with bytes after a sequence.
+        if !self.utf8_tail.is_empty() {
+            if (0x80..=0xBF).contains(&byte) {
+                self.text_byte(byte, report);
+                return;
+            }
+            let n = self.utf8_tail.len();
+            self.utf8_tail.clear();
+            self.flush_text_now(report);
+            self.emit(StreamEvent::InvalidBytes(n), report);
+        }
         match byte {
             0x1B => {
                 self.flush_text_now(report);
@@ -548,9 +644,23 @@ impl VtStream {
         }
     }
 
+    /// Bytes dropped past a string cap belong in the stats
+    /// even when the string aborts instead of completing.
+    fn note_aborted_dropped(&mut self) {
+        let dropped = match &self.state {
+            State::Str { dropped, .. } | State::StrEsc { dropped, .. } => *dropped,
+            _ => 0,
+        };
+        self.stats.dropped_payload_bytes = self
+            .stats
+            .dropped_payload_bytes
+            .saturating_add(dropped as u64);
+    }
+
     fn abort(&mut self, reason: AbortReason, report: &mut FeedReport) {
         let what = self.state.what();
         let buffered = self.state.buffered();
+        self.note_aborted_dropped();
         self.state = State::Ground;
         self.emit(
             StreamEvent::Aborted {
@@ -566,6 +676,18 @@ impl VtStream {
         // CAN/SUB abort any open sequence (ECMA-48).
         if (byte == 0x18 || byte == 0x1A) && self.state != State::Ground {
             self.abort(AbortReason::Cancelled, report);
+            return;
+        }
+        // DEL inside an escape/CSI sequence is ignored
+        // (ECMA-48 padding), not an abort: `CSI 3 1 DEL m`
+        // is SGR red in every real terminal, and aborting
+        // would desynchronise classification from execution.
+        if byte == 0x7F
+            && matches!(
+                self.state,
+                State::Esc | State::EscIntermediates { .. } | State::Csi { .. }
+            )
+        {
             return;
         }
         match std::mem::replace(&mut self.state, State::Ground) {
@@ -591,6 +713,8 @@ impl VtStream {
                                 report,
                             );
                         }
+                        self.stats.dropped_payload_bytes =
+                            self.stats.dropped_payload_bytes.saturating_add(1);
                         // Drop the rest of this escape by staying
                         // in intermediates with a full buffer;
                         // final byte still completes it.
@@ -600,20 +724,13 @@ impl VtStream {
                     self.state = State::EscIntermediates { buf, oversized };
                 }
                 0x30..=0x7E => {
-                    let kind = if buf.first() == Some(&b'(')
-                        || buf.first() == Some(&b')')
-                        || buf.first() == Some(&b'*')
-                        || buf.first() == Some(&b'+')
-                    {
-                        SequenceKind::Charset
-                    } else {
-                        SequenceKind::EscapeOther
-                    };
+                    let kind = crate::vt::classify_escape(&buf, byte);
                     self.emit(
                         StreamEvent::Escape {
                             kind,
                             intermediates: buf,
                             final_byte: byte,
+                            truncated: oversized,
                         },
                         report,
                     );
@@ -660,15 +777,17 @@ impl VtStream {
                 0x20..=0x2F => {
                     if intermediates.len() < MAX_ESC_INTERMEDIATES {
                         intermediates.push(byte);
-                    } else if !oversized {
-                        oversized = true;
-                        self.emit(
-                            StreamEvent::Oversized {
-                                what: "csi",
-                                cap: MAX_ESC_INTERMEDIATES,
-                            },
-                            report,
-                        );
+                    } else {
+                        if !oversized {
+                            oversized = true;
+                            self.emit(
+                                StreamEvent::Oversized {
+                                    what: "csi",
+                                    cap: MAX_ESC_INTERMEDIATES,
+                                },
+                                report,
+                            );
+                        }
                         self.stats.dropped_payload_bytes =
                             self.stats.dropped_payload_bytes.saturating_add(1);
                     }
@@ -691,6 +810,7 @@ impl VtStream {
                             params,
                             intermediates,
                             final_byte: byte,
+                            truncated: oversized,
                         },
                         report,
                     );
@@ -813,9 +933,10 @@ impl VtStream {
             0x30..=0x7E => {
                 self.emit(
                     StreamEvent::Escape {
-                        kind: SequenceKind::EscapeOther,
+                        kind: crate::vt::classify_escape(&[], byte),
                         intermediates: Vec::new(),
                         final_byte: byte,
+                        truncated: false,
                     },
                     report,
                 );
@@ -873,79 +994,35 @@ impl VtStream {
 }
 
 /// Numeric OSC command (`52` in `52;c;…`), saturating; `None`
-/// when the payload does not start with digits.
+/// when the payload does not start with a command number.
+/// The number must be delimited (end of payload or `;`):
+/// `52abc` is not OSC 52. Leading zeros are skipped properly,
+/// so `00052;c;…` is still the clipboard command and cannot
+/// be padded into a lower-risk classification.
 pub fn parse_osc_command(payload: &[u8]) -> Option<u32> {
-    let mut value: u32 = 0;
-    let mut any = false;
-    for &b in payload.iter().take(10) {
-        if b.is_ascii_digit() {
-            any = true;
-            value = value.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-        } else {
-            break;
-        }
-    }
-    any.then_some(value)
+    crate::proof3::split_osc_bytes(payload).map(|(value, _)| value)
 }
 
 fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
-    match command {
-        Some(0 | 1 | 2) => SequenceKind::Title,
-        Some(7) => SequenceKind::WorkingDirectory,
-        Some(8) => SequenceKind::Hyperlink,
-        Some(9) => {
-            if payload.starts_with(b"9;9") {
-                SequenceKind::WorkingDirectory
-            } else {
-                SequenceKind::Notification
-            }
-        }
-        Some(52) => SequenceKind::Clipboard,
-        Some(133 | 633) => SequenceKind::ShellIntegration,
-        Some(4 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 104 | 110 | 111 | 112) => {
-            SequenceKind::Color
-        }
-        Some(99 | 777) => SequenceKind::Notification,
-        Some(1337) => {
-            if payload.starts_with(b"1337;CurrentDir") {
-                SequenceKind::WorkingDirectory
-            } else {
-                SequenceKind::OscOther
-            }
-        }
-        _ => SequenceKind::OscOther,
-    }
+    // The shared OSC table in `vt` (proof round 4): this
+    // used to be a second copy that knew neither the
+    // leap-era numbers nor query forms.
+    let (kind, parsed, _subform) = crate::vt::classify_osc_payload(payload);
+    debug_assert_eq!(parsed, command);
+    kind
 }
 
-/// Classify a completed CSI by final byte + private marker,
-/// mirroring the one-shot scanner's vocabulary.
+/// Classify a completed CSI by final byte + private marker:
+/// delegates to the shared table in `vt` so streaming and
+/// one-shot verdicts cannot diverge (proof round 4).
+/// `params` includes the private marker when present.
 pub fn classify_csi(params: &[u8], intermediates: &[u8], final_byte: u8) -> SequenceKind {
-    match final_byte {
-        b'm' => SequenceKind::Sgr,
-        b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'd' | b'e' | b'a'
-        | b'`' => SequenceKind::Cursor,
-        b'J' | b'K' | b'L' | b'M' | b'P' | b'S' | b'T' | b'X' | b'@' | b'b' | b'r' => {
-            // CSI … T is scroll-down, but CSI … ; … ; … t is the
-            // window op; uppercase T here is edit.
-            SequenceKind::Edit
-        }
-        b'h' | b'l' => SequenceKind::Mode,
-        b't' => SequenceKind::Window,
-        b'c' | b'n' | b'R' | b'q' if intermediates.contains(&b' ') || final_byte != b'q' => {
-            // DA / DSR / CPR / DECRQM-ish queries elicit a reply.
-            // Plain CSI … q is cursor style (stateful, below).
-            if final_byte == b'q' && !intermediates.contains(&b'$') {
-                SequenceKind::Mode
-            } else {
-                SequenceKind::Query
-            }
-        }
-        b'u' if params.first() == Some(&b'?') => SequenceKind::Query,
-        _ => {
-            let _ = params;
-            SequenceKind::EscapeOther
-        }
-    }
+    let private = params
+        .first()
+        .copied()
+        .filter(|b| matches!(b, b'?' | b'>' | b'=' | b'<'));
+    let body = &params[usize::from(private.is_some())..];
+    crate::vt::classify_csi(private, body, intermediates, final_byte)
 }
 
 /// Counts-only summary, safe for agent/audit surfaces: no payload
@@ -974,7 +1051,12 @@ pub fn summary(stats: &StreamStats) -> String {
 /// stream — the chunk-boundary invariance probe used by tests and
 /// available to hosts validating a policy layer.
 pub fn classify_in_chunks(input: &[u8], chunk: usize) -> Vec<SequenceKind> {
-    let chunk = chunk.max(1);
+    // Sub-chunk internally so neither the per-feed byte cap
+    // nor the per-feed event cap can silently drop units from
+    // the classification stream: at most one event per byte
+    // (plus oversized/abort companions), so 4096 stays well
+    // under MAX_EVENTS_PER_FEED.
+    let chunk = chunk.clamp(1, 4096);
     let mut stream = VtStream::new();
     let mut kinds = Vec::new();
     for part in input.chunks(chunk) {
@@ -1242,5 +1324,602 @@ mod tests {
         assert!(!text.contains("c2VjcmV0"));
         assert!(!text.contains("hello"));
         assert!(text.contains("1 sensitive"));
+    }
+
+    // ---- proof round: seeded/hostile depth ----
+
+    fn text_of(events: &[StreamEvent]) -> Vec<u8> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Text(b) => Some(b.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn utf8_continuations_in_c1_range_are_text_not_controls() {
+        // Ā = C4 80, Р = D0 90, U+0800 = E0 A0 80,
+        // U+10000 = F0 90 80 80: every continuation byte here
+        // lies in 0x80..=0x9F, the C1 control range. A ground
+        // state that checks C1 before UTF-8 continuation eats
+        // the tail of each character and reports a control.
+        let input = "ĀР\u{800}\u{10000}z";
+        for chunk in [1usize, 2, 3, 5, 64] {
+            let mut s = VtStream::new();
+            let mut events = Vec::new();
+            for part in input.as_bytes().chunks(chunk) {
+                events.extend(s.feed(part).events);
+            }
+            events.extend(s.finish().events);
+            assert_eq!(text_of(&events), input.as_bytes(), "chunk={chunk}");
+            assert_eq!(s.stats().invalid_bytes, 0, "chunk={chunk}");
+            assert_eq!(s.stats().controls, 0, "chunk={chunk}");
+        }
+        // Overlong / surrogate encodings are invalid bytes, and
+        // their continuation bytes must not leak as C1 controls.
+        let (events, stats) = feed_all(&[b"\xc0\x80\xed\xa0\x80\xf4\x90\x80\x80"]);
+        assert!(stats.invalid_bytes >= 4, "{stats:?}");
+        assert!(text_of(&events).is_empty());
+    }
+
+    #[test]
+    fn split_utf8_interrupted_by_sequence_does_not_join_across_it() {
+        // 0xC3 promises a continuation; ESC breaks the promise.
+        // The 0xA9 after the CSI is a stray continuation, not
+        // the second half of an é spanning the sequence.
+        let (events, stats) = feed_all(&[b"\xc3\x1b[31m\xa9"]);
+        assert_eq!(stats.invalid_bytes, 2, "{events:?}");
+        assert!(text_of(&events).is_empty(), "{events:?}");
+        let kinds: Vec<SequenceKind> = events.iter().map(|e| e.kind()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                SequenceKind::InvalidBytes,
+                SequenceKind::Sgr,
+                SequenceKind::InvalidBytes
+            ]
+        );
+        // Same for an ASCII byte and a C1 introducer breaking
+        // the promise: the held lead byte is invalid, in order.
+        let (events, stats) = feed_all(&[b"\xc3a"]);
+        assert_eq!(stats.invalid_bytes, 1);
+        assert_eq!(text_of(&events), b"a");
+        // A C1-range byte after a lead byte is its
+        // continuation (\u{db} here), not a C1 introducer:
+        // UTF-8 context wins, as in the test above.
+        let (events, stats) = feed_all(&[b"\xc3\x9b31m"]);
+        assert_eq!(stats.invalid_bytes, 0);
+        assert_eq!(stats.csi, 0);
+        assert_eq!(text_of(&events), "\u{db}31m".as_bytes());
+    }
+
+    #[test]
+    fn osc_command_needs_delimiter_and_survives_leading_zeros() {
+        assert_eq!(parse_osc_command(b"52;c;x"), Some(52));
+        assert_eq!(parse_osc_command(b"52"), Some(52));
+        assert_eq!(parse_osc_command(b"00052;c;x"), Some(52));
+        assert_eq!(parse_osc_command(b"00000000000052;c;x"), Some(52));
+        assert_eq!(parse_osc_command(b"0;title"), Some(0));
+        // Digits glued to text are not a command number: a
+        // clipboard payload must not be *invented* from them,
+        // and a real one must not be downgraded by padding.
+        assert_eq!(parse_osc_command(b"52abc"), None);
+        assert_eq!(parse_osc_command(b"52;c"), Some(52));
+        assert_eq!(parse_osc_command(b"999999999999999;x"), Some(u32::MAX));
+        let (events, _) = feed_all(&[b"\x1b]00052;c;QUJD\x07"]);
+        assert!(matches!(
+            &events[0],
+            StreamEvent::Str {
+                kind: SequenceKind::Clipboard,
+                osc_command: Some(52),
+                ..
+            }
+        ));
+        assert_eq!(events[0].risk(), Risk::Sensitive);
+        // Prefix lookalikes classify by their real meaning.
+        for (payload, kind) in [
+            (&b"\x1b]9;99;hello\x07"[..], SequenceKind::Notification),
+            (&b"\x1b]9;9;/tmp\x07"[..], SequenceKind::WorkingDirectory),
+            (&b"\x1b]9;9\x07"[..], SequenceKind::WorkingDirectory),
+            (
+                // Unknown 1337 sub-command: host command,
+                // never stateful-by-default (proof4).
+                &b"\x1b]1337;CurrentDirEvil=/tmp\x07"[..],
+                SequenceKind::HostCommand,
+            ),
+            (
+                &b"\x1b]1337;CurrentDir=/tmp\x07"[..],
+                SequenceKind::WorkingDirectory,
+            ),
+            (&b"\x1b]117;?\x07"[..], SequenceKind::Color),
+            (&b"\x1b]119;?\x07"[..], SequenceKind::Color),
+            (&b"\x1b]105;1\x07"[..], SequenceKind::Color),
+        ] {
+            let (events, _) = feed_all(&[payload]);
+            assert_eq!(events[0].kind(), kind, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn csi_classification_keeps_query_risk() {
+        // DECRQM / DECRPM elicit replies: response injection,
+        // not a benign state change.
+        assert_eq!(classify_csi(b"", b"$", b'p'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"$", b'r'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"?", b"", b'u'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"", b'c'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"", b'n'), SequenceKind::Query);
+        assert_eq!(classify_csi(b"", b"", b'R'), SequenceKind::Query);
+        // A private marker means the final is not ECMA SGR.
+        assert_eq!(classify_csi(b"?", b"", b'm'), SequenceKind::Mode);
+        assert_eq!(classify_csi(b">", b"", b'm'), SequenceKind::Mode);
+        assert_eq!(classify_csi(b"", b"", b'm'), SequenceKind::Sgr);
+        // DECSCUSR is CSI Ps SP q; plain q is not.
+        assert_eq!(classify_csi(b"5", b" ", b'q'), SequenceKind::Cursor);
+        assert_eq!(classify_csi(b"", b"", b's'), SequenceKind::Edit);
+        // Kitty keyboard push is mode state, not a benign edit.
+        assert_eq!(classify_csi(b">1", b"", b'u'), SequenceKind::Mode);
+        let (events, stats) = feed_all(&[b"\x1b[$p\x1b[?25m"]);
+        assert_eq!(stats.sensitive, 1, "{events:?}");
+        assert_eq!(events[0].risk(), Risk::Sensitive);
+    }
+
+    #[test]
+    fn dropped_bytes_are_counted_on_every_oversized_path() {
+        // CSI intermediate flood: every dropped byte counts,
+        // not just the one that crossed the cap.
+        let mut input = b"\x1b[".to_vec();
+        input.extend(std::iter::repeat(b' ').take(64));
+        input.push(b'm');
+        let (_, stats) = feed_all(&[&input]);
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(
+            stats.dropped_payload_bytes,
+            64 - MAX_ESC_INTERMEDIATES as u64
+        );
+        // ESC intermediate flood likewise.
+        let mut input = vec![0x1B];
+        input.extend(std::iter::repeat(b'(').take(64));
+        input.push(b'B');
+        let (_, stats) = feed_all(&[&input]);
+        assert_eq!(
+            stats.dropped_payload_bytes,
+            64 - MAX_ESC_INTERMEDIATES as u64
+        );
+        // An oversized string aborted by CAN still reports the
+        // bytes it dropped; aborting is not a way to launder
+        // the count.
+        let mut input = b"\x1b]0;".to_vec();
+        input.extend(std::iter::repeat(b'A').take(MAX_STRING_PENDING + 100));
+        input.push(0x18);
+        let (events, stats) = feed_all(&[&input]);
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(stats.aborted, 1);
+        assert_eq!(stats.dropped_payload_bytes, 102, "{events:?}");
+    }
+
+    #[test]
+    fn classify_in_chunks_is_dense_and_large_chunk_safe() {
+        // More completed units than one feed returns, and a
+        // chunk size past the per-feed byte cap: neither may
+        // silently lose classifications.
+        let mut input = Vec::new();
+        for _ in 0..20_000 {
+            input.extend_from_slice(b"\x1b[31m");
+        }
+        let whole = classify_in_chunks(&input, usize::MAX);
+        assert_eq!(whole.len(), 20_000);
+        assert_eq!(classify_in_chunks(&input, 1), whole);
+        assert_eq!(classify_in_chunks(&input, 65_536), whole);
+    }
+
+    #[test]
+    fn seeded_token_corpus_chunk_invariance() {
+        // Deterministic token soup: text (incl. C1-range
+        // continuations), CSI queries, OSCs, aborts, invalid
+        // bytes, split-prone introducers.
+        let tokens: &[&[u8]] = &[
+            "ĀР".as_bytes(),
+            b"\x1b[?25l",
+            b"\x1b[$p",
+            b"\x1b]00052;c;QUJD\x07",
+            b"\x1b]9;99;hi\x07",
+            b"\x1b(B",
+            b"\xff\xc3",
+            b"\xa9",
+            b"\x18",
+            b"\x9b31m",
+            b"\x1b]8;;https://x.example\x1b\\",
+            b"plain ",
+            b"\xc3\xa9",
+            b"\x07",
+            b"\x1b[5 q",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _round in 0..40 {
+            let mut input = Vec::new();
+            for _ in 0..120 {
+                input.extend_from_slice(tokens[(next() as usize) % tokens.len()]);
+            }
+            let whole = classify_in_chunks(&input, input.len().max(1));
+            for chunk in [1usize, 2, 3, 7, 31] {
+                assert_eq!(
+                    classify_in_chunks(&input, chunk),
+                    whole,
+                    "chunk={chunk} input={input:?}"
+                );
+            }
+            // Text + invalid accounting is chunk-invariant too.
+            let collect = |chunk: usize| {
+                let mut s = VtStream::new();
+                let mut events = Vec::new();
+                for part in input.chunks(chunk) {
+                    events.extend(s.feed(part).events);
+                }
+                events.extend(s.finish().events);
+                (
+                    text_of(&events),
+                    s.stats().invalid_bytes,
+                    s.stats().controls,
+                )
+            };
+            assert_eq!(collect(1), collect(input.len().max(1)));
+            // Text events are always valid UTF-8.
+            let (text, _, _) = collect(3);
+            assert!(std::str::from_utf8(&text).is_ok());
+        }
+    }
+    #[test]
+    fn del_inside_sequence_is_padding_not_abort() {
+        let (events, _) = feed_all(&[b"\x1b[3\x7f1m\x1b(\x7fB"]);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::Csi {
+                kind: SequenceKind::Sgr,
+                params,
+                ..
+            } if params == b"31"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::Escape {
+                kind: SequenceKind::Charset,
+                ..
+            }
+        )));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Aborted { .. })));
+    }
+
+    // ---- #766: chunk-boundary equivalence of the full state ----
+
+    /// Everything observable about a stream after a feed
+    /// schedule: the event stream with adjacent text runs
+    /// coalesced (segmentation is the only thing allowed to
+    /// differ), the stats minus `chunks_fed`, and the internal
+    /// pending state before `finish`.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Observed {
+        events: Vec<StreamEvent>,
+        stats: StreamStats,
+        state_before_finish: State,
+        text_before_finish: Vec<u8>,
+        tail_before_finish: Vec<u8>,
+        pending_before_finish: bool,
+    }
+
+    fn coalesce(events: Vec<StreamEvent>) -> Vec<StreamEvent> {
+        let mut out: Vec<StreamEvent> = Vec::new();
+        for e in events {
+            if let (Some(StreamEvent::Text(prev)), StreamEvent::Text(b)) = (out.last_mut(), &e) {
+                prev.extend_from_slice(b);
+                continue;
+            }
+            out.push(e);
+        }
+        out
+    }
+
+    /// Feed `input` cut at the given (sorted) split offsets.
+    fn observe(input: &[u8], cuts: &[usize]) -> Observed {
+        let mut s = VtStream::new();
+        let mut events = Vec::new();
+        let mut start = 0;
+        for cut in cuts.iter().copied().chain(std::iter::once(input.len())) {
+            let report = s.feed(&input[start..cut]);
+            assert_eq!(report.events_dropped, 0);
+            assert_eq!(report.dropped_chunk_bytes, 0);
+            assert_eq!(report.pending, s.is_pending());
+            events.extend(report.events);
+            start = cut;
+        }
+        let state_before_finish = s.state.clone();
+        let text_before_finish = s.text.clone();
+        let tail_before_finish = s.utf8_tail.clone();
+        let pending_before_finish = s.is_pending();
+        let fin = s.finish();
+        assert!(!fin.pending && !s.is_pending());
+        events.extend(fin.events);
+        let mut stats = s.stats();
+        stats.chunks_fed = 0;
+        Observed {
+            events: coalesce(events),
+            stats,
+            state_before_finish,
+            text_before_finish,
+            tail_before_finish,
+            pending_before_finish,
+        }
+    }
+
+    fn byte_at_a_time(len: usize) -> Vec<usize> {
+        (1..len).collect()
+    }
+
+    /// ≥20 sequences covering CSI (incl. C1, private, flood,
+    /// DEL padding), OSC (BEL/ST/C1 ST, clipboard, hyperlink),
+    /// DCS/APC/PM/SOS, ESC intermediates, aborts, UTF-8 of
+    /// every length and grapheme clusters (ZWJ, combining
+    /// marks, regional-indicator flags, VS16, skin tone).
+    fn corpus() -> Vec<Vec<u8>> {
+        let mut c: Vec<Vec<u8>> = vec![
+            b"\x1b[31m".to_vec(),
+            b"\x1b[38;2;255;128;0mX\x1b[0m".to_vec(),
+            b"\x1b[?1049h\x1b[?25l".to_vec(),
+            b"\x9b1;2H".to_vec(),
+            b"\x1b[5 q".to_vec(),
+            b"\x1b[$p\x1b[6n\x1b[c".to_vec(),
+            b"\x1b[3\x7f1m".to_vec(),
+            b"\x1b]0;title\x07".to_vec(),
+            b"\x1b]2;window\x1b\\".to_vec(),
+            b"\x1b]52;c;QUJDREVG\x07".to_vec(),
+            b"\x9d52;c;QUJD\x9c".to_vec(),
+            b"\x1b]8;id=1;https://x.example/\x1b\\link\x1b]8;;\x1b\\".to_vec(),
+            b"\x1bP1$r0m\x1b\\".to_vec(),
+            b"\x1bPq#0;2;0;0;0#0~~@@\x1b\\".to_vec(),
+            b"\x1b_Gf=24,s=1,v=1;AAAA\x1b\\".to_vec(),
+            b"\x1b^privacy\x1b\\\x1bXsos\x1b\\".to_vec(),
+            b"\x1b(B\x1b)0\x1b#8\x1bc\x1b7\x1b8".to_vec(),
+            b"\x1b[31\x18ok\x1b]0;t\x1a!".to_vec(),
+            b"\x1b]0;abc\x1b[32mgreen".to_vec(),
+            b"\x1b\x1b[1m\x1b\x01".to_vec(),
+            "caf\u{e9} \u{20ac} \u{1f600}".as_bytes().to_vec(),
+            // Family (ZWJ), e + combining acute, flag, VS16,
+            // skin tone, Hangul jamo cluster.
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}e\u{301}\u{1f1f9}\u{1f1f7}\u{2764}\u{fe0f}\u{1f44d}\u{1f3fd}\u{1100}\u{1161}\u{11a8}"
+                .as_bytes()
+                .to_vec(),
+            "\u{100}\u{420}\u{800}\u{10000}\u{10ffff}".as_bytes().to_vec(),
+            b"a\xff\xfeb\xc3(c\xe2\x82d\xf0\x9f\x98".to_vec(),
+            b"\xc3\x1b[31m\xa9".to_vec(),
+            b"\x1b]0;\xc3\xa9t\xff\xe2\x82\x07".to_vec(),
+            b"\x1b[3\xff1m".to_vec(),
+            b"\x1b(\xc3\xa9".to_vec(),
+        ];
+        // Caps crossed mid-corpus: CSI param flood, ESC
+        // intermediate flood, OSC payload past the string cap.
+        let mut flood = b"\x1b[".to_vec();
+        flood.extend(std::iter::repeat(b'9').take(MAX_CSI_PENDING + 10));
+        flood.push(b'm');
+        c.push(flood);
+        let mut esc = vec![0x1B];
+        esc.extend(std::iter::repeat(b'(').take(MAX_ESC_INTERMEDIATES + 4));
+        esc.push(b'B');
+        c.push(esc);
+        c
+    }
+
+    #[test]
+    fn corpus_every_split_point_is_state_equal() {
+        let corpus = corpus();
+        assert!(corpus.len() >= 20);
+        for seq in &corpus {
+            // Each sequence alone, and wrapped in text so the
+            // split also lands next to coalescible runs.
+            let mut wrapped = b"pre ".to_vec();
+            wrapped.extend_from_slice(seq);
+            wrapped.extend_from_slice(" post\u{e9}".as_bytes());
+            for input in [seq.clone(), wrapped] {
+                let whole = observe(&input, &[]);
+                for cut in 1..input.len() {
+                    assert_eq!(observe(&input, &[cut]), whole, "cut={cut} input={input:?}");
+                }
+                assert_eq!(
+                    observe(&input, &byte_at_a_time(input.len())),
+                    whole,
+                    "byte-at-a-time input={input:?}"
+                );
+                // A text event is never invalid UTF-8.
+                for e in &whole.events {
+                    if let StreamEvent::Text(b) = e {
+                        assert!(std::str::from_utf8(b).is_ok(), "{input:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_concatenation_seeded_multi_split_is_state_equal() {
+        // Whole-corpus soup with several random cuts per round
+        // (in-test xorshift, fixed seed): boundaries between
+        // sequences and inside them at once.
+        let corpus = corpus();
+        let mut seed = 0x766_0766_d1ce_5eedu64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _round in 0..60 {
+            let mut input = Vec::new();
+            for _ in 0..12 {
+                input.extend_from_slice(&corpus[(next() as usize) % corpus.len()]);
+            }
+            let whole = observe(&input, &[]);
+            for _ in 0..8 {
+                let k = (next() % 6) as usize + 1;
+                let mut cuts: Vec<usize> = (0..k)
+                    .map(|_| (next() as usize) % input.len().max(1))
+                    .filter(|&c| c > 0)
+                    .collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                assert_eq!(observe(&input, &cuts), whole, "cuts={cuts:?}");
+            }
+            assert_eq!(observe(&input, &byte_at_a_time(input.len())), whole);
+        }
+    }
+
+    #[test]
+    fn oversized_string_split_everywhere_near_the_cap() {
+        // The string cap is the one boundary where a pending
+        // counter, not just a byte, carries across chunks.
+        let mut input = b"\x1b]52;c;".to_vec();
+        input.extend(std::iter::repeat(b'A').take(MAX_STRING_PENDING + 3));
+        input.extend_from_slice(b"\x1b\\tail");
+        let whole = observe(&input, &[]);
+        assert_eq!(whole.stats.oversized, 1);
+        assert_eq!(whole.stats.dropped_payload_bytes, 5 + 3);
+        let cap_at = 7 + MAX_STRING_PENDING;
+        for cut in cap_at.saturating_sub(8)..input.len() {
+            assert_eq!(observe(&input, &[cut]), whole, "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_mid_sequence_has_defined_behaviour() {
+        // Inside a string payload, bytes are opaque: invalid
+        // UTF-8 is kept verbatim (the consumer decides), never
+        // counted as ground-state invalid bytes, and does not
+        // terminate the string.
+        let input = b"\x1b]0;\xc3\xa9t\xff\xe2\x82\x07";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        assert_eq!(
+            o.events,
+            vec![StreamEvent::Str {
+                kind: SequenceKind::Title,
+                string_kind: StringKind::Osc,
+                osc_command: Some(0),
+                payload: b"0;\xc3\xa9t\xff\xe2\x82".to_vec(),
+                dropped: 0,
+            }]
+        );
+        assert_eq!(o.stats.invalid_bytes, 0);
+        // Inside CSI parameters, a non-ASCII byte aborts the
+        // CSI as InvalidByte and is then judged in ground state
+        // (0xFF: one invalid byte); the rest is plain text.
+        let input = b"\x1b[3\xff1m";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        assert_eq!(
+            o.events,
+            vec![
+                StreamEvent::Aborted {
+                    what: "csi",
+                    reason: AbortReason::InvalidByte,
+                    buffered: 1,
+                },
+                StreamEvent::InvalidBytes(1),
+                StreamEvent::Text(b"1m".to_vec()),
+            ]
+        );
+        // Inside ESC (after the introducer), a UTF-8 lead byte
+        // aborts the escape and starts a character in ground.
+        let input = b"\x1b(\xc3\xa9";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        assert_eq!(
+            o.events,
+            vec![
+                StreamEvent::Aborted {
+                    what: "escape",
+                    reason: AbortReason::InvalidByte,
+                    buffered: 1,
+                },
+                StreamEvent::Text("\u{e9}".as_bytes().to_vec()),
+            ]
+        );
+        // A split character interrupted by a sequence: the held
+        // lead is invalid before the CSI, the stray
+        // continuation after it is invalid too.
+        let input = b"\xc3\x1b[31m\xa9";
+        let o = observe(input, &byte_at_a_time(input.len()));
+        let kinds: Vec<SequenceKind> = o.events.iter().map(|e| e.kind()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                SequenceKind::InvalidBytes,
+                SequenceKind::Sgr,
+                SequenceKind::InvalidBytes
+            ]
+        );
+    }
+
+    #[test]
+    fn every_truncated_final_sequence_finishes_without_panic() {
+        // Every proper prefix of every corpus entry, fed whole
+        // and byte-at-a-time, then `finish`: no panic, nothing
+        // left pending, and an open unit at the cut is reported
+        // as exactly one EndOfStream abort or as the held UTF-8
+        // tail's invalid bytes, never silently dropped.
+        for seq in corpus() {
+            for end in 0..seq.len() {
+                let prefix = &seq[..end];
+                let whole = observe(prefix, &[]);
+                assert_eq!(observe(prefix, &byte_at_a_time(prefix.len())), whole);
+                let eos = whole
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            StreamEvent::Aborted {
+                                reason: AbortReason::EndOfStream,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                let open_seq = whole.state_before_finish != State::Ground;
+                assert_eq!(eos, usize::from(open_seq), "prefix={prefix:?}");
+                if !whole.tail_before_finish.is_empty() {
+                    assert!(
+                        whole
+                            .events
+                            .contains(&StreamEvent::InvalidBytes(whole.tail_before_finish.len())),
+                        "prefix={prefix:?}"
+                    );
+                }
+                // Proof 13: buffered text also counts as pending.
+                assert_eq!(
+                    whole.pending_before_finish,
+                    open_seq
+                        || !whole.tail_before_finish.is_empty()
+                        || !whole.text_before_finish.is_empty()
+                );
+                // Reusable after finish: a fresh unit parses.
+                let mut s = VtStream::new();
+                s.feed(prefix);
+                s.finish();
+                let after = s.feed(b"\x1b[1m");
+                assert!(matches!(
+                    after.events.as_slice(),
+                    [StreamEvent::Csi {
+                        kind: SequenceKind::Sgr,
+                        ..
+                    }]
+                ));
+            }
+        }
     }
 }

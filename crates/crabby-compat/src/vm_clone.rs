@@ -76,6 +76,59 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Lexically normalized components: `.` dropped, `name/..`
+/// cancelled, leading `..` of a relative path kept.
+fn normalized_components(path: &Path) -> Vec<std::ffi::OsString> {
+    use std::path::Component;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => parts.push(std::ffi::OsString::from("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|last| last != "/" && last != "..") {
+                    parts.pop();
+                } else if !path.is_absolute() {
+                    parts.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_os_string()),
+        }
+    }
+    parts
+}
+
+/// The path with its nearest existing ancestor canonicalized
+/// (resolving symlinked parents) and the missing tail appended
+/// normalized. Two spellings of a not-yet-created file compare
+/// equal through this even when neither file exists to stat.
+fn resolved_spelling(path: &Path) -> Vec<std::ffi::OsString> {
+    let mut ancestor = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let tail = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            let mut parts = normalized_components(&canonical);
+            parts.extend(normalized_components(tail));
+            return parts;
+        }
+        match ancestor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => ancestor = parent,
+            _ => return normalized_components(path),
+        }
+    }
+}
+
+/// True when two disk paths name the same image: exact or
+/// normalized spelling, symlinked-parent alias of a missing
+/// file, or the same existing file by device+inode.
+fn disk_paths_alias(a: &Path, b: &Path) -> bool {
+    a == b
+        || normalized_components(a) == normalized_components(b)
+        || resolved_spelling(a) == resolved_spelling(b)
+        || same_existing_file(a, b)
+}
+
 /// Plan a clone of `source` registered as `new_name` pointing
 /// at `new_disk`. Pure planning plus metadata probes of
 /// `new_disk` (existence/type only; nothing is read, written,
@@ -115,20 +168,15 @@ pub fn plan_vm_clone(
             escape(new_name)
         ));
     }
-    if new_disk == source.disk_path.as_path() {
+    // The source disk itself, by any spelling: exact, `./` or
+    // `sub/../` normalized, symlinked-parent alias (even when
+    // the source image does not exist yet — registering the
+    // alias now would point both VMs at one file once it is
+    // created), or a hardlink (same device+inode). Metadata
+    // probes only; nothing is opened or followed for writing.
+    if disk_paths_alias(new_disk, &source.disk_path) {
         return Err(format!(
-            "clone disk {} is the source VM's disk image; two VMs must not \
-             share one image — pick a different disk path",
-            escape(&new_disk.display().to_string())
-        ));
-    }
-    // Same file reached by a different spelling (symlink, `..`,
-    // bind mount alias) or by a hardlink — different canonical
-    // path, same device+inode. Metadata probes only; nothing
-    // is opened or followed for writing.
-    if same_existing_file(new_disk, &source.disk_path) {
-        return Err(format!(
-            "clone disk {} resolves to the source VM's disk image {}; \
+            "clone disk {} resolves to the source VM's disk image ({}); \
                  two VMs must not share one image — pick a different disk path",
             escape(&new_disk.display().to_string()),
             escape(&source.disk_path.display().to_string())
@@ -523,6 +571,30 @@ mod tests {
         let err = plan_vm_clone(&spec, "clone-vm", &alias, true).unwrap_err();
         assert!(err.contains("resolves to the source"), "{err}");
         assert_eq!(std::fs::read(&spec.disk_path).unwrap(), b"disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof12_clone_alias_of_missing_source_refused() {
+        let dir = temp_dir("p12alias");
+        let src = source(&dir); // disk file does not exist yet
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for alias in [
+            dir.join("sub/../windows-apps.qcow2"),
+            dir.join("./windows-apps.qcow2"),
+        ] {
+            let err = plan_vm_clone(&src, "clone", &alias, false).unwrap_err();
+            assert!(err.contains("source"), "{alias:?}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
+            let err = plan_vm_clone(&src, "clone", &dir.join("link/windows-apps.qcow2"), false)
+                .unwrap_err();
+            assert!(err.contains("source"), "{err}");
+        }
+        // A genuinely different missing path still plans.
+        assert!(plan_vm_clone(&src, "clone", &dir.join("other.qcow2"), false).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

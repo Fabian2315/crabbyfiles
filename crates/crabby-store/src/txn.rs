@@ -28,7 +28,13 @@
 //!    - artifact missing/corrupt/mismatched: roll *back* —
 //!      remove only the to-version artifact+marker (never the
 //!      from-version), discard any staged copy, state untouched
-//!      (`RolledBack`).
+//!      (`RolledBack`) — but only when the previous version is
+//!      actually usable (artifact present and self-consistent
+//!      with its installed marker). If the previous artifact
+//!      is missing/corrupt too, recovery names that
+//!      (`RolledBackPreviousMissing`), clears the partial
+//!      install, and marks the app not installed instead of
+//!      claiming a rollback to bytes that are not there.
 //!    - journal malformed, or state records a third version
 //!      neither from nor to: refuse, journal kept for a human
 //!      (`Refused`). Nothing is guessed.
@@ -82,42 +88,54 @@ impl InstallTxn {
         if text.len() > 4096 {
             return Err("install journal too large".into());
         }
-        let mut lines = text.lines();
-        if lines.next() != Some(HEADER) {
-            return Err("bad install journal header".into());
+        // Canonical shape only (chief lane 4): LF-terminated
+        // records in exactly the order encode() emits. A
+        // truncated final record (no trailing newline), CRLF
+        // line endings, reordered/duplicated/extra fields are
+        // refused, never reinterpreted as the same journal.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("install journal is not LF-terminated".into());
         }
-        let (mut app, mut from, mut to, mut sha, mut size, mut started) =
-            (None, None, None, None, None, None);
-        for line in lines {
-            let (key, value) = line
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() != 7 || lines[0] != HEADER {
+            return Err("bad install journal header or field count".into());
+        }
+        let mut fields = [""; 6];
+        for (i, key) in ["app", "from", "to", "sha256", "size", "started"]
+            .iter()
+            .enumerate()
+        {
+            let (k, value) = lines[i + 1]
                 .split_once(": ")
-                .ok_or_else(|| format!("bad install journal line {line:?}"))?;
-            let slot = match key {
-                "app" => &mut app,
-                "from" => &mut from,
-                "to" => &mut to,
-                "sha256" => &mut sha,
-                "size" => &mut size,
-                "started" => &mut started,
-                _ => return Err(format!("unknown install journal field {key:?}")),
-            };
-            if slot.is_some() {
-                return Err(format!("duplicate install journal field {key:?}"));
+                .ok_or_else(|| format!("bad install journal line {:?}", lines[i + 1]))?;
+            if k != *key {
+                return Err(format!(
+                    "install journal field {i} is {k:?}, expected {key:?}"
+                ));
             }
-            *slot = Some(value.to_string());
+            fields[i] = value;
         }
+        let [app, from, to, sha, size, started] = fields.map(|v| Some(v.to_string()));
         let app_id = app.ok_or("install journal missing app")?;
         if !valid_app_id(&app_id) {
             return Err("install journal has invalid app id".into());
         }
         let from_raw = from.ok_or("install journal missing from")?;
+        // Canonical version spellings only: Version::parse
+        // trims and strips 'v', spellings encode() never emits.
         let from_version = if from_raw == "-" {
             None
         } else {
-            Some(Version::parse(&from_raw).ok_or("bad from version")?)
+            Some(
+                Version::parse(&from_raw)
+                    .filter(|v| v.raw == from_raw)
+                    .ok_or("bad from version")?,
+            )
         };
-        let to_version =
-            Version::parse(&to.ok_or("install journal missing to")?).ok_or("bad to version")?;
+        let to_raw = to.ok_or("install journal missing to")?;
+        let to_version = Version::parse(&to_raw)
+            .filter(|v| v.raw == to_raw)
+            .ok_or("bad to version")?;
         if from_version.as_ref() == Some(&to_version) {
             return Err("install journal from == to".into());
         }
@@ -129,17 +147,19 @@ impl InstallTxn {
         {
             return Err("install journal sha256 not canonical lowercase hex".into());
         }
-        let size_bytes: u64 = size
-            .ok_or("install journal missing size")?
-            .parse()
-            .map_err(|_| "bad install journal size")?;
-        if size_bytes > MAX_ARTIFACT_BYTES {
-            return Err("install journal size over cap".into());
+        let size_bytes: u64 =
+            crate::parse_canonical_u64(&size.ok_or("install journal missing size")?)
+                .ok_or("bad install journal size")?;
+        if size_bytes == 0 || size_bytes > MAX_ARTIFACT_BYTES {
+            // Zero would let an empty file "verify" against
+            // the journal pin and roll forward; no signed
+            // manifest entry can carry a zero size either.
+            return Err("install journal size out of range".into());
         }
-        let started_unix: i64 = started
-            .ok_or("install journal missing started")?
-            .parse()
-            .map_err(|_| "bad install journal started")?;
+        let started_unix: i64 =
+            crate::parse_canonical_i64(&started.ok_or("install journal missing started")?)
+                .filter(|t| *t >= 0 && *t <= crate::state::MAX_STATE_EPOCH)
+                .ok_or("bad install journal started")?;
         Ok(InstallTxn {
             app_id,
             from_version,
@@ -183,15 +203,11 @@ pub fn pending_txn(home: &Path) -> Result<Option<InstallTxn>, String> {
     InstallTxn::decode(&text).map(Some)
 }
 
-/// Atomic replace shared by every store journal writer: stage
-/// in a uniquely named `create_new` temp beside the target, so
-/// a symlink planted at a predictable temp name is never
-/// followed or truncated, fsync, then rename (the rename
-/// replaces a symlink at the target itself, never its target;
-/// the remove-then-rename fallback is for Windows, whose
-/// rename does not replace an existing file). A failed write
-/// removes its temp.
-pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Stage `bytes` in a uniquely named `create_new` temp beside
+/// `path`, fsynced, and return the temp path. The caller
+/// renames (replace) or hard-links (no-replace) it into place
+/// and removes the temp.
+fn stage_temp_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -208,7 +224,11 @@ pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), Strin
     for _ in 0..100 {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".{stem}.tmp-{}-{n}", std::process::id()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(f) => {
                 staged = Some((tmp, f));
                 break;
@@ -229,6 +249,29 @@ pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), Strin
         let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
+    Ok(tmp)
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Atomic replace shared by every store journal writer:
+/// stage in a uniquely named `create_new` temp beside the
+/// target (a symlink planted at a predictable temp name is
+/// never followed or truncated), fsync, then rename (the
+/// rename replaces a symlink at the target itself, never its
+/// target; the remove-then-rename fallback is for Windows,
+/// whose rename does not replace an existing file).
+pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = stage_temp_unique(path, bytes)?;
     match fs::rename(&tmp, path) {
         Ok(()) => {}
         Err(e) => {
@@ -245,15 +288,32 @@ pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), Strin
             }
         }
     }
-    #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    sync_parent_dir(path);
     Ok(())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_atomic_unique(path, bytes)
+/// Atomic create that never replaces an existing file: stage
+/// beside the target, then hard-link into place. The link
+/// fails with `AlreadyExists` if anything (a racing
+/// transaction, a planted symlink/file) is already there, so
+/// two concurrent `begin_install` calls cannot both pass the
+/// pending check and overwrite each other's journal — the
+/// loser is refused and the winner's journal is untouched.
+fn write_atomic_no_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = stage_temp_unique(path, bytes)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "{} already exists; refusing to replace it",
+            path.display()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Begin a transaction. Refuses when one is already pending
@@ -272,7 +332,12 @@ pub fn begin_install(home: &Path, txn: &InstallTxn) -> Result<PathBuf, String> {
         );
     }
     let path = txn_path(home);
-    write_atomic(&path, txn.encode().as_bytes())?;
+    // No-replace create closes the check-then-write race:
+    // a journal that appeared after the pending check above
+    // is refused, never overwritten.
+    write_atomic_no_replace(&path, txn.encode().as_bytes()).map_err(|e| {
+        format!("an install transaction is already pending or the journal cannot be created: {e}")
+    })?;
     Ok(path)
 }
 
@@ -306,12 +371,13 @@ pub fn abort_install(home: &Path, app_id: &str, to_version: &Version) -> Result<
     match pending_txn(home)? {
         None => Ok(false),
         Some(txn) if txn.app_id == app_id && txn.to_version == *to_version => {
-            let artifact = home
-                .join("install")
-                .join(&txn.app_id)
-                .join(&txn.to_version.raw)
-                .join("artifact.bin");
-            if artifact_verifies(&artifact, &txn.sha256_hex, txn.size_bytes) {
+            if installed_artifact_verifies(
+                home,
+                &txn.app_id,
+                &txn.to_version,
+                &txn.sha256_hex,
+                txn.size_bytes,
+            ) {
                 return Err(format!(
                     "{} v{} artifact already landed and verifies; recover the install instead of aborting",
                     txn.app_id, txn.to_version
@@ -333,6 +399,12 @@ pub enum RecoveryOutcome {
     AlreadyRecorded,
     RolledForward,
     RolledBack,
+    /// To-version did not verify and the previous version's
+    /// artifact is missing/corrupt/unverifiable: partial
+    /// install cleared, app marked not installed, reinstall
+    /// required. Never reported as a rollback to the previous
+    /// version.
+    RolledBackPreviousMissing,
     Refused(String),
 }
 
@@ -363,6 +435,15 @@ impl RecoveryReport {
                     .map(|v| format!("v{v}"))
                     .unwrap_or_else(|| "not installed".into())
             ),
+            (RecoveryOutcome::RolledBackPreviousMissing, Some(t)) => format!(
+                "recovered interrupted install: {} v{} artifact missing/corrupt and previous {} artifact is missing/corrupt too; marked not installed, reinstall required",
+                t.app_id,
+                t.to_version,
+                t.from_version
+                    .as_ref()
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "version".into())
+            ),
             (RecoveryOutcome::Refused(why), _) => {
                 format!("install recovery refused: {why}")
             }
@@ -391,6 +472,84 @@ fn artifact_verifies(path: &Path, sha256_hex: &str, size: u64) -> bool {
         }
     }
     hex_encode(&hasher.finalize()) == sha256_hex
+}
+
+/// True when `path` exists as a real directory (not a symlink).
+fn real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+/// Verify the installed artifact for one app+version against a
+/// hash/size pin, refusing symlinked app/version directories:
+/// bytes reached through a planted symlink are not the store's
+/// install tree, however well they hash.
+fn installed_artifact_verifies(
+    home: &Path,
+    app_id: &str,
+    version: &Version,
+    sha256_hex: &str,
+    size: u64,
+) -> bool {
+    let app_dir = home.join("install").join(app_id);
+    let version_dir = app_dir.join(&version.raw);
+    real_dir(&app_dir)
+        && real_dir(&version_dir)
+        && artifact_verifies(&version_dir.join("artifact.bin"), sha256_hex, size)
+}
+
+/// Is the previous version a usable rollback target? The
+/// journal pins no hash for it, so usability is marker
+/// self-consistency (the same bar the library audit applies):
+/// a strict `installed.txt` naming this app+version, whose
+/// pinned size/SHA-256 the artifact bytes actually match.
+/// Missing/corrupt/markerless/symlinked all fail closed.
+fn previous_version_usable(home: &Path, app_id: &str, version: &Version) -> bool {
+    let dir = home.join("install").join(app_id).join(&version.raw);
+    let marker = dir.join("installed.txt");
+    let Ok(meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    // Exact writer shape (remote::marker_text, installed
+    // header): header, app, version, sha256, size, source.
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != 6
+        || lines[0] != "crabby-store-installed v1"
+        || lines[1] != format!("app: {app_id}")
+        || lines[2] != format!("version: {}", version.raw)
+        || !lines[5].starts_with("source: ")
+        || !text.ends_with('\n')
+        || text.contains('\r')
+    {
+        return false;
+    }
+    let Some(sha) = lines[3].strip_prefix("sha256: ") else {
+        return false;
+    };
+    if sha.len() != 64
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let Some(size) = lines[4]
+        .strip_prefix("size: ")
+        .and_then(crate::parse_canonical_u64)
+    else {
+        return false;
+    };
+    if size == 0 || size > MAX_ARTIFACT_BYTES {
+        return false;
+    }
+    installed_artifact_verifies(home, app_id, version, sha, size)
 }
 
 fn remove_artifact_files(dir: &Path) {
@@ -464,8 +623,13 @@ pub fn recover_installs(
         .join("install")
         .join(&txn.app_id)
         .join(&txn.to_version.raw);
-    let artifact = install_dir.join("artifact.bin");
-    let verifies = artifact_verifies(&artifact, &txn.sha256_hex, txn.size_bytes);
+    let verifies = installed_artifact_verifies(
+        home,
+        &txn.app_id,
+        &txn.to_version,
+        &txn.sha256_hex,
+        txn.size_bytes,
+    );
     if recorded.as_ref() == Some(&txn.to_version) && verifies {
         fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
         return Ok((
@@ -491,9 +655,9 @@ pub fn recover_installs(
         ));
     }
     // Missing/corrupt/mismatched: roll back the partial
-    // to-version only. If state had (somehow) recorded the
-    // to-version, restore the from-version record so state
-    // never claims bytes that are not there.
+    // to-version only (never the from-version files). The
+    // outcome depends on whether the previous version is
+    // actually there to roll back to.
     remove_artifact_files(&install_dir);
     remove_artifact_files(
         &home
@@ -501,7 +665,33 @@ pub fn recover_installs(
             .join(&txn.app_id)
             .join(&txn.to_version.raw),
     );
+    let previous_usable = match &txn.from_version {
+        None => true,
+        Some(from) => previous_version_usable(home, &txn.app_id, from),
+    };
+    if !previous_usable {
+        // Previous artifact missing/corrupt too: do not claim
+        // a rollback to it, and do not leave state claiming
+        // either version. Mark not installed; reinstall is
+        // the honest next step. (The previous directory, if
+        // any, is left for the library audit/human.)
+        if recorded.is_some() {
+            state.installed.remove(&txn.app_id);
+            save_state(home, &state)?;
+        }
+        fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
+        return Ok((
+            RecoveryReport {
+                outcome: RecoveryOutcome::RolledBackPreviousMissing,
+                txn: Some(txn),
+            },
+            Some(state),
+        ));
+    }
     if recorded.as_ref() == Some(&txn.to_version) {
+        // State had (somehow) recorded the to-version:
+        // restore the from-version record (verified usable
+        // above) so state never claims bytes not there.
         match &txn.from_version {
             Some(from) => {
                 state.installed.insert(txn.app_id.clone(), from.clone());
@@ -590,7 +780,16 @@ mod tests {
         let dir = home.join("install/com.crabbyfiles.files").join(version);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("artifact.bin"), bytes).unwrap();
-        fs::write(dir.join("installed.txt"), "marker").unwrap();
+        // Real installed-marker shape, as remote writes it.
+        fs::write(
+            dir.join("installed.txt"),
+            format!(
+                "crabby-store-installed v1\napp: com.crabbyfiles.files\nversion: {version}\nsha256: {}\nsize: {}\nsource: test\n",
+                hex_encode(&foundation::crypto::sha256(bytes)),
+                bytes.len()
+            ),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -735,5 +934,195 @@ mod tests {
         assert!(pending_txn(home).unwrap().is_some());
         let (report, _) = recover_installs(home, 1).unwrap();
         assert_eq!(report.outcome, RecoveryOutcome::RolledForward);
+    }
+
+    #[test]
+    fn journal_decode_refuses_truncation_reorder_and_crlf() {
+        let t = txn(b"payload");
+        let good = t.encode();
+        assert!(InstallTxn::decode(&good).is_ok());
+        // Every proper prefix is refused, never a partial journal.
+        for cut in 0..good.len() {
+            assert!(InstallTxn::decode(&good[..cut]).is_err(), "prefix {cut}");
+        }
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines.swap(1, 2);
+        assert!(InstallTxn::decode(&format!("{}\n", lines.join("\n"))).is_err());
+        assert!(InstallTxn::decode(&good.replace('\n', "\r\n")).is_err());
+        assert!(InstallTxn::decode(&format!("{good}\n")).is_err());
+        assert!(InstallTxn::decode(&good.replace("app: ", "app:")).is_err());
+    }
+
+    #[test]
+    fn begin_never_overwrites_an_existing_journal_file() {
+        let tmp = TempDir::new("no-replace");
+        let home = &tmp.0;
+        // A journal-shaped file planted after any pending
+        // check must survive a begin attempt byte-for-byte.
+        fs::write(txn_path(home), "planted\n").unwrap();
+        assert!(begin_install(home, &txn(b"new-bytes")).is_err());
+        assert_eq!(fs::read_to_string(txn_path(home)).unwrap(), "planted\n");
+        // And a successful begin leaves no temp behind and a
+        // second begin keeps the first journal intact.
+        fs::remove_file(txn_path(home)).unwrap();
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        let first = fs::read_to_string(txn_path(home)).unwrap();
+        assert!(begin_install(home, &txn(b"other-bytes")).is_err());
+        assert_eq!(fs::read_to_string(txn_path(home)).unwrap(), first);
+        let leftovers: Vec<_> = fs::read_dir(home)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn chief2141_journal_refuses_zero_size_and_absurd_start() {
+        // A zero-byte artifact pin would let an empty file
+        // "verify" and roll forward; a start stamp past the
+        // last expressible state epoch is not writer output.
+        let mut t = txn(b"");
+        t.size_bytes = 0;
+        assert!(InstallTxn::decode(&t.encode()).is_err());
+        assert!(begin_install(&TempDir::new("zero").0, &t).is_err());
+        let mut t = txn(b"payload");
+        t.started_unix = crate::state::MAX_STATE_EPOCH + 1;
+        assert!(InstallTxn::decode(&t.encode()).is_err());
+    }
+
+    #[test]
+    fn chief2141_recovery_previous_missing_is_named_not_claimed() {
+        // Interrupted update: to-version corrupt AND the
+        // previous version's artifact is gone. Recovery must
+        // not claim "rolled back to v0.1.3" or restore state
+        // claiming bytes that are not there; it clears the
+        // partial install, marks the app not installed, and
+        // names the missing previous artifact.
+        for recorded in ["0.1.3", "0.1.4"] {
+            let tmp = TempDir::new("prev-missing");
+            let home = &tmp.0;
+            seed_state(home, recorded);
+            begin_install(home, &txn(b"new-bytes")).unwrap();
+            write_artifact(home, "0.1.4", b"tampered!");
+            let (report, state) = recover_installs(home, 1_765_100_000).unwrap();
+            assert_ne!(report.outcome, RecoveryOutcome::RolledBack, "{recorded}");
+            assert!(
+                report.summary().contains("previous"),
+                "{}",
+                report.summary()
+            );
+            assert!(
+                !state
+                    .unwrap()
+                    .installed
+                    .contains_key("com.crabbyfiles.files"),
+                "{recorded}: state must not claim a missing install"
+            );
+            assert!(pending_txn(home).unwrap().is_none());
+            assert!(!home.join("install/com.crabbyfiles.files/0.1.4").exists());
+        }
+        // Previous artifact present but marker/bytes disagree:
+        // also not a usable rollback target.
+        let tmp = TempDir::new("prev-corrupt");
+        let home = &tmp.0;
+        seed_state(home, "0.1.3");
+        write_artifact(home, "0.1.3", b"old");
+        // Corrupt the previous bytes after its marker was written.
+        fs::write(
+            home.join("install/com.crabbyfiles.files/0.1.3/artifact.bin"),
+            b"tampered-old",
+        )
+        .unwrap();
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        let (report, state) = recover_installs(home, 1).unwrap();
+        assert_ne!(report.outcome, RecoveryOutcome::RolledBack);
+        assert!(!state
+            .unwrap()
+            .installed
+            .contains_key("com.crabbyfiles.files"));
+    }
+
+    #[test]
+    fn recovery_matrix_is_exhaustive_and_idempotent() {
+        // recorded state x to-version artifact, from 0.1.3.
+        for recorded in [None, Some("0.1.3"), Some("0.1.4"), Some("0.2.0")] {
+            for artifact in ["missing", "verifies", "corrupt"] {
+                let tmp = TempDir::new("matrix");
+                let home = &tmp.0;
+                if let Some(v) = recorded {
+                    seed_state(home, v);
+                }
+                write_artifact(home, "0.1.3", b"old");
+                begin_install(home, &txn(b"new-bytes")).unwrap();
+                match artifact {
+                    "verifies" => write_artifact(home, "0.1.4", b"new-bytes"),
+                    "corrupt" => write_artifact(home, "0.1.4", b"tampered!"),
+                    _ => {}
+                }
+                let (report, state) = recover_installs(home, 1_765_100_000).unwrap();
+                let state = state.unwrap_or_default();
+                let now = state
+                    .installed
+                    .get("com.crabbyfiles.files")
+                    .map(|v| v.raw.as_str());
+                let ctx = format!("recorded={recorded:?} artifact={artifact}");
+                match (recorded, artifact) {
+                    (Some("0.2.0"), _) => {
+                        assert!(
+                            matches!(report.outcome, RecoveryOutcome::Refused(_)),
+                            "{ctx}"
+                        );
+                        assert_eq!(now, Some("0.2.0"), "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_some(), "{ctx} journal kept");
+                    }
+                    (Some("0.1.4"), "verifies") => {
+                        assert_eq!(report.outcome, RecoveryOutcome::AlreadyRecorded, "{ctx}");
+                        assert_eq!(now, Some("0.1.4"), "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_none(), "{ctx}");
+                    }
+                    (_, "verifies") => {
+                        assert_eq!(report.outcome, RecoveryOutcome::RolledForward, "{ctx}");
+                        assert_eq!(now, Some("0.1.4"), "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_none(), "{ctx}");
+                    }
+                    _ => {
+                        assert_eq!(report.outcome, RecoveryOutcome::RolledBack, "{ctx}");
+                        // State never claims bytes that are not
+                        // there: recorded-to restores from,
+                        // recorded-from/none is untouched.
+                        let expect = match recorded {
+                            Some("0.1.4") | Some("0.1.3") => Some("0.1.3"),
+                            _ => None,
+                        };
+                        assert_eq!(now, expect, "{ctx}");
+                        assert!(pending_txn(home).unwrap().is_none(), "{ctx}");
+                        assert!(
+                            !home.join("install/com.crabbyfiles.files/0.1.4").exists(),
+                            "{ctx} partial to-version removed"
+                        );
+                    }
+                }
+                // The from-version artifact is never touched.
+                assert_eq!(
+                    fs::read(home.join("install/com.crabbyfiles.files/0.1.3/artifact.bin"))
+                        .unwrap(),
+                    b"old",
+                    "{ctx}"
+                );
+                // Idempotent: a second recovery is a no-op,
+                // except a refusal stays refused with the
+                // journal kept for a human.
+                let (again, _) = recover_installs(home, 1_765_100_001).unwrap();
+                if recorded == Some("0.2.0") {
+                    assert!(
+                        matches!(again.outcome, RecoveryOutcome::Refused(_)),
+                        "{ctx}"
+                    );
+                } else {
+                    assert_eq!(again.outcome, RecoveryOutcome::NoJournal, "{ctx}");
+                }
+            }
+        }
     }
 }

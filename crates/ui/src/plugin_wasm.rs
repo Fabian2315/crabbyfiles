@@ -109,13 +109,15 @@ impl HostState {
         if self.logs.len() >= MAX_LOG_ENTRIES {
             return;
         }
-        let mut msg = msg;
+        let mut msg = crate::accessibility::clean_display_text(&msg, true);
         if msg.len() > MAX_LOG_BYTES {
-            let mut end = MAX_LOG_BYTES;
+            // Signal truncation instead of silently cutting.
+            let mut end = MAX_LOG_BYTES - '\u{2026}'.len_utf8();
             while !msg.is_char_boundary(end) {
                 end -= 1;
             }
             msg.truncate(end);
+            msg.push('\u{2026}');
         }
         self.logs.push(msg);
     }
@@ -126,6 +128,16 @@ impl HostState {
         if self.actions.len() >= MAX_ACTIONS {
             return false;
         }
+        // Notification text is displayed by the host: strip
+        // bidi/format forgery a plugin could use to impersonate
+        // system UI. Clipboard/open payloads are data, kept exact.
+        let action = match action {
+            PluginAction::Notify { title, body } => PluginAction::Notify {
+                title: crate::accessibility::clean_display_text(&title, false),
+                body: crate::accessibility::clean_display_text(&body, true),
+            },
+            other => other,
+        };
         self.actions.push(action);
         true
     }
@@ -138,12 +150,71 @@ impl HostState {
 /// opening their own executable in the app is unaffected.)
 fn is_executable_path(path: &Path) -> bool {
     const EXEC_EXTS: &[&str] = &[
-        "exe", "com", "bat", "cmd", "scr", "msi", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
-        "hta", "lnk", "url", "sh", "bash", "zsh", "desktop", "app", "jar", "run", "appimage",
+        "exe",
+        "com",
+        "bat",
+        "cmd",
+        "scr",
+        "msi",
+        "msp",
+        "mst",
+        "ps1",
+        "vbs",
+        "vbe",
+        "js",
+        "jse",
+        "wsf",
+        "wsh",
+        "hta",
+        "lnk",
+        "url",
+        "sh",
+        "bash",
+        "zsh",
+        "desktop",
+        "app",
+        "jar",
+        "run",
+        "appimage",
+        "appx",
+        "appxbundle",
+        "msix",
+        "msixbundle",
+        "dmg",
+        "pkg",
+        "deb",
+        "rpm",
+        "iso",
+        "img",
+        "vhd",
+        "vhdx",
+        "msc",
+        "cpl",
+        "inf",
+        "reg",
+        "pif",
+        "scf",
+        "sct",
+        "wsc",
+        "chm",
+        "gadget",
+        "application",
+        "xbap",
     ];
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| EXEC_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+    // Windows strips trailing dots/spaces and treats
+    // `name.exe:stream` as an alternate data stream of
+    // `name.exe`; check the name the OS would actually open.
+    // A non-UTF-8 final name (reachable via a symlinked target)
+    // cannot be judged by extension: fail closed.
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path.file_name().is_some();
+    };
+    let name = name.split(':').next().unwrap_or(name);
+    let name = name.trim_end_matches(['.', ' ']);
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    EXEC_EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 /// Resolve a plugin-supplied path inside its allowed scope: the
@@ -156,23 +227,28 @@ fn scoped_path(state: &HostState, requested: &str) -> std::result::Result<PathBu
     if requested.is_empty() {
         return Err(STATUS_INVALID);
     }
+    // Relative scope roots would resolve against the host
+    // process cwd, widening the scope to wherever it was
+    // launched from: only absolute roots count.
     let candidate = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
     } else {
-        if state.current_dir.is_empty() {
+        if !Path::new(&state.current_dir).is_absolute() {
             return Err(STATUS_DENIED);
         }
         PathBuf::from(&state.current_dir).join(requested)
     };
     let mut roots: Vec<PathBuf> = Vec::new();
-    if !state.current_dir.is_empty() {
+    if Path::new(&state.current_dir).is_absolute() {
         if let Ok(root) = std::fs::canonicalize(&state.current_dir) {
             roots.push(root);
         }
     }
     for selected in &state.selection {
-        if let Ok(root) = std::fs::canonicalize(selected) {
-            roots.push(root);
+        if Path::new(selected).is_absolute() {
+            if let Ok(root) = std::fs::canonicalize(selected) {
+                roots.push(root);
+            }
         }
     }
     let canonical = match std::fs::canonicalize(&candidate) {
@@ -648,6 +724,15 @@ impl WasmPlugin {
         selection: Vec<String>,
         current_dir: &str,
     ) -> PluginResult<PluginRun> {
+        // Scope roots must be absolute: a relative current dir
+        // or selection would resolve against the host cwd.
+        if (!current_dir.is_empty() && !Path::new(current_dir).is_absolute())
+            || selection.iter().any(|s| !Path::new(s).is_absolute())
+        {
+            return Err(PluginError::Host(
+                "plugin scope paths must be absolute".into(),
+            ));
+        }
         self.runtime.check_command(command_id, selection.clone())?;
         {
             let mut s = self.state.borrow_mut();
@@ -743,22 +828,24 @@ pub fn save_plugin_grant(
     // This is a public entry point, so re-check here: an unchecked id
     // containing a quote or newline would inject arbitrary entries
     // into grants.toml (granting capabilities to other plugins).
-    let valid_id = !plugin_id.is_empty()
-        && plugin_id.len() <= 64
-        && plugin_id.chars().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.' || c == '_'
-        })
-        && plugin_id
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-    if !valid_id {
+    if !crate::plugin::valid_id(plugin_id) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("invalid plugin id: {plugin_id:?}"),
         ));
     }
-    let mut grants = load_grants(dir).unwrap_or_default();
+    // A present-but-unreadable/corrupt grants file must not be
+    // silently clobbered, losing every recorded decision.
+    let mut grants = match load_grants(dir) {
+        Some(grants) => grants,
+        None if dir.join("grants.toml").exists() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "grants.toml exists but could not be parsed; refusing to overwrite it",
+            ));
+        }
+        None => Default::default(),
+    };
     grants.insert(plugin_id.to_string(), granted.clone());
     let mut ids: Vec<&String> = grants.keys().collect();
     ids.sort();
@@ -808,20 +895,66 @@ pub fn save_plugin_grant(
 }
 
 fn load_grants(dir: &Path) -> Option<std::collections::HashMap<String, PermissionSet>> {
-    let text = std::fs::read_to_string(dir.join("grants.toml")).ok()?;
+    let path = dir.join("grants.toml");
+    // A symlinked grants file is never followed (its target is
+    // not consent state, and save replaces the link itself):
+    // treat as no recorded decisions.
+    if std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Some(Default::default());
+    }
+    // Bounded regular-file read: a planted FIFO/device/oversize
+    // file must not block or balloon startup.
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    if text.len() > 1024 * 1024 {
+        return None;
+    }
     let config = Config::parse(&text).ok()?;
+    // Shape is exact: unknown top-level keys or a non-table
+    // `grants` value is corrupt consent state (None), so a save
+    // refuses to clobber it instead of silently dropping it.
+    // An absent/empty file is simply no recorded decisions.
+    if config.keys().iter().any(|k| *k != "grants") {
+        return None;
+    }
     let mut grants = std::collections::HashMap::new();
-    if let Some(table) = config.get("grants").and_then(|v| v.as_table()) {
+    if let Some(value) = config.get("grants") {
+        let table = value.as_table()?;
         for (id, value) in table {
+            // Invalid ids are dropped, never re-emitted on the
+            // next save (where a crafted key could inject
+            // entries for other plugins). A malformed entry
+            // (non-array, non-string, unknown capability) is
+            // not a recorded decision at all: omit it so consent
+            // stays pending instead of running inert/partial.
+            if !crate::plugin::valid_id(id) {
+                continue;
+            }
+            let Some(items) = value.as_array() else {
+                continue;
+            };
             let mut caps = Vec::new();
-            if let Some(items) = value.as_array() {
-                for item in items {
-                    if let Some(cap) = item.as_str().and_then(Capability::parse) {
-                        caps.push(cap);
+            let mut well_formed = true;
+            for item in items {
+                match item.as_str().and_then(Capability::parse) {
+                    Some(cap) if !caps.contains(&cap) => caps.push(cap),
+                    // Duplicate or unknown capability: not a
+                    // recorded decision.
+                    _ => {
+                        well_formed = false;
+                        break;
                     }
                 }
             }
-            grants.insert(id.clone(), PermissionSet::from_caps(caps));
+            if well_formed {
+                grants.insert(id.clone(), PermissionSet::from_caps(caps));
+            }
         }
     }
     Some(grants)
@@ -831,8 +964,22 @@ fn load_one(
     manifest_path: &Path,
     grants: &Option<std::collections::HashMap<String, PermissionSet>>,
 ) -> PluginResult<(WasmPlugin, Option<PendingPluginConsent>)> {
+    let manifest_meta = std::fs::metadata(manifest_path)
+        .map_err(|e| PluginError::Host(format!("{}: {e}", manifest_path.display())))?;
+    if !manifest_meta.is_file() || manifest_meta.len() > 256 * 1024 {
+        return Err(PluginError::Host(format!(
+            "{}: manifest is not a bounded regular file",
+            manifest_path.display()
+        )));
+    }
     let text = std::fs::read_to_string(manifest_path)
         .map_err(|e| PluginError::Host(format!("{}: {e}", manifest_path.display())))?;
+    if text.len() > 256 * 1024 {
+        return Err(PluginError::Host(format!(
+            "{}: manifest too large",
+            manifest_path.display()
+        )));
+    }
     let manifest = PluginManifest::parse(&text)?;
     let dir = manifest_path
         .parent()
@@ -857,16 +1004,33 @@ fn load_one(
         )));
     }
     let wasm_path = dir.join(entry_path);
-    let meta = std::fs::metadata(&wasm_path)
+    // Canonical containment: a symlinked entry (or symlinked
+    // subdir) must not load wasm from outside the plugin dir.
+    let canonical_dir = std::fs::canonicalize(&dir)
+        .map_err(|e| PluginError::Host(format!("{}: {e}", dir.display())))?;
+    let canonical_wasm = std::fs::canonicalize(&wasm_path)
         .map_err(|e| PluginError::Host(format!("{}: {e}", wasm_path.display())))?;
-    if meta.len() > MAX_WASM_BYTES {
+    if !canonical_wasm.starts_with(&canonical_dir) {
+        return Err(PluginError::InvalidManifest(format!(
+            "entry path escapes plugin directory: {entry}"
+        )));
+    }
+    let meta = std::fs::metadata(&canonical_wasm)
+        .map_err(|e| PluginError::Host(format!("{}: {e}", wasm_path.display())))?;
+    if !meta.is_file() || meta.len() > MAX_WASM_BYTES {
+        return Err(PluginError::Host(format!(
+            "{}: wasm file too large or not a regular file",
+            wasm_path.display()
+        )));
+    }
+    let bytes = std::fs::read(&canonical_wasm)
+        .map_err(|e| PluginError::Host(format!("{}: {e}", wasm_path.display())))?;
+    if bytes.len() as u64 > MAX_WASM_BYTES {
         return Err(PluginError::Host(format!(
             "{}: wasm file too large",
             wasm_path.display()
         )));
     }
-    let bytes = std::fs::read(&wasm_path)
-        .map_err(|e| PluginError::Host(format!("{}: {e}", wasm_path.display())))?;
     // Deny by default: only a recorded grants.toml entry grants
     // anything. No entry + requested capabilities = pending consent,
     // loaded inert (no caps, init deferred).
@@ -1362,6 +1526,179 @@ title = "Crash"
             let grants = load_grants(&root).unwrap();
             assert!(grants["test-plugin"].allows(Capability::UiNotify));
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof43_grants_malformed_is_not_consent() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof43-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugin_dir = root.join("test-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("plugin.toml"), MANIFEST).unwrap();
+        std::fs::write(plugin_dir.join("plugin.wasm"), test_plugin_wasm()).unwrap();
+        // Malformed grant values are not a recorded decision:
+        // consent stays pending instead of init running inert.
+        for grants in [
+            "[grants]\ntest-plugin = \"ui.notify\"\n",
+            "[grants]\ntest-plugin = [\"ui.notify\", \"bogus.cap\"]\n",
+            "[grants]\ntest-plugin = [42]\n",
+        ] {
+            std::fs::write(root.join("grants.toml"), grants).unwrap();
+            let report = discover_plugins(&root);
+            assert_eq!(report.pending_consent.len(), 1, "{grants}");
+            assert!(report.plugins[0].granted().is_empty());
+        }
+        // A crafted grants key must not inject entries on re-save.
+        std::fs::write(
+            root.join("grants.toml"),
+            "[grants]\n\"x\\\"\\n\\\"victim\\\" = [\\\"network\\\"]\" = [\"ui.notify\"]\n",
+        )
+        .unwrap();
+        // The stricter config parser now rejects the crafted
+        // key whole-file (fail-closed): either the re-save is
+        // refused with the file untouched, or it succeeds
+        // without the injected entry. Never injection.
+        let crafted = std::fs::read_to_string(root.join("grants.toml")).unwrap();
+        match save_plugin_grant(&root, "test-plugin", &PermissionSet::new()) {
+            Ok(()) => {
+                let grants = load_grants(&root).unwrap();
+                assert!(!grants.contains_key("victim"), "{grants:?}");
+            }
+            Err(_) => assert_eq!(
+                std::fs::read_to_string(root.join("grants.toml")).unwrap(),
+                crafted
+            ),
+        }
+        // Corrupt grants file: saving must not silently clobber
+        // every recorded decision.
+        std::fs::write(root.join("grants.toml"), "not [valid toml").unwrap();
+        assert!(save_plugin_grant(&root, "test-plugin", &PermissionSet::new()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("grants.toml")).unwrap(),
+            "not [valid toml"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof43_entry_escape_relative_scope_and_exec_names() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof43-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugin_dir = root.join("p");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("evil.wasm"), test_plugin_wasm()).unwrap();
+        std::fs::write(plugin_dir.join("plugin.toml"), MANIFEST).unwrap();
+        // Entry symlink escaping the plugin directory is refused.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("evil.wasm"), plugin_dir.join("plugin.wasm"))
+                .unwrap();
+            let report = discover_plugins(&root);
+            assert!(report.plugins.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.errors.len(), 1);
+        }
+        // Relative current_dir / selection never resolve via cwd.
+        let state = HostState {
+            current_dir: "relative/dir".into(),
+            selection: vec!["relative/file.txt".into()],
+            ..HostState::default()
+        };
+        assert_eq!(scoped_path(&state, "file.txt"), Err(STATUS_DENIED));
+        // Windows-trailing-dot/space and ADS executable spellings.
+        for name in [
+            "setup.exe.",
+            "setup.exe ",
+            "setup.exe::$DATA",
+            ".exe",
+            "run.bat ",
+        ] {
+            assert!(is_executable_path(Path::new(name)), "{name}");
+        }
+        // Plugin notify/log text cannot carry bidi forgery, and
+        // truncated logs say so.
+        let mut state = HostState::default();
+        assert!(state.push_action(PluginAction::Notify {
+            title: "Safe\u{202e}evil".into(),
+            body: "b\u{200b}ody".into(),
+        }));
+        assert_eq!(
+            state.actions[0],
+            PluginAction::Notify {
+                title: "Safeevil".into(),
+                body: "body".into(),
+            }
+        );
+        state.push_log("x".repeat(MAX_LOG_BYTES + 100));
+        assert!(state.logs[0].ends_with('\u{2026}'));
+        assert!(state.logs[0].len() <= MAX_LOG_BYTES);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof167_exec_extensions_and_grants_shape() {
+        for name in [
+            "setup.msi",
+            "patch.msp",
+            "policy.mst",
+            "app.appx",
+            "app.msix",
+            "disk.dmg",
+            "pkg.pkg",
+            "pkg.deb",
+            "pkg.rpm",
+            "image.iso",
+            "image.img",
+            "tool.msc",
+            "panel.cpl",
+            "driver.inf",
+            "keys.reg",
+            "run.pif",
+            "show.scf",
+            "script.sct",
+            "script.wsc",
+            "help.chm",
+        ] {
+            assert!(is_executable_path(Path::new(name)), "{name}");
+        }
+        for name in ["notes.txt", "photo.png", "archive.tar.gz"] {
+            assert!(!is_executable_path(Path::new(name)), "{name}");
+        }
+        // A grants file whose shape is not the writer's shape is
+        // corrupt consent state: load refuses (None) so a save
+        // cannot silently clobber it, and duplicate caps are not
+        // a recorded decision.
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof167-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for grants in ["grants = \"ui.notify\"\n", "[other]\nx = 1\n"] {
+            std::fs::write(root.join("grants.toml"), grants).unwrap();
+            assert!(load_grants(&root).is_none(), "{grants}");
+            assert!(save_plugin_grant(&root, "test-plugin", &PermissionSet::new()).is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.join("grants.toml")).unwrap(),
+                grants
+            );
+        }
+        // Duplicate caps: not a recorded decision (consent stays
+        // pending), like other malformed entries.
+        std::fs::write(
+            root.join("grants.toml"),
+            "[grants]\ntest-plugin = [\"ui.notify\", \"ui.notify\"]\n",
+        )
+        .unwrap();
+        assert!(!load_grants(&root).unwrap().contains_key("test-plugin"));
+        std::fs::write(
+            root.join("grants.toml"),
+            "# CrabbyFiles plugin capability grants (user consent decisions).\n[grants]\n\"test-plugin\" = [\"ui.notify\"]\n",
+        )
+        .unwrap();
+        assert!(load_grants(&root).unwrap()["test-plugin"].allows(Capability::UiNotify));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

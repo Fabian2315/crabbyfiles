@@ -29,25 +29,47 @@ impl SavedView {
         filter: Filter,
         sort: EventSort,
     ) -> Result<Self, String> {
-        let name = name.trim().to_string();
+        // ASCII padding only, extended format set, and no silent
+        // repair: an over-long field, unknown level bits, or an
+        // inverted time window is refused, never truncated/masked
+        // into a different view than the one requested.
+        let name = name.trim_matches(|c| c == ' ' || c == '\t');
         if name.is_empty() || name.chars().count() > MAX_NAME {
             return Err(format!("view name must be 1..={MAX_NAME} characters"));
         }
-        if name.chars().any(|c| {
-            c.is_control()
-                || c == '['
-                || c == ']'
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
-        }) {
+        let bad_text = |v: &str| {
+            v.chars().any(|c| {
+                c.is_control()
+                    || (c as u32 & 0xffff) >= 0xfffe
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+            })
+        };
+        if bad_text(name) || name.contains(['[', ']']) {
             return Err("view name contains illegal characters".into());
         }
-        let cap = |v: &str| v.chars().take(MAX_FIELD).collect::<String>();
+        let check_field = |v: &str| -> Result<String, String> {
+            if v.chars().count() > MAX_FIELD || bad_text(v) {
+                return Err(format!(
+                    "view field must be at most {MAX_FIELD} clean characters"
+                ));
+            }
+            Ok(v.to_string())
+        };
+        if filter.levels.0 & !0b1_1111 != 0 {
+            return Err("view levels contain unknown level bits".into());
+        }
+        if let (Some(from), Some(to)) = (filter.from_key, filter.to_key) {
+            if from > to {
+                return Err("view time window is inverted (from after to)".into());
+            }
+        }
         let mut filter = filter;
-        filter.query = cap(&filter.query);
-        filter.provider = filter.provider.as_deref().map(cap);
+        filter.query = check_field(&filter.query)?;
+        filter.provider = filter.provider.as_deref().map(check_field).transpose()?;
+        filter.source = filter.source.as_deref().map(check_field).transpose()?;
         Ok(SavedView {
-            name,
-            source: source.as_deref().map(cap),
+            name: name.to_string(),
+            source: source.as_deref().map(check_field).transpose()?,
             filter,
             sort,
         })
@@ -81,22 +103,39 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-fn unesc(s: &str) -> String {
+/// Strict inverse of `esc`: only `\\`, `\n`, `\r` decode. A foreign
+/// escape (`\q`) or trailing backslash is malformed, never an
+/// identity rewrite of the stored value.
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
         if c == '\\' {
             match it.next() {
+                Some('\\') => out.push('\\'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
+}
+
+/// Canonical decimal: optional `-`, digits, no `+`, no leading zeros,
+/// no `-0`. `serialize_views` only ever writes this form.
+fn canonical_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 pub fn serialize_views(views: &[SavedView]) -> String {
@@ -130,16 +169,17 @@ pub fn serialize_views(views: &[SavedView]) -> String {
 pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
     let mut views: Vec<SavedView> = Vec::new();
     let mut skipped = 0usize;
-    let mut cur: Option<(String, Option<String>, Filter, EventSort)> = None;
-    let flush = |cur: &mut Option<(String, Option<String>, Filter, EventSort)>,
-                 views: &mut Vec<SavedView>,
-                 skipped: &mut usize| {
-        if let Some((name, source, filter, sort)) = cur.take() {
+    // (name, source, filter, sort, seen keys, malformed)
+    type Cur = (String, Option<String>, Filter, EventSort, Vec<String>, bool);
+    let mut cur: Option<Cur> = None;
+    let flush = |cur: &mut Option<Cur>, views: &mut Vec<SavedView>, skipped: &mut usize| {
+        if let Some((name, source, filter, sort, _seen, bad)) = cur.take() {
             match SavedView::new(&name, source, filter, sort) {
                 Ok(v)
-                    if !views
-                        .iter()
-                        .any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name))
+                    if !bad
+                        && !views
+                            .iter()
+                            .any(|x: &SavedView| x.name.eq_ignore_ascii_case(&v.name))
                         && views.len() < MAX_VIEWS =>
                 {
                     views.push(v)
@@ -148,35 +188,97 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
             }
         }
     };
-    for line in text.lines() {
-        let line = line.trim();
+    for line in text.split('\n') {
+        // Exact writer grammar: LF lines, no trim repair. A
+        // padded/NBSP/CRLF line poisons its block (or, before any
+        // block, is skipped as junk that mints nothing).
+        if line.contains('\r') {
+            if let Some((.., bad)) = cur.as_mut() {
+                *bad = true;
+            }
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line == "[view]" {
             flush(&mut cur, &mut views, &mut skipped);
-            cur = Some((String::new(), None, Filter::default(), EventSort::Newest));
+            cur = Some((
+                String::new(),
+                None,
+                Filter::default(),
+                EventSort::Newest,
+                Vec::new(),
+                false,
+            ));
             continue;
         }
         let Some((k, val)) = line.split_once('=') else {
-            continue;
-        };
-        let Some((name, source, filter, sort)) = cur.as_mut() else {
-            continue;
-        };
-        match k.trim() {
-            "name" => *name = unesc(val.trim()),
-            "source" => *source = Some(unesc(val.trim())),
-            "levels" => {
-                if let Ok(n) = val.trim().parse::<u8>() {
-                    filter.levels = LevelSet(n & 0b1_1111);
-                }
+            // Junk line inside a block poisons it; before any
+            // block it mints nothing.
+            if let Some((.., bad)) = cur.as_mut() {
+                *bad = true;
             }
-            "query" => filter.query = unesc(val.trim()),
-            "provider" => filter.provider = Some(unesc(val.trim())),
-            "from" => filter.from_key = val.trim().parse().ok(),
-            "to" => filter.to_key = val.trim().parse().ok(),
-            "sort" => *sort = EventSort::parse(val.trim()).unwrap_or(EventSort::Newest),
+            continue;
+        };
+        let Some((name, source, filter, sort, seen, bad)) = cur.as_mut() else {
+            continue;
+        };
+        // Exact keys, no duplicates, no unknown keys: a second
+        // occurrence or foreign key poisons the block rather
+        // than first-wins/defaulting into a different view.
+        // Malformed values likewise skip the whole block.
+        if k.trim() != k
+            || seen.iter().any(|x| x == k)
+            || !matches!(
+                k,
+                "name" | "source" | "levels" | "query" | "provider" | "from" | "to" | "sort"
+            )
+        {
+            *bad = true;
+            continue;
+        }
+        seen.push(k.to_string());
+        // Writer never pads name/numeric/sort values (name is
+        // trimmed on construction); padded spellings poison.
+        // Free-text fields may legitimately carry edge spaces.
+        if matches!(k, "name" | "levels" | "from" | "to" | "sort") && val.trim() != val {
+            *bad = true;
+            continue;
+        }
+        match k {
+            "name" => match unesc(val) {
+                Some(v) => *name = v,
+                None => *bad = true,
+            },
+            "source" => match unesc(val) {
+                Some(v) => *source = Some(v),
+                None => *bad = true,
+            },
+            "levels" => match canonical_i64(val) {
+                Some(n) if (0..=31).contains(&n) => filter.levels = LevelSet(n as u8),
+                _ => *bad = true,
+            },
+            "query" => match unesc(val) {
+                Some(v) => filter.query = v,
+                None => *bad = true,
+            },
+            "provider" => match unesc(val) {
+                Some(v) => filter.provider = Some(v),
+                None => *bad = true,
+            },
+            "from" => match canonical_i64(val) {
+                Some(n) => filter.from_key = Some(n),
+                None => *bad = true,
+            },
+            "to" => match canonical_i64(val) {
+                Some(n) => filter.to_key = Some(n),
+                None => *bad = true,
+            },
+            "sort" => match EventSort::parse(val) {
+                Some(v) => *sort = v,
+                None => *bad = true,
+            },
             _ => {}
         }
     }
@@ -189,8 +291,11 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
 /// `$HOME/.config/crabby/eventviewer-views.txt`.
 pub fn default_views_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("CRABBY_EV_VIEWS") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
+        // Absolute only: a relative path resolves against the cwd,
+        // where a planted views file could be read/overwritten.
+        let p = PathBuf::from(p);
+        if p.is_absolute() {
+            return Some(p);
         }
     }
     if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
@@ -325,11 +430,12 @@ mod tests {
 
     #[test]
     fn tolerant_parse_skips_bad_and_dupes() {
-        let text = "[view]\nname=\n[view]\nname=Ok\nlevels=99\nbogus=x\n[view]\nname=ok\n";
+        // Unknown key poisons its block (proof150 exact grammar).
+        let text = "[view]\nname=\n[view]\nname=Ok\nlevels=31\n[view]\nname=ok\n[view]\nname=Masked\nlevels=99\n";
         let (views, skipped) = parse_views(text);
         assert_eq!(views.len(), 1);
-        assert_eq!(views[0].filter.levels.0, 0b1_1111 & 99);
-        assert_eq!(skipped, 2);
+        assert_eq!(views[0].filter.levels.0, 0b1_1111);
+        assert_eq!(skipped, 3);
     }
 
     #[test]
@@ -347,14 +453,14 @@ mod tests {
     }
 
     #[test]
-    fn oversized_views_file_refused_and_fields_capped() {
+    fn oversized_views_file_refused_and_fields_refused() {
         let dir = std::env::temp_dir().join(format!("crabby-ev-views-big-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("views.txt");
         std::fs::write(&path, "x".repeat((MAX_VIEWS_BYTES + 1) as usize)).unwrap();
         assert!(load_views(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
-        let v = SavedView::new(
+        assert!(SavedView::new(
             "Ok",
             Some("s".repeat(5000)),
             Filter {
@@ -363,9 +469,7 @@ mod tests {
             },
             EventSort::Newest,
         )
-        .unwrap();
-        assert_eq!(v.source.unwrap().chars().count(), MAX_FIELD);
-        assert_eq!(v.filter.query.chars().count(), MAX_FIELD);
+        .is_err());
         assert!(SavedView::new(
             "bad\u{202e}name",
             None,
@@ -384,5 +488,129 @@ mod tests {
         assert!(std::fs::read_dir(&dir).unwrap().count() == 1);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(load_views(&path).unwrap().is_empty());
+    }
+    #[test]
+    fn proof38_strict_escapes_first_wins_canonical() {
+        // Foreign escape must not launder identity (name "a\qb" != "aqb").
+        let (v, skipped) = parse_views("[view]\nname=a\\qb\n");
+        assert!(v.is_empty() && skipped == 1, "{v:?}");
+        let (v, _) = parse_views("[view]\nname=Ok\\\n");
+        assert!(v.is_empty(), "trailing backslash refused: {v:?}");
+        // Duplicate keys poison the block (proof150): appended
+        // lines cannot rewrite, and first-wins mints no identity.
+        let (v, skipped) = parse_views("[view]\nname=First\nname=Second\nquery=keep\nquery=evil\nlevels=1\nlevels=31\nsort=oldest\nsort=newest\n");
+        assert!(v.is_empty() && skipped == 1, "{v:?}");
+        // Non-canonical numerics / bad sort skip the block.
+        for bad in [
+            "levels=+1",
+            "levels=01",
+            "from=+1",
+            "from=001",
+            "from=-0",
+            "to= 1x",
+            "sort=bogus",
+        ] {
+            let (v, skipped) = parse_views(&format!("[view]\nname=Ok\n{bad}\n"));
+            assert!(v.is_empty() && skipped == 1, "{bad}: {v:?}");
+        }
+        // Format-char name spoofing refused.
+        assert!(SavedView::new("a\u{200b}b", None, Filter::default(), EventSort::Newest).is_err());
+        assert!(SavedView::new("a\u{2060}b", None, Filter::default(), EventSort::Newest).is_err());
+        assert!(SavedView::new("a\u{00ad}b", None, Filter::default(), EventSort::Newest).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                SavedView::new(
+                    &format!("a{c}b"),
+                    None,
+                    Filter::default(),
+                    EventSort::Newest
+                )
+                .is_err(),
+                "{c:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof150_tests {
+    use super::*;
+    #[test]
+    fn proof150_views_exact_writer_grammar() {
+        // No trim repair: padded/NBSP/CRLF lines, keys or values poison.
+        for text in [
+            " [view]\nname=Ok\n",
+            "[view] \nname=Ok\n",
+            "\u{00a0}[view]\nname=Ok\n",
+            "[view]\r\nname=Ok\r\n",
+            "[view]\n name=Ok\n",
+            "[view]\nname =Ok\n",
+            "[view]\nname= Ok\n",
+            "[view]\nname=Ok \n",
+            "[view]\nname=\u{00a0}Ok\n",
+        ] {
+            let (v, skipped) = parse_views(text);
+            assert!(v.is_empty(), "{text:?}: {v:?} skipped={skipped}");
+        }
+        // Unknown keys, junk lines and duplicate keys poison the block.
+        for text in [
+            "[view]\nname=Ok\nbogus=x\n",
+            "[view]\nname=Ok\njunkline\n",
+            "[view]\nname=First\nname=Second\n",
+            "[view]\nname=Ok\nlevels=1\nlevels=31\n",
+            "name=Ok\n[view]\nname=Real\n",
+        ] {
+            let (v, _) = parse_views(text);
+            assert!(v.iter().all(|x| x.name == "Real"), "{text:?}: {v:?}");
+            if !text.contains("Real") {
+                assert!(v.is_empty(), "{text:?}: {v:?}");
+            }
+        }
+        // Writer output and comment/blank lines still parse.
+        let (v, skipped) = parse_views(
+            "# Crabby Event Viewer saved views v1\n\n[view]\nname=Ok\nlevels=31\nsort=Newest first\n",
+        );
+        assert_eq!(v.len(), 1);
+        assert_eq!(skipped, 0);
+    }
+}
+
+#[cfg(test)]
+mod proof168_tests {
+    use super::*;
+    #[test]
+    fn proof168_sort_exact_writer_label() {
+        for (val, ok) in [
+            ("Newest first", true),
+            ("Oldest first", true),
+            ("Severity", true),
+            ("Provider", true),
+            ("newest", false),
+            ("newest first", false),
+            ("NEWEST FIRST", false),
+            ("oldest", false),
+        ] {
+            let (v, _) = parse_views(&format!("[view]\nname=Ok\nsort={val}\n"));
+            assert_eq!(!v.is_empty(), ok, "{val:?}");
+        }
     }
 }

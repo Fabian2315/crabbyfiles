@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 761-action catalog stays host-side (registry.descriptors;
+    // 1293-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -336,11 +336,13 @@ fn suite_actions_and_registry_listing() {
     // +18 Leap-14/Paint verbs (p1 x9 + shell/search x5
     // auto-counted since the 645 pin, dispatch now wired;
     // files/office/paint x4 new) = 739, +22 integrator
-    // landing 2026-12-19 = 761), and
+    // landing 2026-12-19 = 761, +11 Explorer reads union
+    // = 1292 MEASURED 2026-12-19 five-branch union, +1
+    // search.explain_query 2026-12-22 = 1293), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 761);
-    assert!(list.len() < 761);
+    assert_eq!(reg.descriptors().len(), 1295);
+    assert!(list.len() < 1295);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -364,7 +366,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (761): auth/login/lock control verbs
+    // Host-side catalog (1293): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
@@ -745,6 +747,146 @@ fn files_health_reports_counts_without_root_paths() {
         !text.contains(&base.to_string_lossy().into_owned()),
         "health leaked a root path: {text}"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn files_index_status_and_saved_searches_are_bus_reachable() {
+    let base = temp_workspace("files-index-status");
+    // The registry grants base/workspace only; fixtures must
+    // live inside it (the owed next8 run exposed this).
+    let root = base.join("workspace");
+    std::fs::write(root.join("report.pdf"), b"%PDF").unwrap();
+    let (index, _) = crabby_core::index::FileIndex::build(std::slice::from_ref(&root));
+    let index_file = root.join("index.bin");
+    index.save(&index_file).unwrap();
+    let mut store = crabby_core::library::LibraryStore::new();
+    store.upsert_collection(crabby_core::library::Collection::new(
+        "Reports",
+        "ext:pdf",
+        vec![root.clone()],
+    ));
+    let library_file = root.join("library.toml");
+    store.save(&library_file).unwrap();
+    let mut reg = registry(&base, &["readonly"]);
+    let reply = reg
+        .call(
+            "test",
+            "files.index_status",
+            &args(vec![("path", Json::s(index_file.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(reply.get("root_count").and_then(Json::as_u64), Some(1));
+    assert!(reply.get("entries").and_then(Json::as_u64).unwrap() >= 2);
+    let reply = reg
+        .call(
+            "test",
+            "files.saved_searches",
+            &args(vec![("path", Json::s(library_file.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    let collections = reply.get("collections").unwrap().as_arr().unwrap();
+    assert_eq!(collections.len(), 1);
+    assert_eq!(
+        collections[0].get("name").and_then(Json::as_str),
+        Some("Reports")
+    );
+    assert_eq!(
+        collections[0].get("root_count").and_then(Json::as_u64),
+        Some(1)
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn files_properties_preview_trash_status_drop_plan_are_bus_reachable() {
+    let base = temp_workspace("files-depth");
+    let root = base.join("workspace");
+    let note = root.join("note.txt");
+    std::fs::write(&note, "hello preview\nsecond line\n").unwrap();
+    let dest = root.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    // Trash root with one healthy item (payload + info).
+    let trash_root = root.join("Trash");
+    let trash = crabby_core::Trash::at(&trash_root);
+    let victim = root.join("victim.txt");
+    std::fs::write(&victim, "bye").unwrap();
+    trash.trash(&victim).unwrap();
+    let mut reg = registry(&base, &["readonly"]);
+    let reply = reg
+        .call(
+            "test",
+            "files.properties",
+            &args(vec![("path", Json::s(note.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(reply.get("name").and_then(Json::as_str), Some("note.txt"));
+    assert_eq!(reply.get("is_dir"), Some(&Json::Bool(false)));
+    let reply = reg
+        .call(
+            "test",
+            "files.preview",
+            &args(vec![
+                ("path", Json::s(note.to_string_lossy())),
+                ("max_lines", Json::Num(1.0)),
+            ]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(reply.get("handler").and_then(Json::as_str), Some("text"));
+    let lines = reply.get("lines").unwrap().as_arr().unwrap();
+    assert_eq!(lines.len(), 1);
+    let reply = reg
+        .call(
+            "test",
+            "files.trash_status",
+            &args(vec![("path", Json::s(trash_root.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(reply.get("items").and_then(Json::as_u64), Some(1));
+    assert_eq!(reply.get("healthy_items").and_then(Json::as_u64), Some(1));
+    // Counts only: the original victim name/path never appears.
+    assert!(!format!("{reply:?}").contains("victim"));
+    let reply = reg
+        .call(
+            "test",
+            "files.drop_plan",
+            &args(vec![
+                ("sources", Json::Arr(vec![Json::s(note.to_string_lossy())])),
+                ("dest", Json::s(dest.to_string_lossy())),
+                ("effect", Json::s("copy")),
+            ]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(reply.get("legal"), Some(&Json::Bool(true)));
+    assert_eq!(reply.get("accepted").unwrap().as_arr().unwrap().len(), 1);
+    // Same-folder move is rejected with a reason, not legal.
+    let reply = reg
+        .call(
+            "test",
+            "files.drop_plan",
+            &args(vec![
+                ("sources", Json::Arr(vec![Json::s(note.to_string_lossy())])),
+                ("dest", Json::s(root.to_string_lossy())),
+                ("effect", Json::s("move")),
+            ]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(reply.get("legal"), Some(&Json::Bool(false)));
+    assert_eq!(reply.get("rejected").unwrap().as_arr().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&base);
 }
 

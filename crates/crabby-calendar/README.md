@@ -100,6 +100,21 @@ sets the first day of week (also a sidebar toggle, persisted).
   warning instead of failing. Merge import plans before it
   applies and resolves duplicate ids inside one import by
   highest SEQUENCE.
+- `jscalendar` — RFC 8984 Event/Task/Group import/export.
+  Conversion losses are reported by name, never silently
+  dropped (descriptionContentType, locale, useDefaultAlerts,
+  excludedRecurrenceRules, location coordinates, enclosure
+  links, participant comment/expectReply/extra roles, alert
+  acknowledged state, and similar). Known limits: JSCalendar
+  has no RDATE or fixed-offset zone, so extra occurrence dates
+  and fixed-offset/custom zone definitions ride vendor
+  properties (`crabbyfiles.com:rdates`,
+  `crabbyfiles.com:vtimezone`) that other implementations
+  ignore — Crabby round-trips are exact, foreign readers lose
+  the extra dates and see only the zone name. Recurrence
+  overrides beyond exclusions need separate component import
+  and are loss-reported. Corpus:
+  `tests/vtimezone_jscalendar_corpus.rs` (issue #827).
 - `agent` — semantic facade: occurrence/summary reads, audited
   details reads, create/update/delete behind permissions +
   confirmation.
@@ -133,6 +148,15 @@ sets the first day of week (also a sidebar toggle, persisted).
   (EXDATE + standalone edited copy, atomic validation, reminders/
   attendees/timezone preserved); recurrence summary in the sidebar.
   No persisted series-to-detached linkage field yet.
+- Detached instances: `RECURRENCE-ID` overrides suppress the
+  master occurrence at store level (single, `STATUS:CANCELLED`,
+  and `RANGE=THISANDFUTURE` tails, which may carry their own
+  RRULE and round-trip through ICS/store persistence), even
+  when master and override arrived as separate components with
+  no EXDATE. Detach/cancel/split fail closed on occurrences a
+  future tail covers; editing the tail component itself is the
+  supported path. `GMT`/`Etc/GMT±n` resolve as fixed offsets
+  (never DST) and Windows TZIDs resolve via the embedded table.
 
 ## GUI wiring
 
@@ -157,9 +181,11 @@ sets the first day of week (also a sidebar toggle, persisted).
 
 ## Not yet (honest stubs)
 
-- CalDAV sync is one configured calendar, Basic auth
-  only (app passwords; no OAuth), and conflicts resolve in
-  the CalDAV dialog rather than a dedicated merge UI. No
+- CalDAV sync is one configured calendar; authentication
+  is Basic (app passwords), RFC 7616 Digest (MD5 / SHA-256 /
+  SHA-512-256, each with `-sess`; strongest offered wins),
+  or Bearer token (no OAuth flow to obtain one), and
+  conflicts resolve in the CalDAV dialog rather than a dedicated merge UI. No
   Google/iCloud-specific flows, no invitation sending (the
   ICS invitation document can be built, nothing sends it),
   no OS notifications for reminders, no full IANA database

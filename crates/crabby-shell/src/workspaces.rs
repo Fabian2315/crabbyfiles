@@ -37,8 +37,13 @@ pub struct WindowEntry {
     pub id: u64,
     pub title: String,
     pub app: String,
-    /// None = sticky (shown on every workspace).
+    /// Workspace index, or None when sticky *or* when the
+    /// model's workspace id is unknown (orphaned by a forged
+    /// or partially restored model). `sticky` distinguishes
+    /// the two: an orphan is shown on no workspace, never
+    /// masquerading as sticky-everywhere.
     pub workspace: Option<usize>,
+    pub sticky: bool,
     pub minimized: bool,
     pub urgent: bool,
 }
@@ -77,7 +82,13 @@ impl WorkspaceManager {
     }
 
     /// Wrap a restored WM model (session persistence).
-    pub fn from_wm(wm: Wm) -> Self {
+    pub fn from_wm(mut wm: Wm) -> Self {
+        // Shell invariant: at least one workspace. A forged
+        // or partially restored model with none would
+        // otherwise underflow index math below.
+        if wm.workspaces.is_empty() {
+            let _ = wm.create_workspace("1");
+        }
         Self { wm }
     }
 
@@ -133,6 +144,7 @@ impl WorkspaceManager {
             } else {
                 self.workspace_index(w.workspace)
             },
+            sticky: w.sticky,
             minimized: w.state == WindowState::Minimized,
             urgent: w.urgent,
         }
@@ -152,17 +164,26 @@ impl WorkspaceManager {
     /// unless `workspace` says otherwise (None = sticky).
     /// New windows take focus, matching the WM model.
     pub fn add_window(&mut self, id: u64, title: &str, app: &str, workspace: Option<usize>) {
-        if self.wm.window(id).is_some() {
-            if let Some(w) = self.wm.window_mut(id) {
-                w.title = title.into();
-                w.app = app.into();
+        if let Some(existing) = self.wm.window(id) {
+            // Retitle only the same app identity (proof14: an
+            // id collision silently became a different app).
+            if existing.app == app {
+                if let Some(w) = self.wm.window_mut(id) {
+                    w.title = title.into();
+                }
             }
             return;
         }
+        if self.count() == 0 {
+            return;
+        }
+        // Out-of-range workspace refuses, never clamps
+        // (proof14, matching move_window).
+        if workspace.is_some_and(|ws| ws >= self.count()) {
+            return;
+        }
         let monitor = self.wm.primary_monitor().map(|m| m.id).unwrap_or(0);
-        let ws_index = workspace
-            .map(|ws| ws.min(self.count() - 1))
-            .unwrap_or_else(|| self.current());
+        let ws_index = workspace.unwrap_or_else(|| self.current());
         let Some(ws_id) = self.workspace_id(ws_index) else {
             return;
         };
@@ -222,7 +243,7 @@ impl WorkspaceManager {
     pub fn windows_on(&self, workspace: usize) -> Vec<WindowEntry> {
         self.windows()
             .into_iter()
-            .filter(|w| w.workspace.is_none() || w.workspace == Some(workspace))
+            .filter(|w| w.sticky || w.workspace == Some(workspace))
             .collect()
     }
     pub fn switch_workspace(&mut self, workspace: usize) -> bool {
@@ -233,8 +254,11 @@ impl WorkspaceManager {
         self.wm.switch_workspace(monitor, ws_id).is_ok()
     }
     pub fn switch_relative(&mut self, delta: i32) {
-        let count = self.count() as i32;
-        let next = (self.current() as i32 + delta).rem_euclid(count) as usize;
+        let count = self.count() as i64;
+        if count == 0 {
+            return;
+        }
+        let next = (self.current() as i64 + i64::from(delta)).rem_euclid(count) as usize;
         self.switch_workspace(next);
     }
     /// Move a window to a workspace (None = sticky). Moving
@@ -250,7 +274,10 @@ impl WorkspaceManager {
                 None => false,
             },
             Some(index) => {
-                let Some(ws_id) = self.workspace_id(index.min(self.count() - 1)) else {
+                // Out of range refuses (like switch_workspace)
+                // instead of silently clamping to the last
+                // workspace and reporting success.
+                let Some(ws_id) = self.workspace_id(index) else {
                     return false;
                 };
                 if let Some(w) = self.wm.window_mut(id) {
@@ -347,9 +374,12 @@ mod tests {
         assert_eq!(m.current(), 2);
         m.switch_relative(-1);
         assert_eq!(m.current(), 1);
-        // Move focused window away; focus stays (window leaves).
+        // Move focused window away; the user stays, so focus
+        // repairs to a visible window instead of following
+        // the moved window onto a hidden workspace.
         assert!(m.move_window(3, Some(2)));
         assert_eq!(m.windows_on(1).len(), 0);
+        assert_ne!(m.focused(), Some(3));
         // Sticky shows everywhere.
         assert!(m.move_window(3, None));
         assert_eq!(m.windows_on(0).len(), 3);
@@ -385,5 +415,55 @@ mod tests {
         // Focusing a minimized window restores it (model rule).
         assert!(m.focus(2));
         assert!(!m.get(2).unwrap().minimized);
+    }
+    #[test]
+    fn proof6_empty_restored_model_never_panics_or_fakes_sticky() {
+        // Forged/restored WM with no workspaces at all.
+        let mut m = WorkspaceManager::from_wm(Wm::new());
+        assert!(m.count() >= 1, "shell invariant: at least one workspace");
+        m.add_window(1, "Files", "files", Some(0));
+        m.switch_relative(1);
+        m.switch_relative(-1);
+        assert!(
+            !m.move_window(1, Some(99)),
+            "out of range refuses, not clamps"
+        );
+        assert_eq!(m.get(1).unwrap().workspace, Some(0));
+        // Even if the pub model is emptied afterwards, ops
+        // refuse/no-op instead of underflowing.
+        m.wm_mut().workspaces.clear();
+        m.add_window(2, "Ghost", "ghost", Some(0));
+        m.switch_relative(1);
+        assert!(!m.move_window(1, Some(0)));
+        // A non-sticky window whose workspace id is unknown
+        // must not masquerade as sticky (shown everywhere).
+        let mut m = manager();
+        m.wm_mut().window_mut(1).unwrap().workspace = 999_999;
+        assert!(!m.windows_on(0).iter().any(|w| w.id == 1));
+        assert!(!m.windows_on(1).iter().any(|w| w.id == 1));
+        assert_eq!(m.urgent_count(0), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_add_window_refuses_clamp_and_identity_collision() {
+        let mut m = WorkspaceManager::new(4);
+        m.add_window(9, "Files", "files", Some(99));
+        assert!(
+            m.get(9).is_none(),
+            "out-of-range workspace clamped: {:?}",
+            m.get(9)
+        );
+        m.add_window(9, "Files", "files", Some(0));
+        m.add_window(9, "Bank", "browser", Some(1));
+        let w = m.get(9).unwrap();
+        assert_eq!(
+            (w.title.as_str(), w.app.as_str(), w.workspace),
+            ("Files", "files", Some(0)),
+            "identity collision retitled/reassigned"
+        );
     }
 }

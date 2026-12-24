@@ -45,6 +45,15 @@ use crate::imaging::{argb_to_lab, contrast_ratio, delta_e_2000, is_consistent_ca
 pub const MAX_AUDIT_COLORS: usize = 256;
 /// Most pairs retained in a report (worst first).
 pub const MAX_REPORT_PAIRS: usize = 512;
+/// Most pixels one canvas simulation/daltonize pass
+/// processes. A consistent canvas can be 8192x8192
+/// (67M px); without this cap each call allocated a
+/// 256 MiB copy, where sibling modules cap at 16.7M px.
+pub const MAX_ACCESS_PIXELS: usize = 16_777_216;
+
+fn canvas_ok(canvas: &Canvas) -> bool {
+    is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_ACCESS_PIXELS
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionDeficiency {
@@ -135,6 +144,18 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+/// Fully transparent colours are canonical transparent
+/// black: stored RGB is invisible and must not drive a
+/// simulation, an audit verdict, or a gamut answer
+/// (proof round 5).
+fn canonical(color: u32) -> u32 {
+    if color >> 24 == 0 {
+        0
+    } else {
+        color
+    }
+}
+
 fn channels(color: u32) -> (u32, [f32; 3]) {
     (
         color >> 24,
@@ -165,6 +186,7 @@ fn simulate_linear(rgb: [f32; 3], deficiency: VisionDeficiency, severity: f32) -
 /// `severity` (0 = unchanged, 1 = full dichromacy; NaN
 /// means 1). Alpha is preserved.
 pub fn simulate_color(color: u32, deficiency: VisionDeficiency, severity: f32) -> u32 {
+    let color = canonical(color);
     let severity = sanitize_severity(severity);
     if severity == 0.0 {
         return color;
@@ -192,7 +214,7 @@ pub fn simulate_canvas(
     deficiency: VisionDeficiency,
     severity: f32,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !canvas_ok(canvas) {
         return None;
     }
     let pixels = canvas
@@ -209,6 +231,7 @@ pub fn simulate_canvas(
 /// for tritan the blue error into red/green. `strength`
 /// 0..=1 (NaN = 1) scales the correction.
 pub fn daltonize_color(color: u32, deficiency: VisionDeficiency, strength: f32) -> u32 {
+    let color = canonical(color);
     let strength = if strength.is_nan() {
         1.0
     } else {
@@ -264,7 +287,7 @@ pub fn daltonize_canvas(
     deficiency: VisionDeficiency,
     strength: f32,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !canvas_ok(canvas) {
         return None;
     }
     let pixels = canvas
@@ -313,7 +336,7 @@ pub fn audit_palette_contrast(colors: &[u32]) -> ContrastAudit {
     let (mut aa, mut aa_large, mut aaa) = (0usize, 0usize, 0usize);
     for i in 0..colors.len() {
         for j in (i + 1)..colors.len() {
-            let ratio = contrast_ratio(colors[i], colors[j]);
+            let ratio = contrast_ratio(canonical(colors[i]), canonical(colors[j]));
             let pair = ContrastPair {
                 foreground: i,
                 background: j,
@@ -351,6 +374,7 @@ pub fn audit_palette_contrast(colors: &[u32]) -> ContrastAudit {
 /// its contrast ratio — the common "label on a swatch"
 /// decision, made by the numbers.
 pub fn best_text_on(background: u32) -> (u32, f32) {
+    let background = canonical(background);
     let on_black = contrast_ratio(0xff00_0000, background);
     let on_white = contrast_ratio(0xffff_ffff, background);
     if on_black >= on_white {
@@ -394,7 +418,7 @@ pub fn confusable_pairs(
     } else {
         collapsed.max(0.0)
     };
-    let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(c)).collect();
+    let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(canonical(c))).collect();
     let sim_labs: Vec<Lab> = colors
         .iter()
         .map(|&c| argb_to_lab(simulate_color(c, deficiency, 1.0)))
@@ -457,7 +481,7 @@ impl ColorGamut {
 /// D65 white point (chromaticity is undefined at zero
 /// luminance; white is the least surprising answer).
 pub fn chromaticity(color: u32) -> (f32, f32) {
-    let (_, srgb) = channels(color);
+    let (_, srgb) = channels(canonical(color));
     let (r, g, b) = (
         srgb_to_linear(srgb[0]),
         srgb_to_linear(srgb[1]),
