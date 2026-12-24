@@ -1305,9 +1305,14 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
 /// Predictor states 1..=3, SampleFormat states an
-/// assigned format per sample (its count agreeing
-/// with SamplesPerPixel and the BitsPerSample count
-/// when they state), and ColorMap three SHORT
+/// assigned format per sample (a floating-point
+/// sample stating 16 or 32 bits), Min/MaxSampleValue
+/// SHORT and SMin/SMaxSampleValue DOUBLE bounds per
+/// sample (minimum not above maximum, a SHORT bound
+/// fitting the sample depth, a DOUBLE bound not
+/// NaN), those per-sample counts agreeing with each
+/// other, SamplesPerPixel, and the BitsPerSample
+/// count when they state, and ColorMap three SHORT
 /// planes of 2^BitsPerSample entries when both state
 /// (every stated sample depth agreeing); ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
@@ -1410,7 +1415,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
             (None::<u64>, None::<u64>, None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
             (None::<u16>, None::<u64>, None::<u64>);
-        let mut sample_format_count: Option<u64> = None;
+        let mut sample_format_values: Option<Vec<u16>> = None;
+        let (mut min_values, mut max_values) = (None::<Vec<u16>>, None::<Vec<u16>>);
+        let (mut smin_values, mut smax_values) = (None::<Vec<f64>>, None::<Vec<f64>>);
         let (mut ycbcr_tag, mut refbw_tag) = (false, false);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
@@ -1523,6 +1530,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0112
                     | 0x0115
                     | 0x0116
+                    | 0x0118
+                    | 0x0119
                     | 0x0117
                     | 0x011A
                     | 0x011B
@@ -1550,6 +1559,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0145
                     | 0x0152
                     | 0x0153
+                    | 0x0154
+                    | 0x0155
                     | 0x0201
                     | 0x0202
                     | 0x0211
@@ -1747,6 +1758,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     spp_value = Some(short1(value));
                     ty == 3 && n == 1 && short1(value) > 0
                 }
+                // Min/MaxSampleValue: one SHORT bound
+                // per sample; count, ordering, and
+                // depth agreement are checked below.
+                0x0118 | 0x0119 => {
+                    if tag == 0x0118 {
+                        min_values = (ty == 3).then(|| shorts(value));
+                    } else {
+                        max_values = (ty == 3).then(|| shorts(value));
+                    }
+                    ty == 3
+                }
                 0x0117 => {
                     strip_counts = Some(match ty {
                         3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
@@ -1878,8 +1900,30 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // complex floating point); its count
                 // agreement is checked below.
                 0x0153 => {
-                    sample_format_count = Some(n);
+                    sample_format_values = (ty == 3).then(|| shorts(value));
                     ty == 3 && shorts(value).iter().all(|v| (1..=6).contains(v))
+                }
+                // SMin/SMaxSampleValue: one DOUBLE
+                // bound per sample, not NaN; count and
+                // ordering agreement checked below.
+                0x0154 | 0x0155 => {
+                    let doubles: Vec<f64> = value
+                        .chunks_exact(8)
+                        .map(|c| {
+                            let b: [u8; 8] = c.try_into().unwrap();
+                            if little {
+                                f64::from_le_bytes(b)
+                            } else {
+                                f64::from_be_bytes(b)
+                            }
+                        })
+                        .collect();
+                    if tag == 0x0154 {
+                        smin_values = (ty == 12).then(|| doubles.clone());
+                    } else {
+                        smax_values = (ty == 12).then(|| doubles.clone());
+                    }
+                    ty == 12 && doubles.iter().all(|v| !v.is_nan())
                 }
                 0x0201 => {
                     jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
@@ -2353,15 +2397,63 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
-        // SampleFormat likewise states one value per
-        // sample, agreeing with SamplesPerPixel and
-        // with the BitsPerSample count when they
-        // state.
-        if let Some(format) = sample_format_count {
-            if spp_value.is_some_and(|spp| format != u64::from(spp))
-                || bps_count.is_some_and(|bps| format != bps)
-            {
+        // SampleFormat and the sample bounds likewise
+        // state one value per sample, agreeing with
+        // each other, with SamplesPerPixel, and with
+        // the BitsPerSample count when they state.
+        let per_sample: Vec<u64> = [
+            sample_format_values.as_ref().map(|v| v.len() as u64),
+            min_values.as_ref().map(|v| v.len() as u64),
+            max_values.as_ref().map(|v| v.len() as u64),
+            smin_values.as_ref().map(|v| v.len() as u64),
+            smax_values.as_ref().map(|v| v.len() as u64),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if per_sample.iter().any(|count| {
+            *count != per_sample[0]
+                || spp_value.is_some_and(|spp| *count != u64::from(spp))
+                || bps_count.is_some_and(|bps| *count != bps)
+        }) {
+            return false;
+        }
+        // A stated minimum does not exceed its
+        // maximum, and a SHORT bound fits the stated
+        // sample depth (at most 2^BitsPerSample - 1).
+        if let (Some(min), Some(max)) = (&min_values, &max_values) {
+            if min.iter().zip(max).any(|(lo, hi)| lo > hi) {
                 return false;
+            }
+        }
+        if let (Some(min), Some(max)) = (&smin_values, &smax_values) {
+            if min.iter().zip(max).any(|(lo, hi)| lo > hi) {
+                return false;
+            }
+        }
+        if let Some(bps) = &bps_values {
+            let fits = |values: &Option<Vec<u16>>| {
+                values.as_ref().is_none_or(|values| {
+                    values
+                        .iter()
+                        .zip(bps)
+                        .all(|(value, depth)| *depth <= 32 && u64::from(*value) < (1u64 << depth))
+                })
+            };
+            if !fits(&min_values) || !fits(&max_values) {
+                return false;
+            }
+            // A floating-point sample states 16 or 32
+            // bits (the BitsPerSample form states at
+            // most 32); other formats state any depth.
+            if let Some(format) = &sample_format_values {
+                if format
+                    .iter()
+                    .zip(bps)
+                    .any(|(format, depth)| *format == 3 && !matches!(depth, 16 | 32))
+                {
+                    return false;
+                }
             }
         }
         // ColorMap states 3 * 2^BitsPerSample entries;
@@ -3940,14 +4032,18 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// (flag, the profile's channel count, and per
 /// channel a positive stated frequency, an angle
 /// under 360 degrees, and an assigned spot
-/// function), and `resp`/`devs`/`bfd ` state their
-/// own element types (`resp` an `rcs2` set with its
-/// channel/measurement-count header; the internals
-/// of those three, including `resp` measurement
-/// signatures, are not confirmable here and stay
+/// function), `resp` is an `rcs2` set whose header
+/// states the profile's channel count and at least
+/// one measurement type (its measurement signatures
+/// and curve layout stay unpinned), and `devs`/
+/// `bfd ` state their own element types (their
+/// internals are not confirmable here and stay
 /// unpinned). `crdi` is a
-/// `text` element, `meta` a `dict` element (its
-/// dictionary internals stay unpinned), `ps2i` a
+/// `text` element, `meta` a `dict` element (at
+/// least one 16/24/32-byte record of name/value
+/// offset+size pairs, display pairs unstated or
+/// whole, every stated string past the record
+/// table inside the element), `ps2i` a
 /// `sig` element stating a rendering intent
 /// (`perc`/`relc`/`sat `/`absc`), `clro` a
 /// permutation of every channel, and
@@ -4837,11 +4933,16 @@ fn icc_tag_element_exact(
         },
         b"resp" => {
             // Output response: an rcs2 response-curve
-            // set carrying at least its channel and
-            // measurement-count header. Its measurement
-            // signatures and curve layout are not
-            // confirmable here and stay unpinned.
-            kind == b"rcs2" && element.len() >= 12
+            // set whose header states the number of
+            // channels (the profile's channels) and
+            // the count of measurement types (at least
+            // one). Its measurement signatures and
+            // curve layout are not confirmable here
+            // and stay unpinned.
+            kind == b"rcs2"
+                && element.len() >= 12
+                && u16::from_be_bytes(element[8..10].try_into().unwrap()) == u16::from(channels)
+                && u16::from_be_bytes(element[10..12].try_into().unwrap()) >= 1
         }
         b"scrn" => {
             // screeningType: a screening flag (0
@@ -4877,10 +4978,43 @@ fn icc_tag_element_exact(
         }
         b"crdi" => kind == b"text" && text_exact(element),
         b"meta" => {
-            // Metadata tag: a dict element; its
-            // dictionary internals are not confirmable
-            // here and stay unpinned.
-            kind == b"dict"
+            // Metadata tag: a dict element stating at
+            // least one record of 16, 24, or 32 bytes,
+            // each record holding name/value (and, at
+            // the larger sizes, display name/value)
+            // offset+size pairs. A name/value string
+            // is stated whole past the record table
+            // inside the element; a display string is
+            // either unstated (offset and size zero)
+            // or stated likewise. The strings'
+            // encoding stays unpinned.
+            if kind != b"dict" || element.len() < 16 {
+                return false;
+            }
+            let (count, record_size) = (u32_at(8) as usize, u32_at(12) as usize);
+            if count == 0 || !matches!(record_size, 16 | 24 | 32) {
+                return false;
+            }
+            let Some(table_end) = count
+                .checked_mul(record_size)
+                .and_then(|bytes| 16usize.checked_add(bytes))
+                .filter(|end| *end <= element.len())
+            else {
+                return false;
+            };
+            (0..count).all(|i| {
+                let at = 16 + i * record_size;
+                (0..record_size / 8).all(|pair| {
+                    let offset = u32_at(at + 8 * pair) as usize;
+                    let size = u32_at(at + 8 * pair + 4) as usize;
+                    (pair >= 2 && offset == 0 && size == 0)
+                        || (size > 0
+                            && offset >= table_end
+                            && offset
+                                .checked_add(size)
+                                .is_some_and(|end| end <= element.len()))
+                })
+            })
         }
         b"ps2i" => {
             // PostScript rendering intent: a sig
@@ -24442,9 +24576,14 @@ mod proof223b_tests {
             false,
             "ciis zero states no state",
         );
-        // resp stays unpinned (see above).
+        // resp measurement signatures stay unpinned
+        // (see above); its header states the RGB
+        // channel count and a measurement (proof260).
         let mut resp = b"rcs2".to_vec();
-        resp.extend_from_slice(&[0; 12]);
+        resp.extend_from_slice(&[0; 4]);
+        resp.extend_from_slice(&3u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&[0; 8]);
         add(&extra(b"resp", resp), true, "pin: resp unpinned");
         // Header flags / attributes reserved bits.
         let mutated = |f: &dyn Fn(&mut Vec<u8>)| {
@@ -25220,15 +25359,16 @@ mod proof223b_tests {
             e.extend_from_slice(payload);
             e
         };
-        // resp: rcs2 element with at least its
-        // channel/measurement-count header.
+        // resp: rcs2 element whose header states the
+        // RGB channel count and a measurement type
+        // (proof260).
         add(
-            &extra(b"resp", elem(b"rcs2", &[0; 8])),
+            &extra(b"resp", elem(b"rcs2", &[0, 3, 0, 1, 0, 0, 0, 0])),
             true,
             "pin: resp rcs2 element",
         );
         add(
-            &extra(b"resp", elem(b"rcs2", &[0; 4])),
+            &extra(b"resp", elem(b"rcs2", &[0, 3, 0, 1])),
             true,
             "pin: resp rcs2 header only",
         );
@@ -26711,11 +26851,15 @@ mod proof223b_tests {
             true,
             "pin: crdi text element",
         );
-        add(
-            &extra(b"meta", elem(b"dict", &[0; 4])),
-            true,
-            "pin: meta dict element",
-        );
+        // meta: a dict stating one record whole
+        // (proof260).
+        let mut meta = elem(b"dict", &[0, 0, 0, 1, 0, 0, 0, 16]);
+        meta.extend_from_slice(&32u32.to_be_bytes());
+        meta.extend_from_slice(&4u32.to_be_bytes());
+        meta.extend_from_slice(&36u32.to_be_bytes());
+        meta.extend_from_slice(&4u32.to_be_bytes());
+        meta.extend_from_slice(b"namevalu");
+        add(&extra(b"meta", meta), true, "pin: meta dict element");
         add(
             &extra(b"ps2i", elem(b"sig ", b"perc")),
             true,
@@ -28994,5 +29138,485 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf SampleFormat cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof260_heif_icc_resp_meta_internals() {
+        // resp is an rcs2 response-curve set whose
+        // header states the number of channels (the
+        // profile's channels) and the count of
+        // measurement types (at least one; the
+        // measurement signatures and curve layout
+        // stay unpinned). meta is a dict element: a
+        // record count (at least one), a record size
+        // of 16, 24, or 32 bytes, then that many
+        // records of name/value offset+size pairs
+        // (plus display name/value pairs at the
+        // larger sizes, each either unstated or
+        // stated whole), every stated string lying
+        // past the record table inside the element.
+        // devs/bfd internals stay unpinned: no
+        // confirmable layout is stated here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let resp = |channels: u16, measurements: u16, tail: &[u8]| {
+            let mut e = b"rcs2".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&channels.to_be_bytes());
+            e.extend_from_slice(&measurements.to_be_bytes());
+            e.extend_from_slice(tail);
+            e
+        };
+        add(
+            &extra(b"resp", resp(3, 1, &[0; 16])),
+            true,
+            "pin: resp RGB one measurement",
+        );
+        add(
+            &extra(b"resp", resp(3, 2, &[0; 32])),
+            true,
+            "pin: resp RGB two measurements",
+        );
+        for (channels, measurements, label) in [
+            (0u16, 1u16, "resp channels zero"),
+            (1, 1, "resp one channel, RGB"),
+            (2, 1, "resp two channels, RGB"),
+            (4, 1, "resp four channels, RGB"),
+            (3, 0, "resp measurement count zero"),
+            (0, 0, "resp header zeroed"),
+        ] {
+            add(
+                &extra(b"resp", resp(channels, measurements, &[0; 16])),
+                false,
+                label,
+            );
+        }
+        let dict = |count: u32, record_size: u32, records: &[&[(u32, u32)]], tail: &[u8]| {
+            let mut e = b"dict".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&count.to_be_bytes());
+            e.extend_from_slice(&record_size.to_be_bytes());
+            for record in records {
+                for (offset, size) in *record {
+                    e.extend_from_slice(&offset.to_be_bytes());
+                    e.extend_from_slice(&size.to_be_bytes());
+                }
+            }
+            e.extend_from_slice(tail);
+            e
+        };
+        // One 16-byte record: strings at 32 and 36.
+        add(
+            &extra(b"meta", dict(1, 16, &[&[(32, 4), (36, 4)]], b"namevalu")),
+            true,
+            "pin: meta dict one record",
+        );
+        // A 24-byte record stating its display name,
+        // and one leaving it unstated.
+        add(
+            &extra(
+                b"meta",
+                dict(1, 24, &[&[(40, 4), (44, 4), (48, 4)]], b"namevaluDisp"),
+            ),
+            true,
+            "pin: meta dict display name",
+        );
+        add(
+            &extra(
+                b"meta",
+                dict(1, 24, &[&[(40, 4), (44, 4), (0, 0)]], b"namevalu"),
+            ),
+            true,
+            "pin: meta dict display unstated",
+        );
+        // A 32-byte record, and two 16-byte records
+        // (strings past the 48-byte table).
+        add(
+            &extra(
+                b"meta",
+                dict(
+                    1,
+                    32,
+                    &[&[(48, 4), (52, 4), (56, 4), (60, 4)]],
+                    b"namevaluDispValu",
+                ),
+            ),
+            true,
+            "pin: meta dict 32-byte record",
+        );
+        add(
+            &extra(
+                b"meta",
+                dict(
+                    2,
+                    16,
+                    &[&[(48, 4), (52, 4)], &[(56, 4), (60, 4)]],
+                    b"one=two=three=4=",
+                ),
+            ),
+            true,
+            "pin: meta dict two records",
+        );
+        for (element, label) in [
+            (dict(0, 16, &[], b""), "meta record count zero"),
+            (
+                dict(1, 0, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "meta record size zero",
+            ),
+            (
+                dict(1, 8, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "meta record size 8",
+            ),
+            (
+                dict(1, 15, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "meta record size 15",
+            ),
+            (
+                dict(1, 20, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "meta record size 20",
+            ),
+            (
+                dict(1, 40, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "meta record size 40",
+            ),
+            (
+                dict(2, 16, &[&[(32, 4), (36, 4)]], b"namevalu"),
+                "meta second record missing",
+            ),
+            (
+                dict(1, 16, &[&[(0, 4), (36, 4)]], b"namevalu"),
+                "meta name offset zero",
+            ),
+            (
+                dict(1, 16, &[&[(16, 4), (36, 4)]], b"namevalu"),
+                "meta name inside record table",
+            ),
+            (
+                dict(1, 16, &[&[(32, 0), (36, 4)]], b"namevalu"),
+                "meta name size zero",
+            ),
+            (
+                dict(1, 16, &[&[(32, 4), (36, 0)]], b"namevalu"),
+                "meta value size zero",
+            ),
+            (
+                dict(1, 16, &[&[(32, 4), (40, 4)]], b"namevalu"),
+                "meta value past element",
+            ),
+            (
+                dict(1, 16, &[&[(32, 4), (36, 8)]], b"namevalu"),
+                "meta value size past element",
+            ),
+            (
+                dict(1, 16, &[&[(u32::MAX, 4), (36, 4)]], b"namevalu"),
+                "meta name offset max",
+            ),
+            (
+                dict(1, 24, &[&[(40, 4), (44, 4), (52, 4)]], b"namevalu"),
+                "meta display name past element",
+            ),
+            (
+                dict(1, 24, &[&[(40, 4), (44, 4), (0, 4)]], b"namevalu"),
+                "meta display size without offset",
+            ),
+            (
+                dict(
+                    1,
+                    32,
+                    &[&[(48, 4), (52, 4), (0, 0), (60, 4)]],
+                    b"namevaluDisp",
+                ),
+                "meta display value past element",
+            ),
+        ] {
+            add(&extra(b"meta", element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC resp/meta cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof260_png_exif_sample_min_max() {
+        // MinSampleValue/MaxSampleValue (0x0118/
+        // 0x0119) are main-IFD SHORTs and
+        // SMinSampleValue/SMaxSampleValue (0x0154/
+        // 0x0155) main-IFD DOUBLEs, each stating one
+        // value per sample: their counts agree with
+        // each other, with SamplesPerPixel, and with
+        // the BitsPerSample count when those state.
+        // A stated minimum does not exceed its
+        // maximum, a SHORT bound fits the stated
+        // sample depth, and a DOUBLE bound is not
+        // NaN. A floating-point SampleFormat (3)
+        // states a 16- or 32-bit sample, as the
+        // stated BitsPerSample must agree.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        // IFD0 entries (tag-sorted by the caller),
+        // external values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = match *ty {
+                    3 => 2,
+                    12 => 8,
+                    _ => 4,
+                };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            rgb(exif(ifd(&built, 0), &extra))
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        let db = |tag: u16, values: &[f64]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 12u16, d)
+        };
+        let bps = |values: &[u16]| sh(0x0102, values);
+        let spp = |value: u16| sh(0x0115, &[value]);
+        let pins: Vec<(Vec<(u16, u16, Vec<u8>)>, &str)> = vec![
+            (
+                vec![
+                    bps(&[8, 8, 8]),
+                    spp(3),
+                    sh(0x0118, &[0, 0, 0]),
+                    sh(0x0119, &[255, 255, 255]),
+                ],
+                "pin: Min/Max RGB BPS8",
+            ),
+            (
+                vec![sh(0x0118, &[16]), sh(0x0119, &[235])],
+                "pin: Min/Max alone",
+            ),
+            (
+                vec![sh(0x0118, &[7]), sh(0x0119, &[7])],
+                "pin: Min equals Max",
+            ),
+            (
+                vec![
+                    spp(2),
+                    db(0x0154, &[-1.0, 0.0]),
+                    db(0x0155, &[1.0, 65535.0]),
+                ],
+                "pin: SMin/SMax SPP2",
+            ),
+            (vec![db(0x0154, &[-0.5])], "pin: SMin alone"),
+            (vec![db(0x0155, &[2.5])], "pin: SMax alone"),
+            (
+                vec![db(0x0154, &[1.5]), db(0x0155, &[1.5])],
+                "pin: SMin equals SMax",
+            ),
+            (
+                vec![bps(&[16, 32]), sh(0x0153, &[3, 3])],
+                "pin: float SampleFormat BPS16/32",
+            ),
+            (
+                vec![bps(&[8, 16, 1]), sh(0x0153, &[1, 2, 4])],
+                "pin: unsigned/signed/undefined depths",
+            ),
+            (vec![bps(&[4]), sh(0x0119, &[15])], "pin: Max at BPS4 bound"),
+        ];
+        for (entries, label) in &pins {
+            add(&main_entries(entries), true, label);
+        }
+        let hostile: Vec<(Vec<(u16, u16, Vec<u8>)>, &str)> = vec![
+            (vec![spp(3), sh(0x0118, &[0, 0])], "Min count 2, SPP3"),
+            (vec![spp(3), sh(0x0119, &[1, 1, 1, 1])], "Max count 4, SPP3"),
+            (
+                vec![bps(&[8, 8, 8]), sh(0x0118, &[0, 0])],
+                "Min count 2, BPS count 3",
+            ),
+            (vec![spp(3), db(0x0154, &[0.0])], "SMin count 1, SPP3"),
+            (
+                vec![bps(&[8, 8]), db(0x0155, &[1.0, 1.0, 1.0])],
+                "SMax count 3, BPS count 2",
+            ),
+            (
+                vec![sh(0x0118, &[0, 0]), sh(0x0119, &[1])],
+                "Min/Max counts differ",
+            ),
+            (
+                vec![db(0x0154, &[0.0, 0.0]), db(0x0155, &[1.0])],
+                "SMin/SMax counts differ",
+            ),
+            (
+                vec![sh(0x0118, &[0]), sh(0x0153, &[1, 1])],
+                "Min/SampleFormat counts differ",
+            ),
+            (vec![sh(0x0118, &[10]), sh(0x0119, &[9])], "Min above Max"),
+            (
+                vec![sh(0x0118, &[0, 10]), sh(0x0119, &[9, 9])],
+                "Min above Max second sample",
+            ),
+            (
+                vec![db(0x0154, &[2.0]), db(0x0155, &[1.0])],
+                "SMin above SMax",
+            ),
+            (
+                vec![db(0x0154, &[0.0, 2.0]), db(0x0155, &[1.0, 1.0])],
+                "SMin above SMax second sample",
+            ),
+            (vec![bps(&[8]), sh(0x0119, &[256])], "Max 256, BPS8"),
+            (vec![bps(&[8]), sh(0x0118, &[256])], "Min 256, BPS8"),
+            (vec![bps(&[4]), sh(0x0119, &[16])], "Max 16, BPS4"),
+            (
+                vec![bps(&[8, 4]), sh(0x0119, &[255, 16])],
+                "Max past second sample depth",
+            ),
+            (vec![bps(&[8]), sh(0x0153, &[3])], "float SampleFormat BPS8"),
+            (
+                vec![bps(&[24]), sh(0x0153, &[3])],
+                "float SampleFormat BPS24",
+            ),
+            (vec![bps(&[1]), sh(0x0153, &[3])], "float SampleFormat BPS1"),
+            (
+                vec![bps(&[12]), sh(0x0153, &[3])],
+                "float SampleFormat BPS12",
+            ),
+            (
+                vec![bps(&[32, 8]), sh(0x0153, &[3, 3])],
+                "float SampleFormat second sample BPS8",
+            ),
+            (
+                vec![(0x0118, 4, 0u32.to_le_bytes().to_vec())],
+                "Min LONG form",
+            ),
+            (vec![(0x0119, 1, vec![255, 0, 0, 0])], "Max BYTE form"),
+            (
+                vec![(0x0154, 11, 0f32.to_le_bytes().to_vec())],
+                "SMin FLOAT form",
+            ),
+            (vec![sh(0x0155, &[1])], "SMax SHORT form"),
+            (
+                vec![(0x0154, 4, 0u32.to_le_bytes().to_vec())],
+                "SMin LONG form",
+            ),
+            (vec![db(0x0154, &[f64::NAN])], "SMin NaN"),
+            (vec![db(0x0155, &[f64::NAN])], "SMax NaN"),
+            (
+                vec![db(0x0154, &[0.0, f64::NAN]), db(0x0155, &[1.0, 1.0])],
+                "SMin NaN second sample",
+            ),
+        ];
+        for (entries, label) in &hostile {
+            add(&main_entries(entries), false, label);
+        }
+        // In the Exif IFD they state no main-IFD tag.
+        for tag in [0x0118u16, 0x0155] {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&1u16.to_le_bytes());
+            let sub = ifd(&[entry(tag, 3, 1, field)], 0);
+            add(
+                &rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &sub)),
+                false,
+                if tag == 0x0118 {
+                    "Min in Exif IFD"
+                } else {
+                    "SMax in Exif IFD"
+                },
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf sample min/max cases wrong: {bad:?}"
+        );
     }
 }
