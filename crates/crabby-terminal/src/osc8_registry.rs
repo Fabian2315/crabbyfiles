@@ -874,8 +874,8 @@ mod tests {
                 uri: "mailto:alice@example.com?subject=hi",
                 scheme: SchemeClass::Mailto,
                 open_accepted: true,
-                openable: true,
-                rationale: "mailto with query headers",
+                openable: false,
+                rationale: "mailto with query headers refused (proof21 chief-call)",
             },
             // Dangerous / disallowed / unknown schemes (never clickable)
             Case {
