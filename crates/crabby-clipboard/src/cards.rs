@@ -369,12 +369,42 @@ fn looks_like_email(value: &str) -> bool {
         && !local.ends_with('.')
         // No empty dot-atom segment (`ada..x@…`, proof22).
         && !local.contains("..")
+        // Local part is dot-atom atext only (proof23):
+        // `ada()@...`, `ada<>@...`, `ada:;@...` are not
+        // addresses a card may carry.
+        && local.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'/'
+                        | b'='
+                        | b'?'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'{'
+                        | b'|'
+                        | b'}'
+                        | b'~'
+                        | b'.'
+                )
+        })
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
         && {
             let labels: Vec<&str> = domain.split('.').collect();
             labels.len() >= 2
                 && labels.iter().all(|label| {
-                    !label.is_empty()
+                    // DNS label cap (proof23).
+                    label.len() <= 63
+                        && !label.is_empty()
                         && !label.starts_with('-')
                         && !label.ends_with('-')
                         && label
@@ -400,6 +430,18 @@ fn looks_like_phone(value: &str) -> bool {
     } else {
         value
     };
+    // No space after `tel:`/`+`, no `+0` country code,
+    // no doubled spaces or space before a separator
+    // (proof23).
+    if value.starts_with(char::is_whitespace)
+        || value.contains("  ")
+        || value.contains(" -")
+        || value.contains(" .")
+        || value.starts_with("+ ")
+        || value.starts_with("+0")
+    {
+        return false;
+    }
     let digits = value.bytes().filter(|b| b.is_ascii_digit()).count();
     if !(5..=15).contains(&digits)
         || !value.chars().enumerate().all(|(idx, c)| {
@@ -471,7 +513,26 @@ fn web_url_host_ok(url: &str) -> bool {
     }) {
         return false;
     }
+    // Percent escapes must be well-formed anywhere in
+    // the URL (proof23: `/%zz`, `/%2`).
+    {
+        let bytes = url.as_bytes();
+        for (idx, b) in bytes.iter().enumerate() {
+            if *b == b'%'
+                && !bytes
+                    .get(idx + 1..idx + 3)
+                    .is_some_and(|hex| hex.iter().all(|h| h.is_ascii_hexdigit()))
+            {
+                return false;
+            }
+        }
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Empty userinfo (`https://@example.com`) names no
+    // user and is not a host a card may carry (proof23).
+    if authority.starts_with('@') {
+        return false;
+    }
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(bracketed) = hostport.strip_prefix('[') {
         let Some((host, tail)) = bracketed.split_once(']') else {
@@ -481,6 +542,11 @@ fn web_url_host_ok(url: &str) -> bool {
             || !host
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            // Each IPv6 group is at most 4 hex digits
+            // (proof23: `[12345::]`).
+            || host
+                .split(':')
+                .any(|group| group.len() > 4 && !group.contains('.'))
         {
             return false;
         }
@@ -516,9 +582,26 @@ fn web_url_host_ok(url: &str) -> bool {
     {
         return false;
     }
+    // All-numeric final label is not a TLD (proof23:
+    // `example.123`); a single label (`localhost`)
+    // still counts.
+    let host_labels: Vec<&str> = host.split('.').collect();
+    if host_labels.len() >= 2
+        // A valid IPv4 host (checked above) is exempt.
+        && !(host_labels.len() == 4
+            && host_labels
+                .iter()
+                .all(|label| label.bytes().all(|b| b.is_ascii_digit())))
+        && host_labels
+            .last()
+            .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
     !host.is_empty()
         && host.split('.').all(|label| {
-            !label.is_empty()
+            label.len() <= 63
+                && !label.is_empty()
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label
@@ -722,11 +805,13 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
             escape_text(&card.given_name)
         ));
     }
-    if !card.org.is_empty() {
-        lines.push(format!("ORG:{}", escape_text(&card.org)));
+    // Whitespace-only fields are omitted, not rendered
+    // as blank properties (proof23).
+    if !card.org.trim().is_empty() {
+        lines.push(format!("ORG:{}", escape_text(card.org.trim())));
     }
-    if !card.title.is_empty() {
-        lines.push(format!("TITLE:{}", escape_text(&card.title)));
+    if !card.title.trim().is_empty() {
+        lines.push(format!("TITLE:{}", escape_text(card.title.trim())));
     }
     // Contact points get the same size/sensitivity checks
     // as the named fields, before any escaping allocates;
@@ -748,12 +833,21 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
         if !looks_like_email(email.trim()) {
             return Err("card email refused (bad shape)".into());
         }
-        lines.push(format!("EMAIL:{}", escape_text(email)));
+        lines.push(format!("EMAIL:{}", escape_text(email.trim())));
     }
     for phone in &card.phones {
         if !looks_like_phone(phone) {
             return Err("card phone refused (bad shape)".into());
         }
+        // Strip a `tel:` prefix (any case): it is the
+        // scheme, not part of the number, and must not
+        // render as `TEL:tel:+44...` (proof23).
+        let phone = phone.trim();
+        let phone = if phone.len() >= 4 && phone[..4].eq_ignore_ascii_case("tel:") {
+            &phone[4..]
+        } else {
+            phone
+        };
         lines.push(format!("TEL:{}", escape_text(phone)));
     }
     for url in &card.urls {
@@ -773,8 +867,8 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
         }
         lines.push(format!("URL:{url}"));
     }
-    if !card.note.is_empty() {
-        lines.push(format!("NOTE:{}", escape_text(&card.note)));
+    if !card.note.trim().is_empty() {
+        lines.push(format!("NOTE:{}", escape_text(card.note.trim())));
     }
     lines.push("END:VCARD".into());
     let out = lines
@@ -905,6 +999,11 @@ impl CardDateTime {
         validate_date(self.year, self.month, self.day)?;
         if self.hour > 23 || self.minute > 59 || self.second > 59 {
             return Err("time of day out of range".into());
+        }
+        // A date-only value carrying a time or UTC flag
+        // would silently drop both on render (proof23).
+        if self.date_only && (self.utc || self.hour != 0 || self.minute != 0 || self.second != 0) {
+            return Err("date-only value carries a time or UTC flag".into());
         }
         Ok(())
     }
@@ -1062,6 +1161,11 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
     if count.is_some() && until.is_some() {
         return Err("RRULE must not carry both COUNT and UNTIL".into());
     }
+    // Ordinal BYDAY (`1MO`, `-1FR`) is only meaningful
+    // for MONTHLY/YEARLY rules (proof23, RFC 5545).
+    if !matches!(freq.as_str(), "MONTHLY" | "YEARLY") && by_day.iter().any(|item| item.len() > 2) {
+        return Err("RRULE ordinal BYDAY needs MONTHLY or YEARLY".into());
+    }
     Ok(Recurrence {
         freq,
         interval,
@@ -1108,7 +1212,8 @@ impl CalendarEvent {
     pub fn duration_secs(&self) -> Option<i64> {
         match (self.start, self.end) {
             (Some(start), Some(end))
-                if start.utc == end.utc
+                if start.date_only == end.date_only
+                    && start.utc == end.utc
                     && start.validate().is_ok()
                     && end.validate().is_ok()
                     && end >= start =>
@@ -1284,6 +1389,11 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             // downstream consumer would have to guess.
             return Err("DTEND is before DTSTART".into());
         }
+        if start.date_only && end == start {
+            // All-day DTEND is exclusive (proof23): equal
+            // to DTSTART is a zero-length event.
+            return Err("all-day DTEND must be after DTSTART".into());
+        }
     }
     if let (Some(start), Some(until)) = (
         event.start,
@@ -1342,7 +1452,7 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
         "PRODID:-//CrabbyFiles//Clipboard//EN".into(),
         "BEGIN:VEVENT".into(),
     ];
-    lines.push(format!("UID:{}", escape_text(&event.uid)));
+    lines.push(format!("UID:{}", escape_text(event.uid.trim())));
     start.validate()?;
     lines.push(format!("DTSTART:{}", start.render()));
     if let Some(end) = event.end {
@@ -1355,19 +1465,26 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
         if end < start {
             return Err("DTEND is before DTSTART".into());
         }
+        if start.date_only && end == start {
+            return Err("all-day DTEND must be after DTSTART".into());
+        }
         lines.push(format!("DTEND:{}", end.render()));
     }
-    if !event.summary.is_empty() {
-        lines.push(format!("SUMMARY:{}", escape_text(&event.summary)));
+    // Whitespace-only fields are omitted (proof23).
+    if !event.summary.trim().is_empty() {
+        lines.push(format!("SUMMARY:{}", escape_text(event.summary.trim())));
     }
-    if !event.location.is_empty() {
-        lines.push(format!("LOCATION:{}", escape_text(&event.location)));
+    if !event.location.trim().is_empty() {
+        lines.push(format!("LOCATION:{}", escape_text(event.location.trim())));
     }
-    if !event.description.is_empty() {
-        lines.push(format!("DESCRIPTION:{}", escape_text(&event.description)));
+    if !event.description.trim().is_empty() {
+        lines.push(format!(
+            "DESCRIPTION:{}",
+            escape_text(event.description.trim())
+        ));
     }
-    if !event.status.is_empty() {
-        let status = event.status.to_ascii_uppercase();
+    if !event.status.trim().is_empty() {
+        let status = event.status.trim().to_ascii_uppercase();
         if !matches!(status.as_str(), "CONFIRMED" | "TENTATIVE" | "CANCELLED") {
             return Err("event status not recognised".into());
         }

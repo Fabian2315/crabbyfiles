@@ -655,7 +655,7 @@ mod tests {
         // split_at(len-2) landed inside a multibyte char.
         assert!(crate::cards::parse_rrule("FREQ=DAILY;BYDAY=\u{20ac}a").is_err());
         assert!(crate::cards::parse_rrule("FREQ=DAILY;BYDAY=\u{1f980}MO").is_err());
-        assert!(crate::cards::parse_rrule("FREQ=WEEKLY;BYDAY=1MO,-1FR").is_ok());
+        assert!(crate::cards::parse_rrule("FREQ=MONTHLY;BYDAY=1MO,-1FR").is_ok());
     }
 
     #[test]
