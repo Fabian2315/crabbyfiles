@@ -155,7 +155,7 @@ impl Quaternion {
     }
 
     pub fn scale(self, s: f64) -> Option<Self> {
-        if !fin(s) {
+        if !self.is_finite() || !fin(s) {
             return None;
         }
         Self::new(self.w * s, self.x * s, self.y * s, self.z * s)
@@ -386,8 +386,20 @@ impl Quaternion {
     /// `[0, π]`.
     pub fn angular_distance(self, o: Self) -> Option<f64> {
         let a = self.normalized()?;
-        let b = o.normalized()?;
-        Some(2.0 * a.dot(b).abs().clamp(0.0, 1.0).acos())
+        let mut b = o.normalized()?;
+        // 4*atan2(|a-b|, |a+b|) after sign alignment:
+        // 2*acos(|dot|) read exactly 0 for rotations
+        // below ~2e-8, where dot rounds to 1 (proof25).
+        // The 4D angle between a and b is half the
+        // rotation angle, and atan2(|a-b|, |a+b|) is
+        // half of that again.
+        if a.dot(b) < 0.0 {
+            b = b.scale(-1.0)?;
+        }
+        let diff = a.sub(b)?;
+        let sum = a.add(b)?;
+        let norm = |q: Self| q.w.hypot(q.x).hypot(q.y).hypot(q.z);
+        Some((4.0 * norm(diff).atan2(norm(sum))).min(std::f64::consts::PI))
     }
 
     /// Integrate a constant body-frame angular velocity
@@ -1475,21 +1487,56 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
     // Equilibrate before the tableau: the absolute pivot eps
     // below read a 1e-12 constraint coefficient as no
     // constraint (false Unbounded) and a 1e-12 objective as
-    // zero (false Optimal at x = 0). Scaling each row by
-    // its largest |a_ij| and the objective by max |c| does
-    // not change x; objective/shadow prices are unscaled at
-    // the end (shadow_i scales by c_scale / row_scale_i).
+    // zero (false Optimal at x = 0). Row/objective scaling
+    // alone still missed a small objective coefficient
+    // whose variable has a huge bound (c = [1, 1e-12],
+    // y <= 1e12 read Optimal at y = 0, proof25), so columns
+    // are equilibrated too: x_j = 2^e_j * y_j with e_j
+    // chosen so every nonzero scaled objective coefficient
+    // is ~1 in magnitude, and each row is then scaled by a
+    // power of two so its largest scaled entry is ~1.
+    // Powers of two keep every rescaling exact; objective,
+    // x and shadow prices are unscaled at the end
+    // (shadow_i scales by c_scale / 2^row_e_i).
+    fn scale_pow2(v: f64, mut k: i32) -> f64 {
+        let mut v = v;
+        while k > 0 {
+            let step = k.min(500);
+            v *= f64::exp2(step as f64);
+            k -= step;
+        }
+        while k < 0 {
+            let step = (-k).min(500);
+            v *= f64::exp2(-(step as f64));
+            k += step;
+        }
+        v
+    }
     let c_scale = c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let c_scale = if c_scale > 0.0 { c_scale } else { 1.0 };
-    let row_scale: Vec<f64> = a
+    let col_e: Vec<i32> = c
+        .iter()
+        .map(|&cj| {
+            if cj == 0.0 {
+                0
+            } else {
+                (c_scale.log2() - cj.abs().log2())
+                    .round()
+                    .clamp(-1000.0, 1000.0) as i32
+            }
+        })
+        .collect();
+    let row_e: Vec<i32> = a
         .iter()
         .map(|row| {
-            let s = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            if s > 0.0 {
-                s
-            } else {
-                1.0
+            let mut top: Option<f64> = None;
+            for (j, &aij) in row.iter().enumerate() {
+                if aij != 0.0 {
+                    let e = aij.abs().log2() + col_e[j] as f64;
+                    top = Some(top.map_or(e, |t: f64| t.max(e)));
+                }
             }
+            top.map_or(0, |e| e.ceil().clamp(-2000.0, 2000.0) as i32)
         })
         .collect();
     // Tableau rows: m constraint rows + 1 objective row.
@@ -1499,16 +1546,16 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
     let mut t = vec![vec![0.0f64; cols]; m + 1];
     for i in 0..m {
         for j in 0..n {
-            t[i][j] = a[i][j] / row_scale[i];
+            t[i][j] = scale_pow2(a[i][j], col_e[j] - row_e[i]);
         }
         t[i][n + i] = 1.0;
-        t[i][rhs] = b[i] / row_scale[i];
+        t[i][rhs] = scale_pow2(b[i], -row_e[i]);
         if !fin(t[i][rhs]) {
             return None;
         }
     }
     for j in 0..n {
-        t[m][j] = -c[j] / c_scale;
+        t[m][j] = -scale_pow2(c[j], col_e[j]) / c_scale;
     }
     // basis[i] = column index basic in row i.
     let mut basis: Vec<usize> = (0..m).map(|i| n + i).collect();
@@ -1531,8 +1578,16 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
         for i in 0..m {
             if t[i][enter] > eps {
                 let ratio = t[i][rhs] / t[i][enter];
-                let better = ratio < best_ratio - eps
-                    || ((ratio - best_ratio).abs() <= eps
+                // Tie window relative to the ratio itself:
+                // an absolute eps made every tiny ratio a
+                // tie and could leave on a non-minimal row.
+                let tie = eps * best_ratio.abs();
+                // First candidate always leaves: with
+                // best_ratio = inf the tie window is inf
+                // and no ratio is ever "better".
+                let better = leave.is_none()
+                    || ratio < best_ratio - tie
+                    || ((ratio - best_ratio).abs() <= tie
                         && leave.is_some_and(|l| basis[i] < basis[l]));
                 if better {
                     best_ratio = ratio;
@@ -1563,35 +1618,63 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
     let mut slack = vec![0.0f64; m];
     for i in 0..m {
         if basis[i] < n {
-            x[basis[i]] = t[i][rhs];
-        } else {
-            slack[basis[i] - n] = t[i][rhs];
+            x[basis[i]] = scale_pow2(t[i][rhs], col_e[basis[i]]);
         }
     }
-    // Non-basic slacks are 0; recompute slack from x for
-    // numerical honesty, clamping tiny negatives.
+    // Recompute slack from x for numerical honesty (in
+    // scaled arithmetic: a_ij * x_j overflowed for a
+    // tightly constrained huge variable), clamping tiny
+    // negatives relative to the row's own scale.
     for i in 0..m {
-        let used: f64 = a[i].iter().zip(&x).map(|(aij, xj)| aij * xj).sum();
-        slack[i] = (b[i] - used).max(0.0);
+        let mut used = crate::numeric::ScaledFloat::zero();
+        for j in 0..n {
+            used = used.add(
+                crate::numeric::ScaledFloat::from_f64(a[i][j])
+                    .mul(crate::numeric::ScaledFloat::from_f64(x[j])),
+            );
+        }
+        let rest = crate::numeric::ScaledFloat::from_f64(b[i]).sub(used);
+        slack[i] = rest.to_f64()?;
+        if slack[i] < 0.0 && slack[i] > -1e-9 * b[i].abs().max(1.0) {
+            slack[i] = 0.0;
+        }
     }
+    // Relative cleanup only: an absolute 1e-12 floor
+    // zeroed a legitimately tiny optimal x / shadow price.
+    // Finite scale required: with an infinite entry the
+    // window is infinite and would zero everything,
+    // laundering inf into a finite-looking solution.
+    let x_scale = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     for v in x.iter_mut() {
-        if v.abs() < 1e-12 {
+        if x_scale.is_finite() && v.abs() <= 1e-13 * x_scale {
             *v = 0.0;
         }
     }
-    let objective: f64 = c.iter().zip(&x).map(|(cj, xj)| cj * xj).sum();
+    let mut objective_sf = crate::numeric::ScaledFloat::zero();
+    for j in 0..n {
+        objective_sf = objective_sf.add(
+            crate::numeric::ScaledFloat::from_f64(c[j])
+                .mul(crate::numeric::ScaledFloat::from_f64(x[j])),
+        );
+    }
+    let objective = objective_sf.to_f64()?;
     // Shadow prices are the objective-row entries under the
     // slack columns at optimality, unscaled (see above).
-    let shadow_prices: Vec<f64> = (0..m)
+    let mut shadow_prices: Vec<f64> = (0..m)
         .map(|i| {
-            let v = t[m][n + i] * (c_scale / row_scale[i]);
-            if v.abs() < 1e-12 {
-                0.0
-            } else {
-                v
-            }
+            crate::numeric::ScaledFloat::from_f64(t[m][n + i])
+                .mul(crate::numeric::ScaledFloat::from_f64(c_scale))
+                .shifted(-(row_e[i] as i64))
+                .to_f64()
+                .unwrap_or(f64::INFINITY)
         })
         .collect();
+    let shadow_scale = shadow_prices.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    for v in shadow_prices.iter_mut() {
+        if shadow_scale.is_finite() && v.abs() <= 1e-13 * shadow_scale {
+            *v = 0.0;
+        }
+    }
     // Every field finite: a shadow price past f64 range used
     // to ride along as inf inside an Optimal solution.
     if !fin(objective)
@@ -1682,10 +1765,18 @@ impl TriangularFuzzy {
     }
 
     pub fn add(self, o: Self) -> Option<Self> {
+        // Forged (NaN/inverted) operands must not be
+        // annihilated into a valid result (proof25).
+        if !self.valid() || !o.valid() {
+            return None;
+        }
         Self::new(self.a + o.a, self.b + o.b, self.c + o.c)
     }
 
     pub fn sub(self, o: Self) -> Option<Self> {
+        if !self.valid() || !o.valid() {
+            return None;
+        }
         Self::new(self.a - o.c, self.b - o.b, self.c - o.a)
     }
 
@@ -1698,7 +1789,7 @@ impl TriangularFuzzy {
     }
 
     pub fn scale(self, s: f64) -> Option<Self> {
-        if !fin(s) {
+        if !self.valid() || !fin(s) {
             return None;
         }
         if s >= 0.0 {
@@ -1711,6 +1802,11 @@ impl TriangularFuzzy {
     /// Triangular approximation to the product (exact at the
     /// core and support endpoints).
     pub fn mul(self, o: Self) -> Option<Self> {
+        // min/max folds ignore NaN: forged NaN times
+        // crisp 0 read Some(crisp 0) (proof25).
+        if !self.valid() || !o.valid() {
+            return None;
+        }
         let ends = [self.a * o.a, self.a * o.c, self.c * o.a, self.c * o.c];
         let lo = ends.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1720,6 +1816,9 @@ impl TriangularFuzzy {
     /// Triangular approximation to the quotient; `None`
     /// when the divisor's support contains 0.
     pub fn div(self, o: Self) -> Option<Self> {
+        if !self.valid() || !o.valid() {
+            return None;
+        }
         if o.a <= 0.0 && o.c >= 0.0 {
             return None;
         }
@@ -1756,17 +1855,27 @@ impl TriangularFuzzy {
     /// height of the overlap of self's right slope with
     /// o's left slope.
     pub fn possibility_ge(self, o: Self) -> f64 {
+        if !self.valid() || !o.valid() {
+            return 0.0;
+        }
         if self.b >= o.b {
             return 1.0;
         }
-        // Halve before differencing: endpoint differences
-        // overflow at opposite extremes and the ratio was
-        // inf/inf = NaN handed back as the answer.
-        let denom = (o.b / 2.0 - o.a / 2.0) + (self.c / 2.0 - self.b / 2.0);
+        // Scale by the largest endpoint magnitude before
+        // differencing: raw differences overflow at
+        // opposite extremes, and halving flushed subnormal
+        // supports to zero (ratio read 0 for 2/3, proof25).
+        let m = [self.a, self.b, self.c, o.a, o.b, o.c]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if m == 0.0 {
+            return 0.0;
+        }
+        let denom = (o.b / m - o.a / m) + (self.c / m - self.b / m);
         if denom <= 0.0 {
             return 0.0;
         }
-        ((self.c / 2.0 - o.a / 2.0) / denom).clamp(0.0, 1.0)
+        ((self.c / m - o.a / m) / denom).clamp(0.0, 1.0)
     }
 }
 
@@ -1831,10 +1940,16 @@ impl TrapezoidalFuzzy {
     }
 
     pub fn add(self, o: Self) -> Option<Self> {
+        if !self.valid() || !o.valid() {
+            return None;
+        }
         Self::new(self.a + o.a, self.b + o.b, self.c + o.c, self.d + o.d)
     }
 
     pub fn sub(self, o: Self) -> Option<Self> {
+        if !self.valid() || !o.valid() {
+            return None;
+        }
         Self::new(self.a - o.d, self.b - o.c, self.c - o.b, self.d - o.a)
     }
 

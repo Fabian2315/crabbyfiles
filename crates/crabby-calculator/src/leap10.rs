@@ -84,19 +84,27 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     if a.iter().any(|r| r.len() != n) || !b.iter().all(|v| fin(*v)) {
         return None;
     }
-    let scale = a.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
-    if !fin(scale) || scale == 0.0 {
+    if a.iter().flatten().any(|v| !fin(*v)) {
         return None;
     }
-    let mut m: Vec<Vec<f64>> = a
-        .iter()
-        .zip(b)
-        .map(|(row, &rhs)| {
-            let mut r = row.clone();
-            r.push(rhs);
-            r
-        })
-        .collect();
+    // Equilibrate each row by its largest coefficient: a
+    // global-scale pivot floor rejected slow-mixing
+    // Markov chains whose balance row is ~1e-15 beside
+    // the unit sum row (proof25).
+    let mut m: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for (row, &rhs) in a.iter().zip(b) {
+        let scale = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if scale == 0.0 {
+            return None;
+        }
+        let mut r: Vec<f64> = row.iter().map(|v| v / scale).collect();
+        r.push(rhs / scale);
+        if !fin(r[n]) {
+            return None;
+        }
+        m.push(r);
+    }
+    let scale = 1.0f64;
     for col in 0..n {
         let mut pivot = col;
         for r in col + 1..n {
@@ -217,11 +225,21 @@ pub fn max_flow(nodes: usize, edges: &[FlowEdge], source: usize, sink: usize) ->
             edge: usize::MAX,
         });
     }
-    // Relative to the largest capacity: an absolute 1e-12
-    // erased tiny-capacity arcs entirely and the reachable
-    // set then falsely certified a minimum cut.
-    let max_cap = edges.iter().map(|e| e.capacity).fold(0.0f64, f64::max);
-    let eps = max_cap * f64::EPSILON * 4.0;
+    // Relative to the smallest positive capacity: an
+    // absolute 1e-12 erased tiny-capacity arcs, and
+    // scaling with the largest capacity erased a
+    // capacity-4 path beside a 2^53 arc, falsely
+    // certifying the min cut without it (proof25).
+    let min_cap = edges
+        .iter()
+        .map(|e| e.capacity)
+        .filter(|c| *c > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let eps = if min_cap.is_finite() {
+        min_cap * f64::EPSILON * 4.0
+    } else {
+        0.0
+    };
     let mut value = 0.0f64;
     // Edmonds-Karp needs at most O(VE) augmentations.
     let max_augmentations = nodes.saturating_mul(edges.len().max(1)).min(4_000_000);
@@ -1072,11 +1090,24 @@ pub fn markov_stationary_exact(p: &[Vec<f64>]) -> Option<Vec<f64>> {
         return None;
     }
     let n = p.len();
-    // (P^T - I) pi = 0, last row replaced by the sum constraint.
+    // Balance form pi_i * (outflow_i) = sum_{j != i} pi_j
+    // p_ji, last row replaced by the sum constraint. The
+    // (P^T - I) diagonal p_ii - 1 inherits the rounding
+    // of p_ii itself: for p_00 = 1 - 1e-15 the represented
+    // escape rate is 9.99e-16, shifting pi by ~2e-4 even
+    // though the off-diagonal rates 1e-15 / 2e-15 are
+    // represented accurately (proof25). Equivalent to
+    // P^T - I whenever rows sum to exactly 1.
     let mut a: Vec<Vec<f64>> = (0..n)
         .map(|i| {
             (0..n)
-                .map(|j| p[j][i] - if i == j { 1.0 } else { 0.0 })
+                .map(|j| {
+                    if i == j {
+                        -(0..n).filter(|&k| k != i).map(|k| p[i][k]).sum::<f64>()
+                    } else {
+                        p[j][i]
+                    }
+                })
                 .collect()
         })
         .collect();
@@ -1531,8 +1562,11 @@ pub fn erlang_c(offered_load: f64, servers: u32) -> Option<f64> {
         return None;
     }
     let b = erlang_b(offered_load, servers)?;
-    let rho = offered_load / servers as f64;
-    some_fin(b / (1.0 - rho * (1.0 - b)))
+    // Denominator (1-rho) + rho*b with 1-rho formed as
+    // (c-a)/c: c-a is exact near saturation (Sterbenz),
+    // the rounded rho was not.
+    let c = servers as f64;
+    some_fin(b / ((c - offered_load) / c + (offered_load / c) * b))
 }
 
 /// M/M/1 steady state. Requires λ < μ.
@@ -1541,12 +1575,16 @@ pub fn mm1_queue(lambda: f64, mu: f64) -> Option<QueueMetrics> {
         return None;
     }
     let rho = lambda / mu;
-    let mean_system = rho / (1.0 - rho);
+    // delta = mu-lambda first: 1-rho from the rounded
+    // ratio cost 10% at lambda = 1e16, mu = 1e16+2
+    // (proof25).
+    let delta = mu - lambda;
+    let mean_system = lambda / delta;
     let m = QueueMetrics {
         utilization: rho,
         prob_wait: rho,
         prob_blocked: 0.0,
-        prob_empty: 1.0 - rho,
+        prob_empty: delta / mu,
         mean_in_system: mean_system,
         // rho^2/(1-rho) directly: mean_system - rho
         // cancelled to 0 for tiny rho.
@@ -1576,8 +1614,19 @@ pub fn mmc_queue(lambda: f64, mu: f64, servers: u32) -> Option<QueueMetrics> {
     // rates, zeroing the wait/queue of a stable queue.
     // mean_queue = a*C/(c-a); mean_wait = mean_queue/lambda
     // formed as (C/(c-a))/mu to avoid the same overflow.
-    let mean_queue = a * prob_wait / (c - a);
-    let mean_wait = (prob_wait / (c - a)) / mu;
+    // Gap c - lambda/mu in scaled arithmetic: the rounded
+    // a lost it near saturation, as in mm1 (proof25).
+    let gap = crate::numeric::ScaledFloat::from_f64(c)
+        .sub(
+            crate::numeric::ScaledFloat::from_f64(lambda)
+                .div(crate::numeric::ScaledFloat::from_f64(mu)),
+        )
+        .to_f64()?;
+    if gap <= 0.0 {
+        return None;
+    }
+    let mean_queue = a * prob_wait / gap;
+    let mean_wait = (prob_wait / gap) / mu;
     // P(empty): from the normalising sum, computed by
     // recurrence with periodic rescaling. The terms peak
     // near e^a, which overflows for a >~ 710 although
@@ -1597,7 +1646,7 @@ pub fn mmc_queue(lambda: f64, mu: f64, servers: u32) -> Option<QueueMetrics> {
         }
     }
     term *= a / c; // a^c / c!
-    sum += term / (1.0 - a / c);
+    sum += term * c / gap;
     let prob_empty = (-sum.ln() - log_scale).exp();
     let m = QueueMetrics {
         utilization: a / c,
@@ -2393,6 +2442,30 @@ fn sqrt_approx_error_cmp(d: u64, p1: i128, q1: i128, p2: i128, q2: i128) -> std:
     }
 }
 
+/// Exact floor square root of a non-negative `i128`:
+/// f64 seed, two Newton steps, then unit correction
+/// (comparisons by division so no square overflows).
+fn isqrt_i128(value: i128) -> i128 {
+    if value <= 0 {
+        return 0;
+    }
+    let mut x = ((value as f64).sqrt() as i128).max(1);
+    for _ in 0..2 {
+        let y = (x + value / x) / 2;
+        if y == x {
+            break;
+        }
+        x = y.max(1);
+    }
+    while x + 1 <= value / (x + 1) {
+        x += 1;
+    }
+    while x > value / x {
+        x -= 1;
+    }
+    x
+}
+
 /// All solutions of `x² − d·y² = n` with `0 ≤ y ≤ y_max` by
 /// direct exact search (bounded: `y_max ≤ 10⁷`). Useful for
 /// small generalised Pell equations; not a completeness proof
@@ -2409,9 +2482,11 @@ pub fn pell_generalized_search(d: u64, n: i128, y_max: u64) -> Option<Vec<(i128,
         if value < 0 {
             continue;
         }
-        let x = isqrt_u64(u64::try_from(value).ok()?);
-        if (x as i128) * (x as i128) == value {
-            out.push((x as i128, y as i128));
+        // i128 square root: converting to u64 aborted the
+        // search once d*y^2 passed u64::MAX (proof25).
+        let x = isqrt_i128(value);
+        if x.checked_mul(x) == Some(value) {
+            out.push((x, y as i128));
         }
         if out.len() > 100_000 {
             return None;
