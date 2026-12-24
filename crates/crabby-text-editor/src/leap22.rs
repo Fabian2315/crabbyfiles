@@ -1738,12 +1738,19 @@ pub fn fingerprint_message(message: &str) -> String {
         }
     }
     fn email_like(value: &str) -> bool {
-        // Angle-bracketed (`<alice@example.com>`) and
-        // sentence-final (`alice@example.com.`) forms too
-        // (proof22).
+        // `<>`/`{}`/quotes included: `<alice@example.com>`
+        // leaked because the angle brackets were not trimmed
+        // (proof15 review); sentence-final
+        // `alice@example.com.` too (proof22).
         let core = value
-            .trim_matches(|c| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>'))
-            .trim_end_matches('.');
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | '"' | '\''
+                )
+            })
+            .trim_end_matches('.')
+            .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '{' | '}' | ')' | ']'));
         match core.split_once('@') {
             Some((local, domain)) => {
                 // IP-literal (`alice@[127.0.0.1]`),
@@ -1884,6 +1891,18 @@ pub fn fingerprint_message(message: &str) -> String {
             while j < bytes.len() && bytes[j] == b' ' {
                 j += 1;
             }
+            // Union with main's redact-next logic: when the
+            // value is not in this token (`"password":` then
+            // the secret as the next token), emitting a
+            // placeholder here would clear downstream
+            // redaction and leak that next token. Leave the
+            // key token unchanged so the caller's
+            // empty-value branch arms redact_next.
+            if j >= bytes.len() || matches!(bytes[j], b',' | b'}' | b']') {
+                out.push_str(&token[i..j]);
+                i = j;
+                continue;
+            }
             out.push_str(&token[i..j]);
             if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                 let vq = bytes[j];
@@ -1895,6 +1914,11 @@ pub fn fingerprint_message(message: &str) -> String {
                         i = j + 1 + rel + 1;
                     }
                     None => {
+                        // Unterminated quoted value continues
+                        // into following tokens: keep the open
+                        // quote so the caller's redact_quote
+                        // swallows them instead of leaking.
+                        out.push(vq as char);
                         out.push_str("<redacted>");
                         i = bytes.len();
                     }
@@ -1910,6 +1934,53 @@ pub fn fingerprint_message(message: &str) -> String {
         }
         out
     }
+    // Quote opened by `value` and not closed within it
+    // (backslash-escaped quotes do not close): a quoted
+    // multi-word value continues into following tokens,
+    // whose words must not leak one by one.
+    fn open_quote(value: &str) -> Option<char> {
+        let mut chars = value.chars();
+        let quote = chars.next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let mut escaped = false;
+        for c in chars {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return None;
+            }
+        }
+        Some(quote)
+    }
+    fn closes_quote(token: &str, quote: char) -> bool {
+        let mut escaped = false;
+        for c in token.chars() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return true;
+            }
+        }
+        false
+    }
+    fn wrapper(c: char) -> bool {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+        )
+    }
+    fn key_shaped(key: &str) -> bool {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    }
     let mut out: Vec<String> = Vec::new();
     // Previous token was `key:` / `key=` with a sensitive
     // key (or an auth scheme): this token is the secret.
@@ -1919,28 +1990,35 @@ pub fn fingerprint_message(message: &str) -> String {
     // parameter tokens are credentials too, until a
     // non-parameter token ends the header value.
     let mut auth_params = false;
-    // Previous token was a bare sensitive key: a following
-    // `=`/`:` separator makes the token after it secret
-    // (`password = hunter2` leaked, proof16).
-    let mut pending_key = false;
-    // Inside a quoted secret/string whose closing quote is
-    // in a later whitespace token (proof23:
-    // `password="hunter tail"` redacted only the first
-    // token and leaked the rest of the quoted value).
-    // Tokens are swallowed until the closing quote.
-    let mut redact_quoted: Option<char> = None;
+    // Inside a quoted sensitive value: swallow tokens until
+    // the closing quote (one `<redacted>` already emitted).
+    let mut redact_quote: Option<char> = None;
+    // Inside a generic double-quoted string: same, for
+    // `<str>`. (Single quotes are not continued generically:
+    // apostrophes would swallow the rest of the line.)
+    let mut str_quote: Option<char> = None;
+    // Bare sensitive key (`password`) awaiting a separator:
+    // `password = x` / `password : x` leaked because the
+    // spaced separator broke the key=value token shape. A
+    // following non-separator token flushes the key as an
+    // ordinary word (`password expired` stays readable).
+    let mut pending_key: Option<String> = None;
     // Spaced auth-parameter assignment stage (proof23:
     // `Digest response = <secret>` ended parameter state
     // at the bare key): 1 = saw key, 2 = saw `=`, the
     // next token is the value.
     let mut auth_param_stage = 0u8;
-    fn unclosed_quote(value: &str) -> Option<char> {
-        let quote = value.chars().next()?;
-        if (quote == '"' || quote == '\'') && !value[quote.len_utf8()..].contains(quote) {
-            Some(quote)
-        } else {
-            None
-        }
+    // Scheme name as printed (lowercased core) for a token
+    // `auth_scheme` recognised.
+    fn scheme_name(value: &str) -> String {
+        value
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
+                )
+            })
+            .to_ascii_lowercase()
     }
     for raw_t in truncate_to(message, MAX_LOG_LINE_BYTES).split_whitespace() {
         // Fullwidth separators (`password＝…`, `password：…`)
@@ -1952,6 +2030,9 @@ pub fn fingerprint_message(message: &str) -> String {
         } else {
             raw_t
         };
+        // URL userinfo and query-string secrets (proof16:
+        // the key=value scan split on the scheme colon, so
+        // `https://alice:pw@host/?api_key=...` passed through).
         let owned;
         let t: &str = if raw_t.contains("://")
             || raw_t.starts_with("//")
@@ -1982,37 +2063,32 @@ pub fn fingerprint_message(message: &str) -> String {
                     None
                 }
             });
-        if let Some(quote) = redact_quoted {
-            if t.contains(quote) {
-                redact_quoted = None;
+        if let Some(quote) = redact_quote {
+            if closes_quote(t, quote) {
+                redact_quote = None;
             }
             continue;
         }
-        if pending_key {
-            pending_key = false;
-            if t == "=" || t == ":" {
-                out.push(t.to_string());
-                redact_next = true;
-                continue;
+        if let Some(quote) = str_quote {
+            if closes_quote(t, quote) {
+                str_quote = None;
             }
+            continue;
         }
         if redact_next {
+            if (t == "=" || t == ":") && auth_param_stage != 1 {
+                continue; // separator noise; secret still next
+            }
             // Auth-scheme parameters (`Digest username="…",
             // response="…"`, AWS `Credential=…, Signature=…`)
             // keep redacting while parameter-shaped.
             if auth_params {
-                let key_shaped = |key: &str| {
-                    !key.is_empty()
-                        && key
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                };
                 if auth_param_stage == 2 {
                     // Spaced/`key=`-then-value parameter
                     // value: redact it (quoted multiword
                     // values swallow until the close).
                     auth_param_stage = 0;
-                    redact_quoted = unclosed_quote(t);
+                    redact_quote = open_quote(t);
                     out.push("<redacted>".into());
                     continue;
                 }
@@ -2026,19 +2102,18 @@ pub fn fingerprint_message(message: &str) -> String {
                     // this token as its value rather than
                     // letting it through (err safe).
                     auth_param_stage = 0;
-                    redact_quoted = unclosed_quote(t);
+                    redact_quote = open_quote(t);
                     out.push("<redacted>".into());
                     continue;
                 }
                 if let Some((key, value)) = t.split_once('=') {
-                    let key_core =
-                        key.trim_matches(|c| matches!(c, ',' | ';' | '"' | '\'' | '(' | '['));
+                    let key_core = key.trim_matches(wrapper);
                     if key_shaped(key_core) {
                         if value.is_empty() {
                             out.push(format!("{}=", map_token(key_core)));
                             auth_param_stage = 2;
                         } else {
-                            redact_quoted = unclosed_quote(value);
+                            redact_quote = open_quote(value);
                             out.push(format!("{}=<redacted>", map_token(key_core)));
                         }
                         continue;
@@ -2063,61 +2138,54 @@ pub fn fingerprint_message(message: &str) -> String {
                 // word is not the secret; redact what
                 // follows it.
                 if let Some(params) = auth_scheme(t) {
-                    out.push(
-                        t.trim_matches(|c| {
-                            matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')')
-                        })
-                        .to_ascii_lowercase(),
-                    );
+                    out.push(scheme_name(t));
                     redact_next = true;
                     auth_params = params;
                 } else {
-                    redact_quoted = unclosed_quote(t);
                     out.push("<redacted>".into());
+                    redact_quote = open_quote(t);
                 }
                 continue;
             }
         }
-        if t.starts_with(['"', '\'']) {
-            // Quoted scheme (`"Bearer" <secret>`) and quoted
-            // sensitive key (`"password" = …`) still arm
-            // redaction for what follows (proof22).
-            let core = t.trim_matches(|c| {
-                matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')')
-            });
-            if let Some(params) = auth_scheme(core) {
-                out.push(core.to_ascii_lowercase());
+        if let Some(pending) = pending_key.take() {
+            if t == "=" || t == ":" {
+                out.push(format!("{pending}{t}"));
                 redact_next = true;
-                auth_params = params;
-            } else {
-                if sensitive_key(core) {
-                    pending_key = true;
-                }
-                // Unclosed double-quoted string: swallow
-                // the remaining tokens of the string
-                // instead of leaking its tail.
-                if t.starts_with('"') {
-                    redact_quoted = unclosed_quote(t);
-                }
-                out.push("<str>".into());
+                continue;
             }
-            continue;
+            if let Some(value) = t.strip_prefix(['=', ':']) {
+                let sep = &t[..1];
+                if value.is_empty() {
+                    out.push(format!("{pending}{sep}"));
+                    redact_next = true;
+                } else if let Some(params) = auth_scheme(value) {
+                    out.push(format!("{pending}{sep}{}", scheme_name(value)));
+                    redact_next = true;
+                    auth_params = params;
+                } else {
+                    out.push(format!("{pending}{sep}<redacted>"));
+                    redact_quote = open_quote(value);
+                }
+                continue;
+            }
+            out.push(pending); // not a separator: ordinary word
         }
-        // `key=value` / `key:value` / bare `key:` forms.
-        // The key charset is deliberately not restricted
-        // (proof22): `{password}=…`, `api%5Fkey=…` and
-        // zero-width-joined keys are recognised through
-        // `sensitive_key` normalisation, while
-        // non-sensitive keys fall through unchanged.
-        let sep = t.find(['=', ':']);
-        if let Some(sep) = sep {
+        // `key=value` / `key:value` / bare `key:` forms, with
+        // JSON-ish keys unwrapped: `{"password":"x"}` leaked
+        // because `{"password"` is not key-shaped. The key
+        // charset is deliberately not restricted for
+        // sensitive keys (proof22): `{password}=…`,
+        // `api%5Fkey=…` and zero-width-joined keys are
+        // recognised through `sensitive_key` normalisation,
+        // while non-sensitive keys fall through unchanged.
+        if let Some(sep) = t.find(['=', ':']) {
             let (key, rest) = t.split_at(sep);
             let value = &rest[1..];
-            let key_core =
-                key.trim_matches(|c| matches!(c, ',' | ';' | '(' | '[' | '{' | '"' | '\''));
+            let key_core = key.trim_matches(wrapper);
             if !key_core.is_empty() && sensitive_key(key_core) {
                 if value.is_empty() {
-                    out.push(format!("{}{}", map_token(key), &rest[..1]));
+                    out.push(format!("{}{}", map_token(key_core), &rest[..1]));
                     redact_next = true;
                 } else if let Some(params) = auth_scheme(value) {
                     // `Authorization=Bearer <secret>`: the
@@ -2127,17 +2195,15 @@ pub fn fingerprint_message(message: &str) -> String {
                     // state and leaked it.
                     out.push(format!(
                         "{}{}{}",
-                        map_token(key),
+                        map_token(key_core),
                         &rest[..1],
-                        value
-                            .trim_matches(|c| { matches!(c, ',' | ';' | '"' | '\'' | '<' | '>') })
-                            .to_ascii_lowercase()
+                        scheme_name(value)
                     ));
                     redact_next = true;
                     auth_params = params;
                 } else {
-                    redact_quoted = unclosed_quote(value);
-                    out.push(format!("{}{}<redacted>", map_token(key), &rest[..1]));
+                    out.push(format!("{}{}<redacted>", map_token(key_core), &rest[..1]));
+                    redact_quote = open_quote(value);
                     if let Some(params) = raw_arm {
                         redact_next = true;
                         auth_params = params;
@@ -2146,32 +2212,65 @@ pub fn fingerprint_message(message: &str) -> String {
                 continue;
             }
             if !key_core.is_empty() && email_like(value) {
-                out.push(format!("{}{}<email>", map_token(key), &rest[..1]));
+                out.push(format!("{}{}<email>", map_token(key_core), &rest[..1]));
                 continue;
             }
+        }
+        // Quoted scheme (`"Bearer" <secret>`) and quoted
+        // sensitive key (`"password" = …`) still arm
+        // redaction for what follows (proof22); other
+        // quoted tokens are generic strings.
+        if t.starts_with(['"', '\'']) {
+            let core = t.trim_matches(wrapper);
+            if let Some(params) = auth_scheme(core) {
+                out.push(scheme_name(core));
+                redact_next = true;
+                auth_params = params;
+            } else if sensitive_key(core) && open_quote(t).is_none() {
+                pending_key = Some("<str>".into());
+            } else {
+                out.push("<str>".into());
+                if t.starts_with('"') {
+                    str_quote = open_quote(t);
+                }
+            }
+            continue;
+        }
+        // Bare sensitive key: wait for a spaced separator.
+        // Bare auth schemes redact the next token directly.
+        // An unclosed quote (`"password is …`) is quoted
+        // prose, not a bare key: let `<str>` handling take
+        // it (handled above).
+        let bare = t.trim_matches(wrapper);
+        if let Some(params) = auth_scheme(bare) {
+            out.push(scheme_name(bare));
+            redact_next = true;
+            auth_params = params;
+            continue;
+        }
+        if !bare.is_empty()
+            && !bare.contains(['=', ':'])
+            && sensitive_key(bare)
+            && open_quote(t).is_none()
+        {
+            pending_key = Some(map_token(bare));
+            continue;
         }
         if email_like(t) {
             out.push("<email>".into());
             continue;
         }
         let mapped = map_token(t);
-        // Bare auth scheme arms redaction for the
-        // credential / parameters that follow.
-        if let Some(params) = auth_scheme(t) {
-            redact_next = true;
-            auth_params = params;
-        }
         if let Some(params) = raw_arm {
             redact_next = true;
             auth_params = params;
         }
-        let bare = t.trim_matches(|c| matches!(c, ',' | ';' | '(' | '[' | ')' | ']' | '{' | '}'));
-        if !bare.contains(['=', ':']) && sensitive_key(bare) {
-            pending_key = true;
-        }
         if !mapped.is_empty() {
             out.push(mapped);
         }
+    }
+    if let Some(pending) = pending_key {
+        out.push(pending);
     }
     truncate_to(&out.join(" "), 1024).into()
 }

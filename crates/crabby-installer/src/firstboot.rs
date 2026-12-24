@@ -365,8 +365,16 @@ const MAIL_DESKTOP: &str = "crabby-mail.desktop";
 fn managed_defaults(state: &FirstBootState) -> [(&'static str, &'static str, bool); 4] {
     [
         ("text/html", BROWSER_DESKTOP, state.browser_default),
-        ("x-scheme-handler/http", BROWSER_DESKTOP, state.browser_default),
-        ("x-scheme-handler/https", BROWSER_DESKTOP, state.browser_default),
+        (
+            "x-scheme-handler/http",
+            BROWSER_DESKTOP,
+            state.browser_default,
+        ),
+        (
+            "x-scheme-handler/https",
+            BROWSER_DESKTOP,
+            state.browser_default,
+        ),
         ("x-scheme-handler/mailto", MAIL_DESKTOP, state.mail_default),
     ]
 }
@@ -393,7 +401,7 @@ pub fn merge_mimeapps(existing: &str, state: &FirstBootState) -> String {
                 current = Some(sec);
             } else if current.as_deref() == Some("Default Applications") {
                 if let Some((key, value)) = lines[i].split_once('=') {
-                    if key.trim() == mime {
+                    if key.trim().eq_ignore_ascii_case(mime) {
                         if done {
                             lines.remove(i);
                             continue;
@@ -481,18 +489,35 @@ pub fn config_home_from_env() -> Result<PathBuf, String> {
     )
 }
 
+/// Clean absolute path: not root itself, no `//`, `.`/`..`
+/// components, trailing slash, or control/format characters.
+/// Anything else can redirect the settings write somewhere the
+/// user never chose (or nowhere it will be read back from).
+fn clean_abs_path(p: &Path) -> bool {
+    let Some(text) = p.to_str() else { return false };
+    text.len() > 1
+        && text.starts_with('/')
+        && !text.starts_with("//")
+        && !text.ends_with('/')
+        && text
+            .split('/')
+            .skip(1)
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+        && !text
+            .chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
+}
+
 fn config_home_from(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(xdg) = xdg {
-        if xdg.is_absolute() && !xdg.as_os_str().is_empty() {
+        if clean_abs_path(&xdg) {
             return Ok(xdg);
         }
-        // Empty/relative XDG_CONFIG_HOME is ignored (XDG spec,
-        // same as the hook), falling back to HOME below.
+        // Empty/relative/unclean XDG_CONFIG_HOME is ignored
+        // (XDG spec, same as the hook), falling back to HOME.
     }
     match home {
-        Some(home) if home.is_absolute() && !home.as_os_str().is_empty() => {
-            Ok(home.join(".config"))
-        }
+        Some(home) if clean_abs_path(&home) => Ok(home.join(".config")),
         _ => Err("neither XDG_CONFIG_HOME nor HOME is set; cannot locate settings".into()),
     }
 }
@@ -527,6 +552,15 @@ fn managed_entries(state: &FirstBootState) -> Vec<(&'static str, &'static str, S
 }
 
 fn section_of(line: &str) -> Option<String> {
+    section_of_kind(line, false)
+}
+
+/// `toml_quoted`: settings.toml table names may be quoted
+/// (`["appearance"]` is the same table as `[appearance]`, and
+/// appending the plain form beside it is invalid TOML);
+/// mimeapps.list group names are never quoted, so a quoted
+/// header there is not the group glib would read.
+fn section_of_kind(line: &str, toml_quoted: bool) -> Option<String> {
     // A BOM (Windows-edited file) or a trailing comment
     // (`[locale] # mine`, valid TOML / desktop-file style)
     // must not hide the header: missing it would append a
@@ -541,7 +575,21 @@ fn section_of(line: &str) -> Option<String> {
         return None;
     }
     let name = t[1..close].trim();
-    if name.is_empty() || name.contains('[') {
+    let name = if toml_quoted
+        && name.len() >= 2
+        && ((name.starts_with('"') && name.ends_with('"'))
+            || (name.starts_with('\'') && name.ends_with('\'')))
+    {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    };
+    if name.is_empty()
+        || name.contains('[')
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\'')
+    {
         return None;
     }
     Some(name.to_string())
@@ -566,6 +614,43 @@ fn key_of(line: &str) -> Option<String> {
     }
 }
 
+/// Lines inside (or opening) a TOML multiline string: a
+/// `[section]` or `key =` line there is string content, never
+/// structure, and must survive the merge verbatim.
+fn protected_lines(lines: &[String]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut delim: Option<&str> = None;
+    for line in lines {
+        match delim {
+            Some(d) => {
+                out.push(true);
+                if line.contains(d) {
+                    delim = None;
+                }
+            }
+            None => {
+                let open = ["\"\"\"", "'''"]
+                    .iter()
+                    .filter_map(|d| line.find(d).map(|i| (i, *d)))
+                    .min();
+                match open {
+                    Some((i, d)) if !line[i + 3..].contains(d) => {
+                        delim = Some(d);
+                        out.push(true);
+                    }
+                    _ => out.push(false),
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_array_header(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("[[") && t.contains("]]")
+}
+
 /// Merge the wizard choices into existing `settings.toml` text:
 /// managed keys are replaced in place (first occurrence; later
 /// duplicates of a managed key are dropped, since duplicate
@@ -586,17 +671,25 @@ pub fn merge_settings_toml(existing: &str, state: &FirstBootState) -> String {
     for (section, key, value) in managed_entries(state) {
         let rendered = format!("{key} = {value}");
         // Replace first occurrence in the section, drop dupes.
+        let mut protected = protected_lines(&lines);
         let mut current: Option<String> = None;
         let mut replaced = false;
         let mut i = 0;
         while i < lines.len() {
-            if let Some(sec) = section_of(&lines[i]) {
+            if protected[i] {
+                // Multiline-string content is not structure.
+            } else if is_array_header(&lines[i]) {
+                // [[section]] is a different table: its keys are
+                // not the managed [section] keys.
+                current = Some("\u{0}array".into());
+            } else if let Some(sec) = section_of_kind(&lines[i], true) {
                 current = Some(sec);
             } else if current.as_deref() == Some(section)
                 && key_of(&lines[i]).as_deref() == Some(key)
             {
                 if replaced {
                     lines.remove(i);
+                    protected.remove(i);
                     continue;
                 }
                 lines[i] = rendered.clone();
@@ -609,13 +702,18 @@ pub fn merge_settings_toml(existing: &str, state: &FirstBootState) -> String {
         }
         // Insert at the end of the section (before trailing
         // blank separator lines), or append the section.
-        let header = lines
-            .iter()
-            .position(|l| section_of(l).as_deref() == Some(section));
+        let protected = protected_lines(&lines);
+        let header = lines.iter().enumerate().position(|(i, l)| {
+            !protected[i] && section_of_kind(l, true).as_deref() == Some(section)
+        });
         match header {
             Some(h) => {
                 let mut end = h + 1;
-                while end < lines.len() && section_of(&lines[end]).is_none() {
+                while end < lines.len()
+                    && (protected[end]
+                        || (!is_array_header(&lines[end])
+                            && section_of_kind(&lines[end], true).is_none()))
+                {
                     end += 1;
                 }
                 let mut insert_at = end;
@@ -668,7 +766,18 @@ fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Unique temp per attempt: a pre-existing file at a
+    // predictable temp name is not ours to delete on failure
+    // (the old cleanup removed it) nor a reason to fail.
+    let mut attempt = 0u32;
+    let tmp = loop {
+        let cand = dir.join(format!(".{name}.tmp-{}-{attempt}", std::process::id()));
+        match std::fs::symlink_metadata(&cand) {
+            Err(_) => break cand,
+            Ok(_) if attempt < 100 => attempt += 1,
+            Ok(_) => return Err(format!("no free temp name beside {}", path.display())),
+        }
+    };
     let write = |tmp: &Path| -> Result<(), String> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -786,9 +895,9 @@ impl FirstBootState {
     /// wizard does not silently discard the choices. Re-applying
     /// is idempotent (the merge replaces the same keys).
     pub fn apply(&self, config_home: &Path) -> Result<FirstBootApplyReport, String> {
-        if !config_home.is_absolute() {
+        if !clean_abs_path(config_home) {
             return Err(format!(
-                "config home {} is not absolute; refusing to guess",
+                "config home {} is not a clean absolute path; refusing to guess",
                 config_home.display()
             ));
         }
@@ -825,9 +934,7 @@ impl FirstBootState {
             Some(text) => Some(merge_mimeapps(text, self)),
             // No file: create one only to record a wanted
             // default. Both off needs no file at all.
-            None if self.browser_default || self.mail_default => {
-                Some(merge_mimeapps("", self))
-            }
+            None if self.browser_default || self.mail_default => Some(merge_mimeapps("", self)),
             None => None,
         };
         // Preserve an existing file's permissions (masked to
@@ -836,13 +943,12 @@ impl FirstBootState {
         write_atomic(&settings_path, &text, existing_mode(&settings_path))?;
         let mimeapps_written = match &mimeapps_text {
             Some(text) => {
-                write_atomic(&mimeapps_path, text, existing_mode(&mimeapps_path))
-                    .map_err(|e| {
-                        format!(
-                            "settings written to {}, but mimeapps.list failed: {e}",
-                            settings_path.display()
-                        )
-                    })?;
+                write_atomic(&mimeapps_path, text, existing_mode(&mimeapps_path)).map_err(|e| {
+                    format!(
+                        "settings written to {}, but mimeapps.list failed: {e}",
+                        settings_path.display()
+                    )
+                })?;
                 Some(mimeapps_path)
             }
             None => None,
@@ -1127,6 +1233,35 @@ mod tests {
     }
 
     #[test]
+    fn proof78_config_home_and_merge_cannot_be_redirected_or_corrupted() {
+        // Unclean absolute bases are not a config home: root,
+        // dot-dot, doubled separators, format chars. Invalid XDG
+        // falls back to a clean HOME; invalid HOME refuses.
+        for bad in ["/", "/tmp/../etc", "//etc", "/home//u", "/home/u\u{202e}"] {
+            assert_eq!(
+                config_home_from(Some(PathBuf::from(bad)), Some(PathBuf::from("/home/u"))),
+                Ok(PathBuf::from("/home/u/.config")),
+                "XDG {bad:?}"
+            );
+            assert!(
+                config_home_from(None, Some(PathBuf::from(bad))).is_err(),
+                "HOME {bad:?}"
+            );
+        }
+        // Array-of-tables and multiline strings are not the
+        // managed [appearance] table: their theme lines survive.
+        let existing = "[appearance]\ntheme = \"dark\"\n\n[[appearance]]\ntheme = \"array\"\n\n[notes]\nbody = \"\"\"\n[appearance]\ntheme = \"inside-string\"\n\"\"\"\n";
+        let merged = merge_settings_toml(existing, &FirstBootState::default());
+        assert!(merged.contains("theme = \"array\""), "{merged}");
+        assert!(merged.contains("theme = \"inside-string\""), "{merged}");
+        assert_eq!(
+            merged.lines().filter(|l| *l == "[appearance]").count(),
+            2,
+            "{merged}"
+        );
+    }
+
+    #[test]
     fn mimeapps_merge_sets_removes_and_preserves() {
         let both_on = FirstBootState::default();
         let text = merge_mimeapps(
@@ -1135,12 +1270,27 @@ mod tests {
         );
         // Wanted handler first, fallbacks kept once, other keys
         // and sections verbatim.
-        assert!(text.contains("text/html=crabby-browser.desktop;firefox.desktop;"), "{text}");
+        assert!(
+            text.contains("text/html=crabby-browser.desktop;firefox.desktop;"),
+            "{text}"
+        );
         assert_eq!(text.matches("x-scheme-handler/http=").count(), 1, "{text}");
-        assert!(text.contains("x-scheme-handler/https=crabby-browser.desktop;"), "{text}");
-        assert!(text.contains("x-scheme-handler/mailto=crabby-mail.desktop;"), "{text}");
-        assert!(text.contains("inode/directory=crabbyfiles.desktop"), "{text}");
-        assert!(text.contains("[Added Associations]\ntext/html=firefox.desktop;"), "{text}");
+        assert!(
+            text.contains("x-scheme-handler/https=crabby-browser.desktop;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("x-scheme-handler/mailto=crabby-mail.desktop;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("inode/directory=crabbyfiles.desktop"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[Added Associations]\ntext/html=firefox.desktop;"),
+            "{text}"
+        );
         // Idempotent.
         assert_eq!(merge_mimeapps(&text, &both_on), text);
         // Both off: Crabby handlers removed, others keep order,
@@ -1177,8 +1327,14 @@ mod tests {
         // Default (both on): created with the shipped handlers.
         let report = FirstBootState::default().apply(&config).unwrap();
         let mime = std::fs::read_to_string(report.mimeapps_path.unwrap()).unwrap();
-        assert!(mime.contains("x-scheme-handler/https=crabby-browser.desktop;"), "{mime}");
-        assert!(mime.contains("x-scheme-handler/mailto=crabby-mail.desktop;"), "{mime}");
+        assert!(
+            mime.contains("x-scheme-handler/https=crabby-browser.desktop;"),
+            "{mime}"
+        );
+        assert!(
+            mime.contains("x-scheme-handler/mailto=crabby-mail.desktop;"),
+            "{mime}"
+        );
         let _ = std::fs::remove_dir_all(&config);
         #[cfg(unix)]
         {
@@ -1215,6 +1371,41 @@ mod tests {
 
     #[test]
     fn cycle_locale_hostile_index_does_not_overflow() {
+        // Quoted TOML table names are the same table: appending
+        // a plain [appearance] beside ["appearance"] is invalid.
+        let text = merge_settings_toml(
+            "[\"appearance\"]\ntheme = \"dark\"\n",
+            &FirstBootState::default(),
+        );
+        assert_eq!(text.matches("appearance").count(), 1, "{text}");
+        assert!(text.contains("theme = \"light\""), "{text}");
+        // MIME types are case-insensitive: a Text/HTML row is
+        // the managed key, not a second logical default.
+        let off = FirstBootState {
+            browser_default: false,
+            mail_default: false,
+            ..Default::default()
+        };
+        let text = merge_mimeapps(
+            "[Default Applications]\nText/HTML=crabby-browser.desktop;firefox.desktop;\n",
+            &off,
+        );
+        assert!(!text.contains("crabby-browser.desktop"), "{text}");
+        assert!(text.contains("text/html=firefox.desktop;"), "{text}");
+        #[cfg(unix)]
+        {
+            // A pre-existing file at the predictable temp name is
+            // not ours: apply must neither delete it nor fail.
+            let config = temp_config("planted-tmp");
+            std::fs::create_dir_all(config.join("crabby")).unwrap();
+            let planted = config
+                .join("crabby")
+                .join(format!(".settings.toml.tmp-{}-0", std::process::id()));
+            std::fs::write(&planted, "precious").unwrap();
+            FirstBootState::default().apply(&config).unwrap();
+            assert_eq!(std::fs::read_to_string(&planted).unwrap(), "precious");
+            let _ = std::fs::remove_dir_all(&config);
+        }
         let mut s = FirstBootState::default();
         s.language = usize::MAX;
         s.keyboard = usize::MAX;

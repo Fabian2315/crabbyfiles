@@ -120,44 +120,81 @@ fn slug(s: &str) -> String {
 pub fn parse_system_profiler(text: &str) -> Vec<Device> {
     struct Entry {
         indent: usize,
+        section: usize,
         name: String,
         category: Category,
         props: Vec<(String, String)>,
     }
+    // Canonical text only (proof131): exact ASCII-space indentation,
+    // no padding/format/control repair into a Working device.
+    fn clean(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= 512
+            && !s.starts_with(' ')
+            && !s.ends_with(' ')
+            && !s.contains("  ")
+            && s.chars().all(|c| !c.is_whitespace() || c == ' ')
+            && crate::sanitize_untrusted(s, 513) == s
+    }
     let mut entries: Vec<Entry> = Vec::new();
-    let mut category = Category::Other;
-    let mut section = String::new();
-    for raw in text.lines() {
-        if raw.trim().is_empty() {
+    let mut category: Option<Category> = None;
+    let mut section_id = 0usize;
+    for raw in text.lines().take(65_536) {
+        if raw.is_empty() {
             continue;
         }
-        let indent = raw.len() - raw.trim_start().len();
-        let line = raw.trim();
-        if indent == 0 {
-            // Data-type header, e.g. "Hardware:" / "USB:" / "Graphics/Displays:"
-            section = line.trim_end_matches(':').to_string();
-            category = profiler_category(&section);
+        if raw.len() > 4096 || raw.contains('\r') {
+            if !raw.starts_with("    ") {
+                category = None;
+            }
+            continue;
+        }
+        let indent = raw.bytes().take_while(|b| *b == b' ').count();
+        let line = &raw[indent..];
+        if indent < 4 {
+            // Data-type header at column 0, e.g. "Hardware:" / "USB:".
+            // Anything else at shallow indent invalidates the section
+            // until the next canonical header.
+            category = if indent == 0 {
+                line.strip_suffix(':')
+                    .filter(|name| clean(name) && !name.contains(':'))
+                    .map(profiler_category)
+            } else {
+                None
+            };
+            section_id += 1;
+            continue;
+        }
+        let Some(cat) = category else { continue };
+        if indent % 2 != 0 || line.starts_with(|c: char| c.is_whitespace()) {
             continue;
         }
         if let Some(name) = line.strip_suffix(':') {
-            // Entry header. A property with an empty value looks the
-            // same; system_profiler rarely emits those, and treating
-            // one as a device is harmless noise vs missing real ones.
-            entries.push(Entry {
-                indent,
-                name: name.trim().to_string(),
-                category,
-                props: Vec::new(),
-            });
-            let _ = &section;
+            if clean(name) && !name.contains(':') && !slug(name).is_empty() && entries.len() < 4096
+            {
+                entries.push(Entry {
+                    indent,
+                    section: section_id,
+                    name: name.to_string(),
+                    category: cat,
+                    props: Vec::new(),
+                });
+            }
             continue;
         }
-        if let Some((key, value)) = line.split_once(':') {
-            // Attach to the nearest preceding entry with smaller indent.
-            if let Some(entry) = entries.iter_mut().rev().find(|e| e.indent < indent) {
-                entry
-                    .props
-                    .push((key.trim().to_string(), value.trim().to_string()));
+        if let Some((key, value)) = line.split_once(": ") {
+            if clean(key) && !key.contains(':') && clean(value) {
+                // Attach to the nearest preceding entry exactly one
+                // level up; deeper/shallower rows are another writer.
+                if let Some(entry) = entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.indent + 2 == indent && e.section == section_id)
+                {
+                    if entry.props.len() < 256 {
+                        entry.props.push((key.to_string(), value.to_string()));
+                    }
+                }
             }
         }
     }
@@ -173,22 +210,29 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         if generic && entry.props.is_empty() {
             continue;
         }
+        // Duplicate keys poison the key: neither copy is identity.
         let get = |k: &str| {
-            entry
-                .props
-                .iter()
-                .find(|(key, _)| key == k)
-                .map(|(_, v)| v.clone())
+            let mut hits = entry.props.iter().filter(|(key, _)| key == k);
+            match (hits.next(), hits.next()) {
+                (Some((_, v)), None) => Some(v.clone()),
+                _ => None,
+            }
         };
+        let present = |k: &str| entry.props.iter().any(|(key, _)| key == k);
         let mut name = entry.name.clone();
         let mut cat = entry.category;
         if name == "Hardware Overview" {
-            if let Some(model) = get("Model Name") {
+            if let Some(model) = get("Model Name").filter(|m| !slug(m).is_empty()) {
                 name = model;
             }
             // Derive the processor as its own device, like the
             // Processors category on Windows/Linux.
-            if let Some(chip) = get("Chip").or_else(|| get("Processor Name")) {
+            let chip = if present("Chip") {
+                get("Chip")
+            } else {
+                get("Processor Name")
+            };
+            if let Some(chip) = chip.filter(|c| !slug(c).is_empty()) {
                 let mut props = vec![("Chip".to_string(), chip.clone())];
                 if let Some(cores) = get("Total Number of Cores") {
                     props.push(("Total Number of Cores".into(), cores));
@@ -215,8 +259,16 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 cat = Category::Display;
             }
         }
-        let manufacturer = get("Manufacturer").or_else(|| get("Vendor"));
-        let driver = get("Host Controller Driver").or_else(|| get("Driver"));
+        let manufacturer = if present("Manufacturer") {
+            get("Manufacturer")
+        } else {
+            get("Vendor")
+        };
+        let driver = if present("Host Controller Driver") {
+            get("Host Controller Driver")
+        } else {
+            get("Driver")
+        };
         devices.push(Device {
             id: format!(
                 "mac:{}:{}",
@@ -785,5 +837,95 @@ NVMe Express:
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), devices.len());
+    }
+}
+
+#[cfg(test)]
+mod proof131_tests {
+    use super::*;
+
+    #[test]
+    fn proof131_profiler_structure_canonical() {
+        // No valid section: an entry alone mints no Working device.
+        assert!(
+            parse_system_profiler("    USB Keyboard:\n\n      Product ID: 0x024f\n").is_empty()
+        );
+        for bad_section in [
+            "USB",
+            "USB::",
+            "USB :",
+            "USB: ",
+            "\u{feff}USB:",
+            "US\u{200b}B:",
+            " USB:",
+        ] {
+            let text = format!("{bad_section}\n\n    USB Keyboard:\n\n      Product ID: 0x024f\n");
+            assert!(parse_system_profiler(&text).is_empty(), "{bad_section:?}");
+        }
+        for bad_entry in [
+            "\tUSB Keyboard:",
+            "\u{00a0}USB Keyboard:",
+            "  USB Keyboard:",
+            "   USB Keyboard:",
+            "     USB Keyboard:",
+            "    USB Keyboard :",
+            "    USB Keyboard::",
+            "    USB Keyboard: ",
+            "    :",
+            "    USB\u{202e}Keyboard:",
+            "    !!!:",
+        ] {
+            let text = format!("USB:\n\n{bad_entry}\n\n      Product ID: 0x024f\n");
+            assert!(parse_system_profiler(&text).is_empty(), "{bad_entry:?}");
+        }
+        // Pins: CRLF line endings and the ordinary fixture shape.
+        let ok = parse_system_profiler(
+            "USB:\r\n\r\n    USB Keyboard:\r\n\r\n      Product ID: 0x024f\r\n",
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].name, "USB Keyboard");
+        // Doubled CR is not a line ending system_profiler emits.
+        assert!(parse_system_profiler("USB:\r\r\n\n    USB Keyboard:\n").is_empty());
+    }
+
+    #[test]
+    fn proof131_profiler_property_identity() {
+        // Padded / unspaced / format-bearing properties are not
+        // repaired into identity: no derived CPU, no manufacturer.
+        for bad_prop in [
+            "      Chip : Apple M2",
+            "      Chip:Apple M2",
+            "      Chip:\tApple M2",
+            "      Chip:  Apple M2",
+            "      Chip: Apple M2 ",
+            "      Chip: Apple\u{200b} M2",
+            "      Chip: \u{200b}",
+            "      Chip: !!!",
+        ] {
+            let text = format!(
+                "Hardware:\n\n    Hardware Overview:\n\n      Model Name: MacBook Air\n{bad_prop}\n"
+            );
+            let devices = parse_system_profiler(&text);
+            assert!(
+                devices.iter().all(|d| d.category != Category::Processors),
+                "{bad_prop:?}: {devices:?}"
+            );
+        }
+        // Duplicate property keys poison the key, identical or not.
+        let dup = parse_system_profiler(
+            "Hardware:\n\n    Hardware Overview:\n\n      Model Name: MacBook Air\n      Chip: Apple M2\n      Chip: Apple M2\n",
+        );
+        assert!(
+            dup.iter().all(|d| d.category != Category::Processors),
+            "{dup:?}"
+        );
+        // Format-spoofed model/manufacturer/type do not take effect.
+        let spoof = parse_system_profiler(
+            "Hardware:\n\n    Hardware Overview:\n\n      Model Name: Mac\u{202e}Book\n      Manufacturer: Apple\u{200b} Inc.\n      Type: Display\u{200b}\n",
+        );
+        assert_eq!(spoof.len(), 1);
+        assert_eq!(spoof[0].name, "Hardware Overview");
+        assert_eq!(spoof[0].manufacturer, None);
+        assert_eq!(spoof[0].category, Category::System);
     }
 }
