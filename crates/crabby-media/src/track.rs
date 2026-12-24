@@ -1323,7 +1323,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// contradicting a floating-point sample),
 /// TransferRange states
 /// three SHORT black/white pairs (black below
-/// white), SampleFormat states an
+/// white), ClipPath a BYTE clipping path,
+/// X/YClipPathUnits one positive LONG each,
+/// Indexed one SHORT (1 stating pixels indexing
+/// the ColorMap although the photometric is not
+/// palette, so a ColorMap beside a non-palette
+/// photometric states through it), OPIProxy one
+/// SHORT stating 0 or 1, SampleFormat states an
 /// assigned format per sample (a floating-point
 /// sample stating 16 or 32 bits, a complex-integer
 /// sample an even depth, a complex-floating-point
@@ -1457,6 +1463,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut cell_width, mut cell_length) = (false, false);
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
         let mut ink_names_count: Option<u64> = None;
+        let mut indexed_value: Option<u16> = None;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1618,6 +1625,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0154
                     | 0x0155
                     | 0x0156
+                    | 0x0157
+                    | 0x0158
+                    | 0x0159
+                    | 0x015A
+                    | 0x015F
                     | 0x0200
                     | 0x0201
                     | 0x0202
@@ -2192,6 +2204,28 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = shorts(value);
                     ty == 3 && n == 6 && v.chunks_exact(2).all(|pair| pair[0] < pair[1])
                 }
+                // ClipPath: the BYTE clipping path; its
+                // path internals stay unpinned.
+                // X/YClipPathUnits: one positive LONG
+                // each, the units spanning the image
+                // width/height in ClipPath coordinates
+                // (Y defaults to X, so neither requires
+                // the other).
+                0x0157 => ty == 1,
+                0x0158 | 0x0159 => ty == 4 && n == 1 && longs(value)[0] > 0,
+                // Indexed: one SHORT stating 1 when the
+                // pixels index the ColorMap although
+                // the photometric is not palette, else
+                // 0; agreement with a stated ColorMap
+                // and photometric is checked below.
+                // OPIProxy: one SHORT stating 1 when a
+                // higher-resolution image exists, else
+                // 0.
+                0x015A => {
+                    indexed_value = (ty == 3 && n == 1).then(|| short1(value));
+                    ty == 3 && n == 1 && short1(value) <= 1
+                }
+                0x015F => ty == 3 && n == 1 && short1(value) <= 1,
                 // JPEGProc: the JPEG process, 1 baseline
                 // sequential or 14 lossless sequential.
                 0x0200 => ty == 3 && n == 1 && matches!(short1(value), 1 | 14),
@@ -2819,14 +2853,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
         {
             return false;
         }
+        // Indexed 1 states pixels indexing the
+        // ColorMap although the photometric is not
+        // palette, so it states a ColorMap and no
+        // palette photometric.
+        if indexed_value == Some(1) && (cmap_count.is_none() || photometric == Some(3)) {
+            return false;
+        }
         // Photometric-gated tags state their image
         // kind when it is stated: ColorMap a palette
-        // image (3), the YCbCr tags a YCbCr image
-        // (6), ReferenceBlackWhite an RGB (2) or
-        // YCbCr (6) image, and the gray-response
+        // image (3), or an indexed image stating
+        // through Indexed 1, the YCbCr tags a YCbCr
+        // image (6), ReferenceBlackWhite an RGB (2)
+        // or YCbCr (6) image, and the gray-response
         // tags a grayscale image (0 or 1).
         if let Some(photo) = photometric {
-            if (cmap_count.is_some() && photo != 3)
+            if (cmap_count.is_some() && photo != 3 && indexed_value != Some(1))
                 || (ycbcr_tag && photo != 6)
                 || (refbw_tag && !matches!(photo, 2 | 6))
                 || (gray_tag && !matches!(photo, 0 | 1))
@@ -5717,7 +5759,9 @@ fn icc_tag_element_exact(
 /// class (link/abst their one A2B0, nmcl no LUT)
 /// and the profile sequence tag states a device
 /// link only, its entry count agreeing with a
-/// stated profile sequence identifier's,
+/// stated profile sequence identifier's, the two
+/// named-colour list forms stating the one list
+/// when both state,
 /// the `view` illuminant Y is positive and `lumi`
 /// and `view` agree on that
 /// absolute illuminant Y when both are stated, the
@@ -6103,6 +6147,28 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         tags.iter().find(|(s, ..)| s == b"psid"),
     ) {
         if u32_at(pseq_at + 8) != u32_at(psid_at + 8) {
+            return None;
+        }
+    }
+    // The v4 ncl2 and v2 ncol tags are the two
+    // forms of the one named-colour list, so when
+    // both state, the vendor flag, count, prefix/
+    // suffix fields, names in order, and PCS
+    // coordinates agree; the device coordinates
+    // are ncl2's alone. Either alone states as
+    // before.
+    if let (Some((_, ncl2_at, _)), Some((_, ncol_at, _))) = (
+        tags.iter().find(|(s, ..)| s == b"ncl2"),
+        tags.iter().find(|(s, ..)| s == b"ncol"),
+    ) {
+        let count = u32_at(ncl2_at + 12) as usize;
+        if profile[ncl2_at + 8..ncl2_at + 80] != profile[ncol_at + 8..ncol_at + 80]
+            || (0..count).any(|i| {
+                let a = ncl2_at + 80 + i * (38 + 2 * channels as usize);
+                let b = ncol_at + 80 + i * 38;
+                profile[a..a + 38] != profile[b..b + 38]
+            })
+        {
             return None;
         }
     }
