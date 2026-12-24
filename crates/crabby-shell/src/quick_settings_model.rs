@@ -575,12 +575,13 @@ impl TileLayout {
     }
 
     pub fn load_from(path: &Path) -> TileLayout {
-        // Bounded read: the file is tiny by construction.
-        match std::fs::read(path) {
-            Ok(bytes) if bytes.len() <= 4096 => {
-                TileLayout::from_text(&String::from_utf8_lossy(&bytes))
-            }
-            _ => TileLayout::default(),
+        // Bounded read enforced while reading (the file is
+        // tiny by construction), not after slurping it whole.
+        let text = crate::core::read_text_bounded(path, 4096);
+        if text.is_empty() {
+            TileLayout::default()
+        } else {
+            TileLayout::from_text(&text)
         }
     }
 }

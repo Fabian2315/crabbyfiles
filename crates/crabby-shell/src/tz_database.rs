@@ -6,7 +6,7 @@
 //! input size and every count field are capped, all arithmetic is
 //! checked or saturating, and malformed input (bad magic, truncated
 //! blocks, absurd counts, out-of-range type or abbreviation indices,
-//! non-increasing transitions, invalid UTF-8 abbreviations) is a
+//! non-increasing transitions, empty/control/spoof abbreviations) is a
 //! named `Err`, never a panic. [`TzDatabase::load`] reads only a
 //! regular file — symlink, FIFO, device, and directory are refused,
 //! mirroring the bounded reads in
@@ -479,6 +479,28 @@ impl Block {
             let abbrev = std::str::from_utf8(&tail[..nul])
                 .map_err(|_| "tzfile abbreviation is not valid UTF-8".to_string())?
                 .to_string();
+            // Abbreviations are rendered next to clock times: an
+            // empty one, or one carrying control/bidi/format
+            // spoof characters, is malformed, never displayed.
+            if abbrev.is_empty()
+                || abbrev.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(
+                            c,
+                            '\u{200b}'..='\u{200f}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2060}'..='\u{206f}'
+                                | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{061c}'
+                                | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                        )
+                })
+            {
+                return Err(
+                    "tzfile abbreviation is empty or carries control/spoof characters".to_string(),
+                );
+            }
             types.push(TtInfo {
                 offset,
                 is_dst,
@@ -1421,5 +1443,37 @@ mod tests {
         std::fs::write(&junk, b"not a tzfile at all, honestly").unwrap();
         assert!(TzDatabase::load(&junk).unwrap_err().contains("junk"));
         cleanup(&dir);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    fn v1_with_pool(pool: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 44];
+        b[0..4].copy_from_slice(b"TZif");
+        // typecnt = 1 at offset 36, charcnt at offset 40; all else zero.
+        b[39] = 1;
+        b[40..44].copy_from_slice(&(pool.len() as u32).to_be_bytes());
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // offset 0, not DST, abbrev index 0
+        b.extend_from_slice(pool);
+        b
+    }
+
+    #[test]
+    fn proof13_tzif_abbreviation_cannot_be_empty_or_carry_spoof_chars() {
+        assert!(
+            TzDatabase::parse(&v1_with_pool(b"\0")).is_err(),
+            "empty abbreviation accepted"
+        );
+        let spoof = "E\u{202e}ST\0".as_bytes();
+        assert!(
+            TzDatabase::parse(&v1_with_pool(spoof)).is_err(),
+            "bidi abbreviation accepted"
+        );
+        assert!(
+            TzDatabase::parse(&v1_with_pool(b"E\x01ST\0")).is_err(),
+            "control abbreviation accepted"
+        );
     }
 }

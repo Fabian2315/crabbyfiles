@@ -171,8 +171,25 @@ fn hint_str<'a>(hints: &'a [(String, Value)], key: &str) -> Option<&'a str> {
     hint(hints, key).and_then(as_str)
 }
 
+/// Bidi/format characters that can spoof displayed notification
+/// text (mirrors the spoof set in `core.rs`).
+fn spoof_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{061c}'
+            | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 /// Strip the small HTML subset the spec allows in body/summary and
-/// decode entities. Unknown tags are dropped, text kept.
+/// decode entities. Unknown tags are dropped, text kept. Control
+/// and bidi/format spoof characters never survive — neither raw
+/// nor smuggled in as a numeric entity (`&#x202E;`, `&#0;`) —
+/// except a raw tab/newline, which is ordinary body formatting.
 pub fn strip_markup(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -224,7 +241,9 @@ pub fn strip_markup(s: &str) -> String {
                             .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
                         {
                             if let Some(ch) = char::from_u32(n) {
-                                out.push(ch);
+                                if !ch.is_control() && !spoof_char(ch) {
+                                    out.push(ch);
+                                }
                                 continue;
                             }
                         }
@@ -234,7 +253,11 @@ pub fn strip_markup(s: &str) -> String {
                     }
                 }
             }
-            c => out.push(c),
+            c => {
+                if (!c.is_control() || matches!(c, '\t' | '\n')) && !spoof_char(c) {
+                    out.push(c);
+                }
+            }
         }
     }
     out
@@ -529,6 +552,12 @@ impl NotificationService {
         let Some(n) = self.center.get(u64::from(id)).cloned() else {
             return (out, events);
         };
+        // Only actions the notification declared may be
+        // invoked (proof22): a forged key must not emit
+        // ActionInvoked to the sender or close it.
+        if !n.actions.iter().any(|a| a.id == action) {
+            return (out, events);
+        }
         if let Some(m) = self.signal(
             "ActionInvoked",
             &[Value::UInt32(id), Value::String(action.into())],
@@ -1030,4 +1059,60 @@ mod integration_tests {
 #[cfg(all(test, unix))]
 pub fn integration_bus_for_tests() -> Option<(std::process::Child, String)> {
     integration_tests::spawn_bus()
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_strip_markup_numeric_entities_cannot_inject_bidi_or_controls() {
+        let out = strip_markup("pay &#x202E;evil&#0;&#x200B;now");
+        assert!(
+            !out.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}')),
+            "entity-decoded spoof/control chars survived: {out:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    use platform::dbus::Value as V;
+    #[test]
+    fn proof22_undeclared_notification_action_refused() {
+        let mut svc = NotificationService::default();
+        let mut m = Message::method_call(
+            42,
+            Some(NOTIFICATIONS_NAME),
+            NOTIFICATIONS_PATH,
+            Some(NOTIFICATIONS_NAME),
+            "Notify",
+            &[
+                V::String("Files".into()),
+                V::UInt32(0),
+                V::String("crabbyfiles".into()),
+                V::String("Hi".into()),
+                V::String("body".into()),
+                V::array(
+                    "s",
+                    vec![V::String("default".into()), V::String("Open".into())],
+                ),
+                V::dict("s", "v", vec![]),
+                V::Int32(0),
+            ],
+        )
+        .unwrap();
+        m.fields.sender = Some(":1.99".into());
+        let _ = svc.handle(&m, 0);
+        let id = svc.center.items()[0].id as u32;
+        let (msgs, events) = svc.invoke_action(id, "delete-everything");
+        assert!(
+            msgs.is_empty() && events.is_empty(),
+            "forged action emitted"
+        );
+        assert!(
+            svc.center.get(u64::from(id)).is_some(),
+            "notification closed by forged action"
+        );
+    }
 }

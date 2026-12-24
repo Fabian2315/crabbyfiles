@@ -167,6 +167,9 @@ pub struct CalDavMeta {
     /// Leap-22 serialized `GraphWriteQueue` (pending GUI
     /// create/update/delete writes awaiting replay).
     pub graph_pending_writes: String,
+    /// Leap-27 serialized `ComponentSyncState` (VTODO/
+    /// VJOURNAL href/ETag/hash base + supported set).
+    pub component_sync_state: String,
 }
 
 /// Store-level settings persisted alongside calendars/events:
@@ -188,6 +191,45 @@ pub struct StoreMeta {
     /// on read. Empty book writes no record (old files load
     /// with an empty book).
     pub holds: HoldBook,
+    /// Leap-25: serialized sharing grants (`ShareList`
+    /// text format); empty when nothing is shared. Local
+    /// grants decide what this client shows/exports; server
+    /// ACL enforcement is not claimed.
+    pub shares: String,
+    /// Leap-26: serialized presence profile
+    /// (`serialize_presence`); empty = defaults.
+    pub presence: String,
+    /// Leap-26: VTODO documents as ICS text
+    /// (`write_tasks_ics`); empty when none.
+    pub tasks_ics: String,
+    /// Leap-26: VJOURNAL documents as ICS text
+    /// (`write_journal_ics`); empty when none.
+    pub journal_ics: String,
+    /// Leap-27 serialized `PresencePublishPolicy`; empty =
+    /// publishing off (the default).
+    pub presence_publish: String,
+    /// Leap-28: serialized WebCal subscriptions
+    /// (`WebCalSubscription::serialize_all`); empty = none.
+    /// URLs are credential-free by construction.
+    pub webcal_subscriptions: String,
+    /// Leap-30 scheduling polls as JSON
+    /// (`leap30::serialize_polls`); empty = none. Re-validated
+    /// on load; invalid rows are dropped, never fatal.
+    pub polls_json: String,
+    /// Leap-30 event templates as JSON
+    /// (`leap30::serialize_templates`); empty = none.
+    pub templates_json: String,
+    /// Leap-31 category book + calendar sets as JSON
+    /// (`leap31::CategoryBook::serialize`); empty = builtins.
+    pub categories_json: String,
+    /// Leap-31 per-calendar working hours as JSON; empty = none.
+    pub working_hours_json: String,
+    /// Leap-32 resource directory + bookings as JSON; empty = demo directory.
+    pub resources_json: String,
+    /// Leap-32 sharing invitees/delegation as JSON; empty = none.
+    pub sharing_json: String,
+    /// Leap-33 attachments/filters/travel/escalations JSON.
+    pub leap33_json: String,
 }
 
 impl Default for StoreMeta {
@@ -198,6 +240,19 @@ impl Default for StoreMeta {
             caldav: None,
             availability_ics: String::new(),
             holds: HoldBook::new(),
+            shares: String::new(),
+            presence: String::new(),
+            tasks_ics: String::new(),
+            journal_ics: String::new(),
+            presence_publish: String::new(),
+            webcal_subscriptions: String::new(),
+            polls_json: String::new(),
+            templates_json: String::new(),
+            categories_json: String::new(),
+            working_hours_json: String::new(),
+            resources_json: String::new(),
+            sharing_json: String::new(),
+            leap33_json: String::new(),
         }
     }
 }
@@ -270,6 +325,63 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             escape(&meta.holds.serialize())
         ));
     }
+    if !meta.shares.is_empty() {
+        out.push_str(&format!("meta-shares\t{}\n", escape(&meta.shares)));
+    }
+    if !meta.presence.is_empty() {
+        out.push_str(&format!("meta-presence\t{}\n", escape(&meta.presence)));
+    }
+    if !meta.tasks_ics.is_empty() {
+        out.push_str(&format!("meta-tasks\t{}\n", escape(&meta.tasks_ics)));
+    }
+    if !meta.journal_ics.is_empty() {
+        out.push_str(&format!("meta-journal\t{}\n", escape(&meta.journal_ics)));
+    }
+    if !meta.presence_publish.is_empty() {
+        out.push_str(&format!(
+            "meta-presence-publish\t{}\n",
+            escape(&meta.presence_publish)
+        ));
+    }
+    if !meta.webcal_subscriptions.is_empty() {
+        out.push_str(&format!(
+            "meta-webcal\t{}\n",
+            escape(&meta.webcal_subscriptions)
+        ));
+    }
+    if !meta.polls_json.is_empty() {
+        out.push_str(&format!("meta-polls\t{}\n", escape(&meta.polls_json)));
+    }
+    if !meta.templates_json.is_empty() {
+        out.push_str(&format!(
+            "meta-templates\t{}\n",
+            escape(&meta.templates_json)
+        ));
+    }
+    if !meta.categories_json.is_empty() {
+        out.push_str(&format!(
+            "meta-categories\t{}\n",
+            escape(&meta.categories_json)
+        ));
+    }
+    if !meta.working_hours_json.is_empty() {
+        out.push_str(&format!(
+            "meta-working-hours\t{}\n",
+            escape(&meta.working_hours_json)
+        ));
+    }
+    if !meta.resources_json.is_empty() {
+        out.push_str(&format!(
+            "meta-resources\t{}\n",
+            escape(&meta.resources_json)
+        ));
+    }
+    if !meta.sharing_json.is_empty() {
+        out.push_str(&format!("meta-sharing\t{}\n", escape(&meta.sharing_json)));
+    }
+    if !meta.leap33_json.is_empty() {
+        out.push_str(&format!("meta-leap33\t{}\n", escape(&meta.leap33_json)));
+    }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
             "meta-reminders\t{}\n",
@@ -313,6 +425,12 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             out.push_str(&format!(
                 "meta-graph-pending\t{}\n",
                 escape(&c.graph_pending_writes)
+            ));
+        }
+        if !c.component_sync_state.is_empty() {
+            out.push_str(&format!(
+                "meta-caldav-components\t{}\n",
+                escape(&c.component_sync_state)
             ));
         }
     }
@@ -380,13 +498,21 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
         if let Some(rid) = event.recurrence_id {
+            // A THISANDFUTURE tail appends a seventh field;
+            // plain overrides keep the original v1 shape.
+            let range_suffix = if event.recurrence_id_range_future {
+                "\tTHISANDFUTURE"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "recurrence-id\t{}\t{}\t{}\t{}\t{}\n",
+                "recurrence-id\t{}\t{}\t{}\t{}\t{}{}\n",
                 escape(&event.id),
                 rid.epoch_seconds_as_utc(),
                 tz_kind_name(event.recurrence_id_timezone.kind),
                 event.recurrence_id_timezone.offset_minutes,
                 escape(&event.recurrence_id_timezone.id),
+                range_suffix,
             ));
         }
         if !event.organizer.is_empty() {
@@ -418,6 +544,13 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 "sequence\t{}\t{}\n",
                 escape(&event.id),
                 event.sequence
+            ));
+        }
+        if let Some(dtstamp) = event.dtstamp {
+            out.push_str(&format!(
+                "dtstamp\t{}\t{}\n",
+                escape(&event.id),
+                dtstamp.epoch_seconds_as_utc()
             ));
         }
         if let Some(rule) = &event.recurrence {
@@ -607,6 +740,78 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 meta.holds = HoldBook::parse(&unescape(fields[1]).map_err(&at)?)
                     .map_err(|e| at(fmt_err(e)))?;
             }
+            "meta-shares" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                // Strict: a corrupt shares record fails the
+                // load by name instead of silently unsharing.
+                crate::sharing::ShareList::from_text(&text)
+                    .map_err(|e| at(fmt_err(format!("bad shares record: {e}"))))?;
+                meta.shares = text;
+            }
+            "meta-presence" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                crate::presence::parse_presence(&text)
+                    .map_err(|e| at(fmt_err(format!("bad presence record: {e}"))))?;
+                meta.presence = text;
+            }
+            "meta-tasks" if fields.len() == 2 => {
+                meta.tasks_ics = unescape(fields[1]).map_err(&at)?;
+            }
+            "meta-journal" if fields.len() == 2 => {
+                meta.journal_ics = unescape(fields[1]).map_err(&at)?;
+            }
+            "meta-presence-publish" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                crate::presence_publish::PresencePublishPolicy::parse(&text)
+                    .map_err(|e| at(fmt_err(format!("bad presence publish record: {e}"))))?;
+                meta.presence_publish = text;
+            }
+            "meta-webcal" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                // Strict-ish: subscriptions whose URLs fail
+                // the feed rules are dropped by parse_all, so
+                // a hand-edited store cannot smuggle a
+                // credential-bearing or plain-HTTP feed in.
+                let subs = crate::webcal::WebCalSubscription::parse_all(&text);
+                meta.webcal_subscriptions = crate::webcal::WebCalSubscription::serialize_all(&subs);
+            }
+            "meta-polls" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                // Re-validated on load: only polls that pass
+                // validation survive a hand-edited store.
+                let polls = crate::leap30::parse_polls(&text);
+                meta.polls_json = crate::leap30::serialize_polls(&polls);
+            }
+            "meta-templates" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let templates = crate::leap30::parse_templates(&text);
+                meta.templates_json = crate::leap30::serialize_templates(&templates);
+            }
+            "meta-categories" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap31::CategoryBook::deserialize(&text);
+                meta.categories_json = book.serialize();
+            }
+            "meta-working-hours" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap31::WorkingHoursBook::deserialize(&text);
+                meta.working_hours_json = book.serialize();
+            }
+            "meta-resources" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap32::ResourceBook::deserialize(&text);
+                meta.resources_json = book.export_json();
+            }
+            "meta-sharing" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap32::SharingBook::deserialize(&text);
+                meta.sharing_json = book.export_json();
+            }
+            "meta-leap33" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (state, _) = crate::leap33::Leap33State::deserialize(&text);
+                meta.leap33_json = state.export_json();
+            }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
             }
@@ -657,6 +862,17 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                         c.graph_window_end_unix = window_end;
                     }
                     None => return Err(at(fmt_err("graph delta record without account config"))),
+                }
+            }
+            "meta-caldav-components" if fields.len() == 2 => {
+                let state = unescape(fields[1]).map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => c.component_sync_state = state,
+                    None => {
+                        return Err(at(fmt_err(
+                            "caldav components record without caldav config",
+                        )))
+                    }
                 }
             }
             "meta-graph-pending" if fields.len() == 2 => {
@@ -765,11 +981,13 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     uid: id.clone(),
                     recurrence_id: None,
                     recurrence_id_timezone: TimeZone::floating(),
+                    recurrence_id_range_future: false,
                     organizer: String::new(),
                     categories: Vec::new(),
                     url: String::new(),
                     busy: true,
                     sequence: 0,
+                    dtstamp: None,
                 });
             }
             "uid" | "organizer" | "category" | "url" if fields.len() == 3 => {
@@ -783,7 +1001,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     _ => event.url = value,
                 }
             }
-            "recurrence-id" if fields.len() == 6 => {
+            "recurrence-id" if fields.len() == 6 || fields.len() == 7 => {
                 let id = event_mut(&mut store, fields[1])?;
                 let when = parse_wall(fields[2], "recurrence-id").map_err(&at)?;
                 let kind = match fields[3] {
@@ -813,9 +1031,17 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     &definitions,
                 )
                 .map_err(&at)?;
+                let range_future = match fields.get(6) {
+                    None => false,
+                    Some(&"THISANDFUTURE") => true,
+                    Some(other) => {
+                        return Err(at(fmt_err(format!("bad recurrence-id range {other:?}"))))
+                    }
+                };
                 let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
                 event.recurrence_id = Some(when);
                 event.recurrence_id_timezone = zone;
+                event.recurrence_id_range_future = range_future;
             }
             "transp" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;
@@ -837,6 +1063,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .find(|e| e.id == id)
                     .unwrap()
                     .sequence = n;
+            }
+            "dtstamp" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let when = parse_wall(fields[2], "dtstamp").map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if event.dtstamp.is_some() {
+                    return Err(at(fmt_err(format!("duplicate dtstamp for event {id:?}"))));
+                }
+                event.dtstamp = Some(when);
             }
             "rrule" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;
@@ -1629,6 +1864,8 @@ mod tests {
                 graph_window_start_unix: 1_797_000_000,
                 graph_window_end_unix: 1_807_000_000,
                 graph_pending_writes: "delete\tgraph:a\ta\tA\n".into(),
+                component_sync_state:
+                    "crabby-caldav-components v1\nsupported\tVEVENT,VTODO\n".into(),
             }),
             availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
             holds: {
@@ -1640,6 +1877,36 @@ mod tests {
                     crate::datetime::DateTime::from_epoch_seconds_utc(1_800_100_000)).unwrap();
                 book
             },
+            shares: "crabby-shares 1\ngrant\tpersonal\tada@example.com\tviewer\t100\t-\n".into(),
+            presence: "crabby-presence 1\nweekly|office|home|office|home|office|off|off\n".into(),
+            tasks_ics: "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n".into(),
+            journal_ics: "BEGIN:VCALENDAR\r\nBEGIN:VJOURNAL\r\nUID:j1\r\nSUMMARY:Note\r\nEND:VJOURNAL\r\nEND:VCALENDAR\r\n".into(),
+            presence_publish:
+                "crabby-presence-publish 1\nenabled|1\naudience|team\nlocation|1\nfocus|0\nfocus-labels|0\nooo|0\nooo-message|0\ndelegate|0\nfreebusy|0\nhorizon|14\nexpires|\n".into(),
+            webcal_subscriptions:
+                "webcal-1\tHolidays\thttps://example.com/h.ics\t\t\t3600\t\t\t0".into(),
+            polls_json: crate::leap30::serialize_polls(&[crate::leap30::SchedulingPoll {
+                id: "poll-1".into(),
+                title: "Design review".into(),
+                organizer: "me@example.com".into(),
+                invitees: vec!["sam@example.com".into()],
+                slots: vec![crate::leap30::PollSlot {
+                    id: "s1".into(),
+                    start_unix: 1_800_000_000,
+                    end_unix: 1_800_003_600,
+                }],
+                votes: Vec::new(),
+                deadline_unix: None,
+                status: crate::leap30::PollStatus::Open,
+                finalized_event_id: None,
+                finalized_slot_id: None,
+            }]),
+            templates_json: String::new(),
+            categories_json: crate::leap31::CategoryBook::builtins().serialize(),
+            working_hours_json: String::new(),
+            resources_json: String::new(),
+            sharing_json: String::new(),
+            leap33_json: String::new(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();
@@ -1751,5 +2018,38 @@ mod tests {
             .join("\n");
         let err = deserialize_store(&orphaned).unwrap_err();
         assert!(err.to_string().contains("no vtimezone record"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod range_future_persist_tests {
+    use super::*;
+    use crate::datetime::Date;
+    use crate::model::{Calendar, Event};
+
+    #[test]
+    fn thisandfuture_flag_round_trips_and_bad_range_is_rejected() {
+        let at = |day: u32, h: u32| DateTime::at(Date::new(2026, 12, day).unwrap(), h, 0);
+        let mut store = CalendarStore::new();
+        store
+            .calendars
+            .push(Calendar::new("cal", "Work", "#3366cc"));
+        let mut tail = Event::new("s1#future", "cal", "Tail", at(21, 11), at(21, 12));
+        tail.uid = "s1".into();
+        tail.recurrence_id = Some(at(21, 9));
+        tail.recurrence_id_range_future = true;
+        store.events.push(tail);
+        let text = serialize_store(&store);
+        assert!(text.contains("THISANDFUTURE"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert!(back.events[0].recurrence_id_range_future);
+        assert_eq!(back.events[0].recurrence_id, Some(at(21, 9)));
+        let bad = text.replace("THISANDFUTURE", "THISANDPRIOR");
+        assert!(deserialize_store(&bad).is_err());
+        // Plain override keeps the six-field v1 shape.
+        store.events[0].recurrence_id_range_future = false;
+        let plain = serialize_store(&store);
+        assert!(!plain.contains("THISANDFUTURE"));
+        assert!(!deserialize_store(&plain).unwrap().events[0].recurrence_id_range_future);
     }
 }

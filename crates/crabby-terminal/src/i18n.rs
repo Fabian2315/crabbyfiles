@@ -34,11 +34,25 @@ impl Locale {
     /// back to English. Regional forms (`fr_FR.UTF-8`) reduce
     /// to the primary subtag and are accepted.
     pub fn try_from_tag(tag: &str) -> Option<Locale> {
-        let primary = tag
-            .split(['-', '_', '.', '@'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        // Strict form: primary subtag plus well-formed
+        // regional/encoding/modifier subtags. Empty or
+        // garbage subtags (`fr-`, `fr--evil`, `fr-!`) refuse
+        // instead of reducing to French.
+        if tag.is_empty() || tag.len() > 35 {
+            return None;
+        }
+        let mut parts = tag.split(['-', '_', '.', '@']);
+        let primary_raw = parts.next().unwrap_or("");
+        if primary_raw.len() != 2 || !primary_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        for part in parts {
+            if part.is_empty() || part.len() > 8 || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+        }
+        let primary = primary_raw.to_ascii_lowercase();
         match primary.as_str() {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
@@ -205,12 +219,61 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
     "?"
 }
 
+/// Max characters kept from one substituted value.
+pub const MAX_ARG_CHARS: usize = 256;
+/// Max args considered; duplicates after the first are
+/// ignored, missing placeholders substitute empty rather
+/// than leaking template syntax into UI text.
+/// Chief-call (proof22): raised from 32 — a real
+/// placeholder arg past 32 fillers was silently ignored.
+pub const MAX_ARGS: usize = 1024;
+
 /// Translate and substitute `{name}` placeholders.
+/// Single-pass: placeholders are parsed in the catalog
+/// string once and inserted values are never re-scanned,
+/// so a value containing `{title}` stays literal.
+/// Values are control/spoof-stripped and capped — titles,
+/// queries, paths and errors are untrusted text
+/// (proof14 late audit).
 pub fn trf(locale: Locale, key: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(locale, key).to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    let template = tr(locale, key);
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        if let Some((_, value)) = args
+            .iter()
+            .take(MAX_ARGS)
+            .find(|(n, _)| n.len() == name.len() && *n == name)
+        {
+            // Collect past the cap, then cluster-truncate:
+            // a scalar cap kept half a flag (proof22).
+            let mut clean = String::new();
+            let mut kept = 0usize;
+            for c in value.chars().take(4096) {
+                if kept >= MAX_ARG_CHARS + 16 {
+                    break;
+                }
+                if c.is_control() || crate::proof3::is_spoof_format(c) {
+                    continue;
+                }
+                clean.push(c);
+                kept += 1;
+            }
+            out.push_str(crate::width::truncate_chars_cluster_safe(
+                &clean,
+                MAX_ARG_CHARS,
+            ));
+        }
+        rest = &after[close + 1..];
     }
+    out.push_str(rest);
     out
 }
 

@@ -38,6 +38,7 @@ use crate::analytics::{
 };
 use crate::bundle::{
     pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
+    MAX_BUNDLE_ENTRIES,
 };
 use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
 use crate::cards::{card_summary_for_entry, CardKind};
@@ -78,7 +79,7 @@ use crate::model::{
 };
 use crate::paste::{
     plan_paste, plan_paste_sequence, PastePlan, PasteSequenceOptions, PasteSequencePlan,
-    PasteTarget, SequenceSeparator,
+    PasteTarget, SequenceSeparator, MAX_SEQUENCE_ENTRIES,
 };
 use crate::query::{search_history, QueryReport};
 use crate::ranksearch::{bm25_search, Bm25Report};
@@ -254,13 +255,20 @@ impl InventoryKind {
 }
 
 /// Normalised census over one inventory subsystem.
-/// `scanned` counts non-sensitive entries examined
-/// (Leap-22/23 censuses report matched documents only,
-/// so there `scanned == matched == documents`),
-/// `matched` entries matched the subsystem shape,
+/// `scanned` counts non-sensitive entries examined,
+/// uniformly for every kind (Leap-22/23 typed censuses
+/// report matched documents only, so the dispatch
+/// supplies the visible-entry count itself rather than
+/// reporting `scanned == matched`), `matched` entries
+/// matched the subsystem shape,
 /// `total` is its headline count, and `hits` lists
-/// (entry id, per-entry headline count). No entry text,
-/// names or values appear here.
+/// (entry id, per-entry headline count). The total and
+/// per-entry metrics are the subsystem's own and can
+/// differ in kind (e.g. total identifiers found vs
+/// per-entry distinct identifiers; merged JSON paths vs
+/// per-document paths); `limit` caps only the hit list,
+/// never `total`. No entry text, names or values appear
+/// here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InventoryCensus {
     pub kind: InventoryKind,
@@ -320,7 +328,21 @@ impl Default for AgentPermissions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("at_unix", &self.at_unix)
+            .field("action_bytes", &self.action.len())
+            .field("detail_bytes", &self.detail.len())
+            .field("ok", &self.ok)
+            .field("undo_note_bytes", &self.undo_note.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub at_unix: i64,
     pub action: String,
@@ -329,7 +351,20 @@ pub struct AuditEntry {
     pub undo_note: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ActionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionInfo")
+            .field("name", &self.name)
+            .field("allowed", &self.allowed)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .field("reason_bytes", &self.reason.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ActionInfo {
     pub name: &'static str,
     pub description: &'static str,
@@ -342,7 +377,7 @@ pub struct ActionInfo {
 /// the masked preview for sensitive entries regardless of
 /// permissions; only an audited `get` returns full sensitive
 /// content.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EntryView {
     pub id: u64,
     pub kind: String,
@@ -350,6 +385,22 @@ pub struct EntryView {
     pub sensitive: bool,
     pub created_unix: i64,
     pub text: String,
+}
+
+/// Hand-written `Debug`: view text is clipboard content
+/// (an audited `get` carries the full secret) and must
+/// not ride a `{:?}` into logs.
+impl std::fmt::Debug for EntryView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntryView")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("pinned", &self.pinned)
+            .field("sensitive", &self.sensitive)
+            .field("created_unix", &self.created_unix)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
 }
 
 /// Counts/posture only; see `AgentApi::health`. Deliberately
@@ -384,6 +435,47 @@ pub struct AgentApi {
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
+}
+
+/// Render a caller-supplied token for an error message:
+/// bounded and escape-free. Echoing the raw token let a
+/// hostile caller plant terminal escapes, newlines or a
+/// megabyte of text (possibly a secret they were
+/// probing with) into errors hosts log.
+fn error_token(token: &str) -> String {
+    let cleaned: String = token
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{61c}' | '\u{feff}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(32)
+        .collect();
+    let cleaned = cleaned.trim();
+    // Only a short identifier-shaped token is echoed at
+    // all (the legitimate case is a typo'd verb name);
+    // anything else — long, punctuated, escape-bearing
+    // or sensitive-looking — is redacted whole.
+    if cleaned.is_empty()
+        || token.chars().count() > 32
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || looks_sensitive(token)
+    {
+        "<redacted>".to_string()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 impl AgentApi {
@@ -1053,6 +1145,22 @@ impl AgentApi {
             );
             return Err("permission denied: agent has read-only access".into());
         }
+        // Length first: no sensitivity scan (or oracle)
+        // for text too large to store at all.
+        if text.len() > crate::model::MAX_ENTRY_BYTES {
+            self.log(
+                now,
+                "add",
+                "refused: entry too large".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "refused: entry is {} bytes; the limit is {}",
+                text.len(),
+                crate::model::MAX_ENTRY_BYTES
+            ));
+        }
         if looks_sensitive(text) {
             self.log(
                 now,
@@ -1353,13 +1461,44 @@ impl AgentApi {
         Ok(health)
     }
 
-    /// Counts/byte totals only; sensitive entries contribute
-    /// counts, never content. Read permission required.
+    /// Counts/byte totals only. Read permission required.
+    /// Without sensitive-read permission the totals cover
+    /// non-sensitive entries only and `sensitive` reports
+    /// 0, exactly like `health`: folding sensitive entries
+    /// into the totals would let a plain-read caller infer
+    /// their count and size from how the totals move.
     pub fn stats(&self) -> Result<HistoryStats, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read clipboard history".into());
         }
-        Ok(self.history.stats())
+        if self.permissions.can_read_sensitive {
+            return Ok(self.history.stats());
+        }
+        let mut stats = HistoryStats {
+            total: 0,
+            pinned: 0,
+            sensitive: 0,
+            total_bytes: 0,
+            unpinned_bytes: 0,
+            byte_budget: self.history.stats().byte_budget,
+            total_copies: 0,
+        };
+        for entry in self
+            .history
+            .entries
+            .iter()
+            .filter(|e| !Self::effective_sensitive(e))
+        {
+            stats.total += 1;
+            if entry.pinned {
+                stats.pinned += 1;
+            } else {
+                stats.unpinned_bytes = stats.unpinned_bytes.saturating_add(entry.text.len());
+            }
+            stats.total_bytes = stats.total_bytes.saturating_add(entry.text.len());
+            stats.total_copies = stats.total_copies.saturating_add(entry.copy_count);
+        }
+        Ok(stats)
     }
 
     /// Export the whole history in `format`. Read permission
@@ -1933,6 +2072,22 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read clipboard history".into());
         }
+        // Cap before any lookup or clone: an over-cap id
+        // list (millions of duplicates) must refuse on
+        // size, not after cloning an entry per id.
+        if ids.len() > MAX_BUNDLE_ENTRIES {
+            self.log(
+                now,
+                "bundle_pack",
+                "refused: too many ids".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "{} ids; the limit is {MAX_BUNDLE_ENTRIES}",
+                ids.len()
+            ));
+        }
         let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
             match self.history.get(*id) {
@@ -1969,7 +2124,7 @@ impl AgentApi {
             true,
             "content was disclosed to the caller; nothing changed",
         );
-        Ok(serialize_bundle(&bundle))
+        serialize_bundle(&bundle)
     }
 
     /// Validate a transformation recipe spec without running
@@ -2089,7 +2244,10 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("unknown paste target {target_token:?}"));
+            return Err(format!(
+                "unknown paste target {}",
+                error_token(target_token)
+            ));
         };
         let Some(entry) = self.history.get(id).cloned() else {
             self.log(
@@ -2134,11 +2292,30 @@ impl AgentApi {
             return Err("permission denied: agent may not read clipboard history".into());
         }
         let Some(target) = PasteTarget::from_token(target_token) else {
-            return Err(format!("unknown paste target {target_token:?}"));
+            return Err(format!(
+                "unknown paste target {}",
+                error_token(target_token)
+            ));
         };
         let Some(separator) = SequenceSeparator::from_token(separator_token) else {
-            return Err(format!("unknown separator {separator_token:?}"));
+            return Err(format!(
+                "unknown separator {}",
+                error_token(separator_token)
+            ));
         };
+        if ids.len() > MAX_SEQUENCE_ENTRIES {
+            self.log(
+                now,
+                "paste_sequence",
+                "refused: too many ids".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "{} ids; the limit is {MAX_SEQUENCE_ENTRIES}",
+                ids.len()
+            ));
+        }
         let mut entries: Vec<Entry> = Vec::new();
         for id in ids {
             let Some(entry) = self.history.get(*id).cloned() else {
@@ -2191,7 +2368,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("unknown grid format {format_token:?}"));
+            return Err(format!("unknown grid format {}", error_token(format_token)));
         };
         let Some(entry) = self.history.get(id).cloned() else {
             self.log(
@@ -2307,7 +2484,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("unknown bulk action {action_token:?}"));
+            return Err(format!("unknown bulk action {}", error_token(action_token)));
         };
         plan_bulk(&self.history, ids, action).map_err(|e| {
             self.log(
@@ -3091,34 +3268,124 @@ impl AgentApi {
         })
     }
 
+    /// The audit trail is read-gated like every other
+    /// read: a no-read caller must not learn reveal /
+    /// delete / clear timing and entry ids from it.
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 
     /// How many oldest audit entries were dropped to keep
     /// the trail within `MAX_AUDIT_ENTRIES`. Non-zero means
     /// the exported trail is incomplete at its head.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 }
 
 /// Dispatch one entry to a Leap-17..23 subsystem and
-/// render its content-free summary lines.
+/// render its content-free summary lines. Lines are
+/// sanitised at this boundary: subsystem summaries may
+/// interpolate names, and a hostile name must not smuggle
+/// terminal escapes or bidi controls into logs/CLI
+/// output, nor unbounded line counts/lengths.
 fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<String>, String> {
+    let lines = inventory_entry_lines_inner(entry, kind)?;
+    // Several subsystem summaries interpolate structural
+    // names (INI sections, Make targets, GraphQL/proto/
+    // prom/k8s/tf names, fence languages, PGN openings).
+    // Those are entry content, so the content-free
+    // dispatch keeps only the headline and finding lines
+    // for those kinds.
+    let lines: Vec<String> = if matches!(
+        kind,
+        InventoryKind::Fence
+            | InventoryKind::Ini
+            | InventoryKind::Make
+            | InventoryKind::Graphql
+            | InventoryKind::Proto
+            | InventoryKind::Prom
+            | InventoryKind::OpenApi
+            | InventoryKind::K8s
+            | InventoryKind::Tf
+            | InventoryKind::Pgn
+            | InventoryKind::Zone
+    ) {
+        lines
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, line)| {
+                *idx == 0
+                    || line.trim_start().starts_with("finding")
+                    || line.trim_start().starts_with("Finding")
+            })
+            .map(|(_, line)| line)
+            .collect()
+    } else {
+        lines
+    };
+    Ok(lines
+        .into_iter()
+        .take(64)
+        .map(|line| {
+            line.chars()
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(
+                            c,
+                            '\u{200e}'
+                                | '\u{200f}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2066}'..='\u{2069}'
+                                | '\u{61c}'
+                                | '\u{feff}'
+                        )
+                    {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .take(512)
+                .collect()
+        })
+        .collect())
+}
+
+fn inventory_entry_lines_inner(entry: &Entry, kind: InventoryKind) -> Result<Vec<String>, String> {
     match kind {
-        InventoryKind::Numeric => Ok(crate::leap17::numeric_summary_lines(
-            &crate::leap17::numeric_report_entry(entry, 8)?,
-        )),
+        InventoryKind::Numeric => {
+            let report = crate::leap17::numeric_report_entry(entry, 8)?;
+            Ok(vec![format!(
+                "numeric: {} values, {} candidates, {} out of range, {} integers, {} decimals",
+                report.count,
+                report.candidates,
+                report.out_of_range,
+                report.integers,
+                report.decimals
+            )])
+        }
         InventoryKind::Identifier => Ok(crate::leap17::identifier_summary_lines(
             &crate::leap17::identifier_report_entry(entry)?,
         )),
         InventoryKind::Network => Ok(crate::leap17::network_summary_lines(
             &crate::leap17::network_report_entry(entry)?,
         )),
-        InventoryKind::Geo => Ok(crate::leap17::geo_summary_lines(
-            &crate::leap17::geo_report_entry(entry)?,
-        )),
+        InventoryKind::Geo => {
+            let report = crate::leap17::geo_report_entry(entry)?;
+            Ok(vec![format!(
+                "geo: {} points, {} invalid candidates, truncated {}",
+                report.total_points, report.invalid_candidates, report.truncated
+            )])
+        }
         InventoryKind::Env => Ok(crate::leap17::env_summary_lines(
             &crate::leap17::env_lint_entry(entry)?,
         )),
@@ -3128,9 +3395,16 @@ fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<Strin
         InventoryKind::Patch => Ok(crate::leap18::patch_summary_lines(
             &crate::leap18::patch_report_entry(entry)?,
         )),
-        InventoryKind::Http => Ok(crate::leap18::http_summary_lines(
-            &crate::leap18::http_report_entry(entry)?,
-        )),
+        InventoryKind::Http => {
+            let report = crate::leap18::http_report_entry(entry)?;
+            Ok(vec![format!(
+                "http: {} headers, status class {}, target depth {}, query params {}",
+                report.header_count,
+                report.status_class,
+                report.target_path_depth,
+                report.target_query_params
+            )])
+        }
         InventoryKind::JsonSchema => Ok(crate::leap18::json_schema_summary_lines(
             &crate::leap18::json_schema_entry(entry, 64)?,
         )),
@@ -3146,9 +3420,20 @@ fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<Strin
         InventoryKind::Manifest => Ok(crate::leap19::manifest_summary_lines(
             &crate::leap19::manifest_report_entry(entry)?,
         )),
-        InventoryKind::Ngram => Ok(crate::leap19::ngram_summary_lines(
-            &crate::leap19::ngram_report_entry(entry, 20)?,
-        )),
+        InventoryKind::Ngram => {
+            // Counts only: the subsystem summary carries
+            // bigram phrases, which are entry content and
+            // must not ride a content-free summary into
+            // logs or CLI output.
+            let report = crate::leap19::ngram_report_entry(entry, 20)?;
+            Ok(vec![format!(
+                "ngrams: {} tokens, {} unique, {} bigrams, entropy {:.2} bits",
+                report.tokens,
+                report.unique_tokens,
+                report.bigrams.len(),
+                report.entropy_bits
+            )])
+        }
         InventoryKind::Fence => Ok(crate::leap19::fence_summary_lines(
             &crate::leap19::fence_report_entry(entry)?,
         )),
@@ -3158,24 +3443,53 @@ fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<Strin
         InventoryKind::GitLog => Ok(crate::leap20::git_log_summary_lines(
             &crate::leap20::git_log_report_entry(entry)?,
         )),
-        InventoryKind::Docker => Ok(crate::leap20::docker_summary_lines(
-            &crate::leap20::docker_report_entry(entry)?,
-        )),
-        InventoryKind::Semver => Ok(crate::leap20::semver_summary_lines(
-            &crate::leap20::semver_range_report_entry(entry)?,
-        )),
+        InventoryKind::Docker => {
+            let report = crate::leap20::docker_report_entry(entry)?;
+            Ok(vec![format!(
+                "docker: {} stages, {} instructions, {} exposed ports, healthcheck {}, final-user-root {}",
+                report.stages.len(),
+                report.instructions,
+                report.exposed_ports.len(),
+                report.healthcheck,
+                report.final_user_root
+            )])
+        }
+        InventoryKind::Semver => {
+            // Counts only: the subsystem summary embeds
+            // the normalised range text itself.
+            let report = crate::leap20::semver_range_report_entry(entry)?;
+            Ok(vec![format!(
+                "range: {} alternative(s), {} comparators, empty {}",
+                report.alternatives.len(),
+                report.comparators,
+                report.is_empty
+            )])
+        }
         InventoryKind::Spdx => Ok(crate::leap20::spdx_summary_lines(
             &crate::leap20::spdx_report_entry(entry)?,
         )),
         InventoryKind::Svg => Ok(crate::leap20::svg_summary_lines(
             &crate::leap20::svg_report_entry(entry)?,
         )),
-        InventoryKind::Bib => Ok(crate::leap20::bib_summary_lines(
-            &crate::leap20::bib_report_entry(entry)?,
-        )),
-        InventoryKind::Qr => Ok(crate::leap21::qr_summary_lines(
-            &crate::leap21::qr_report_entry(entry)?,
-        )),
+        InventoryKind::Bib => {
+            let report = crate::leap20::bib_report_entry(entry)?;
+            Ok(vec![format!(
+                "bib: {} entries, {} authors, {} with doi, {} with url",
+                report.entries,
+                report.authors_total,
+                report.entries_with_doi,
+                report.entries_with_url
+            )])
+        }
+        InventoryKind::Qr => {
+            let report = crate::leap21::qr_report_entry(entry)?;
+            Ok(vec![format!(
+                "qr: {} fields, {} findings, password-present {}",
+                report.field_keys.len(),
+                report.findings.len(),
+                report.password_present
+            )])
+        }
         InventoryKind::Systemd => Ok(crate::leap21::systemd_summary_lines(
             &crate::leap21::systemd_report_entry(entry)?,
         )),
@@ -3224,9 +3538,13 @@ fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<Strin
         InventoryKind::Pgn => Ok(crate::leap23::pgn_summary_lines(
             &crate::leap23::pgn_report_entry(entry)?,
         )),
-        InventoryKind::Subtitle => Ok(crate::leap23::subtitle_summary_lines(
-            &crate::leap23::subtitle_report_entry(entry)?,
-        )),
+        InventoryKind::Subtitle => {
+            let report = crate::leap23::subtitle_report_entry(entry)?;
+            Ok(vec![format!(
+                "subtitles: {} cues, {} words, {} speaker labels",
+                report.cue_count, report.word_count, report.speaker_label_count
+            )])
+        }
     }
 }
 
@@ -3238,6 +3556,49 @@ fn inventory_census_of(
     kind: InventoryKind,
     limit: usize,
 ) -> Result<InventoryCensus, String> {
+    // Uniform limit validation at the dispatch layer, so
+    // no subsystem can be driven with a zero or unbounded
+    // hit list even if its own check changes.
+    if limit == 0 || limit > 256 {
+        return Err("limit must be 1..=256".into());
+    }
+    // Visible (non-sensitive) entry count, used as
+    // `scanned` only for the Leap-22/23 kinds whose typed
+    // censuses only report matched documents. Sensitive
+    // entries are excluded before counting, so this
+    // cannot be used as a secret-presence oracle; oversize
+    // entries are excluded before any sensitivity scan,
+    // matching the subsystem gates.
+    let visible = if matches!(
+        kind,
+        InventoryKind::Ini
+            | InventoryKind::Make
+            | InventoryKind::Zone
+            | InventoryKind::Graphql
+            | InventoryKind::Proto
+            | InventoryKind::Prom
+            | InventoryKind::OpenApi
+            | InventoryKind::K8s
+            | InventoryKind::Tf
+            | InventoryKind::Nginx
+            | InventoryKind::Pgn
+            | InventoryKind::Subtitle
+    ) {
+        history
+            .entries
+            .iter()
+            .take(8_192)
+            .filter(|e| !e.sensitive && e.text.len() <= 65_536 && !looks_sensitive(&e.text))
+            .count()
+            .min(5_000)
+    } else {
+        0
+    };
+    // Fetch at the subsystem maximum and truncate hits
+    // afterwards: `limit` must cap the hit list only,
+    // never totals (SPDX distinct-license total used to
+    // shrink with the caller's limit).
+    let fetch_limit = 256usize;
     macro_rules! census {
         ($c:ident, $call:expr, $scanned:expr, $matched:expr, $total:expr, $hits:expr) => {{
             let $c = $call?;
@@ -3250,10 +3611,10 @@ fn inventory_census_of(
             }
         }};
     }
-    Ok(match kind {
+    let mut census = match kind {
         InventoryKind::Numeric => census!(
             c,
-            crate::leap17::numeric_census_history(history, limit),
+            crate::leap17::numeric_census_history(history, fetch_limit),
             c.scanned,
             c.with_numbers,
             c.total_numbers,
@@ -3261,7 +3622,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Identifier => census!(
             c,
-            crate::leap17::identifier_census_history(history, limit),
+            crate::leap17::identifier_census_history(history, fetch_limit),
             c.scanned,
             c.with_identifiers,
             c.total_found,
@@ -3269,7 +3630,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Network => census!(
             c,
-            crate::leap17::network_census_history(history, limit),
+            crate::leap17::network_census_history(history, fetch_limit),
             c.scanned,
             c.with_addresses,
             c.total_found,
@@ -3277,7 +3638,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Geo => census!(
             c,
-            crate::leap17::geo_census_history(history, limit),
+            crate::leap17::geo_census_history(history, fetch_limit),
             c.scanned,
             c.with_points,
             c.total_points,
@@ -3285,7 +3646,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Env => census!(
             c,
-            crate::leap17::env_census_history(history, limit),
+            crate::leap17::env_census_history(history, fetch_limit),
             c.scanned,
             c.env_shaped,
             c.total_assignments,
@@ -3293,7 +3654,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Sql => census!(
             c,
-            crate::leap17::sql_census_history(history, limit),
+            crate::leap17::sql_census_history(history, fetch_limit),
             c.scanned,
             c.sql_shaped,
             c.total_statements,
@@ -3301,7 +3662,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Patch => census!(
             c,
-            crate::leap18::patch_census_history(history, limit),
+            crate::leap18::patch_census_history(history, fetch_limit),
             c.scanned,
             c.with_patch,
             c.total_files,
@@ -3309,7 +3670,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Http => census!(
             c,
-            crate::leap18::http_census_history(history, limit),
+            crate::leap18::http_census_history(history, fetch_limit),
             c.scanned,
             c.with_http,
             c.requests + c.responses,
@@ -3317,7 +3678,7 @@ fn inventory_census_of(
         ),
         InventoryKind::JsonSchema => census!(
             c,
-            crate::leap18::json_schema_census_history(history, limit),
+            crate::leap18::json_schema_census_history(history, fetch_limit),
             c.scanned,
             c.with_json,
             c.merged.total_paths,
@@ -3325,7 +3686,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Path => census!(
             c,
-            crate::leap18::path_census_history(history, limit),
+            crate::leap18::path_census_history(history, fetch_limit),
             c.scanned,
             c.with_paths,
             c.total_paths,
@@ -3333,7 +3694,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Css => census!(
             c,
-            crate::leap18::css_census_history(history, limit),
+            crate::leap18::css_census_history(history, fetch_limit),
             c.scanned,
             c.with_css,
             c.total_rules,
@@ -3341,7 +3702,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Regex => census!(
             c,
-            crate::leap19::regex_census_history(history, limit),
+            crate::leap19::regex_census_history(history, fetch_limit),
             c.scanned,
             c.with_pattern,
             c.total_groups,
@@ -3349,7 +3710,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Manifest => census!(
             c,
-            crate::leap19::manifest_census_history(history, limit),
+            crate::leap19::manifest_census_history(history, fetch_limit),
             c.scanned,
             c.with_manifest,
             c.total_dependencies,
@@ -3357,15 +3718,31 @@ fn inventory_census_of(
         ),
         InventoryKind::Ngram => census!(
             c,
-            crate::leap19::ngram_census_history(history, limit),
+            crate::leap19::ngram_census_history(history, fetch_limit),
             c.scanned,
             c.entries_with_tokens,
             c.tokens,
-            Vec::new()
+            {
+                // The typed census is aggregate-only; the
+                // normalised census still lists per-entry
+                // token counts like every other kind.
+                let mut hits = Vec::new();
+                for entry in history.entries.iter().take(8_192) {
+                    if hits.len() >= fetch_limit {
+                        break;
+                    }
+                    if let Ok(report) = crate::leap19::ngram_report_entry(entry, 20) {
+                        if report.tokens > 0 {
+                            hits.push((entry.id, report.tokens));
+                        }
+                    }
+                }
+                hits
+            }
         ),
         InventoryKind::Fence => census!(
             c,
-            crate::leap19::fence_census_history(history, limit),
+            crate::leap19::fence_census_history(history, fetch_limit),
             c.scanned,
             c.with_fences,
             c.total_blocks,
@@ -3373,7 +3750,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Shortcut => census!(
             c,
-            crate::leap19::shortcut_census_history(history, limit),
+            crate::leap19::shortcut_census_history(history, fetch_limit),
             c.scanned,
             c.with_shortcuts,
             c.total_chords,
@@ -3381,7 +3758,7 @@ fn inventory_census_of(
         ),
         InventoryKind::GitLog => census!(
             c,
-            crate::leap20::git_log_census_history(history, limit),
+            crate::leap20::git_log_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.commits,
@@ -3389,7 +3766,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Docker => census!(
             c,
-            crate::leap20::docker_census_history(history, limit),
+            crate::leap20::docker_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.stages,
@@ -3397,7 +3774,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Semver => census!(
             c,
-            crate::leap20::semver_census_history(history, limit),
+            crate::leap20::semver_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.matched,
@@ -3408,7 +3785,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Spdx => census!(
             c,
-            crate::leap20::spdx_census_history(history, limit),
+            crate::leap20::spdx_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.licenses.len(),
@@ -3416,7 +3793,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Svg => census!(
             c,
-            crate::leap20::svg_census_history(history, limit),
+            crate::leap20::svg_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.elements,
@@ -3424,7 +3801,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Bib => census!(
             c,
-            crate::leap20::bib_census_history(history, limit),
+            crate::leap20::bib_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.entries,
@@ -3432,7 +3809,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Qr => census!(
             c,
-            crate::leap21::qr_census_history(history, limit),
+            crate::leap21::qr_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.matched,
@@ -3440,7 +3817,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Systemd => census!(
             c,
-            crate::leap21::systemd_census_history(history, limit),
+            crate::leap21::systemd_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.directives,
@@ -3448,7 +3825,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Crontab => census!(
             c,
-            crate::leap21::crontab_census_history(history, limit),
+            crate::leap21::crontab_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.jobs,
@@ -3456,7 +3833,7 @@ fn inventory_census_of(
         ),
         InventoryKind::Csv => census!(
             c,
-            crate::leap21::csv_census_history(history, limit),
+            crate::leap21::csv_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.rows,
@@ -3467,7 +3844,7 @@ fn inventory_census_of(
         }
         InventoryKind::Email => census!(
             c,
-            crate::leap21::email_census_history(history, limit),
+            crate::leap21::email_census_history(history, fetch_limit),
             c.scanned,
             c.matched,
             c.headers,
@@ -3475,16 +3852,16 @@ fn inventory_census_of(
         ),
         InventoryKind::Ini => census!(
             c,
-            crate::leap22::ini_census_history(history, limit),
-            c.documents,
+            crate::leap22::ini_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_keys,
             c.hits.iter().map(|h| (h.entry_id, h.key_count)).collect()
         ),
         InventoryKind::Make => census!(
             c,
-            crate::leap22::make_census_history(history, limit),
-            c.documents,
+            crate::leap22::make_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_targets,
             c.hits
@@ -3494,8 +3871,8 @@ fn inventory_census_of(
         ),
         InventoryKind::Zone => census!(
             c,
-            crate::leap22::zone_census_history(history, limit),
-            c.documents,
+            crate::leap22::zone_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_records,
             c.hits
@@ -3505,8 +3882,8 @@ fn inventory_census_of(
         ),
         InventoryKind::Graphql => census!(
             c,
-            crate::leap22_formats::graphql_census_history(history, limit),
-            c.documents,
+            crate::leap22_formats::graphql_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_definitions,
             c.hits
@@ -3516,16 +3893,16 @@ fn inventory_census_of(
         ),
         InventoryKind::Proto => census!(
             c,
-            crate::leap22_formats::proto_census_history(history, limit),
-            c.documents,
+            crate::leap22_formats::proto_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_types,
             c.hits.iter().map(|h| (h.entry_id, h.type_count)).collect()
         ),
         InventoryKind::Prom => census!(
             c,
-            crate::leap22_formats::prom_census_history(history, limit),
-            c.documents,
+            crate::leap22_formats::prom_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_metrics,
             c.hits
@@ -3535,8 +3912,8 @@ fn inventory_census_of(
         ),
         InventoryKind::OpenApi => census!(
             c,
-            crate::leap23::openapi_census_history(history, limit),
-            c.documents,
+            crate::leap23::openapi_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_operations,
             c.hits
@@ -3546,8 +3923,8 @@ fn inventory_census_of(
         ),
         InventoryKind::K8s => census!(
             c,
-            crate::leap23::k8s_census_history(history, limit),
-            c.documents,
+            crate::leap23::k8s_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_resources,
             c.hits
@@ -3557,16 +3934,16 @@ fn inventory_census_of(
         ),
         InventoryKind::Tf => census!(
             c,
-            crate::leap23::tf_census_history(history, limit),
-            c.documents,
+            crate::leap23::tf_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_blocks,
             c.hits.iter().map(|h| (h.entry_id, h.block_count)).collect()
         ),
         InventoryKind::Nginx => census!(
             c,
-            crate::leap23::nginx_census_history(history, limit),
-            c.documents,
+            crate::leap23::nginx_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_servers,
             c.hits
@@ -3576,21 +3953,23 @@ fn inventory_census_of(
         ),
         InventoryKind::Pgn => census!(
             c,
-            crate::leap23::pgn_census_history(history, limit),
-            c.documents,
+            crate::leap23::pgn_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_games,
             c.hits.iter().map(|h| (h.entry_id, h.game_count)).collect()
         ),
         InventoryKind::Subtitle => census!(
             c,
-            crate::leap23::subtitle_census_history(history, limit),
-            c.documents,
+            crate::leap23::subtitle_census_history(history, fetch_limit),
+            visible,
             c.documents,
             c.total_cues,
             c.hits.iter().map(|h| (h.entry_id, h.cue_count)).collect()
         ),
-    })
+    };
+    census.hits.truncate(limit);
+    Ok(census)
 }
 
 /// Public entry point to the Leap-17..23 inventory dispatch
@@ -3761,7 +4140,10 @@ mod tests {
         let existing = api.get(sensitive_id, 100).unwrap_err();
         let missing = api.get(999_999, 101).unwrap_err();
         assert_eq!(existing, missing);
-        assert_eq!(api.audit().len(), 2);
+        // Proof12: the trail is recorded but read-gated;
+        // a no-read caller sees none of it.
+        assert_eq!(api.audit.len(), 2);
+        assert!(api.audit().is_empty());
         let get_action = api.actions().into_iter().find(|a| a.name == "get").unwrap();
         assert!(!get_action.allowed);
         assert!(
@@ -3894,7 +4276,9 @@ mod tests {
         assert!(api.pin(note_id, true, 100).is_err());
         assert!(api.clear_sensitive(true, 100).is_err());
         let stats = api.stats().unwrap();
-        assert_eq!((stats.total, stats.sensitive), (3, 1));
+        // Plain-read stats cover non-sensitive entries only:
+        // sensitive totals are not an oracle (proof8).
+        assert_eq!((stats.total, stats.sensitive), (2, 0));
         // Full model grammar through list: unicode, phrase,
         // exclude, kind alias, source filter; no secret probe.
         assert_eq!(api.list("CAF\u{c9}").unwrap().len(), 1);
@@ -4077,9 +4461,11 @@ mod tests {
         with_secret.add("password: hunter2hunter2", Source::Captured, 40);
         let api = AgentApi::new(with_secret, AgentPermissions::default());
         assert_eq!(api.health().unwrap(), baseline);
-        // Full totals remain available via stats.
-        assert_eq!(api.stats().unwrap().sensitive, 2);
-        assert_eq!(api.stats().unwrap().total, 4);
+        // Stats withhold sensitive totals from plain-read
+        // callers too (proof8); only sensitive-read
+        // permission sees full totals.
+        assert_eq!(api.stats().unwrap().sensitive, 0);
+        assert_eq!(api.stats().unwrap().total, 2);
     }
 
     #[test]
@@ -5040,5 +5426,268 @@ mod tests {
         assert!(denied
             .inventory_entry(sql_id, InventoryKind::Sql, base)
             .is_err());
+    }
+}
+
+// ------------------------------------------------------------------
+// Proof/depth round: inventory dispatch invariants. Each test
+// names the bug it reproduces.
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::model::{EntryKind, Source};
+
+    fn entry(id: u64, text: &str, sensitive: bool) -> Entry {
+        Entry {
+            id,
+            text: text.into(),
+            kind: EntryKind::Text,
+            pinned: false,
+            created_unix: 0,
+            source: Source::Manual,
+            sensitive,
+            copy_count: 1,
+        }
+    }
+
+    fn history(entries: Vec<Entry>) -> History {
+        let mut h = History::new(100);
+        h.entries = entries;
+        h
+    }
+
+    #[test]
+    fn proof_inventory_census_scanned_counts_visible_entries() {
+        // Leap-22/23 typed censuses carry `documents`
+        // (matched) but no scanned count; the normalised
+        // census used documents for both, so `scanned`
+        // silently meant different things per kind and
+        // non-matching visible entries vanished from it.
+        let h = history(vec![
+            entry(1, "[server]\nhost = example\nport = 8080\n", false),
+            entry(2, "just some plain words here", false),
+            entry(3, "more plain text entirely", false),
+            // Sensitive INI-shaped entry: excluded before
+            // scanning, counted nowhere.
+            entry(4, "[vault]\npassword = hunter2x\n", true),
+        ]);
+        let census = inventory_census_history(&h, InventoryKind::Ini, 10).unwrap();
+        assert_eq!(census.scanned, 3, "scanned = visible entries");
+        assert_eq!(census.matched, 1, "matched = INI documents");
+        assert_eq!(census.hits.len(), 1);
+        assert_eq!(census.hits[0].0, 1);
+        // Same invariant for a Leap-23 kind.
+        let h = history(vec![
+            entry(1, "server {\n listen 80;\n}\n", false),
+            entry(2, "plain words", false),
+            entry(3, "server {\n listen 443 ssl;\n}\n", true),
+        ]);
+        let census = inventory_census_history(&h, InventoryKind::Nginx, 10).unwrap();
+        assert_eq!(census.scanned, 2);
+        assert_eq!(census.matched, 1);
+        assert!(census.hits.iter().all(|(id, _)| *id != 3));
+    }
+
+    #[test]
+    fn proof_inventory_summary_lines_are_content_free() {
+        // The dispatch promises counts/kinds only. Ngram
+        // summary lines carried the actual bigram phrases
+        // and Semver carried the range text itself, so a
+        // "content-free" summary leaked entry content into
+        // logs/CLI output.
+        // (Not a stated credential: `hunter2x is the
+        // passphrase …` is sensitive by detection now, so
+        // the content-free check uses plain repeated prose.)
+        let e = entry(
+            1,
+            "correct horse battery staple correct horse battery staple",
+            false,
+        );
+        let lines = inventory_entry_summary(&e, InventoryKind::Ngram).unwrap();
+        assert!(
+            lines.iter().all(|l| !l.contains("correct")),
+            "ngram summary leaked content: {lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.contains("battery")));
+        let e = entry(2, "^1.2.3 || ~2.0.0", false);
+        let lines = inventory_entry_summary(&e, InventoryKind::Semver).unwrap();
+        assert!(
+            lines.iter().all(|l| !l.contains("1.2.3")),
+            "semver summary leaked range text: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn proof_inventory_all_kinds_exclude_sensitive() {
+        // Seeded invariant corpus: for every inventory kind,
+        // a sensitive entry (flagged or merely
+        // sensitive-looking) is refused by the entry verb
+        // and contributes nothing to the census — scanned,
+        // matched, total and hits are identical with and
+        // without it, so the census is not a
+        // secret-presence oracle.
+        let clean = entry(1, "alpha beta gamma 123 456", false);
+        let flagged = entry(2, "alpha beta gamma 123 456", true);
+        let looking = entry(3, "token ghp_1234567890abcdefghijklmnopqrstuv", false);
+        for kind in InventoryKind::ALL {
+            if kind == InventoryKind::Schema {
+                continue; // needs a schema text; covered below
+            }
+            assert!(
+                inventory_entry_summary(&flagged, kind).is_err(),
+                "{kind:?} accepted a flagged-sensitive entry"
+            );
+            assert!(
+                inventory_entry_summary(&looking, kind).is_err(),
+                "{kind:?} accepted a sensitive-looking entry"
+            );
+            let base = inventory_census_history(&history(vec![clean.clone()]), kind, 10)
+                .unwrap_or_else(|e| panic!("{kind:?} census: {e}"));
+            let with_secret = inventory_census_history(
+                &history(vec![clean.clone(), flagged.clone(), looking.clone()]),
+                kind,
+                10,
+            )
+            .unwrap_or_else(|e| panic!("{kind:?} census with secret: {e}"));
+            assert_eq!(base.scanned, with_secret.scanned, "{kind:?} scanned");
+            assert_eq!(base.matched, with_secret.matched, "{kind:?} matched");
+            assert_eq!(base.total, with_secret.total, "{kind:?} total");
+            assert_eq!(base.hits, with_secret.hits, "{kind:?} hits");
+            assert!(with_secret.hits.iter().all(|(id, _)| *id == 1));
+        }
+    }
+
+    #[test]
+    fn proof_inventory_census_limit_is_validated_uniformly() {
+        // Limit validation differed per subsystem; the
+        // normalised dispatch must refuse 0 and absurd
+        // limits for every kind instead of letting some
+        // kinds scan/list unboundedly.
+        let h = history(vec![entry(1, "alpha beta 123", false)]);
+        for kind in InventoryKind::ALL {
+            if kind == InventoryKind::Schema {
+                continue;
+            }
+            assert!(
+                inventory_census_history(&h, kind, 0).is_err(),
+                "{kind:?} accepted limit 0"
+            );
+            assert!(
+                inventory_census_history(&h, kind, usize::MAX).is_err(),
+                "{kind:?} accepted limit usize::MAX"
+            );
+        }
+    }
+
+    #[test]
+    fn proof_inventory_hostile_entry_text_never_panics() {
+        // Seeded hostile corpus across every kind: random
+        // ASCII soup, deep nesting, NULs and multibyte
+        // text must produce Ok/Err, never a panic, and any
+        // summary line must be bounded.
+        let mut state = 0x0bad_5eed_0bad_5eedu64;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: &[u8] = b"ab:=[]{}#\"'|>*!&-,._ \n\t0123456789/\\@();";
+        for round in 0..300 {
+            let len = (rng() % 600) as usize;
+            let mut text: String = (0..len)
+                .map(|_| alphabet[(rng() as usize) % alphabet.len()] as char)
+                .collect();
+            if round % 7 == 0 {
+                text.push_str(&"[".repeat(200));
+            }
+            if round % 11 == 0 {
+                text.push_str("\u{0}\u{1f600}\u{202e}é");
+            }
+            let e = entry(9, &text, false);
+            if e.is_sensitive() {
+                continue;
+            }
+            for kind in InventoryKind::ALL {
+                if kind == InventoryKind::Schema {
+                    continue;
+                }
+                if let Ok(lines) = inventory_entry_summary(&e, kind) {
+                    assert!(
+                        lines.len() <= 64,
+                        "{kind:?} round {round}: {} lines",
+                        lines.len()
+                    );
+                    for line in &lines {
+                        assert!(
+                            line.len() <= 512,
+                            "{kind:?} round {round}: unbounded line {} bytes",
+                            line.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_inventory_summary_names_suppressed() {
+        let cases: &[(InventoryKind, &str, &str)] = &[
+            (
+                InventoryKind::Ini,
+                "[prod-db-hunter2]\nkey = 1\n",
+                "prod-db-hunter2",
+            ),
+            (
+                InventoryKind::Make,
+                "deploy-prod-secret-target:\n\techo hi\n",
+                "deploy-prod-secret-target",
+            ),
+            (
+                InventoryKind::Fence,
+                "```hunter2secretlang\ncode\n```\n",
+                "hunter2secretlang",
+            ),
+        ];
+        for (kind, text, needle) in cases {
+            let entry = entry(1, text, false);
+            let lines = inventory_entry_lines(&entry, *kind).unwrap();
+            assert!(
+                lines.iter().all(|line| !line.contains(needle)),
+                "{kind:?} summary leaked {needle}: {lines:?}"
+            );
+            assert!(!lines.is_empty());
+        }
+    }
+
+    #[test]
+    fn proof_inventory_census_total_limit_stable_and_ngram_hits() {
+        let licenses = ["MIT", "Apache-2.0", "GPL-3.0-only", "BSD-3-Clause", "ISC"];
+        let spdx_history = history(
+            licenses
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    entry(
+                        i as u64 + 1,
+                        &format!("SPDX-License-Identifier: {name}"),
+                        false,
+                    )
+                })
+                .collect(),
+        );
+        let small = inventory_census_of(&spdx_history, InventoryKind::Spdx, 1).unwrap();
+        let large = inventory_census_of(&spdx_history, InventoryKind::Spdx, 10).unwrap();
+        assert_eq!(small.total, large.total);
+        assert_eq!(small.hits.len(), 1);
+        assert_eq!(large.hits.len(), 5);
+        // Ngram census lists per-entry hits like other kinds.
+        let ngram_history = history(vec![
+            entry(1, "alpha beta gamma alpha beta", false),
+            entry(2, "one two three", false),
+        ]);
+        let census = inventory_census_of(&ngram_history, InventoryKind::Ngram, 10).unwrap();
+        assert_eq!(census.hits.len(), 2);
+        assert!(census.hits.iter().all(|(_, tokens)| *tokens > 0));
     }
 }

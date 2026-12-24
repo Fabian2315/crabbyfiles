@@ -80,6 +80,36 @@ class VerifyReleaseTests(unittest.TestCase):
         text = self.good().replace(self.hashes["a.zip"], "abcd")
         self.assertEqual(self.run_verify(text).returncode, 1)
 
+    def test_cr_inside_line_is_not_crlf_normalization(self):
+        # Only a trailing CR (CRLF) is normalized: a CR inside the
+        # hash/name must not be deleted into a valid-looking line.
+        text = self.good().replace("  a.zip", "  a\r.zip")
+        self.assertEqual(self.run_verify(text).returncode, 1)
+        text = self.good().replace(self.hashes["a.zip"],
+                                   self.hashes["a.zip"][:32] + "\r"
+                                   + self.hashes["a.zip"][32:])
+        self.assertEqual(self.run_verify(text).returncode, 1)
+
+    def test_unlisted_trailing_newline_name_not_echoed_raw(self):
+        # Command substitution strips trailing newlines, so a
+        # planted "evil\n" filename used to slip the control-char
+        # check and forge report lines.
+        (self.dir / "evil\n").write_bytes(b"x")
+        proc = self.run_verify(self.good())
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("control-char filename", proc.stdout)
+        self.assertNotIn("UNLISTED evil", proc.stdout)
+
+    def test_malformed_line_not_echoed_raw(self):
+        proc = self.run_verify(self.good() + "\x1b[31mFORGED\n")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("MALFORMED", proc.stdout)
+        self.assertNotIn("\x1b", proc.stdout)
+
+    def test_sums_name_control_char_refused(self):
+        proc = self.run_args(str(self.dir), "SHA256SUMS.txt\nOK forged")
+        self.assertEqual(proc.returncode, 2)
+
     def test_mismatch_and_unlisted_still_fail(self):
         text = f"{'0' * 64}  a.zip\n"
         proc = self.run_verify(text)

@@ -579,3 +579,101 @@ fn proof15_cir_bond_long_horizon() {
         "cir bond",
     );
 }
+
+// --------------------------------------------------------------------
+// Review round (Glint on #938): MDP renormalisation cost + cheap
+// extreme-scale leftovers. Each test fails on the pre-fix code.
+// --------------------------------------------------------------------
+
+#[test]
+fn proof15_mdp_cap_shape_row_sum_not_quadratic() {
+    use crate::leap17::{mdp_q_values, mdp_simulate, Mdp};
+    // Admitted cap shape S=256, A=15 (~983k entries).
+    // transition_prob recomputed the 256-entry row sum on
+    // every call, so one mdp_q_values did ~252M row-sum ops
+    // (~3.2s debug) and a 10k-step simulate ~4.2s, while the
+    // work caps charged only the ~1M-entry cost. Hoisting
+    // the row sum makes both linear in the charged work;
+    // the bound is generous (expected well under 0.1s) and
+    // follows the proof11 elapsed-bound pattern.
+    let (states, actions) = (256usize, 15usize);
+    let row = vec![1.0 / states as f64; states];
+    let mdp = Mdp {
+        num_states: states,
+        num_actions: actions,
+        transitions: vec![vec![row; actions]; states],
+        rewards: (0..states)
+            .map(|_| (0..actions).map(|a| a as f64).collect())
+            .collect(),
+        discount: 0.5,
+    };
+    let start = std::time::Instant::now();
+    let q = mdp_q_values(&mdp, &vec![2.0; states]).unwrap();
+    // Uniform rows: E[V] = 2 exactly, so Q(s, a) = a + 1.
+    for s in 0..states {
+        for a in 0..actions {
+            close(q[s][a], a as f64 + 1.0, 1e-12, "cap-shape Q");
+        }
+    }
+    let sim = mdp_simulate(&mdp, &vec![0; states], 0, 10_000, 42).unwrap();
+    assert_eq!(sim.states.len(), 10_001);
+    assert!(sim.states.iter().all(|&s| s < states));
+    close(sim.discounted_return, 0.0, 0.0, "cap-shape return");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "cap-shape MDP took {:?} (row sum not hoisted?)",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn proof15_beta_binomial_subnormal_alpha_mean() {
+    use crate::leap9::beta_binomial_posterior;
+    // b / a overflowed to inf at subnormal a, so the mean
+    // read 0 although a / (a + b) is the minimum subnormal.
+    let p = beta_binomial_posterior(5e-324, 1.0, 0, 0, 0.95).unwrap();
+    assert_eq!(p.mean, f64::from_bits(1), "beta mean subnormal alpha");
+}
+
+#[test]
+fn proof15_cauchy_pdf_huge_gamma() {
+    use crate::applied::cauchy_pdf;
+    // PI * gamma overflowed to inf before the ScaledFloat
+    // route, zeroing the representable density
+    // 1 / (pi * 1e308) ~ 3.183e-309.
+    rel_close(
+        cauchy_pdf(0.0, 0.0, 1e308).unwrap(),
+        3.183_098_861_837_907e-309,
+        1e-9,
+        "cauchy pdf huge gamma",
+    );
+}
+
+#[test]
+fn proof15_fin_efficiency_sub_subnormal_ml() {
+    use crate::leap23::heat_fin_efficiency;
+    // m = 1e-212 and L = 1e-200 give mL = 1e-412, below the
+    // smallest subnormal: ml.to_f64() underflowed to 0, the
+    // code fell through to 1 / (mL), and refused instead of
+    // returning the tanh(mL) / (mL) -> 1 limit.
+    rel_close(
+        heat_fin_efficiency(1e-200, 1e12, 1e-200, 1e12, 1e-200).unwrap(),
+        1.0,
+        1e-12,
+        "fin sub-subnormal mL",
+    );
+}
+
+#[test]
+fn proof15_box_least_squares_rescaling() {
+    use crate::leap15::box_least_squares;
+    // Lipschitz constant under/overflowed at entry scale
+    // 1e-200 / 1e200, taking the rescale branch; it had no
+    // seeded test. Both problems are min 0.5 (s x - s)^2
+    // over [-10, 10], optimum x = 1 with objective 0.
+    for scale in [1e-200, 1e200] {
+        let sol = box_least_squares(&[vec![scale]], &[scale], -10.0, 10.0, 100).unwrap();
+        close(sol.x[0], 1.0, 1e-9, "box LS rescaled x");
+        close(sol.objective, 0.0, 1e-12, "box LS rescaled objective");
+    }
+}
