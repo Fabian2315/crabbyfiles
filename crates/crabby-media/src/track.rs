@@ -1304,7 +1304,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// FreeOffsets with matching FreeByteCounts naming
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
-/// GPS
+/// Predictor states 1..=3 and ColorMap three SHORT
+/// planes of a power-of-two entry count. GPS
 /// references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
@@ -1521,8 +1522,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0132
                     | 0x013B
                     | 0x013C
+                    | 0x013D
                     | 0x013E
                     | 0x013F
+                    | 0x0140
                     | 0x0142
                     | 0x0143
                     | 0x0144
@@ -1784,6 +1787,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                 < u128::from(pair[1].0) * u128::from(pair[0].1)
                         })
                 }
+                // Predictor: none, horizontal
+                // differencing, or floating point.
+                0x013D => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
+                // ColorMap: three SHORT colour planes
+                // of 2^BitsPerSample entries each (at
+                // least two entries, as a sample states
+                // at least one bit).
+                0x0140 => ty == 3 && n % 3 == 0 && n / 3 >= 2 && (n / 3).is_power_of_two(),
                 0x0142 => {
                     tile_width = true;
                     dim(ty, n, value)
@@ -4164,7 +4175,8 @@ fn icc_tag_element_exact(
         b"meas" => {
             // measurementType: observer (0 unknown, 1
             // 1931, 2 1964), measured XYZ, geometry
-            // (0 unknown, 1 0/45, 2 0/d), flare, and the
+            // (0 unknown, 1 0/45, 2 0/d), flare as a
+            // proportion (u16Fixed16, 0..=1.0), and the
             // standard illuminant (0..=8).
             kind == b"meas"
                 && element.len() == 36
@@ -4173,6 +4185,7 @@ fn icc_tag_element_exact(
                     .iter()
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
                 && u32_at(24) <= 2
+                && u32_at(28) <= 0x1_0000
                 && u32_at(32) <= 8
         }
         b"view" => {
@@ -4751,7 +4764,9 @@ fn icc_tag_element_exact(
 /// LUT model, gray profiles a `kTRC` or LUT, other
 /// spaces a LUT; output profiles also carry `gamt`,
 /// the gamut and preview tags state an output
-/// profile only, and only input profiles may omit
+/// profile only, `lumi` and `view` agree on the
+/// absolute illuminant Y when both are stated, and
+/// only input profiles may omit
 /// the B2A direction. A partial matrix, matrix tags in a
 /// non-RGB space, or a `kTRC` in a non-gray space is
 /// inconsistent on every class. No size cap applies
@@ -4979,6 +4994,18 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
             if (mapped - d50[row] * 65_536).abs() > 256 * 65_536 {
                 return None;
             }
+        }
+    }
+    // The luminance tag states the same absolute Y
+    // (cd/m2) as the viewing-conditions illuminant
+    // XYZ, so lumi and view agree on that Y when both
+    // are stated (the surround Y is separate).
+    if let (Some((_, lumi_at, _)), Some((_, view_at, _))) = (
+        tags.iter().find(|(s, ..)| s == b"lumi"),
+        tags.iter().find(|(s, ..)| s == b"view"),
+    ) {
+        if profile[lumi_at + 12..lumi_at + 16] != profile[view_at + 12..view_at + 16] {
+            return None;
         }
     }
     // Required tags per class: a device link states
@@ -27346,6 +27373,259 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf free aliasing cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof255_heif_icc_meas_flare_lumi_view() {
+        // meas flare is a proportion (u16Fixed16:
+        // 0 = 0%, 0x1_0000 = 100%), so no value past
+        // 1.0 states it. The luminance tag states the
+        // same absolute Y (cd/m2) as the viewing
+        // conditions illuminant XYZ, so lumi and view
+        // agree on that Y when both are stated; the
+        // surround Y is a different quantity.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |adds: &[(&'static [u8; 4], Vec<u8>)]| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            for (sig, _) in adds {
+                tags.retain(|(s, _)| s != sig);
+            }
+            tags.extend_from_slice(adds);
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], words: &[u32]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in words {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        let meas = |flare: u32| elem(b"meas", &[1, 0xF6D6, 0x1_0000, 0xD32D, 1, flare, 1]);
+        add(&extra(&[(b"meas", meas(0))]), true, "pin: meas flare 0");
+        add(
+            &extra(&[(b"meas", meas(0x8000))]),
+            true,
+            "pin: meas flare half",
+        );
+        add(
+            &extra(&[(b"meas", meas(0x1_0000))]),
+            true,
+            "pin: meas flare 100%",
+        );
+        for (flare, label) in [
+            (0x1_0001u32, "meas flare past 100%"),
+            (0x2_0000, "meas flare 200%"),
+            (u32::MAX, "meas flare max"),
+        ] {
+            add(&extra(&[(b"meas", meas(flare))]), false, label);
+        }
+        let view = |illum_y: u32, surround_y: u32| {
+            elem(
+                b"view",
+                &[0xF6D6, illum_y, 0xD32D, 0xF6D6, surround_y, 0xD32D, 1],
+            )
+        };
+        let lumi = |y: i32| p234_xyz(0, y, 0);
+        add(
+            &extra(&[
+                (b"lumi", lumi(0x5_0000)),
+                (b"view", view(0x5_0000, 0x5_0000)),
+            ]),
+            true,
+            "pin: lumi and view Y agree",
+        );
+        add(
+            &extra(&[
+                (b"lumi", lumi(0x5_0000)),
+                (b"view", view(0x5_0000, 0x1_0000)),
+            ]),
+            true,
+            "pin: surround Y differs from lumi",
+        );
+        add(
+            &extra(&[(b"lumi", lumi(0x5_0000))]),
+            true,
+            "pin: lumi alone",
+        );
+        add(
+            &extra(&[(b"view", view(0x5_0000, 0x1_0000))]),
+            true,
+            "pin: view alone",
+        );
+        add(
+            &extra(&[
+                (b"lumi", lumi(0x4_0000)),
+                (b"view", view(0x5_0000, 0x5_0000)),
+            ]),
+            false,
+            "lumi Y below view illuminant Y",
+        );
+        add(
+            &extra(&[
+                (b"lumi", lumi(0x5_0000)),
+                (b"view", view(0x5_0001, 0x5_0000)),
+            ]),
+            false,
+            "view illuminant Y past lumi by one unit",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC meas/lumi/view cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof255_png_exif_predictor_colormap() {
+        // Predictor is a main-IFD SHORT stating 1
+        // (none), 2 (horizontal differencing), or 3
+        // (floating point). ColorMap is a main-IFD
+        // SHORT table of three colour planes with
+        // 2^BitsPerSample entries each, so its count
+        // is three times a power of two of at least
+        // two entries. Neither states in the Exif IFD.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>, extra: &[u8]| rgb(exif(ifd(&[e], 0), extra));
+        for value in [1u16, 2, 3] {
+            add(
+                &single(entry(0x013D, 3, 1, sh(value)), &[]),
+                true,
+                "pin: Predictor stated value",
+            );
+        }
+        for (e, label) in [
+            (entry(0x013D, 3, 1, sh(0)), "Predictor zero"),
+            (entry(0x013D, 3, 1, sh(4)), "Predictor 4"),
+            (entry(0x013D, 4, 1, lg(2)), "Predictor LONG form"),
+            (entry(0x013D, 3, 2, [2, 0, 2, 0]), "Predictor count two"),
+        ] {
+            add(&single(e, &[]), false, label);
+        }
+        // ColorMap tables live past the one-entry
+        // IFD0, which ends at 26.
+        let cmap = |count: u32| {
+            single(
+                entry(0x0140, 3, count, lg(26)),
+                &vec![0u8; 2 * count as usize],
+            )
+        };
+        for count in [6u32, 12, 768] {
+            add(&cmap(count), true, "pin: ColorMap plane count");
+        }
+        for (count, label) in [
+            (3u32, "ColorMap one entry per plane"),
+            (9, "ColorMap three entries per plane"),
+            (7, "ColorMap count not three planes"),
+            (24 * 5, "ColorMap five-times plane count"),
+        ] {
+            add(&cmap(count), false, label);
+        }
+        add(
+            &single(entry(0x0140, 4, 6, lg(26)), &[0u8; 24]),
+            false,
+            "ColorMap LONG form",
+        );
+        // Neither tag states in the Exif IFD: the
+        // pointer IFD0 ends at 26, the Exif IFD's one
+        // entry ends at 44.
+        for (e, extra, label) in [
+            (
+                entry(0x013D, 3, 1, sh(2)),
+                Vec::new(),
+                "Predictor in Exif IFD",
+            ),
+            (
+                entry(0x0140, 3, 6, lg(44)),
+                vec![0u8; 12],
+                "ColorMap in Exif IFD",
+            ),
+        ] {
+            let mut d = ifd(&[e], 0);
+            d.extend_from_slice(&extra);
+            add(
+                &rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &d)),
+                false,
+                label,
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf Predictor/ColorMap cases wrong: {bad:?}"
         );
     }
 }
