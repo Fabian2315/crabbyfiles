@@ -382,22 +382,24 @@ mod tests {
 
     #[test]
     fn tone_curve_point_cap_is_exact() {
-        // Stride sampling plus a pushed endpoint yielded
-        // MAX_CURVE_POINTS + 1 points for some input sizes
-        // (e.g. 8192 points -> stride 128 -> 64 + last).
+        // Past MAX_CURVE_POINTS the curve refuses whole
+        // (proof21); it is not downsampled into a different
+        // curve. Exactly at the cap is accepted.
         let raw: Vec<(f32, f32)> = (0..8192)
             .map(|i| {
                 let x = i as f32 / 8191.0;
                 (x, x)
             })
             .collect();
+        assert!(ToneCurve::new(&raw).points().is_empty());
+        let raw: Vec<(f32, f32)> = (0..MAX_CURVE_POINTS)
+            .map(|i| {
+                let x = i as f32 / (MAX_CURVE_POINTS - 1) as f32;
+                (x, x)
+            })
+            .collect();
         let curve = ToneCurve::new(&raw);
-        assert!(
-            curve.points().len() <= MAX_CURVE_POINTS,
-            "{} points past cap",
-            curve.points().len()
-        );
-        // Endpoints survive the downsample.
+        assert_eq!(curve.points().len(), MAX_CURVE_POINTS);
         assert_eq!(curve.points().first().unwrap().0, 0.0);
         assert_eq!(curve.points().last().unwrap().0, 1.0);
     }

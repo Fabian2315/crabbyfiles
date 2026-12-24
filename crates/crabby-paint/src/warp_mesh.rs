@@ -350,17 +350,22 @@ impl MeshWarp {
     /// Cells whose Jacobian determinant is negative: the mesh
     /// folds over itself there (pixels mirror). Returned as
     /// `(col, row)` cell indices, capped at the cell count.
-    /// `width`/`height` are the canvas size the mesh spans.
+    /// `width`/`height` are the canvas size the mesh spans
+    /// (2..=canvas cap); an invalid mesh or size reads as
+    /// `[(usize::MAX, usize::MAX)]`, not "no folds" (proof21).
     pub fn folded_cells(&self, width: u32, height: u32) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
+        // Invalid mesh/dimensions read as the
+        // `(usize::MAX, usize::MAX)` sentinel (proof21),
+        // never as an empty "no folds" report.
         if !self.valid()
             || width < 2
             || height < 2
             || width > crate::canvas::MAX_CANVAS_DIM
             || height > crate::canvas::MAX_CANVAS_DIM
         {
-            return out;
+            return vec![(usize::MAX, usize::MAX)];
         }
+        let mut out = Vec::new();
         let cell_w = (width - 1) as f32 / (self.cols - 1) as f32;
         let cell_h = (height - 1) as f32 / (self.rows - 1) as f32;
         // Warped position of a control point.

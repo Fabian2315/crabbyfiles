@@ -293,23 +293,26 @@ mod tests {
         for text in ["radius=NaN\n", "opacity=inf\n", "scatter=-inf\n"] {
             assert!(BrushPreset::from_text(text).is_err(), "{text:?}");
         }
-        // A name containing '#' round-trips (sanitised away,
-        // not truncated at parse time into a different name).
+        // A name containing '#' is not a valid preset:
+        // to_text refuses (empty) instead of emitting a
+        // sanitised name (proof21). The sanitized form
+        // round-trips.
         let p = BrushPreset {
             name: "A#B".into(),
             ..BrushPreset::default()
         };
-        let parsed = BrushPreset::from_text(&p.to_text()).expect("round trip");
-        assert_eq!(parsed.name, p.clone().sanitized().name);
-        // Extreme finite path segment: no stamp flood at the
-        // start point from an infinite segment length.
+        assert!(p.to_text().is_empty());
+        let clean = p.clone().sanitized();
+        let parsed = BrushPreset::from_text(&clean.to_text()).expect("round trip");
+        assert_eq!(parsed.name, clean.name);
+        // Extreme finite path segment refuses whole: no
+        // stamp flood, no truncated plan (proof21).
         let stamps = plan_stroke(
             &BrushPreset::default(),
             &[(-3.0e38, 0.0), (3.0e38, 0.0)],
             0xffff_0000,
         );
-        assert!(stamps.len() <= 2, "stamps {}", stamps.len());
-        assert!(stamps.iter().all(|s| s.x.is_finite() && s.y.is_finite()));
+        assert!(stamps.is_empty());
     }
 
     #[test]

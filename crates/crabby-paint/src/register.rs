@@ -39,7 +39,7 @@
 //! canvases refused, total matching work capped at
 //! [`MAX_REGISTER_WORK`] sample comparisons (larger requests
 //! return `None` rather than running for minutes), shifts
-//! and counts clamped, no panics.
+//! and counts refused past their caps, no panics.
 
 use crate::canvas::{blend_over, Canvas};
 use crate::imaging::is_consistent_canvas;
@@ -118,7 +118,8 @@ pub struct TemplateMatch {
     /// Score at the best position (see [`MatchMetric`]).
     pub score: f32,
     /// Best score at any *other* position: a near-tie means
-    /// the match is ambiguous (repeated texture).
+    /// the match is ambiguous (repeated texture). NaN when
+    /// only one position was evaluated.
     pub runner_up: f32,
     /// Positions evaluated.
     pub positions: usize,
@@ -240,8 +241,11 @@ pub fn template_match(
         }
     }
     let (x, y, score) = best?;
-    if !runner_up.is_finite() {
-        runner_up = score;
+    // A single evaluated position has no runner-up: NaN,
+    // not the best score repeated as a fabricated tie
+    // (proof21).
+    if positions_x * positions_y == 1 {
+        runner_up = f32::NAN;
     }
     Some(TemplateMatch {
         x: x as u32,
@@ -284,19 +288,15 @@ pub fn match_score_map(
 /// Parabolic sub-pixel peak offset from a 3×3 score
 /// neighbourhood (row-major, centre = peak). `higher_is_better`
 /// selects peak vs valley fitting. Each axis fits a parabola
-/// through the centre and its two neighbours; the vertex
-/// offset is clamped to ±1. Flat/degenerate input gives
-/// `(0, 0)`; non-finite samples are treated as the centre.
+/// through the centre and its two neighbours. Flat input
+/// gives `(0, 0)`; a non-finite sample, or a vertex outside
+/// the neighbourhood (the centre was not the peak), reads
+/// `(NaN, NaN)` instead of a clamped offset (proof21).
 pub fn subpixel_offset(neighbourhood: &[f32; 9], higher_is_better: bool) -> (f32, f32) {
+    if neighbourhood.iter().any(|v| !v.is_finite()) {
+        return (f32::NAN, f32::NAN);
+    }
     let centre = neighbourhood[4];
-    let get = |i: usize| {
-        let v = neighbourhood[i];
-        if v.is_finite() {
-            v
-        } else {
-            centre
-        }
-    };
     let sign = if higher_is_better { 1.0 } else { -1.0 };
     let axis = |minus: f32, plus: f32| -> f32 {
         let (m, c, p) = (sign * minus, sign * centre, sign * plus);
@@ -304,10 +304,17 @@ pub fn subpixel_offset(neighbourhood: &[f32; 9], higher_is_better: bool) -> (f32
         if denom.abs() < f32::EPSILON {
             0.0
         } else {
-            (0.5 * (m - p) / denom).clamp(-1.0, 1.0)
+            0.5 * (m - p) / denom
         }
     };
-    (axis(get(3), get(5)), axis(get(1), get(7)))
+    let (x, y) = (
+        axis(neighbourhood[3], neighbourhood[5]),
+        axis(neighbourhood[1], neighbourhood[7]),
+    );
+    if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+        return (f32::NAN, f32::NAN);
+    }
+    (x, y)
 }
 
 /// Outcome of [`align_translation`].
@@ -328,8 +335,8 @@ pub struct Alignment {
 
 /// Estimate the integer translation aligning `moving` onto
 /// `reference` by maximising luma NCC over the overlap,
-/// searching shifts within ±`max_shift` (clamped to
-/// `0..=512`). Shifts whose overlap is under 25% of the
+/// searching shifts within ±`max_shift` (`0..=512`, else
+/// refused, proof21). Shifts whose overlap is under 25% of the
 /// smaller canvas are rejected. `None` on inconsistent
 /// canvases, no admissible shift, or work over the cap.
 pub fn align_translation(reference: &Canvas, moving: &Canvas, max_shift: i32) -> Option<Alignment> {
@@ -337,7 +344,9 @@ pub fn align_translation(reference: &Canvas, moving: &Canvas, max_shift: i32) ->
     let mov_l = luma_field(moving)?;
     let (rw, rh) = (reference.width as i32, reference.height as i32);
     let (mw, mh) = (moving.width as i32, moving.height as i32);
-    let max_shift = max_shift.clamp(0, 512);
+    if !(0..=512).contains(&max_shift) {
+        return None;
+    }
     let smaller = (rw * rh).min(mw * mh) as f64;
     let min_overlap = (smaller * 0.25).ceil() as usize;
     // Work estimate: shifts × overlap.
@@ -417,14 +426,17 @@ pub enum ShiftFill {
 }
 
 /// Shift canvas content by `(dx, dy)` (positive = right /
-/// down), same size out. Shifts clamp to ±[`MAX_SHIFT`].
-/// `None` on an inconsistent canvas.
+/// down), same size out. Shifts past ±[`MAX_SHIFT`] refuse
+/// (proof21), as does an inconsistent canvas. Alpha-0
+/// pixels canonicalise in the output.
 pub fn shift_canvas(canvas: &Canvas, dx: i32, dy: i32, fill: ShiftFill) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) || canvas.pixels.len() > MAX_REGISTER_PIXELS {
+    if !is_consistent_canvas(canvas)
+        || canvas.pixels.len() > MAX_REGISTER_PIXELS
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dx)
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dy)
+    {
         return None;
     }
-    let dx = dx.clamp(-MAX_SHIFT, MAX_SHIFT);
-    let dy = dy.clamp(-MAX_SHIFT, MAX_SHIFT);
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let mut out = Canvas::new(canvas.width, canvas.height, 0);
     for y in 0..h {
@@ -448,7 +460,7 @@ pub fn shift_canvas(canvas: &Canvas, dx: i32, dy: i32, fill: ShiftFill) -> Optio
                     }
                 }
             };
-            out.pixels[(y * w + x) as usize] = px;
+            out.pixels[(y * w + x) as usize] = if px >> 24 == 0 { 0 } else { px };
         }
     }
     Some(out)
@@ -456,7 +468,9 @@ pub fn shift_canvas(canvas: &Canvas, dx: i32, dy: i32, fill: ShiftFill) -> Optio
 
 /// Onion-skin: `moving` shifted by `(dx, dy)` composited
 /// over `reference` at `alpha` (0..=1) of its own alpha.
-/// Output is reference-sized. `None` on inconsistent input.
+/// Output is reference-sized. `None` on inconsistent input,
+/// a shift past ±[`MAX_SHIFT`], or alpha outside 0..=1
+/// (proof21).
 pub fn overlay_shifted(
     reference: &Canvas,
     moving: &Canvas,
@@ -468,17 +482,18 @@ pub fn overlay_shifted(
         || !is_consistent_canvas(moving)
         || reference.pixels.len() > MAX_REGISTER_PIXELS
         || moving.pixels.len() > MAX_REGISTER_PIXELS
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dx)
+        || !(-MAX_SHIFT..=MAX_SHIFT).contains(&dy)
+        || !(0.0..=1.0).contains(&alpha)
     {
         return None;
     }
-    let alpha = if alpha.is_finite() {
-        alpha.clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let dx = dx.clamp(-MAX_SHIFT, MAX_SHIFT);
-    let dy = dy.clamp(-MAX_SHIFT, MAX_SHIFT);
     let mut out = reference.clone();
+    for px in &mut out.pixels {
+        if *px >> 24 == 0 {
+            *px = 0;
+        }
+    }
     for y in 0..reference.height as i32 {
         for x in 0..reference.width as i32 {
             let (sx, sy) = (x - dx, y - dy);
@@ -644,8 +659,9 @@ pub struct Corner {
 /// `det - 0.04·trace²`, then 3×3 non-maximum suppression and
 /// a relative threshold (`threshold` is a fraction 0..=1 of
 /// the strongest response). Returns at most `max_corners`
-/// (clamped to [`MAX_CORNERS`]) strongest-first. Flat or
-/// tiny (<3×3) canvases return an empty vec.
+/// (1..=[`MAX_CORNERS`]) strongest-first; threshold or count
+/// out of range, flat, or tiny (<3×3) canvases return an
+/// empty vec (proof21).
 pub fn harris_corners(canvas: &Canvas, threshold: f32, max_corners: usize) -> Vec<Corner> {
     let Some(field) = luma_field(canvas) else {
         return Vec::new();
@@ -654,12 +670,12 @@ pub fn harris_corners(canvas: &Canvas, threshold: f32, max_corners: usize) -> Ve
     if w < 3 || h < 3 {
         return Vec::new();
     }
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.0, 1.0)
-    } else {
-        0.01
-    };
-    let max_corners = max_corners.clamp(1, MAX_CORNERS);
+    // Out-of-range threshold/count refuse (empty, proof21)
+    // instead of clamping/defaulting into a different
+    // corner search.
+    if !(0.0..=1.0).contains(&threshold) || !(1..=MAX_CORNERS).contains(&max_corners) {
+        return Vec::new();
+    }
     // Structure tensor components per pixel.
     let mut sxx = vec![0f64; w * h];
     let mut syy = vec![0f64; w * h];

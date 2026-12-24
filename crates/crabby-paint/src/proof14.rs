@@ -475,21 +475,17 @@ mod tests {
 
     #[test]
     fn proof14_agent_forged_canvas_repair_bounded() {
-        // Repairing a forged 65536x65536/empty canvas must
-        // not allocate the full 8192x8192 product.
+        // A forged 65536x65536/empty canvas is preserved
+        // and reported inconsistent, never repaired or
+        // allocated (proof21).
         let hostile = Canvas {
             width: 65_536,
             height: 65_536,
             pixels: Vec::new(),
         };
         let api = AgentApi::new(hostile, AgentPermissions::default());
-        let info = api.info().unwrap();
-        assert!(
-            info.width as u64 * info.height as u64 <= 16_777_216,
-            "{}x{}",
-            info.width,
-            info.height
-        );
+        assert!(!api.health().unwrap().consistent);
+        assert!(api.info().is_err());
     }
     #[test]
     fn proof14_heightfield_extreme_heights_finite_stats() {

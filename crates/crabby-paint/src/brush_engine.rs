@@ -30,7 +30,7 @@ pub const MAX_PRESET_BYTES: usize = 8_192;
 pub const MAX_PRESET_NAME_CHARS: usize = 64;
 /// Work budget for one [`apply_stamps`] batch: summed
 /// clipped stamp-bbox area. Stamps (65,536) and radius
-/// (1,024 after clamping) were capped separately, but
+/// (at most 1,024) were capped separately, but
 /// their product was ~68B pixel visits on a large canvas.
 pub const MAX_BRUSH_WORK: u64 = 536_870_912;
 
@@ -161,9 +161,11 @@ impl TextureKind {
 }
 
 /// A named brush preset: base geometry plus jitter/scatter/
-/// texture dynamics. Every field is clamped by
-/// [`BrushPreset::sanitized`]; planning sanitizes first, so a
-/// hostile preset cannot produce unbounded work.
+/// texture dynamics. [`BrushPreset::sanitized`] clamps every
+/// field for callers who explicitly want that; planning,
+/// painting and serialising refuse a preset that is not
+/// already sanitised instead of silently applying a
+/// different brush (proof21).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrushPreset {
     pub name: String,
@@ -235,6 +237,13 @@ impl BrushPreset {
         self
     }
 
+    /// True when every field is already in its documented
+    /// range and the name is already sanitised — the
+    /// producer invariant consumers require (proof21).
+    pub(crate) fn is_valid(&self) -> bool {
+        self.clone().sanitized() == *self
+    }
+
     /// Built-in preset shelf (all already sanitized).
     pub fn builtins() -> Vec<BrushPreset> {
         vec![
@@ -302,8 +311,13 @@ impl BrushPreset {
 
     /// Serialize as `key=value` lines (the `.crabbybrush`
     /// interchange text). Round-trips through [`Self::from_text`].
+    /// An unsanitised preset serialises to the empty string
+    /// rather than a sanitised different brush (proof21).
     pub fn to_text(&self) -> String {
-        let p = self.clone().sanitized();
+        if !self.is_valid() {
+            return String::new();
+        }
+        let p = self.clone();
         format!(
             "name={}\nradius={}\nhardness={}\nopacity={}\nspacing={}\n\
              size_jitter={}\nopacity_jitter={}\nhue_jitter={}\nscatter={}\n\
@@ -544,23 +558,36 @@ fn with_alpha_scale(color: u32, scale: f32) -> u32 {
 /// in canvas coordinates). The path is resampled at the
 /// preset's spacing; each stamp draws jitter/scatter from the
 /// seeded PRNG in a fixed order, so plans are reproducible.
-/// Non-finite path points break the polyline (the next finite
-/// point restarts it). Output is capped at
-/// [`MAX_PLANNED_STAMPS`]; input at [`MAX_PATH_POINTS`].
+/// An unsanitised preset, a path past [`MAX_PATH_POINTS`],
+/// a non-finite path point, or a stroke needing more than
+/// [`MAX_PLANNED_STAMPS`] stamps refuses whole (empty plan,
+/// proof21) instead of truncating/skipping into a partial
+/// stroke reported as the plan.
 pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -> Vec<Stamp> {
-    let p = preset.clone().sanitized();
-    let spacing = (p.radius * p.spacing_frac).max(0.5);
+    if !preset.is_valid()
+        || path.len() > MAX_PATH_POINTS
+        || path.iter().any(|(x, y)| !x.is_finite() || !y.is_finite())
+    {
+        return Vec::new();
+    }
+    let p = preset.clone();
+    let spacing = p.radius * p.spacing_frac;
     let mut rng = Rng(p.seed);
     let mut stamps: Vec<Stamp> = Vec::new();
     let mut prev: Option<(f32, f32)> = None;
     let mut carry = 0.0f32; // distance since last stamp
 
-    let emit = |stamps: &mut Vec<Stamp>, rng: &mut Rng, x: f32, y: f32| {
+    // False when the plan must refuse whole: stamp cap
+    // exceeded or jitter produced a non-positive radius.
+    let emit = |stamps: &mut Vec<Stamp>, rng: &mut Rng, x: f32, y: f32| -> bool {
         if stamps.len() >= MAX_PLANNED_STAMPS {
-            return;
+            return false;
         }
         let size_factor = 1.0 + rng.signed() * p.size_jitter;
-        let radius = (p.radius * size_factor).clamp(0.5, MAX_BRUSH_RADIUS * 2.0);
+        let radius = p.radius * size_factor;
+        if !(radius > 0.0 && radius <= MAX_BRUSH_RADIUS * 2.0) {
+            return false;
+        }
         let opacity_factor = 1.0 - rng.unit() * p.opacity_jitter;
         let hue = rng.signed() * p.hue_jitter_deg;
         let scatter_dist = rng.unit() * p.scatter_px;
@@ -574,17 +601,15 @@ pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -
             color,
             angle_deg: angle,
         });
+        true
     };
 
-    for &(x, y) in path.iter().take(MAX_PATH_POINTS) {
-        if !x.is_finite() || !y.is_finite() {
-            prev = None;
-            carry = 0.0;
-            continue;
-        }
+    for &(x, y) in path {
         match prev {
             None => {
-                emit(&mut stamps, &mut rng, x, y);
+                if !emit(&mut stamps, &mut rng, x, y) {
+                    return Vec::new();
+                }
                 carry = 0.0;
             }
             Some((px, py)) => {
@@ -592,19 +617,16 @@ pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -
                 let seg = (dx * dx + dy * dy).sqrt();
                 if !seg.is_finite() {
                     // Extreme finite endpoints overflowed the
-                    // segment length; break the polyline here
-                    // instead of flooding stamps at t=0.
-                    prev = Some((x, y));
-                    carry = 0.0;
-                    continue;
+                    // segment length: refuse the plan rather
+                    // than silently dropping the segment.
+                    return Vec::new();
                 }
                 if seg > 0.0 {
                     let mut travelled = spacing - carry;
                     while travelled <= seg {
                         let t = travelled / seg;
-                        emit(&mut stamps, &mut rng, px + dx * t, py + dy * t);
-                        if stamps.len() >= MAX_PLANNED_STAMPS {
-                            return stamps;
+                        if !emit(&mut stamps, &mut rng, px + dx * t, py + dy * t) {
+                            return Vec::new();
                         }
                         travelled += spacing;
                     }
@@ -625,25 +647,32 @@ pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -
 /// [`MAX_BRUSH_WORK`] before painting: an over-budget batch
 /// refuses whole and unmutated rather than drawing a prefix.
 pub fn apply_stamps(canvas: &mut Canvas, preset: &BrushPreset, stamps: &[Stamp]) -> usize {
-    let p = preset.clone().sanitized();
-    if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+    // Unsanitised preset, inconsistent canvas, over-cap
+    // batch or any invalid stamp refuses whole and
+    // unmutated (proof21); alpha-0 stamps are valid no-ops.
+    if !preset.is_valid()
+        || !canvas.is_consistent()
+        || stamps.len() > MAX_PLANNED_STAMPS
+        || stamps.iter().any(|stamp| {
+            !stamp.x.is_finite()
+                || !stamp.y.is_finite()
+                || !stamp.angle_deg.is_finite()
+                || !(stamp.radius > 0.0 && stamp.radius <= MAX_BRUSH_RADIUS * 2.0)
+        })
+    {
         return 0;
     }
+    let p = preset.clone();
     // Work budget (proof round 8): stamps x bbox area was
     // uncharged. Only stamps that would actually paint are
     // charged, at their canvas-clipped bbox area.
     {
         let mut work: u64 = 0;
-        for stamp in stamps.iter().take(MAX_PLANNED_STAMPS) {
-            if !stamp.x.is_finite()
-                || !stamp.y.is_finite()
-                || !stamp.radius.is_finite()
-                || !stamp.angle_deg.is_finite()
-                || stamp.color >> 24 == 0
-            {
+        for stamp in stamps {
+            if stamp.color >> 24 == 0 {
                 continue;
             }
-            let r = stamp.radius.clamp(0.5, MAX_BRUSH_RADIUS * 2.0);
+            let r = stamp.radius;
             let x0 = ((stamp.x - r - 1.0).floor() as i64).max(0);
             let x1 = ((stamp.x + r + 1.0).ceil() as i64).min(canvas.width as i64 - 1);
             let y0 = ((stamp.y - r - 1.0).floor() as i64).max(0);
@@ -659,15 +688,8 @@ pub fn apply_stamps(canvas: &mut Canvas, preset: &BrushPreset, stamps: &[Stamp])
         }
     }
     let mut changed = 0usize;
-    for stamp in stamps.iter().take(MAX_PLANNED_STAMPS) {
-        if !stamp.x.is_finite()
-            || !stamp.y.is_finite()
-            || !stamp.radius.is_finite()
-            || !stamp.angle_deg.is_finite()
-        {
-            continue;
-        }
-        let r = stamp.radius.clamp(0.5, MAX_BRUSH_RADIUS * 2.0);
+    for stamp in stamps {
+        let r = stamp.radius;
         let x0 = ((stamp.x - r - 1.0).floor() as i32).max(0);
         let x1 = ((stamp.x + r + 1.0).ceil() as i32).min(canvas.width as i32 - 1);
         let y0 = ((stamp.y - r - 1.0).floor() as i32).max(0);
@@ -844,14 +866,15 @@ mod tests {
 
     #[test]
     fn plan_caps_and_survives_hostile_path() {
+        // Over-cap and non-finite paths refuse whole
+        // (empty plan, proof21), never a truncated plan.
         let p = BrushPreset {
             radius: 0.5,
             spacing_frac: 0.02,
             ..BrushPreset::default()
         };
-        let stamps = plan_stroke(&p, &[(0.0, 0.0), (1e7, 0.0)], RED);
-        assert_eq!(stamps.len(), MAX_PLANNED_STAMPS);
-        let stamps = plan_stroke(
+        assert!(plan_stroke(&p, &[(0.0, 0.0), (1e7, 0.0)], RED).is_empty());
+        assert!(plan_stroke(
             &p,
             &[
                 (f32::NAN, 0.0),
@@ -860,8 +883,8 @@ mod tests {
                 (9.0, 9.0),
             ],
             RED,
-        );
-        assert_eq!(stamps.len(), 2);
+        )
+        .is_empty());
         assert!(plan_stroke(&p, &[], RED).is_empty());
     }
 
