@@ -127,6 +127,12 @@ impl Script {
 /// Returns `None` for digits, punctuation, whitespace,
 /// symbols and emoji (not letters of any script here).
 pub fn script_of(c: char) -> Option<Script> {
+    // Block ranges include digits, punctuation and format
+    // characters (e.g. U+FEFF in the Arabic presentation
+    // range, '×' in Latin-1): only letters have a script.
+    if !c.is_alphabetic() {
+        return None;
+    }
     let cp = c as u32;
     let script = match cp {
         0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x024F | 0x1E00..=0x1EFF => Script::Latin,
@@ -466,7 +472,10 @@ pub fn guess_language(text: &str) -> LanguageGuess {
             let (runner_lang, runner) = scored[1];
             // Require at least 2 hits and a margin, or a
             // strong hit rate, before naming a language.
-            let confident = best >= 2 && (best > runner || best * 2 >= tokens.len());
+            // An exact tie is not evidence for the
+            // alphabetically-first language, however high
+            // the hit rate (proof19).
+            let confident = best >= 2 && best > runner;
             if !confident {
                 return LanguageGuess {
                     language: Language::Unknown,

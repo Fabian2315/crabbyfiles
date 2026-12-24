@@ -1466,9 +1466,14 @@ pub fn validate_recipes(recipes: &[Recipe]) -> Result<(Vec<RecipeReport>, Vec<St
     // made validation quadratic and emitted an issue per
     // duplicate dependency.
     let names: std::collections::HashSet<&str> = recipes.iter().map(|r| r.name.as_str()).collect();
+    let mut has_duplicate = false;
     for i in 0..recipes.len() {
         for j in i + 1..recipes.len() {
             if recipes[i].name == recipes[j].name {
+                // Every copy is ambiguous, not only the
+                // later ones (proof19).
+                has_duplicate = true;
+                add_issue(i, format!("duplicate recipe name {:?}", recipes[i].name));
                 add_issue(j, format!("duplicate recipe name {:?}", recipes[j].name));
             }
         }
@@ -1524,7 +1529,11 @@ pub fn validate_recipes(recipes: &[Recipe]) -> Result<(Vec<RecipeReport>, Vec<St
             break;
         }
     }
-    if order.len() < recipes.len() {
+    if has_duplicate {
+        // No trustworthy order over ambiguous names.
+        order.clear();
+    }
+    if order.len() < recipes.len() && !has_duplicate {
         for i in 0..recipes.len() {
             if !done[i] {
                 add_issue(i, "dependency cycle (or depends on one)".into());

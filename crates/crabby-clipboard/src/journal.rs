@@ -618,49 +618,70 @@ impl Journal {
     /// drop net no-ops, so toggling pin five times is one
     /// undo step, not five.
     fn compact(&mut self) {
-        let mut out: Vec<JournalOp> = Vec::with_capacity(self.undo_stack.len());
+        // (op, resulted-from-a-merge): only a merged net
+        // no-op may be dropped. A standalone was==now op
+        // records divergence and must stay so undo can
+        // report it (proof19).
+        let mut out: Vec<(JournalOp, bool)> = Vec::with_capacity(self.undo_stack.len());
         for op in self.undo_stack.drain(..) {
-            match (out.last_mut(), &op) {
+            let merged = match (out.last_mut(), &op) {
+                // Only merge a continuous chain: a second
+                // op whose `was` does not equal the first
+                // op's `now` records divergence, and merging
+                // it away would erase that (proof19).
                 (
-                    Some(JournalOp::PinChanged { id, now, .. }),
+                    Some((JournalOp::PinChanged { id, now, .. }, _)),
                     JournalOp::PinChanged {
                         id: next_id,
+                        was: next_was,
                         now: next_now,
-                        ..
                     },
-                ) if id == next_id => {
+                ) if id == next_id && next_was == now => {
                     *now = *next_now;
+                    true
                 }
                 (
-                    Some(JournalOp::Moved { id, to, .. }),
+                    Some((JournalOp::Moved { id, to, .. }, _)),
                     JournalOp::Moved {
                         id: next_id,
+                        from: next_from,
                         to: next_to,
-                        ..
                     },
-                ) if id == next_id => {
+                ) if id == next_id && next_from == to => {
                     *to = *next_to;
+                    true
                 }
                 (
-                    Some(JournalOp::CopyCountChanged { id, now, .. }),
+                    Some((JournalOp::CopyCountChanged { id, now, .. }, _)),
                     JournalOp::CopyCountChanged {
                         id: next_id,
+                        was: next_was,
                         now: next_now,
-                        ..
                     },
-                ) if id == next_id => {
+                ) if id == next_id && next_was == now => {
                     *now = *next_now;
+                    true
                 }
-                _ => out.push(op),
+                _ => false,
+            };
+            if merged {
+                if let Some((_, flag)) = out.last_mut() {
+                    *flag = true;
+                }
+            } else {
+                out.push((op, false));
             }
         }
-        out.retain(|op| match op {
-            JournalOp::PinChanged { was, now, .. } => was != now,
-            JournalOp::Moved { from, to, .. } => from != to,
-            JournalOp::CopyCountChanged { was, now, .. } => was != now,
-            _ => true,
+        out.retain(|(op, merged)| {
+            !merged
+                || match op {
+                    JournalOp::PinChanged { was, now, .. } => was != now,
+                    JournalOp::Moved { from, to, .. } => from != to,
+                    JournalOp::CopyCountChanged { was, now, .. } => was != now,
+                    _ => true,
+                }
         });
-        self.undo_stack = out;
+        self.undo_stack = out.into_iter().map(|(op, _)| op).collect();
     }
 
     /// Undo the most recent op against live history. On

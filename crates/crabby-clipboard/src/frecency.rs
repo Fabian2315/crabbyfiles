@@ -575,8 +575,11 @@ pub fn staleness_report(
         })
         .collect();
     candidates.sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then(a.id.cmp(&b.id)));
-    candidates.truncate(MAX_FRECENCY_RANKS);
+    // Total over every candidate, not only the listed
+    // page: truncating first silently under-reported
+    // reclaimable bytes (proof19).
     let candidate_bytes = candidates.iter().map(|c| c.bytes as u64).sum();
+    candidates.truncate(MAX_FRECENCY_RANKS);
     Ok(StalenessReport {
         candidates,
         candidate_bytes,

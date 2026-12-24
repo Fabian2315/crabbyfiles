@@ -138,7 +138,7 @@ fn braille_letter(letter: char) -> Option<u8> {
     Some(dots(spec))
 }
 
-fn braille_punctuation(c: char, grade2: bool) -> Option<u8> {
+fn braille_punctuation(c: char, _grade2: bool) -> Option<u8> {
     let spec: &[u8] = match c {
         ',' => &[2],
         ';' => &[2, 3],
@@ -148,11 +148,13 @@ fn braille_punctuation(c: char, grade2: bool) -> Option<u8> {
         '!' => &[2, 3, 5],
         '\'' => &[3],
         '-' => &[3, 6],
-        // In grade 2 the dots-3-4 cell is the "st"
-        // groupsign, so slash is left unsupported there
-        // rather than colliding.
-        '/' if !grade2 => &[3, 4],
-        '&' if !grade2 => &[1, 2, 3, 4, 6],
+        // The dots-3-4 cell is the grade-2 "st" groupsign
+        // and dots-1-2-3-4-6 is the "and" contraction;
+        // from_braille takes no grade, so emitting either
+        // cell for '/' or '&' would silently read back as
+        // "st"/"and". Both are unsupported in both grades
+        // rather than colliding (proof19).
+        '/' | '&' => return None,
         _ => return None,
     };
     Some(dots(spec))
@@ -390,7 +392,7 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
             i += 1;
             continue;
         }
-        let punct = [',', ';', ':', '.', '?', '!', '\'', '-', '/']
+        let punct = [',', ';', ':', '.', '?', '!', '\'', '-']
             .into_iter()
             .find(|&p| braille_punctuation(p, false) == Some(bits));
         match punct {
@@ -533,11 +535,20 @@ pub fn from_morse(text: &str) -> Result<Transcription, String> {
     let mut out = String::new();
     let mut unsupported = 0usize;
     let mut positions: Vec<usize> = Vec::new();
-    for (word_index, word) in text.split('/').enumerate() {
-        if word_index > 0 && !out.is_empty() {
-            out.push(' ');
+    // Token-aware: a standalone "/" token is the word
+    // separator, while "-..-." is the slash character
+    // itself (splitting on every '/' corrupted it).
+    let mut first_word = true;
+    for token in text.split_whitespace() {
+        if token == "/" {
+            if !first_word && !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            first_word = false;
+            continue;
         }
-        for token in word.split_whitespace() {
+        first_word = false;
+        {
             let found = (0u8..128)
                 .map(|b| b as char)
                 .find(|&c| morse_code(c) == Some(token));

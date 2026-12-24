@@ -520,16 +520,23 @@ fn looks_like_pattern(text: &str) -> bool {
 /// `upper == None` for open-ended, or `None` when the
 /// braces are literal text (as most engines treat them).
 fn parse_repeat(chars: &[char], i: usize) -> Option<(usize, u64, Option<u64>)> {
+    // Saturating values: an 11+-digit bound is still a
+    // repeat (and an invalid one), not literal text that
+    // evades InvalidRepeatRange (proof19).
+    let digits = |chars: &[char], j: &mut usize| -> Option<u64> {
+        let mut value: u64 = 0;
+        let mut any = false;
+        while *j < chars.len() && chars[*j].is_ascii_digit() {
+            any = true;
+            value = value
+                .saturating_mul(10)
+                .saturating_add(u64::from(chars[*j] as u8 - b'0'));
+            *j += 1;
+        }
+        any.then_some(value)
+    };
     let mut j = i + 1;
-    let mut lower = String::new();
-    while j < chars.len() && chars[j].is_ascii_digit() && lower.len() < 10 {
-        lower.push(chars[j]);
-        j += 1;
-    }
-    if lower.is_empty() {
-        return None;
-    }
-    let lo: u64 = lower.parse().ok()?;
+    let lo = digits(chars, &mut j)?;
     if j < chars.len() && chars[j] == '}' {
         return Some((j - i + 1, lo, Some(lo)));
     }
@@ -537,19 +544,10 @@ fn parse_repeat(chars: &[char], i: usize) -> Option<(usize, u64, Option<u64>)> {
         return None;
     }
     j += 1;
-    let mut upper = String::new();
-    while j < chars.len() && chars[j].is_ascii_digit() && upper.len() < 10 {
-        upper.push(chars[j]);
-        j += 1;
-    }
+    let hi = digits(chars, &mut j);
     if j >= chars.len() || chars[j] != '}' {
         return None;
     }
-    let hi = if upper.is_empty() {
-        None
-    } else {
-        Some(upper.parse().ok()?)
-    };
     Some((j - i + 1, lo, hi))
 }
 
@@ -1637,12 +1635,56 @@ fn manifest_cargo(text: &str) -> Option<ManifestReport> {
     let mut section = String::new();
     let mut saw_package = false;
     let mut saw_deps = false;
+    // Table-form dependency being collected:
+    // `[dependencies.foo]` then `version = "1"` lines.
+    let mut pending: Option<(String, String, Option<String>)> = None;
+    fn flush(report: &mut ManifestReport, pending: &mut Option<(String, String, Option<String>)>) {
+        if let Some((name, section, req)) = pending.take() {
+            add_dependency(report, &name, req.as_deref(), &section, true);
+        }
+    }
+    // Plain, workspace, and target-specific dependency
+    // sections: `[target.'cfg(unix)'.dependencies]` is as
+    // much a dependency list as `[dependencies]` (proof19).
+    fn is_dep_section(section: &str) -> bool {
+        matches!(
+            section,
+            "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace.dependencies"
+        ) || (section.starts_with("target.")
+            && (section.ends_with(".dependencies")
+                || section.ends_with(".dev-dependencies")
+                || section.ends_with(".build-dependencies")))
+    }
+    fn table_dep_name(section: &str) -> Option<String> {
+        for marker in [
+            "dependencies.",
+            "dev-dependencies.",
+            "build-dependencies.",
+            "workspace.dependencies.",
+        ] {
+            let rest = if let Some(rest) = section.strip_prefix(marker) {
+                Some(rest)
+            } else {
+                section
+                    .rsplit_once(&format!(".{marker}"))
+                    .map(|(_, rest)| rest)
+            };
+            if let Some(name) = rest {
+                let name = name.trim_matches('"');
+                if !name.is_empty() && !name.contains('.') {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        None
+    }
     for raw in text.lines().take(MAX_LEAP19_LINES) {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.starts_with('[') && line.contains(']') {
+            flush(&mut report, &mut pending);
             section = line
                 .trim_start_matches('[')
                 .split(']')
@@ -1653,59 +1695,63 @@ fn manifest_cargo(text: &str) -> Option<ManifestReport> {
             if section == "package" || section == "workspace.package" {
                 saw_package = true;
             }
+            if let Some(name) = table_dep_name(&section) {
+                saw_deps = true;
+                pending = Some((name, section.clone(), None));
+            }
             continue;
         }
-        match section.as_str() {
-            "package" | "workspace.package" => {
-                if report.name.is_none() {
-                    if let Some(v) = toml_string_value(line, "name") {
-                        report.name = safe_label(&v, 96);
-                    }
-                }
-                if report.version.is_none() {
-                    if let Some(v) = toml_string_value(line, "version") {
-                        report.version = safe_version_req(&v);
-                    }
-                }
-                if toml_string_value(line, "license").is_some() {
-                    report.license_present = true;
+        if section == "package" || section == "workspace.package" {
+            if report.name.is_none() {
+                if let Some(v) = toml_string_value(line, "name") {
+                    report.name = safe_label(&v, 96);
                 }
             }
-            "dependencies"
-            | "dev-dependencies"
-            | "build-dependencies"
-            | "workspace.dependencies" => {
-                let Some((lhs, rhs)) = line.split_once('=') else {
-                    continue;
-                };
-                let dep = lhs.trim().trim_matches('"');
-                if dep.is_empty() || dep.contains('.') && !dep.starts_with('"') {
-                    // `foo.version = ...` dotted keys belong
-                    // to an inline table declared elsewhere.
-                    if dep.contains('.') {
-                        continue;
-                    }
+            if report.version.is_none() {
+                if let Some(v) = toml_string_value(line, "version") {
+                    report.version = safe_version_req(&v);
                 }
-                saw_deps = true;
-                let rhs = rhs.trim();
-                if rhs.starts_with('{') {
-                    if rhs.contains("path") || rhs.contains("git") {
-                        add_dependency(&mut report, dep, Some("path:"), &section, true);
-                    } else if let Some(v) = inline_toml_value(rhs, "version") {
-                        add_dependency(&mut report, dep, Some(&v), &section, true);
-                    } else if rhs.contains("workspace") {
-                        add_dependency(&mut report, dep, Some("workspace:"), &section, true);
-                    } else {
-                        add_dependency(&mut report, dep, None, &section, true);
-                    }
+            }
+            if toml_string_value(line, "license").is_some() {
+                report.license_present = true;
+            }
+        } else if is_dep_section(&section) {
+            let Some((lhs, rhs)) = line.split_once('=') else {
+                continue;
+            };
+            let dep = lhs.trim().trim_matches('"');
+            if dep.is_empty() || dep.contains('.') {
+                // `foo.version = ...` dotted keys belong
+                // to an inline table declared elsewhere.
+                continue;
+            }
+            saw_deps = true;
+            let rhs = rhs.trim();
+            if rhs.starts_with('{') {
+                if rhs.contains("path") || rhs.contains("git") {
+                    add_dependency(&mut report, dep, Some("path:"), &section, true);
+                } else if let Some(v) = inline_toml_value(rhs, "version") {
+                    add_dependency(&mut report, dep, Some(&v), &section, true);
+                } else if rhs.contains("workspace") {
+                    add_dependency(&mut report, dep, Some("workspace:"), &section, true);
                 } else {
-                    let v = rhs.trim_matches(['"', '\'']);
-                    add_dependency(&mut report, dep, Some(v), &section, true);
+                    add_dependency(&mut report, dep, None, &section, true);
                 }
+            } else {
+                let v = rhs.trim_matches(['"', '\'']);
+                add_dependency(&mut report, dep, Some(v), &section, true);
             }
-            _ => {}
+        } else if let Some((_, _, req)) = &mut pending {
+            if let Some(v) = toml_string_value(line, "version") {
+                *req = Some(v);
+            } else if line.starts_with("path") || line.starts_with("git") {
+                *req = Some("path:".to_string());
+            } else if line.starts_with("workspace") {
+                *req = Some("workspace:".to_string());
+            }
         }
     }
+    flush(&mut report, &mut pending);
     if !saw_package && !saw_deps {
         return None;
     }
@@ -2561,11 +2607,20 @@ fn fence_report_unchecked(text: &str) -> FenceReport {
 /// directly. Code content is never carried.
 pub fn fence_report_text(text: &str) -> Result<FenceReport, String> {
     check_text(text)?;
+    // Refuse rather than silently truncating at the line
+    // cap, which reported closed blocks as unclosed
+    // (proof19).
+    if text.lines().count() > MAX_LEAP19_LINES {
+        return Err(format!("input exceeds {MAX_LEAP19_LINES} line scan cap"));
+    }
     Ok(fence_report_unchecked(text))
 }
 
 pub fn fence_report_entry(entry: &Entry) -> Result<FenceReport, String> {
     check_entry(entry)?;
+    if entry.text.lines().count() > MAX_LEAP19_LINES {
+        return Err(format!("input exceeds {MAX_LEAP19_LINES} line scan cap"));
+    }
     Ok(fence_report_unchecked(&entry.text))
 }
 
@@ -2767,7 +2822,14 @@ fn canonical_key(word: &str) -> Option<String> {
         if c.is_control() || c.is_whitespace() {
             return None;
         }
-        return Some(c.to_uppercase().collect());
+        // An uppercase that expands (ß -> SS, ligatures)
+        // would mint a canonical form this parser then
+        // rejects; refuse instead (proof19).
+        let upper: String = c.to_uppercase().collect();
+        if upper.chars().count() != 1 {
+            return None;
+        }
+        return Some(upper);
     }
     let lower = w.to_ascii_lowercase();
     let named = match lower.as_str() {
