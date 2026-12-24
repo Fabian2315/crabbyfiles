@@ -966,3 +966,37 @@ mod proof16_tests {
         assert_eq!(skipped, 1);
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_invalid_report_never_no_problems_and_no_injection() {
+        let mut report = GraphicsDiagReport {
+            os_build: "26100".into(),
+            directx_equivalent: "DirectX 12".into(),
+            ..GraphicsDiagReport::default()
+        };
+        report.adapters.push(DisplayAdapter {
+            name: "GPU\nSound Devices\nDescription: Evil".into(),
+            vendor: String::new(),
+            driver_version: "n/a".into(),
+            driver_date: "2026-11-02".into(),
+            vram_mb: MAX_VRAM_MB + 1,
+            feature_level: FeatureLevel::D3d12,
+            outputs: MAX_OUTPUTS + 1,
+        });
+        assert!(report.validate().is_err());
+        assert!(
+            !report.problems().is_empty(),
+            "invalid report claimed no problems"
+        );
+        let text = report.to_text();
+        assert!(!text.contains("No problems found."), "{text}");
+        assert_eq!(
+            text.matches("Sound Devices").count(),
+            1,
+            "injected section: {text}"
+        );
+    }
+}

@@ -751,3 +751,34 @@ mod proof19_tests {
         assert!(child.validate().is_err(), "zero-width name validated");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_forged_bedtime_limit_and_spoof_names_fail_closed() {
+        let mut c = ChildProfile::new("Sam", AgeBand::Under13).unwrap();
+        c.bedtime = Some(BedtimeWindow {
+            start_hour: 200,
+            end_hour: 201,
+        });
+        assert!(!c.is_within_bedtime(12), "invalid window always blocks");
+        c.screen_time_daily_limit_mins = Some(u32::MAX);
+        assert_eq!(c.remaining_minutes(0), Some(MAX_SCREEN_TIME_MINS));
+        assert!(
+            ChildProfile::new("Sam\u{034f}", AgeBand::Under13).is_err(),
+            "U+034F name accepted"
+        );
+        assert!(
+            ChildProfile::new("Sam\u{fff9}", AgeBand::Under13).is_err(),
+            "U+FFF9 name accepted"
+        );
+        let mut c = ChildProfile::new("Sam", AgeBand::Under13).unwrap();
+        c.blocked_categories = vec!["gambling".into()];
+        assert!(
+            c.is_category_blocked("gambling\u{034f}"),
+            "spoofed category bypassed block"
+        );
+        assert!(c.is_category_blocked("gambling\u{fff9}"));
+    }
+}

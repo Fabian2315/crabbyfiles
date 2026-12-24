@@ -1538,3 +1538,32 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_setuid_tryexec_does_not_prove_session_startable() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof24-tryexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("session-prog");
+        std::fs::write(&prog, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        }
+        let content = format!(
+            "[Desktop Entry]\nName=Crabby\nType=Application\nExec=/bin/true\nTryExec={}\n",
+            prog.display()
+        );
+        let parsed = parse_desktop_session("crabby", &content, SessionKind::Wayland, "test");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            parsed.is_none(),
+            "setuid TryExec/Exec proved a session startable"
+        );
+    }
+}

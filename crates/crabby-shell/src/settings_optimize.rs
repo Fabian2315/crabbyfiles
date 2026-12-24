@@ -976,3 +976,56 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_drive(id: &str) -> Drive {
+        Drive {
+            id: id.into(),
+            label: id.into(),
+            media: MediaKind::Ssd,
+            size_bytes: 1 << 40,
+            last_optimized_day: None,
+            fragmentation_pct: None,
+            excluded: false,
+        }
+    }
+    #[test]
+    fn proof24_plan_revalidates_and_record_bounds_and_twins() {
+        let mut s = OptimizeSettings::default();
+        let mut bad = proof24_drive("bad");
+        bad.size_bytes = 0;
+        bad.fragmentation_pct = Some(255);
+        s.drives.push(bad);
+        assert!(s.plan(20_000).is_empty(), "forged drive planned");
+        // Duplicate twins: record applies to both; future day refused.
+        let mut s = OptimizeSettings::default();
+        s.drives = vec![proof24_drive("d0"), proof24_drive("d0")];
+        s.record(HistoryEntry {
+            drive_id: "d0".into(),
+            day: i64::MAX,
+            action: OptimizeAction::Trim,
+            success: true,
+            bytes_affected: None,
+        });
+        assert!(
+            s.drives.iter().all(|d| d.last_optimized_day.is_none()),
+            "future day recorded"
+        );
+        s.record(HistoryEntry {
+            drive_id: "d0".into(),
+            day: 20_000,
+            action: OptimizeAction::Trim,
+            success: true,
+            bytes_affected: None,
+        });
+        assert!(
+            s.drives
+                .iter()
+                .all(|d| d.last_optimized_day == Some(20_000)),
+            "twin left due after record"
+        );
+        assert_eq!(s.plan(20_000).len(), 0, "duplicate drive still planned");
+    }
+}

@@ -1290,3 +1290,42 @@ mod proof15_tests {
         assert!(!prefs.policy.allow_user_switching, "switching weakened");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_conflicting_duplicate_never_weakens_strict_first() {
+        let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\n\
+                    privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\n\
+                    suspend\t1\nsuspend\t0\ngrace\t0\ngrace\t60\n";
+        let prefs = LockPrefs::deserialize(text);
+        assert!(
+            !prefs.policy.show_media_controls,
+            "media re-enabled by duplicate"
+        );
+        assert!(
+            !prefs.policy.allow_user_switching,
+            "switching re-enabled by duplicate"
+        );
+        assert_eq!(
+            prefs.policy.privacy,
+            crate::model::NotificationPrivacy::HideAll
+        );
+        assert_eq!(
+            prefs.policy.idle_minutes,
+            Some(1),
+            "idle weakened by duplicate"
+        );
+        assert!(
+            prefs.policy.lock_on_suspend,
+            "suspend lock weakened by duplicate"
+        );
+        assert_eq!(prefs.policy.grace_secs, 0, "grace widened by duplicate");
+        // Stricter duplicate also wins over a weaker first value.
+        let text = "crabby-lock\t1\nmedia\t1\nmedia\t0\nidle\tnever\nidle\t2\n";
+        let prefs = LockPrefs::deserialize(text);
+        assert!(!prefs.policy.show_media_controls);
+        assert_eq!(prefs.policy.idle_minutes, Some(2));
+    }
+}

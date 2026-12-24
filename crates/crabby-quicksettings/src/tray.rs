@@ -1343,3 +1343,35 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_item(service: &str) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "app".into(),
+            title: "App".into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: "app".into(),
+            tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+    #[test]
+    fn proof24_unique_bus_name_leading_zero_alias_refused() {
+        assert!(!valid_tray_bus_name(":01.42"));
+        assert!(!valid_tray_bus_name(":1.042"));
+        assert!(valid_tray_bus_name(":1.42"));
+        let mut reg = TrayRegistry::new();
+        reg.try_register(proof24_item(":1.42")).unwrap();
+        assert!(reg.try_register(proof24_item(":01.42")).is_err());
+        assert_eq!(reg.len(), 1, "alias became a second identity");
+    }
+}

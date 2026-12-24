@@ -919,3 +919,13 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_battery_full_at_low_percent_refused() {
+        assert!(parse_battery("BAT0", "Battery", "20", "Full").is_none());
+        assert!(parse_battery("BAT0", "Battery", "99", "Full").is_some());
+    }
+}

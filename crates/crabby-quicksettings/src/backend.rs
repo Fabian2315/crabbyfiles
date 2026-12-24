@@ -2256,3 +2256,20 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_pactl_positive_volume_without_mute_evidence_unverified() {
+        let text = "Volume: front-left: 19660 /  30% / -31.39 dB,   front-right: 19660 /  30% / -31.39 dB\n";
+        assert_eq!(
+            parse_readback(&Change::Slider(Slider::Volume, 30), "pactl", text),
+            None,
+            "pactl volume alone verified an audible positive volume"
+        );
+        // Zero volume needs no mute evidence.
+        let zero = "Volume: front-left: 0 /  0% / -inf dB\n";
+        let _ = zero;
+    }
+}

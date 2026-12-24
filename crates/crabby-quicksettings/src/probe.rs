@@ -789,3 +789,21 @@ mod proof23_tests {
         assert_eq!(s.brightness, 70, "forged 255 seeded as full brightness");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_battery_full_at_low_percent_not_plugged_full() {
+        assert!(
+            parse_battery("20", "Full", "BAT0").is_none(),
+            "20% Full claimed full"
+        );
+        assert!(parse_battery("89", "Full", "BAT0").is_none());
+        assert!(
+            parse_battery("0", "Not charging", "BAT0").is_none(),
+            "0% not-charging claimed plugged"
+        );
+        assert!(parse_battery("99", "Full", "BAT0").is_some());
+    }
+}

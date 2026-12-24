@@ -2084,3 +2084,28 @@ mod proof19_tests {
         assert_ne!(cache_key(&one), cache_key(&two));
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_observation_age_not_laundered_by_fetch_time() {
+        // Observation 90 minutes before fetch: honest age is
+        // 90m and the reading is already stale, not "0s ago".
+        let body = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:00","temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
+        let r = parse_forecast(body, "Bethlehem, PA", 5_400).unwrap();
+        assert!(
+            r.is_stale(5_400),
+            "90m-old observation claimed fresh: {}",
+            r.freshness_label(5_400)
+        );
+        assert!(
+            r.freshness_label(5_400).contains("1h ago"),
+            "{}",
+            r.freshness_label(5_400)
+        );
+        // Observation an hour in the future is refused, not
+        // labelled updated now.
+        assert!(parse_forecast(body, "Bethlehem, PA", -3_600).is_err());
+    }
+}

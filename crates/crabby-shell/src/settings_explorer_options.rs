@@ -962,3 +962,37 @@ mod proof17_tests {
         assert!(forged.validate().is_err(), "duplicate entries validated");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_malformed_folder_view_claims_path_and_to_text_canonical() {
+        let text = "explorer.folder_view=/home/u:garbage:name:true\n\
+                    explorer.folder_view=/home/u:icons:name:true\n";
+        let (s, skipped) = ExplorerSettings::from_text(text).unwrap();
+        assert!(
+            s.folder_views.recall("/home/u").is_none(),
+            "malformed twin surrendered path"
+        );
+        assert_eq!(skipped, 2);
+        let mut s = ExplorerSettings::default();
+        for _ in 0..2 {
+            s.folder_views.entries.push(FolderViewEntry {
+                path: "/docs".into(),
+                view_mode: FolderViewMode::Icons,
+                sort_key: SortKey::Name,
+                ascending: true,
+            });
+        }
+        s.folder_views.entries.push(FolderViewEntry {
+            path: "/bad\u{7}path".into(),
+            view_mode: FolderViewMode::Icons,
+            sort_key: SortKey::Name,
+            ascending: true,
+        });
+        let (back, skipped) = ExplorerSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(back.folder_views.entries.len(), 1);
+        assert_eq!(skipped, 0, "to_text emitted duplicate/control folder views");
+    }
+}

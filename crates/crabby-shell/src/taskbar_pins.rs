@@ -1020,3 +1020,52 @@ mod proof22_tests {
         assert_eq!(loaded.pins()[0].label, "Files");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_jump_deserialize_first_wins_cap_and_click_dedupes() {
+        let lists =
+            JumpLists::deserialize("task\tfiles\tnew\tNew window\ntask\tfiles\tnew\tEvil\n");
+        assert_eq!(
+            lists.get("files").unwrap().tasks[0].label,
+            "New window",
+            "duplicate task last-wins"
+        );
+        // Junk apps with invalid labels must not claim cap slots.
+        let mut text = String::new();
+        for i in 0..MAX_JUMP_LIST_APPS {
+            text.push_str(&format!("task\tjunk{i}\tt\t\u{202e}\n"));
+        }
+        text.push_str("task\tfiles\tnew\tNew window\n");
+        let lists = JumpLists::deserialize(&text);
+        assert!(
+            lists.get("files").is_some(),
+            "junk apps crowded out real app"
+        );
+        // Forged group: duplicate windows / focused not in group.
+        let g = TaskbarGroup {
+            app_id: "files".into(),
+            windows: vec![1, 1],
+            focused_window: Some(1),
+            urgent: false,
+            all_minimized: false,
+        };
+        assert_eq!(
+            g.primary_click(),
+            ClickAction::Minimize(1),
+            "cycle to itself"
+        );
+        let g = TaskbarGroup {
+            windows: vec![1, 2],
+            focused_window: Some(99),
+            ..g
+        };
+        assert_eq!(
+            g.primary_click(),
+            ClickAction::Focus(1),
+            "foreign focus cycled to second"
+        );
+    }
+}

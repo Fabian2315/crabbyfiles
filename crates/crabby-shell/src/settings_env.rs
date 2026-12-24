@@ -1142,3 +1142,63 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_to_text_no_injection_and_twins_consumed() {
+        let set = EnvSet {
+            user: vec![
+                EnvVar {
+                    name: "A\nsystem.PATH".into(),
+                    value: "/evil".into(),
+                },
+                EnvVar {
+                    name: "GOOD".into(),
+                    value: "x".into(),
+                },
+                EnvVar {
+                    name: "GOOD".into(),
+                    value: "y".into(),
+                },
+            ],
+            system: vec![],
+        };
+        let text = set.to_text();
+        assert!(
+            !text.contains("system.PATH"),
+            "injected system line: {text:?}"
+        );
+        let back = EnvSet::from_text(&text).unwrap();
+        assert_eq!(back.set.get("PATH"), None);
+        assert_eq!(
+            back.set.get("GOOD"),
+            Some("x"),
+            "duplicate emitted last-wins"
+        );
+        // set/remove consume forged twins.
+        let mut set = EnvSet {
+            user: vec![
+                EnvVar {
+                    name: "PATH".into(),
+                    value: "old".into(),
+                },
+                EnvVar {
+                    name: "PATH".into(),
+                    value: "stale".into(),
+                },
+            ],
+            system: vec![],
+        };
+        set.set(Scope::User, "PATH", "new").unwrap();
+        assert_eq!(set.user.iter().filter(|v| v.name == "PATH").count(), 1);
+        assert_eq!(set.get("PATH"), Some("new"));
+        set.user.push(EnvVar {
+            name: "PATH".into(),
+            value: "stale".into(),
+        });
+        set.remove(Scope::User, "PATH").unwrap();
+        assert_eq!(set.get("PATH"), None, "stale twin survived remove");
+    }
+}

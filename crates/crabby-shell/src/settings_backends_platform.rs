@@ -2691,3 +2691,28 @@ mod proof18_tests {
         assert_eq!(parse_win_brightness("50 60"), None);
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_netsh_duplicate_radio_and_pmset_percent() {
+        let text = "Name : Wi-Fi\nRadio status : Hardware Off / Software Off\nRadio status : Hardware On / Software On\nState : disconnected\n";
+        let (_, radio) = parse_netsh_wlan(text);
+        assert_eq!(radio, Some(false), "second Radio status overwrote off");
+        let batt = parse_pmset_batt(
+            "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1) 250%; charging; 1:23 remaining present: true\n",
+        );
+        assert!(
+            batt.is_none() || batt.as_ref().unwrap().pct.is_none(),
+            "250% clamped to full: {batt:?}"
+        );
+        let batt = parse_pmset_batt(
+            "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1) 87.5%; discharging; 1:23 remaining present: true\n",
+        );
+        assert!(
+            batt.is_none() || batt.as_ref().unwrap().pct != Some(5),
+            "87.5% read as 5%: {batt:?}"
+        );
+    }
+}

@@ -669,3 +669,67 @@ mod proof20_tests {
         assert_eq!(skipped, 2, "duplicates not counted");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_face(source: FontSource) -> FontFace {
+        FontFace {
+            family: "Crabby Sans".into(),
+            style: "Regular".into(),
+            weight: 400,
+            format: FontFormat::TrueType,
+            source,
+            enabled: true,
+        }
+    }
+    #[test]
+    fn proof24_duplicate_twins_and_to_text_canonical() {
+        let mut inv = FontInventory {
+            faces: vec![
+                proof24_face(FontSource::User),
+                proof24_face(FontSource::User),
+            ],
+        };
+        inv.set_enabled("Crabby Sans", "Regular", false).unwrap();
+        assert!(
+            inv.families(true).is_empty(),
+            "hidden twin still listed enabled"
+        );
+        // System twin first must not shield the removable user twin.
+        let mut inv = FontInventory {
+            faces: vec![
+                proof24_face(FontSource::System),
+                proof24_face(FontSource::User),
+            ],
+        };
+        inv.remove("Crabby Sans", "Regular").unwrap();
+        assert_eq!(inv.faces.len(), 1);
+        assert_eq!(inv.faces[0].source, FontSource::System);
+        // to_text emits only valid deduplicated faces.
+        let mut bad = proof24_face(FontSource::User);
+        bad.weight = 0;
+        let inv = FontInventory {
+            faces: vec![
+                proof24_face(FontSource::User),
+                proof24_face(FontSource::User),
+                bad,
+            ],
+        };
+        let (back, skipped) = FontInventory::from_text(&inv.to_text()).unwrap();
+        assert_eq!(back.faces.len(), 1);
+        assert_eq!(skipped, 0, "to_text emitted unparseable faces");
+        let settings = FontsSettings {
+            inventory: FontInventory::default(),
+            preview_text: "bad\u{7}preview".into(),
+            show_hidden: false,
+        };
+        let (back, skipped) = FontsSettings::from_text_counted(&settings.to_text()).unwrap();
+        assert_eq!(
+            skipped, 0,
+            "control preview emitted: {:?}",
+            back.preview_text
+        );
+        assert!(!back.preview_text.contains('\u{7}'));
+    }
+}

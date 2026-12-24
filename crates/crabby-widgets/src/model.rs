@@ -1350,3 +1350,28 @@ mod proof23_tests {
         assert_eq!(sanitise_title("a\u{fff0}b\u{e0000}c\u{e0080}d"), "abcd");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_remove_consumes_duplicate_id_twins() {
+        let mut board = Board::starter();
+        let id = board.widgets[0].id;
+        board.widgets[1].id = id;
+        board.remove(id).unwrap();
+        assert!(
+            board.widgets.iter().all(|w| w.id != id),
+            "duplicate twin survived remove"
+        );
+        // Other id mutations refuse ambiguous twins instead of
+        // acting on the first and reporting success.
+        let mut board = Board::starter();
+        let id = board.widgets[0].id;
+        board.widgets[1].id = id;
+        assert!(
+            board.move_by(id, 1).is_err(),
+            "move_by acted on ambiguous twin"
+        );
+    }
+}

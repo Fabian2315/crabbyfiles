@@ -738,3 +738,32 @@ mod proof22_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_exposure_invalid_and_case_variant_users() {
+        let mut s = RemoteSettings::default();
+        s.desktop.enabled = true;
+        s.desktop.port = 0;
+        s.assistance.enabled = true;
+        s.assistance.require_password = false;
+        assert_eq!(
+            s.exposure(),
+            RemoteExposure::None,
+            "invalid remote claimed exposure"
+        );
+        let mut d = RemoteDesktopSettings::default();
+        d.add_allowed_user("Alice").unwrap();
+        assert!(
+            d.add_allowed_user("alice").is_err(),
+            "case-variant duplicate user"
+        );
+        d.remove_allowed_user("ALICE").unwrap();
+        assert!(
+            d.allowed_users.is_empty(),
+            "case-variant removal left user allowed"
+        );
+    }
+}

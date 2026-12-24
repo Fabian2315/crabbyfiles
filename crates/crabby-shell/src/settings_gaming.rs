@@ -4216,3 +4216,54 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof24_game_mode_readback_failure_not_claimed() {
+        let mut cfg = GameModeSettings::default();
+        cfg.enabled = true;
+        cfg.power_profile = PowerProfile::Performance;
+        // Read-back command fails: must not claim "(read back)".
+        let runner = MockRunner::new()
+            .on(
+                &["powerprofilesctl", "set", "performance"],
+                CommandOutput::ok(""),
+            )
+            .on(&["powerprofilesctl", "get"], CommandOutput::fail("boom"))
+            .on(
+                &["gamemoded", "-s"],
+                CommandOutput::ok("gamemode is not currently active\n"),
+            );
+        let out = apply_game_mode_with(&cfg, &runner);
+        assert_eq!(
+            out.status,
+            ExecStatus::Failed,
+            "failed read-back claimed: {}",
+            out.message
+        );
+        // Daemon wording: "not currently active" is inactive.
+        let runner = MockRunner::new()
+            .on(
+                &["powerprofilesctl", "set", "performance"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["powerprofilesctl", "get"],
+                CommandOutput::ok("performance\n"),
+            )
+            .on(
+                &["gamemoded", "-s"],
+                CommandOutput::ok("gamemode is not currently active\n"),
+            );
+        let out = apply_game_mode_with(&cfg, &runner);
+        assert!(out.applied(), "{}", out.message);
+        assert!(
+            !out.message.contains("daemon active"),
+            "inactive daemon claimed active: {}",
+            out.message
+        );
+    }
+}

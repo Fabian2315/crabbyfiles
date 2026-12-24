@@ -1399,3 +1399,44 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_clock() -> DigestClock {
+        DigestClock {
+            now_unix: 1_000_000,
+            weekday: Weekday::Monday,
+            minute_of_day: 9 * 60,
+        }
+    }
+    #[test]
+    fn proof24_schedule_math_validates_and_dup_ids_collapse() {
+        assert!(
+            DigestSchedule::new("x", 1, 90, 0b1_1111).minute_of_day >= 1_440,
+            "1:90 normalised to 02:30"
+        );
+        assert!(DigestSchedule::new("x", 24, 0, 0b1_1111).minute_of_day >= 1_440);
+        let mut p = DigestPolicy::default();
+        p.schedules = vec![DigestSchedule::new("morning", 8, 0, 0xFF)];
+        p.due_window_mins = 9_999;
+        assert_eq!(
+            next_release(&p, &proof24_clock()),
+            None,
+            "mask 0xFF treated as every day"
+        );
+        assert_eq!(
+            due_schedule(&p, &proof24_clock()),
+            None,
+            "huge due window clamped"
+        );
+        // Duplicate notification ids appear once.
+        let p = DigestPolicy::default();
+        let items = vec![
+            Notification::new(7, "Mail", "Hi", "b", Urgency::Critical, 999_000),
+            Notification::new(7, "Mail", "Hi again", "b", Urgency::Critical, 999_100),
+        ];
+        let plan = plan_notification_digest(&items, &p, &proof24_clock());
+        assert_eq!(plan.deliver_now, vec![7], "duplicate id delivered twice");
+    }
+}

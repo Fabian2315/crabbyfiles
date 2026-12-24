@@ -1415,3 +1415,26 @@ mod proof23_tests {
         assert!(!report.want_follow, "follow claimed to a missing workspace");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::demo_wm;
+    #[test]
+    fn proof24_rules_snap_applies_after_initial_state_restore() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        let resolved = ResolvedPlacement {
+            snap: Some(SnapZone::LeftHalf),
+            initial_state: Some(WindowState::Normal),
+            ..Default::default()
+        };
+        apply_to_window(&mut wm, id, &resolved, None);
+        assert_eq!(
+            wm.window(id).unwrap().placement,
+            Placement::Snapped(SnapZone::LeftHalf),
+            "snap silently dropped before restore"
+        );
+    }
+}

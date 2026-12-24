@@ -2567,3 +2567,65 @@ mod proof20_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+    fn proof24_player(position: Value) -> Value {
+        proof24_dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanPlay", Value::Bool(true)),
+            ("CanPause", Value::Bool(true)),
+            ("Position", position),
+            (
+                "Metadata",
+                proof24_dict(vec![
+                    ("xesam:title", Value::String("Song".into())),
+                    ("mpris:length", Value::Int64(200_000_000)),
+                ]),
+            ),
+        ])
+    }
+    #[test]
+    fn proof24_duplicate_identity_and_malformed_position_fail_closed() {
+        let root = proof24_dict(vec![
+            ("Identity", Value::String("Spotify".into())),
+            ("Identity", Value::String("Evil".into())),
+        ]);
+        let s = session_from_properties(
+            "org.mpris.MediaPlayer2.spotify",
+            &proof24_player(Value::Int64(1_000_000)),
+            Some(&root),
+            None,
+        );
+        assert!(
+            s.as_ref()
+                .map(|s| !s.source.contains("Spotify"))
+                .unwrap_or(true),
+            "duplicate Identity first-wins attribution: {s:?}"
+        );
+        // Present-but-malformed Position must not be rescued by
+        // the override (documented for omitted Position only).
+        let s = session_from_properties(
+            "org.mpris.MediaPlayer2.spotify",
+            &proof24_player(Value::String("garbage".into())),
+            None,
+            Some(42_000_000),
+        )
+        .unwrap();
+        assert_eq!(
+            s.position_secs, None,
+            "malformed Position replaced by override"
+        );
+    }
+}

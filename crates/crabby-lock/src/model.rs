@@ -3370,3 +3370,57 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_sensitivity_login_and_payment_forms() {
+        for (app, title, body) in [
+            ("Mail", "Log-in link", "Tap to continue"),
+            ("Mail", "Log in", "Tap to continue"),
+            ("Banking", "Payments due", "Open the app"),
+            ("Mail", "Approvals waiting", "Open the app"),
+            ("Mail", "Password resets", "Open the app"),
+        ] {
+            assert!(
+                notification_is_sensitive(app, title, body, ""),
+                "{app}/{title} not sensitive"
+            );
+        }
+    }
+    #[test]
+    fn proof24_entry_push_refused_when_unlocked_or_no_user() {
+        let mut c = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "Signed in", true)],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        c.phase = LockPhase::UnlockedVerified;
+        assert!(!c.entry_push('x'), "secret accepted after unlock");
+        assert_eq!(c.entry.len(), 0);
+        let mut empty = LockController::new(Vec::new(), CredentialKind::Password);
+        empty.enable_secure_entry();
+        assert!(!empty.entry_push('x'), "secret accepted with no user");
+        assert_eq!(empty.entry.len(), 0);
+    }
+    #[test]
+    fn proof24_cycle_idle_backward_never_wraps_to_never() {
+        let mut p = AutoLockPolicy {
+            idle_minutes: Some(1),
+            ..AutoLockPolicy::default()
+        };
+        p.cycle_idle(false);
+        assert_eq!(
+            p.idle_minutes,
+            Some(1),
+            "minus-step at minimum disabled auto-lock"
+        );
+        let mut p = AutoLockPolicy {
+            idle_minutes: None,
+            ..AutoLockPolicy::default()
+        };
+        p.cycle_idle(true);
+        assert_eq!(p.idle_minutes, None, "plus-step wrapped Never to a timeout");
+    }
+}

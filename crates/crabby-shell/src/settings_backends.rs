@@ -2445,3 +2445,17 @@ mod proof19_tests {
         assert!(plan_display_mode(&caps, "HDMI-1", "1920x1080", Some("59.94"), None).is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_ip_brief_loopback_aliases_and_dupes() {
+        let ifaces = parse_ip_brief("lo UNKNOWN 127.0.0.1/8\nlo0 UP 127.0.0.1/8\nlo:0 UP 127.0.0.1/8\nwlan0 UP 192.168.1.5/24\nwlan0 DOWN\n");
+        assert_eq!(
+            ifaces,
+            vec![("wlan0".to_string(), "UP".to_string())],
+            "{ifaces:?}"
+        );
+    }
+}

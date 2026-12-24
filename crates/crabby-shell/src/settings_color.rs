@@ -763,3 +763,40 @@ mod proof20_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: "d".into(),
+            class,
+        }
+    }
+    #[test]
+    fn proof24_duplicate_profile_identity_ambiguous_and_spoof_refused() {
+        let mut s = ColorSettings::default();
+        s.profiles = vec![
+            proof24_profile("sRGB.icc", DeviceClass::Display),
+            proof24_profile("sRGB.icc", DeviceClass::Printer),
+        ];
+        s.assignments = vec![("mon".into(), DeviceClass::Display, "sRGB.icc".into())];
+        assert_eq!(
+            s.effective_profile("mon", DeviceClass::Display),
+            None,
+            "ambiguous profile served"
+        );
+        assert!(s
+            .install(proof24_profile("sRGB\u{202e}icc.icc", DeviceClass::Display))
+            .is_err());
+        let mut s = ColorSettings::default();
+        s.install(proof24_profile("ok.icc", DeviceClass::Display))
+            .unwrap();
+        assert!(
+            s.assign("mon\u{202e}", DeviceClass::Display, "ok.icc")
+                .is_err(),
+            "spoof device accepted"
+        );
+    }
+}

@@ -1382,3 +1382,32 @@ mod proof17_tests {
         assert_eq!(texts, ["real"], "real to-do crowded out by spoof junk");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_serialize_board_canonicalises_forged_board() {
+        let mut board = Board::starter();
+        board.widgets[1].id = board.widgets[0].id;
+        board.next_id = u64::MAX;
+        board.widgets[0].config.title = "Hi\u{202e}\u{7f}there".into();
+        let text = serialize_board(&board);
+        let back = deserialize_board(&text).expect("serialized board rejected by own loader");
+        let mut ids: Vec<u64> = back.widgets.iter().map(|w| w.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            back.widgets.len(),
+            "duplicate ids survived serialize"
+        );
+        assert!(
+            back.widgets
+                .iter()
+                .all(|w| !w.config.title.contains('\u{202e}')),
+            "spoof title survived serialize"
+        );
+        assert!(back.next_id <= crate::model::MAX_WIDGET_ID + 1);
+    }
+}

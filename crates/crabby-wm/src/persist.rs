@@ -1540,3 +1540,21 @@ mod proof23_tests {
         assert_eq!(alt_tab_filter(&wm, "real"), vec![id]);
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::demo_wm;
+    #[test]
+    fn proof24_alt_tab_filter_spoof_only_query_matches_nothing() {
+        let wm = demo_wm();
+        assert!(
+            alt_tab_filter(&wm, "\u{202e}\u{200b}").is_empty(),
+            "spoof-only query returned full MRU"
+        );
+        assert!(
+            !alt_tab_filter(&wm, "").is_empty(),
+            "empty query should list MRU"
+        );
+    }
+}

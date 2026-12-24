@@ -887,3 +887,69 @@ mod proof23_tests {
         assert!(skipped >= 1, "duplicate not counted");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_disk(id: &str, gib: u64) -> PoolDisk {
+        PoolDisk {
+            id: id.into(),
+            bytes: gib << 30,
+            health: DiskHealth::Healthy,
+        }
+    }
+    #[test]
+    fn proof24_overcommit_against_usable_and_thin_promises_count() {
+        // Mirror usable is 1 GiB (smallest disk); a thin 50 GiB
+        // mirror is overcommitted however big the other disk is.
+        let mut pool = StoragePool::default();
+        pool.add_disk(proof24_disk("a", 100)).unwrap();
+        pool.add_disk(proof24_disk("b", 1)).unwrap();
+        pool.add_space(Space {
+            name: "Data".into(),
+            resiliency: Resiliency::Mirror,
+            provisioned_bytes: 50 << 30,
+            thin: true,
+        })
+        .unwrap();
+        assert!(
+            pool.overcommitted(),
+            "thin mirror beyond usable not flagged"
+        );
+        // A fixed space must account for existing thin promises.
+        let mut pool = StoragePool::default();
+        pool.add_disk(proof24_disk("a", 10)).unwrap();
+        pool.add_disk(proof24_disk("b", 10)).unwrap();
+        pool.add_space(Space {
+            name: "Thin".into(),
+            resiliency: Resiliency::Simple,
+            provisioned_bytes: 20 << 30,
+            thin: true,
+        })
+        .unwrap();
+        assert!(
+            pool.add_space(Space {
+                name: "Fixed".into(),
+                resiliency: Resiliency::Simple,
+                provisioned_bytes: 20 << 30,
+                thin: false,
+            })
+            .is_err(),
+            "fixed space ignored thin promise"
+        );
+        // Parity raw consumption rounds up, never truncates.
+        let mut pool = StoragePool::default();
+        for id in ["a", "b", "c"] {
+            pool.add_disk(proof24_disk(id, 10)).unwrap();
+        }
+        pool.spaces.push(Space {
+            name: "P".into(),
+            resiliency: Resiliency::Parity,
+            provisioned_bytes: 100,
+            thin: true,
+        });
+        assert_eq!(pool.allocated_raw_bytes(), 150);
+        pool.spaces[0].provisioned_bytes = 101;
+        assert_eq!(pool.allocated_raw_bytes(), 152, "parity raw truncated");
+    }
+}

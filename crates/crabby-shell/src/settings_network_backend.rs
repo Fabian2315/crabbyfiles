@@ -1221,3 +1221,19 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_ufw_status_exact() {
+        assert_eq!(parse_ufw_status("Status: active\n"), Some(true));
+        assert_eq!(parse_ufw_status("Status: inactive\n"), Some(false));
+        assert_eq!(
+            parse_ufw_status("Status: activex\n"),
+            None,
+            "forged active claimed firewall on"
+        );
+        assert_eq!(parse_ufw_status("Status: inactive (something)\n"), None);
+    }
+}

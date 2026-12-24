@@ -1064,3 +1064,43 @@ mod proof23_tests {
         assert_eq!(a.undo_depth(), 0, "undo depth readable without can_read");
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn forged_api(state: QuickState) -> AgentApi {
+        AgentApi::new(
+            state,
+            crate::tray::demo_registry(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+    #[test]
+    fn proof24_noop_success_not_manufactured_from_forged_state() {
+        let mut state = QuickState::default();
+        state.brightness = 200;
+        let mut a = forged_api(state);
+        let out = a.set_slider(0, "brightness", 100, true);
+        assert!(
+            out.as_ref()
+                .map(|s| !s.contains("already set"))
+                .unwrap_or(true),
+            "forged brightness 200 claimed already 100: {out:?}"
+        );
+        let mut state = QuickState::default();
+        state.airplane = true;
+        state.wifi = true;
+        let mut a = forged_api(state);
+        let out = a.set_toggle(0, "wifi", true, true);
+        assert!(
+            out.as_ref()
+                .map(|s| !s.contains("already set"))
+                .unwrap_or(true),
+            "airplane+wifi claimed already set: {out:?}"
+        );
+    }
+}

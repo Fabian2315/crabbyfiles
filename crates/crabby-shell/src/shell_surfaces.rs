@@ -21107,3 +21107,26 @@ mod proof6_tests {
         )));
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_desktop_show_icons_exact_and_first_wins() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof24-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            desktop_prefs_path(&dir),
+            "crabby-desktop-prefs\t1\nshow\t0\nshow\tgarbage\n",
+        )
+        .unwrap();
+        let surface = DesktopSurface::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !surface.show_icons,
+            "garbage/duplicate show flipped icons back on"
+        );
+    }
+}

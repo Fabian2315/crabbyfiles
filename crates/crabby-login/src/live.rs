@@ -1803,3 +1803,21 @@ mod proof23_tests {
         assert!(is_wrapper_program("/bin/busybox.static"));
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_setuid_setgid_session_program_not_trusted() {
+        assert!(
+            !program_trusted(Path::new("/usr/bin/session"), 0o4755, 0),
+            "setuid trusted"
+        );
+        assert!(
+            !program_trusted(Path::new("/usr/bin/session"), 0o2755, 0),
+            "setgid trusted"
+        );
+        assert!(!program_trusted(Path::new("/home/u/session"), 0o4755, 1000));
+        assert!(program_trusted(Path::new("/usr/bin/session"), 0o0755, 0));
+    }
+}

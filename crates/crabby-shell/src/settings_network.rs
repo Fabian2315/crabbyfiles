@@ -5955,3 +5955,27 @@ mod proof10b_tests {
         assert!(parse_if_inet6(&format!("{addr} 02 40 20 80 eth0 junk\n")).is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof24_radio_readback_exact_vocabulary() {
+        for reported in ["enabled-ish", "enabled\njunk", "disabledx"] {
+            let runner = MockRunner::new()
+                .on(&["nmcli", "radio", "wifi", "on"], CommandOutput::ok(""))
+                .on(
+                    &["nmcli", "radio", "wifi"],
+                    CommandOutput::ok(format!("{reported}\n")),
+                );
+            let out = apply_agent_action_with(&AgentAction::SetWifiEnabled(true), &runner);
+            assert_eq!(
+                out.status,
+                BackendStatus::Failed,
+                "read-back {reported:?} claimed applied: {}",
+                out.message
+            );
+        }
+    }
+}
