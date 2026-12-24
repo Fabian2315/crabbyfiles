@@ -90,7 +90,6 @@ pub const MAX_PATCH_WORK: u64 = 8_000_000;
 
 /// A JSON value. Numbers keep their source text so round-trips
 /// are exact; use [`JsonValue::as_f64`] for arithmetic.
-#[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
@@ -100,6 +99,130 @@ pub enum JsonValue {
     /// Members in insertion order; keys are unique in values
     /// produced by the parser (later duplicates replace).
     Object(Vec<(String, JsonValue)>),
+}
+
+// Manual Clone/PartialEq/Debug/Drop (proof21): the derived
+// impls recursed once per nesting level, overflowing the
+// stack on a forged deep tree even though validation
+// refused it (an older test mem::forget the value to dodge
+// the drop). Mirrors structured::JsonValue.
+impl Clone for JsonValue {
+    fn clone(&self) -> JsonValue {
+        let mut stack: Vec<(&JsonValue, bool)> = vec![(self, false)];
+        let mut done: Vec<JsonValue> = Vec::new();
+        while let Some((value, visited)) = stack.pop() {
+            match value {
+                JsonValue::Null => done.push(JsonValue::Null),
+                JsonValue::Bool(b) => done.push(JsonValue::Bool(*b)),
+                JsonValue::Number(n) => done.push(JsonValue::Number(n.clone())),
+                JsonValue::String(v) => done.push(JsonValue::String(v.clone())),
+                JsonValue::Array(items) => {
+                    if visited {
+                        let children = done.split_off(done.len() - items.len());
+                        done.push(JsonValue::Array(children));
+                    } else {
+                        stack.push((value, true));
+                        for item in items.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+                JsonValue::Object(entries) => {
+                    if visited {
+                        let values = done.split_off(done.len() - entries.len());
+                        let cloned = entries.iter().map(|(k, _)| k.clone()).zip(values).collect();
+                        done.push(JsonValue::Object(cloned));
+                    } else {
+                        stack.push((value, true));
+                        for (_, item) in entries.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+            }
+        }
+        done.pop().unwrap_or(JsonValue::Null)
+    }
+}
+
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &JsonValue) -> bool {
+        let mut stack: Vec<(&JsonValue, &JsonValue)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (JsonValue::Null, JsonValue::Null) => {}
+                (JsonValue::Bool(x), JsonValue::Bool(y)) if x == y => {}
+                (JsonValue::Number(x), JsonValue::Number(y)) if x == y => {}
+                (JsonValue::String(x), JsonValue::String(y)) if x == y => {}
+                (JsonValue::Array(xs), JsonValue::Array(ys)) if xs.len() == ys.len() => {
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                (JsonValue::Object(xs), JsonValue::Object(ys)) if xs.len() == ys.len() => {
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        stack.push((vx, vy));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl std::fmt::Debug for JsonValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let _guard = Guard;
+        if depth >= 64 {
+            return f.write_str("\u{2026}");
+        }
+        match self {
+            JsonValue::Null => f.write_str("Null"),
+            JsonValue::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            JsonValue::Number(n) => f.debug_tuple("Number").field(n).finish(),
+            JsonValue::String(v) => f.debug_tuple("String").field(v).finish(),
+            JsonValue::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            JsonValue::Object(entries) => f.debug_tuple("Object").field(entries).finish(),
+        }
+    }
+}
+
+impl Drop for JsonValue {
+    fn drop(&mut self) {
+        let mut stack: Vec<JsonValue> = Vec::new();
+        match self {
+            JsonValue::Array(items) => stack.append(items),
+            JsonValue::Object(entries) => {
+                stack.extend(entries.drain(..).map(|(_, v)| v));
+            }
+            _ => {}
+        }
+        while let Some(mut child) = stack.pop() {
+            match &mut child {
+                JsonValue::Array(items) => stack.append(items),
+                JsonValue::Object(entries) => {
+                    stack.extend(entries.drain(..).map(|(_, v)| v));
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl JsonValue {
@@ -139,8 +262,16 @@ impl JsonValue {
     /// Structural equality with numeric comparison for numbers,
     /// as RFC 6902 `test` requires (`1` equals `1.0`).
     pub fn json_eq(&self, other: &JsonValue) -> bool {
-        // Callers validate depth first where input is forged;
-        // depth here is bounded by that validation or the parser.
+        self.json_eq_depth(other, 0)
+    }
+
+    fn json_eq_depth(&self, other: &JsonValue, depth: usize) -> bool {
+        // Fail closed past a depth no validated value can
+        // reach (proof21: direct forged-deep calls recursed
+        // to stack overflow).
+        if depth > MAX_JSON_DEPTH {
+            return false;
+        }
         match (self, other) {
             (JsonValue::Number(a), JsonValue::Number(b)) => {
                 // Exact decimal comparison (proof16: the f64
@@ -154,7 +285,7 @@ impl JsonValue {
                 }
             }
             (JsonValue::Array(a), JsonValue::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.json_eq(y))
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.json_eq_depth(y, depth + 1))
             }
             (JsonValue::Object(a), JsonValue::Object(b)) => {
                 // Distinct-entry matching (proof9): first-match
@@ -175,7 +306,7 @@ impl JsonValue {
                 a.iter().all(|(k, v)| {
                     by_key.get(k.as_str()).is_some_and(|candidates| {
                         candidates.iter().any(|&idx| {
-                            if !used[idx] && v.json_eq(&b[idx].1) {
+                            if !used[idx] && v.json_eq_depth(&b[idx].1, depth + 1) {
                                 used[idx] = true;
                                 true
                             } else {
@@ -1158,7 +1289,11 @@ pub fn apply_json_patch(document: &JsonValue, patch: &JsonValue) -> Result<JsonV
                 return Err(JsonError::plain(format!("unknown patch op {other:?}")));
             }
         }
-        // Re-validate growth so a patch cannot inflate past caps.
+        // Re-validate growth so a patch cannot inflate past
+        // caps, charging its cost (proof21: validation
+        // rehashed every key after every op, uncharged, so
+        // ops x key-bytes escaped the work budget).
+        charge(json_scalar_bytes(&root) as u64 + doc_nodes)?;
         validate_json_value(&root)?;
     }
     Ok(root)
@@ -1193,6 +1328,13 @@ pub fn merge_patch(target: &JsonValue, patch: &JsonValue) -> Result<JsonValue, J
         // Indexed members (proof18: retain/find per patch
         // key was quadratic on wide objects). Tombstones
         // preserve member order for null deletions.
+        // Charge the level clone (proof21: every level
+        // cloned all members incl. the nested subtree,
+        // scalar bytes charged only once overall).
+        *work = work.saturating_add(json_scalar_bytes(target) as u64);
+        if *work > MAX_PATCH_WORK {
+            return Err(JsonError::plain("merge patch work budget exceeded"));
+        }
         let mut members: Vec<Option<(String, JsonValue)>> = match target {
             JsonValue::Object(existing) => existing.iter().cloned().map(Some).collect(),
             _ => Vec::new(),
@@ -1257,9 +1399,10 @@ pub fn diff_json_patch(before: &JsonValue, after: &JsonValue) -> Result<JsonValu
         if depth > MAX_JSON_DEPTH || ops.len() > MAX_PATCH_OPS {
             return Err(JsonError::plain("diff exceeds caps"));
         }
-        if before.json_eq(after) {
-            return Ok(());
-        }
+        // No whole-subtree json_eq pre-check (proof21: it
+        // rehashed every nested key at every ancestor,
+        // depth^2 work). Structural recursion finds
+        // equality; scalars compare in the fallthrough.
         match (before, after) {
             (JsonValue::Object(a), JsonValue::Object(b)) => {
                 // Indexed lookups (proof18: find/any per key
@@ -1298,7 +1441,9 @@ pub fn diff_json_patch(before: &JsonValue, after: &JsonValue) -> Result<JsonValu
                 Ok(())
             }
             _ => {
-                ops.push(op("replace", path, Some(after)));
+                if !before.json_eq(after) {
+                    ops.push(op("replace", path, Some(after)));
+                }
                 Ok(())
             }
         }
@@ -3544,6 +3689,18 @@ struct IniParseIndex {
     total_entries: usize,
 }
 
+/// Cap retained INI/dotenv diagnostics (proof21: they were
+/// unbounded, one String per malformed/duplicate line up
+/// to the 100k line cap). Overflow sets truncated.
+fn push_capped_diag(diagnostics: &mut Vec<String>, truncated: &mut bool, msg: String) {
+    const MAX_RETAINED_DIAGNOSTICS: usize = 200;
+    if diagnostics.len() < MAX_RETAINED_DIAGNOSTICS {
+        diagnostics.push(msg);
+    } else {
+        *truncated = true;
+    }
+}
+
 fn ini_set(
     doc: &mut IniDocument,
     index: &mut IniParseIndex,
@@ -3570,9 +3727,13 @@ fn ini_set(
     };
     let entry_key = (section_idx, key.to_ascii_lowercase());
     if let Some(&entry_idx) = index.entries.get(&entry_key) {
-        doc.diagnostics.push(format!(
-            "line {line}: duplicate key {key:?} in section {section_name:?} (later value wins)"
-        ));
+        // No raw key/section names in diagnostics
+        // (proof21: they echoed verbatim into logs).
+        push_capped_diag(
+            &mut doc.diagnostics,
+            &mut doc.truncated,
+            format!("line {line}: duplicate key in section (later value wins)"),
+        );
         let existing = &mut doc.sections[section_idx].entries[entry_idx];
         existing.value = value.to_string();
         existing.line = line;
@@ -3637,32 +3798,45 @@ pub fn parse_ini(text: &str) -> IniDocument {
                 Some((name, tail)) => {
                     let name = name.trim();
                     if name.is_empty() {
-                        doc.diagnostics
-                            .push(format!("line {line_no}: empty section name"));
+                        push_capped_diag(
+                            &mut doc.diagnostics,
+                            &mut doc.truncated,
+                            format!("line {line_no}: empty section name"),
+                        );
                         continue;
                     }
                     if !tail.trim().is_empty() && !tail.trim().starts_with([';', '#']) {
-                        doc.diagnostics
-                            .push(format!("line {line_no}: junk after section header"));
+                        push_capped_diag(
+                            &mut doc.diagnostics,
+                            &mut doc.truncated,
+                            format!("line {line_no}: junk after section header"),
+                        );
                     }
                     if !seen_sections.insert(name.to_ascii_lowercase()) {
-                        doc.diagnostics.push(format!(
-                            "line {line_no}: section {name:?} repeated (merged)"
-                        ));
+                        push_capped_diag(
+                            &mut doc.diagnostics,
+                            &mut doc.truncated,
+                            format!("line {line_no}: section repeated (merged)"),
+                        );
                     }
                     current_section = name.to_string();
                 }
-                None => doc
-                    .diagnostics
-                    .push(format!("line {line_no}: unterminated section header")),
+                None => push_capped_diag(
+                    &mut doc.diagnostics,
+                    &mut doc.truncated,
+                    format!("line {line_no}: unterminated section header"),
+                ),
             }
             continue;
         }
         // key = value | key: value | bare key (empty value)
         let split = line.find(['=', ':']);
         if split.is_none() && line.contains(char::is_whitespace) {
-            doc.diagnostics
-                .push(format!("line {line_no}: expected key = value"));
+            push_capped_diag(
+                &mut doc.diagnostics,
+                &mut doc.truncated,
+                format!("line {line_no}: expected key = value"),
+            );
             continue;
         }
         let (key, raw_value) = match split {
@@ -3670,7 +3844,11 @@ pub fn parse_ini(text: &str) -> IniDocument {
             None => (line, ""),
         };
         if key.is_empty() {
-            doc.diagnostics.push(format!("line {line_no}: empty key"));
+            push_capped_diag(
+                &mut doc.diagnostics,
+                &mut doc.truncated,
+                format!("line {line_no}: empty key"),
+            );
             continue;
         }
         let value = if raw_value.len() >= 2
@@ -3875,14 +4053,20 @@ pub fn parse_dotenv(text: &str) -> EnvDocument {
             line = rest.trim_start();
         }
         let Some(eq) = line.find('=') else {
-            doc.diagnostics
-                .push(format!("line {line_no}: expected KEY=value"));
+            push_capped_diag(
+                &mut doc.diagnostics,
+                &mut doc.truncated,
+                format!("line {line_no}: expected KEY=value"),
+            );
             continue;
         };
         let key = line[..eq].trim();
         if !valid_env_key(key) {
-            doc.diagnostics
-                .push(format!("line {line_no}: invalid variable name {key:?}"));
+            push_capped_diag(
+                &mut doc.diagnostics,
+                &mut doc.truncated,
+                format!("line {line_no}: invalid variable name"),
+            );
             continue;
         }
         let mut raw_value = line[eq + 1..].trim().to_string();
@@ -3900,8 +4084,11 @@ pub fn parse_dotenv(text: &str) -> EnvDocument {
                 }
             }
             if !closed {
-                doc.diagnostics
-                    .push(format!("line {line_no}: unterminated quoted value"));
+                push_capped_diag(
+                    &mut doc.diagnostics,
+                    &mut doc.truncated,
+                    format!("line {line_no}: unterminated quoted value"),
+                );
             }
         }
         let value =
@@ -3915,9 +4102,11 @@ pub fn parse_dotenv(text: &str) -> EnvDocument {
                 strip_inline_comment(&raw_value).trim().to_string()
             };
         if let Some(&existing_idx) = index.get(key) {
-            doc.diagnostics.push(format!(
-                "line {line_no}: duplicate variable {key:?} (later value wins)"
-            ));
+            push_capped_diag(
+                &mut doc.diagnostics,
+                &mut doc.truncated,
+                format!("line {line_no}: duplicate variable (later value wins)"),
+            );
             doc.entries[existing_idx].value = value;
             doc.entries[existing_idx].line = line_no;
         } else if doc.entries.len() >= MAX_INI_ENTRIES {

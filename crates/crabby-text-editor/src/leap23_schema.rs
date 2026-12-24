@@ -962,10 +962,10 @@ impl<'a> Gen<'a> {
         if let Some(subs) = s.get("allOf").and_then(as_arr) {
             let (mut merged, mut first) = (Vec::new(), None);
             for sub in subs {
-                seq!(let value = self.gen(sub, depth + 1)?; first = first.or(Some(value.clone())););
-                match value {
+                seq!(let mut value = self.gen(sub, depth + 1)?; first = first.or(Some(value.clone())););
+                match &mut value {
                     V::Object(props) => {
-                        for (key, v) in props {
+                        for (key, v) in props.drain(..) {
                             seq!(merged.retain(|(k, _)| *k != key); merged.push((key, v)););
                         }
                     }

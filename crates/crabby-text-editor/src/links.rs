@@ -244,18 +244,43 @@ impl LinkReport {
 /// Markdown label matching: case-insensitive, internal
 /// whitespace collapsed, trimmed.
 pub fn normalize_label(label: &str) -> String {
+    // Bounded stored form without collisions (proof21):
+    // truncating at 256 chars made distinct long labels
+    // equal, so a reference resolved to the wrong
+    // definition. Keep a 256-char prefix plus an FNV-1a
+    // hash and length of the full normalised stream;
+    // definitions and uses pass through here alike, so
+    // equality is preserved and distinct labels differ.
     let mut out = String::new();
     let mut pending_space = false;
-    for ch in label.chars().take(256) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut total = 0usize;
+    let feed = |out: &mut String, hash: &mut u64, total: &mut usize, ch: char| {
+        let mut buf = [0u8; 4];
+        for &b in ch.encode_utf8(&mut buf).as_bytes() {
+            *hash ^= u64::from(b);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *total += 1;
+        if *total <= 256 {
+            out.push(ch);
+        }
+    };
+    for ch in label.chars() {
         if ch.is_whitespace() {
-            pending_space = !out.is_empty();
+            pending_space = total > 0;
         } else {
             if pending_space {
-                out.push(' ');
+                feed(&mut out, &mut hash, &mut total, ' ');
                 pending_space = false;
             }
-            out.extend(ch.to_lowercase());
+            for lower in ch.to_lowercase() {
+                feed(&mut out, &mut hash, &mut total, lower);
+            }
         }
+    }
+    if total > 256 {
+        out.push_str(&format!("#{hash:016x}:{total}"));
     }
     out
 }
@@ -1115,22 +1140,28 @@ pub fn audit_links(text: &str) -> LinkReport {
     }
     let scanned = &text[..scan_end];
 
-    let mut in_fence: Option<u8> = None; // b'`' or b'~'
+    // (fence byte, run length): a ```` fence is not closed
+    // by a ``` line inside it, and a fence indented 4+
+    // spaces is indented code, not a fence (proof21;
+    // heading_ops/outline already tracked run length).
+    let mut in_fence: Option<(u8, usize)> = None;
     let mut base = 0usize;
     for (idx, raw_line) in scanned.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let line_no = idx + 1;
-        let trimmed = line.trim_start();
-        let fence_char = if trimmed.starts_with("```") {
-            Some(b'`')
-        } else if trimmed.starts_with("~~~") {
-            Some(b'~')
+        let trimmed = line.trim_start_matches(' ');
+        let fence = if line.len() - trimmed.len() <= 3
+            && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
+        {
+            let byte = trimmed.as_bytes()[0];
+            let run = trimmed.bytes().take_while(|&b| b == byte).count();
+            Some((byte, run))
         } else {
             None
         };
-        match (in_fence, fence_char) {
+        match (in_fence, fence) {
             (None, Some(f)) => in_fence = Some(f),
-            (Some(f), Some(g)) if f == g => in_fence = None,
+            (Some((f, open_run)), Some((g, run))) if f == g && run >= open_run => in_fence = None,
             (None, None) => {
                 if parse_definition(&mut sc, line, line_no) {
                     // Footnote note text may still hold links:

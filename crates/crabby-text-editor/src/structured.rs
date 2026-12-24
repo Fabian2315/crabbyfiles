@@ -186,6 +186,10 @@ struct DiagSink<'a> {
     text: &'a str,
     out: Vec<Diagnostic>,
     truncated: bool,
+    /// Any error seen, retained or dropped past the cap
+    /// (proof21: an error after 200 warnings was dropped
+    /// and the report claimed valid).
+    saw_error: bool,
     /// (offset, line, col) of the last diagnostic: offsets
     /// arrive mostly in increasing order, and recomputing
     /// line/col from byte 0 per diagnostic made a report
@@ -199,10 +203,14 @@ impl<'a> DiagSink<'a> {
             text,
             out: Vec::new(),
             truncated: false,
+            saw_error: false,
             line_col_cache: (0, 0, 0),
         }
     }
     fn push(&mut self, kind: DiagKind, severity: Severity, offset: usize, msg: impl Into<String>) {
+        if severity == Severity::Error {
+            self.saw_error = true;
+        }
         if self.out.len() >= MAX_DIAGNOSTICS {
             self.truncated = true;
             return;
@@ -706,12 +714,33 @@ fn collect_dupes(root: &JsonValue, out: &mut Vec<String>) -> usize {
                             if !seen.insert(k.as_str()) {
                                 total += 1;
                                 if out.len() < MAX_DIAGNOSTICS {
+                                    // Cap path bytes (proof21:
+                                    // each of 200 paths copied a
+                                    // 200k ancestor key,
+                                    // amplifying diagnostics
+                                    // ~200x the input).
+                                    const MAX_PATH_BYTES: usize = 512;
                                     let mut path = String::from("$");
                                     for seg in &segments {
-                                        path.push_str(seg);
+                                        if path.len() >= MAX_PATH_BYTES {
+                                            break;
+                                        }
+                                        let room = MAX_PATH_BYTES - path.len();
+                                        let mut end = room.min(seg.len());
+                                        while end > 0 && !seg.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        path.push_str(&seg[..end]);
                                     }
-                                    path.push('.');
-                                    path.push_str(k);
+                                    if path.len() < MAX_PATH_BYTES {
+                                        path.push('.');
+                                        let room = MAX_PATH_BYTES - path.len();
+                                        let mut end = room.min(k.len());
+                                        while end > 0 && !k.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        path.push_str(&k[..end]);
+                                    }
                                     out.push(path);
                                 }
                             }
@@ -1162,11 +1191,14 @@ pub fn validate_json(text: &str) -> StructuredReport {
                 );
             }
         }
-        Err(d) => sink.out.push(d),
+        Err(d) => {
+            sink.saw_error = true;
+            sink.out.push(d);
+        }
     }
     StructuredReport {
         kind: StructuredKind::Json,
-        valid: sink.out.iter().all(|d| d.severity != Severity::Error),
+        valid: !sink.saw_error,
         diagnostics: sink.out,
         truncated: sink.truncated,
         stats,
@@ -1596,7 +1628,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
     }
     StructuredReport {
         kind: StructuredKind::Xml,
-        valid: sink.out.iter().all(|d| d.severity != Severity::Error),
+        valid: !sink.saw_error,
         diagnostics: sink.out,
         truncated: sink.truncated,
         stats,
@@ -1861,7 +1893,7 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
     }
     StructuredReport {
         kind: StructuredKind::Yaml,
-        valid: sink.out.iter().all(|d| d.severity != Severity::Error),
+        valid: !sink.saw_error,
         diagnostics: sink.out,
         truncated: sink.truncated,
         stats,

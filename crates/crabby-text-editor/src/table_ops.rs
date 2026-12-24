@@ -377,6 +377,10 @@ pub fn interpolate_missing(
     if col >= table.col_count() {
         return Err(format!("column index {col} out of range"));
     }
+    // Shape first (proof21): rectangular returns over-cap
+    // forged tables unpadded, then r[col] panicked on
+    // short rows. Sibling ops already checked.
+    check_shape(table.row_count(), table.col_count())?;
     let mut out = rectangular(table);
     let start = if has_header && !out.rows.is_empty() {
         1
@@ -411,8 +415,14 @@ pub fn interpolate_missing(
                 for (k, slot) in values.iter().enumerate().take(j).skip(i) {
                     let _ = slot;
                     let t = (k - (i - 1)) as f64 / span;
-                    out.rows[start + k][col] = format_number(a + (b - a) * t);
-                    filled += 1;
+                    // Weighted form (proof21): (b - a)
+                    // overflowed for extreme anchors, the
+                    // gap wrote empty yet counted filled.
+                    let v = a * (1.0 - t) + b * t;
+                    if v.is_finite() {
+                        out.rows[start + k][col] = format_number(v);
+                        filled += 1;
+                    }
                 }
             }
         }
@@ -441,15 +451,25 @@ pub struct Filter {
     pub value: String,
 }
 
-fn cell_matches(cell: &str, filter: &Filter) -> bool {
-    let numeric = match (parse_cell_number(cell), parse_cell_number(&filter.value)) {
+/// Filter with per-value work done once (proof21: the
+/// value was lowercased and re-parsed for every row, so a
+/// 200k value over 2k rows allocated ~400 MB).
+struct PreparedFilter<'a> {
+    filter: &'a Filter,
+    lower_value: String,
+    numeric_value: Option<f64>,
+}
+
+fn cell_matches(cell: &str, prepared: &PreparedFilter) -> bool {
+    let filter = prepared.filter;
+    let numeric = match (parse_cell_number(cell), prepared.numeric_value) {
         (Some(a), Some(b)) => Some((a, b)),
         _ => None,
     };
     match filter.op {
         FilterOp::Empty => cell.trim().is_empty(),
         FilterOp::NonEmpty => !cell.trim().is_empty(),
-        FilterOp::Contains => cell.to_lowercase().contains(&filter.value.to_lowercase()),
+        FilterOp::Contains => cell.to_lowercase().contains(&prepared.lower_value),
         FilterOp::Eq => numeric.map_or(cell == filter.value, |(a, b)| a == b),
         FilterOp::Ne => numeric.map_or(cell != filter.value, |(a, b)| a != b),
         FilterOp::Gt => numeric.map_or(cell > filter.value.as_str(), |(a, b)| a > b),
@@ -471,12 +491,24 @@ pub fn filter_rows(table: &Table, has_header: bool, filters: &[Filter]) -> Resul
     } else {
         0
     };
+    let prepared: Vec<PreparedFilter> = filters
+        .iter()
+        .map(|filter| PreparedFilter {
+            filter,
+            lower_value: if filter.op == FilterOp::Contains {
+                filter.value.to_lowercase()
+            } else {
+                String::new()
+            },
+            numeric_value: parse_cell_number(&filter.value),
+        })
+        .collect();
     let mut out = table.clone();
     let mut rows: Vec<Vec<String>> = table.rows[..start].to_vec();
     for row in &table.rows[start..] {
-        if filters
+        if prepared
             .iter()
-            .all(|f| cell_matches(row.get(f.col).map(|s| s.as_str()).unwrap_or(""), f))
+            .all(|f| cell_matches(row.get(f.filter.col).map(|s| s.as_str()).unwrap_or(""), f))
         {
             rows.push(row.clone());
         }
@@ -739,6 +771,11 @@ pub fn join(
     let right = rectangular(right);
     check_shape(0, left.col_count() + right.col_count().saturating_sub(1))?;
     let right_body: Vec<&Vec<String>> = right.rows.iter().skip(1).collect();
+    // Output byte budget (proof21): rows/cols were capped
+    // but not bytes, so duplicate-key matches cloned a
+    // huge cell once per match without bound.
+    const MAX_JOIN_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+    let mut output_bytes = 0usize;
     let mut rows: Vec<Vec<String>> = Vec::new();
     if let (Some(lh), Some(rh)) = (left.rows.first(), right.rows.first()) {
         let mut header = lh.clone();
@@ -770,6 +807,18 @@ pub fn join(
                         "join would exceed row cap ({MAX_TABLE_ROWS}); refusing whole"
                     ));
                 }
+                output_bytes = output_bytes
+                    .saturating_add(lrow.iter().map(|c| c.len()).sum::<usize>())
+                    .saturating_add(
+                        rrow.iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != right_key)
+                            .map(|(_, c)| c.len())
+                            .sum::<usize>(),
+                    );
+                if output_bytes > MAX_JOIN_OUTPUT_BYTES {
+                    return Err("join would exceed output byte cap; refusing whole".to_string());
+                }
                 let mut row = lrow.clone();
                 row.extend(
                     rrow.iter()
@@ -783,6 +832,10 @@ pub fn join(
         if !matched && kind == JoinKind::Left {
             if rows.len() >= MAX_TABLE_ROWS {
                 return Err(format!("join would exceed row cap ({MAX_TABLE_ROWS})"));
+            }
+            output_bytes = output_bytes.saturating_add(lrow.iter().map(|c| c.len()).sum::<usize>());
+            if output_bytes > MAX_JOIN_OUTPUT_BYTES {
+                return Err("join would exceed output byte cap; refusing whole".to_string());
             }
             let mut row = lrow.clone();
             row.resize(
@@ -897,6 +950,11 @@ pub fn format_number(v: f64) -> String {
     }
     if v == v.trunc() && v.abs() < 1e15 {
         return format!("{}", v as i64);
+    }
+    if v.abs() >= 1e16 {
+        // Compact exponent form (proof21: 1e308 rendered
+        // as a 309-digit decimal cell).
+        return format!("{v:e}");
     }
     let s = format!("{v:.10}");
     let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
@@ -1764,6 +1822,13 @@ impl Parser<'_> {
                     };
                 self.pos = if cond { then_start } else { else_start };
                 let v = self.expr()?;
+                // The branch must be consumed exactly
+                // (proof21: IF(1>0, 1 2, 3) returned Ok(1),
+                // silently ignoring the trailing token).
+                let expected = if cond { else_start - 1 } else { end - 1 };
+                if self.pos != expected {
+                    return Err("unexpected token in IF branch".to_string());
+                }
                 self.pos = end;
                 Ok(v)
             }

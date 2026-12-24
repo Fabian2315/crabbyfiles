@@ -169,16 +169,39 @@ pub fn raggedness(lines: &[String], width: usize) -> u64 {
 /// fenced code pass through; final-newline presence is
 /// preserved. Balanced mode uses [`wrap_balanced`] per
 /// paragraph.
-/// Fence char if the line opens/closes a fenced code block
-/// (backtick or tilde fences; only the same char closes).
-fn fence_char(line: &str) -> Option<char> {
-    let t = line.trim_start();
-    if t.starts_with("```") {
-        Some('`')
-    } else if t.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
+/// Fence marker if the line opens/closes a fenced code
+/// block: (char, run length). Only the same char with a
+/// run at least as long closes (proof21: a ```` fence was
+/// closed by a ``` line inside it, so code was reflowed /
+/// linted / auto-fixed as prose); 4+ spaces of indent is
+/// indented code, not a fence.
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return None;
+    }
+    let first = t.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let run = t.chars().take_while(|&c| c == first).count();
+    (run >= 3).then_some((first, run))
+}
+
+/// Advance fence state for one line; true when the line is
+/// a fence marker (opening, or closing with a long-enough
+/// run of the same char).
+fn fence_step(in_fence: &mut Option<(char, usize)>, line: &str) -> bool {
+    match (*in_fence, fence_marker(line)) {
+        (None, Some(marker)) => {
+            *in_fence = Some(marker);
+            true
+        }
+        (Some((open, open_run)), Some((c, run))) if c == open && run >= open_run => {
+            *in_fence = None;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -204,15 +227,10 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
     let src: Vec<&str> = body.split('\n').collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;
-    let mut in_fence: Option<char> = None;
+    let mut in_fence: Option<(char, usize)> = None;
     while i < src.len() {
         let line = src[i];
-        if let Some(fc) = fence_char(line) {
-            if in_fence.is_none() {
-                in_fence = Some(fc);
-            } else if in_fence == Some(fc) {
-                in_fence = None;
-            }
+        if fence_step(&mut in_fence, line) {
             out.push(line.to_string());
             i += 1;
             continue;
@@ -228,7 +246,7 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
         while j < src.len() {
             let next = src[j];
             if next.trim().is_empty()
-                || fence_char(next).is_some()
+                || fence_marker(next).is_some()
                 || is_atx_heading(next)
                 || list_prefix(next).is_some()
             {
@@ -589,7 +607,7 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         });
     };
 
-    let mut in_fence: Option<char> = None;
+    let mut in_fence: Option<(char, usize)> = None;
     let mut blank_run = 0usize;
     let mut line_offset = 0usize;
     let lines: Vec<&str> = text.split('\n').collect();
@@ -606,12 +624,7 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         report.lines_checked += 1;
         let this_offset = line_offset;
         line_offset += line.len() + 1;
-        if let Some(fc) = fence_char(line) {
-            if in_fence.is_none() {
-                in_fence = Some(fc);
-            } else if in_fence == Some(fc) {
-                in_fence = None;
-            }
+        if fence_step(&mut in_fence, line) {
             blank_run = 0;
             continue;
         }
@@ -813,17 +826,12 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         return (text.to_string(), 0);
     }
     let mut fixes = 0usize;
-    let mut in_fence: Option<char> = None;
+    let mut in_fence: Option<(char, usize)> = None;
     let final_newline = text.ends_with('\n');
     let body = text.strip_suffix('\n').unwrap_or(text);
     let mut out_lines: Vec<String> = Vec::new();
     for line in body.split('\n') {
-        if let Some(fc) = fence_char(line) {
-            if in_fence.is_none() {
-                in_fence = Some(fc);
-            } else if in_fence == Some(fc) {
-                in_fence = None;
-            }
+        if fence_step(&mut in_fence, line) {
             out_lines.push(line.to_string());
             continue;
         }

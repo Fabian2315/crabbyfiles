@@ -1583,8 +1583,19 @@ fn segment_matches(pattern: &str, text: &str, budget: &mut u64) -> Option<bool> 
     let tokens = glob_tokens(pattern);
     let chars: Vec<char> = text.chars().collect();
     // Charge DP cells before running them (proof17: rules
-    // x tokens x chars escaped every cap).
-    let cells = (tokens.len() as u64).saturating_mul(chars.len() as u64 + 1);
+    // x tokens x chars escaped every cap). A class token
+    // weighs its singles+ranges (proof21: it counted once
+    // but every cell scanned all of them).
+    let weight: u64 = tokens
+        .iter()
+        .map(|tok| match tok {
+            GlobToken::Class {
+                ranges, singles, ..
+            } => 1 + (ranges.len() + singles.len()) as u64,
+            _ => 1,
+        })
+        .sum();
+    let cells = weight.saturating_mul(chars.len() as u64 + 1);
     if cells > *budget {
         return None;
     }

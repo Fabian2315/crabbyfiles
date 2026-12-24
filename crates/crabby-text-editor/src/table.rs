@@ -550,6 +550,20 @@ impl Table {
     /// cells so the result is rectangular.
     pub fn transposed(&self) -> Table {
         let cols = self.col_count();
+        // Shape check (proof21): a forged ragged table
+        // materialised rows x cols cells with no cap,
+        // quadratic amplification from a sparse input.
+        if self.rows.len() > MAX_TABLE_ROWS
+            || cols > MAX_TABLE_COLS
+            || self.rows.len().saturating_mul(cols) > MAX_TABLE_ROWS.saturating_mul(MAX_TABLE_COLS)
+        {
+            return Table {
+                rows: Vec::new(),
+                delimiter: self.delimiter,
+                diagnostics: Vec::new(),
+                truncated: true,
+            };
+        }
         let mut rows = Vec::with_capacity(cols);
         for col in 0..cols {
             let mut row = Vec::with_capacity(self.rows.len());
