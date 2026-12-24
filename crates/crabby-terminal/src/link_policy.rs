@@ -256,8 +256,20 @@ impl LinkPlan {
             && parsed.port != Some(0)
             && match scheme {
                 "http" | "https" => valid_host(&parsed.host),
-                "file" => parsed.host.is_empty() || valid_host(&parsed.host),
-                "mailto" => parsed.host.is_empty() && parsed.port.is_none(),
+                // Parser emits path=before_query, non-empty
+                // for file; a forged empty/?-carrying path
+                // is not a parser shape (proof23).
+                "file" => {
+                    (parsed.host.is_empty() || valid_host(&parsed.host))
+                        && !parsed.path.is_empty()
+                        && !parsed.path.contains(['?', '#'])
+                }
+                "mailto" => {
+                    parsed.host.is_empty()
+                        && parsed.port.is_none()
+                        && !parsed.path.contains(['?', '#'])
+                        && valid_mailto_address(&parsed.path)
+                }
                 _ => false,
             }
             && self.display_host
@@ -489,23 +501,7 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
             "mailto" => {
                 // A real address shape (proof 20): a@b and
                 // a@b..co planned Open before.
-                let address = before_query;
-                let ok = address.split_once('@').is_some_and(|(user, domain)| {
-                    !user.is_empty()
-                        && !user.starts_with('.')
-                        && !user.ends_with('.')
-                        && !user.contains("..")
-                        && domain.split('.').count() >= 2
-                        && domain.split('.').all(|label| {
-                            !label.is_empty()
-                                && !label.starts_with('-')
-                                && !label.ends_with('-')
-                                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
-                        })
-                        && domain.rsplit('.').next().is_some_and(|tld| {
-                            tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic())
-                        })
-                });
+                let ok = valid_mailto_address(before_query);
                 if !ok {
                     return None;
                 }
@@ -523,6 +519,26 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
             has_fragment,
         })
     }
+}
+
+fn valid_mailto_address(address: &str) -> bool {
+    address.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty()
+            && !user.starts_with('.')
+            && !user.ends_with('.')
+            && !user.contains("..")
+            && domain.split('.').count() >= 2
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+            })
+            && domain
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
+    })
 }
 
 /// A real IPv6 literal, optionally with an RFC 6874

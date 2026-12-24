@@ -807,7 +807,7 @@ mod tests {
         let note = |title: String| Notification {
             title,
             body: String::new(),
-            source: NotificationSource::Osc9,
+            source: NotificationSource::Osc99,
             urgency: Urgency::Critical,
             id: None,
         };
@@ -828,7 +828,7 @@ mod tests {
         let forged = Notification {
             title: "evil\x1b]52;c;AAAA\x07".into(),
             body: "x".repeat(100_000),
-            source: NotificationSource::Osc9,
+            source: NotificationSource::Osc99,
             urgency: Urgency::Critical,
             id: Some("y".repeat(100_000)),
         };

@@ -341,6 +341,18 @@ pub fn analyze(text: &str) -> BidiReport {
                 kind,
                 char_index: at,
             });
+        } else if let Some(slot) = report
+            .findings
+            .iter_mut()
+            .filter(|f| f.kind.severity() < kind.severity())
+            .min_by_key(|f| f.kind.severity())
+        {
+            // Cap must not hide severity (proof23): a flood
+            // of warnings evicts for a later override.
+            *slot = Finding {
+                kind,
+                char_index: at,
+            };
         }
     };
     for (index, c) in text.chars().enumerate() {

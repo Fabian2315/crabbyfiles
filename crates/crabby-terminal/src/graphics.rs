@@ -633,6 +633,9 @@ pub struct KittyCommand {
     pub payload_decoded_len: usize,
     /// The base64 payload text (validated, bounded).
     pub payload_b64: String,
+    /// Declared total data size (`S=`), carried so chunked
+    /// transmissions can be verified at assembly (proof23).
+    pub declared_data_size: Option<u32>,
     /// Unknown control keys, preserved for diagnostics (capped).
     pub unknown_keys: Vec<char>,
 }
@@ -900,6 +903,7 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
         continuation: false,
         payload_decoded_len: 0,
         payload_b64: String::new(),
+        declared_data_size: None,
         unknown_keys: Vec::new(),
     };
     // Hash set, not a Vec scan: a 1 MiB chunk can carry
@@ -1079,6 +1083,7 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
     // zero ids, and a lying S= all parsed as ready
     // commands (proof 17).
     validate_kitty_operands(&cmd, &seen_keys)?;
+    cmd.declared_data_size = declared_data_size;
     if let Some(declared) = declared_data_size {
         if !cmd.more_chunks && !cmd.continuation && declared as usize != cmd.payload_decoded_len {
             return Err(GraphicsError::Malformed(
@@ -1105,9 +1110,13 @@ fn validate_kitty_operands(
         // payload; a delete spec (or other semantic operand
         // keys) on one was silently swallowed.
         if cmd.delete.is_some()
-            || seen_keys
-                .iter()
-                .any(|k| matches!(k, 'd' | 'a' | 'f' | 's' | 'v' | 'o' | 'q' | 'C' | 'c' | 'r'))
+            || cmd.declared_data_size.is_some()
+            || seen_keys.iter().any(|k| {
+                matches!(
+                    k,
+                    'd' | 'a' | 'f' | 's' | 'v' | 'o' | 'q' | 'C' | 'c' | 'r' | 'S'
+                )
+            })
         {
             return Err(GraphicsError::Malformed(
                 "kitty continuation chunk carries semantic operands",
@@ -1427,6 +1436,15 @@ impl KittyAssembler {
                     // like a single shot: payload smuggled
                     // onto a delete via continuations, and
                     // non-PNG f=100 payloads, assembled ready.
+                    // Declared S= verified on the assembled
+                    // whole (proof23), not just single-shot.
+                    if let Some(declared) = done.declared_data_size {
+                        if declared as usize != done.payload_decoded_len {
+                            return Err(GraphicsError::Malformed(
+                                "assembled kitty payload length does not match S=",
+                            ));
+                        }
+                    }
                     validate_kitty_operands(&done, &std::collections::HashSet::new())?;
                     validate_png_payload(&done)?;
                     Ok(Some(done))

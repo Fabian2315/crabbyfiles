@@ -886,6 +886,9 @@ pub fn legacy_collides(codepoint: u32, mods: KeyMods) -> bool {
         codepoint,
         // i, m, [, h, j, @/space, ?, \, ], ^, _
         105 | 109 | 91 | 104 | 106 | 64 | 32 | 63 | 92 | 93 | 94 | 95
+        // Ctrl+2=NUL, Ctrl+6=RS, Ctrl+-=US, Ctrl+/=DEL
+        // share bytes with Ctrl+@, Ctrl+^, Ctrl+_, Ctrl+?.
+        | 50 | 54 | 45 | 47
     )
 }
 

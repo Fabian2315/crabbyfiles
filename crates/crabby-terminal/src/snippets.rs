@@ -628,6 +628,9 @@ impl SnippetLibrary {
             }
             if s.uses > 0 {
                 out.push_str(&format!("uses: {}\n", s.uses));
+            }
+            // Timestamp survives even at zero uses (proof23).
+            if s.last_used_ms > 0 {
                 out.push_str(&format!("last_used_ms: {}\n", s.last_used_ms));
             }
             out.push_str("body:\n");
@@ -777,7 +780,13 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                     .filter(|t| !t.is_empty())
                     .collect()
             }
-            "description" => description = value.to_string(),
+            // Description whitespace is data (proof23):
+            // strip only the one separator space the
+            // writer emits, keep the rest verbatim.
+            "description" => {
+                let raw = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+                description = raw.strip_prefix(' ').unwrap_or(raw).to_string()
+            }
             "uses" => uses = parse_canonical_u64(value).ok_or("bad uses count".to_string())?,
             "last_used_ms" => {
                 last_used_ms = parse_canonical_u64(value).ok_or("bad last_used_ms".to_string())?

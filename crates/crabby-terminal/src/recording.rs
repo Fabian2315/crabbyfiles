@@ -738,8 +738,8 @@ pub struct CastSummary {
     pub output_bytes: usize,
     /// Longest gap between consecutive events (idle time).
     pub longest_idle_ms: u64,
-    /// Recording stopped at a cap (Recorder summaries only;
-    /// `summarize` over bare events cannot know).
+    /// Recording stopped at a cap; `summarize` also sets
+    /// this when the slice itself exceeds MAX_EVENTS.
     pub truncated: bool,
     pub dropped_events: usize,
     /// Unterminated output tail held, not yet recorded.
@@ -747,7 +747,11 @@ pub struct CastSummary {
 }
 
 pub fn summarize(events: &[CastEvent]) -> CastSummary {
-    let mut s = CastSummary::default();
+    let mut s = CastSummary {
+        truncated: events.len() > MAX_EVENTS,
+        dropped_events: events.len().saturating_sub(MAX_EVENTS),
+        ..Default::default()
+    };
     let mut prev: Option<u64> = None;
     for e in events.iter().take(MAX_EVENTS) {
         s.duration_ms = s.duration_ms.max(e.time_ms);

@@ -470,6 +470,15 @@ pub enum NotificationRefusal {
 /// fields bypass parse, so the gate re-checks before the
 /// text reaches the desktop (or is cloned into `recent`).
 fn notification_is_valid(notification: &Notification) -> bool {
+    // Source/urgency/id consistency (proof23): the parser
+    // mints OSC 9/777 as Normal with no id; only OSC 99
+    // carries urgency/id. A forged Critical OSC 9 must
+    // not claim the critical rate-limit bypass.
+    if notification.source != NotificationSource::Osc99
+        && (notification.urgency != Urgency::Normal || notification.id.is_some())
+    {
+        return false;
+    }
     if notification.title.is_empty() && notification.body.is_empty() {
         return false;
     }
@@ -1242,7 +1251,7 @@ mod tests {
         let note = |body: &str, urgency: Urgency| Notification {
             title: String::new(),
             body: body.to_string(),
-            source: NotificationSource::Osc9,
+            source: NotificationSource::Osc99,
             urgency,
             id: None,
         };
@@ -1491,7 +1500,7 @@ mod tests {
         let note = |title: &str, body: &str, urgency: Urgency| Notification {
             title: title.to_string(),
             body: body.to_string(),
-            source: NotificationSource::Osc9,
+            source: NotificationSource::Osc99,
             urgency,
             id: None,
         };

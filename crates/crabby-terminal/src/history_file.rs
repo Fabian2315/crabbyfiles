@@ -762,7 +762,10 @@ fn representable(entry: &HistoryEntry, target: HistoryFormat) -> bool {
             // backslashes before an embedded newline renders
             // an even count, which the parser reads as not a
             // continuation: the command split in two.
-            !command.contains('\u{83}')
+            // Byte-based (proof23): zsh unmetafies raw
+            // byte 0x83, which also occurs inside UTF-8
+            // for U+00C3 etc., not only as U+0083.
+            !command.as_bytes().contains(&0x83)
                 && !command.contains('\r')
                 && command
                     .split('\n')

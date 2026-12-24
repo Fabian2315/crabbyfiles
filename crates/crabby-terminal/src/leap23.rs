@@ -751,7 +751,7 @@ pub mod telnet {
         info: bool,
     ) -> (Vec<u8>, usize) {
         let mut out = vec![if info { environ::INFO } else { environ::IS }];
-        let mut dropped = 0usize;
+        let mut dropped = vars.len().saturating_sub(64);
         for (name, value) in vars.iter().take(64) {
             let valid_name = !name.is_empty()
                 && name.len() <= 64
@@ -764,14 +764,19 @@ pub mod telnet {
                 dropped += 1;
                 continue;
             }
+            // Fit-check whole before appending (proof23):
+            // truncating mid-variable reports a cut value
+            // as complete and hides the dropped rest.
+            let escaped = |b: &[u8]| b.len() + b.iter().filter(|x| matches!(x, 0..=3)).count();
+            let need = 2 + escaped(name.as_bytes()) + escaped(value.as_bytes());
+            if out.len() + need > MAX_SB_PAYLOAD {
+                dropped += 1;
+                continue;
+            }
             out.push(environ::VAR);
             push_environ_escaped(&mut out, name.as_bytes());
             out.push(environ::VALUE);
             push_environ_escaped(&mut out, value.as_bytes());
-            if out.len() > MAX_SB_PAYLOAD {
-                out.truncate(MAX_SB_PAYLOAD);
-                break;
-            }
         }
         (out, dropped)
     }
@@ -1172,7 +1177,13 @@ pub mod ls_colors {
         let mut count = 0usize;
         while let Some(part) = parts.next() {
             count += 1;
-            if count > 24 || part.is_empty() || part.len() > 3 {
+            // Canonical digits only: "+31" parses as u32
+            // but ESC[+31m is not SGR (proof23).
+            if count > 24
+                || part.is_empty()
+                || part.len() > 3
+                || !part.bytes().all(|b| b.is_ascii_digit())
+            {
                 return false;
             }
             let Ok(n) = part.parse::<u32>() else {
@@ -1348,6 +1359,9 @@ pub mod ls_colors {
 
         /// Wrap an SGR value in the left/right codes (`lc`/`rc`, default `ESC[` … `m`).
         pub fn escape(&self, sgr: &str) -> String {
+            // Never wrap unvalidated caller text (proof23):
+            // a non-SGR value falls back to reset.
+            let sgr = if valid_sgr(sgr) { sgr } else { "0" };
             let lc = self.indicator(Indicator::LeftCode).unwrap_or("\x1b[");
             let rc = self.indicator(Indicator::RightCode).unwrap_or("m");
             format!("{lc}{sgr}{rc}")
@@ -3120,7 +3134,13 @@ pub mod shell_expand {
                 if !(0..64).contains(&b) {
                     return Err(arith("bad shift"));
                 }
-                checked(a.checked_shl(b as u32))?
+                // checked_shl only bounds the amount; bits
+                // shifted out are overflow like * (proof23).
+                let v = a << b;
+                if v >> b != a {
+                    return Err(arith("overflow"));
+                }
+                v
             }
             ">>" => {
                 if !(0..64).contains(&b) {
@@ -3893,7 +3913,10 @@ pub mod inputrc {
             Some(("mode", v)) => ctx.mode == v.trim(),
             Some(("term", v)) => ctx.term == v.trim(),
             Some(("application", v)) => ctx.application == v.trim(),
-            _ => false,
+            // Unknown/malformed is false even negated: a
+            // condition we cannot evaluate must not activate
+            // its branch by negation (proof23, fail-closed).
+            _ => return false,
         };
         result != negate
     }
@@ -4167,21 +4190,24 @@ pub mod bdf_font {
                     }
                     "DWIDTH" => {
                         let v = ints(&rest, 2).ok_or("bad DWIDTH")?;
-                        if v.iter().any(|d| d.abs() > MAX_DIM) {
+                        if v.iter().any(|d| d.unsigned_abs() > MAX_DIM as u32) {
                             return Err("DWIDTH out of range".into());
                         }
                         glyph.dwidth = (v[0], v[1]);
                     }
                     "SWIDTH" => {
                         let v = ints(&rest, 2).ok_or("bad SWIDTH")?;
+                        if v.iter().any(|d| d.unsigned_abs() > 100_000) {
+                            return Err("SWIDTH out of range".into());
+                        }
                         glyph.swidth = Some((v[0], v[1]));
                     }
                     "BBX" => {
                         let v = ints(&rest, 4).ok_or("bad BBX")?;
                         if !(0..=MAX_DIM).contains(&v[0])
                             || !(0..=MAX_DIM).contains(&v[1])
-                            || v[2].abs() > MAX_DIM
-                            || v[3].abs() > MAX_DIM
+                            || v[2].unsigned_abs() > MAX_DIM as u32
+                            || v[3].unsigned_abs() > MAX_DIM as u32
                         {
                             return Err("BBX out of range".into());
                         }

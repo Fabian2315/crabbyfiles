@@ -278,6 +278,7 @@ mod tests {
             continuation: false,
             payload_decoded_len: 0,
             payload_b64: String::new(),
+            declared_data_size: None,
             unknown_keys: Vec::new(),
         };
         // Must not panic (debug overflow) or wrap to a small

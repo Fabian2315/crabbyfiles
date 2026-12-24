@@ -235,7 +235,11 @@ pub fn value_looks_secret(value: &str) -> bool {
     // Leading whitespace and prefix case are spelling, not a
     // different value: `  ghp_…` and `SK-…` leaked past the
     // exact-prefix check (proof round 7).
-    let trimmed = value.trim_start();
+    // Surrounding quotes are spelling too (proof23).
+    let trimmed = value
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim_start();
     let lower = trimmed.to_ascii_lowercase();
     if PREFIXES
         .iter()
@@ -262,8 +266,30 @@ pub fn value_looks_secret(value: &str) -> bool {
             .next()
             .unwrap_or(after_scheme);
         if let Some((userinfo, _host)) = authority.rsplit_once('@') {
-            if userinfo.contains(':') {
+            // Token-as-username (ghp_...@host) is the
+            // standard clone-URL credential (proof23);
+            // any non-empty userinfo masks.
+            if !userinfo.is_empty() {
                 return true;
+            }
+        }
+        // Credential-looking query parameters (proof23).
+        if let Some((_, query)) = after_scheme.split_once('?') {
+            let query = query.split('#').next().unwrap_or(query);
+            for pair in query.split('&') {
+                if let Some((name, val)) = pair.split_once('=') {
+                    let name = name.to_ascii_lowercase();
+                    if !val.is_empty()
+                        && [
+                            "api_key", "apikey", "token", "password", "passwd", "secret", "auth",
+                            "key",
+                        ]
+                        .iter()
+                        .any(|n| name == *n || name.ends_with(&format!("_{n}")))
+                    {
+                        return true;
+                    }
+                }
             }
         }
     }

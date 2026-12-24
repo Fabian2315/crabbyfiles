@@ -850,9 +850,11 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
             }
         }
         if let Some(chord) = a.trigger {
-            // Cap examined bindings: a forged slice made
-            // this quadratic (proof 17).
-            let bindings = &bindings[..bindings.len().min(1024)];
+            // Examine every binding (proof23): truncating
+            // at 1024 silently validated a shadow past the
+            // cap. Macros are capped at MAX_MACROS, and
+            // lookup stops at the first match; bound total
+            // work by the trigger count, not the table.
             if let Some(action) = lookup(bindings, chord) {
                 conflicts.push(MacroConflict::ShadowsBinding {
                     chord,

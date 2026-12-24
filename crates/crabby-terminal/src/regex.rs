@@ -296,6 +296,13 @@ impl Parser {
         } else {
             true
         };
+        // A second quantifier (a{2}{3}, a*{2}) is refused,
+        // not read as literal text (proof23).
+        if matches!(self.peek(), Some('*' | '+' | '?'))
+            || (self.peek() == Some('{') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()))
+        {
+            return Err(err("double quantifier: nothing to repeat", self.pos));
+        }
         Ok(Some(Node::Repeat {
             node: Box::new(atom),
             min,
@@ -518,6 +525,11 @@ impl Parser {
             if c == '[' && self.peek_at(1) == Some(':') {
                 if let Some(kind) = self.try_parse_posix() {
                     data.kinds.push((kind, true));
+                    // [[:alpha:]-z] is a range attempt with a
+                    // class endpoint, like [a-\d] (proof23).
+                    if self.peek() == Some('-') && self.peek_at(1).is_some_and(|next| next != ']') {
+                        return Err(err("range start cannot be a class", start));
+                    }
                     continue;
                 }
                 // proof21: a POSIX-shaped class that is not a
@@ -540,7 +552,14 @@ impl Parser {
             }
             let lo = match self.parse_class_char(start, &mut data)? {
                 Some(ch) => ch,
-                None => continue, // a \d-style kind was recorded
+                None => {
+                    // [\d-z]: mirror of [a-\d], refused
+                    // rather than reinterpreted (proof23).
+                    if self.peek() == Some('-') && self.peek_at(1).is_some_and(|next| next != ']') {
+                        return Err(err("range start cannot be a class like \\d", start));
+                    }
+                    continue;
+                }
             };
             // Range, unless '-' is last before ']'.
             if self.peek() == Some('-') && self.peek_at(1).is_some_and(|next| next != ']') {

@@ -619,6 +619,20 @@ impl ShellIntegration {
     /// Whether the reported cwd may be adopted locally, given
     /// the local hostname when the caller knows it.
     pub fn cwd_is_local(&self, local_hostname: Option<&str>) -> bool {
+        // A UNC-shaped cwd names its host in the path
+        // (proof23): //evil/share or \\evil\share is
+        // remote however the report was attributed.
+        if let Some(cwd) = &self.cwd {
+            let rest = cwd
+                .strip_prefix("//")
+                .or_else(|| cwd.strip_prefix("\\\\"))
+                .or_else(|| cwd.strip_prefix("/\\"))
+                .or_else(|| cwd.strip_prefix("\\/"));
+            if let Some(rest) = rest {
+                let host = rest.split(['/', '\\']).next().unwrap_or("");
+                return !host.is_empty() && host_is_local(Some(host), local_hostname);
+            }
+        }
         host_is_local(self.cwd_host.as_deref(), local_hostname)
     }
 

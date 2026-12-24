@@ -1215,8 +1215,10 @@ impl TabSession {
         if mods.shift && !mods.ctrl && !mods.alt {
             match key {
                 Key::PageUp => {
-                    self.scroll_offset =
-                        (self.scroll_offset + self.grid.rows).min(self.grid.scrollback_len());
+                    self.scroll_offset = self
+                        .scroll_offset
+                        .saturating_add(self.grid.rows)
+                        .min(self.grid.scrollback_len());
                     return true;
                 }
                 Key::PageDown => {

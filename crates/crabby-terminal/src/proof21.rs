@@ -28,7 +28,7 @@ mod tests {
             let note = Notification {
                 title: format!("t{i}"),
                 body: String::new(),
-                source: NotificationSource::Osc9,
+                source: NotificationSource::Osc99,
                 urgency: Urgency::Critical,
                 id: None,
             };
@@ -44,7 +44,7 @@ mod tests {
         let dup = Notification {
             title: "t7".into(),
             body: String::new(),
-            source: NotificationSource::Osc9,
+            source: NotificationSource::Osc99,
             urgency: Urgency::Critical,
             id: None,
         };
