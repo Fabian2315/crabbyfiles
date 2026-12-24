@@ -361,7 +361,11 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
 /// non-finite systems refuse.
 fn mat_solve(a: &[Vec<f64>], b: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     let (n, ac) = matrix_shape(a)?;
-    let (br, bc) = matrix_shape(b)?;
+    // Right-hand sides are not magnitude-capped (proof22):
+    // MDP policy evaluation solves against 1e200 rewards
+    // with a coefficient matrix bounded by 1 + gamma. The
+    // elimination below refuses on any non-finite entry.
+    let (br, bc) = matrix_shape_unbounded(b)?;
     if n != ac || br != n {
         return None;
     }
@@ -430,7 +434,7 @@ fn mat_solve(a: &[Vec<f64>], b: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
 }
 
 fn vec_solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
-    if !finite_vec(b) {
+    if !finite_vec_unbounded(b) {
         return None;
     }
     let rhs: Vec<Vec<f64>> = b.iter().map(|&x| vec![x]).collect();
@@ -795,7 +799,7 @@ impl Mdp {
         for state in 0..s {
             if self.transitions[state].len() != a
                 || self.rewards[state].len() != a
-                || !finite_vec(&self.rewards[state])
+                || !finite_vec_unbounded(&self.rewards[state])
             {
                 return None;
             }
@@ -902,7 +906,10 @@ fn greedy_from_q(q: &[Vec<f64>]) -> Vec<usize> {
 /// deterministically.
 pub fn mdp_q_values(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
     mdp.validate(true)?;
-    if values.len() != mdp.num_states || !finite_vec(values) {
+    // No magnitude cap on values (proof22): a 1e200 reward
+    // has an ordinary 2e200 value function; q arithmetic
+    // refuses only when the true Q overflows.
+    if values.len() != mdp.num_states || !finite_vec_unbounded(values) {
         return None;
     }
     q_values_unchecked(mdp, values)
@@ -913,13 +920,57 @@ pub fn mdp_q_values(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
 /// standard a-posteriori error certificate
 /// (`‖V − V*‖ ≤ residual / (1 − γ)`) elsewhere.
 pub fn mdp_bellman_residual(mdp: &Mdp, values: &[f64]) -> Option<f64> {
-    let q = mdp_q_values(mdp, values)?;
-    let mut residual = 0.0f64;
-    for (s, row) in q.iter().enumerate() {
-        let best = row.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
-        residual = residual.max((values[s] - best).abs());
+    mdp.validate(true)?;
+    if values.len() != mdp.num_states || !finite_vec_unbounded(values) {
+        return None;
     }
-    residual.is_finite().then_some(residual)
+    // Form Q and the residual in BigFloat at the represented
+    // inputs (proof22): in f64 the residual at the fixed
+    // point V = 1e100 for reward 9e99, gamma = 0.1 read
+    // exactly 0.0 although the exact residual is 1.39e83 --
+    // the certificate itself was false-ready, and value
+    // iteration claimed convergence on it.
+    use crate::leap14::BigFloat;
+    let prec = 320usize;
+    let bf = |v: f64| BigFloat::from_f64(v, prec);
+    let gamma = bf(mdp.discount)?;
+    let mut residual = BigFloat::zero(prec)?;
+    for s in 0..mdp.num_states {
+        let mut best: Option<BigFloat> = None;
+        for a in 0..mdp.num_actions {
+            let row = &mdp.transitions[s][a];
+            let mut row_sum = BigFloat::zero(prec)?;
+            for &p in row {
+                row_sum = row_sum.add(&bf(p.max(0.0))?)?;
+            }
+            if row_sum.is_zero() {
+                return None;
+            }
+            let mut expect = BigFloat::zero(prec)?;
+            for next in 0..mdp.num_states {
+                let p = bf(row[next].max(0.0))?.div(&row_sum)?;
+                if !p.is_zero() {
+                    expect = expect.add(&p.mul(&bf(values[next])?)?)?;
+                }
+            }
+            let q = bf(mdp.rewards[s][a])?.add(&gamma.mul(&expect)?)?;
+            best = Some(match best {
+                None => q,
+                Some(b) => {
+                    if q.cmp_total(&b) == std::cmp::Ordering::Greater {
+                        q
+                    } else {
+                        b
+                    }
+                }
+            });
+        }
+        let diff = bf(values[s])?.sub(&best?)?.abs();
+        if diff.cmp_total(&residual) == std::cmp::Ordering::Greater {
+            residual = diff;
+        }
+    }
+    residual.to_f64()
 }
 
 /// Exact value of a deterministic policy, solving
@@ -981,7 +1032,7 @@ pub fn mdp_value_iteration(
     }
     let mut values = vec![0.0; mdp.num_states];
     let mut iterations = 0;
-    let mut converged = false;
+    let converged;
     for _ in 0..max_iterations {
         let q = q_values_unchecked(mdp, &values)?;
         let mut delta = 0.0f64;
@@ -992,14 +1043,18 @@ pub fn mdp_value_iteration(
         }
         iterations += 1;
         // Contraction: residual of the new iterate is at
-        // most γ·delta, and ‖V − V*‖ ≤ γ·delta/(1−γ).
-        if mdp.discount * delta <= tolerance {
-            converged = true;
+        // most γ·delta, and ‖V − V*‖ ≤ γ·delta/(1−γ). Stop
+        // there, or at an f64 fixed point (delta = 0) whose
+        // exact residual may still exceed tolerance.
+        if mdp.discount * delta <= tolerance || delta == 0.0 {
             break;
         }
     }
     let q = q_values_unchecked(mdp, &values)?;
     let residual = mdp_bellman_residual(mdp, &values)?;
+    // Convergence is judged on the exact residual, not the
+    // contraction bound alone (proof22).
+    converged = residual <= tolerance;
     Some(MdpSolution {
         policy: greedy_from_q(&q),
         values,
@@ -1036,12 +1091,15 @@ pub fn mdp_policy_iteration(mdp: &Mdp, max_iterations: usize) -> Option<MdpSolut
             let best = q[s].iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
             // Switch only on a strict improvement over the
             // incumbent's value; ties keep the incumbent.
-            // The threshold is relative to the Q-value
-            // scale: an absolute 1e-12 floor kept the worse
-            // action (and claimed convergence) when every
-            // reward was ~1e-13.
+            // The threshold is a few dozen ulps of the Q-value
+            // scale (proof22): the old 1e-12 * q_scale kept a
+            // worse action whose 5e-7 Q-gap at q_scale 1e6
+            // (thousands of ulps, not rounding dust) is
+            // amplified by 1/(1-gamma) into a 0.5 value error,
+            // and claimed convergence. An absolute floor is
+            // equally wrong when every reward is ~1e-13.
             let q_scale = q[s].iter().fold(values[s].abs(), |a, &x| a.max(x.abs()));
-            if best > values[s] + 1e-12 * q_scale {
+            if best > values[s] + 64.0 * f64::EPSILON * q_scale {
                 policy[s] = greedy_from_q(&q[s..=s])[0];
                 changed = true;
             }
@@ -1083,7 +1141,7 @@ pub fn mdp_finite_horizon(
     if horizon == 0
         || horizon > MAX_MDP_HORIZON
         || terminal_values.len() != mdp.num_states
-        || !finite_vec(terminal_values)
+        || !finite_vec_unbounded(terminal_values)
         || (horizon as u64).checked_mul(mdp.transition_entries())? > MAX_MDP_WORK
     {
         return None;
@@ -1098,7 +1156,7 @@ pub fn mdp_finite_horizon(
             .iter()
             .map(|row| row.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x)))
             .collect();
-        if !finite_vec(&stage_values[t]) {
+        if !finite_vec_unbounded(&stage_values[t]) {
             return None;
         }
     }
@@ -1919,6 +1977,10 @@ fn gaussian_mixture_em_core(
     };
     let mut history: Vec<f64> = Vec::new();
     let mut responsibilities = vec![vec![0.0; components]; n];
+    // Best model seen (proof22): regularised EM can peak
+    // then decline, and the returned model must not be
+    // worse than an earlier iterate.
+    let mut best: Option<(f64, GmmModel, Vec<Vec<f64>>)> = None;
     let mut converged = false;
     let mut iterations = 0;
     for _ in 0..max_iterations {
@@ -1938,8 +2000,16 @@ fn gaussian_mixture_em_core(
         }
         let previous = history.last().copied();
         history.push(log_likelihood);
+        if best.as_ref().is_none_or(|(b, _, _)| log_likelihood > *b) {
+            best = Some((log_likelihood, model.clone(), responsibilities.clone()));
+        }
         if let Some(prev) = previous {
-            if log_likelihood - prev <= tolerance * (1.0 + log_likelihood.abs()) {
+            // Absolute gain (proof22): the signed test declared
+            // convergence on a material log-likelihood
+            // *decrease* (regularised near-singular covariances
+            // make EM non-monotonic), returning a worse model
+            // than the previous iterate.
+            if (log_likelihood - prev).abs() <= tolerance * (1.0 + log_likelihood.abs()) {
                 converged = true;
                 break;
             }
@@ -2021,6 +2091,16 @@ fn gaussian_mixture_em_core(
         history.push(total_ll);
     }
     let log_likelihood = *history.last().unwrap_or(&log_likelihood);
+    // Restore the best iterate if EM declined past it.
+    let (model, responsibilities, log_likelihood) = match best {
+        Some((best_ll, best_model, best_resp))
+            if best_ll > log_likelihood + tolerance * (1.0 + best_ll.abs()) =>
+        {
+            history.push(best_ll);
+            (best_model, best_resp, best_ll)
+        }
+        _ => (model, responsibilities, log_likelihood),
+    };
     let labels: Vec<usize> = responsibilities
         .iter()
         .map(|row| {

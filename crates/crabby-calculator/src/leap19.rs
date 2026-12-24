@@ -944,23 +944,28 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
 // Special functions: Airy, Fresnel, elliptic, Hurwitz/eta, spherical Bessel
 // ---------------------------------------------------------------------------
 
-/// Airy function Ai(x) and derivative, for `|x| <= 12`, by the
-/// power series of `y'' = x y` about 0.
+/// Airy function Ai(x) for any finite x: power series of
+/// `y'' = x y` about 0 on [-12, 9), asymptotic expansions
+/// outside (proof22: the series' double-double cancellation
+/// already cost Ai(12) 1.6e-8 relative, and past the old
+/// |x| <= 12 cap Ai/Bi are ordinary or O(1)-oscillatory).
+/// Ai underflows to signed zero for large positive x.
 pub fn airy_ai(x: f64) -> Option<f64> {
     Some(airy_pair(x)?.0)
 }
 
-/// Derivative Ai'(x), for `|x| <= 12`.
+/// Derivative Ai'(x), any finite x (see [`airy_ai`]).
 pub fn airy_ai_prime(x: f64) -> Option<f64> {
     Some(airy_pair(x)?.1)
 }
 
-/// Airy function Bi(x), for `|x| <= 12`.
+/// Airy function Bi(x), any finite x; `None` only where Bi
+/// itself overflows f64 (x >~ 104.5).
 pub fn airy_bi(x: f64) -> Option<f64> {
     Some(airy_bi_pair(x)?.0)
 }
 
-/// Derivative Bi'(x), for `|x| <= 12`.
+/// Derivative Bi'(x) (see [`airy_bi`]).
 pub fn airy_bi_prime(x: f64) -> Option<f64> {
     Some(airy_bi_pair(x)?.1)
 }
@@ -1063,8 +1068,14 @@ fn airy_series(x: f64, a0: Dd, a1: Dd) -> Option<(f64, f64)> {
 }
 
 fn airy_pair(x: f64) -> Option<(f64, f64)> {
-    if !finite(x) || x.abs() > 12.0 {
+    if !finite(x) {
         return None;
+    }
+    if x >= 9.0 {
+        return airy_positive(x, true);
+    }
+    if x < -12.0 {
+        return airy_negative(x, true);
     }
     // Ai(0) = 1 / (3^(2/3) Gamma(2/3)), Ai'(0) = -1 / (3^(1/3) Gamma(1/3)).
     airy_series(
@@ -1081,8 +1092,14 @@ fn airy_pair(x: f64) -> Option<(f64, f64)> {
 }
 
 fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
-    if !finite(x) || x.abs() > 12.0 {
+    if !finite(x) {
         return None;
+    }
+    if x >= 9.0 {
+        return airy_positive(x, false);
+    }
+    if x < -12.0 {
+        return airy_negative(x, false);
     }
     // Bi(0) = 1 / (3^(1/6) Gamma(2/3)), Bi'(0) = 3^(1/6) / Gamma(1/3).
     airy_series(
@@ -1096,6 +1113,180 @@ fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
             lo: -2.536_323_777_441_730_5e-17,
         },
     )
+}
+
+/// Asymptotic coefficient sums at `zeta = (2/3) |x|^(3/2)`
+/// (DLMF 9.7): with u_0 = 1,
+/// u_{k+1} = u_k (6k+1)(6k+5) / (72 (k+1)) and
+/// v_0 = 1, v_k = -(6k+1)/(6k-1) u_k, returns
+/// (sum (-1)^k u_k/zeta^k, sum u_k/zeta^k,
+///  sum (-1)^k v_k/zeta^k, sum v_k/zeta^k,
+///  E_u, O_u, E_v, O_v) where E/O split even/odd k for the
+/// oscillatory side. Optimally truncated: terms decrease
+/// until k ~ zeta, and at the switch points (zeta >= 18)
+/// the smallest term is far below f64 epsilon.
+fn airy_uv_sums(zeta: f64) -> [f64; 8] {
+    let mut sums = [0.0f64; 8];
+    let mut u = 1.0f64; // u_k
+    let mut pow = 1.0f64; // zeta^-k
+    let mut prev = f64::INFINITY;
+    for k in 0..400usize {
+        let term_u = u * pow;
+        if term_u.abs() > prev {
+            break;
+        }
+        prev = term_u.abs();
+        let v = if k == 0 {
+            1.0
+        } else {
+            -((6 * k + 1) as f64 / (6 * k - 1) as f64) * u
+        };
+        let term_v = v * pow;
+        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+        sums[0] += sign * term_u;
+        sums[1] += term_u;
+        sums[2] += sign * term_v;
+        sums[3] += term_v;
+        // E = sum_j (-1)^j c_{2j} / zeta^{2j},
+        // O = sum_j (-1)^j c_{2j+1} / zeta^{2j+1}.
+        let eo_sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
+        if k % 2 == 0 {
+            sums[4] += eo_sign * term_u;
+            sums[6] += eo_sign * term_v;
+        } else {
+            sums[5] += eo_sign * term_u;
+            sums[7] += eo_sign * term_v;
+        }
+        if term_u.abs() < 1e-19 && k > 4 {
+            break;
+        }
+        u *= ((6 * k + 1) * (6 * k + 5)) as f64 / (72 * (k + 1)) as f64;
+        pow /= zeta;
+    }
+    sums
+}
+
+/// Ai/Bi and derivatives for x >= 9 by the DLMF 9.7
+/// asymptotic expansions. zeta and exp(+-zeta) are formed
+/// in BigFloat: at x = 100 the f64 zeta rounding alone
+/// (absolute ~5e-14) would cost that much relative error,
+/// and exp(zeta) overflows f64 before Bi does near
+/// x = 104. Past x = 110 Ai is below the subnormal floor
+/// and Bi is past the overflow ceiling, so neither zeta
+/// (which overflows f64 near x = 1e205) nor the exponential
+/// is formed.
+fn airy_positive(x: f64, ai: bool) -> Option<(f64, f64)> {
+    if x > 110.0 {
+        return if ai { Some((0.0, -0.0)) } else { None };
+    }
+    use crate::leap14::{bigfloat_exp, BigFloat};
+    let prec = 256usize;
+    let x_bf = BigFloat::from_f64(x, prec)?;
+    let zeta_bf = x_bf
+        .mul(&x_bf.sqrt()?)?
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .div(&BigFloat::from_i64(3, prec)?)?;
+    let zeta = zeta_bf.to_f64()?;
+    let sums = airy_uv_sums(zeta);
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    let x_quarter = x.sqrt().sqrt();
+    if ai {
+        let exp_neg = bigfloat_exp(&zeta_bf.neg())?;
+        let y = exp_neg
+            .mul(&BigFloat::from_f64(
+                sums[0] / (2.0 * sqrt_pi * x_quarter),
+                prec,
+            )?)?
+            .to_f64()?;
+        let dy = exp_neg
+            .mul(&BigFloat::from_f64(
+                -x_quarter * sums[2] / (2.0 * sqrt_pi),
+                prec,
+            )?)?
+            .to_f64()?;
+        Some((y, dy))
+    } else {
+        let exp_pos = bigfloat_exp(&zeta_bf)?;
+        let y = exp_pos
+            .mul(&BigFloat::from_f64(sums[1] / (sqrt_pi * x_quarter), prec)?)?
+            .to_f64()?;
+        let dy = exp_pos
+            .mul(&BigFloat::from_f64(x_quarter * sums[3] / sqrt_pi, prec)?)?
+            .to_f64()?;
+        Some((y, dy))
+    }
+}
+
+/// Ai/Bi and derivatives for x < -12: oscillatory DLMF 9.7
+/// expansions in theta = zeta + pi/4. The phase is reduced
+/// modulo 2pi in BigFloat (zeta/(2pi) fractional part, as
+/// in the Fresnel tail): the f64 phase spacing at
+/// |x| = 1e6 is ~1.2e-7 rad against O(1) amplitudes, and
+/// at |x| = 1e308 zeta needs ~1700 bits before its
+/// fractional part means anything. Amplitudes |x|^(+-1/4)
+/// are safe in f64 (derivatives grow only as |x|^(1/4)).
+fn airy_negative(x: f64, ai: bool) -> Option<(f64, f64)> {
+    use crate::leap14::{bigfloat_pi, BigFloat, FloatRounding};
+    let a = -x;
+    let e = a.log2().ceil() as i32;
+    let prec = ((3 * e) / 2 + 220).clamp(320, 2048) as usize;
+    let a_bf = BigFloat::from_f64(a, prec)?;
+    let zeta_bf = a_bf
+        .mul(&a_bf.sqrt()?)?
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .div(&BigFloat::from_i64(3, prec)?)?;
+    let pi_bf = bigfloat_pi(prec)?;
+    let q = zeta_bf.div(&pi_bf.mul(&BigFloat::from_i64(2, prec)?)?)?;
+    // Mantissa bits of the integer part of q exactly
+    // (floor(log2 q) + 1 = exponent + precision for a
+    // normalised BigFloat), so rounding to that many bits
+    // truncates exactly the fractional part. Any larger
+    // count keeps fractional bits and shifts the phase by
+    // a multiple of pi/2 (see fresnel_tail, proof22).
+    let int_bits = q.exponent() + q.precision() as i32;
+    // Below 54 integer bits the truncation is exact in f64
+    // (and round_to refuses precisions under 8, which would
+    // keep fractional bits at a just past 12).
+    let q_int = if int_bits < 54 {
+        BigFloat::from_f64(q.to_f64()?.trunc(), prec)?
+    } else {
+        q.round_to(int_bits as usize, FloatRounding::TowardZero)?
+    };
+    let frac = q.sub(&q_int)?;
+    let theta = pi_bf
+        .mul(&BigFloat::from_i64(2, prec)?)?
+        .mul(&frac)?
+        .add(&pi_bf.div(&BigFloat::from_i64(4, prec)?)?)?
+        .to_f64()?;
+    let zeta = (2.0 / 3.0) * a * a.sqrt();
+    // zeta may overflow f64 for huge a; the sums are then
+    // exactly their k = 0 terms (corrections ~1/zeta).
+    let sums = if zeta.is_finite() {
+        airy_uv_sums(zeta)
+    } else {
+        [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]
+    };
+    let (sin_t, cos_t) = theta.sin_cos();
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    let a_quarter = a.sqrt().sqrt();
+    let amp = 1.0 / (sqrt_pi * a_quarter);
+    let damp = a_quarter / sqrt_pi;
+    let (y, dy) = if ai {
+        (
+            amp * (sin_t * sums[4] - cos_t * sums[5]),
+            -damp * (cos_t * sums[6] + sin_t * sums[7]),
+        )
+    } else {
+        (
+            amp * (cos_t * sums[4] + sin_t * sums[5]),
+            damp * (sin_t * sums[6] - cos_t * sums[7]),
+        )
+    };
+    if y.is_finite() && dy.is_finite() {
+        Some((y, dy))
+    } else {
+        None
+    }
 }
 
 /// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt: composite
@@ -1123,6 +1314,22 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
     }
     let sign = x.signum();
     let a = x.abs();
+    if a < 1e-3 {
+        // Series regime (proof22): the quadrature panel width
+        // h = a/16 underflows for subnormal a, flushing C(x)
+        // to 0 although C(x) = x - pi^2 x^5/40 + ... there.
+        // S(x) = pi x^3/6 - ... is formed in scaled
+        // arithmetic so its subnormal boundary rounds right.
+        let pi = std::f64::consts::PI;
+        let v = if cosine {
+            a * (1.0 - pi * pi * a.powi(4) / 40.0)
+        } else {
+            use crate::numeric::ScaledFloat;
+            let a_sf = ScaledFloat::from_f64(a);
+            a_sf.mul(a_sf).mul(a_sf).mul_f64(pi / 6.0).to_f64()?
+        };
+        return Some(sign * v);
+    }
     if a > 50.0 {
         return fresnel_tail(a, cosine).map(|v| sign * v);
     }
@@ -1184,7 +1391,11 @@ fn fresnel_tail(a: f64, cosine: bool) -> Option<f64> {
     let prec = (2 * e + 240).clamp(320, 2048) as usize;
     let a_bf = BigFloat::from_f64(a, prec)?;
     let q = a_bf.mul(&a_bf)?.div(&BigFloat::from_i64(4, prec)?)?;
-    let int_bits = (2 * e).max(8) as usize;
+    // Integer-part mantissa bits exactly (proof22): 2e kept
+    // fractional bits when a sat just above a power of two,
+    // shifting the tail phase by a multiple of pi/2 (C(51)
+    // returned S(51)'s value).
+    let int_bits = (q.exponent() + q.precision() as i32).max(8) as usize;
     let q_int = q.round_to(int_bits, FloatRounding::TowardZero)?;
     let frac = q.sub(&q_int)?;
     let theta = bigfloat_pi(prec)?
@@ -1327,10 +1538,17 @@ pub fn elliptic_f(phi: f64, m: f64) -> Option<f64> {
     // Reduce phi modulo pi using F(phi + pi) = F(phi) + 2K(m)
     // (for m = 1, K diverges; restrict to |phi| < pi/2 there).
     if m == 1.0 {
-        if phi.abs() >= std::f64::consts::FRAC_PI_2 {
+        // F(phi | 1) = atanh(sin phi), divergent only at true
+        // |phi| = pi/2. Represented pi/2 lies below true pi/2,
+        // so F(pi/2, 1) = 38.025... is finite (proof22); one
+        // ulp above represented pi/2 the integral diverges.
+        // Form it as (log1p|sin phi| - ln|cos phi|) with sign:
+        // atanh(sin phi) cancels as sin phi -> 1.
+        if phi.abs() > std::f64::consts::FRAC_PI_2 {
             return None;
         }
-        let result = (phi.sin()).atanh();
+        let s = phi.sin();
+        let result = s.signum() * (s.abs().ln_1p() - phi.cos().abs().ln());
         return if result.is_finite() {
             Some(result)
         } else {
@@ -1371,9 +1589,12 @@ pub fn elliptic_e_incomplete(phi: f64, m: f64) -> Option<f64> {
 }
 
 /// Hurwitz zeta ζ(s, a) for `s > 1`, `a > 0`, by Euler–Maclaurin
-/// summation with Bernoulli corrections through B₁₀.
+/// summation with Bernoulli corrections through B₁₀. No
+/// magnitude caps (proof22: zeta(201, 1) = 1, zeta(2, 1e7)
+/// and zeta(1.5, 1e308) are ordinary; overflow of the true
+/// value still refuses via the finiteness check).
 pub fn hurwitz_zeta(s: f64, a: f64) -> Option<f64> {
-    if !finite(s) || !finite(a) || s <= 1.0 || s > 200.0 || a <= 0.0 || a > 1e6 {
+    if !finite(s) || !finite(a) || s <= 1.0 || a <= 0.0 {
         return None;
     }
     const N: usize = 64;
@@ -1395,7 +1616,13 @@ pub fn hurwitz_zeta(s: f64, a: f64) -> Option<f64> {
             rising *= (s + (2 * k - 3) as f64) * (s + (2 * k - 2) as f64);
         }
         factorial *= ((2 * k - 1) * (2 * k)) as f64;
-        total += b / factorial * rising * t.powf(-s - (2 * k - 1) as f64);
+        // At huge s the rising product overflows while the
+        // t^(-s-...) factor underflows to 0; skip the term
+        // instead of forming inf * 0 = NaN (proof22).
+        let tail = t.powf(-s - (2 * k - 1) as f64);
+        if tail != 0.0 {
+            total += b / factorial * rising * tail;
+        }
     }
     if total.is_finite() {
         Some(total)
@@ -1406,8 +1633,9 @@ pub fn hurwitz_zeta(s: f64, a: f64) -> Option<f64> {
 
 /// Dirichlet eta η(s) = Σ (-1)^(n-1) n^(-s) for `s > 0`
 /// (η(1) = ln 2), by Borwein's accelerated alternating series.
+/// No upper cap: eta(s) -> 1 as s -> infinity (proof22).
 pub fn dirichlet_eta(s: f64) -> Option<f64> {
-    if !finite(s) || s <= 0.0 || s > 200.0 {
+    if !finite(s) || s <= 0.0 {
         return None;
     }
     if s > 1.0 {
@@ -2917,9 +3145,10 @@ pub fn minimum_mean_weight_cycle(n: usize, edges: &[(usize, usize, f64)]) -> Opt
 
 /// Exponential integral E1(x) = ∫ₓ^∞ e⁻ᵗ/t dt for x > 0, by
 /// series for small x and a continued fraction (Lentz) for
-/// large x.
+/// large x. No upper cap (proof22: E1(701) is an ordinary
+/// 5.17e-308, E1(720) subnormal, past ~739 correctly 0).
 pub fn expint_e1(x: f64) -> Option<f64> {
-    if !finite(x) || x <= 0.0 || x > 700.0 {
+    if !finite(x) || x <= 0.0 {
         return None;
     }
     const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
@@ -2966,7 +3195,7 @@ pub fn expint_e1(x: f64) -> Option<f64> {
     }
 }
 
-/// Adaptive Simpson integral of `f` on `[0, x]` (x <= 30),
+/// Adaptive Simpson integral of `f` on `[0, x]` (x <= 40),
 /// absolute tolerance ~1e-14. Used for Si/Ci between the
 /// series and asymptotic regimes.
 fn adaptive_simpson_0(f: &dyn Fn(f64) -> f64, x: f64) -> f64 {
@@ -2997,9 +3226,12 @@ fn adaptive_simpson_0(f: &dyn Fn(f64) -> f64, x: f64) -> f64 {
 }
 
 /// Sine integral Si(x) = ∫₀ˣ sin(t)/t dt, by series for
-/// `|x| <= 8` and asymptotic auxiliary functions beyond.
+/// `|x| <= 8`, quadrature to 40, asymptotic auxiliary
+/// functions beyond. No magnitude cap (proof22: Si(1e308)
+/// is exactly pi/2; libm reduces the phase, which is x
+/// itself, accurately at represented inputs).
 pub fn sine_integral(x: f64) -> Option<f64> {
-    if !finite(x) || x.abs() > 1e4 {
+    if !finite(x) {
         return None;
     }
     let sign = x.signum();
@@ -3021,12 +3253,13 @@ pub fn sine_integral(x: f64) -> Option<f64> {
             term *= a * a / ((2 * k + 2) * (2 * k + 3)) as f64;
         }
         sum
-    } else if a < 30.0 {
+    } else if a < 40.0 {
         // The asymptotic series' smallest term at a = 8 is
         // ~3e-4, so switching there jumped by ~1e-4 relative;
-        // it only reaches f64 accuracy near a = 30 (smallest
-        // term ~e^-a). In between, integrate sin(t)/t
-        // directly (proof20, same pattern as Dawson above).
+        // at a = 30 it was still ~5e-13 off (proof22). It
+        // reaches f64 accuracy near a = 40 (smallest term
+        // ~e^-a). In between, integrate sin(t)/t directly
+        // (proof20, same pattern as Dawson above).
         adaptive_simpson_0(&|t: f64| if t == 0.0 { 1.0 } else { t.sin() / t }, a)
     } else {
         // Si(x) = π/2 - f(x)cos x - g(x)sin x with asymptotic
@@ -3073,9 +3306,10 @@ pub fn sine_integral(x: f64) -> Option<f64> {
 }
 
 /// Cosine integral Ci(x) = γ + ln x + ∫₀ˣ (cos t - 1)/t dt
-/// for x > 0, series / asymptotic as in [`sine_integral`].
+/// for x > 0, series / quadrature / asymptotic as in
+/// [`sine_integral`] (no magnitude cap, proof22).
 pub fn cosine_integral(x: f64) -> Option<f64> {
-    if !finite(x) || x <= 0.0 || x > 1e4 {
+    if !finite(x) || x <= 0.0 {
         return None;
     }
     const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
@@ -3096,7 +3330,7 @@ pub fn cosine_integral(x: f64) -> Option<f64> {
             }
         }
         EULER_GAMMA + x.ln() + sum
-    } else if x < 30.0 {
+    } else if x < 40.0 {
         // As in Si: integrate (cos t - 1)/t in the gap
         // between series and asymptotic accuracy (proof20).
         EULER_GAMMA
@@ -3155,14 +3389,18 @@ pub fn cosine_integral(x: f64) -> Option<f64> {
 }
 
 /// Dawson's integral F(x) = e^(-x²) ∫₀ˣ e^(t²) dt, by series
-/// for `|x| <= 3` and asymptotic expansion beyond.
+/// for `|x| <= 2`, quadrature to 6, asymptotic expansion
+/// beyond. No magnitude cap (proof22: F(1e308) = 5e-309).
 pub fn dawson_integral(x: f64) -> Option<f64> {
-    if !finite(x) || x.abs() > 1e4 {
+    if !finite(x) {
         return None;
     }
     let sign = x.signum();
     let a = x.abs();
-    let result = if a <= 3.0 {
+    let result = if a <= 2.0 {
+        // Series rel error is 1.8e-16 at a = 2 but 1.6e-13
+        // at the old a = 3 switch, where quadrature just
+        // above was exact: the function jumped (proof22).
         // F(x) = Σ (-1)^k 2^k x^(2k+1) / (1·3·5···(2k+1))
         let mut sum = 0.0;
         let mut term = a;
@@ -3179,8 +3417,8 @@ pub fn dawson_integral(x: f64) -> Option<f64> {
         }
         sum
     } else if a < 6.0 {
-        // The asymptotic series' smallest term at a = 3 is
-        // ~2.4e-5, so switching there jumped by that much;
+        // The asymptotic series' smallest term at a = 2 is
+        // ~1e-3, so switching there jumped by that much;
         // it only reaches f64 accuracy near a = 6. In
         // between, integrate F(a) = ∫₀ᵃ e^(u²-2au) du
         // (substituting u = a - t) by adaptive Simpson:
@@ -3211,7 +3449,9 @@ pub fn dawson_integral(x: f64) -> Option<f64> {
     } else {
         // F(x) ~ 1/(2x) + 1/(4x³) + 3/(8x⁵) + 15/(16x⁷) + ...
         let mut sum = 0.0;
-        let mut term = 1.0 / (2.0 * a);
+        // 0.5/a, not 1/(2a): 2a overflows at a = 1e308 and
+        // flushed the subnormal answer to 0 (proof22).
+        let mut term = 0.5 / a;
         let mut prev = f64::INFINITY;
         for k in 0..100usize {
             if term.abs() > prev {
@@ -3470,7 +3710,8 @@ mod tests {
             // Series cancellation at |x| = 5..6 limits this to ~1e-9.
             close(w, 1.0 / std::f64::consts::PI, 5e-9);
         }
-        assert!(airy_ai(13.0).is_none());
+        // Past the old |x| <= 12 cap (proof22).
+        assert!(airy_ai(13.0).is_some());
         assert!(airy_ai(f64::NAN).is_none());
     }
 

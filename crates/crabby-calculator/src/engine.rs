@@ -3646,7 +3646,7 @@ mod tests {
         // Fresnel past the old |x| <= 20 cap (proof21).
         assert!((ev("fresnelc(100)") - 0.499_999_898_678_817_9).abs() < 1e-12);
         for bad in [
-            "airyai(100)",
+            "airyai(1e999)",
             "expinte1(0)",
             "expinte1(-1)",
             "ci(0)",

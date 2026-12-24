@@ -159,6 +159,25 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             }
         }
     }
+    // Column equilibration by exact powers of two as well
+    // (proof22): row equilibration alone left a column-scaled
+    // system ([[1e-305, 1], [1e-305, -1]], kappa_1 = 1e305)
+    // hitting the absolute pivot floor and refusing. Scaling
+    // column j by 2^-e_j solves for y_j = 2^e_j x_j.
+    let mut col_shift = vec![0i64; n];
+    for j in 0..n {
+        let col_max = (0..n).fold(0.0f64, |acc, i| acc.max(m[i][j].abs()));
+        if col_max > 0.0 {
+            let e = crate::numeric::ScaledFloat::from_f64(col_max).exponent();
+            col_shift[j] = e;
+            for i in 0..n {
+                m[i][j] = crate::numeric::ScaledFloat::from_f64(m[i][j])
+                    .shifted(-e)
+                    .to_f64()
+                    .unwrap_or(0.0);
+            }
+        }
+    }
     for col in 0..n {
         let mut pivot = col;
         for r in col + 1..n {
@@ -189,6 +208,12 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             s -= m[i][c] * out[c];
         }
         out[i] = fin(s / m[i][i])?;
+    }
+    // Undo the column scaling: x_j = 2^-e_j y_j.
+    for j in 0..n {
+        out[j] = crate::numeric::ScaledFloat::from_f64(out[j])
+            .shifted(-col_shift[j])
+            .to_f64()?;
     }
     Some(out)
 }
@@ -1554,7 +1579,67 @@ fn matvec(a: &[Vec<f64>], x: &[f64]) -> Option<Vec<f64>> {
         .collect()
 }
 
-/// Residual norm ‖b − Ax‖₂.
+/// Exact row residuals `b - Ax` as (mantissa, exponent)
+/// pairs, formed in BigFloat at spread-derived precision:
+/// raw Ax overflowed before the subtraction although the
+/// residual itself is representable (proof22).
+fn row_residual_pairs(a: &[Vec<f64>], x: &[f64], b: &[f64]) -> Option<Vec<(f64, i32)>> {
+    use crate::leap14::BigFloat;
+    let mut out = Vec::with_capacity(a.len());
+    for (row, &bi) in a.iter().zip(b) {
+        let mut exps: Vec<i64> = row
+            .iter()
+            .zip(x)
+            .filter(|(aij, xj)| **aij != 0.0 && **xj != 0.0)
+            .map(|(aij, xj)| {
+                crate::numeric::ScaledFloat::from_f64(*aij).exponent()
+                    + crate::numeric::ScaledFloat::from_f64(*xj).exponent()
+            })
+            .collect();
+        if bi != 0.0 {
+            exps.push(crate::numeric::ScaledFloat::from_f64(bi).exponent());
+        }
+        if exps.is_empty() {
+            out.push((0.0, 0));
+            continue;
+        }
+        let spread = exps.iter().max().unwrap() - exps.iter().min().unwrap();
+        let prec = (spread + 192).clamp(192, 2048) as usize;
+        let mut sum = BigFloat::from_f64(bi, prec)?;
+        for (aij, xj) in row.iter().zip(x) {
+            if *aij != 0.0 && *xj != 0.0 {
+                sum = sum
+                    .sub(&BigFloat::from_f64(*aij, prec)?.mul(&BigFloat::from_f64(*xj, prec)?)?)?;
+            }
+        }
+        out.push(sum.frexp_pair());
+    }
+    Some(out)
+}
+
+/// Norm of (mantissa, exponent) pairs in scaled arithmetic;
+/// `None` only when the norm itself overflows f64.
+fn norm_of_pairs(pairs: &[(f64, i32)]) -> Option<f64> {
+    let emax = pairs
+        .iter()
+        .filter(|(m, _)| *m != 0.0)
+        .map(|(_, e)| *e)
+        .max()?;
+    let sum_sq: f64 = pairs
+        .iter()
+        .map(|(m, e)| {
+            let scaled = scale_pow2(*m, e - emax);
+            scaled * scaled
+        })
+        .sum();
+    crate::numeric::ScaledFloat::from_f64(sum_sq.sqrt())
+        .shifted(emax as i64)
+        .to_f64()
+}
+
+/// Residual norm ‖b − Ax‖₂. Formed exactly (see
+/// `row_residual_pairs`); refuses only when the norm itself
+/// is unrepresentable.
 pub fn residual_norm(a: &[Vec<f64>], x: &[f64], b: &[f64]) -> Option<f64> {
     let (rows, cols) = check_matrix(a, MAX_ITER_DIM)?;
     if x.len() != cols || b.len() != rows {
@@ -1563,9 +1648,41 @@ pub fn residual_norm(a: &[Vec<f64>], x: &[f64], b: &[f64]) -> Option<f64> {
     if x.iter().chain(b).any(|v| !v.is_finite()) {
         return None;
     }
-    let ax = matvec(a, x)?;
-    let r: Vec<f64> = b.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
-    norm2(&r)
+    let pairs = row_residual_pairs(a, x, b)?;
+    if pairs.iter().all(|(m, _)| *m == 0.0) {
+        return Some(0.0);
+    }
+    norm_of_pairs(&pairs)
+}
+
+/// Row-equilibrated residual norm: each row residual divided
+/// by that row's largest |a_ij| (rows of zeros divide by 1).
+/// This is the scale-free companion to [`residual_norm`] for
+/// solver tolerance checks under row scaling (proof22).
+fn equilibrated_residual_norm(a: &[Vec<f64>], x: &[f64], b: &[f64]) -> Option<f64> {
+    let pairs = row_residual_pairs(a, x, b)?;
+    let scaled: Vec<(f64, i32)> = pairs
+        .iter()
+        .zip(a)
+        .map(|((m, e), row)| {
+            let row_max = row.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+            if row_max == 0.0 || *m == 0.0 {
+                (*m, *e)
+            } else {
+                let shift = crate::numeric::ScaledFloat::from_f64(row_max).exponent();
+                // Divide by row_max = mantissa * 2^shift.
+                let mant = crate::numeric::ScaledFloat::from_f64(row_max)
+                    .shifted(-shift)
+                    .to_f64()
+                    .unwrap_or(1.0);
+                (m / mant, e - shift as i32)
+            }
+        })
+        .collect();
+    if scaled.iter().all(|(m, _)| *m == 0.0) {
+        return Some(0.0);
+    }
+    norm_of_pairs(&scaled)
 }
 
 /// Vector p-norm for p ≥ 1, and the ∞-norm for p = ∞.
@@ -1695,15 +1812,40 @@ pub fn is_spd(a: &[Vec<f64>]) -> Option<bool> {
             }
         }
     }
+    // Diagonal equilibration by powers of two (congruence
+    // preserves definiteness), then Cholesky with a relative
+    // pivot tolerance (proof22): raw Cholesky certified the
+    // singular [[1e300, 1e300], [1e300, 1e300]] as SPD because
+    // s = 1e300 - (1e150)^2 rounds to +1.49e284 > 0.
+    if (0..rows).any(|i| a[i][i] <= 0.0) {
+        return Some(false);
+    }
+    let shifts: Vec<i64> = (0..rows)
+        .map(|i| -crate::numeric::ScaledFloat::from_f64(a[i][i]).exponent() / 2)
+        .collect();
+    let mut a_eq = vec![vec![0.0; rows]; rows];
+    for i in 0..rows {
+        for j in 0..rows {
+            match crate::numeric::ScaledFloat::from_f64(a[i][j])
+                .shifted(shifts[i] + shifts[j])
+                .to_f64()
+            {
+                Some(v) => a_eq[i][j] = v,
+                // |a_ij| >> sqrt(a_ii a_jj): indefinite.
+                None => return Some(false),
+            }
+        }
+    }
     let mut l = vec![vec![0.0; rows]; rows];
     for i in 0..rows {
         for j in 0..=i {
-            let mut s = a[i][j];
+            let mut s = a_eq[i][j];
             for k in 0..j {
                 s -= l[i][k] * l[j][k];
             }
             if i == j {
-                if s <= 0.0 || !s.is_finite() {
+                let tol = 8.0 * rows as f64 * f64::EPSILON * a_eq[i][i].abs().max(1.0);
+                if s <= tol || !s.is_finite() {
                     return Some(false);
                 }
                 l[i][j] = s.sqrt();
@@ -1736,7 +1878,25 @@ pub fn condition_number_one(a: &[Vec<f64>]) -> Option<f64> {
     let inv: Vec<Vec<f64>> = (0..n)
         .map(|i| (0..n).map(|j| inv_cols[j][i]).collect())
         .collect();
-    fin(matrix_norm_one(a)? * matrix_norm_one(&inv)?)
+    // Scaled norm product (proof22): [[1e308, 1e308],
+    // [0, 1e308]] has kappa_1 = 4 although ||A||_1 = 2e308
+    // and ||A^-1||_1 = 2e-308 are separately unrepresentable
+    // / subnormal-flushed in f64.
+    fn norm_one_scaled(m: &[Vec<f64>]) -> crate::numeric::ScaledFloat {
+        use crate::numeric::ScaledFloat;
+        let mut best = ScaledFloat::zero();
+        for j in 0..m[0].len() {
+            let mut sum = ScaledFloat::zero();
+            for row in m {
+                sum = sum.add(ScaledFloat::from_f64(row[j].abs()));
+            }
+            if sum.cmp_abs(best) == std::cmp::Ordering::Greater {
+                best = sum;
+            }
+        }
+        best
+    }
+    norm_one_scaled(a).mul(norm_one_scaled(&inv)).to_f64()
 }
 
 fn stationary_solve(
@@ -1774,12 +1934,22 @@ fn stationary_solve(
             let target = s.div_f64(a[i][i]).to_f64()?;
             x[i] = fin(old[i] + omega * (target - old[i]))?;
         }
-        let r = residual_norm(a, &x, b)?;
-        if r <= tol {
+        // Tolerance is met on the original residual or the
+        // row-equilibrated residual (proof22): judging the
+        // original alone refused ulp-exact iterates on
+        // huge rows (one ulp in x is a 1e184 residual
+        // against tol 1e-10) and, at the other extreme,
+        // would accept x = 0 for tiny rows. The reported
+        // residual is the original one, which may exceed
+        // tol (or overflow, reported as infinity).
+        let r = residual_norm(a, &x, b);
+        if r.is_some_and(|r| r <= tol)
+            || equilibrated_residual_norm(a, &x, b).is_some_and(|r| r <= tol)
+        {
             return Some(IterSolution {
                 x,
                 iterations: iter,
-                residual: r,
+                residual: r.unwrap_or(f64::INFINITY),
             });
         }
     }
@@ -1789,7 +1959,10 @@ fn stationary_solve(
 /// Jacobi iteration for Ax = b from x = 0. Converges for
 /// strictly diagonally dominant / SPD-with-dominant-diagonal
 /// systems; refuses if the residual stays above `tol` for
-/// `max_iter` sweeps or any diagonal entry is zero.
+/// `max_iter` sweeps or any diagonal entry is zero. As in
+/// [`bicgstab_solve`], `tol` is met on the original or the
+/// row-equilibrated residual (proof22); the reported
+/// residual is the original one.
 pub fn jacobi_solve(a: &[Vec<f64>], b: &[f64], tol: f64, max_iter: usize) -> Option<IterSolution> {
     stationary_solve(a, b, tol, max_iter, 1.0, false)
 }
@@ -1850,18 +2023,21 @@ pub fn conjugate_gradient_solve(
     let shifts: Vec<i64> = (0..n)
         .map(|i| -ScaledFloat::from_f64(a[i][i]).exponent() / 2)
         .collect();
-    let a_eq: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            (0..n)
-                .map(|j| {
-                    ScaledFloat::from_f64(a[i][j])
-                        .shifted(shifts[i] + shifts[j])
-                        .to_f64()
-                        .unwrap_or(0.0)
-                })
-                .collect()
-        })
-        .collect();
+    // An equilibrated entry that overflows means
+    // |a_ij| >> sqrt(a_ii a_jj): indefinite, refuse rather
+    // than flushing it to 0 and passing the gate (proof22).
+    let mut a_eq: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut row = Vec::with_capacity(n);
+        for j in 0..n {
+            row.push(
+                ScaledFloat::from_f64(a[i][j])
+                    .shifted(shifts[i] + shifts[j])
+                    .to_f64()?,
+            );
+        }
+        a_eq.push(row);
+    }
     if !is_spd(&a_eq)? {
         return None;
     }
@@ -1917,7 +2093,13 @@ pub fn conjugate_gradient_solve(
 
 /// BiCGSTAB solve for general (non-symmetric) square A.
 /// Refuses on breakdown (ρ or ω hitting zero) or
-/// non-convergence within the budget.
+/// non-convergence within the budget. Tolerance is met on
+/// the original residual or the row-equilibrated residual
+/// (proof22, mirroring CG's proof21 contract): judging the
+/// original alone false-converged at x = 0 for tiny rows
+/// (||b|| <= tol with the equation 100% unsolved) and
+/// refused ulp-exact iterates on huge rows. The reported
+/// `residual` is the original one and may exceed `tol`.
 pub fn bicgstab_solve(
     a: &[Vec<f64>],
     b: &[f64],
@@ -1926,19 +2108,21 @@ pub fn bicgstab_solve(
 ) -> Option<IterSolution> {
     let n = check_system(a, b, tol, max_iter)?;
     let mut x = vec![0.0; n];
-    let r: Vec<f64> = b.to_vec();
-    if norm2(&r)? <= tol {
+    // x = 0 shortcut only for an exactly zero rhs: ||b|| <=
+    // tol false-converged with equations unsolved when the
+    // rows themselves are tiny (proof22).
+    if b.iter().all(|v| *v == 0.0) {
         return Some(IterSolution {
             x,
             iterations: 0,
-            residual: norm2(&r)?,
+            residual: 0.0,
         });
     }
     // Row-equilibrate the system (exact powers of two, same
     // solution): with A ~ 1e200 and b ~ 1e200 the first
     // matvec A*p overflowed although x is O(1) (proof20).
-    // Convergence is still judged on the original residual.
     let (a_orig, b_orig) = (a, b);
+    let mut flushed = false;
     let (a, b) = {
         let mut a_scaled = a.to_vec();
         let mut b_scaled = b.to_vec();
@@ -1947,10 +2131,14 @@ pub fn bicgstab_solve(
             if row_max > 0.0 {
                 let e = crate::numeric::ScaledFloat::from_f64(row_max).exponent();
                 for v in a_scaled[i].iter_mut() {
-                    *v = crate::numeric::ScaledFloat::from_f64(*v)
+                    let scaled = crate::numeric::ScaledFloat::from_f64(*v)
                         .shifted(-e)
                         .to_f64()
                         .unwrap_or(0.0);
+                    if *v != 0.0 && scaled == 0.0 {
+                        flushed = true;
+                    }
+                    *v = scaled;
                 }
                 b_scaled[i] = crate::numeric::ScaledFloat::from_f64(b_scaled[i])
                     .shifted(-e)
@@ -1958,6 +2146,14 @@ pub fn bicgstab_solve(
             }
         }
         (a_scaled, b_scaled)
+    };
+    // Convergence test shared by both half-steps. The
+    // equilibrated residual is trusted only when
+    // equilibration flushed no nonzero entry (otherwise the
+    // scaled system is a different, easier problem).
+    let converged = |x: &[f64]| -> bool {
+        residual_norm(a_orig, x, b_orig).is_some_and(|r| r <= tol)
+            || (!flushed && equilibrated_residual_norm(a_orig, x, b_orig).is_some_and(|r| r <= tol))
     };
     let a = &a;
     let b_scaled = &b;
@@ -1999,16 +2195,12 @@ pub fn bicgstab_solve(
             s[i] = fin(r[i] - alpha * v[i])?;
         }
         let candidate: Vec<f64> = (0..n).map(|i| x[i] + alpha * p[i]).collect();
-        // An unrepresentable intermediate residual is simply
-        // "not converged", not a refusal.
-        if candidate.iter().all(|v| v.is_finite())
-            && residual_norm(a_orig, &candidate, b_orig).is_some_and(|r| r <= tol)
-        {
+        if candidate.iter().all(|v| v.is_finite()) && converged(&candidate) {
             x = candidate;
             return Some(IterSolution {
                 x: x.clone(),
                 iterations: iter,
-                residual: residual_norm(a_orig, &x, b_orig)?,
+                residual: residual_norm(a_orig, &x, b_orig).unwrap_or(f64::INFINITY),
             });
         }
         let t = matvec(a, &s)?;
@@ -2021,11 +2213,11 @@ pub fn bicgstab_solve(
             x[i] = fin(x[i] + alpha * p[i] + omega * s[i])?;
             r[i] = fin(s[i] - omega * t[i])?;
         }
-        if residual_norm(a_orig, &x, b_orig).is_some_and(|r| r <= tol) {
+        if converged(&x) {
             return Some(IterSolution {
                 x: x.clone(),
                 iterations: iter,
-                residual: residual_norm(a_orig, &x, b_orig)?,
+                residual: residual_norm(a_orig, &x, b_orig).unwrap_or(f64::INFINITY),
             });
         }
         rho_old = rho;

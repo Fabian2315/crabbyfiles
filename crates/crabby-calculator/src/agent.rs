@@ -5440,7 +5440,8 @@ mod tests {
         assert!((ai0 - 0.355_028_053_887_817).abs() < 1e-12);
         let k0 = api.special_function("elliptic_k", 0.0, 2).unwrap();
         assert!((k0 - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
-        assert!(api.special_function("airy_ai", 100.0, 3).is_err());
+        // Airy past the old |x| <= 12 cap is valid now (proof22).
+        assert!(api.special_function("airy_ai", 100.0, 3).unwrap() > 0.0);
         assert!(api.special_function("nope", 0.0, 4).is_err());
         let (x, residual) = api.nnls("1,0;0,1", "-1,2", 5).unwrap();
         assert_eq!(x, vec![0.0, 2.0]);

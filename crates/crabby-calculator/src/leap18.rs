@@ -1116,14 +1116,24 @@ where
             // are O(1) cancelling to H entries ~1e-200 (or
             // yHy overflows outright), so form the update in
             // BigFloat instead of refusing / corrupting H.
-            let extreme = s
+            // The trigger is exponent *spread* among s, y and
+            // H, not absolute exponent (proof22): a rotated
+            // quadratic with eigenvalue ratio 1e28 has s = O(1),
+            // y = O(1e14) -- exponents under 50 -- yet f64
+            // update rounding (~10 ulps in near-singular H)
+            // killed the line search within 6 iterations.
+            let exponents: Vec<i64> = s
                 .iter()
                 .chain(&y)
+                .chain(h_inv.iter().flatten())
                 .filter(|v| **v != 0.0)
-                .map(|v| crate::numeric::ScaledFloat::from_f64(*v).exponent().abs())
-                .max()
-                .unwrap_or(0)
-                > 200;
+                .map(|v| crate::numeric::ScaledFloat::from_f64(*v).exponent())
+                .collect();
+            let spread = match (exponents.iter().max(), exponents.iter().min()) {
+                (Some(hi), Some(lo)) => hi - lo,
+                _ => 0,
+            };
+            let extreme = spread > 40 || exponents.iter().any(|e| e.abs() > 200);
             if extreme || !coeff.is_finite() || hy.iter().any(|v| !v.is_finite()) {
                 use crate::leap14::BigFloat;
                 let prec = 1024usize;
@@ -1275,41 +1285,93 @@ where
     let mut iterations = 0usize;
     let mut converged = norm2(&grad) <= tol;
     while !converged && iterations < max_iter {
-        // Two-loop recursion for dir = -H_k grad.
+        // Two-loop recursion for dir = -H_k grad, in
+        // BigFloat (proof22): alpha/beta/gamma were already
+        // scaled-dot ratios (proof21), but the q/r updates
+        // in raw f64 cancelled catastrophically at moderate
+        // scales -- a rotated quadratic with eigenvalue ratio
+        // 1e16 stalled at grad_norm 1.4e-5 although exact
+        // two-loop arithmetic converges in 5 iterations.
+        // memory <= 50 and n <= MAX_NLOPT_DIM bound the cost.
         let m = s_hist.len();
-        let mut q = grad.clone();
-        let mut alphas = vec![0.0; m];
-        // Ratios of scaled dots: rho = 1/(y.s) itself may
-        // overflow/underflow although alpha = (s.q)/(y.s)
-        // is representable (proof21).
-        let mut ys_dots = Vec::with_capacity(m);
-        for i in (0..m).rev() {
-            let ys = dot_scaled(&y_hist[i], &s_hist[i]);
-            ys_dots.push(ys);
-            alphas[i] = scaled_ratio(dot_scaled(&s_hist[i], &q), ys)?;
-            for j in 0..n {
-                q[j] -= alphas[i] * y_hist[i][j];
+        let dir_bf = (|| -> Option<Vec<f64>> {
+            use crate::leap14::BigFloat;
+            let prec = 320usize;
+            let bf = |v: f64| BigFloat::from_f64(v, prec);
+            let dot_bf = |a: &[f64], b: &[BigFloat]| -> Option<BigFloat> {
+                let mut acc = BigFloat::zero(prec)?;
+                for (ai, bi) in a.iter().zip(b) {
+                    if *ai != 0.0 {
+                        acc = acc.add(&bf(*ai)?.mul(bi)?)?;
+                    }
+                }
+                Some(acc)
+            };
+            let dot_ff = |a: &[f64], b: &[f64]| -> Option<BigFloat> {
+                let mut acc = BigFloat::zero(prec)?;
+                for (ai, bi) in a.iter().zip(b) {
+                    if *ai != 0.0 && *bi != 0.0 {
+                        acc = acc.add(&bf(*ai)?.mul(&bf(*bi)?)?)?;
+                    }
+                }
+                Some(acc)
+            };
+            let mut q: Vec<BigFloat> = grad.iter().map(|v| bf(*v)).collect::<Option<Vec<_>>>()?;
+            let mut alphas: Vec<BigFloat> = Vec::with_capacity(m);
+            let mut ys_dots: Vec<BigFloat> = Vec::with_capacity(m);
+            for i in (0..m).rev() {
+                let ys = dot_ff(&y_hist[i], &s_hist[i])?;
+                if ys.is_zero() {
+                    return None;
+                }
+                let alpha = dot_bf(&s_hist[i], &q)?.div(&ys)?;
+                for j in 0..n {
+                    if y_hist[i][j] != 0.0 {
+                        q[j] = q[j].sub(&alpha.mul(&bf(y_hist[i][j])?)?)?;
+                    }
+                }
+                alphas.push(alpha);
+                ys_dots.push(ys);
             }
-        }
-        let gamma = if m > 0 {
-            scaled_ratio(
-                dot_scaled(&s_hist[m - 1], &y_hist[m - 1]),
-                dot_scaled(&y_hist[m - 1], &y_hist[m - 1]),
-            )?
-        } else {
-            1.0
+            alphas.reverse();
+            ys_dots.reverse();
+            let gamma = if m > 0 {
+                let yy = dot_ff(&y_hist[m - 1], &y_hist[m - 1])?;
+                if yy.is_zero() {
+                    return None;
+                }
+                dot_ff(&s_hist[m - 1], &y_hist[m - 1])?.div(&yy)?
+            } else {
+                BigFloat::one(prec)?
+            };
+            if gamma.signum() <= 0 {
+                return None;
+            }
+            let mut r: Vec<BigFloat> =
+                q.iter().map(|v| gamma.mul(v)).collect::<Option<Vec<_>>>()?;
+            for i in 0..m {
+                let beta = dot_bf(&y_hist[i], &r)?.div(&ys_dots[i])?;
+                let coeff = alphas[i].sub(&beta)?;
+                for j in 0..n {
+                    if s_hist[i][j] != 0.0 {
+                        r[j] = r[j].add(&coeff.mul(&bf(s_hist[i][j])?)?)?;
+                    }
+                }
+            }
+            r.iter()
+                .map(|v| v.neg().to_f64())
+                .collect::<Option<Vec<f64>>>()
+        })();
+        let mut dir: Vec<f64> = match dir_bf {
+            Some(d) => d,
+            None => {
+                // Unrepresentable direction / degenerate pair:
+                // reset to steepest descent rather than refuse.
+                s_hist.clear();
+                y_hist.clear();
+                grad.iter().map(|v| -v).collect()
+            }
         };
-        if !gamma.is_finite() || gamma <= 0.0 {
-            return None;
-        }
-        let mut r: Vec<f64> = q.iter().map(|v| gamma * v).collect();
-        for i in 0..m {
-            let beta = scaled_ratio(dot_scaled(&y_hist[i], &r), ys_dots[m - 1 - i])?;
-            for j in 0..n {
-                r[j] += s_hist[i][j] * (alphas[i] - beta);
-            }
-        }
-        let mut dir: Vec<f64> = r.iter().map(|v| -v).collect();
         if dir.iter().any(|v| !v.is_finite()) || dot(&grad, &dir) >= 0.0 {
             s_hist.clear();
             y_hist.clear();
