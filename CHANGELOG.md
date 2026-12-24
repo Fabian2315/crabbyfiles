@@ -13,6 +13,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   150% X11 display scaling. The captures show sidebar overlaps at
   the default window height in all three themes.
 
+### Files: Arabic and German screenshot QA (#775)
+
+- Captured Files and Settings → About in Arabic and German across Light,
+  Dark, and Glass. Shortened five German strings that were
+  ellipsized and removed a duplicated “Mac” from the Arabic About tagline.
+- Recorded two Arabic right-to-left layout defects for follow-up in
+  [the tracker](docs/TRACKER.md#arabic-and-german-screenshot-qa-2026-12-24).
+
 ### Editor: branching undo regression test (#915)
 - Compare deterministic insert, delete, undo, redo, and branch-switch
   sequences against independent full-text snapshots (three seeds,

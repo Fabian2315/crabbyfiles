@@ -2,7 +2,9 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**3123 screenshots.** Mail fractional-scale QA added six demo inbox captures at 125% and 150% from `45c79b50` on Linux/X11. Mail now has 145 indexed screenshots.
+**3135 screenshots.** Arabic and German Files and Settings → About QA added 12 Light/Dark/Glass captures on 2026-12-24 ([#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)).
+
+Previously **3123 screenshots.** Mail fractional-scale QA added six demo inbox captures at 125% and 150% from `45c79b50` on Linux/X11. Mail now has 145 indexed screenshots.
 
 Previously **3117 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes + Backup/Office/Store, 2667) with chief/shell-next37 Shell stack (2604) over the shared 2154 base (2667 + 2604 - 2154 = 3117); img refs == disk PNGs == TOC == 3117 in the merge worktree (no duplicate or missing refs; TOC settings 426 to 621 for the Shell stack's Settings cards, all other TOC per-directory counts already exact).
 
@@ -53,7 +55,7 @@ Office Leap-1 union with main (2026-12-17, Archive Leap-1 #249): gallery 1895 ex
 
 Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exact, refs == disk.
 
-- [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
+- [accessibility-i18n](#accessibilityi18n) — 35 shots. Accessibility themes and internationalization (Arabic, German, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 85 shots. Crabby Archive manager
@@ -192,6 +194,42 @@ Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portugues
 
 ### i18n-pt-settings.png
 <img src="accessibility-i18n/i18n-pt-settings.png" width="720" alt="i18n-pt-settings.png">
+
+### i18n-qa-2026-12-24-ar-main-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-main-light.png" width="720" alt="i18n-qa-2026-12-24-ar-main-light.png">
+
+### i18n-qa-2026-12-24-ar-main-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-main-dark.png" width="720" alt="i18n-qa-2026-12-24-ar-main-dark.png">
+
+### i18n-qa-2026-12-24-ar-main-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-main-glass.png" width="720" alt="i18n-qa-2026-12-24-ar-main-glass.png">
+
+### i18n-qa-2026-12-24-ar-settings-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-settings-light.png" width="720" alt="i18n-qa-2026-12-24-ar-settings-light.png">
+
+### i18n-qa-2026-12-24-ar-settings-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-settings-dark.png" width="720" alt="i18n-qa-2026-12-24-ar-settings-dark.png">
+
+### i18n-qa-2026-12-24-ar-settings-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-settings-glass.png" width="720" alt="i18n-qa-2026-12-24-ar-settings-glass.png">
+
+### i18n-qa-2026-12-24-de-main-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-main-light.png" width="720" alt="i18n-qa-2026-12-24-de-main-light.png">
+
+### i18n-qa-2026-12-24-de-main-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-main-dark.png" width="720" alt="i18n-qa-2026-12-24-de-main-dark.png">
+
+### i18n-qa-2026-12-24-de-main-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-main-glass.png" width="720" alt="i18n-qa-2026-12-24-de-main-glass.png">
+
+### i18n-qa-2026-12-24-de-settings-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-settings-light.png" width="720" alt="i18n-qa-2026-12-24-de-settings-light.png">
+
+### i18n-qa-2026-12-24-de-settings-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-settings-dark.png" width="720" alt="i18n-qa-2026-12-24-de-settings-dark.png">
+
+### i18n-qa-2026-12-24-de-settings-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-settings-glass.png" width="720" alt="i18n-qa-2026-12-24-de-settings-glass.png">
 
 ### i18n-zh-settings.png
 <img src="accessibility-i18n/i18n-zh-settings.png" width="720" alt="i18n-zh-settings.png">

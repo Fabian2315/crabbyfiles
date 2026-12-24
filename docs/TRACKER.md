@@ -100,6 +100,18 @@ claim is made for current main.
   enclosed, boundary-seeded, edge-to-edge, and single-pixel fills.
   [#916](https://github.com/crabbyfiles/crabbyfiles/issues/916)
 
+## Arabic and German screenshot QA (2026-12-24)
+
+- Reviewed 12 headless captures covering Files and Settings → About in
+  Arabic and German across Light, Dark, and Glass. The dated set is in
+  the [screenshot gallery](../screenshots/README.md#i18n-qa-2026-12-24-ar-main-lightpng).
+- Five German strings now fit their existing controls. The Arabic About
+  tagline now names Mac once.
+- In Arabic Files, the tab close icon overlaps the folder title. The
+  empty Tags hint is painted on the left while its heading and sidebar
+  are on the right. Both layout defects need follow-up.
+  [#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)
+
 ## Pending / blocked (2026-12-15)
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
