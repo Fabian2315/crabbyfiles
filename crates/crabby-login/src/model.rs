@@ -299,7 +299,14 @@ impl PowerMenu {
     /// the dialog resets to idle instead of planning.
     pub fn request_at(&mut self, action: PowerAction, now_unix: i64) {
         self.phase = PowerPhase::Confirming(action);
-        self.confirm_deadline_unix = Some(now_unix.saturating_add(POWER_CONFIRM_TIMEOUT_SECS));
+        // Overflow must not saturate into a never-expiring
+        // confirmation: an unrepresentable deadline is
+        // already expired (proof19).
+        self.confirm_deadline_unix = Some(
+            now_unix
+                .checked_add(POWER_CONFIRM_TIMEOUT_SECS)
+                .unwrap_or(i64::MIN),
+        );
     }
     pub fn cancel(&mut self) {
         self.phase = PowerPhase::Idle;
@@ -310,7 +317,13 @@ impl PowerMenu {
         matches!(self.phase, PowerPhase::Confirming(_))
             && self
                 .confirm_deadline_unix
-                .map(|deadline| now_unix > deadline)
+                .map(|deadline| {
+                    // Confirming before the request time
+                    // (clock stepped back) cannot prove
+                    // freshness either (proof19).
+                    now_unix > deadline
+                        || now_unix < deadline.saturating_sub(POWER_CONFIRM_TIMEOUT_SECS)
+                })
                 .unwrap_or(false)
     }
     /// True while a confirmation is still pending at
@@ -1582,9 +1595,11 @@ mod shell_depth_tests {
         assert!(p.confirmation_expired(2_000 + POWER_CONFIRM_TIMEOUT_SECS + 1));
         assert_eq!(p.confirm_at(2_100), None, "stale dialog plans nothing");
         assert_eq!(p.phase, PowerPhase::Idle);
-        // Overflow-safe deadline.
+        // Overflow deadline is already expired, never a
+        // never-expiring confirmation (proof19).
         p.request_at(PowerAction::Sleep, i64::MAX - 1);
-        assert_eq!(p.confirm_deadline_unix, Some(i64::MAX));
+        assert_eq!(p.confirm_deadline_unix, Some(i64::MIN));
+        assert_eq!(p.confirm_at(i64::MAX), None);
     }
 
     #[test]
@@ -2301,5 +2316,24 @@ mod proof17_tests {
             accepted.is_empty(),
             "invisible chars accepted into secure entry: {accepted:04x?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_power_confirm_clock_backwards_or_overflow_refuses() {
+        // Confirming at a time before the request (clock
+        // stepped back) cannot prove freshness.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, 1_000_000);
+        assert_eq!(menu.confirm_at(500_000), None);
+        // A request near i64::MAX saturates the deadline to
+        // "never expires" instead of refusing.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, i64::MAX - 1);
+        assert_eq!(menu.confirm_at(i64::MAX), None);
     }
 }

@@ -1710,7 +1710,19 @@ impl WeatherCache {
 }
 
 fn cache_key(location: &str) -> String {
-    sanitize_weather_text(location, MAX_PLACE_CHARS * 2).to_lowercase()
+    // The sanitised prefix alone collided for long
+    // locations sharing it (proof19): bind the key to the
+    // full location text as well.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in location.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(
+        "{}#{}:{hash:016x}",
+        sanitize_weather_text(location, MAX_PLACE_CHARS * 2).to_lowercase(),
+        location.len()
+    )
 }
 
 /// Real provider: Open-Meteo geocoding + forecast, no API
@@ -2592,5 +2604,21 @@ mod proof16_tests {
             "Paris",
             "invisible payload survived into place label"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_cache_key_long_locations_do_not_collide() {
+        // The key truncated at 160 chars: two different long
+        // locations sharing that prefix served each other's
+        // cached reading.
+        let prefix = "a".repeat(200);
+        let one = format!("{prefix} Berlin");
+        let two = format!("{prefix} Paris");
+        assert_ne!(cache_key(&one), cache_key(&two));
     }
 }

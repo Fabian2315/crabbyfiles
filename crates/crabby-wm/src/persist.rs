@@ -386,6 +386,7 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut mru: Vec<u64> = Vec::new();
     let mut z: Vec<u64> = Vec::new();
     let mut seen_singletons: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen_any_singletons: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // Singleton records: first wins; an appended duplicate must
     // not override policy/layout/focus/order, and is counted.
     let mut seen_singleton: Vec<&str> = Vec::new();
@@ -395,8 +396,14 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         // Truncation is a repair, never clean (proof14).
         report.dropped_lines += all_lines.len() - 8192;
     }
+    // Raw CR never appears in serializer output (fields
+    // escape it): a CRLF file is a repair, not clean
+    // (proof19).
+    report.clamped_values += text.matches('\r').count();
     for line in all_lines.into_iter().take(8192) {
         if line.is_empty() {
+            // Blank lines are not serializer output either.
+            report.dropped_lines += 1;
             continue;
         }
         if line.len() > 8192 {
@@ -404,18 +411,34 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
-        // Duplicate singleton lines: first wins, later ones
-        // are counted as repairs instead of silently winning.
+        // Duplicate singleton lines: first *valid* wins
+        // (proof19), later ones are counted as repairs
+        // instead of silently winning. A garbage first
+        // line must not claim the slot and block the valid
+        // value behind it.
         if let Some(key) = parts.first().copied() {
-            if matches!(key, "policy" | "layout" | "focused" | "mru" | "z")
-                && !seen_singletons.insert(key)
-            {
-                // Counted in both buckets: proof7 tracked
-                // ignored duplicates as clamped/repaired, main
-                // as dropped lines; either pin stays honest.
-                report.clamped_values += 1;
-                report.dropped_lines += 1;
-                continue;
+            if matches!(key, "policy" | "layout" | "focused" | "mru" | "z") {
+                seen_any_singletons.insert(key);
+                let valid = match key {
+                    "policy" => parts.len() == 2 && parse_policy(parts[1]).is_some(),
+                    "layout" => {
+                        parts.len() == 5
+                            && canon_i32(parts[1]).is_some()
+                            && canon_i32(parts[2]).is_some()
+                            && canon_u32(parts[3]).is_some()
+                            && canon_usize(parts[4]).is_some()
+                    }
+                    "focused" => parts.len() == 2 && parse_id(parts[1]).is_some(),
+                    _ => parts.len() == 2 && parse_ids(parts[1]).is_some(),
+                };
+                if valid && !seen_singletons.insert(key) {
+                    // Counted in both buckets (main): proof7
+                    // tracked ignored duplicates as
+                    // clamped/repaired, main as dropped lines.
+                    report.clamped_values += 1;
+                    report.dropped_lines += 1;
+                    continue;
+                }
             }
         }
         match parts.first().copied() {
@@ -423,9 +446,11 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 if seen_singleton.contains(&"policy") {
                     report.dropped_lines += 1;
                 } else {
-                    seen_singleton.push("policy");
                     match parse_policy(parts[1]) {
-                        Some(p) => wm.focus_policy = p,
+                        Some(p) => {
+                            seen_singleton.push("policy");
+                            wm.focus_policy = p;
+                        }
                         None => report.dropped_lines += 1,
                     }
                 }
@@ -455,7 +480,6 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                         master_count: count.clamp(1, 8),
                     };
                 } else {
-                    seen_singleton.push("layout");
                     report.dropped_lines += 1;
                 }
             }
@@ -643,10 +667,12 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 if seen_singleton.contains(&"focused") {
                     report.dropped_lines += 1;
                 } else {
-                    seen_singleton.push("focused");
-                    focused = parse_id(parts[1]);
-                    if focused.is_none() {
-                        report.dropped_lines += 1;
+                    match parse_id(parts[1]) {
+                        Some(id) => {
+                            seen_singleton.push("focused");
+                            focused = Some(id);
+                        }
+                        None => report.dropped_lines += 1,
                     }
                 }
             }
@@ -654,9 +680,11 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 if seen_singleton.contains(&"mru") {
                     report.dropped_lines += 1;
                 } else {
-                    seen_singleton.push("mru");
                     match parse_ids(parts[1]) {
-                        Some(ids) => mru = ids,
+                        Some(ids) => {
+                            seen_singleton.push("mru");
+                            mru = ids;
+                        }
                         None => report.dropped_lines += 1,
                     }
                 }
@@ -665,9 +693,11 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 if seen_singleton.contains(&"z") {
                     report.dropped_lines += 1;
                 } else {
-                    seen_singleton.push("z");
                     match parse_ids(parts[1]) {
-                        Some(ids) => z = ids,
+                        Some(ids) => {
+                            seen_singleton.push("z");
+                            z = ids;
+                        }
                         None => report.dropped_lines += 1,
                     }
                 }
@@ -681,7 +711,7 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     // clean restore just because defaults happen to match.
     // (`focused` is legitimately absent when nothing is focused.)
     for key in ["policy", "layout", "mru", "z"] {
-        if !seen_singletons.contains(key) {
+        if !seen_any_singletons.contains(key) {
             report.dropped_lines += 1;
         }
     }
@@ -1585,5 +1615,34 @@ mod proof17_tests {
                 "restored focus on hidden window {id}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_garbage_singleton_does_not_block_valid_one() {
+        // The singleton claim was taken before validity: a
+        // garbage policy line made the valid one a "duplicate
+        // repair" and focus policy silently stayed default.
+        let text = format!("{WM_SESSION_HEADER}\npolicy\tgarbage\npolicy\tfollows\nmru\t\nz\t\n");
+        let (wm, report) = deserialize_wm(&text);
+        assert_eq!(wm.focus_policy, FocusPolicy::FollowsMouse);
+        assert!(!report.is_clean(), "garbage line not counted");
+    }
+
+    #[test]
+    fn proof19_blank_lines_and_crlf_are_not_clean() {
+        // The serializer emits neither blank lines nor CRLF;
+        // both restored as "clean" repairs-free.
+        let text = serialize_wm(&Wm::new());
+        let with_blank = text.replacen('\n', "\n\n", 1);
+        let (_wm, report) = deserialize_wm(&with_blank);
+        assert!(!report.is_clean(), "blank lines restored clean");
+        let crlf = text.replace('\n', "\r\n");
+        let (_wm, report) = deserialize_wm(&crlf);
+        assert!(!report.is_clean(), "CRLF restored clean");
     }
 }

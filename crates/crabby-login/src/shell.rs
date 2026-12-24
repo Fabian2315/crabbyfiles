@@ -536,10 +536,13 @@ pub fn diagnose(
             "Selected session index is out of range".into(),
         ));
     }
-    let mut seen_users: Vec<&str> = Vec::new();
-    let mut seen_uids: Vec<u32> = Vec::new();
-    for user in controller.users.iter().take(MAX_TREE_USERS) {
-        if seen_users.contains(&user.username.as_str()) {
+    // Duplicate checks scan the whole readout (proof19):
+    // stopping at the tree cap diagnosed a duplicate past
+    // it as clean.
+    let mut seen_users: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for user in controller.users.iter() {
+        if seen_users.contains(user.username.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-username",
@@ -547,9 +550,9 @@ pub fn diagnose(
             ));
             break;
         }
-        seen_users.push(&user.username);
+        seen_users.insert(user.username.as_str());
     }
-    for user in controller.users.iter().take(MAX_TREE_USERS) {
+    for user in controller.users.iter() {
         if seen_uids.contains(&user.uid) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -558,11 +561,11 @@ pub fn diagnose(
             ));
             break;
         }
-        seen_uids.push(user.uid);
+        seen_uids.insert(user.uid);
     }
-    let mut seen_sessions: Vec<&str> = Vec::new();
-    for session in controller.sessions.iter().take(MAX_TREE_SESSIONS) {
-        if seen_sessions.contains(&session.id.as_str()) {
+    let mut seen_sessions: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for session in controller.sessions.iter() {
+        if seen_sessions.contains(session.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-session-id",
@@ -570,7 +573,7 @@ pub fn diagnose(
             ));
             break;
         }
-        seen_sessions.push(&session.id);
+        seen_sessions.insert(session.id.as_str());
     }
     if controller.users.iter().any(|u| u.sample) {
         out.push(diag(
@@ -899,6 +902,50 @@ mod proof15_tests {
         assert_eq!(
             next_focus(&empty_back, Some("a"), false).as_deref(),
             Some("b")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use crate::model::{sample_sessions, LoginUser};
+
+    #[test]
+    fn proof19_diagnose_duplicate_beyond_tree_cap_is_reported() {
+        // Duplicate checks stopped at the tree cap, so a
+        // duplicate username past it diagnosed clean.
+        let mut users: Vec<LoginUser> = (0..600)
+            .map(|i| {
+                LoginUser::new(
+                    format!("user{i}"),
+                    format!("User {i}"),
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        users.push(LoginUser::new(
+            "user0",
+            "User Zero Again",
+            9999,
+            "/bin/bash",
+            "",
+            false,
+        ));
+        let controller =
+            GreeterController::new(users, sample_sessions(), "test".into(), "test".into());
+        let diags = diagnose(
+            &controller,
+            &LocalePicker::default(),
+            &PowerMenu::default(),
+            0,
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "duplicate-username"),
+            "duplicate past cap not reported: {diags:?}"
         );
     }
 }

@@ -573,6 +573,11 @@ pub fn battery_minutes(
         if mins == 0 && remaining > 0 {
             return None;
         }
+        // Charging at full is contradictory state, not a
+        // "0 min to full" estimate (proof19).
+        if mins == 0 && remaining == 0 && state == BatteryState::Charging {
+            return None;
+        }
         // Range-check in i128: casting first could wrap a huge
         // counter/estimate into a plausible-looking small
         // minute count.
@@ -652,13 +657,15 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         if sysfs_exact(&kind) != Some("Battery") {
             continue;
         }
+        // Only missing scope or exact System/Unknown are system
+        // batteries; garbage scope must not shadow (proof19).
         // A present-but-non-canonical scope/present/status file
         // is spliced evidence: the candidate is not credible,
         // rather than padded values being trimmed into System
         // scope, present=1, or a discharging state.
         let scope = match read_bounded(&dir.join("scope"), 4096) {
             Ok(raw) => match sysfs_exact(&raw) {
-                Some(v @ ("System" | "Device")) => v.to_string(),
+                Some(v @ ("System" | "Device" | "Unknown")) => v.to_string(),
                 _ => continue,
             },
             Err(_) => String::new(),
@@ -3934,5 +3941,52 @@ mod proof18_tests {
         assert_eq!(signal_bars(1000.0), 0);
         let rows = parse_wireless("wl0: 0000 1000. -60. -256 0 0 0 0 0 0\n");
         assert!(rows.is_empty(), "{rows:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_battery_scope_garbage_peripheral_does_not_shadow_system() {
+        let root = std::env::temp_dir().join(format!("crabby-lock-proof19-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Peripheral with a non-canonical scope spelling: only
+        // exact "Device" was excluded, so this low battery
+        // shadowed the real system battery.
+        let periph = root.join("AAA0");
+        std::fs::create_dir_all(&periph).unwrap();
+        std::fs::write(periph.join("type"), "Battery\n").unwrap();
+        std::fs::write(periph.join("scope"), "device\n").unwrap();
+        std::fs::write(periph.join("status"), "Discharging\n").unwrap();
+        std::fs::write(periph.join("capacity"), "5\n").unwrap();
+        let bat = root.join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("scope"), "System\n").unwrap();
+        std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+        std::fs::write(bat.join("capacity"), "80\n").unwrap();
+        let (status, _label) = read_battery_from(&root);
+        assert_eq!(status.percent, Some(80), "peripheral shadowed system");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof19_battery_minutes_charging_full_is_not_zero_to_full() {
+        // Charging with now == full is contradictory state,
+        // not a "0 min to full" estimate.
+        assert_eq!(
+            battery_minutes(
+                BatteryState::Charging,
+                Some(50_000_000),
+                Some(50_000_000),
+                Some(10_000_000),
+                None,
+                None,
+                None,
+            ),
+            None
+        );
     }
 }

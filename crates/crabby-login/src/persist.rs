@@ -274,10 +274,15 @@ fn clean_value(raw: &str) -> Option<String> {
     // a narrower local list remembered invisibles (braille
     // blank, Khmer inherent, Hangul filler, NBSP) as identity.
     let hostile = |c: char| c.is_control() || crabby_auth::is_format_spoof(c);
+    // Identifiers are exact: padded or path-shaped values
+    // are not remembered choices the writer emits (proof19).
     if value.is_empty()
         || value.trim() != value
         || value.chars().count() > MAX_VALUE_CHARS
         || value.chars().any(hostile)
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\')
     {
         None
     } else {
@@ -999,5 +1004,27 @@ mod proof154_tests {
                 "{bad:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_remembered_values_padded_or_traversal_are_dropped() {
+        // Remembered identifiers are exact: a padded user, a
+        // path-shaped session id and a padded locale are not
+        // values the writer emits and must not be kept. Main's
+        // exact writer grammar refuses the file whole (no a11y
+        // row either), so even the clean keyboard row drops:
+        // stricter than proof19's per-field drop.
+        let prefs = GreeterPrefs::deserialize(
+            "crabby-greeter\t1\nuser\t alice \nsession\t../evil\nlocale\t de_DE.UTF-8\nkeyboard\tus\n",
+        );
+        assert_eq!(prefs.last_user, None);
+        assert_eq!(prefs.last_session, None);
+        assert_eq!(prefs.locale_code, None);
+        assert_eq!(prefs.keyboard_code, None);
     }
 }

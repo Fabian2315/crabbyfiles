@@ -38,7 +38,7 @@ use platform::dbus::Value;
 #[cfg(unix)]
 use platform::dbus_client::{parse_bus_addresses, Connection};
 
-use crate::model::{PowerAction, SecureEntry, SessionKind};
+use crate::model::{PowerAction, SecureEntry, SessionKind, LOCALES};
 use crate::shell::sanitize_display_text;
 
 #[cfg(unix)]
@@ -449,21 +449,24 @@ fn is_executable_file(path: &Path) -> bool {
 /// wholesale from the greeter environment.
 pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
     let mut env = Vec::new();
-    if !locale_code.is_empty()
-        && locale_code.len() <= 64
-        && locale_code
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        && locale_code
-            .chars()
-            .last()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        && !locale_code.contains("..")
-        && locale_code.matches('@').count() <= 1
-        && locale_code
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    // Only a known picker locale becomes LANG (proof19),
+    // and it must also match main's canonical locale shape.
+    if LOCALES.iter().any(|l| l.code == locale_code)
+        && (!locale_code.is_empty()
+            && locale_code.len() <= 64
+            && locale_code
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && locale_code
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && !locale_code.contains("..")
+            && locale_code.matches('@').count() <= 1
+            && locale_code
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@')))
     {
         env.push(format!("LANG={locale_code}"));
     }
@@ -1828,5 +1831,25 @@ mod proof18_tests {
             msg.contains("nothing stopped"),
             "already-exited tool claimed stopped: {msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_session_env_bogus_locale_is_not_lang() {
+        // Character-class validation let "..." / "@" / "-x"
+        // through as a LANG value for the started session.
+        for bogus in ["...", "@", "-x", "a@b@c", "de_DE.UTF-8@euro@x"] {
+            let env = build_session_env(bogus, SessionKind::Wayland);
+            assert!(
+                !env.iter().any(|e| e.starts_with("LANG=")),
+                "bogus locale {bogus:?} became LANG: {env:?}"
+            );
+        }
+        let env = build_session_env("de_DE.UTF-8", SessionKind::Wayland);
+        assert!(env.iter().any(|e| e == "LANG=de_DE.UTF-8"), "{env:?}");
     }
 }

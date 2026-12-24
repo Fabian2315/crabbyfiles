@@ -1892,7 +1892,11 @@ pub fn should_lock(
             None => false,
             Some(mins) => {
                 idle_secs >= i64::from(mins) * 60
-                    && since_wake_secs > policy.grace_secs.clamp(0, 300)
+                    // A negative since-wake (clock stepped
+                    // back) is unknown elapsed time, not a
+                    // grace window that never ends (proof19).
+                    && (since_wake_secs < 0
+                        || since_wake_secs > policy.grace_secs.clamp(0, 300))
             }
         },
     }
@@ -3429,5 +3433,38 @@ mod proof17_tests {
             notification_is_sensitive("Chat", &title, "hello", ""),
             "ligature keyword spelling not sensitive: {title:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_oversized_notification_middle_keyword_is_sensitive() {
+        // Head+tail fold windows (4096 each) leave the middle
+        // of an oversized field unscanned: a keyword parked
+        // there must not classify as safe to show.
+        let pad = "a".repeat(5000);
+        let body = format!("{pad} password {pad}");
+        assert!(notification_is_sensitive("Mail", "hello", &body, ""));
+    }
+
+    #[test]
+    fn proof19_should_lock_negative_since_wake_is_not_grace() {
+        // A wake timestamp in the future (clock stepped back)
+        // makes since_wake negative; that is unknown elapsed
+        // time, not a grace window that never ends.
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 30,
+            ..AutoLockPolicy::default()
+        };
+        assert!(should_lock(
+            &policy,
+            LockTrigger::IdleTimeout,
+            3600,
+            -100_000
+        ));
     }
 }

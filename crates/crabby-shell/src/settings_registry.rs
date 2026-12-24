@@ -1389,11 +1389,19 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     use crate::settings_bundle::{category_label, fold, Lang};
     // Bounded: an agent-supplied query must not turn into an
     // unbounded per-row token loop.
-    let tokens: Vec<String> = fold(&query.chars().take(512).collect::<String>())
-        .split_whitespace()
-        .take(16)
-        .map(str::to_string)
-        .collect();
+    // Dedupe before the cap (proof19): 16 copies of one
+    // token must not crowd out a distinct AND token, and
+    // more than 16 distinct tokens is refused rather than
+    // silently truncated into a broader search.
+    let mut tokens: Vec<String> = Vec::new();
+    for token in fold(query).split_whitespace().take(4096) {
+        if !tokens.iter().any(|t| t == token) {
+            tokens.push(token.to_string());
+            if tokens.len() > 16 {
+                return Vec::new();
+            }
+        }
+    }
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -2085,6 +2093,17 @@ fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
     for (key, value) in overrides {
+        // An override is one key=value line (proof19): a
+        // newline/control in key or value would smuggle a
+        // second setting past the confirmed row.
+        if key.is_empty()
+            || key
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '=')
+            || value.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
         // Override spellings (on/off, NN%) translate against the
         // model line they replace: boolean lines take true/false,
         // numeric lines take the bare number. Anything else is
@@ -5011,5 +5030,49 @@ mod proof13_tests {
             stepper_write_value("ext.test.level", "9223372036854775807%", 1).as_deref(),
             Some("100%")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_text_overlay_newline_cannot_smuggle_second_setting() {
+        // One stored override with an embedded newline
+        // appended a second key=value line, flipping a
+        // different setting than the row that was confirmed.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.input.zzz",
+            ConfigValue::String("1\nagent.enabled=true".into()),
+        );
+        assert!(
+            !build_input(&cfg).agent.enabled,
+            "newline override smuggled agent.enabled"
+        );
+        let overlaid = text_overlay(
+            "agent.enabled=false\n",
+            &[("zzz".into(), "1\nagent.enabled=true".into())],
+        );
+        assert!(
+            !overlaid.contains("zzz=1\nagent.enabled=true"),
+            "overlay kept injected line: {overlaid:?}"
+        );
+    }
+
+    #[test]
+    fn proof19_search_duplicate_tokens_do_not_crowd_out_real_token() {
+        // 16 copies of one token filled the token cap and
+        // the 17th (distinct, non-matching) token was
+        // dropped, breaking multi-token AND.
+        let all: Vec<(Category, Row)> = Category::ALL
+            .iter()
+            .flat_map(|cat| category_rows(*cat).into_iter().map(move |r| (*cat, r)))
+            .collect();
+        let query = format!("{}zzz-nope", "magnifier ".repeat(16));
+        assert!(search(&query, &all).is_empty(), "AND token crowded out");
+        let query = format!("{}magnifier", "magnifier ".repeat(16));
+        assert!(!search(&query, &all).is_empty(), "dupes broke search");
     }
 }

@@ -596,8 +596,22 @@ impl Default for RuleSet {
 
 impl RuleSet {
     pub fn new(rules: Vec<WindowRule>) -> RuleSet {
-        let mut rules = rules;
-        rules.truncate(MAX_RULES);
+        // Cap enabled and disabled separately (proof19):
+        // truncating the raw list let disabled junk crowd
+        // out an enabled rule past the cap.
+        let (mut enabled, mut disabled) = (0usize, 0usize);
+        let rules: Vec<WindowRule> = rules
+            .into_iter()
+            .filter(|r| {
+                let count = if r.enabled {
+                    &mut enabled
+                } else {
+                    &mut disabled
+                };
+                *count += 1;
+                *count <= MAX_RULES
+            })
+            .collect();
         RuleSet {
             rules,
             fired_once: Vec::new(),
@@ -607,16 +621,19 @@ impl RuleSet {
     }
 
     pub fn validate_all(&self) -> Vec<RuleDiagnostic> {
+        // `rules` is pub: a forged oversized vec must not
+        // make validation unbounded (proof19: up to
+        // MAX_RULES enabled plus MAX_RULES disabled).
         let mut out: Vec<RuleDiagnostic> = self
             .rules
             .iter()
-            .take(MAX_RULES)
+            .take(MAX_RULES * 2)
             .enumerate()
             .flat_map(|(i, r)| validate_rule(i, r))
             .collect();
         // Duplicate once-rule names are ambiguous in the UI and
         // in name-based reporting; flag every later duplicate.
-        for (i, r) in self.rules.iter().take(MAX_RULES).enumerate() {
+        for (i, r) in self.rules.iter().take(MAX_RULES * 2).enumerate() {
             if r.once
                 && self.rules[..i]
                     .iter()
@@ -638,16 +655,23 @@ impl RuleSet {
     /// with the result after actually placing the window, so
     /// a preview resolution cannot consume a once-rule.
     pub fn resolve(&self, app: &str, title: &str) -> ResolvedPlacement {
-        // `rules` is pub: cap here too, not only in `new`, so a
-        // hand-grown set cannot make resolution unbounded.
-        let mut matching: Vec<(usize, &WindowRule)> = self
-            .rules
-            .iter()
-            .take(MAX_RULES)
-            .enumerate()
-            .filter(|(_, r)| r.matches(app, title))
-            .filter(|(i, r)| !(r.once && self.fired_once_idx.contains(i)))
-            .collect();
+        // Consider at most MAX_RULES enabled rules even
+        // when the pub vec was forged past the cap
+        // (proof19); disabled rules never match.
+        let mut considered = 0usize;
+        let mut matching: Vec<(usize, &WindowRule)> = Vec::new();
+        for (i, r) in self.rules.iter().enumerate() {
+            if !r.enabled {
+                continue;
+            }
+            considered += 1;
+            if considered > MAX_RULES {
+                break;
+            }
+            if r.matches(app, title) && !(r.once && self.fired_once_idx.contains(&i)) {
+                matching.push((i, r));
+            }
+        }
         // Stable sort by priority: equal priorities keep list
         // order, and later application wins per-field.
         matching.sort_by_key(|(_, r)| r.priority);
@@ -1435,6 +1459,45 @@ mod proof15_tests {
             resolved.seal,
             resolution_seal(set.set_id, &resolved),
             "appended matched name left the seal intact"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_disabled_rules_do_not_crowd_out_enabled_rule() {
+        // Truncation ran before filtering: 512 disabled junk
+        // rules silently dropped the enabled rule after them.
+        let mut rules: Vec<WindowRule> = (0..MAX_RULES)
+            .map(|i| {
+                let mut rule = WindowRule::new(&format!("junk{i}")).app(Pattern::exact("junk"));
+                rule.enabled = false;
+                rule
+            })
+            .collect();
+        rules.push(WindowRule::new("real").app(Pattern::exact("firefox")));
+        let set = RuleSet::new(rules);
+        let resolved = set.resolve("firefox", "title");
+        assert_eq!(resolved.matched_rules, vec!["real".to_string()]);
+    }
+
+    #[test]
+    fn proof19_forged_oversized_rules_vec_is_bounded_in_resolve() {
+        // `rules` is pub: pushing past MAX_RULES after
+        // construction made resolve scan/clone unboundedly.
+        let mut set = RuleSet::new(vec![WindowRule::new("real").app(Pattern::exact("firefox"))]);
+        for i in 0..(MAX_RULES + 100) {
+            set.rules
+                .push(WindowRule::new(&format!("junk{i}")).app(Pattern::exact("firefox")));
+        }
+        let resolved = set.resolve("firefox", "title");
+        assert!(
+            resolved.matched_rules.len() <= MAX_RULES,
+            "resolve matched {} rules past the cap",
+            resolved.matched_rules.len()
         );
     }
 }

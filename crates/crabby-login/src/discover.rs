@@ -714,7 +714,15 @@ pub fn session_dirs() -> Vec<(PathBuf, SessionKind)> {
 /// tests). Duplicate ids keep the first occurrence (so
 /// `/usr/local/share` wins over `/usr/share`). Sorted by name.
 pub fn discover_sessions_in(dirs: &[(PathBuf, SessionKind)]) -> Vec<DesktopSession> {
-    discover_sessions_capped(dirs, MAX_SESSION_ENTRIES_SCANNED, MAX_SESSIONS * 8)
+    discover_sessions_capped(
+        dirs,
+        MAX_SESSION_ENTRIES_SCANNED,
+        // Parse attempts cover the whole scanned entry
+        // budget: a smaller attempt cap let sorted junk
+        // .desktop files crowd out the real session
+        // (proof19, extending proof18).
+        MAX_SESSION_ENTRIES_SCANNED,
+    )
 }
 
 fn discover_sessions_capped(
@@ -1623,6 +1631,41 @@ mod proof18_tests {
         assert!(
             sessions.iter().any(|s| s.name == "Real Session"),
             "real session crowded out: {sessions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_junk_desktop_attempt_budget_does_not_crowd_out_session() {
+        // Proof18 sorted candidates, but the parse-attempt
+        // budget (MAX_SESSIONS * 8) still let ~1k junk files
+        // sorted first crowd out the real session.
+        let root =
+            std::env::temp_dir().join(format!("crabby-login-proof19-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("zz-real.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Real Session\nExec=/bin/true\n",
+        )
+        .unwrap();
+        for i in 0..2000 {
+            std::fs::write(
+                root.join(format!("junk{i:04}.desktop")),
+                "[Desktop Entry]\nType=Application\nName=Junk\n",
+            )
+            .unwrap();
+        }
+        let sessions = discover_sessions_in(&[(root.clone(), SessionKind::Wayland)]);
+        assert!(
+            sessions.iter().any(|s| s.name == "Real Session"),
+            "real session crowded out: {} sessions",
+            sessions.len()
         );
         let _ = std::fs::remove_dir_all(&root);
     }

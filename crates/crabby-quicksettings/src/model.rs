@@ -206,7 +206,10 @@ impl Battery {
         } else {
             "On battery"
         };
-        match self.minutes_left {
+        // An implausible estimate (zero, or beyond a week)
+        // is omitted, not labelled (proof19).
+        let minutes_left = self.minutes_left.filter(|m| (1..=7 * 24 * 60).contains(m));
+        match minutes_left {
             Some(m) if !self.charging => {
                 format!(
                     "{}% - {state}, about {}",
@@ -1969,5 +1972,33 @@ mod proof17_tests {
                 "impossible percent in plan text: {text}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_battery_label_implausible_estimate_is_omitted() {
+        // A forged minutes_left far beyond a week (or zero
+        // while charging) is not an estimate to label.
+        let battery = Battery {
+            percent: 50,
+            charging: false,
+            plugged: false,
+            minutes_left: Some(100_000),
+            source: "test".into(),
+        };
+        let label = battery.label();
+        assert!(!label.contains("about"), "implausible estimate: {label}");
+        let battery = Battery {
+            minutes_left: Some(0),
+            charging: true,
+            plugged: true,
+            ..battery
+        };
+        let label = battery.label();
+        assert!(!label.contains("about"), "zero estimate: {label}");
     }
 }

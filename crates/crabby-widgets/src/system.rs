@@ -420,6 +420,11 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
             || name
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace() || is_format_spoof(c))
+            // Interface names are plain tokens; control/format
+            // or punctuation spellings are not a name (proof19).
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             || poisoned.iter().any(|n| n == name)
         {
             continue;
@@ -1260,5 +1265,35 @@ mod proof18_tests {
         let info = parse_meminfo(&text).expect("real fields crowded out");
         assert_eq!(info.total_kb, 1000);
         assert_eq!(info.available_kb, 250);
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_net_dev_conflicting_duplicate_and_control_name_dropped() {
+        // First-wins duplicates let a spoofed first row shadow
+        // the real counters; control characters in a name are
+        // not an interface name.
+        let row = |rx: u64| format!("{rx} {}", vec!["0"; 15].join(" "));
+        let text = format!(
+            "eth0: {}\neth0: {}\nbad\u{1b}name: {}\nwlan0: {}\n",
+            row(100),
+            row(999_999),
+            row(5),
+            row(7)
+        );
+        let ifaces = parse_net_dev(&text);
+        assert!(
+            !ifaces.iter().any(|i| i.name == "eth0"),
+            "conflicting duplicate kept: {ifaces:?}"
+        );
+        assert!(
+            ifaces.iter().all(|i| !i.name.contains('\u{1b}')),
+            "control name kept: {ifaces:?}"
+        );
+        assert!(ifaces.iter().any(|i| i.name == "wlan0"), "{ifaces:?}");
     }
 }

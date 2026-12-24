@@ -189,7 +189,11 @@ impl AgentApi {
             dnd: self.state.dnd,
             night_light: self.state.night_light,
             dark_mode: self.state.dark_mode,
-            brightness: (self.state.brightness <= 100).then_some(self.state.brightness),
+            // Below the slider floor (5) is forged state,
+            // not a reading (proof19).
+            brightness: (5..=100)
+                .contains(&self.state.brightness)
+                .then_some(self.state.brightness),
             volume: (self.state.volume <= 100).then_some(self.state.volume),
             muted: self.state.muted,
             power_profile: self.state.power_profile.id(),
@@ -1007,6 +1011,27 @@ mod proof18_tests {
         assert_eq!(snap.battery_percent, None);
         let label = snap.battery_label.unwrap_or_default();
         assert!(!label.contains("100%"), "battery label clamped: {label}");
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+
+    #[test]
+    fn proof19_forged_brightness_below_floor_is_unknown() {
+        // The brightness slider floors at 5; a directly
+        // constructed 0 is forged state, not a reading the
+        // agent may report as fact.
+        let mut agent = AgentApi::new(
+            QuickState::default(),
+            demo_registry(),
+            AgentPermissions::default(),
+        );
+        agent.state.brightness = 0;
+        let snap = agent.get_state().unwrap();
+        assert_eq!(snap.brightness, None, "below-floor brightness reported");
     }
 }
 

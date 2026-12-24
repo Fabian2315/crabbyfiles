@@ -135,12 +135,26 @@ impl std::fmt::Display for FamilyError {
 }
 impl std::error::Error for FamilyError {}
 
+/// Unicode format/bidi characters: a blocked category or
+/// child name carrying one renders as a different string
+/// than the one matched, so the restriction never fires
+/// (proof19).
+fn is_format_spoof(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{180b}'..='\u{180e}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{061c}' | '\u{00ad}' | '\u{feff}')
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
         && name
             .chars()
-            .all(|c| !c.is_control() && c != '=' && c != ':')
+            .all(|c| !c.is_control() && !is_format_spoof(c) && c != '=' && c != ':')
         && !name.starts_with(' ')
         && !name.ends_with(' ')
 }
@@ -148,7 +162,9 @@ fn valid_name(name: &str) -> bool {
 fn valid_entry(entry: &str) -> bool {
     !entry.is_empty()
         && entry.len() <= MAX_ENTRY_LEN
-        && entry.chars().all(|c| !c.is_control())
+        && entry
+            .chars()
+            .all(|c| !c.is_control() && !is_format_spoof(c))
         && !entry.starts_with(' ')
         && !entry.ends_with(' ')
 }
@@ -715,5 +731,23 @@ mod proof17_tests {
             child.is_category_blocked("gambling"),
             "blocked category missed on case"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_bidi_format_char_in_blocked_category_rejected() {
+        // A bidi override in a blocked category passed
+        // validation and then never matched, so the stored
+        // restriction silently never fired.
+        let mut child = ChildProfile::new("Kid", AgeBand::Teen).unwrap();
+        child.blocked_categories = vec!["gambling\u{202e}".into()];
+        assert!(child.validate().is_err(), "bidi category validated");
+        child.blocked_categories = vec!["gambling".into()];
+        child.name = "Kid\u{200b}".into();
+        assert!(child.validate().is_err(), "zero-width name validated");
     }
 }

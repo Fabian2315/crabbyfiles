@@ -260,6 +260,14 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
             // `settings://<module>/<native-row>` and the
             // pages-listing form `settings://<cat>/ext.<module>`
             // normalize to the full registry row id.
+            // A case variant of the ext. prefix is not a
+            // native row either (proof19).
+            if r.split('.')
+                .next()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case("ext") && seg != "ext")
+            {
+                return Err("settings row belongs to a different category".into());
+            }
             if let Some(module) = r.strip_prefix("ext.") {
                 // An ext row must name a known module hosted in
                 // this link's category (proof14: a display link
@@ -644,5 +652,21 @@ mod proof17_tests {
                 parse_settings_deeplink(link)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_deeplink_ext_case_variant_does_not_cross_category() {
+        // Lowercase ext.notifications.* on Display is
+        // refused; the EXT. case variant landed the row on
+        // the wrong category.
+        assert!(
+            parse_settings_deeplink("settings://display/EXT.notifications.dnd").is_err(),
+            "EXT. row crossed category"
+        );
     }
 }

@@ -2434,3 +2434,33 @@ mod proof18_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use crate::model::{Change, Slider, Toggle};
+
+    #[test]
+    fn proof19_pactl_duplicate_channel_is_not_verified() {
+        // The same channel twice is ambiguous evidence, not
+        // a stereo readout that verifies the volume.
+        let text = "Volume: front-left: 32768 / 50% / -18.06 dB, \
+                    front-left: 32768 / 50% / -18.06 dB";
+        assert_eq!(
+            parse_readback(&Change::Slider(Slider::Volume, 50), "pactl", text),
+            None
+        );
+    }
+
+    #[test]
+    fn proof19_rfkill_duplicate_header_index_is_not_verified() {
+        // Two entries claiming index 0: the enumeration is
+        // ambiguous and must not verify wifi-off.
+        let text = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n\
+                    0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
+            None
+        );
+    }
+}
