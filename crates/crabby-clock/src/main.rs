@@ -1315,7 +1315,13 @@ impl App {
                                 "cycles" => cy += delta,
                                 _ => {}
                             }
-                            self.focus.configure(f, sh, lo, cy.clamp(1, 12) as u32);
+                            self.focus.configure_at(
+                                self.time.now_ms(),
+                                f,
+                                sh,
+                                lo,
+                                cy.clamp(1, 12) as u32,
+                            );
                             self.persist();
                         }
                     }
@@ -2030,13 +2036,14 @@ fn draw_clock_tab(
             // today (NOAA estimate from city-centre coords).
             let (city_offset, _) = effective_offset(city, now);
             let city_civil = civil_from_unix(now, city_offset);
-            let sun_line = match sun_times(
+            let sun = sun_times(
                 city,
                 city_civil.year,
                 city_civil.month,
                 city_civil.day,
                 city_offset,
-            ) {
+            );
+            let sun_line = match sun {
                 SunTimes::RiseSet {
                     sunrise_min,
                     sunset_min,
@@ -2045,7 +2052,7 @@ fn draw_clock_tab(
                     city.name,
                     format_sun_minute(sunrise_min),
                     format_sun_minute(sunset_min),
-                    format_remaining(((sunset_min - sunrise_min) * 60.0) as i64)
+                    sun_day_length_label(&sun)
                 ),
                 SunTimes::PolarDay => format!("{}: polar day (sun up all day)", city.name),
                 SunTimes::PolarNight => {
@@ -3829,7 +3836,7 @@ fn draw_alarms_tab(
 
 struct Args {
     theme: Option<ThemeKind>,
-    render: Option<String>,
+    render: Option<PathBuf>,
     demo: bool,
     help: bool,
     tab: Option<usize>,
@@ -3839,7 +3846,69 @@ struct Args {
     lang: Option<Locale>,
 }
 
+/// Split one argv entry at the first `=`, keeping a
+/// non-UTF8 inline value intact for path flags. A
+/// non-UTF8 key is an error, never a panic (the old
+/// `std::env::args` panicked on invalid Unicode).
+fn split_arg(arg: std::ffi::OsString) -> Result<(String, Option<std::ffi::OsString>), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = arg.as_os_str().as_bytes();
+        if let Some(pos) = bytes.iter().position(|b| *b == b'=') {
+            let key = std::str::from_utf8(&bytes[..pos])
+                .map_err(|_| "argument is not valid UTF-8".to_string())?
+                .to_string();
+            let value = std::ffi::OsString::from_vec(bytes[pos + 1..].to_vec());
+            return Ok((key, Some(value)));
+        }
+        let key = arg
+            .into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())?;
+        Ok((key, None))
+    }
+    #[cfg(not(unix))]
+    {
+        let arg = arg
+            .into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())?;
+        match arg.split_once('=') {
+            Some((k, v)) => Ok((k.to_string(), Some(v.into()))),
+            None => Ok((arg, None)),
+        }
+    }
+}
+
+/// Canonical integer flag value: no `+`, no leading
+/// zeros, no `-0` (proof 19).
+fn parse_canonical_i64(v: &str) -> Option<i64> {
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || v == "-0"
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args_os().skip(1))
+}
+
+/// Strict flag parsing (proof 19): boolean flags take no
+/// `=value` (`--demo=false` enabled demo), duplicate
+/// single-value flags refuse instead of last-wins, a
+/// value flag does not swallow the next flag as its
+/// value, empty path values refuse, and `--demo`/
+/// `--render` with an explicit `--store` refuse instead
+/// of silently dropping the store.
+fn parse_args_from<I, S>(argv: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
     let mut a = Args {
         theme: None,
         render: None,
@@ -3851,41 +3920,83 @@ fn parse_args() -> Result<Args, String> {
         now: None,
         lang: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut it = argv.into_iter().map(Into::into).peekable();
     while let Some(arg) = it.next() {
-        let (key, inline) = match arg.split_once('=') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (arg.clone(), None),
+        let (key, inline) = split_arg(arg)?;
+        // Fetch a flag value: inline `=value`, else the
+        // next entry unless it looks like another flag
+        // (negative numbers for --offset-min/--now are
+        // values, not flags).
+        let mut value = |name: &str| -> Result<std::ffi::OsString, String> {
+            if let Some(v) = &inline {
+                if v.is_empty() {
+                    return Err(format!("{name} needs a non-empty value"));
+                }
+                return Ok(v.clone());
+            }
+            match it.peek() {
+                Some(next) => {
+                    let text = next.to_string_lossy();
+                    let looks_like_flag = text.starts_with("--")
+                        && !(matches!(name, "--offset-min" | "--now")
+                            && parse_canonical_i64(&text).is_some());
+                    if looks_like_flag {
+                        return Err(format!("{name} needs a value"));
+                    }
+                    Ok(it.next().unwrap())
+                }
+                None => Err(format!("{name} needs a value")),
+            }
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
-            };
+        let mut text_value = |name: &str| -> Result<String, String> {
+            value(name)?
+                .into_string()
+                .map_err(|_| format!("{name} value is not valid UTF-8"))
+        };
+        let mut once = |name: &'static str| -> Result<(), String> {
+            if seen.contains(&name) {
+                return Err(format!("{name} given more than once"));
+            }
+            seen.push(name);
+            Ok(())
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--demo" => a.demo = true,
+            "--help" | "-h" | "--demo" => {
+                if inline.is_some() {
+                    return Err(format!("{key} takes no value"));
+                }
+                if key == "--demo" {
+                    a.demo = true;
+                } else {
+                    a.help = true;
+                }
+            }
             "--theme" => {
-                let v = value(&mut it, "--theme")?;
+                once("--theme")?;
+                let v = text_value("--theme")?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
-            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--render" => {
+                once("--render")?;
+                a.render = Some(PathBuf::from(value("--render")?));
+            }
             "--locale" | "--lang" => {
                 // --locale is the suite spelling (Leap-1);
                 // --lang stays as a legacy alias. Both are
                 // strict: unsupported/malformed exits 2.
-                let v = value(&mut it, "--locale")?;
+                once("--locale")?;
+                let v = text_value("--locale")?;
                 a.lang = Some(Locale::parse_strict(&v).ok_or_else(|| {
                     format!("unknown locale {v:?} (en|es|de|fr|pt, regional tags ok)")
                 })?);
             }
             "--tab" => {
-                let v = value(&mut it, "--tab")?;
+                once("--tab")?;
+                let v = text_value("--tab")?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
                     "clock" => 0,
                     "stopwatch" => 1,
@@ -3895,12 +4006,16 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(format!("unknown tab {v:?}")),
                 });
             }
-            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--store" => {
+                once("--store")?;
+                a.store = Some(PathBuf::from(value("--store")?));
+            }
             "--offset-min" => {
-                let v = value(&mut it, "--offset-min")?;
-                let n: i32 = v
-                    .parse()
-                    .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
+                once("--offset-min")?;
+                let v = text_value("--offset-min")?;
+                let n: i32 = parse_canonical_i64(&v)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| format!("--offset-min needs minutes, got {v:?}"))?;
                 // Real UTC offsets span -12:00..=+14:00; anything
                 // wider is a typo that would skew every civil
                 // conversion in the window.
@@ -3910,10 +4025,10 @@ fn parse_args() -> Result<Args, String> {
                 a.offset_min = Some(n);
             }
             "--now" => {
-                let v = value(&mut it, "--now")?;
-                let n: i64 = v
-                    .parse()
-                    .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
+                once("--now")?;
+                let v = text_value("--now")?;
+                let n: i64 = parse_canonical_i64(&v)
+                    .ok_or_else(|| format!("--now needs Unix seconds, got {v:?}"))?;
                 // 0000-01-01..=9999-12-31: outside this the
                 // frozen millisecond clock and civil conversion
                 // overflow instead of rendering.
@@ -3925,7 +4040,41 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if a.store.is_some() && (a.demo || a.render.is_some()) {
+        return Err(
+            "--store cannot be combined with --demo/--render (demo state is not persisted)".into(),
+        );
+    }
     Ok(a)
+}
+
+/// An env path value: empty means unset, not `Some("")`
+/// (render panicked writing "", store silently never
+/// saved; proof 19).
+fn env_path_value(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// A theme env value: bogus refuses like the flag
+/// instead of silently starting Light (proof 19).
+fn env_theme_value(value: Option<String>) -> Result<Option<ThemeKind>, String> {
+    match value {
+        None => Ok(None),
+        Some(v) if v.trim().is_empty() => Ok(None),
+        Some(v) => chrome::theme_from_str(&v)
+            .map(Some)
+            .ok_or_else(|| format!("unknown CRABBY_CLOCK_THEME {v:?} (light|dark|glass)")),
+    }
+}
+
+/// Day-length label from the wrapped-aware solar value:
+/// a sunset past midnight (Reykjavik midsummer) read as
+/// a negative length and rendered "now" (proof 19).
+fn sun_day_length_label(sun: &SunTimes) -> String {
+    match sun.day_length_min() {
+        Some(minutes) => format_remaining((minutes * 60.0) as i64),
+        None => "--".to_string(),
+    }
 }
 
 const HELP: &str = "\
@@ -4205,18 +4354,20 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_CLOCK_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
+    let kind = match args.theme {
+        Some(kind) => kind,
+        None => match env_theme_value(std::env::var("CRABBY_CLOCK_THEME").ok()) {
+            Ok(kind) => kind.unwrap_or(ThemeKind::Light),
+            Err(e) => {
+                eprintln!("crabby-clock: {e}");
+                std::process::exit(2);
+            }
+        },
+    };
     let render = args
         .render
         .clone()
-        .or_else(|| std::env::var("CRABBY_CLOCK_RENDER").ok());
+        .or_else(|| env_path_value(std::env::var_os("CRABBY_CLOCK_RENDER")));
     let demo = args.demo || render.is_some();
     let (offset_min, offset_source) = match args.offset_min {
         Some(n) => (n, OffsetSource::Explicit),
@@ -4228,7 +4379,7 @@ fn main() {
     } else {
         args.store
             .clone()
-            .or_else(|| std::env::var_os("CRABBY_CLOCK_STORE").map(PathBuf::from))
+            .or_else(|| env_path_value(std::env::var_os("CRABBY_CLOCK_STORE")))
     };
     let mut app = App::new(kind, demo, offset_min, offset_source, store, args.now);
     // Locale priority: --locale, CRABBY_CLOCK_LOCALE,
@@ -4237,7 +4388,7 @@ fn main() {
     // defaults from the resolved locale only when no prefs
     // record persisted a choice, so --locale never clobbers
     // a saved 12/24-hour preference.
-    app.locale = Locale::resolve(
+    app.locale = Locale::resolve_with_system(
         args.lang,
         &[
             std::env::var("CRABBY_CLOCK_LOCALE").ok(),
@@ -4245,7 +4396,12 @@ fn main() {
             std::env::var("CRABBY_LOCALE").ok(),
         ],
         app.locale_persisted,
-        &[std::env::var("LC_ALL").ok(), std::env::var("LANG").ok()],
+        Locale::from_system_env(
+            std::env::var("LC_ALL").ok().as_deref(),
+            std::env::var("LC_MESSAGES").ok().as_deref(),
+            std::env::var("LANGUAGE").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        ),
     );
     if !app.hour12_persisted {
         app.hour12 = app.locale.default_hour12();
@@ -4276,13 +4432,13 @@ fn main() {
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
+        if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
         std::fs::write(&path, png).expect("write screenshot png");
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {} ({w}x{h})", path.display());
         return;
     }
 
@@ -4444,6 +4600,88 @@ mod gui_wiring_tests {
             .expect("Cairo world-clock entry");
         assert!(crabby_clock::dst::next_transition(cairo, DEMO_NOW_UNIX).is_some());
     }
+    // Proof19 seeded (compile-failing pre-fix): arg/env
+    // strictness. Boolean flags took `=anything` (so
+    // `--demo=false` enabled demo), duplicates silently
+    // last-won, value flags swallowed the next flag as a
+    // path, empty paths panicked/silently unsaved, and
+    // non-UTF8 argv panicked in std::env::args.
+    #[test]
+    fn proof19_args_bool_values_and_duplicates_refused() {
+        for argv in [
+            vec!["--demo=false"],
+            vec!["--help=foo"],
+            vec!["-h=x"],
+            vec!["--store", "a", "--store", "b"],
+            vec!["--locale", "en", "--lang", "fr"],
+            vec!["--now", "1", "--now", "2"],
+            vec!["--demo", "--store", "a"],
+        ] {
+            assert!(
+                parse_args_from(argv.clone()).is_err(),
+                "{argv:?} must refuse"
+            );
+        }
+        assert!(parse_args_from(["--demo"]).is_ok());
+        assert!(parse_args_from(["--offset-min", "-300"]).is_ok());
+    }
+
+    #[test]
+    fn proof19_args_value_swallows_flag_and_empty_paths() {
+        for argv in [
+            vec!["--render", "--demo"],
+            vec!["--store", "--help"],
+            vec!["--render="],
+            vec!["--store="],
+            vec!["--theme="],
+        ] {
+            assert!(
+                parse_args_from(argv.clone()).is_err(),
+                "{argv:?} must refuse"
+            );
+        }
+        let args = parse_args_from(["--render=out.png"]).unwrap();
+        assert_eq!(args.render, Some(PathBuf::from("out.png")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof19_args_non_utf8_paths_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![0xff]);
+        assert!(parse_args_from([bad.clone()]).is_err());
+        // A non-UTF8 store path is a real path: accept it.
+        let args = parse_args_from([std::ffi::OsString::from("--store"), bad.clone()]).unwrap();
+        assert_eq!(args.store, Some(PathBuf::from(bad)));
+    }
+
+    #[test]
+    fn proof19_env_empty_paths_and_bogus_theme() {
+        // Empty env paths behaved as Some(""): render
+        // panicked on write, store silently never saved.
+        assert_eq!(env_path_value(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            env_path_value(Some(std::ffi::OsString::from("x.store"))),
+            Some(PathBuf::from("x.store"))
+        );
+        // A bogus theme env silently started Light while
+        // the flag equivalent exits 2.
+        assert!(env_theme_value(Some("bogus".into())).is_err());
+        assert_eq!(env_theme_value(None).unwrap(), None);
+        assert!(env_theme_value(Some("dark".into())).unwrap().is_some());
+    }
+
+    #[test]
+    fn proof19_sun_day_length_wrapped_sunset() {
+        // Reykjavik midsummer: sunset wraps past midnight;
+        // (sunset - sunrise) read as negative -> "now".
+        let sun = SunTimes::RiseSet {
+            sunrise_min: 175.0,
+            sunset_min: 4.0,
+        };
+        assert_eq!(sun_day_length_label(&sun), "21 h 9 min");
+    }
+
     #[test]
     fn city_search_filters_and_upcoming_alarms_sort() {
         let mut app = App::new(

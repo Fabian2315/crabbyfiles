@@ -850,17 +850,23 @@ fn round3_playlist_export_path_cannot_inject_entries() {
     }
     let mut playlist = crate::playlist::Playlist::new("Mix");
     playlist.track_ids = ids;
+    // Proof21: a newline path is unrepresentable in a line
+    // format; rewriting it to a space exported a different
+    // path counted as written. It is now skipped+counted,
+    // so only the representable entries re-import.
     let m3u = crate::playlist_io::export_m3u(&playlist, &lib, None);
+    assert_eq!((m3u.written, m3u.skipped_overlong), (2, 1), "{}", m3u.text);
     let parsed = crate::playlist_io::parse_m3u(&m3u.text);
-    assert_eq!(parsed.entries.len(), 3, "{}", m3u.text);
+    assert_eq!(parsed.entries.len(), 2, "{}", m3u.text);
     assert!(
         parsed.entries.iter().all(|e| e.location != "/forged.mp3"),
         "{}",
         m3u.text
     );
     let pls = crate::playlist_io::export_pls(&playlist, &lib, None);
+    assert_eq!((pls.written, pls.skipped_overlong), (2, 1), "{}", pls.text);
     let parsed = crate::playlist_io::parse_pls(&pls.text);
-    assert_eq!(parsed.entries.len(), 3, "{}", pls.text);
+    assert_eq!(parsed.entries.len(), 2, "{}", pls.text);
 }
 
 #[test]

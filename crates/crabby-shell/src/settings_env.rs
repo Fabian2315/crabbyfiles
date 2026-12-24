@@ -412,6 +412,7 @@ impl EnvSet {
         }
         let mut set = EnvSet::default();
         let mut skipped = 0usize;
+        let mut seen: Vec<(Scope, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -424,7 +425,15 @@ impl EnvSet {
                 Some((scope, name.to_string(), unesc(value)))
             })();
             match parsed {
-                Some((scope, name, value)) if set.set(scope, &name, &value).is_ok() => {}
+                // First valid occurrence wins (proof16):
+                // a duplicate line must not silently
+                // replace the earlier value.
+                Some((scope, name, value))
+                    if !seen.contains(&(scope, name.clone()))
+                        && set.set(scope, &name, &value).is_ok() =>
+                {
+                    seen.push((scope, name));
+                }
                 _ => skipped += 1,
             }
         }
@@ -563,15 +572,22 @@ impl EnvSettings {
         let mut s = EnvSettings::default();
         let mut skipped = 0usize;
         let mut var_lines = Vec::new();
+        let (mut seen_expand, mut seen_system) = (false, false);
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("env.expand_preview", v)) => match parse_bool(v.trim()) {
-                    Some(b) => s.expand_preview = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_expand => {
+                        seen_expand = true;
+                        s.expand_preview = b;
+                    }
+                    _ => skipped += 1,
                 },
                 Some(("env.show_system", v)) => match parse_bool(v.trim()) {
-                    Some(b) => s.show_system = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_system => {
+                        seen_system = true;
+                        s.show_system = b;
+                    }
+                    _ => skipped += 1,
                 },
                 _ => var_lines.push(line),
             }
@@ -626,7 +642,56 @@ pub fn apply_env_host_with(runner: &dyn CommandRunner, os: OsKind, s: &EnvSettin
         );
         return a.finish("Environment");
     }
-    for var in &s.set.user {
+    // Forged pub vectors: dedupe first-wins (matching
+    // `get()`/`effective()`; sequential apply was
+    // last-wins), cap the count, and refuse loader/startup
+    // injection variables outright.
+    const REFUSED_VARS: &[&str] = &[
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "PYTHONSTARTUP",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        // Interpreter/tool code-loading variables (proof20):
+        // same session-wide injection class as LD_PRELOAD.
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "PAGER",
+        "LESSOPEN",
+        "OPENSSL_CONF",
+        "SSLKEYLOGFILE",
+    ];
+    let mut applied_names = std::collections::HashSet::new();
+    for var in s.set.user.iter().take(MAX_VARS_PER_SCOPE) {
+        if !applied_names.insert(var.name.as_str()) {
+            a.leg_refused(
+                &format!("variable {}", var.name),
+                "duplicate variable; first value wins",
+            );
+            continue;
+        }
+        if REFUSED_VARS.contains(&var.name.as_str()) {
+            a.leg_refused(
+                &format!("variable {}", var.name),
+                "loader/startup injection variable refused",
+            );
+            continue;
+        }
         if !valid_env_name(&var.name) {
             a.leg_refused(
                 &format!("variable {}", var.name),
@@ -942,5 +1007,90 @@ mod integrity_tests {
         // Ordinary expansion is not truncated.
         let e3 = s.expand("hi $L0");
         assert!(!e3.truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof7_apply_env_duplicates_first_wins_and_loader_vars_refused() {
+        let mut s = EnvSettings::default();
+        for (name, value) in [
+            ("CRABBY_DEMO", "first"),
+            ("CRABBY_DEMO", "second"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+        ] {
+            s.set.user.push(EnvVar {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        assert_eq!(s.set.get("CRABBY_DEMO"), Some("first"));
+        let mock = MockRunner::new().on(
+            &[
+                "systemctl",
+                "--user",
+                "set-environment",
+                "CRABBY_DEMO=first",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = apply_env_host_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.applied_legs, 1, "{}", out.message);
+        assert!(out.message.contains("LD_PRELOAD"), "{}", out.message);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_env_text_duplicate_first_wins_and_counted() {
+        let parsed = EnvSet::from_text("user.PATH=/safe\nuser.PATH=/evil\n").unwrap();
+        assert_eq!(parsed.set.get("PATH"), Some("/safe"), "duplicate last-won");
+        assert_eq!(parsed.skipped, 1, "duplicate not counted");
+        let (s, skipped) = EnvSettings::from_text_counted(
+            "env.expand_preview=false\nenv.expand_preview=true\n\
+             env.show_system=false\nenv.show_system=true\n",
+        )
+        .unwrap();
+        assert!(
+            !s.expand_preview && !s.show_system,
+            "duplicate pref last-won"
+        );
+        assert_eq!(skipped, 2, "duplicate prefs not counted");
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    use crate::settings_backends::MockRunner;
+    #[test]
+    fn proof20_env_interpreter_injection_vars_refused() {
+        let mut s = EnvSettings::default();
+        for (name, value) in [
+            ("NODE_OPTIONS", "--require=/tmp/evil.js"),
+            ("PYTHONPATH", "/tmp/evil"),
+            ("RUBYOPT", "-r/tmp/evil"),
+            ("PERL5OPT", "-Mevil"),
+            ("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/evil.jar"),
+            ("GIT_SSH_COMMAND", "/tmp/evil"),
+        ] {
+            s.set.user.push(EnvVar {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        let out = apply_env_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(
+            out.attempted.is_empty(),
+            "injection vars applied: {:?}",
+            out.attempted
+        );
+        assert!(out.message.contains("NODE_OPTIONS"), "{}", out.message);
     }
 }

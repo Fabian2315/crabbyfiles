@@ -1001,6 +1001,19 @@ fn validate_store_for_save(store: &Store) -> Result<()> {
 /// parent directory. The predictable `<path>.tmp` name is never
 /// used, so a planted temp symlink cannot redirect the write.
 pub fn save_store(store: &Store, path: &Path) -> Result<()> {
+    validate_store_for_save(store)?;
+    let bytes = serialize_store(store);
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err(fmt_err(format!(
+            "store exceeds {MAX_STORE_BYTES} bytes; refusing to save"
+        )));
+    }
+    atomic_write_private(path, bytes.as_bytes())
+}
+
+/// The atomic private write behind [`save_store`], shared with
+/// the prefs sidecar (`crate::prefs`).
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = match path.parent() {
@@ -1014,13 +1027,6 @@ pub fn save_store(store: &Store, path: &Path) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "store".into());
-    validate_store_for_save(store)?;
-    let bytes = serialize_store(store);
-    if bytes.len() as u64 > MAX_STORE_BYTES {
-        return Err(fmt_err(format!(
-            "store exceeds {MAX_STORE_BYTES} bytes; refusing to save"
-        )));
-    }
     let mut last_err = None;
     for _ in 0..64 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1034,7 +1040,7 @@ pub fn save_store(store: &Store, path: &Path) -> Result<()> {
         ));
         match create_new_private(&tmp) {
             Ok(mut f) => {
-                let result = f.write_all(bytes.as_bytes()).and_then(|()| f.sync_all());
+                let result = f.write_all(bytes).and_then(|()| f.sync_all());
                 drop(f);
                 if let Err(e) = result {
                     let _ = std::fs::remove_file(&tmp);
