@@ -1109,6 +1109,11 @@ fn parse_proto_message(
                     // names `"foo", "bar";` (strings dropped,
                     // counted only).
                     let mut lo: Option<u64> = None;
+                    // Only a number after `to` is a range
+                    // end; a comma starts a new item, so
+                    // `2, 9 to 11` is {2} u [9,11], not
+                    // [2,9] u {11} (proof19).
+                    let mut after_to = false;
                     let mut guard = 0usize;
                     while let Some(tok) = cur.peek().cloned() {
                         guard += 1;
@@ -1123,23 +1128,29 @@ fn parse_proto_message(
                             Tok::Number(n) => {
                                 cur.next();
                                 let value = n.parse::<u64>().unwrap_or(0);
-                                match lo {
-                                    None => {
-                                        lo = Some(value);
-                                        if reserved_ranges.len() < 512 {
-                                            reserved_ranges.push((value, value));
-                                        }
+                                if after_to {
+                                    if let (Some(start), Some(last)) =
+                                        (lo, reserved_ranges.last_mut())
+                                    {
+                                        *last = (start, value);
                                     }
-                                    Some(start) => {
-                                        if let Some(last) = reserved_ranges.last_mut() {
-                                            *last = (start, value);
-                                        }
-                                        lo = None;
+                                    lo = None;
+                                    after_to = false;
+                                } else {
+                                    lo = Some(value);
+                                    if reserved_ranges.len() < 512 {
+                                        reserved_ranges.push((value, value));
                                     }
                                 }
                             }
+                            Tok::Punct(',') => {
+                                cur.next();
+                                lo = None;
+                                after_to = false;
+                            }
                             Tok::Name(n) if n == "to" => {
                                 cur.next();
+                                after_to = true;
                                 if cur.eat_name("max") {
                                     if let (Some(start), Some(last)) =
                                         (lo, reserved_ranges.last_mut())
@@ -1147,6 +1158,7 @@ fn parse_proto_message(
                                         *last = (start, 536_870_911);
                                     }
                                     lo = None;
+                                    after_to = false;
                                 }
                             }
                             Tok::Str => {
@@ -1893,7 +1905,7 @@ fn parse_labels(
 ) -> Result<(Vec<String>, u64, bool), String> {
     let mut names: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut hash_input = String::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
     let mut le_inf = false;
     let chars: Vec<char> = text.chars().take(8_192).collect();
     let mut i = 0usize;
@@ -1966,13 +1978,21 @@ fn parse_labels(
                 .entry(PromFindingKind::SummaryQuantile)
                 .or_insert(0) += 1;
         }
-        hash_input.push_str(&name);
-        hash_input.push('=');
-        hash_input.push_str(&value);
-        hash_input.push('\u{1}');
+        pairs.push((name.clone(), value));
         if names.len() < 64 {
             names.push(name);
         }
+    }
+    // Sample identity is label-order independent: the
+    // same series written {a,b} and {b,a} is a duplicate
+    // (proof19).
+    pairs.sort();
+    let mut hash_input = String::new();
+    for (name, value) in &pairs {
+        hash_input.push_str(name);
+        hash_input.push('=');
+        hash_input.push_str(value);
+        hash_input.push('\u{1}');
     }
     Ok((names, fnv1a(&hash_input), le_inf))
 }

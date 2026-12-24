@@ -138,10 +138,32 @@ struct Node {
     branches: Vec<Vec<Repeat>>,
 }
 
+/// Per-character Unicode case folding for the local filter
+/// engine's case-insensitive matching (Sieve paths keep
+/// ASCII casemap and never call this). Unlike whole-string folding this cannot expand
+/// (`ß` stays `ß`, so `straße` matches `STRAßE` but not
+/// `STRASSE`); characters whose lowercase is multi-char
+/// (e.g. `İ`) are left as-is rather than truncated.
+fn fold_char(c: char) -> char {
+    match c {
+        'ς' => 'σ',
+        'ſ' => 's',
+        'µ' => 'μ',
+        _ => {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Regex {
     root: Node,
     case_insensitive: bool,
+    unicode_fold: bool,
 }
 
 struct Parser {
@@ -149,6 +171,7 @@ struct Parser {
     pos: usize,
     nodes: usize,
     case_insensitive: bool,
+    unicode_fold: bool,
 }
 
 impl Parser {
@@ -161,10 +184,12 @@ impl Parser {
         Some(c)
     }
     fn fold(&self, c: char) -> char {
-        if self.case_insensitive {
-            c.to_ascii_lowercase()
-        } else {
+        if !self.case_insensitive {
             c
+        } else if self.unicode_fold {
+            fold_char(c)
+        } else {
+            c.to_ascii_lowercase()
         }
     }
     fn count_node(&mut self) -> Result<(), String> {
@@ -449,6 +474,22 @@ impl Regex {
     /// mirrors the `i;ascii-casemap` comparator (ASCII fold
     /// only, exactly like the other match types).
     pub fn compile(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
+        Self::compile_fold(pattern, case_insensitive, false)
+    }
+
+    /// Compile for the local filter engine, whose
+    /// case-insensitive matching is Unicode folding rather
+    /// than Sieve's `i;ascii-casemap`. Folding is per
+    /// character (`ß` does not expand to `ss` here).
+    pub fn compile_unicode_fold(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
+        Self::compile_fold(pattern, case_insensitive, true)
+    }
+
+    fn compile_fold(
+        pattern: &str,
+        case_insensitive: bool,
+        unicode_fold: bool,
+    ) -> Result<Regex, String> {
         if pattern.chars().count() > MAX_REGEX_PATTERN_CHARS {
             return Err(format!(
                 "regex pattern longer than {MAX_REGEX_PATTERN_CHARS} chars"
@@ -459,6 +500,7 @@ impl Regex {
             pos: 0,
             nodes: 0,
             case_insensitive,
+            unicode_fold,
         };
         let root = parser.parse_alt(0)?;
         if parser.pos != parser.chars.len() {
@@ -470,6 +512,7 @@ impl Regex {
         Ok(Regex {
             root,
             case_insensitive,
+            unicode_fold,
         })
     }
 
@@ -486,10 +529,12 @@ impl Regex {
         let input: Vec<char> = text
             .chars()
             .map(|c| {
-                if self.case_insensitive {
-                    c.to_ascii_lowercase()
-                } else {
+                if !self.case_insensitive {
                     c
+                } else if self.unicode_fold {
+                    fold_char(c)
+                } else {
+                    c.to_ascii_lowercase()
                 }
             })
             .collect();
@@ -771,6 +816,16 @@ fn match_atom(
 /// Convenience: compile and search in one call.
 pub fn regex_matches(pattern: &str, value: &str, case_insensitive: bool) -> Result<bool, String> {
     Regex::compile(pattern, case_insensitive)?.is_match(value)
+}
+
+/// [`regex_matches`] with Unicode case folding (local
+/// filter engine; Sieve keeps ASCII casemap).
+pub fn regex_matches_unicode_fold(
+    pattern: &str,
+    value: &str,
+    case_insensitive: bool,
+) -> Result<bool, String> {
+    Regex::compile_unicode_fold(pattern, case_insensitive)?.is_match(value)
 }
 
 #[cfg(test)]

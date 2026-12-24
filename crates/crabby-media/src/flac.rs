@@ -34,6 +34,19 @@ pub struct FlacDecoder {
     pending: Vec<f32>,
     pending_pos: usize,
     eof: bool,
+    /// Blocking strategy of the first frame decoded; a stream
+    /// is fixed- or variable-blocking throughout, never mixed.
+    blocking: Option<bool>,
+    /// Fixed-blocking: frame number the next frame must carry.
+    /// `None` at stream start and after a seek jump, where the
+    /// landed frame is anchored against `position` instead.
+    expected_frame: Option<u64>,
+    /// Fixed-blocking: the stream's block size (a shorter
+    /// frame is legal only as the final frame).
+    fixed_block_size: Option<usize>,
+    /// A short fixed-blocking frame was decoded; any further
+    /// frame proves it was not final.
+    short_frame_seen: bool,
 }
 
 struct BitReader<'a> {
@@ -299,6 +312,10 @@ impl FlacDecoder {
             pending: Vec::new(),
             pending_pos: 0,
             eof: false,
+            blocking: None,
+            expected_frame: None,
+            fixed_block_size: None,
+            short_frame_seen: false,
         })
     }
 
@@ -589,6 +606,88 @@ impl FlacDecoder {
                 header.coded_number, self.position
             )));
         }
+        // One blocking strategy per stream: mixing fixed and
+        // variable frames makes the coded number's meaning
+        // (frame vs sample) ambiguous mid-stream.
+        if let Some(blocking) = self.blocking {
+            if blocking != header.variable_blocking {
+                return Err(DecodeError::Invalid(
+                    "FLAC blocking strategy changes mid-stream".into(),
+                ));
+            }
+        }
+        // Fixed blocking codes the frame number: it must start
+        // at 0 and advance by one per frame. A gap, replay, or
+        // forged seektable landing is corrupt, not audio to
+        // concatenate at a false position. After a seek jump
+        // the landed frame anchors against the claimed sample
+        // position (frame * block size), allowing only the
+        // short final frame to sit below that product.
+        let mut fixed_block_candidate = self.fixed_block_size;
+        if !header.variable_blocking {
+            if self.short_frame_seen {
+                return Err(DecodeError::Invalid(
+                    "FLAC frame follows the short final fixed-blocking frame".into(),
+                ));
+            }
+            match self.expected_frame {
+                Some(expected) if header.coded_number != expected => {
+                    return Err(DecodeError::Invalid(format!(
+                        "FLAC fixed frame number {} does not continue at {expected}",
+                        header.coded_number
+                    )));
+                }
+                Some(_) => {}
+                None if self.position == 0 => {
+                    if header.coded_number != 0 {
+                        return Err(DecodeError::Invalid(format!(
+                            "FLAC fixed stream starts at frame {}, not 0",
+                            header.coded_number
+                        )));
+                    }
+                }
+                None => {
+                    let product = header.coded_number.checked_mul(header.block_size as u64);
+                    let short_final = self.total_samples.is_some_and(|total| {
+                        self.position + header.block_size as u64 == total
+                            && header.coded_number > 0
+                            && self.position % header.coded_number == 0
+                            && (header.block_size as u64) < self.position / header.coded_number
+                    });
+                    if product != Some(self.position) && !short_final {
+                        return Err(DecodeError::Invalid(format!(
+                            "FLAC fixed frame {} does not land at sample {}",
+                            header.coded_number, self.position
+                        )));
+                    }
+                    if short_final {
+                        fixed_block_candidate =
+                            Some((self.position / header.coded_number) as usize);
+                    }
+                }
+            }
+            match fixed_block_candidate {
+                Some(fixed) if header.block_size > fixed => {
+                    return Err(DecodeError::Invalid(
+                        "FLAC fixed block size grows mid-stream".into(),
+                    ));
+                }
+                Some(fixed) if header.block_size < fixed => {
+                    // Shorter is legal only as the final frame;
+                    // with a declared total that is decidable
+                    // now, otherwise the next frame decides.
+                    if let Some(total) = self.total_samples {
+                        if self.position + header.block_size as u64 != total {
+                            return Err(DecodeError::Invalid(
+                                "FLAC short fixed frame is not the final frame".into(),
+                            ));
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => fixed_block_candidate = Some(header.block_size),
+            }
+        }
         if let Some(total) = self.total_samples {
             if self.position + header.block_size as u64 > total {
                 return Err(DecodeError::Invalid(format!(
@@ -634,6 +733,17 @@ impl FlacDecoder {
             return Err(DecodeError::Invalid("FLAC frame CRC-16 mismatch".into()));
         }
         self.cursor = crc_pos + 2;
+        // Commit blocking/frame-number state only once the
+        // frame's CRC-16 has verified, so a corrupt frame does
+        // not advance the expected number past itself.
+        self.blocking = Some(header.variable_blocking);
+        if !header.variable_blocking {
+            self.expected_frame = Some(header.coded_number + 1);
+            self.fixed_block_size = fixed_block_candidate;
+            if fixed_block_candidate.is_some_and(|fixed| header.block_size < fixed) {
+                self.short_frame_seen = true;
+            }
+        }
 
         // Decorrelate + interleave + normalize.
         let scale = 1.0 / (1i64 << (header.bits_per_sample - 1)) as f32;
@@ -783,11 +893,35 @@ impl Decoder for FlacDecoder {
             self.pending.clear();
             self.pending_pos = 0;
             self.eof = false;
+            // The landed frame re-anchors the fixed frame
+            // number/block size against the seek position.
+            self.expected_frame = None;
+            self.fixed_block_size = None;
+            self.short_frame_seen = false;
         }
         // Decode-forward until the pending buffer covers target.
         loop {
             let consumed = self.position_frames();
-            if consumed >= target || self.eof {
+            if consumed > target || self.eof {
+                break;
+            }
+            if consumed == target {
+                // Landing exactly on a seektable point must
+                // still decode (and thereby validate) the
+                // landed frame; otherwise a forged point
+                // reports a position nothing has verified.
+                // At the declared total there is no frame to
+                // validate.
+                let pending_frames =
+                    (self.pending.len() - self.pending_pos) / self.format.channels.max(1) as usize;
+                if pending_frames > 0 || self.total_samples == Some(target) {
+                    break;
+                }
+                let decoded = self.decode_next_frame()?;
+                if decoded == 0 {
+                    break;
+                }
+                self.position += decoded as u64;
                 break;
             }
             let pending_frames =
@@ -1198,6 +1332,133 @@ mod proof5_tests {
         assert!(
             FlacDecoder::new(bytes).is_err(),
             "duplicate seektable accepted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    /// Fixed-blocking constant mono frame (coded frame number).
+    fn fixed_frame(block_size: usize, frame_number: u64, value: i64) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xF8]; // sync + fixed blocking
+        out.push(0x70); // block size code 7 (16-bit escape), rate code 0
+        out.push(0x00); // mono, bps from STREAMINFO
+        assert!(frame_number < 128);
+        out.push(frame_number as u8);
+        out.extend_from_slice(&((block_size - 1) as u16).to_be_bytes());
+        let crc = crc8(&out);
+        out.push(crc);
+        let mut bw = BitWriter::new();
+        bw.bits(0, 1);
+        bw.bits(0b000000, 6); // constant
+        bw.bits(0, 1);
+        bw.signed(value, 16);
+        bw.align();
+        out.extend_from_slice(&bw.bytes);
+        let crc = crc16(&out);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    fn read_all(bytes: Vec<u8>) -> DecodeResult<Vec<f32>> {
+        let mut dec = FlacDecoder::new(bytes)?;
+        let mut out = Vec::new();
+        loop {
+            let n = dec.read_frames(&mut out, 64)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn proof6_fixed_blocking_frame_numbers_validated() {
+        // Honest sequence 0,1,2 decodes.
+        let mut bytes = streaminfo(44100, 1, 16, 48, &[]);
+        for n in 0..3 {
+            bytes.extend(fixed_frame(16, n, 100));
+        }
+        assert_eq!(read_all(bytes).unwrap().len(), 48);
+        // First frame claiming frame 1: samples before it are
+        // missing, not a stream starting at position 0.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[]);
+        bytes.extend(fixed_frame(16, 1, 100));
+        bytes.extend(fixed_frame(16, 2, 100));
+        assert!(
+            read_all(bytes).is_err(),
+            "fixed stream starting at frame 1 accepted"
+        );
+        // Gap 0 -> 2.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[]);
+        bytes.extend(fixed_frame(16, 0, 100));
+        bytes.extend(fixed_frame(16, 2, 100));
+        assert!(read_all(bytes).is_err(), "fixed frame-number gap accepted");
+        // Replay 0 -> 0.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[]);
+        bytes.extend(fixed_frame(16, 0, 100));
+        bytes.extend(fixed_frame(16, 0, 200));
+        assert!(read_all(bytes).is_err(), "fixed frame replay accepted");
+    }
+
+    #[test]
+    fn proof6_mixed_blocking_and_fixed_block_size_validated() {
+        // Variable then fixed is not one stream.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[]);
+        bytes.extend(frame(16, 0, 0, |bw| {
+            bw.bits(0, 1);
+            bw.bits(0b000000, 6);
+            bw.bits(0, 1);
+            bw.signed(100, 16);
+        }));
+        bytes.extend(fixed_frame(16, 1, 100));
+        assert!(read_all(bytes).is_err(), "mixed blocking accepted");
+        // Fixed block size growing mid-stream.
+        let mut bytes = streaminfo(44100, 1, 16, 48, &[]);
+        bytes.extend(fixed_frame(16, 0, 100));
+        bytes.extend(fixed_frame(32, 1, 100));
+        assert!(read_all(bytes).is_err(), "fixed block size growth accepted");
+        // Short frame is only legal as the final frame: 16+8
+        // reaching the declared total is fine...
+        let mut bytes = streaminfo(44100, 1, 16, 24, &[]);
+        bytes.extend(fixed_frame(16, 0, 100));
+        bytes.extend(fixed_frame(8, 1, 100));
+        assert_eq!(read_all(bytes).unwrap().len(), 24);
+        // ...but a frame after the short one is not.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[]);
+        bytes.extend(fixed_frame(16, 0, 100));
+        bytes.extend(fixed_frame(8, 1, 100));
+        bytes.extend(fixed_frame(8, 2, 100));
+        assert!(
+            read_all(bytes).is_err(),
+            "frame after short fixed frame accepted"
+        );
+    }
+
+    #[test]
+    fn proof6_fixed_seektable_point_must_match_frame_number() {
+        let f1 = fixed_frame(16, 0, 100);
+        let f2 = fixed_frame(16, 1, 200);
+        // Honest point: sample 16 at frame 1.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[(16, f1.len() as u64, 16)]);
+        bytes.extend(&f1);
+        bytes.extend(&f2);
+        let mut dec = FlacDecoder::new(bytes).unwrap();
+        dec.seek_frame(16).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 1).unwrap(), 1);
+        assert_eq!(out[0], 200.0 / 32768.0);
+        // Forged point: sample 16 claimed at frame 0's offset.
+        let mut bytes = streaminfo(44100, 1, 16, 32, &[(16, 0, 16)]);
+        bytes.extend(&f1);
+        bytes.extend(&f2);
+        let mut dec = FlacDecoder::new(bytes).unwrap();
+        assert!(
+            dec.seek_frame(16).is_err(),
+            "forged fixed seek point landed at a false position"
         );
     }
 }

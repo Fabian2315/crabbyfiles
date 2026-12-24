@@ -77,6 +77,60 @@ claim is made for current main.
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
+## Paint fractional-scale screenshots (2026-12-24)
+
+- Captured the demo artwork in Light, Dark and Glass at 125% and 150%
+  on Linux/X11 from `b1d8dbc7`. All six frames have distinct SHA-256
+  hashes, with no observed clipped or overlapping UI text in this
+  default-window view. Physical hardware and other views are untested.
+  [#777](https://github.com/crabbyfiles/crabbyfiles/issues/777)
+
+## Mail sidebar overlap fix (2026-12-24)
+
+- Fixed #991: adaptive sidebar metrics (roomy/compact/minimum),
+  reserved summary band, tool stack anchored below the last
+  folder row; folder rows window around the selection when
+  they cannot all fit. Geometry regression tests cover the
+  default 1240x780 size at 100%/125%/150% in all themes plus
+  shorter/taller windows; headless Light/Dark/Glass renders
+  inspected. Native X11 125%/150% re-capture still owed.
+  [#991](https://github.com/crabbyfiles/crabbyfiles/issues/991)
+
+## Mail fractional-scale screenshots (2026-12-24)
+
+- Captured the demo inbox in Light, Dark and Glass at 125% and 150%
+  on Linux/X11 from `45c79b50`. All six frames have distinct SHA-256
+  hashes. Each shows folder rows overlapping sidebar tools and the
+  rules/outbox summary crossing the bottom controls.
+  [#855](https://github.com/crabbyfiles/crabbyfiles/issues/855)
+
+## Clock solar-time verification (2026-12-23)
+
+- Added 34 offline NOAA-derived reference cases. All cases meet the
+  two-minute target after correcting the seasonal solar terms and
+  refining the crossing times. The four polar cases report solar
+  noon with no sunrise or sunset.
+  [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
+
+## Paint flood-fill geometry verification (2026-12-23)
+
+- Canvas tests verify four-way connectivity, inclusive per-channel
+  tolerance relative to the seed, and exact changed-pixel counts for
+  enclosed, boundary-seeded, edge-to-edge, and single-pixel fills.
+  [#916](https://github.com/crabbyfiles/crabbyfiles/issues/916)
+
+## Arabic and German screenshot QA (2026-12-24)
+
+- Reviewed 12 headless captures covering Files and Settings → About in
+  Arabic and German across Light, Dark, and Glass. The dated set is in
+  the [screenshot gallery](../screenshots/README.md#i18n-qa-2026-12-24-ar-main-lightpng).
+- Five German strings now fit their existing controls. The Arabic About
+  tagline now names Mac once.
+- In Arabic Files, the tab close icon overlaps the folder title. The
+  empty Tags hint is painted on the left while its heading and sidebar
+  are on the right. Both layout defects need follow-up.
+  [#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)
+
 ## Pending / blocked (2026-12-15)
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
@@ -109,6 +163,29 @@ claim is made for current main.
   Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-23: **Backup exclude-pattern glob verification (#917).** Added
+  offline fixtures and a seeded reference matcher for single-pattern
+  exclusions. Cases include malformed input and a literal trailing
+  backslash. Existing tests cover pattern ordering and re-inclusion.
+- 2026-12-23: **Files natural-sort corpus (#918).** Added offline
+  ordering-law and seeded-shuffle checks for path completion, plus
+  coverage of the directory listing's raw-name tie-break.
+- **Browser omnibox classification (#911).** Added a deterministic
+  97-case URL/search corpus beside the classifier in
+  `crates/crabby-browser/src/url.rs` and corrected the cases that
+  misclassified host, port, scheme, and IPv6 input.
+- 2026-12-23: **Calculator unit conversion accuracy (#920).** Added
+  independent definition checks and round trips across the unit catalog.
+  Corrected pressure and rounding errors, enforced absolute zero in the
+  input scale, and fixed intermediate overflow between fuel-economy units.
+- 2026-12-23: **Calendar ICS line folding verification (#913).** Added
+  deterministic tests for the 75-octet limit, emoji and CJK text, escaped
+  and empty text values, CRLF space/tab continuations, bare LF, and
+  truncated orphan continuations.
+  [#913](https://github.com/crabbyfiles/crabbyfiles/issues/913)
+- 2026-12-21: **Search reference tests (#822).** Added checks for
+  length, mass, temperature, data, time and compound arithmetic.
+  No changes to the overlay or providers.
 - 2026-12-17: **Search clipboard wiring (issue #13, Remy).**
   `--clipboard-store PATH` loads real Crabby Clipboard history
   into Search (read-only, sensitive entries excluded); no
@@ -313,6 +390,10 @@ claim is made for current main.
   **Code-only / untested:** real IM servers (ibus/fcitx), real
   Wayland compositor, Windows IMM/DPI runtime, macOS marked text
   and Retina; Wayland surrounding text sent empty.
+- **German catalog review (#856, part of #5).** Reviewed 1,725 German
+  strings and plural forms and revised 677 entries for idiomatic wording,
+  consistent terminology, and clearer messages. A native German speaker
+  spot-checked randomly selected entries.
 - 2026-12-13: **Slice 5 — deeper i18n dialogs.** New catalog module
   `crates/app/src/i18n_dialogs.rs` (829 keys, all 7 languages
   en/es/fr/de/ru/ja/ar; total catalog 965 keys with the existing

@@ -856,6 +856,7 @@ fn round3_form(names: &[&str]) -> crabby_pdf::forms::Form {
                 editable_choice: false,
                 radio: false,
                 widgets: Vec::new(),
+                unresolved_widgets: 0,
                 font_size: None,
                 text_color: None,
                 alignment: 0,

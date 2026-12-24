@@ -270,10 +270,16 @@ pub fn sha256_hex(data: &[u8]) -> Res<String> {
     Ok(hex_lower(&sha256(data)?))
 }
 
-/// HMAC-SHA256 (RFC 2104). Keys longer than the 64-byte block
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Res<[u8; 32]> {
+/// Precomputed HMAC pad states: hashing a long key once
+/// and cloning the pad-fed hashers per message (proof17:
+/// PBKDF2 rehashed a long password every iteration).
+struct HmacKey {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+fn hmac_key(key: &[u8]) -> Res<HmacKey> {
     check_len(key.len(), MAX_HASH_BYTES, "hmac key")?;
-    check_len(message.len(), MAX_HASH_BYTES, "hmac message")?;
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         key_block[..32].copy_from_slice(&sha256(key)?);
@@ -283,13 +289,27 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Res<[u8; 32]> {
     let mut inner = Sha256::new();
     let ipad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
     inner.update(&ipad)?;
-    inner.update(message)?;
-    let inner_hash = inner.finalize();
     let mut outer = Sha256::new();
     let opad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
     outer.update(&opad)?;
-    outer.update(&inner_hash)?;
-    Ok(outer.finalize())
+    Ok(HmacKey { inner, outer })
+}
+
+impl HmacKey {
+    fn mac(&self, message: &[u8]) -> Res<[u8; 32]> {
+        check_len(message.len(), MAX_HASH_BYTES, "hmac message")?;
+        let mut inner = self.inner.clone();
+        inner.update(message)?;
+        let inner_hash = inner.finalize();
+        let mut outer = self.outer.clone();
+        outer.update(&inner_hash)?;
+        Ok(outer.finalize())
+    }
+}
+
+/// HMAC-SHA256 (RFC 2104). Keys longer than the 64-byte block
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Res<[u8; 32]> {
+    hmac_key(key)?.mac(message)
 }
 
 /// PBKDF2-HMAC-SHA256 (RFC 8018). Iteration count and output
@@ -308,15 +328,28 @@ pub fn pbkdf2_hmac_sha256(
         return Err(err("pbkdf2 output length out of range"));
     }
     let blocks = out_len.div_ceil(32);
+    // The salt is hashed once per output block, so cap the
+    // aggregate salt work, not just each input separately:
+    // a 4 MiB salt x 32 blocks hashed 128 MiB at iterations=1
+    // while passing both per-input caps (proof19).
+    if salt
+        .len()
+        .checked_mul(blocks)
+        .is_none_or(|total| total > MAX_HASH_BYTES)
+    {
+        return Err(err("pbkdf2 salt x blocks exceeds cap"));
+    }
     let mut out = Vec::with_capacity(blocks * 32);
+    // Hash a long password once, not per iteration/block.
+    let key = hmac_key(password)?;
     for block in 1..=blocks {
         let mut msg = Vec::with_capacity(salt.len() + 4);
         msg.extend_from_slice(salt);
         msg.extend_from_slice(&(block as u32).to_be_bytes());
-        let mut u = hmac_sha256(password, &msg)?;
+        let mut u = key.mac(&msg)?;
         let mut t = u;
         for _ in 1..iterations {
-            u = hmac_sha256(password, &u)?;
+            u = key.mac(&u)?;
             for i in 0..32 {
                 t[i] ^= u[i];
             }
@@ -345,6 +378,25 @@ pub fn base32_decode(text: &str) -> Res<Vec<u8>> {
     let trimmed = text.trim_end_matches('=');
     if trimmed.len() % 8 == 1 || trimmed.len() % 8 == 3 || trimmed.len() % 8 == 6 {
         return Err(err("invalid base32 length"));
+    }
+    // Padding, when present, must be exactly canonical: the
+    // total length is a multiple of 8 and the pad count is
+    // the one the data length dictates. Any other count was
+    // silently stripped and ignored (proof19). Unpadded input
+    // stays accepted.
+    let pad = text.len() - trimmed.len();
+    if pad > 0 {
+        let canonical = match trimmed.len() % 8 {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => return Err(err("invalid base32 length")),
+        };
+        if text.len() % 8 != 0 || pad != canonical {
+            return Err(err("non-canonical base32 padding"));
+        }
     }
     let mut out = Vec::with_capacity(trimmed.len() * 5 / 8);
     let mut acc: u32 = 0;
@@ -541,16 +593,25 @@ impl Ipv6 {
             }
             None => (text, None),
         };
-        fn parse_side(side: &str, groups: &mut Vec<u16>) -> Res<()> {
+        fn parse_side(side: &str, groups: &mut Vec<u16>, allow_embedded_v4: bool) -> Res<()> {
             if side.is_empty() {
                 return Ok(());
             }
-            for part in side.split(':') {
+            let parts: Vec<&str> = side.split(':').collect();
+            for (idx, part) in parts.iter().enumerate() {
+                let part = *part;
                 if part.is_empty() {
                     return Err(err("empty ipv6 group"));
                 }
                 if part.contains('.') {
-                    // Embedded IPv4 must be the final component.
+                    // Embedded IPv4 is only the final 32 bits:
+                    // the last component of the tail side (or of
+                    // the whole address without `::`), never in
+                    // the head side and never followed by more
+                    // groups (proof19).
+                    if !allow_embedded_v4 || idx + 1 != parts.len() {
+                        return Err(err("embedded ipv4 must be the final ipv6 component"));
+                    }
                     let v4 = Ipv4::parse(part)?;
                     groups.push(u16::from_be_bytes([v4.0[0], v4.0[1]]));
                     groups.push(u16::from_be_bytes([v4.0[2], v4.0[3]]));
@@ -567,7 +628,10 @@ impl Ipv6 {
             Ok(())
         }
         let mut head_groups = Vec::new();
-        parse_side(head, &mut head_groups)?;
+        // Without `::` the head is the whole address, so an
+        // embedded IPv4 may end it; with `::` it may only end
+        // the tail.
+        parse_side(head, &mut head_groups, tail.is_none())?;
         let mut all = [0u16; 8];
         match tail {
             None => {
@@ -578,7 +642,7 @@ impl Ipv6 {
             }
             Some(tail) => {
                 let mut tail_groups = Vec::new();
-                parse_side(tail, &mut tail_groups)?;
+                parse_side(tail, &mut tail_groups, true)?;
                 let total = head_groups.len() + tail_groups.len();
                 if total >= 8 {
                     return Err(err(":: must compress at least one group"));
@@ -767,6 +831,11 @@ impl Cidr {
             return Err(err("bad cidr prefix"));
         }
         let prefix: u32 = prefix_text.parse().map_err(|_| err("bad cidr prefix"))?;
+        // Validate before the u8 cast: /256 wrapped to /0 and
+        // /384 to /128, both passing validation (proof14).
+        if prefix > addr.bits() {
+            return Err(err("cidr prefix longer than address"));
+        }
         let cidr = Cidr {
             addr,
             prefix: prefix as u8,
@@ -861,7 +930,11 @@ impl Cidr {
             return Err(err("split would produce too many subnets"));
         }
         let base = self.network()?.to_u128();
-        let step = 1u128 << (self.addr.bits() - new_prefix as u32);
+        // ::/0 split at /0 has 128 host bits; 1 << 128
+        // panicked/wrapped. Count is 1 there, so step 0.
+        let step = 1u128
+            .checked_shl(self.addr.bits() - new_prefix as u32)
+            .unwrap_or(0);
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let addr = base
@@ -951,6 +1024,36 @@ pub enum CborValue {
     Null,
     /// Unassigned simple value (major 7, value 0..=19 or
     Simple(u8),
+}
+
+// Iterative Drop for the public recursive value types in
+// this module: parsers cap depth, but a programmatically
+// built deep value must still be droppable without stack
+// overflow. (Clone/Debug/PartialEq remain derived; see the
+// proof-round notes.)
+impl Drop for CborValue {
+    fn drop(&mut self) {
+        fn take(v: &mut CborValue, stack: &mut Vec<CborValue>) {
+            match v {
+                CborValue::Array(items) => stack.append(items),
+                CborValue::Map(pairs) => {
+                    for (k, val) in pairs.drain(..) {
+                        stack.push(k);
+                        stack.push(val);
+                    }
+                }
+                CborValue::Tag(_, inner) => {
+                    stack.push(std::mem::replace(&mut **inner, CborValue::Null));
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 
 /// Decode strictness. Default accepts indefinite lengths and
@@ -1144,19 +1247,32 @@ impl<'a> CborReader<'a> {
             }
             5 => {
                 let mut pairs: Vec<(CborValue, CborValue)> = Vec::new();
-                let mut seen: Vec<Vec<u8>> = Vec::new();
+                let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                let mut prev_key: Option<Vec<u8>> = None;
                 let read_pair = |reader: &mut Self,
                                  pairs: &mut Vec<(CborValue, CborValue)>,
-                                 seen: &mut Vec<Vec<u8>>|
+                                 seen: &mut std::collections::HashSet<Vec<u8>>,
+                                 prev_key: &mut Option<Vec<u8>>|
                  -> Res<()> {
                     let key = reader.value(depth + 1)?;
                     // Duplicate detection by canonical key
                     // encoding, charged to the node budget.
                     let encoded = cbor_encode(&key)?;
-                    if seen.contains(&encoded) {
+                    if reader.options.strict_canonical {
+                        // Deterministic ordering (proof20:
+                        // strict mode accepted out-of-order
+                        // keys its own encoder would sort):
+                        // shorter encoding first, then bytewise.
+                        if let Some(prev) = prev_key.as_ref() {
+                            if (encoded.len(), &encoded) <= (prev.len(), prev) {
+                                return Err(err("cbor map keys out of canonical order"));
+                            }
+                        }
+                        *prev_key = Some(encoded.clone());
+                    }
+                    if !seen.insert(encoded) {
                         return Err(err("duplicate cbor map key"));
                     }
-                    seen.push(encoded);
                     let val = reader.value(depth + 1)?;
                     pairs.push((key, val));
                     Ok(())
@@ -1169,7 +1285,7 @@ impl<'a> CborReader<'a> {
                             return Err(err("cbor map length exceeds input"));
                         }
                         for _ in 0..len {
-                            read_pair(self, &mut pairs, &mut seen)?;
+                            read_pair(self, &mut pairs, &mut seen, &mut prev_key)?;
                         }
                     }
                     None => {
@@ -1180,7 +1296,7 @@ impl<'a> CborReader<'a> {
                             if self.pos >= self.bytes.len() {
                                 return Err(err("unterminated indefinite cbor map"));
                             }
-                            read_pair(self, &mut pairs, &mut seen)?;
+                            read_pair(self, &mut pairs, &mut seen, &mut prev_key)?;
                         }
                         self.pos += 1;
                     }
@@ -1208,21 +1324,35 @@ impl<'a> CborReader<'a> {
                 }
                 25 => {
                     let raw = self.take(2)?;
-                    Ok(CborValue::Float(half_to_f64(u16::from_be_bytes([
-                        raw[0], raw[1],
-                    ]))))
+                    let half = u16::from_be_bytes([raw[0], raw[1]]);
+                    // Canonical NaN is exactly 0x7e00.
+                    if self.options.strict_canonical && half_to_f64(half).is_nan() && half != 0x7e00
+                    {
+                        return Err(err("non-canonical cbor float"));
+                    }
+                    Ok(CborValue::Float(half_to_f64(half)))
                 }
                 26 => {
                     let raw = self.take(4)?;
-                    Ok(CborValue::Float(
-                        f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
-                    ))
+                    let value = f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64;
+                    // Shortest exact form (proof20: strict
+                    // mode accepted 1.0 as f32/f64).
+                    if self.options.strict_canonical && f64_to_half(value).is_some() {
+                        return Err(err("non-canonical cbor float"));
+                    }
+                    Ok(CborValue::Float(value))
                 }
                 27 => {
                     let raw = self.take(8)?;
                     let mut buf = [0u8; 8];
                     buf.copy_from_slice(raw);
-                    Ok(CborValue::Float(f64::from_be_bytes(buf)))
+                    let value = f64::from_be_bytes(buf);
+                    if self.options.strict_canonical
+                        && (f64_to_half(value).is_some() || (value as f32) as f64 == value)
+                    {
+                        return Err(err("non-canonical cbor float"));
+                    }
+                    Ok(CborValue::Float(value))
                 }
                 31 => Err(Leap19Error::at(head_pos, "unexpected cbor break")),
                 0..=19 => Ok(CborValue::Simple(info)),
@@ -1305,17 +1435,17 @@ fn f64_to_half(value: f64) -> Option<u16> {
 
 /// Iteratively validate a (possibly forged) value: depth,
 fn validate_cbor(value: &CborValue) -> Res<()> {
+    // Charge nodes when pushed, not when popped: a forged
+    // root with 100M children otherwise materialises the
+    // whole stack before the node cap trips. Aggregate
+    // scalar bytes are capped too, so map encoding does not
+    // collect tens of GB of encoded keys before failing.
     let mut stack: Vec<(&CborValue, usize)> = vec![(value, 0)];
-    let mut nodes = 0usize;
+    let mut nodes = 1usize;
+    let mut scalar_bytes = 0usize;
     while let Some((item, depth)) = stack.pop() {
         if depth > MAX_CBOR_DEPTH {
             return Err(err("cbor nesting too deep"));
-        }
-        nodes = nodes
-            .checked_add(1)
-            .ok_or_else(|| err("cbor node overflow"))?;
-        if nodes > MAX_CBOR_NODES {
-            return Err(err("cbor document has too many nodes"));
         }
         match item {
             CborValue::Int(n) => {
@@ -1323,20 +1453,46 @@ fn validate_cbor(value: &CborValue) -> Res<()> {
                     return Err(err("cbor integer out of range"));
                 }
             }
-            CborValue::Bytes(b) => check_len(b.len(), MAX_LEAP19_BYTES, "cbor bytes")?,
-            CborValue::Text(t) => check_len(t.len(), MAX_LEAP19_BYTES, "cbor text")?,
+            CborValue::Bytes(b) => {
+                check_len(b.len(), MAX_LEAP19_BYTES, "cbor bytes")?;
+                scalar_bytes = scalar_bytes.saturating_add(b.len());
+                if scalar_bytes > MAX_LEAP19_BYTES {
+                    return Err(err("cbor scalar bytes over cap"));
+                }
+            }
+            CborValue::Text(t) => {
+                check_len(t.len(), MAX_LEAP19_BYTES, "cbor text")?;
+                scalar_bytes = scalar_bytes.saturating_add(t.len());
+                if scalar_bytes > MAX_LEAP19_BYTES {
+                    return Err(err("cbor scalar bytes over cap"));
+                }
+            }
             CborValue::Array(items) => {
+                nodes = nodes.saturating_add(items.len());
+                if nodes > MAX_CBOR_NODES {
+                    return Err(err("cbor document has too many nodes"));
+                }
                 for item in items {
                     stack.push((item, depth + 1));
                 }
             }
             CborValue::Map(pairs) => {
+                nodes = nodes.saturating_add(pairs.len().saturating_mul(2));
+                if nodes > MAX_CBOR_NODES {
+                    return Err(err("cbor document has too many nodes"));
+                }
                 for (k, v) in pairs {
                     stack.push((k, depth + 1));
                     stack.push((v, depth + 1));
                 }
             }
-            CborValue::Tag(_, inner) => stack.push((inner, depth + 1)),
+            CborValue::Tag(_, inner) => {
+                nodes = nodes.saturating_add(1);
+                if nodes > MAX_CBOR_NODES {
+                    return Err(err("cbor document has too many nodes"));
+                }
+                stack.push((inner, depth + 1));
+            }
             CborValue::Simple(v) => {
                 if (20..32).contains(v) {
                     return Err(err("reserved cbor simple value"));
@@ -1697,6 +1853,12 @@ pub fn parse_http_message(bytes: &[u8]) -> Res<(HttpMessage, usize)> {
     if !transfer_encodings.is_empty() && !chunked {
         return Err(err("unsupported transfer-encoding"));
     }
+    if chunked && transfer_encodings.len() > 1 {
+        // Codings before the final chunked (gzip, chunked)
+        // are not decoded here; presenting the still-coded
+        // bytes as the body was false-ready (proof14).
+        return Err(err("unsupported transfer-encoding before chunked"));
+    }
     if chunked && !content_lengths.is_empty() {
         return Err(err(
             "content-length with chunked encoding refused (smuggling risk)",
@@ -1711,6 +1873,11 @@ pub fn parse_http_message(bytes: &[u8]) -> Res<(HttpMessage, usize)> {
     if no_body_status {
         if content_lengths.first().copied().unwrap_or(0) > 0 {
             return Err(err("bodyless http status carries content-length"));
+        }
+        if chunked {
+            // Leaving the chunks unconsumed hands them to the
+            // next-message parser (smuggling shape, proof14).
+            return Err(err("bodyless http status carries chunked body"));
         }
         body = Vec::new();
     } else if chunked {
@@ -1777,6 +1944,29 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
     if message.headers.len() > MAX_HTTP_HEADERS || message.trailers.len() > MAX_HTTP_HEADERS {
         return Err(err("too many http headers"));
     }
+    let bodyless = matches!(
+        &message.kind,
+        HttpKind::Response { status, .. }
+            if (100..200).contains(status) || *status == 204 || *status == 304
+    );
+    if bodyless && (!message.body.is_empty() || !message.trailers.is_empty()) {
+        return Err(err("bodyless http status carries a body"));
+    }
+    for (name, value) in &message.trailers {
+        // Match the parser's per-line framing cap (name +
+        // ": " + value), or the serializer emits lines its
+        // own parser rejects (proof19).
+        if !is_token(name)
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            // Parser trims values (proof20): emitting a
+            // padded value lost bytes on round-trip.
+            || value.starts_with([' ', '\t'])
+            || value.ends_with([' ', '\t'])
+            || name.len().saturating_add(value.len()).saturating_add(2) > MAX_HTTP_HEADER_LINE
+        {
+            return Err(err("bad http trailer"));
+        }
+    }
     check_len(message.body.len(), MAX_LEAP19_BYTES, "http body")?;
     let mut out = String::new();
     match &message.kind {
@@ -1787,8 +1977,17 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         } => {
             if !is_token(method)
                 || target.is_empty()
+                || target.len() > 8192
+                // The whole start line must fit the parser's
+                // per-line cap, not just the target.
+                || method
+                    .len()
+                    .saturating_add(target.len())
+                    .saturating_add(10)
+                    > MAX_HTTP_HEADER_LINE
                 || target.bytes().any(|b| b <= 0x20 || b == 0x7f)
                 || version.0 != 1
+                || version.1 > 9
             {
                 return Err(err("bad http request line"));
             }
@@ -1803,7 +2002,9 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
             reason,
         } => {
             if version.0 != 1
+                || version.1 > 9
                 || !(100..=599).contains(status)
+                || reason.len().saturating_add(13) > MAX_HTTP_HEADER_LINE
                 || reason.bytes().any(|b| b < 0x20 || b == 0x7f)
             {
                 return Err(err("bad http status line"));
@@ -1815,7 +2016,12 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         }
     }
     for (name, value) in &message.headers {
-        if !is_token(name) || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        if !is_token(name)
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            || value.starts_with([' ', '\t'])
+            || value.ends_with([' ', '\t'])
+            || name.len().saturating_add(value.len()).saturating_add(2) > MAX_HTTP_HEADER_LINE
+        {
             return Err(err("bad http header"));
         }
         if name.eq_ignore_ascii_case("content-length")
@@ -1825,17 +2031,43 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         }
         push_capped(&mut out, &format!("{name}: {value}\r\n"))?;
     }
-    push_capped(
-        &mut out,
-        &format!("Content-Length: {}\r\n\r\n", message.body.len()),
-    )?;
+    // Trailers only exist in chunked framing: silently
+    // dropping them under Content-Length lost data on
+    // round-trip (proof14), so their presence selects
+    // chunked framing and they are emitted after the
+    // terminating chunk.
+    let chunked = !message.trailers.is_empty();
+    if chunked {
+        push_capped(&mut out, "Transfer-Encoding: chunked\r\n\r\n")?;
+    } else {
+        push_capped(
+            &mut out,
+            &format!("Content-Length: {}\r\n\r\n", message.body.len()),
+        )?;
+    }
     let mut bytes = out.into_bytes();
     if bytes.len().checked_add(message.body.len()).is_none()
         || bytes.len() + message.body.len() > MAX_LEAP19_OUTPUT
     {
         return Err(err("http output exceeds cap"));
     }
-    bytes.extend_from_slice(&message.body);
+    if chunked {
+        if !message.body.is_empty() {
+            bytes.extend_from_slice(format!("{:x}\r\n", message.body.len()).as_bytes());
+            bytes.extend_from_slice(&message.body);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(b"0\r\n");
+        for (name, value) in &message.trailers {
+            bytes.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+            if bytes.len() > MAX_LEAP19_OUTPUT {
+                return Err(err("http output exceeds cap"));
+            }
+        }
+        bytes.extend_from_slice(b"\r\n");
+    } else {
+        bytes.extend_from_slice(&message.body);
+    }
     Ok(bytes)
 }
 
@@ -2153,6 +2385,8 @@ pub fn quoted_printable_decode(text: &str) -> Res<Vec<u8>> {
 pub const MAX_MD_LINES: usize = 50_000;
 /// Most blocks (all nesting levels) in one document.
 pub const MAX_MD_BLOCKS: usize = 20_000;
+/// Most block+inline nodes one render walks (forged trees).
+pub const MAX_MD_NODES: usize = 1_000_000;
 /// Deepest block-quote/list nesting.
 pub const MAX_MD_DEPTH: usize = 16;
 /// Deepest inline nesting (emphasis inside links inside ...).
@@ -2224,6 +2458,60 @@ pub enum MdBlock {
     HtmlBlock(String),
 }
 
+impl Drop for MdInline {
+    fn drop(&mut self) {
+        fn take(v: &mut MdInline, stack: &mut Vec<MdInline>) {
+            match v {
+                MdInline::Emph(children)
+                | MdInline::Strong(children)
+                | MdInline::Strikethrough(children)
+                | MdInline::Link { children, .. } => stack.append(children),
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
+impl Drop for MdBlock {
+    fn drop(&mut self) {
+        fn take(v: &mut MdBlock, blocks: &mut Vec<MdBlock>, inlines: &mut Vec<MdInline>) {
+            match v {
+                MdBlock::Heading { inline, .. } | MdBlock::Paragraph(inline) => {
+                    inlines.append(inline)
+                }
+                MdBlock::BlockQuote(children) => blocks.append(children),
+                MdBlock::List { items, .. } => {
+                    for item in items.drain(..) {
+                        blocks.extend(item.blocks);
+                    }
+                }
+                MdBlock::Table { header, rows, .. } => {
+                    for cell in header.drain(..) {
+                        inlines.extend(cell);
+                    }
+                    for row in rows.drain(..) {
+                        for cell in row {
+                            inlines.extend(cell);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (mut blocks, mut inlines) = (Vec::new(), Vec::new());
+        take(self, &mut blocks, &mut inlines);
+        while let Some(mut v) = blocks.pop() {
+            take(&mut v, &mut blocks, &mut inlines);
+        }
+        // Inline children drain through MdInline's own Drop.
+        drop(inlines);
+    }
+}
+
 type LinkRefs = HashMap<String, (String, Option<String>)>;
 
 fn normalize_label(label: &str) -> String {
@@ -2235,10 +2523,15 @@ fn normalize_label(label: &str) -> String {
 }
 /// Parse `[label]: dest "title"` (also `'title'`, `(title)`,
 fn parse_link_definition(line: &str) -> Option<(String, String, Option<String>)> {
-    let line = line.trim_start();
-    if line.len() - line.trim_start_matches(' ').len() > 3 {
+    // Measure indent on the original line (proof20: the
+    // check ran after trim_start, so it was always 0 and
+    // 4-space-indented definitions registered). A leading
+    // tab is an indented code block too.
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 || line.starts_with('\t') {
         return None;
     }
+    let line = line.trim_start();
     let rest = line.strip_prefix('[')?;
     let close = rest.find("]:")?;
     let label = &rest[..close];
@@ -2298,54 +2591,67 @@ fn decode_entity(entity: &str) -> Option<String> {
     Some(c.to_string())
 }
 
-/// Find the `]` matching the `[` just before `start`,
-fn find_closing_bracket(text: &str, start: usize) -> Option<usize> {
+/// Longest link label / reference label accepted. Past
+/// this the `[` is literal text.
+const MAX_MD_LABEL_BYTES: usize = 16 * 1024;
+/// Longest code-span / emphasis content scanned for a closer.
+const MAX_MD_SPAN_BYTES: usize = 64 * 1024;
+
+/// Matching `]` for every `[` in `text`, in one stack pass
+/// (escapes and code spans skipped, mirroring inline
+/// parsing). Scanning forward from each `[` for its closer
+/// was quadratic on bracket floods, cap or no cap.
+fn bracket_matches(text: &str) -> HashMap<usize, usize> {
     let bytes = text.as_bytes();
-    let mut depth = 1usize;
-    let mut i = start;
+    // Backtick runs by length, for O(log n) code-span skips.
+    let mut runs_by_len: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            runs_by_len.entry(i - start).or_default().push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    let mut matches: HashMap<usize, usize> = HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
             b'`' => {
-                // Skip a code span if it closes.
-                let run_start = i;
+                let start = i;
                 while i < bytes.len() && bytes[i] == b'`' {
                     i += 1;
                 }
-                let run = i - run_start;
-                let mut j = i;
-                let mut closed = false;
-                while j < bytes.len() {
-                    if bytes[j] == b'`' {
-                        let s = j;
-                        while j < bytes.len() && bytes[j] == b'`' {
-                            j += 1;
-                        }
-                        if j - s == run {
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        j += 1;
-                    }
+                let run = i - start;
+                let closing = runs_by_len.get(&run).and_then(|runs| {
+                    let idx = runs.partition_point(|&(s, _)| s < i);
+                    runs.get(idx).copied()
+                });
+                match closing {
+                    Some((cs, ce)) if cs - i <= MAX_MD_SPAN_BYTES => i = ce,
+                    _ => {}
                 }
-                i = if closed { j } else { i };
             }
             b'[' => {
-                depth += 1;
+                stack.push(i);
                 i += 1;
             }
             b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+                if let Some(open) = stack.pop() {
+                    matches.insert(open, i);
                 }
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    None
+    matches
 }
 /// Parse `(dest "title")` at the start of `text` (which must
 fn parse_link_destination(text: &str) -> Option<(String, Option<String>, usize)> {
@@ -2354,7 +2660,9 @@ fn parse_link_destination(text: &str) -> Option<(String, Option<String>, usize)>
     let mut end = None;
     let bytes = inner.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    // Content over 4096 is rejected below; do not scan an
+    // unbounded tail looking for the closing paren first.
+    while i < bytes.len().min(8192) {
         match bytes[i] {
             b'\\' => i += 1,
             b'(' => depth += 1,
@@ -2406,6 +2714,11 @@ fn parse_inline(text: &str, refs: &LinkRefs, depth: usize) -> Res<Vec<MdInline>>
     }
     let mut out: Vec<MdInline> = Vec::new();
     let mut buf = String::new();
+    let matches = bracket_matches(text);
+    // Next '>' at or after the scan position, cached so a
+    // '<' flood does not rescan its autolink window per '<'.
+    let mut next_gt: Option<usize> = None;
+    let mut gt_exhausted = false;
     let bytes = text.as_bytes();
     let mut i = 0usize;
     macro_rules! flush {
@@ -2445,13 +2758,15 @@ fn parse_inline(text: &str, refs: &LinkRefs, depth: usize) -> Res<Vec<MdInline>>
                     i += 1;
                 }
                 let run = i - run_start;
-                // Find an equal-length closing run.
+                // Find an equal-length closing run (bounded
+                // scan; unclosed runs rescanned to EOF each).
+                let limit = bytes.len().min(i.saturating_add(MAX_MD_SPAN_BYTES));
                 let mut j = i;
                 let mut close: Option<(usize, usize)> = None;
-                while j < bytes.len() {
+                while j < limit {
                     if bytes[j] == b'`' {
                         let s = j;
-                        while j < bytes.len() && bytes[j] == b'`' {
+                        while j < limit && bytes[j] == b'`' {
                             j += 1;
                         }
                         if j - s == run {
@@ -2482,7 +2797,7 @@ fn parse_inline(text: &str, refs: &LinkRefs, depth: usize) -> Res<Vec<MdInline>>
                 }
             }
             b'!' if bytes.get(i + 1) == Some(&b'[') => {
-                match parse_link_like(text, i + 1, refs, depth)? {
+                match parse_link_like(text, i + 1, refs, &matches)? {
                     Some((dest, title, label, consumed)) => {
                         flush!();
                         out.push(MdInline::Image {
@@ -2498,7 +2813,7 @@ fn parse_inline(text: &str, refs: &LinkRefs, depth: usize) -> Res<Vec<MdInline>>
                     }
                 }
             }
-            b'[' => match parse_link_like(text, i, refs, depth)? {
+            b'[' => match parse_link_like(text, i, refs, &matches)? {
                 Some((dest, title, label, consumed)) => {
                     flush!();
                     let children = parse_inline(&label, refs, depth + 1)?;
@@ -2518,7 +2833,15 @@ fn parse_inline(text: &str, refs: &LinkRefs, depth: usize) -> Res<Vec<MdInline>>
                 // Autolink <scheme:...> or <email>, else text.
                 let rest = &text[i..];
                 let mut handled = false;
-                if let Some(end) = rest.find('>') {
+                // Autolink bodies over 2048 bytes are rejected
+                // below. The next '>' is cached across '<'
+                // positions so floods stay linear.
+                if next_gt.is_none_or(|g| g < i) && !gt_exhausted {
+                    next_gt = text[i..].find('>').map(|rel| i + rel);
+                    gt_exhausted = next_gt.is_none();
+                }
+                let end = next_gt.filter(|&g| g - i <= 2050).map(|g| g - i);
+                if let Some(end) = end {
                     let inside = &rest[1..end];
                     if !inside.contains(char::is_whitespace) && inside.len() <= 2048 {
                         if let Some(colon) = inside.find(':') {
@@ -2563,7 +2886,10 @@ fn parse_inline(text: &str, refs: &LinkRefs, depth: usize) -> Res<Vec<MdInline>>
             b'&' => {
                 let rest = &text[i..];
                 let mut handled = false;
-                if let Some(end) = rest.find(';') {
+                let end = rest.as_bytes()[..rest.len().min(13)]
+                    .iter()
+                    .position(|&b| b == b';');
+                if let Some(end) = end {
                     if end <= 12 {
                         if let Some(decoded) = decode_entity(&rest[..end + 1]) {
                             buf.push_str(&decoded);
@@ -2608,7 +2934,13 @@ fn parse_inline(text: &str, refs: &LinkRefs, depth: usize) -> Res<Vec<MdInline>>
                         }
                         let delim: String = std::iter::repeat_n(marker, take).collect();
                         let content_start = run_start + take;
-                        if let Some(rel) = text[content_start..].find(&delim) {
+                        let mut window_end = text
+                            .len()
+                            .min(content_start.saturating_add(MAX_MD_SPAN_BYTES));
+                        while window_end > content_start && !text.is_char_boundary(window_end) {
+                            window_end -= 1;
+                        }
+                        if let Some(rel) = text[content_start..window_end].find(&delim) {
                             let content = &text[content_start..content_start + rel];
                             if !content.is_empty()
                                 && !content.starts_with(char::is_whitespace)
@@ -2656,11 +2988,11 @@ fn parse_link_like(
     text: &str,
     start: usize,
     refs: &LinkRefs,
-    _depth: usize,
+    matches: &HashMap<usize, usize>,
 ) -> Res<Option<(String, Option<String>, String, usize)>> {
-    let close = match find_closing_bracket(text, start + 1) {
-        Some(c) => c,
-        None => return Ok(None),
+    let close = match matches.get(&start) {
+        Some(&c) if c - start <= MAX_MD_LABEL_BYTES => c,
+        _ => return Ok(None),
     };
     let label = &text[start + 1..close];
     let after = &text[close + 1..];
@@ -2677,8 +3009,11 @@ fn parse_link_like(
         return Ok(None);
     }
     if after.starts_with('[') {
-        if let Some(ref_close) = find_closing_bracket(after, 1) {
-            let ref_label = &after[1..ref_close];
+        if let Some(&ref_close) = matches
+            .get(&(close + 1))
+            .filter(|&&c| c - (close + 1) <= MAX_MD_LABEL_BYTES)
+        {
+            let ref_label = &text[close + 2..ref_close];
             let key = if ref_label.is_empty() {
                 normalize_label(label)
             } else {
@@ -2689,7 +3024,7 @@ fn parse_link_like(
                     dest.clone(),
                     title.clone(),
                     label.to_string(),
-                    close + 1 - start + ref_close + 1,
+                    ref_close + 1 - start,
                 )));
             }
             return Ok(None);
@@ -3119,8 +3454,11 @@ impl<'a> MdParser<'a> {
                                 .map(|(o, _, _, _)| o == ordered)
                                 .unwrap_or(false))
                     {
-                        item_lines.push(String::new());
-                        i += 1;
+                        // Consume the whole blank run at
+                        // once (proof17: advancing one blank
+                        // rescanned the run each time).
+                        item_lines.resize(item_lines.len() + (j - i), String::new());
+                        i = j;
                         continue;
                     }
                     break;
@@ -3275,11 +3613,22 @@ fn safe_dest(dest: &str, is_image: bool) -> bool {
         }
     }
 }
-fn render_inline(inline: &[MdInline], out: &mut String, depth: usize) -> Res<()> {
+fn render_inline(
+    inline: &[MdInline],
+    out: &mut String,
+    depth: usize,
+    budget: &mut usize,
+) -> Res<()> {
     if depth > MAX_MD_INLINE_DEPTH {
         return Err(err("markdown inline nesting too deep"));
     }
     for node in inline {
+        // Node budget (proof20: forged empty-text breadth
+        // produced no output, so the output cap never
+        // tripped and rendering walked the whole vec).
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| err("markdown node count exceeds cap"))?;
         match node {
             MdInline::Text(t) => escape_html_into(out, t)?,
             MdInline::Code(c) => {
@@ -3289,17 +3638,17 @@ fn render_inline(inline: &[MdInline], out: &mut String, depth: usize) -> Res<()>
             }
             MdInline::Emph(children) => {
                 push_capped(out, "<em>")?;
-                render_inline(children, out, depth + 1)?;
+                render_inline(children, out, depth + 1, budget)?;
                 push_capped(out, "</em>")?;
             }
             MdInline::Strong(children) => {
                 push_capped(out, "<strong>")?;
-                render_inline(children, out, depth + 1)?;
+                render_inline(children, out, depth + 1, budget)?;
                 push_capped(out, "</strong>")?;
             }
             MdInline::Strikethrough(children) => {
                 push_capped(out, "<del>")?;
-                render_inline(children, out, depth + 1)?;
+                render_inline(children, out, depth + 1, budget)?;
                 push_capped(out, "</del>")?;
             }
             MdInline::Link {
@@ -3317,12 +3666,12 @@ fn render_inline(inline: &[MdInline], out: &mut String, depth: usize) -> Res<()>
                         push_capped(out, "\"")?;
                     }
                     push_capped(out, ">")?;
-                    render_inline(children, out, depth + 1)?;
+                    render_inline(children, out, depth + 1, budget)?;
                     push_capped(out, "</a>")?;
                 } else {
                     // Dangerous destination: keep the text,
                     // drop the link.
-                    render_inline(children, out, depth + 1)?;
+                    render_inline(children, out, depth + 1, budget)?;
                 }
             }
             MdInline::Image { dest, title, alt } => {
@@ -3356,21 +3705,34 @@ fn align_style(align: Option<&MdAlign>) -> &'static str {
         _ => "",
     }
 }
-fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> {
+fn render_blocks(
+    blocks: &[MdBlock],
+    out: &mut String,
+    depth: usize,
+    budget: &mut usize,
+) -> Res<()> {
     if depth > MAX_MD_DEPTH + 8 {
         return Err(err("markdown block nesting too deep"));
     }
     for block in blocks {
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| err("markdown node count exceeds cap"))?;
         match block {
             MdBlock::Heading { level, inline } => {
-                let level = (*level).clamp(1, 6);
+                // Refuse forged levels (proof20: silently
+                // clamped to 1..=6).
+                if !(1..=6).contains(level) {
+                    return Err(err("markdown heading level out of range"));
+                }
+                let level = *level;
                 push_capped(out, &format!("<h{level}>"))?;
-                render_inline(inline, out, 0)?;
+                render_inline(inline, out, 0, budget)?;
                 push_capped(out, &format!("</h{level}>\n"))?;
             }
             MdBlock::Paragraph(inline) => {
                 push_capped(out, "<p>")?;
-                render_inline(inline, out, 0)?;
+                render_inline(inline, out, 0, budget)?;
                 push_capped(out, "</p>\n")?;
             }
             MdBlock::CodeBlock { info, code } => {
@@ -3392,7 +3754,7 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
             }
             MdBlock::BlockQuote(inner) => {
                 push_capped(out, "<blockquote>\n")?;
-                render_blocks(inner, out, depth + 1)?;
+                render_blocks(inner, out, depth + 1, budget)?;
                 push_capped(out, "</blockquote>\n")?;
             }
             MdBlock::List {
@@ -3410,6 +3772,9 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
                     push_capped(out, "<ul>\n")?;
                 }
                 for item in items {
+                    *budget = budget
+                        .checked_sub(1)
+                        .ok_or_else(|| err("markdown node count exceeds cap"))?;
                     push_capped(out, "<li>")?;
                     if let Some(checked) = item.checked {
                         push_capped(
@@ -3424,16 +3789,16 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
                     // Tight lists: a leading paragraph
                     // renders without its <p> wrapper.
                     if let Some(MdBlock::Paragraph(inline)) = item.blocks.first() {
-                        render_inline(inline, out, 0)?;
+                        render_inline(inline, out, 0, budget)?;
                         if item.blocks.len() > 1 {
                             push_capped(out, "\n")?;
-                            render_blocks(&item.blocks[1..], out, depth + 1)?;
+                            render_blocks(&item.blocks[1..], out, depth + 1, budget)?;
                         }
                         push_capped(out, "</li>\n")?;
                         continue;
                     }
                     push_capped(out, "\n")?;
-                    render_blocks(&item.blocks, out, depth + 1)?;
+                    render_blocks(&item.blocks, out, depth + 1, budget)?;
                     push_capped(out, "</li>\n")?;
                 }
                 push_capped(out, if *ordered { "</ol>\n" } else { "</ul>\n" })?;
@@ -3447,16 +3812,19 @@ fn render_blocks(blocks: &[MdBlock], out: &mut String, depth: usize) -> Res<()> 
                 for (idx, cell) in header.iter().enumerate() {
                     let style = align_style(align.get(idx));
                     push_capped(out, &format!("<th{style}>"))?;
-                    render_inline(cell, out, 0)?;
+                    render_inline(cell, out, 0, budget)?;
                     push_capped(out, "</th>\n")?;
                 }
                 push_capped(out, "</tr>\n</thead>\n<tbody>\n")?;
                 for row in rows {
+                    *budget = budget
+                        .checked_sub(1)
+                        .ok_or_else(|| err("markdown node count exceeds cap"))?;
                     push_capped(out, "<tr>\n")?;
                     for (idx, cell) in row.iter().enumerate() {
                         let style = align_style(align.get(idx));
                         push_capped(out, &format!("<td{style}>"))?;
-                        render_inline(cell, out, 0)?;
+                        render_inline(cell, out, 0, budget)?;
                         push_capped(out, "</td>\n")?;
                     }
                     push_capped(out, "</tr>\n")?;
@@ -3478,7 +3846,8 @@ pub fn render_markdown_html(blocks: &[MdBlock]) -> Res<String> {
         return Err(err("markdown block count exceeds cap"));
     }
     let mut out = String::new();
-    render_blocks(blocks, &mut out, 0)?;
+    let mut budget = MAX_MD_NODES;
+    render_blocks(blocks, &mut out, 0, &mut budget)?;
     check_output(&out)?;
     Ok(out)
 }
@@ -4271,5 +4640,92 @@ mod tests {
         assert!(next > ulid);
         let maxed = Ulid::from_parts(1, [0xff; 10]).unwrap();
         assert_eq!(maxed.increment(), None);
+    }
+    #[test]
+    fn proof7b_markdown_floods_and_deep_drop() {
+        for text in [
+            "[".repeat(200_000),
+            "<".repeat(200_000),
+            "&".repeat(200_000),
+            format!("{}]", "[".repeat(100_000)),
+        ] {
+            let blocks = parse_markdown(&text).unwrap();
+            assert!(!blocks.is_empty());
+        }
+        assert!(parse_markdown("[link](https://example.com) and &amp; <https://x.dev>").is_ok());
+        // Forged deep values drop without stack overflow.
+        let mut v = CborValue::Null;
+        for _ in 0..100_000 {
+            v = CborValue::Tag(0, Box::new(v));
+        }
+        drop(v);
+        let mut inline = MdInline::Text("x".into());
+        for _ in 0..100_000 {
+            inline = MdInline::Emph(vec![inline]);
+        }
+        drop(inline);
+        let mut block = MdBlock::ThematicBreak;
+        for _ in 0..100_000 {
+            block = MdBlock::BlockQuote(vec![block]);
+        }
+        drop(block);
+        // Forged wide array: node cap charged on push.
+        let wide = CborValue::Array(vec![CborValue::Null; MAX_CBOR_NODES + 1]);
+        assert!(cbor_encode(&wide).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_cidr_prefix_never_wraps_through_u8() {
+        assert!(Cidr::parse("10.0.0.0/256").is_err());
+        assert!(Cidr::parse("::1/384").is_err());
+        assert!(Cidr::parse("10.0.0.0/33").is_err());
+        let pieces = Cidr::parse("::/0").unwrap().split(0).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].prefix, 0);
+    }
+    #[test]
+    fn proof14_http_transfer_coding_and_trailers_honest() {
+        // Non-chunked codings before chunked are not decoded,
+        // so they must be refused, not presented as body.
+        assert!(parse_http_message(
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"
+        )
+        .is_err());
+        assert!(parse_http_message(
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        // Trailers must not vanish on serialize.
+        let (msg, _) = parse_http_message(
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\nX-Sum: abc\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(msg.trailers.len(), 1);
+        let out = serialize_http_message(&msg).unwrap();
+        let (again, _) = parse_http_message(&out).unwrap();
+        assert_eq!(again.body, msg.body);
+        assert_eq!(again.trailers, msg.trailers);
+        // A bodyless status with chunked framing is refused,
+        // not left for the next-message parser.
+        assert!(parse_http_message(
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        // Forged bodyless status carrying a body refuses.
+        let forged = HttpMessage {
+            kind: HttpKind::Response {
+                version: (1, 1),
+                status: 204,
+                reason: "No Content".into(),
+            },
+            headers: Vec::new(),
+            body: b"x".to_vec(),
+            trailers: Vec::new(),
+        };
+        assert!(serialize_http_message(&forged).is_err());
     }
 }
