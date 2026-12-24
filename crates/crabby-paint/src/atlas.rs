@@ -61,33 +61,72 @@ pub struct AtlasPlan {
 }
 
 impl AtlasPlan {
-    /// Fraction of sheet area covered by sprite pixels 0..=1.
-    pub fn utilization(&self) -> f32 {
-        let sheet = self.width as u64 * self.height as u64;
-        if sheet == 0 {
-            return 0.0;
+    /// Producer invariants (pack/parse): sheet within caps,
+    /// padding honoured, placements non-empty, in-sheet,
+    /// non-overlapping, names sanitised and unique
+    /// case-insensitively.
+    fn honest(&self) -> bool {
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_ATLAS_DIM
+            || self.height > MAX_ATLAS_DIM
+            || self.width as u64 * self.height as u64 > MAX_ATLAS_PIXELS
+            || self.padding > 256
+            || self.placements.is_empty()
+            || self.placements.len() > MAX_SPRITES
+        {
+            return false;
         }
-        // Saturating: forged placements (pub fields) of
-        // u32::MAX x u32::MAX overflowed the u64 sum, and
-        // overlapping placements reported utilization > 1.
-        // Clip each placement to the sheet: a forged
-        // placement wholly outside covers none of it
-        // (proof round 14).
+        for (i, p) in self.placements.iter().enumerate() {
+            if p.width == 0
+                || p.height == 0
+                || sanitize_sprite_name(&p.name) != p.name
+                || p.x < self.padding
+                || p.y < self.padding
+                || p.x
+                    .checked_add(p.width)
+                    .and_then(|e| e.checked_add(self.padding))
+                    .is_none_or(|e| e > self.width)
+                || p.y
+                    .checked_add(p.height)
+                    .and_then(|e| e.checked_add(self.padding))
+                    .is_none_or(|e| e > self.height)
+            {
+                return false;
+            }
+            for q in &self.placements[i + 1..] {
+                let overlap = p.x < q.x.saturating_add(q.width)
+                    && q.x < p.x.saturating_add(p.width)
+                    && p.y < q.y.saturating_add(q.height)
+                    && q.y < p.y.saturating_add(p.height);
+                if overlap || p.name.eq_ignore_ascii_case(&q.name) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fraction of sheet area covered by sprite pixels
+    /// 0..=1. A forged plan reads NaN, not a clipped or
+    /// clamped fraction (proof20).
+    pub fn utilization(&self) -> f32 {
+        if !self.honest() {
+            return f32::NAN;
+        }
+        let sheet = self.width as u64 * self.height as u64;
         let used: u64 = self
             .placements
             .iter()
-            .map(|p| {
-                let x0 = p.x.min(self.width) as u64;
-                let y0 = p.y.min(self.height) as u64;
-                let x1 = p.x.saturating_add(p.width).min(self.width) as u64;
-                let y1 = p.y.saturating_add(p.height).min(self.height) as u64;
-                x1.saturating_sub(x0) * y1.saturating_sub(y0)
-            })
-            .fold(0u64, u64::saturating_add);
-        (used as f64 / sheet as f64).min(1.0) as f32
+            .map(|p| p.width as u64 * p.height as u64)
+            .sum();
+        (used as f64 / sheet as f64) as f32
     }
 
     pub fn placement(&self, name: &str) -> Option<&PlacedSprite> {
+        if !self.honest() {
+            return None;
+        }
         self.placements.iter().find(|p| p.name == name)
     }
 }
@@ -156,7 +195,7 @@ pub fn next_power_of_two(v: u32) -> Option<u32> {
 
 /// Shelf-pack `specs` into a sheet at most `max_width` x
 /// `max_height`, with `padding` pixels around/between sprites
-/// (clamped 0..=256). Sprites are packed tallest-first for a
+/// (`0..=256`, else an error). Sprites are packed tallest-first for a
 /// tighter sheet but placements come back in input order.
 /// Names are sanitized and must be unique after sanitizing.
 /// With `power_of_two`, the sheet size rounds up to powers of
@@ -178,7 +217,9 @@ pub fn pack_sprites(
     {
         return Err("atlas bounds out of range".into());
     }
-    let padding = padding.min(256);
+    if padding > 256 {
+        return Err("atlas padding out of range".into());
+    }
     let mut names: Vec<String> = Vec::with_capacity(specs.len());
     for spec in specs {
         if spec.width == 0 || spec.height == 0 {
@@ -349,24 +390,22 @@ pub fn render_atlas(
 }
 
 /// Manifest text: a `# crabby-atlas 1 WxH padding=P` header
-/// then `name x y w h` per line. Names are sanitized (no
-/// spaces), so the format needs no quoting.
+/// then `name x y w h` per line. A forged plan (unsanitised
+/// or duplicate names, out-of-sheet/overlapping
+/// placements) yields the empty refusal instead of a
+/// sanitised manifest of a different plan (proof20).
 pub fn manifest_text(plan: &AtlasPlan) -> String {
+    if !plan.honest() {
+        return String::new();
+    }
     let mut out = format!(
         "# crabby-atlas 1 {}x{} padding={}\n",
         plan.width, plan.height, plan.padding
     );
     for p in &plan.placements {
-        // Sanitise like every other name path: a hand-built
-        // placement name with spaces/newlines must not
-        // inject extra manifest lines.
         out.push_str(&format!(
             "{} {} {} {} {}\n",
-            sanitize_sprite_name(&p.name),
-            p.x,
-            p.y,
-            p.width,
-            p.height
+            p.name, p.x, p.y, p.width, p.height
         ));
     }
     out

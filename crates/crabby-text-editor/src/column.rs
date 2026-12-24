@@ -322,7 +322,13 @@ impl ColumnSelection {
             return Err("column insert must be a single line".into());
         }
         let rect = self.check_height(text)?;
-        let height = rect.height().min(MAX_BLOCK_LINES);
+        // Effective height (proof20: unclamped bottom made
+        // a 2-row insert refuse as too large).
+        let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let height = rect
+            .height()
+            .min(MAX_BLOCK_LINES)
+            .min(line_total.saturating_sub(rect.top));
         // Padding counts toward the cap: a hostile left
         // column (e.g. usize::MAX) previously reached
         // `" ".repeat(rect.left - have)` unchecked — a huge

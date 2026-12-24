@@ -415,6 +415,12 @@ fn tryexec_present(value: &str) -> bool {
     {
         return false;
     }
+    // Same trust discipline as the Exec program (proof20):
+    // a wrapper name (env/loader/...) or a world-writable
+    // file does not prove the session startable.
+    if crate::live::is_wrapper_program(value) {
+        return false;
+    }
     let executable = |path: &Path| {
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
@@ -422,10 +428,21 @@ fn tryexec_present(value: &str) -> bool {
         if !meta.is_file() {
             return false;
         }
+        // A symlink to a wrapper is still a wrapper.
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::live::is_wrapper_program)
+            {
+                return false;
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
+            let mode = meta.permissions().mode();
+            mode & 0o111 != 0 && mode & 0o002 == 0
         }
         #[cfg(not(unix))]
         {
@@ -1668,6 +1685,35 @@ mod proof19_tests {
             sessions.len()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof20_tryexec_world_writable_or_wrapper_not_present() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof20-tryexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let planted = dir.join("planted");
+        std::fs::write(&planted, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=/bin/true\nTryExec={}\n",
+            planted.display()
+        );
+        let got = parse_desktop_session("x", &text, SessionKind::Wayland, "/x");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.is_none(), "world-writable TryExec listed session");
+        let text = "[Desktop Entry]\nType=Application\nName=X\nExec=/bin/true\nTryExec=env\n";
+        assert!(
+            parse_desktop_session("x", text, SessionKind::Wayland, "/x").is_none(),
+            "wrapper TryExec listed session"
+        );
     }
 }
 

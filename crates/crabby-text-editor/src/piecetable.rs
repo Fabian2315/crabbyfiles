@@ -436,13 +436,20 @@ impl PieceTable {
         // `add > 4 * len` rule retained toward 4x the
         // document — ~252 MiB at the table cap). Live add
         // bytes from typing never trigger this.
-        let live_add: usize = self
-            .pieces
-            .iter()
-            .filter(|p| p.source == Source::Add)
-            .map(|p| p.len)
-            .sum();
-        let add_bloat = self.add.len().saturating_sub(live_add) > 2 * 1024 * 1024;
+        // Gate the scan (proof20: summing live add bytes
+        // over every piece on every keystroke made typing
+        // O(pieces) even when add-bloat was arithmetically
+        // impossible because the add buffer itself is
+        // within the slack).
+        let add_bloat = self.add.len() > 2 * 1024 * 1024 && {
+            let live_add: usize = self
+                .pieces
+                .iter()
+                .filter(|p| p.source == Source::Add)
+                .map(|p| p.len)
+                .sum();
+            self.add.len().saturating_sub(live_add) > 2 * 1024 * 1024
+        };
         if self.pieces.len() <= MAX_PIECES && !add_bloat {
             return;
         }

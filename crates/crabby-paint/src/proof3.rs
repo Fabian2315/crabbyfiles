@@ -172,7 +172,7 @@ mod tests {
                 radiance: vec![v, 0.5, 0.5],
             };
             assert!(render_hdr(&hdr, 0.18).is_none(), "radiance {v}");
-            assert!(hdr.log_average_luminance().is_finite());
+            assert!(hdr.log_average_luminance().is_nan());
         }
         let ok = HdrImage {
             width: 1,

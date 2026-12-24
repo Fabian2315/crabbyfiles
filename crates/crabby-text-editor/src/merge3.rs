@@ -240,10 +240,18 @@ fn check_input(name: &str, text: &str) -> Result<(), String> {
             "{name} input exceeds merge size cap ({MAX_MERGE_BYTES} bytes)"
         ));
     }
-    // Counting newlines is a cheap line bound that does not
-    // allocate; the exact split happens once, later.
-    let lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
-    if lines > MAX_MERGE_LINES + 1 {
+    // Exact line count without allocating (proof20: the
+    // +1 fudge let 20,001 unterminated lines through on
+    // ours/theirs, whose splits were never re-checked).
+    let newlines = text.bytes().filter(|b| *b == b'\n').count();
+    let lines = if text.is_empty() {
+        0
+    } else if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
+    if lines > MAX_MERGE_LINES {
         return Err(format!(
             "{name} input exceeds merge line cap ({MAX_MERGE_LINES} lines)"
         ));
@@ -399,6 +407,32 @@ pub fn merge3(
             "base input exceeds merge line cap ({MAX_MERGE_LINES} lines)"
         ));
     }
+    // Identity / one-side-unchanged fast paths (proof20:
+    // split+majority-ending rejoin rewrote mixed endings
+    // even when all three sides were identical).
+    let verbatim: Option<(&str, usize, usize, usize)> = if ours == theirs {
+        Some((ours, 0, 0, usize::from(ours != base)))
+    } else if ours == base {
+        Some((theirs, 0, 1, 0))
+    } else if theirs == base {
+        Some((ours, 1, 0, 0))
+    } else {
+        None
+    };
+    if let Some((text, clean_ours, clean_theirs, clean_both)) = verbatim {
+        let (lines, _) = split_lines(text);
+        return Ok(MergeOutcome {
+            text: text.to_string(),
+            conflicts: Vec::new(),
+            stats: MergeStats {
+                clean_ours,
+                clean_theirs,
+                clean_both,
+                output_lines: lines.len(),
+                ..Default::default()
+            },
+        });
+    }
 
     let ours_hunks = hunks(base, ours);
     let theirs_hunks = hunks(base, theirs);
@@ -499,10 +533,28 @@ pub fn merge3(
                     if options.include_base {
                         out.push(format!("{} {base_label}", "|".repeat(run)));
                         // The base section is the disputed base
-                        // region, trimmed by the same hoisted
-                        // edge lines where they match it.
-                        let b_start = prefix.min(base_slice.len());
-                        let b_end = base_slice.len().saturating_sub(suffix).max(b_start);
+                        // region, trimmed only by hoisted edge
+                        // lines that actually match base lines
+                        // (proof20: prefix/suffix counts are in
+                        // ours/theirs coordinates; applying
+                        // them blindly dropped base lines).
+                        let mut b_start = 0usize;
+                        while b_start < prefix
+                            && b_start < base_slice.len()
+                            && base_slice[b_start] == ours_version[b_start]
+                        {
+                            b_start += 1;
+                        }
+                        let mut b_end = base_slice.len();
+                        let mut trimmed_suffix = 0usize;
+                        while trimmed_suffix < suffix
+                            && b_end > b_start
+                            && base_slice[b_end - 1]
+                                == ours_version[ours_version.len() - 1 - trimmed_suffix]
+                        {
+                            b_end -= 1;
+                            trimmed_suffix += 1;
+                        }
                         out.extend(base_slice[b_start..b_end].iter().cloned());
                     }
                     out.push("=".repeat(run));

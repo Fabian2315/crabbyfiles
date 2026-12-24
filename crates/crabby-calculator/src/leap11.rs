@@ -127,8 +127,38 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     let n = rows;
+    // Row equilibration by exact powers of two: the pivot
+    // floor below is absolute, so a uniformly tiny-scaled
+    // system (Pade coefficients ~1e-320) refused as singular
+    // although its solution is ordinary (proof20). Scaling
+    // each row so its largest entry is ~1 makes the floor a
+    // relative singularity test again.
     let mut m: Vec<Vec<f64>> = a.to_vec();
     let mut x: Vec<f64> = b.to_vec();
+    for i in 0..n {
+        let row_max = m[i].iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+        if row_max > 0.0 {
+            let e = crate::numeric::ScaledFloat::from_f64(row_max).exponent();
+            for v in m[i].iter_mut() {
+                *v = crate::numeric::ScaledFloat::from_f64(*v)
+                    .shifted(-e)
+                    .to_f64()
+                    .unwrap_or(0.0);
+            }
+            // b may overflow the row scale (solution huge);
+            // keep the scaled value only when representable,
+            // otherwise leave b and let back-substitution
+            // refuse on the non-finite result.
+            if let Some(scaled_b) = crate::numeric::ScaledFloat::from_f64(x[i])
+                .shifted(-e)
+                .to_f64()
+            {
+                x[i] = scaled_b;
+            } else {
+                return None;
+            }
+        }
+    }
     for col in 0..n {
         let mut pivot = col;
         for r in col + 1..n {
@@ -1511,7 +1541,15 @@ fn check_system(a: &[Vec<f64>], b: &[f64], tol: f64, max_iter: usize) -> Option<
 }
 
 fn matvec(a: &[Vec<f64>], x: &[f64]) -> Option<Vec<f64>> {
-    a.iter().map(|row| dot(row, x)).collect()
+    // Exponent-scaled dots: raw products overflowed for
+    // huge-but-cancelling rows although the result is
+    // representable (proof20).
+    a.iter()
+        .map(|row| {
+            let (mantissa, exponent) = scaled_dot(row, x)?;
+            fin(scale_pow2(mantissa, exponent))
+        })
+        .collect()
 }
 
 /// Residual norm ‖b − Ax‖₂.
@@ -1837,8 +1875,7 @@ pub fn bicgstab_solve(
 ) -> Option<IterSolution> {
     let n = check_system(a, b, tol, max_iter)?;
     let mut x = vec![0.0; n];
-    let mut r: Vec<f64> = b.to_vec();
-    let r_hat: Vec<f64> = b.to_vec();
+    let r: Vec<f64> = b.to_vec();
     if norm2(&r)? <= tol {
         return Some(IterSolution {
             x,
@@ -1846,55 +1883,98 @@ pub fn bicgstab_solve(
             residual: norm2(&r)?,
         });
     }
-    let mut rho_old = 1.0;
+    // Row-equilibrate the system (exact powers of two, same
+    // solution): with A ~ 1e200 and b ~ 1e200 the first
+    // matvec A*p overflowed although x is O(1) (proof20).
+    // Convergence is still judged on the original residual.
+    let (a_orig, b_orig) = (a, b);
+    let (a, b) = {
+        let mut a_scaled = a.to_vec();
+        let mut b_scaled = b.to_vec();
+        for i in 0..n {
+            let row_max = a_scaled[i].iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+            if row_max > 0.0 {
+                let e = crate::numeric::ScaledFloat::from_f64(row_max).exponent();
+                for v in a_scaled[i].iter_mut() {
+                    *v = crate::numeric::ScaledFloat::from_f64(*v)
+                        .shifted(-e)
+                        .to_f64()
+                        .unwrap_or(0.0);
+                }
+                b_scaled[i] = crate::numeric::ScaledFloat::from_f64(b_scaled[i])
+                    .shifted(-e)
+                    .to_f64()?;
+            }
+        }
+        (a_scaled, b_scaled)
+    };
+    let a = &a;
+    let b_scaled = &b;
+    let mut r: Vec<f64> = b_scaled.to_vec();
+    let r_hat: Vec<f64> = b_scaled.to_vec();
+    // All inner products as exponent-scaled dots with
+    // scaled ratios (as in CG): raw dots under/overflowed
+    // at |b| ~ 1e+-200, refusing representable solutions
+    // (proof20).
+    let mut rho_old = (1.0, 0);
     let mut alpha = 1.0;
     let mut omega = 1.0;
     let mut v = vec![0.0; n];
     let mut p = vec![0.0; n];
     for iter in 1..=max_iter {
-        let rho = dot(&r_hat, &r)?;
-        if rho == 0.0 || omega == 0.0 {
+        let rho = scaled_dot(&r_hat, &r)?;
+        if rho.0 == 0.0 || omega == 0.0 {
             return None;
         }
-        let beta = fin((rho / rho_old) * (alpha / omega))?;
+        // First sweep p = r (beta multiplies p - omega*v = 0);
+        // forming rho/rho_old with the conventional rho_old
+        // = 1 overflowed for huge rho although beta is moot.
+        let beta = if iter == 1 {
+            0.0
+        } else {
+            fin(scaled_ratio(rho, rho_old)? * (alpha / omega))?
+        };
         for i in 0..n {
             p[i] = fin(r[i] + beta * (p[i] - omega * v[i]))?;
         }
         v = matvec(a, &p)?;
-        let denom = dot(&r_hat, &v)?;
-        if denom == 0.0 {
+        let denom = scaled_dot(&r_hat, &v)?;
+        if denom.0 == 0.0 {
             return None;
         }
-        alpha = fin(rho / denom)?;
+        alpha = scaled_ratio(rho, denom)?;
         let mut s = vec![0.0; n];
         for i in 0..n {
             s[i] = fin(r[i] - alpha * v[i])?;
         }
-        if norm2(&s)? <= tol {
-            for i in 0..n {
-                x[i] = fin(x[i] + alpha * p[i])?;
-            }
+        let candidate: Vec<f64> = (0..n).map(|i| x[i] + alpha * p[i]).collect();
+        // An unrepresentable intermediate residual is simply
+        // "not converged", not a refusal.
+        if candidate.iter().all(|v| v.is_finite())
+            && residual_norm(a_orig, &candidate, b_orig).is_some_and(|r| r <= tol)
+        {
+            x = candidate;
             return Some(IterSolution {
                 x: x.clone(),
                 iterations: iter,
-                residual: residual_norm(a, &x, b)?,
+                residual: residual_norm(a_orig, &x, b_orig)?,
             });
         }
         let t = matvec(a, &s)?;
-        let tt = dot(&t, &t)?;
-        if tt == 0.0 {
+        let tt = scaled_dot(&t, &t)?;
+        if tt.0 == 0.0 {
             return None;
         }
-        omega = fin(dot(&t, &s)? / tt)?;
+        omega = scaled_ratio(scaled_dot(&t, &s)?, tt)?;
         for i in 0..n {
             x[i] = fin(x[i] + alpha * p[i] + omega * s[i])?;
             r[i] = fin(s[i] - omega * t[i])?;
         }
-        if norm2(&r)? <= tol {
+        if residual_norm(a_orig, &x, b_orig).is_some_and(|r| r <= tol) {
             return Some(IterSolution {
                 x: x.clone(),
                 iterations: iter,
-                residual: residual_norm(a, &x, b)?,
+                residual: residual_norm(a_orig, &x, b_orig)?,
             });
         }
         rho_old = rho;

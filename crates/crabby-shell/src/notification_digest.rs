@@ -402,7 +402,18 @@ impl DigestPolicy {
         if lines.next() != Some("crabby-notification-digest\t1") {
             return DigestPolicy::surface_default();
         }
-        for line in lines.take(MAX_SCHEDULES + MAX_APP_RULES + 16) {
+        // Cap relevant lines, not total lines (proof20): a
+        // junk prefix must not crowd out the real policy.
+        // Total scan stays bounded.
+        let mut relevant = 0usize;
+        for line in lines.take(100_000) {
+            let head = line.split('\t').next().unwrap_or("");
+            if matches!(head, "policy" | "schedule" | "rule" | "schedules") {
+                relevant += 1;
+                if relevant > MAX_SCHEDULES + MAX_APP_RULES + 16 {
+                    break;
+                }
+            }
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["schedules", "0"] => {
@@ -1341,5 +1352,22 @@ mod proof14_tests {
             "mask/enabled repaired: {:?}",
             p.schedules
         );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_digest_junk_prefix_does_not_crowd_out_policy() {
+        let mut text = String::from("crabby-notification-digest\t1\n");
+        for i in 0..400 {
+            text.push_str(&format!("junk{i}\n"));
+        }
+        text.push_str("policy\t1\t1\t0\t50\t10\t30\nschedule\tcustom\t600\t127\t1\n");
+        let p = DigestPolicy::from_text(&text);
+        assert!(p.enabled, "policy crowded out by junk prefix");
+        assert_eq!(p.schedules.len(), 1);
+        assert_eq!(p.schedules[0].id, "custom");
     }
 }

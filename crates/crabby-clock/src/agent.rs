@@ -2564,6 +2564,16 @@ impl AgentApi {
                 format!("alarm {id} has an invalid time and can never ring"),
             );
         }
+        // Snoozing audited success over an alarm whose
+        // label no save accepts; clearing (0) is the
+        // remedy and stays allowed (proof 20).
+        if minutes > 0 && !label_persistable(&self.alarms[pos].label) {
+            return self.refuse(
+                now,
+                "snooze_alarm",
+                format!("alarm {id} label would not round-trip through the store"),
+            );
+        }
         if minutes > 0 && !self.alarms[pos].enabled {
             return self.refuse(
                 now,
@@ -3023,13 +3033,9 @@ impl AgentApi {
                 );
             }
             // Forged pre-existing state must not be extended
-            // into a success audit (proof round 12).
-            Some(t)
-                if t.duration_ms <= 0
-                    || t.remaining_ms(now_ms) < 0
-                    || (t.state == TimerState::Running && t.ends_at_ms().is_none())
-                    || (t.state != TimerState::Running && t.ends_at_ms().is_some()) =>
-            {
+            // into a success audit (proof round 12; forged
+            // cycles/labels too, proof 20).
+            Some(t) if !timer_persistable(t) || t.remaining_ms(now_ms) < 0 => {
                 return self.refuse(
                     now,
                     "extend_timer",
@@ -3094,13 +3100,6 @@ impl AgentApi {
             // leaves cycles_done > cycles_total, which
             // persistence refuses (proof round 3). Setting
             // cycles == done on a finished timer is fine.
-            Some(t) if t.duration_ms <= 0 => {
-                return self.refuse(
-                    now,
-                    "set_timer_cycles",
-                    format!("timer {id} has an invalid duration"),
-                );
-            }
             Some(t)
                 if cycles < t.cycles_done
                     || (t.state != TimerState::Finished && cycles == t.cycles_done) =>
@@ -3109,6 +3108,26 @@ impl AgentApi {
                     now,
                     "set_timer_cycles",
                     format!("timer {id} has already done {} cycles", t.cycles_done),
+                );
+            }
+            // Everything else about the timer must already
+            // be persistable (duration cap, label, state/end
+            // agreement): setting cycles audited success
+            // over forged state every save refuses. The
+            // cycles_total itself is what this verb remedies,
+            // so the would-be state is what gets validated
+            // (proof 20).
+            Some(t)
+                if !{
+                    let mut would_be = t.clone();
+                    would_be.cycles_total = cycles;
+                    timer_persistable(&would_be)
+                } =>
+            {
+                return self.refuse(
+                    now,
+                    "set_timer_cycles",
+                    format!("timer {id} is in an inconsistent state"),
                 );
             }
             Some(_) => {}
@@ -3188,14 +3207,23 @@ impl AgentApi {
                     .into(),
             );
         }
-        // Forged existing counters would survive an ok
-        // configure into a state persistence refuses
-        // (proof 16).
+        // Forged existing counters/totals would survive an
+        // ok configure into a state persistence refuses
+        // (proof 16; lifetime/daily caps, per-session
+        // focused caps and the day stamp, proof 20). The
+        // config fields themselves are what configure
+        // remedies, so they are not gated here.
         if self.focus.completed_in_set >= self.focus.cycles_before_long.max(1)
             || self.focus.completed_today > self.focus.completed_total
             || self.focus.focused_ms_total < 0
+            || self.focus.focused_ms_total > crate::persist::MAX_FOCUSED_MS
             || self.focus.focused_ms_today < 0
             || self.focus.focused_ms_today > self.focus.focused_ms_total
+            || self.focus.focused_ms_total as i128
+                > self.focus.completed_total as i128 * 240 * 60_000
+            || self.focus.focused_ms_today as i128
+                > self.focus.completed_today as i128 * 240 * 60_000
+            || !(-100_000..=3_000_000).contains(&self.focus.today_stamp)
         {
             return self.refuse(
                 now,
@@ -3228,6 +3256,22 @@ impl AgentApi {
         // make the audit claim a change that never happened
         // (proof round 13, paused break). Refuse until the
         // phase finishes/skips.
+        // A paused phase whose banked remaining is beyond
+        // its length (or which carries an end instant) is
+        // forged state: the model configure silently
+        // clamped the remaining away under an ok audit
+        // when the phase length itself was unchanged
+        // (proof 20).
+        if self.focus.state == TimerState::Paused
+            && (self.focus.ends_at_ms().is_some()
+                || !(0..=self.focus.phase_duration_ms()).contains(&self.focus.remaining_ms(0)))
+        {
+            return self.refuse(
+                now,
+                "configure_focus",
+                "focus phase is in an inconsistent paused state; reset it first".into(),
+            );
+        }
         let paused_phase_length_changed = self.focus.state == TimerState::Paused
             && match self.focus.phase {
                 crate::model::FocusPhase::Focus => focus_minutes != self.focus.focus_minutes,

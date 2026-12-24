@@ -1323,12 +1323,46 @@ pub fn resize_pane(root: &mut Node, target: u32, dir: FocusDir, delta: i32) -> R
         return Err(format!("no pane {target}"));
     }
     let area = root.rect();
+    let axis_size = |rect: Rect| match dir {
+        FocusDir::Left | FocusDir::Right => rect.w as i32,
+        FocusDir::Up | FocusDir::Down => rect.h as i32,
+    };
+    let before = axis_size(root.find(target).unwrap());
+    let before_leaves: Vec<(u32, Rect)> = root
+        .leaf_ids()
+        .into_iter()
+        .filter_map(|id| root.find(id).map(|r| (id, r)))
+        .collect();
     let mut next = root.clone();
     if !resize_in(&mut next, target, dir, delta) {
         return Err("no border to move in that direction".into());
     }
     relayout_inner(&mut next, area)?;
     validate_tiling(&next)?;
+    // Partial-delta honesty (proof 20): the applied delta
+    // was clamped to neighbour slack (and nested relayout
+    // could shrink the leaf's gain further) while Ok
+    // claimed the full move. Refuse atomically unless the
+    // target leaf moved by exactly `delta`, and no leaf
+    // that met the minimum fell below it.
+    let after = next.find(target).map(axis_size).unwrap_or(before);
+    if after - before != delta {
+        return Err(format!(
+            "border can move {} cells, not {delta}",
+            after - before
+        ));
+    }
+    for (id, rect) in before_leaves {
+        if rect.w >= MIN_PANE_CELLS && rect.h >= MIN_PANE_CELLS {
+            if let Some(now) = next.find(id) {
+                if now.w < MIN_PANE_CELLS || now.h < MIN_PANE_CELLS {
+                    return Err(format!(
+                        "resize would leave pane {id} below the {MIN_PANE_CELLS}-cell minimum"
+                    ));
+                }
+            }
+        }
+    }
     *root = next;
     Ok(())
 }

@@ -1065,7 +1065,10 @@ mod tests {
         let mut payload = b"Exif\0\0".to_vec();
         payload.extend_from_slice(&tiff);
         jpeg.extend(jpeg_seg7(0xE1, &payload));
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         let dir = temp_dir("altitude");
         let photo = dir.join("alt.jpg");
         std::fs::write(&photo, &jpeg).unwrap();

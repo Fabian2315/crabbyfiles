@@ -31,7 +31,7 @@
 //! alpha is treated as a fourth channel throughout.
 //!
 //! Hostile-input rules: inconsistent/mismatched canvases
-//! refused, levels clamped to [`MAX_PYRAMID_LEVELS`] and
+//! refused, levels refused past [`MAX_PYRAMID_LEVELS`] and
 //! to what the size supports, allocations bounded by
 //! [`MAX_PYRAMID_PIXELS`] (total across levels ≈ 4/3×
 //! source), no panics, deterministic.
@@ -180,10 +180,18 @@ fn expand_planes(src: &[[f32; 4]], w: usize, h: usize, tw: usize, th: usize) -> 
 }
 
 /// How many levels a `w × h` image supports (until 1×1),
-/// capped at [`MAX_PYRAMID_LEVELS`].
+/// capped at [`MAX_PYRAMID_LEVELS`]. Zero or past-canvas
+/// dims support 0 levels (proof20).
 pub fn max_levels(width: u32, height: u32) -> usize {
+    if width == 0
+        || height == 0
+        || width > crate::canvas::MAX_CANVAS_DIM
+        || height > crate::canvas::MAX_CANVAS_DIM
+    {
+        return 0;
+    }
     let mut levels = 1usize;
-    let (mut w, mut h) = (width.max(1), height.max(1));
+    let (mut w, mut h) = (width, height);
     while (w > 1 || h > 1) && levels < MAX_PYRAMID_LEVELS {
         w = w.div_ceil(2);
         h = h.div_ceil(2);
@@ -193,13 +201,12 @@ pub fn max_levels(width: u32, height: u32) -> usize {
 }
 
 /// Gaussian pyramid: `levels` canvases, level 0 = source
-/// clone, each next half size (ceil). `levels` is clamped
-/// to what the size supports.
+/// clone, each next half size (ceil). `levels` past what
+/// the size supports is refused, not clamped (proof20).
 pub fn gaussian_pyramid(canvas: &Canvas, levels: usize) -> Option<Vec<Canvas>> {
-    if !usable(canvas) {
+    if !usable(canvas) || levels == 0 || levels > max_levels(canvas.width, canvas.height) {
         return None;
     }
-    let levels = levels.clamp(1, max_levels(canvas.width, canvas.height));
     let mut out = vec![canvas.clone()];
     let (mut planes, mut w, mut h) = (
         to_planes(canvas),
@@ -218,7 +225,10 @@ pub fn gaussian_pyramid(canvas: &Canvas, levels: usize) -> Option<Vec<Canvas>> {
 
 /// Mipmap chain: Gaussian pyramid all the way to 1×1.
 pub fn mip_chain(canvas: &Canvas) -> Option<Vec<Canvas>> {
-    gaussian_pyramid(canvas, MAX_PYRAMID_LEVELS)
+    if !usable(canvas) {
+        return None;
+    }
+    gaussian_pyramid(canvas, max_levels(canvas.width, canvas.height))
 }
 
 /// Bilinear sample of one canvas at normalised `(u, v)`
@@ -244,17 +254,22 @@ fn sample_bilinear(canvas: &Canvas, u: f32, v: f32) -> [f32; 4] {
 /// Trilinear mip sample: bilinear within the two nearest
 /// levels, lerped by the fractional part of `level`
 /// (0 = full res). Returns float [A,R,G,B] 0..255.
+/// Out-of-range `(u, v, level)` and chains whose levels
+/// do not halve are refused (proof20).
 pub fn sample_mip(chain: &[Canvas], u: f32, v: f32, level: f32) -> Option<[f32; 4]> {
-    if chain.is_empty() || chain.iter().any(|c| !usable(c)) {
+    if chain.is_empty()
+        || chain.len() > MAX_PYRAMID_LEVELS
+        || chain.iter().any(|c| !usable(c))
+        || chain.windows(2).any(|pair| {
+            pair[1].width != pair[0].width.div_ceil(2)
+                || pair[1].height != pair[0].height.div_ceil(2)
+        })
+        || !(0.0..=1.0).contains(&u)
+        || !(0.0..=1.0).contains(&v)
+        || !(0.0..=(chain.len() - 1) as f32).contains(&level)
+    {
         return None;
     }
-    let u = if u.is_finite() { u } else { 0.0 };
-    let v = if v.is_finite() { v } else { 0.0 };
-    let level = if level.is_finite() {
-        level.clamp(0.0, (chain.len() - 1) as f32)
-    } else {
-        0.0
-    };
     let lo = level.floor() as usize;
     let hi = (lo + 1).min(chain.len() - 1);
     let frac = level - lo as f32;
@@ -278,15 +293,18 @@ pub struct LapLevel {
 
 /// Laplacian pyramid: band-pass levels plus the final
 /// low-pass residual (last entry). `levels` counts bands +
-/// residual, clamped like [`gaussian_pyramid`].
+/// residual, refused past support like [`gaussian_pyramid`].
 pub fn laplacian_pyramid(canvas: &Canvas, levels: usize) -> Option<Vec<LapLevel>> {
     // Float planes at every level: cap well below the
     // Gaussian cap so blend (two Laplacians + mask) stays
     // bounded in memory.
-    if !usable(canvas) || canvas.pixels.len() > 8_388_608 {
+    if !usable(canvas)
+        || canvas.pixels.len() > 8_388_608
+        || levels == 0
+        || levels > max_levels(canvas.width, canvas.height)
+    {
         return None;
     }
-    let levels = levels.clamp(1, max_levels(canvas.width, canvas.height));
     // Gaussian levels in float planes.
     let mut gauss: Vec<(Vec<[f32; 4]>, usize, usize)> = vec![(
         to_planes(canvas),
@@ -392,7 +410,9 @@ pub fn pyramid_blend(a: &Canvas, b: &Canvas, mask: &Canvas, levels: usize) -> Op
     {
         return None;
     }
-    let levels = levels.clamp(1, max_levels(a.width, a.height));
+    if levels == 0 || levels > max_levels(a.width, a.height) {
+        return None;
+    }
     let lap_a = laplacian_pyramid(a, levels)?;
     let lap_b = laplacian_pyramid(b, levels)?;
     // Gaussian pyramid of the mask (mix fraction per level).
@@ -450,16 +470,12 @@ pub fn pyramid_blend(a: &Canvas, b: &Canvas, mask: &Canvas, levels: usize) -> Op
 /// Detail/clarity boost: multiply Laplacian bands by
 /// `1 + gain × falloff^level` (finest band most), then
 /// reconstruct. `gain` 0 = identity, 1 ≈ double fine
-/// detail; negative softens. Clamped to −0.9..=4.
+/// detail; negative softens. Outside `-0.9..=4` refused
+/// (proof20).
 pub fn detail_boost(canvas: &Canvas, levels: usize, gain: f32) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas) || !(-0.9..=4.0).contains(&gain) {
         return None;
     }
-    let gain = if gain.is_finite() {
-        gain.clamp(-0.9, 4.0)
-    } else {
-        0.0
-    };
     let mut lap = laplacian_pyramid(canvas, levels)?;
     let bands = lap.len().saturating_sub(1);
     for (i, level) in lap.iter_mut().take(bands).enumerate() {
@@ -514,10 +530,12 @@ mod tests {
         let centre = sample_mip(&chain, 0.5, 0.5, 0.0).unwrap();
         assert!(centre.iter().all(|v| (0.0..=255.0).contains(v)));
         // Deep level ≈ image average: between the two colours.
-        let avg = sample_mip(&chain, 0.5, 0.5, 99.0).unwrap();
+        let deep = (chain.len() - 1) as f32;
+        let avg = sample_mip(&chain, 0.5, 0.5, deep).unwrap();
         assert!(avg[1] > 0x20 as f32 && avg[1] < 0xc0 as f32, "avg {avg:?}");
         assert!(sample_mip(&[], 0.0, 0.0, 0.0).is_none());
-        assert!(sample_mip(&chain, f32::NAN, f32::INFINITY, f32::NAN).is_some());
+        assert!(sample_mip(&chain, 0.5, 0.5, 99.0).is_none());
+        assert!(sample_mip(&chain, f32::NAN, f32::INFINITY, f32::NAN).is_none());
     }
 
     #[test]
@@ -612,7 +630,11 @@ mod tests {
             planes: vec![[f32::NAN; 4]; 4],
         }];
         assert!(reconstruct_laplacian(&nan).is_none());
-        // Levels clamp to size.
-        assert_eq!(gaussian_pyramid(&a, 99).unwrap().len(), max_levels(8, 8));
+        // Levels past size are refused (proof20).
+        assert!(gaussian_pyramid(&a, 99).is_none());
+        assert_eq!(
+            gaussian_pyramid(&a, max_levels(8, 8)).unwrap().len(),
+            max_levels(8, 8)
+        );
     }
 }

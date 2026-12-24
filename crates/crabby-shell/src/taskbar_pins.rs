@@ -276,9 +276,26 @@ impl PinStore {
 fn read_bounded_text(path: &Path) -> String {
     use std::io::Read;
     const MAX_PERSISTED_BYTES: u64 = 1024 * 1024;
-    let Ok(mut f) = std::fs::File::open(path) else {
+    // O_NONBLOCK + regular-file check (proof20): a FIFO
+    // planted at the store path must refuse promptly, never
+    // hang shell startup on open (mirrors config_watch).
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004;
+        options.custom_flags(flags);
+    }
+    let Ok(mut f) = options.open(path) else {
         return String::new();
     };
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
     let mut buf = Vec::new();
     if f.by_ref()
         .take(MAX_PERSISTED_BYTES + 1)
@@ -1060,5 +1077,32 @@ mod proof7_tests {
             .prune(&[" dup.app ", "extra.app", "real.app"])
             .is_empty());
         assert_eq!(pruned.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_pin_load_fifo_refuses_promptly() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof20-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("taskbar-pins.txt");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc_mkfifo(c.as_ptr()) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(PinStore::load_from(&fifo).is_empty());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, Ok(true), "FIFO pin store hung or loaded junk");
+    }
+    unsafe fn libc_mkfifo(path: *const std::os::raw::c_char) -> i32 {
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32;
+        }
+        unsafe { mkfifo(path, 0o644) }
     }
 }

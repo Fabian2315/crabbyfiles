@@ -1571,24 +1571,29 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
     let mut seen: Vec<String> = Vec::new();
     let mut kept = Vec::new();
     let mut kept_original_names: Vec<String> = Vec::new();
-    // Bound total work: a forged report with a million
-    // invalid profiles must not produce a million skipped
-    // notes. Past a generous multiple of the profile cap,
-    // the rest are refused with one note.
-    if report.profiles.len() > MAX_PROFILES * 4 {
-        report.profiles.truncate(MAX_PROFILES * 4);
-        report
-            .skipped
-            .push("profile list far over the import cap; excess profiles not examined".to_string());
-    }
+    // Examine every profile until the kept cap fills
+    // (proof 20): truncating the examined prefix starved
+    // valid profiles behind invalid ones. Per-entry work
+    // is bounded by the caps below, and skipped notes are
+    // capped as they are generated, so a forged report
+    // with a million invalid profiles produces neither a
+    // million notes nor unbounded per-entry scans.
+    let mut suppressed_notes = 0usize;
     for mut p in report.profiles {
         if kept.len() >= MAX_PROFILES {
-            report.skipped.push(format!(
-                "profile limit reached ({MAX_PROFILES}); remaining profiles not imported"
-            ));
+            if report.skipped.len() < MAX_SKIPPED_NOTES {
+                report.skipped.push(format!(
+                    "profile limit reached ({MAX_PROFILES}); remaining profiles not imported"
+                ));
+            }
             break;
         }
-        p.name = p.name.trim().to_string();
+        if p.name.len() <= MAX_FIELD_BYTES {
+            let trimmed = p.name.trim();
+            if trimmed.len() != p.name.len() {
+                p.name = trimmed.to_string();
+            }
+        }
         // Empty/whitespace arguments are meaningful argv
         // (`bash -c ""`); dropping them rewrites the
         // command. Only an empty program token refuses
@@ -1601,7 +1606,8 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         // Caps before content scans: a forged mega-field
         // was fully walked for controls before its length
         // was checked (proof16 supplement).
-        let over_cap = p.name.chars().take(MAX_NAME_CHARS + 1).count() > MAX_NAME_CHARS
+        let over_cap = p.name.len() > MAX_FIELD_BYTES
+            || p.name.chars().take(MAX_NAME_CHARS + 1).count() > MAX_NAME_CHARS
             || p.command.len() > MAX_COMMAND_TOKENS
             || p.command.iter().any(|t| t.len() > MAX_FIELD_BYTES)
             || p.cwd.as_deref().is_some_and(|c| c.len() > MAX_FIELD_BYTES);
@@ -1623,6 +1629,10 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
             || has_control
             || over_cap
         {
+            if report.skipped.len() >= MAX_SKIPPED_NOTES {
+                suppressed_notes += 1;
+                continue;
+            }
             report.skipped.push(format!(
                 "{}: invalid profile (empty name/command, control characters, or over size caps)",
                 // The skipped note is printed to a terminal;
@@ -1654,15 +1664,32 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
                 n += 1;
             };
             p.name = renamed;
-            report
-                .skipped
-                .push(format!("{base}: duplicate name renamed to {}", p.name));
+            if report.skipped.len() < MAX_SKIPPED_NOTES {
+                report
+                    .skipped
+                    .push(format!("{base}: duplicate name renamed to {}", p.name));
+            } else {
+                suppressed_notes += 1;
+            }
+        }
+        // Source provenance is validated (proof 20): the pub
+        // field was trusted verbatim, escape text and all.
+        if !matches!(
+            p.source,
+            "windows-terminal" | "vscode" | "alacritty" | "kitty"
+        ) {
+            p.source = "unknown";
         }
         seen.push(p.name.clone());
         kept_original_names.push(base_name);
         kept.push(p);
     }
     report.profiles = kept;
+    if suppressed_notes > 0 {
+        if let Some(last) = report.skipped.last_mut() {
+            *last = "further skipped notes omitted".to_string();
+        }
+    }
     // Notes generated above are bounded the same way.
     if report.skipped.len() > MAX_SKIPPED_NOTES {
         report.skipped.truncate(MAX_SKIPPED_NOTES);

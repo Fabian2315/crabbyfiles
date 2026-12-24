@@ -134,6 +134,10 @@ pub struct SafetyAudit {
     pub input_events: usize,
     pub input_bytes: usize,
     pub osc52_payloads: usize,
+    /// Output events whose OSC 52 audit scan was skipped
+    /// past the aggregate audit-scan budget (proof 20):
+    /// osc52_payloads is a lower bound when this is nonzero.
+    pub osc52_unaudited_events: usize,
     pub bad_resizes: usize,
     pub out_of_order: usize,
     pub over_duration: usize,
@@ -268,6 +272,10 @@ impl PlaybackPlan {
         let mut kept: Vec<CastEvent> = Vec::with_capacity(events.len().min(MAX_EVENTS));
         let mut last_time = 0u64;
         let mut retained_bytes = 0usize;
+        // Aggregate audit-scan budget (proof 20): per-event
+        // caps alone let dropped payload be VT-scanned
+        // without bound (200k events x 1 MiB).
+        let mut audit_scan_bytes = 0usize;
         for event in events.iter().take(MAX_EVENTS) {
             if event.time_ms < last_time {
                 audit.out_of_order += 1;
@@ -284,13 +292,19 @@ impl PlaybackPlan {
                 }
                 EventKind::Output => {
                     let scan_len = event.data.len().min(MAX_EVENT_DATA_BYTES);
-                    let mut end = scan_len;
-                    while end > 0 && !event.data.is_char_boundary(end) {
-                        end -= 1;
+                    if audit_scan_bytes.saturating_add(scan_len) > MAX_TOTAL_EVENT_BYTES {
+                        audit.osc52_unaudited_events += 1;
+                        truncated = true;
+                    } else {
+                        audit_scan_bytes += scan_len;
+                        let mut end = scan_len;
+                        while end > 0 && !event.data.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        audit.osc52_payloads = audit
+                            .osc52_payloads
+                            .saturating_add(count_osc52(&event.data[..end]));
                     }
-                    audit.osc52_payloads = audit
-                        .osc52_payloads
-                        .saturating_add(count_osc52(&event.data[..end]));
                 }
                 EventKind::Resize => {
                     if parse_resize(&event.data).is_none() {
@@ -322,6 +336,7 @@ impl PlaybackPlan {
         }
         if events.len() > MAX_EVENTS {
             audit.dropped_events += events.len() - MAX_EVENTS;
+            audit.osc52_unaudited_events += events.len() - MAX_EVENTS;
         }
         // Stable sort by time: players require monotonic time;
         // out-of-order input is counted above, not trusted.

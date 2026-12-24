@@ -444,8 +444,14 @@ pub fn validate_json_value(value: &JsonValue) -> Result<usize, JsonError> {
         }
         match v {
             JsonValue::Number(raw) => {
+                // Lexeme cap (proof20: strings/keys were
+                // capped, a 100 MB number validated Ok and
+                // an invalid one echoed whole into errors).
+                if raw.len() > MAX_LEAP17_BYTES {
+                    return Err(JsonError::plain("JSON number exceeds cap"));
+                }
                 if !valid_json_number(raw) {
-                    return Err(JsonError::plain(format!("invalid JSON number {raw:?}")));
+                    return Err(JsonError::plain("invalid JSON number"));
                 }
             }
             JsonValue::String(s) => {
@@ -476,7 +482,7 @@ pub fn validate_json_value(value: &JsonValue) -> Result<usize, JsonError> {
                     std::collections::HashSet::with_capacity(members.len());
                 for (k, _) in members {
                     if !seen.insert(k.as_str()) {
-                        return Err(JsonError::plain(format!("duplicate object key {k:?}")));
+                        return Err(JsonError::plain("duplicate object key"));
                     }
                 }
                 for (k, member) in members {
@@ -2527,7 +2533,7 @@ pub fn glob_filter(
     options: GlobOptions,
 ) -> Result<GlobFilter, GlobError> {
     let tokens = parse_glob(pattern, 0)?;
-    let truncated = paths.len() > MAX_GLOB_FILTER_PATHS;
+    let mut truncated = paths.len() > MAX_GLOB_FILTER_PATHS;
     let mut matched = Vec::new();
     let mut examined = 0;
     // One shared budget across the filter (proof18).
@@ -2535,6 +2541,8 @@ pub fn glob_filter(
     for path in paths.iter().take(MAX_GLOB_FILTER_PATHS) {
         examined += 1;
         if path.len() > MAX_GLOB_PATH_BYTES {
+            // Skipped, not examined-and-absent (proof20).
+            truncated = true;
             continue;
         }
         let mut matcher = GlobMatcher {
@@ -2663,6 +2671,9 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
         let mut out = Vec::new();
         let mut value = lo as i128;
         let (lo128, hi128) = (lo as i128, hi as i128);
+        // Step >= 2^127 overflowed the i128 cast (proof20);
+        // a step past the span yields just the first member.
+        let step = step.min((hi128 - lo128).unsigned_abs() + 1) as i128;
         loop {
             out.push(match pad {
                 Some(width) if value >= 0 => format!("{value:0width$}"),
@@ -2673,9 +2684,9 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
                 break;
             }
             let next = if lo128 <= hi128 {
-                value + step as i128
+                value + step
             } else {
-                value - step as i128
+                value - step
             };
             if (lo128 <= hi128 && next <= hi128) || (lo128 > hi128 && next >= hi128) {
                 value = next;
@@ -2705,6 +2716,7 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
             }
             let mut out = Vec::new();
             let mut value = lo;
+            let step = step.min((hi - lo).unsigned_abs() + 1) as i128;
             loop {
                 if let Some(c) = u32::try_from(value).ok().and_then(char::from_u32) {
                     out.push(c.to_string());
@@ -2712,11 +2724,7 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
                 if value == hi {
                     break;
                 }
-                value += if lo <= hi {
-                    step as i128
-                } else {
-                    -(step as i128)
-                };
+                value += if lo <= hi { step } else { -step };
                 if (lo <= hi && value > hi) || (lo > hi && value < hi) {
                     break;
                 }
@@ -3173,41 +3181,78 @@ pub fn serialize_uri(uri: &Uri) -> Result<String, UriError> {
 
 /// RFC 3986 §5.2.4 dot-segment removal.
 pub fn remove_dot_segments(path: &str) -> String {
-    let mut input = path.chars().take(MAX_URI_BYTES).collect::<String>();
-    let mut output = String::new();
-    // Bounded loop: each pass consumes input or pops output.
-    let mut guard = input.len().saturating_add(2);
+    // Index scan over the whole input (proof20: input was
+    // silently cut to 8,192 chars and each pass rebuilt
+    // the remaining string, O(n^2) copying).
+    let mut input = path;
+    let mut output = String::with_capacity(path.len());
+    // A slash owed by a /./ or /../ replacement, emitted
+    // before the next segment (or at end).
+    let mut pending_slash = false;
     while !input.is_empty() {
-        guard = guard.saturating_sub(1);
-        if guard == 0 {
-            break;
+        if pending_slash {
+            // Virtual '/' prefix: `../` here is `/../`, etc.
+            if let Some(rest) = input.strip_prefix("../") {
+                pop_last_segment(&mut output);
+                input = rest;
+                continue;
+            }
+            if let Some(rest) = input.strip_prefix("./") {
+                input = rest;
+                continue;
+            }
+            if input == ".." {
+                pop_last_segment(&mut output);
+                break;
+            }
+            if input == "." {
+                break;
+            }
+            if input.starts_with('/') {
+                output.push('/');
+                pending_slash = false;
+                continue;
+            }
+            // Plain segment: emit owed slash + segment.
+            let end = input.find('/').unwrap_or(input.len());
+            output.push('/');
+            pending_slash = false;
+            output.push_str(&input[..end]);
+            input = &input[end..];
+            continue;
         }
         if let Some(rest) = input.strip_prefix("../") {
-            input = rest.to_string();
+            input = rest;
         } else if let Some(rest) = input.strip_prefix("./") {
-            input = rest.to_string();
-        } else if input.starts_with("/./") {
-            input = format!("/{}", &input[3..]);
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("/./") {
+            pending_slash = true;
+            input = rest;
         } else if input == "/." {
-            input = "/".to_string();
-        } else if input.starts_with("/../") {
-            input = format!("/{}", &input[4..]);
+            pending_slash = true;
+            break;
+        } else if let Some(rest) = input.strip_prefix("/../") {
             pop_last_segment(&mut output);
+            pending_slash = true;
+            input = rest;
         } else if input == "/.." {
-            input = "/".to_string();
             pop_last_segment(&mut output);
+            pending_slash = true;
+            break;
         } else if input == "." || input == ".." {
-            input.clear();
+            break;
         } else {
-            // Move the first segment (with any leading '/').
             let start = usize::from(input.starts_with('/'));
             let end = input[start..]
                 .find('/')
                 .map(|i| start + i)
                 .unwrap_or(input.len());
             output.push_str(&input[..end]);
-            input = input[end..].to_string();
+            input = &input[end..];
         }
+    }
+    if pending_slash {
+        output.push('/');
     }
     output
 }
@@ -4010,6 +4055,11 @@ pub fn expand_env_value(doc: &EnvDocument, value: &str) -> Result<String, IniErr
                 return Err(ierr("expanded env value exceeds cap"));
             }
         }
+        // Literal-only values never hit the in-loop check
+        // (proof20: 500 KB literal returned Ok).
+        if out.len() > MAX_INTERPOLATE_OUTPUT {
+            return Err(ierr("expanded env value exceeds cap"));
+        }
         Ok(out)
     }
     let mut work: u64 = 0;
@@ -4024,6 +4074,10 @@ pub fn expand_env_value(doc: &EnvDocument, value: &str) -> Result<String, IniErr
 pub const MAX_ID_SCAN_RESULTS: usize = 1_000;
 
 fn digits_only(s: &str) -> Option<Vec<u32>> {
+    // Scan cap (proof20): separator floods scanned whole.
+    if s.len() > 4_096 {
+        return None;
+    }
     let mut out = Vec::new();
     for c in s.chars() {
         match c {
@@ -4062,8 +4116,18 @@ pub fn luhn_valid(s: &str) -> bool {
 
 /// ISBN-10 validity (check digit may be `X`).
 pub fn isbn10_valid(s: &str) -> bool {
-    let cleaned: String = s.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
-    let chars: Vec<char> = cleaned.chars().collect();
+    // Bail during the scan (proof20: whole input was
+    // collected before the length check).
+    let mut chars: Vec<char> = Vec::new();
+    for c in s.chars() {
+        if matches!(c, '-' | ' ') {
+            continue;
+        }
+        chars.push(c);
+        if chars.len() > 10 {
+            return false;
+        }
+    }
     if chars.len() != 10 {
         return false;
     }
@@ -4139,8 +4203,18 @@ pub fn isbn10_to_13(s: &str) -> Option<String> {
 
 /// ISSN validity (8 chars, check may be `X`).
 pub fn issn_valid(s: &str) -> bool {
-    let cleaned: String = s.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
-    let chars: Vec<char> = cleaned.chars().collect();
+    // Bail during the scan (proof20: whole input was
+    // collected before the length check).
+    let mut chars: Vec<char> = Vec::new();
+    for c in s.chars() {
+        if matches!(c, '-' | ' ') {
+            continue;
+        }
+        chars.push(c);
+        if chars.len() > 8 {
+            return false;
+        }
+    }
     if chars.len() != 8 {
         return false;
     }
@@ -4187,12 +4261,16 @@ fn iban_country_len(country: &str) -> Option<usize> {
 /// IBAN validity: structure, country length, mod-97 == 1.
 /// The remainder is folded digit-by-digit (checked, no bignum).
 pub fn iban_valid(s: &str) -> bool {
-    let cleaned: String = s
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let chars: Vec<char> = cleaned.chars().collect();
+    let mut chars: Vec<char> = Vec::new();
+    for c in s.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        chars.push(c.to_ascii_uppercase());
+        if chars.len() > 34 {
+            return false;
+        }
+    }
     if !(15..=34).contains(&chars.len()) {
         return false;
     }

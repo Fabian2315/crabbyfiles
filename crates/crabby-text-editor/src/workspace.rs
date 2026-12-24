@@ -245,6 +245,40 @@ fn changed_on_disk(tab: &DesiredTab, fact: &DiskFact) -> bool {
 /// allocation is decided by priority first (pinned, then
 /// dirty-recovery/conflict, then most-recently-active), then
 /// actions are emitted in tab order.
+/// Warnings embed caller paths (proof20: raw newlines /
+/// escapes forged log lines, and count/size were
+/// uncapped). Sanitise display-hostile chars, truncate,
+/// and cap the list with a summary entry.
+fn push_warning(warnings: &mut Vec<String>, message: String) {
+    const MAX_WARNINGS: usize = 64;
+    if warnings.len() >= MAX_WARNINGS {
+        return;
+    }
+    if warnings.len() == MAX_WARNINGS - 1 {
+        warnings.push("further restore warnings suppressed".to_string());
+        return;
+    }
+    let mut clean: String = message
+        .chars()
+        .map(|c| {
+            if crate::unicode_audit::is_display_hostile(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if clean.len() > 512 {
+        let mut end = 512;
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean.truncate(end);
+        clean.push('\u{2026}');
+    }
+    warnings.push(clean);
+}
+
 pub fn plan_restore(
     desired: &[DesiredTab],
     facts: &[DiskFact],
@@ -265,7 +299,10 @@ pub fn plan_restore(
         // from open to skipped (and disagree with
         // estimate_restore_cost, which already kept the first).
         if fact_map.contains_key(&key) {
-            warnings.push(format!("duplicate disk fact for {key}; first wins"));
+            push_warning(
+                &mut warnings,
+                format!("duplicate disk fact for {key}; first wins"),
+            );
         } else {
             fact_map.insert(key, fact);
         }
@@ -274,10 +311,10 @@ pub fn plan_restore(
     if opts.now > 0 && opts.stale_after_secs > 0 {
         if let Some(newest) = desired.iter().map(|t| t.last_active).max() {
             if newest > 0 && opts.now.saturating_sub(newest) > opts.stale_after_secs {
-                warnings.push(format!(
-                    "session is stale: last active {}s ago",
-                    opts.now - newest
-                ));
+                push_warning(
+                    &mut warnings,
+                    format!("session is stale: last active {}s ago", opts.now - newest),
+                );
             }
         }
     }
@@ -298,7 +335,7 @@ pub fn plan_restore(
     let mut seen_paths: HashMap<String, usize> = HashMap::new();
     for (i, tab) in desired.iter().enumerate() {
         if tab.path.len() > MAX_PATH_BYTES {
-            warnings.push(format!("tab {i}: path over cap, skipped"));
+            push_warning(&mut warnings, format!("tab {i}: path over cap, skipped"));
             // Preserve recovery text exactly as on the other
             // missing/unreadable paths: SkipMissing here
             // silently discarded unsaved text.
@@ -331,9 +368,12 @@ pub fn plan_restore(
                 // recovery must not ride it past the budget.
                 classes.push(Class::DropRecovery(tab.recovery_bytes.unwrap_or(0)));
             } else if tab.recovery_bytes.is_some_and(|n| n > 0) {
-                warnings.push(format!(
+                push_warning(
+                    &mut warnings,
+                    format!(
                     "tab {i}: duplicate of tab {kept} but holds recovery text; kept as conflict"
-                ));
+                ),
+                );
                 classes.push(Class::Conflict);
             } else {
                 classes.push(Class::Dedupe(kept));
@@ -344,10 +384,13 @@ pub fn plan_restore(
         let fact = fact_map.get(&key).copied();
         let class = match fact {
             None => {
-                warnings.push(format!(
-                    "tab {i}: no disk fact for {}; treating as missing",
-                    tab.path
-                ));
+                push_warning(
+                    &mut warnings,
+                    format!(
+                        "tab {i}: no disk fact for {}; treating as missing",
+                        tab.path
+                    ),
+                );
                 // Unsaved recovery text is preserved exactly as
                 // on the missing-file path; skipping/opening
                 // here silently dropped it.
@@ -372,7 +415,10 @@ pub fn plan_restore(
                     if n > opts.max_recovery_bytes {
                         Class::DropRecovery(n)
                     } else {
-                        warnings.push(format!("tab {i}: file missing but recovery text exists"));
+                        push_warning(
+                            &mut warnings,
+                            format!("tab {i}: file missing but recovery text exists"),
+                        );
                         Class::Recover(n)
                     }
                 } else if opts.skip_missing {
@@ -389,9 +435,10 @@ pub fn plan_restore(
                     if n > opts.max_recovery_bytes {
                         Class::DropRecovery(n)
                     } else {
-                        warnings.push(format!(
-                            "tab {i}: target unreadable but recovery text exists"
-                        ));
+                        push_warning(
+                            &mut warnings,
+                            format!("tab {i}: target unreadable but recovery text exists"),
+                        );
                         Class::Recover(n)
                     }
                 } else {

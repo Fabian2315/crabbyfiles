@@ -690,10 +690,9 @@ mod tests {
             superpixel_mean_canvas(&map).is_none(),
             "forged label rendered"
         );
-        assert_eq!(
-            merge_similar(&map, 442.0).labels,
-            vec![0, 99],
-            "forged label clamped"
+        assert!(
+            merge_similar(&map, 442.0).labels.is_empty(),
+            "forged label merged"
         );
         // A forged count saturates merged colours.
         let map = SuperpixelMap {
@@ -704,7 +703,7 @@ mod tests {
         };
         assert_eq!(
             merge_similar(&map, 442.0).region_count(),
-            2,
+            0,
             "forged count merged"
         );
         // Alpha-0 centre colour canonicalises in the mosaic.

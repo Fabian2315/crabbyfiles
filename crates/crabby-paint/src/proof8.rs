@@ -212,7 +212,7 @@ mod tests {
             ],
         };
         let u = plan.utilization();
-        assert!((0.0..=1.0).contains(&u), "utilization {u}");
+        assert!(u.is_nan(), "utilization {u}");
         // Duplicate source names (after sanitising) are
         // ambiguous: render must refuse, not pick the first.
         let plan = AtlasPlan {

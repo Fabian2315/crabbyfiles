@@ -237,6 +237,12 @@ impl LinkPlan {
     /// claim Open alongside a refusing risk or a dangerous
     /// scheme (proof 17).
     pub fn effective_verdict(&self) -> Verdict {
+        // Examined bound, fail-closed (proof 20): a forged
+        // risks vec past any real plan's size is not
+        // scanned into an Open.
+        if self.risks.len() > 4096 {
+            return Verdict::Refuse;
+        }
         let risks = self.deduped_risks();
         // No parsed URI, or parsed fields no parser would
         // emit (empty https host, port 0, a display host
@@ -288,6 +294,10 @@ impl LinkPlan {
         // Scan the whole forged vec (16 variants exist, so
         // the contains check is tiny): taking the first
         // 1024 let a refusing risk hide behind duplicates.
+        // Risks derivable from the parsed URI are merged in
+        // (proof 20): a forged plan claiming risks=[] with
+        // credentials / http / a non-default port / an
+        // executable file path must not read as Open.
         let mut out: Vec<Risk> = Vec::new();
         for risk in &self.risks {
             if !out.contains(risk) {
@@ -297,6 +307,14 @@ impl LinkPlan {
                 }
             }
         }
+        if let Some(parsed) = &self.parsed {
+            for risk in derived_risks(parsed) {
+                if !out.contains(&risk) {
+                    out.push(risk);
+                }
+            }
+        }
+        out.sort();
         out
     }
 
@@ -307,6 +325,65 @@ impl LinkPlan {
         }
         self.deduped_risks().iter().map(|r| r.describe()).collect()
     }
+}
+
+/// Risks recomputable from parsed components alone, for
+/// forged-plan revalidation (proof 20).
+fn derived_risks(parsed: &ParsedUri) -> Vec<Risk> {
+    let mut risks = Vec::new();
+    let scheme = parsed.scheme.as_str();
+    if scheme == "http" {
+        risks.push(Risk::CleartextHttp);
+    }
+    if parsed.has_credentials {
+        risks.push(Risk::EmbeddedCredentials);
+    }
+    let host = parsed.host.as_str();
+    if !host.is_empty() {
+        if is_ip_literal(host) {
+            risks.push(Risk::IpLiteralHost);
+        } else {
+            if host.split('.').any(|l| l.starts_with("xn--")) {
+                risks.push(Risk::PunycodeHost);
+            }
+            if host.chars().any(|c| !c.is_ascii()) {
+                risks.push(Risk::RawUnicodeHost);
+                if mixed_script(host) {
+                    risks.push(Risk::MixedScriptHost);
+                }
+            }
+            if !host.contains('.') && host != "localhost" {
+                risks.push(Risk::DotlessHost);
+            }
+        }
+    }
+    if let (Some(port), Some(default)) = (parsed.port, default_port(scheme)) {
+        if port != default {
+            risks.push(Risk::NonDefaultPort);
+        }
+    }
+    if scheme == "mailto" && parsed.has_query {
+        risks.push(Risk::MailtoWithHeaders);
+    }
+    if scheme == "file" {
+        let normalised = percent_decode_once(&parsed.path.to_ascii_lowercase()).replace("\\", "/");
+        let last_segment = normalised.rsplit('/').next().unwrap_or("");
+        let last_segment = last_segment.trim_end_matches(['.', ' ', '\t']);
+        let stem = last_segment.split(':').next().unwrap_or(last_segment);
+        let ext = stem.rsplit('.').next().unwrap_or("");
+        let unc_path = normalised.strip_prefix("//").is_some_and(|rest| {
+            let net_host = rest.split('/').next().unwrap_or("");
+            !net_host.is_empty() && net_host != "localhost"
+        });
+        if EXECUTABLE_EXTS.contains(&ext)
+            || (!host.is_empty() && host != "localhost")
+            || unc_path
+            || normalised.contains('\0')
+        {
+            risks.push(Risk::FileExecutableOrNetwork);
+        }
+    }
+    risks
 }
 
 fn has_smuggled(uri: &str) -> bool {
@@ -347,7 +424,9 @@ fn split_scheme(uri: &str) -> Option<(String, &str)> {
 /// Parse a URI into components. None = malformed for our
 /// purposes (the planner turns that into a refusal).
 pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
-    if uri.chars().count() > MAX_URI_CHARS {
+    // Examined bound (proof 20): counting every char of a
+    // hostile mega-URI before refusing was unbounded work.
+    if uri.chars().take(MAX_URI_CHARS + 1).count() > MAX_URI_CHARS {
         return None;
     }
     let (scheme, rest) = split_scheme(uri)?;
@@ -399,10 +478,25 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
         match scheme.as_str() {
             "http" | "https" => return None,
             "mailto" => {
+                // A real address shape (proof 20): a@b and
+                // a@b..co planned Open before.
                 let address = before_query;
-                let ok = address
-                    .split_once('@')
-                    .is_some_and(|(user, domain)| !user.is_empty() && !domain.is_empty());
+                let ok = address.split_once('@').is_some_and(|(user, domain)| {
+                    !user.is_empty()
+                        && !user.starts_with('.')
+                        && !user.ends_with('.')
+                        && !user.contains("..")
+                        && domain.split('.').count() >= 2
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+                        })
+                        && domain.rsplit('.').next().is_some_and(|tld| {
+                            tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic())
+                        })
+                });
                 if !ok {
                     return None;
                 }
@@ -721,6 +815,15 @@ const EXECUTABLE_EXTS: &[&str] = &[
     "htm",
     "xhtml",
     "svg",
+    // Executable bundles/scripts other openers run
+    // (proof 20).
+    "appimage",
+    "command",
+    "workflow",
+    "scpt",
+    "run",
+    "bin",
+    "elf",
 ];
 
 /// Bounded percent-decoding: `%XX` hex pairs decode,
@@ -774,7 +877,10 @@ fn token_like(query_or_frag: &str) -> bool {
 /// a URL or bare host (`https://x.dev/...`, `www.x.dev`,
 /// `x.dev/path`). None when the text is prose.
 pub fn visible_text_host(text: &str) -> Option<String> {
-    let t: String = text.trim().chars().take(MAX_VISIBLE_CHARS).collect();
+    // Bound before trimming: a whitespace flood was scanned
+    // whole by trim() first (proof 20).
+    let bounded: String = text.chars().take(MAX_VISIBLE_CHARS + 64).collect();
+    let t: String = bounded.trim().chars().take(MAX_VISIBLE_CHARS).collect();
     if t.is_empty() || t.contains(char::is_whitespace) || has_smuggled(&t) {
         return None;
     }
@@ -820,7 +926,7 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
             risks.push(r);
         }
     };
-    if uri.chars().count() > MAX_URI_CHARS {
+    if uri.chars().take(MAX_URI_CHARS + 1).count() > MAX_URI_CHARS {
         push(Risk::Malformed, &mut risks);
         return LinkPlan {
             verdict: Verdict::Refuse,
@@ -922,6 +1028,29 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
     }
     // Visible-text mismatch: the OSC 8 lie.
     if !visible.trim().is_empty() {
+        // Userinfo in the visible URL (bank.example@evil)
+        // reduces to the real host and hid the lie, and
+        // smuggled characters in a host-shaped label made
+        // extraction return None (proof 20). Both are
+        // mismatch signals in themselves.
+        let bounded_visible: String = visible.chars().take(MAX_VISIBLE_CHARS + 64).collect();
+        let visible_trimmed = bounded_visible.trim();
+        let visible_authority = visible_trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""));
+        if visible_authority.is_some_and(|a| a.contains('@')) {
+            push(Risk::VisibleTextHostMismatch, &mut risks);
+        } else if has_smuggled(visible_trimmed) {
+            let stripped: String = visible_trimmed
+                .chars()
+                .filter(|c| {
+                    !c.is_control() && !c.is_whitespace() && !crate::proof2::is_hidden_format(*c)
+                })
+                .collect();
+            if visible_text_host(&stripped).is_some() {
+                push(Risk::VisibleTextHostMismatch, &mut risks);
+            }
+        }
         if let Some(vhost) = visible_text_host(visible) {
             if !host.is_empty() && vhost != host {
                 // www. equivalence is not a lie.

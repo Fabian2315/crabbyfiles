@@ -300,7 +300,14 @@ pub(crate) fn sanitised_todo_text(text: &str) -> String {
 }
 
 fn cap(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+    // Trim trailing whitespace the cut may expose, so
+    // sanitising is idempotent: a capped title ending in a
+    // space failed validate() as "not sanitised" (proof20).
+    s.chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// Field caps, shared by persistence and the agent API.
@@ -1399,5 +1406,24 @@ mod proof18_tests {
             1,
             "duplicate id placed repeatedly"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_sanitised_title_cap_idempotent_board_validates() {
+        let mut b = Board::new();
+        let id = b.add(WidgetKind::Notes).unwrap();
+        b.configure(
+            id,
+            WidgetConfig {
+                title: format!("{} x", "a".repeat(47)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(b.validate().is_ok(), "configured board does not validate");
     }
 }

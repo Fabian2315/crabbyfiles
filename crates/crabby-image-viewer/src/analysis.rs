@@ -274,6 +274,10 @@ pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) ->
         // between. Mean 255 with 100% shadows is forged.
         || mean_luma > 2.0 * clipped_black + 255.0 * (1.0 - clipped_black) + 0.01
         || mean_luma < 253.0 * clipped_white - 0.01
+        // Non-clipped pixels are 3..=252: with no clipping
+        // the mean cannot sit in the clipped bands.
+        || mean_luma < 3.0 * (1.0 - clipped_black) - 0.01
+        || mean_luma > 252.0 * (1.0 - clipped_white) + 255.0 * clipped_white + 0.01
         // Endpoints: mean 0 is every pixel black (all
         // clipped), mean 255 every pixel white; the
         // inequalities above let (0,0,0)/(255,0,0) through

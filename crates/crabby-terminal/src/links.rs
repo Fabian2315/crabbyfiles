@@ -125,7 +125,16 @@ pub const MAX_LINKS_PER_LINE: usize = 4096;
 
 /// All links in one rendered line, left to right, non-overlapping.
 pub fn find_links(line: &str) -> Vec<Link> {
+    let truncated_line = line.chars().take(MAX_LINK_LINE_CHARS + 1).count() > MAX_LINK_LINE_CHARS;
     let chars: Vec<char> = line.chars().take(MAX_LINK_LINE_CHARS).collect();
+    // Prefix cell widths once: recomputing per link was
+    // quadratic on a capped line full of links (proof 20).
+    let mut prefix_widths: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+    prefix_widths.push(0);
+    for c in &chars {
+        let w = crate::width::char_width(*c, crate::width::Ambiguous::Narrow);
+        prefix_widths.push(prefix_widths.last().unwrap() + w);
+    }
     let mut out: Vec<Link> = Vec::new();
     let mut i = 0usize;
     while i < chars.len() {
@@ -139,6 +148,12 @@ pub fn find_links(line: &str) -> Vec<Link> {
             if j - i > MAX_LINK_TOKEN_CHARS {
                 i = j;
                 continue;
+            }
+            // A token running into the examined cap may
+            // continue past it: classifying its truncated
+            // prefix invents a target (proof 20).
+            if truncated_line && j == chars.len() {
+                break;
             }
             let raw: String = chars[i..j].iter().collect();
             // Leading brackets/quotes belong to the prose:
@@ -167,14 +182,10 @@ pub fn find_links(line: &str) -> Vec<Link> {
                 // CJK/emoji prefixes offset every link).
                 let char_col = link.col;
                 let char_len = link.len;
-                let width_of = |span: &[char]| -> usize {
-                    span.iter()
-                        .map(|c| crate::width::char_width(*c, crate::width::Ambiguous::Narrow))
-                        .sum()
-                };
-                link.col = width_of(&chars[..char_col.min(chars.len())]);
+                let start = char_col.min(chars.len());
                 let span_end = (char_col + char_len).min(chars.len());
-                link.len = width_of(&chars[char_col.min(chars.len())..span_end]);
+                link.col = prefix_widths[start];
+                link.len = prefix_widths[span_end] - prefix_widths[start];
                 i = char_col + char_len;
                 out.push(link);
                 if out.len() >= MAX_LINKS_PER_LINE {
@@ -268,11 +279,23 @@ fn valid_authority(authority: &str) -> bool {
         let Some((addr, tail)) = rest.split_once(']') else {
             return false;
         };
-        if !addr.contains(':')
-            || !addr
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
-        {
+        // A real IPv6 literal (std parse, RFC 6874 %25 zone
+        // only), as link_policy already required: charset
+        // checking presented [::::] as a host (proof 20).
+        let literal = match addr.split_once("%25") {
+            Some((addr, zone)) => {
+                if zone.is_empty()
+                    || !zone
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+                {
+                    return false;
+                }
+                addr
+            }
+            None => addr,
+        };
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         return tail.is_empty() || tail.strip_prefix(':').is_some_and(|port| valid_port(port));
@@ -333,10 +356,12 @@ fn classify(col: usize, token: &str) -> Option<Link> {
             let Some((addr, tail)) = rest.split_once(']') else {
                 return None;
             };
-            if !addr.contains(':')
-                || !addr
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+            if addr
+                .split_once("%25")
+                .map(|(a, _)| a)
+                .unwrap_or(addr)
+                .parse::<std::net::Ipv6Addr>()
+                .is_err()
                 || !(tail.is_empty()
                     || tail.starts_with(['/', '?', '#'])
                     || (tail.starts_with(':')
@@ -608,8 +633,12 @@ fn is_path(path: &str) -> bool {
 
 /// The link under cell column `col`, if any.
 pub fn link_at(links: &[Link], col: usize) -> Option<&Link> {
+    // Examined bound: find_links never returns more than
+    // MAX_LINKS_PER_LINE, so a forged list past that is
+    // not scanned whole (proof 20).
     links
         .iter()
+        .take(MAX_LINKS_PER_LINE)
         .find(|l| col >= l.col && col < l.col.saturating_add(l.len))
 }
 
@@ -652,6 +681,11 @@ impl Osc8 {
 /// at the registry's limits instead of allocating whatever
 /// a direct caller hands in.
 pub fn parse_osc8(payload: &str) -> Option<Osc8> {
+    // Total payload cap before command splitting: a huge
+    // leading-zero prefix was scanned whole (proof 20).
+    if payload.len() > 1024 + crate::osc8_registry::MAX_URI_BYTES + 16 {
+        return None;
+    }
     let (command, rest) = crate::proof2::split_osc_command(payload)?;
     if command != 8 {
         return None;
@@ -697,9 +731,9 @@ pub fn is_openable_uri(uri: &str) -> bool {
     }
     if let Some(rest) = lower.strip_prefix("mailto:") {
         let address = rest.split('?').next().unwrap_or("");
-        return address
-            .split_once('@')
-            .is_some_and(|(user, domain)| !user.is_empty() && !domain.is_empty());
+        // Same address shape find_links requires: a@b and
+        // a@b..co are not openable mail targets (proof 20).
+        return valid_email(address);
     }
     false
 }

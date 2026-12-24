@@ -352,10 +352,15 @@ pub fn evaluate(request: &Osc52Request, policy: &Osc52Policy, focused: bool) -> 
     }
     match &request.kind {
         Osc52Kind::Query => {
-            if policy.allow_query {
-                Osc52Decision::Allow(None)
-            } else {
+            if !policy.allow_query {
                 Osc52Decision::Deny(Osc52Reason::QueriesDisabled)
+            } else if !focused && policy.confirm_unfocused_write {
+                // Reading the clipboard from an unfocused pane
+                // is at least as sensitive as writing it
+                // (proof 20); the same host flag gates both.
+                Osc52Decision::NeedsConfirmation(Osc52Reason::UnfocusedPane, None)
+            } else {
+                Osc52Decision::Allow(None)
             }
         }
         Osc52Kind::Clear => {
@@ -446,10 +451,13 @@ impl Default for Osc52RateLimiter {
 
 impl Osc52RateLimiter {
     pub fn new(capacity: u32, refill_ms: u64) -> Self {
+        // Zero means zero (proof 20): capacity 0 never
+        // mints, refill 0 never refills. Clamping both to 1
+        // silently overrode a host's "never" configuration.
         Osc52RateLimiter {
-            capacity: capacity.max(1),
-            refill_ms: refill_ms.max(1),
-            tokens: capacity.max(1),
+            capacity,
+            refill_ms,
+            tokens: capacity,
             last_ms: 0,
         }
     }
@@ -457,7 +465,7 @@ impl Osc52RateLimiter {
     /// Consume one token at `now_ms`; false means rate-limited.
     /// Non-monotonic timestamps never mint extra tokens.
     pub fn try_acquire(&mut self, now_ms: u64) -> bool {
-        if now_ms > self.last_ms {
+        if now_ms > self.last_ms && self.refill_ms > 0 {
             let earned = (now_ms - self.last_ms) / self.refill_ms;
             if earned > 0 {
                 self.tokens = self

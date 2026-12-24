@@ -274,6 +274,25 @@ pub enum ShellFindingKind {
     RecursiveForceRemove,
     /// Package installed from a URL / globally.
     RemotePackageInstall,
+    /// Firewall rules flushed (`iptables -F`, `nft flush`).
+    FirewallFlush,
+    /// Power/service state change (`shutdown`, `reboot`,
+    /// `systemctl stop ...`).
+    PowerState,
+    /// Mass/forced process kill (`killall -9`, `pkill -9`).
+    ProcessKill,
+    /// System path tampering (recursive chown of `/` or
+    /// `/etc`, moving files over system paths, truncating
+    /// system logs).
+    SystemPathTamper,
+    /// History-rewriting git (`push --force`, `reset
+    /// --hard`, `clean -fdx`).
+    ForcePush,
+    /// Privileged container / host-root mount.
+    ContainerEscape,
+    /// Infrastructure destruction (`kubectl delete`,
+    /// `terraform destroy`, recursive cloud delete).
+    InfraDestroy,
 }
 
 impl ShellFindingKind {
@@ -298,6 +317,13 @@ impl ShellFindingKind {
             ShellFindingKind::BackgroundJob => "background-job",
             ShellFindingKind::RecursiveForceRemove => "recursive-force-remove",
             ShellFindingKind::RemotePackageInstall => "remote-package-install",
+            ShellFindingKind::FirewallFlush => "firewall-flush",
+            ShellFindingKind::PowerState => "power-state",
+            ShellFindingKind::ProcessKill => "process-kill",
+            ShellFindingKind::SystemPathTamper => "system-path-tamper",
+            ShellFindingKind::ForcePush => "force-push",
+            ShellFindingKind::ContainerEscape => "container-escape",
+            ShellFindingKind::InfraDestroy => "infra-destroy",
         }
     }
     fn detail(self) -> &'static str {
@@ -327,6 +353,15 @@ impl ShellFindingKind {
             ShellFindingKind::BackgroundJob => "command backgrounded",
             ShellFindingKind::RecursiveForceRemove => "recursive forced removal",
             ShellFindingKind::RemotePackageInstall => "package installed from a remote source",
+            ShellFindingKind::FirewallFlush => "firewall rules are flushed",
+            ShellFindingKind::PowerState => "machine or service power state is changed",
+            ShellFindingKind::ProcessKill => "processes are force-killed en masse",
+            ShellFindingKind::SystemPathTamper => "system paths are overwritten, moved or re-owned",
+            ShellFindingKind::ForcePush => "git history or working tree is force-rewritten",
+            ShellFindingKind::ContainerEscape => {
+                "container runs privileged or mounts the host root"
+            }
+            ShellFindingKind::InfraDestroy => "infrastructure resources are destroyed",
         }
     }
 }
@@ -1132,6 +1167,119 @@ pub fn shell_lint_text(text: &str) -> Result<ShellLintReport, String> {
                 Some(idx),
             );
         }
+        // Proof20 false-ready: destructive/infra commands
+        // that previously linted clean.
+        let high_or_critical = if seg.elevated {
+            ShellSeverity::Critical
+        } else {
+            ShellSeverity::High
+        };
+        let arg = |n: usize| args.get(n).map(|a| a.as_str()).unwrap_or("");
+        let system_path = |a: &str| {
+            matches!(
+                a,
+                "/" | "/*" | "/etc" | "/usr" | "/var" | "/boot" | "/sys" | "/proc"
+            ) || a.starts_with("/etc/")
+                || a.starts_with("/usr/")
+                || a.starts_with("/boot/")
+                || a.starts_with("/var/log/")
+                || a.starts_with("/sys/")
+                || a.starts_with("/proc/")
+        };
+        if (matches!(prog, "iptables" | "ip6tables" | "iptables-legacy")
+            && (has_flag(args, 'f', "--flush") || any_arg_contains(args, "--flush")))
+            || (prog == "nft" && arg(0) == "flush")
+            || (prog == "ufw" && arg(0) == "disable")
+        {
+            add(ShellFindingKind::FirewallFlush, high_or_critical, Some(idx));
+        }
+        if matches!(prog, "shutdown" | "reboot" | "poweroff" | "halt")
+            || (prog == "systemctl"
+                && matches!(arg(0), "stop" | "poweroff" | "reboot" | "halt" | "mask"))
+            || (prog == "service" && matches!(arg(1), "stop" | "restart"))
+            || (prog == "init" && matches!(arg(0), "0" | "6"))
+        {
+            add(
+                ShellFindingKind::PowerState,
+                if matches!(prog, "shutdown" | "reboot" | "poweroff" | "halt") {
+                    high_or_critical
+                } else {
+                    ShellSeverity::Medium
+                },
+                Some(idx),
+            );
+        }
+        if (matches!(prog, "killall" | "pkill")
+            && (has_flag(args, '9', "--signal=9") || any_arg_contains(args, "sigkill")))
+            || (prog == "kill" && args.iter().any(|a| a == "-1"))
+        {
+            add(
+                ShellFindingKind::ProcessKill,
+                ShellSeverity::High,
+                Some(idx),
+            );
+        }
+        if prog == "chown"
+            && (has_flag(args, 'r', "--recursive"))
+            && args.iter().any(|a| system_path(a))
+        {
+            add(
+                ShellFindingKind::SystemPathTamper,
+                high_or_critical,
+                Some(idx),
+            );
+        }
+        if matches!(prog, "mv" | "cp" | "install" | "ln") && args.iter().any(|a| system_path(a)) {
+            add(
+                ShellFindingKind::SystemPathTamper,
+                high_or_critical,
+                Some(idx),
+            );
+        }
+        if prog == "truncate" && args.iter().any(|a| system_path(a)) {
+            add(
+                ShellFindingKind::SystemPathTamper,
+                high_or_critical,
+                Some(idx),
+            );
+        }
+        if prog == "git"
+            && ((arg(0) == "push"
+                && (has_flag(args, 'f', "--force")
+                    || any_arg_contains(args, "--force-with-lease")))
+                || (arg(0) == "reset" && any_arg_contains(args, "--hard"))
+                || (arg(0) == "clean"
+                    && has_flag(args, 'f', "--force")
+                    && (has_flag(args, 'd', "-d") || has_flag(args, 'x', "-x"))))
+        {
+            add(ShellFindingKind::ForcePush, ShellSeverity::High, Some(idx));
+        }
+        if matches!(prog, "docker" | "podman" | "nerdctl")
+            && (any_arg_contains(args, "--privileged")
+                || any_arg_contains(args, "--cap-add=sys_admin")
+                || any_arg_contains(args, "--cap-add=all")
+                || args
+                    .iter()
+                    .any(|a| a == "/:/host" || a.starts_with("/:/") || a == "--pid=host"))
+        {
+            add(
+                ShellFindingKind::ContainerEscape,
+                high_or_critical,
+                Some(idx),
+            );
+        }
+        if (prog == "kubectl" && arg(0) == "delete")
+            || (prog == "terraform" && arg(0) == "destroy")
+            || (prog == "helm" && matches!(arg(0), "uninstall" | "delete"))
+            || (prog == "aws"
+                && arg(0) == "s3"
+                && ((arg(1) == "rm" && any_arg_contains(args, "--recursive"))
+                    || (arg(1) == "rb" && any_arg_contains(args, "--force"))))
+            || (prog == "gcloud" && any_arg_contains(args, "delete"))
+            || (prog == "az" && any_arg_contains(args, "delete"))
+        {
+            add(ShellFindingKind::InfraDestroy, high_or_critical, Some(idx));
+        }
         for target in &seg.redirects {
             if target.starts_with("/dev/sd")
                 || target.starts_with("/dev/nvme")
@@ -1139,6 +1287,9 @@ pub fn shell_lint_text(text: &str) -> Result<ShellLintReport, String> {
                 || target.starts_with("/etc/")
                 || target.starts_with("/boot/")
                 || target.starts_with("/usr/")
+                || target.starts_with("/var/log/")
+                || target.starts_with("/sys/")
+                || target.starts_with("/proc/")
             {
                 add(
                     ShellFindingKind::RedirectToSystemPath,

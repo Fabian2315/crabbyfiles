@@ -701,8 +701,9 @@ mod tests {
                 height: 5,
             }],
         };
+        // Unsanitised name: empty refusal, no injection.
         let text = manifest_text(&plan);
-        assert_eq!(text.lines().count(), 2);
+        assert!(text.is_empty());
         let sprites = vec![(
             "evil_injected_0_0_1_1".to_string(),
             Canvas::new(5, 5, 0xffff_0000),

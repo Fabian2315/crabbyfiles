@@ -91,6 +91,9 @@ const MAX_PROFILE: usize = 4 * 1024 * 1024;
 
 /// Extract the embedded ICC profile bytes + source label.
 pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
+    if !crate::metadata::container_has_image(data) {
+        return None;
+    }
     let found = if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         png_iccp(data).map(|p| (p, "PNG iCCP"))
     } else if data.starts_with(&[0xFF, 0xD8]) {
@@ -121,13 +124,26 @@ fn bmp_icc(data: &[u8]) -> Option<Vec<u8>> {
     if dib_size != 124 || &data[14 + 56..14 + 60] != b"MBED" {
         return None;
     }
+    // File header must agree: bfSize exact, reserved zero,
+    // and the profile must sit between the DIB header and
+    // the pixel array (not overlap pixels/palette).
+    if u32::from_le_bytes(data[2..6].try_into().ok()?) as usize != data.len()
+        || data[6..10] != [0, 0, 0, 0]
+    {
+        return None;
+    }
+    let pixel_offset = u32::from_le_bytes(data[10..14].try_into().ok()?) as usize;
     let offset = u32::from_le_bytes(data[14 + 112..14 + 116].try_into().ok()?) as usize;
     let len = u32::from_le_bytes(data[14 + 116..14 + 120].try_into().ok()?) as usize;
     if offset < 124 || len == 0 {
         return None;
     }
     let start = 14usize.checked_add(offset)?;
-    data.get(start..start.checked_add(len)?).map(|p| p.to_vec())
+    let end = start.checked_add(len)?;
+    if end > pixel_offset || pixel_offset > data.len() {
+        return None;
+    }
+    data.get(start..end).map(|p| p.to_vec())
 }
 
 fn png_crc32(kind: &[u8], body: &[u8]) -> u32 {
@@ -662,7 +678,7 @@ fn curve_len(t: &[u8]) -> Option<usize> {
             }
             let kind = u16::from_be_bytes(t.get(8..10)?.try_into().ok()?);
             let nparams = [1usize, 3, 4, 5, 7].get(kind as usize).copied()?;
-            if t.len() != 12 + 4 * nparams {
+            if t.len() < 12 + 4 * nparams {
                 return None;
             }
             // (para bodies are already 4-aligned)
@@ -1274,8 +1290,20 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         .map(|i| u16::from_be_bytes([p[24 + i * 2], p[25 + i * 2]]))
         .collect();
     let date_valid = date_fields.iter().all(|&v| v == 0)
-        || ((1..=12).contains(&date_fields[1])
-            && (1..=31).contains(&date_fields[2])
+        || (date_fields[0] >= 1
+            && (1..=12).contains(&date_fields[1])
+            && date_fields[2] >= 1
+            && date_fields[2]
+                <= match date_fields[1] {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 if date_fields[0] % 4 == 0
+                        && (date_fields[0] % 100 != 0 || date_fields[0] % 400 == 0) =>
+                    {
+                        29
+                    }
+                    _ => 28,
+                }
             && date_fields[3] < 24
             && date_fields[4] < 60
             && date_fields[5] <= 60);
@@ -1307,8 +1335,10 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
             && pcs_ok
             && flags & !0b011 == 0
             && attributes & !0b1111 == 0
+            && printable_sig(4)
             && printable_sig(40)
             && printable_sig(48)
+            && printable_sig(52)
             && printable_sig(80)
     };
     let header_sane = class_space_valid
@@ -1706,6 +1736,49 @@ fn profile_applicable(profile: &Profile) -> bool {
 
 /// Inspect the embedded profile (if any) without touching pixels.
 /// Conversion reported is what `apply_color_profile` would do.
+/// PNG cICP colour claim: non-sRGB coding is reported
+/// not-converted (never implicit sRGB passthrough), and
+/// cICP beside iCCP/sRGB is ambiguous. sRGB cICP alone
+/// needs no claim.
+fn png_cicp_info(data: &[u8]) -> Option<ColorInfo> {
+    if !crate::metadata::container_has_image(data) {
+        return None;
+    }
+    let mut pos = 8usize;
+    let (mut cicp, mut other_claim, mut seen_idat) = (None, false, false);
+    while pos + 8 <= data.len() {
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
+        match kind {
+            b"cICP" => {
+                if cicp.is_some() || seen_idat || len != 4 {
+                    return Some(ColorInfo {
+                        name: "PNG cICP (malformed)".into(),
+                        source: "PNG cICP",
+                        conversion: Conversion::NotConverted,
+                    });
+                }
+                cicp = Some([body[0], body[1], body[2], body[3]]);
+            }
+            b"iCCP" | b"sRGB" => other_claim = true,
+            b"IDAT" => seen_idat = true,
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = pos.checked_add(12 + len)?;
+    }
+    let cicp = cicp?;
+    if cicp == [1, 13, 0, 1] && !other_claim {
+        return None;
+    }
+    Some(ColorInfo {
+        name: format!("PNG cICP primaries {} transfer {}", cicp[0], cicp[1]),
+        source: "PNG cICP",
+        conversion: Conversion::NotConverted,
+    })
+}
+
 pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
     if data.starts_with(b"qoif") {
         // QOI colorspace byte: 0 = sRGB, 1 = linear. The
@@ -1748,6 +1821,11 @@ pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
             }),
             _ => None,
         };
+    }
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        if let Some(info) = png_cicp_info(data) {
+            return Some(info);
+        }
     }
     let (bytes, source) = extract_icc(data)?;
     let profile = parse_profile(&bytes)?;
@@ -1991,7 +2069,10 @@ mod tests {
         d.extend(b"ICC_PROFILE\0");
         d.extend([1, 1]);
         d.extend(profile);
-        d.extend([0xFF, 0xD9]);
+        d.extend([
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         d
     }
 
@@ -2409,7 +2490,10 @@ mod proof_tests {
         d.extend(b"ICC_PROFILE\0");
         d.extend([1, 1]);
         d.extend(profile);
-        d.extend([0xFF, 0xD9]);
+        d.extend([
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         d
     }
 
@@ -2801,6 +2885,7 @@ mod proof_tests2 {
         iccp.push(0);
         iccp.extend(zlib_stored(profile));
         chunk(&mut png, b"iCCP", &iccp);
+        chunk(&mut png, b"IDAT", &zlib_stored(&[0, 0, 0, 0, 0]));
         chunk(&mut png, b"IEND", &[]);
         png
     }
@@ -2846,7 +2931,10 @@ mod proof_tests2 {
         jpeg.extend(b"ICC_PROFILE\0");
         jpeg.extend([1, 1]);
         jpeg.extend(&prof);
-        jpeg.extend([0xFF, 0xD9]);
+        jpeg.extend([
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         let info = color_info(&jpeg).unwrap();
         assert!(
             !info.name.chars().any(|c| c.is_control()),
@@ -2894,7 +2982,10 @@ mod proof_tests2 {
             jpeg.extend(b"ICC_PROFILE\0");
             jpeg.extend([1, 1]);
             jpeg.extend(&case);
-            jpeg.extend([0xFF, 0xD9]);
+            jpeg.extend([
+                0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63,
+                0, 0x11, 0xFF, 0xD9,
+            ]);
             let Some(info) = color_info(&jpeg) else {
                 continue;
             };

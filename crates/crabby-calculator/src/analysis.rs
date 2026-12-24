@@ -2405,7 +2405,26 @@ pub fn lognormal_cdf(x: f64, mu: f64, sigma: f64) -> Option<f64> {
     if x <= 0.0 {
         return Some(0.0);
     }
-    Some(normal_cdf((x.ln() - mu) / sigma))
+    let diff = x.ln() - mu;
+    // Cancellation regime: ln(x) and mu are large and nearly
+    // equal, so the f64 spacing of ln(x) (~1.4e-14 at
+    // mu = 100) swamps a tiny sigma's z (proof20). Recompute
+    // ln(x) - mu in BigFloat arithmetic there; elsewhere the
+    // f64 difference is already relatively accurate.
+    let scale = x.ln().abs().max(mu.abs());
+    if diff.abs() <= 0.01 * scale && scale > 1.0 {
+        use crate::leap14::{bigfloat_ln, BigFloat};
+        let prec = 320;
+        if let Some(z) = (|| {
+            let ln_x = bigfloat_ln(&BigFloat::from_f64(x, prec)?)?;
+            ln_x.sub(&BigFloat::from_f64(mu, prec)?)?
+                .div(&BigFloat::from_f64(sigma, prec)?)?
+                .to_f64()
+        })() {
+            return Some(normal_cdf(z));
+        }
+    }
+    Some(normal_cdf(diff / sigma))
 }
 
 /// Weibull CDF with shape `k` > 0 and scale `lambda` > 0:

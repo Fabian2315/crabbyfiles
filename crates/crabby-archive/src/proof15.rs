@@ -849,6 +849,7 @@ fn proof15_probe_forged_zip_inconsistent() {
             strong_encryption_unknown: true,
             directory_disagreement: false,
             security_extras: false,
+            local_disagreement: false,
         }),
         tar: None,
         gzip: None,

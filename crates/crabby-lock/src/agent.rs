@@ -140,13 +140,16 @@ impl AgentApi {
             network: match network.kind {
                 NetworkKind::Wifi => "wifi",
                 NetworkKind::Ethernet => "ethernet",
+                NetworkKind::Tunnel => "tunnel",
                 NetworkKind::Offline => "offline",
                 NetworkKind::AirplaneMode => "airplane",
             },
             vpn_active: network.vpn_active
                 && matches!(
                     network.kind,
-                    crate::model::NetworkKind::Wifi | crate::model::NetworkKind::Ethernet
+                    crate::model::NetworkKind::Wifi
+                        | crate::model::NetworkKind::Ethernet
+                        | crate::model::NetworkKind::Tunnel
                 ),
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures,

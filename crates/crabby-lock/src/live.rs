@@ -1059,6 +1059,14 @@ pub fn network_status(
     // A wl* interface absent from the wireless file is Wi-Fi
     // with unknown signal, not Ethernet; a tunnel default
     // route is likewise not Ethernet.
+    if vpn_active {
+        return NetworkStatus {
+            kind: NetworkKind::Tunnel,
+            ssid: None,
+            signal_bars: 0,
+            vpn_active,
+        };
+    }
     if iface.starts_with("wl") {
         return NetworkStatus {
             kind: NetworkKind::Wifi,
@@ -3988,5 +3996,18 @@ mod proof19_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_tunnel_default_route_is_not_ethernet() {
+        let s = network_status(
+            "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\nwg0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n",
+            "", &[("wg0".into(), "up".into())]);
+        assert!(s.vpn_active);
+        assert_ne!(s.kind, NetworkKind::Ethernet, "tunnel labelled Ethernet");
     }
 }

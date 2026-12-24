@@ -34,7 +34,7 @@
 //!   specified outside sRGB.
 //!
 //! Hostile-input rules: inconsistent canvases are refused,
-//! palette sizes capped, severities/thresholds sanitised
+//! palette sizes capped, severities/thresholds refused
 //! (NaN -> documented default), no panics.
 
 use crate::canvas::Canvas;
@@ -119,14 +119,6 @@ impl VisionDeficiency {
     }
 }
 
-fn sanitize_severity(severity: f32) -> f32 {
-    if severity.is_nan() {
-        1.0
-    } else {
-        severity.clamp(0.0, 1.0)
-    }
-}
-
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
@@ -195,11 +187,15 @@ fn simulate_linear(rgb: [f32; 3], deficiency: VisionDeficiency, severity: f32) -
 }
 
 /// Simulate one ARGB colour under a deficiency at
-/// `severity` (0 = unchanged, 1 = full dichromacy; NaN
-/// means 1). Alpha is preserved.
+/// `severity` (0 = unchanged, 1 = full dichromacy).
+/// Out-of-range severity reads transparent black (the
+/// refusal sentinel), never a clamped/defaulted
+/// simulation (proof20). Alpha is preserved.
 pub fn simulate_color(color: u32, deficiency: VisionDeficiency, severity: f32) -> u32 {
+    if !(0.0..=1.0).contains(&severity) {
+        return 0;
+    }
     let color = canonical(color);
-    let severity = sanitize_severity(severity);
     if severity == 0.0 {
         return color;
     }
@@ -243,14 +239,13 @@ pub fn simulate_canvas(
 /// redistribute it into distinguishable channels. For
 /// protan/deutan the red error is pushed into green/blue;
 /// for tritan the blue error into red/green. `strength`
-/// 0..=1 (NaN = 1) scales the correction.
+/// in `0..=1` scales the correction; outside reads
+/// transparent black (proof20).
 pub fn daltonize_color(color: u32, deficiency: VisionDeficiency, strength: f32) -> u32 {
+    if !(0.0..=1.0).contains(&strength) {
+        return 0;
+    }
     let color = canonical(color);
-    let strength = if strength.is_nan() {
-        1.0
-    } else {
-        strength.clamp(0.0, 1.0)
-    };
     if strength == 0.0 || deficiency == VisionDeficiency::Achromatopsia {
         // No channels to redistribute into for monochromacy.
         return color;
@@ -439,10 +434,8 @@ pub fn confusable_pairs(
     // threshold reported pairs for a different request
     // (proof18).
     if colors.len() > MAX_AUDIT_COLORS
-        || !distinct.is_finite()
-        || !collapsed.is_finite()
-        || distinct < 0.0
-        || collapsed < 0.0
+        || !(0.0..=200.0).contains(&distinct)
+        || !(0.0..=200.0).contains(&collapsed)
     {
         return Vec::new();
     }
@@ -643,14 +636,14 @@ mod tests {
 
     #[test]
     fn simulation_basics() {
-        // Severity 0 is identity; NaN means full.
+        // Severity 0 is identity; NaN is refused (proof20).
         assert_eq!(
             simulate_color(0xffff_0000, VisionDeficiency::Protanopia, 0.0),
             0xffff_0000
         );
         assert_eq!(
             simulate_color(0xffff_0000, VisionDeficiency::Protanopia, f32::NAN),
-            simulate_color(0xffff_0000, VisionDeficiency::Protanopia, 1.0)
+            0
         );
         // Pure red under protanopia darkens a lot (no red cones).
         let sim = simulate_color(0xffff_0000, VisionDeficiency::Protanopia, 1.0);

@@ -187,6 +187,7 @@ fn network_kind_label(kind: NetworkKind) -> &'static str {
     match kind {
         NetworkKind::Wifi => "Wi-Fi",
         NetworkKind::Ethernet => "Ethernet",
+        NetworkKind::Tunnel => "Tunnel",
         NetworkKind::Offline => "Offline",
         NetworkKind::AirplaneMode => "Airplane mode",
     }
@@ -345,7 +346,9 @@ pub fn accessibility_tree(
         if network.vpn_active
             && matches!(
                 network.kind,
-                crate::model::NetworkKind::Wifi | crate::model::NetworkKind::Ethernet
+                crate::model::NetworkKind::Wifi
+                    | crate::model::NetworkKind::Ethernet
+                    | crate::model::NetworkKind::Tunnel
             )
         {
             "VPN on".into()
@@ -909,5 +912,15 @@ mod proof9_tests {
         assert_eq!(next_focus(&nodes, Some("a"), true).as_deref(), Some("b"));
         assert_eq!(next_focus(&nodes, Some("b"), true).as_deref(), Some("a"));
         assert_eq!(next_focus(&nodes, Some("a"), false).as_deref(), Some("b"));
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_braille_blank_not_clean_label() {
+        assert_eq!(sanitize_display_text("a\u{2800}b", 80), "ab");
+        assert!(!is_clean_label("a\u{2800}b", 80));
     }
 }

@@ -185,9 +185,11 @@ impl RemoteDesktopSettings {
         // Removing the last user while enabled would break
         // validate()'s invariant and leave a false-ready
         // exposure (proof18): refuse, state unchanged.
+        // Forged duplicates too (proof20): refuse whenever
+        // removal would leave an enabled desktop userless.
         if self.enabled
-            && self.allowed_users.len() == 1
             && self.allowed_users.iter().any(|u| u == user)
+            && self.allowed_users.iter().all(|u| u == user)
         {
             return Err(RemoteError::DesktopWithoutUsers);
         }
@@ -695,5 +697,21 @@ mod proof18_tests {
         // Disabled: removal is fine.
         s.enabled = false;
         assert!(s.remove_allowed_user("alice").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_remote_duplicate_users_cannot_empty_enabled_desktop() {
+        let mut s = RemoteDesktopSettings::default();
+        s.enabled = true;
+        s.allowed_users = vec!["alice".into(), "alice".into()];
+        assert!(
+            s.remove_allowed_user("alice").is_err(),
+            "enabled desktop emptied"
+        );
+        assert_eq!(s.allowed_users.len(), 2, "state mutated on refusal");
     }
 }

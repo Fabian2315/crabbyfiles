@@ -340,7 +340,9 @@ impl Chord {
     /// True for chords a shell program expects to receive:
     /// Ctrl+letter control codes (Ctrl+C interrupt, Ctrl+D
     /// EOF, Ctrl+Z suspend, …) and their punctuation kin
-    /// (Ctrl+[ Esc, Ctrl+@ NUL, Ctrl+/ US, Ctrl+? DEL),
+    /// (Ctrl+[ Esc, Ctrl+@ NUL, Ctrl+/ US, Ctrl+? DEL,
+    /// and Ctrl+2..8, the digit spellings of the same
+    /// control codes: NUL/ESC/FS/GS/RS/US/DEL, proof 20),
     /// unmodified keys (typing, editing, navigation, Escape —
     /// function keys excepted, terminals conventionally
     /// intercept those), and Shift-only typing keys
@@ -369,7 +371,7 @@ impl Chord {
                         // its U0020 spelling: reserved like
                         // Key::Space below, or an override
                         // could bind it dead-or-stealing.
-                        || matches!(c, ' ' | '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?')
+                        || matches!(c, ' ' | '[' | '\\' | ']' | '^' | '_' | '@' | '/' | '?' | '2'..='8')
                 }
                 Key::Space | Key::Enter | Key::Backspace | Key::Escape => true,
                 _ => false,

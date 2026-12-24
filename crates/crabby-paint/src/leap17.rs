@@ -2643,7 +2643,9 @@ pub fn zernike_moments(
         Some(n) if n == mask.len() && n <= MAX_LEAP17_PIXELS => {}
         _ => return None,
     }
-    let max_order = max_order.min(MAX_ZERNIKE_ORDER);
+    if max_order > MAX_ZERNIKE_ORDER {
+        return None;
+    }
     let mut specs: Vec<(u32, u32, Vec<(u32, f64)>)> = Vec::new();
     for n in 0..=max_order {
         let mut m = n % 2;
@@ -3843,9 +3845,9 @@ mod tests {
             .collect();
         let half_moments = zernike_moments(&half, size, size, 6).unwrap();
         assert!(zernike_distance(&moments, &half_moments).unwrap() > 0.3);
-        let clamped = zernike_moments(&disc_mask, size, size, 1000).unwrap();
-        assert!(clamped.iter().all(|z| z.order <= MAX_ZERNIKE_ORDER));
-        assert!(clamped.len() <= 91);
+        assert!(zernike_moments(&disc_mask, size, size, 1000).is_none());
+        let at_cap = zernike_moments(&disc_mask, size, size, MAX_ZERNIKE_ORDER).unwrap();
+        assert!(at_cap.len() <= 91);
         let mut parity = moments.clone();
         parity[1].order = 2;
         parity[1].repetition = 1;

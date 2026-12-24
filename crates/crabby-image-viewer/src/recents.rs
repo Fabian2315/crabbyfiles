@@ -122,7 +122,18 @@ impl Recents {
                         // Raw control bytes (NUL, ESC, tab)
                         // in the file are log/terminal
                         // injection; \xNN round-trips them.
-                        c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                        c if c.is_control() && (c as u32) < 0x80 => {
+                            out.push_str(&format!("\\x{:02x}", c as u32))
+                        }
+                        // C1 controls are multi-byte UTF-8:
+                        // escape the bytes like bidi chars,
+                        // a raw \x85 byte is invalid UTF-8.
+                        c if c.is_control() => {
+                            let mut buf = [0u8; 4];
+                            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                                out.push_str(&format!("\\x{b:02x}"));
+                            }
+                        }
                         // Bidi overrides likewise: escape the
                         // UTF-8 bytes, the loader rebuilds
                         // the exact path.

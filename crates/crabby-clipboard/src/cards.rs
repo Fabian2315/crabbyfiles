@@ -568,6 +568,14 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
         if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err("card URL refused (whitespace/control)".into());
         }
+        // Only web URLs render (proof20): a parsed or
+        // hand-built `javascript:`/`data:`/`file:` URL
+        // must not round-trip into a card a downstream
+        // importer might activate.
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err("card URL refused (non-web scheme)".into());
+        }
         lines.push(format!("URL:{url}"));
     }
     if !card.note.is_empty() {

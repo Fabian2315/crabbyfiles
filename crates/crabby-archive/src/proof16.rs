@@ -380,6 +380,7 @@ fn proof16_probe_tar_forged_impossible_counts() {
             short_end_marker: false,
             dangling_overrides: 999,
             bad_magic_headers: 999,
+            hostile_entries: 0,
         }),
         ..Default::default()
     };
@@ -424,6 +425,7 @@ fn proof16_probe_zip_forged_disk_strong_aes() {
         strong_encryption_unknown: false,
         directory_disagreement: false,
         security_extras: false,
+        local_disagreement: false,
     };
     for zip in [
         ZipProbe {

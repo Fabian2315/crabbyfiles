@@ -356,7 +356,14 @@ pub fn accessibility_tree(
             true,
         ));
     }
-    match power.phase {
+    // An expired confirmation is not a live modal (proof20):
+    // confirm_at would refuse it, so the tree shows the idle
+    // power buttons, matching snapshot/diagnostics (proof17).
+    let phase = match power.phase {
+        PowerPhase::Confirming(_) if power.confirmation_expired(now_unix) => PowerPhase::Idle,
+        other => other,
+    };
+    match phase {
         PowerPhase::Confirming(action) => {
             // Modal confirmation replaces the power buttons.
             nodes.push(node(
@@ -947,5 +954,32 @@ mod proof19_tests {
             diags.iter().any(|d| d.code == "duplicate-username"),
             "duplicate past cap not reported: {diags:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    use crate::model::{
+        sample_sessions, sample_users, AccessibilitySettings, LocalePicker, PowerAction, PowerMenu,
+    };
+    #[test]
+    fn proof20_expired_power_confirmation_not_modal_in_tree() {
+        let mut power = PowerMenu::default();
+        power.request_at(PowerAction::ShutDown, 0);
+        let controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let nodes = accessibility_tree(
+            &controller,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &power,
+            1_000,
+        );
+        assert!(
+            !nodes.iter().any(|n| n.id == "power:confirm"),
+            "expired confirmation still modal"
+        );
+        assert!(nodes.iter().any(|n| n.id == "power:shut-down"));
     }
 }

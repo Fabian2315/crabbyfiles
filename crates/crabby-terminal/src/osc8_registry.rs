@@ -463,6 +463,47 @@ impl Osc8Registry {
         });
         self.explicit_order
             .retain(|k| self.explicit_groups.contains_key(k));
+        // Interned URIs evict with their spans (proof 20):
+        // they previously accumulated to MAX_URIS and then
+        // rejected every new link forever. Rebuild the
+        // intern table from live spans + the active link,
+        // remapping ids everywhere they are stored.
+        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut uris: Vec<String> = Vec::new();
+        let mut intern_live = |old: u32, uris: &mut Vec<String>| -> u32 {
+            if let Some(&new) = remap.get(&old) {
+                return new;
+            }
+            let new = uris.len() as u32;
+            if let Some(uri) = self.uris.get(old as usize) {
+                uris.push(uri.clone());
+            }
+            remap.insert(old, new);
+            new
+        };
+        for span in &mut self.spans {
+            span.uri_id = intern_live(span.uri_id, &mut uris);
+        }
+        if let Some(active) = &mut self.active {
+            active.uri_id = intern_live(active.uri_id, &mut uris);
+        }
+        self.uri_index = uris
+            .iter()
+            .enumerate()
+            .map(|(i, uri)| (uri.clone(), i as u32))
+            .collect();
+        self.uris = uris;
+        // Explicit-group keys carry uri ids too.
+        self.explicit_groups = self
+            .explicit_groups
+            .drain()
+            .filter_map(|((id, uri_id), group)| remap.get(&uri_id).map(|&new| ((id, new), group)))
+            .collect();
+        self.explicit_order = self
+            .explicit_order
+            .drain(..)
+            .filter_map(|(id, uri_id)| remap.get(&uri_id).map(|&new| (id, new)))
+            .collect();
     }
 
     pub fn spans(&self) -> &[LinkSpan] {
@@ -491,7 +532,9 @@ impl Osc8Registry {
     /// Hover/click resolution: the span at (row, col) and every
     /// span in its group (the whole wrapped link).
     pub fn group_at(&self, row: usize, col: usize) -> Option<Vec<&LinkSpan>> {
-        let hit = self.spans.iter().find(|s| {
+        // Latest span wins: a redrawn row's new link covers
+        // the stale one beneath it (proof 20).
+        let hit = self.spans.iter().rev().find(|s| {
             // Sentinel-ended spans (unknown true end) only
             // match within a plausible terminal width; exact
             // spans keep their recorded end.

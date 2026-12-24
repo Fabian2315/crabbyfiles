@@ -2916,23 +2916,38 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     // and `printf` formats turn a backslash escape in an
     // otherwise clean arg into an OSC 52 clipboard write
     // in the tab (proof 18).
+    // \U (8-digit unicode) and \E are ESC spellings too,
+    // GNU-prefixed gecho/gprintf are the same programs, and
+    // stat --printf interprets backslash escapes in its
+    // format argument (proof 20; verified against GNU
+    // coreutils). Strengthening only: no benign-escape or
+    // gh/pass exceptions are introduced.
     let has_escape = |arg: &str| {
         let bytes = arg.as_bytes();
-        bytes
-            .windows(2)
-            .any(|w| w[0] == b'\\' && (matches!(w[1], b'e' | b'a' | b'x' | b'u' | b'0'..=b'7')))
+        bytes.windows(2).any(|w| {
+            w[0] == b'\\' && (matches!(w[1], b'e' | b'E' | b'a' | b'x' | b'u' | b'U' | b'0'..=b'7'))
+        })
     };
-    let escape_argv = match stem {
-        "echo" => {
-            args.iter().any(|a| {
-                a.starts_with('-')
-                    && !a.starts_with("--")
-                    && a[1..].chars().all(|c| c.is_ascii_alphabetic())
-                    && a[1..].contains('e')
-            }) && args.iter().any(|a| has_escape(a))
-        }
-        "printf" => args.iter().any(|a| has_escape(a)),
-        _ => false,
+    let echo_like = matches!(stem, "echo" | "gecho");
+    let printf_like = matches!(stem, "printf" | "gprintf");
+    let stat_like = matches!(stem, "stat" | "gstat");
+    let escape_argv = if echo_like {
+        args.iter().any(|a| {
+            a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && a[1..].contains('e')
+        }) && args.iter().any(|a| has_escape(a))
+    } else if printf_like {
+        args.iter().any(|a| has_escape(a))
+    } else if stat_like {
+        args.iter().enumerate().any(|(i, a)| {
+            a.strip_prefix("--printf=")
+                .is_some_and(|fmt| has_escape(fmt))
+                || (a == "--printf" && args.get(i + 1).is_some_and(|fmt| has_escape(fmt)))
+        })
+    } else {
+        false
     };
     if escape_argv {
         return Err(format!(

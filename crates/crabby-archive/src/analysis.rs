@@ -664,6 +664,22 @@ fn decompose_latin(c: char, out: &mut String) {
         '\u{1ffa}' => Some("\u{03c9}\u{0300}"),
         '\u{1ffb}' => Some("\u{03c9}\u{0301}"),
         '\u{fb1d}' => Some("\u{05d9}\u{05b4}"),
+        // Pinyin u-umlaut tones, Arabic madda, Greek
+        // small macron/vrachy, Cyrillic zhe-breve.
+        '\u{01d5}' | '\u{01d6}' => Some("u\u{0308}\u{0304}"),
+        '\u{01d7}' | '\u{01d8}' => Some("u\u{0308}\u{0301}"),
+        '\u{01d9}' | '\u{01da}' => Some("u\u{0308}\u{030c}"),
+        '\u{01db}' | '\u{01dc}' => Some("u\u{0308}\u{0300}"),
+        '\u{0622}' => Some("\u{0627}\u{0653}"),
+        '\u{0623}' => Some("\u{0627}\u{0654}"),
+        '\u{0625}' => Some("\u{0627}\u{0655}"),
+        '\u{1fb0}' => Some("\u{03b1}\u{0306}"),
+        '\u{1fb1}' => Some("\u{03b1}\u{0304}"),
+        '\u{1fd0}' => Some("\u{03b9}\u{0306}"),
+        '\u{1fd1}' => Some("\u{03b9}\u{0304}"),
+        '\u{1fe0}' => Some("\u{03c5}\u{0306}"),
+        '\u{1fe1}' => Some("\u{03c5}\u{0304}"),
+        '\u{04c1}' | '\u{04c2}' => Some("\u{0436}\u{0306}"),
         _ => None,
     };
     if let Some(decomposed) = extra11 {
@@ -1155,6 +1171,7 @@ pub(crate) fn destination_fold(name: &str) -> String {
             && !trimmed.contains("./")
             && !trimmed.contains(". /")
             && !trimmed.contains(" /")
+            && !trimmed.contains(':')
             && !trimmed.starts_with('.')
             && !trimmed.starts_with(' ')
             && !trimmed.ends_with(['.', ' '])
@@ -1162,8 +1179,25 @@ pub(crate) fn destination_fold(name: &str) -> String {
             return trimmed.to_ascii_lowercase();
         }
     }
+    // Fullwidth separator/dot/colon spellings are the
+    // destination other toolchains normalize them to;
+    // folding only ASCII let `dir\u{ff0f}evil.txt` and
+    // `dir/evil.txt` (or an ADS spelling and its file)
+    // read as distinct destinations.
+    let normalized: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{ff0f}' | '\u{ff3c}' => '/',
+            '\u{ff0e}' => '.',
+            '\u{ff1a}' => ':',
+            _ => c,
+        })
+        .collect();
     let mut out = String::new();
-    for comp in name.split(['/', '\\']) {
+    for comp in normalized.split(['/', '\\']) {
+        // An NTFS alternate-data-stream suffix names a
+        // stream of the same file, not a second file.
+        let comp = comp.split(':').next().unwrap_or(comp);
         let comp = comp.trim_end_matches(['.', ' ']);
         if comp.is_empty() {
             continue;
@@ -1429,7 +1463,7 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
     // component: `inner.zip.` extracts as `inner.zip`.
     let name = name.trim_end_matches(['.', ' ']);
     let lower = name.replace('\u{ff0e}', ".").to_ascii_lowercase();
-    const EXTS: [&str; 47] = [
+    const EXTS: [&str; 56] = [
         ".zip",
         ".tar",
         ".tar.gz",
@@ -1477,8 +1511,38 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".cb7",
         ".zstd",
         ".ear",
+        ".tar.br",
+        ".docx",
+        ".zipx",
+        ".ipa",
+        ".vsix",
+        ".crx",
+        ".xpi",
+        ".appimage",
+        ".qcow2",
     ];
-    EXTS.iter().any(|e| lower.ends_with(e))
+    if EXTS.iter().any(|e| lower.ends_with(e)) {
+        return true;
+    }
+    // A split fragment of an archive (`inner.zip.001`,
+    // `inner.z01`, `inner.r00`) is nested-archive shaped
+    // too: strip the volume suffix and judge the stem.
+    if let Some((stem, digits)) = lower.rsplit_once('.') {
+        if digits.len() >= 3
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && EXTS.iter().any(|e| stem.ends_with(e))
+        {
+            return true;
+        }
+        if digits.len() == 3
+            && (digits.starts_with('z') || digits.starts_with('r'))
+            && digits[1..].bytes().all(|b| b.is_ascii_digit())
+            && !stem.is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Retained cap for each health problem list.
@@ -1963,9 +2027,24 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                 || comp.len() > 255
                 || comp.ends_with('.')
                 || comp.ends_with(' ')
-                || comp
-                    .chars()
-                    .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
+                || comp.chars().any(|c| {
+                    matches!(
+                        c,
+                        '<' | '>'
+                            | ':'
+                            | '"'
+                            | '|'
+                            | '?'
+                            | '*'
+                            | '\u{ff1c}'
+                            | '\u{ff1e}'
+                            | '\u{ff1a}'
+                            | '\u{ff02}'
+                            | '\u{ff5c}'
+                            | '\u{ff1f}'
+                            | '\u{ff0a}'
+                    ) || c.is_control()
+                })
         });
     hostile || !any_real
 }

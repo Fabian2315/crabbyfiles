@@ -323,6 +323,20 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             _ => current,
         };
         let ws_id = wm.workspaces[ws_index].id;
+        // A record upsert would refuse whole must not retain
+        // the stale existing window as synced/focused
+        // (proof20): quarantine it like an absent window.
+        let state_flags = [win.minimized, win.maximized, win.fullscreen]
+            .iter()
+            .filter(|f| **f)
+            .count();
+        if state_flags > 1
+            || wm.workspaces.iter().any(|w| w.id == win.id)
+            || wm.monitors.iter().any(|m| m.id == win.id)
+        {
+            let _ = wm.close_window(win.id);
+            continue;
+        }
         wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
             title: if win.title.is_empty() {
@@ -1228,6 +1242,55 @@ mod proof18_tests {
     fn proof18_desktop_names_control_only_name_does_not_shift() {
         let names = parse_desktop_names(b"one\0\x01\x02\0three\0");
         assert_eq!(names, vec!["one".to_string()], "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_sync_refused_existing_window_not_retained_focused() {
+        fn win(id: u64) -> EwmhWindow {
+            EwmhWindow {
+                id,
+                title: format!("w{id}"),
+                app: "app".into(),
+                desktop: Some(0),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: true,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: Vec::new(),
+            }
+        }
+        fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+            EwmhSnapshot {
+                display: ":0".into(),
+                supported: true,
+                wm_name: None,
+                active_window: Some(0x200),
+                current_desktop: Some(0),
+                desktop_count: 1,
+                desktop_names: vec!["one".into()],
+                workareas: Vec::new(),
+                windows,
+            }
+        }
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &snap(vec![win(0x200)]));
+        assert_eq!(wm.focused, Some(0x200));
+        let mut bad = win(0x200);
+        bad.minimized = true;
+        bad.title = "New".into();
+        sync_into(&mut wm, &snap(vec![bad]));
+        assert!(
+            wm.window(0x200).is_none(),
+            "refused record retained stale window"
+        );
+        assert_ne!(wm.focused, Some(0x200));
     }
 }
 

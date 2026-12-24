@@ -217,6 +217,9 @@ fn sensitive_name(name: &str) -> bool {
         at_component_start = c == '/';
         normalized.push(match c {
             '\u{ff0e}' => '.',
+            '\u{ff1a}' => ':',
+            '\u{ff3f}' => '_',
+            '\u{ff0d}' => '-',
             '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 'A' as u32).unwrap_or(c),
             '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 'a' as u32).unwrap_or(c),
             '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + '0' as u32).unwrap_or(c),

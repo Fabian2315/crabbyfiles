@@ -59,15 +59,22 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 
 fn canvas_ok(canvas: &Canvas) -> bool {
     is_consistent_canvas(canvas)
+        && canvas.width as usize <= MAX_FFT_SIDE
+        && canvas.height as usize <= MAX_FFT_SIDE
         && next_pow2(canvas.width as usize) * next_pow2(canvas.height as usize) <= MAX_FFT_PIXELS
         && next_pow2(canvas.width as usize) <= MAX_FFT_SIDE
         && next_pow2(canvas.height as usize) <= MAX_FFT_SIDE
 }
 
-/// Smallest power of two >= `n` (at least 1, capped).
+/// Smallest power of two >= `n`. `0` for `n == 0` or
+/// `n` past [`MAX_FFT_SIDE`]: a capped answer claimed a
+/// 2048-wide field fit a 1024 FFT (proof20).
 pub fn next_pow2(n: usize) -> usize {
+    if n == 0 || n > MAX_FFT_SIDE {
+        return 0;
+    }
     let mut p = 1usize;
-    while p < n && p < MAX_FFT_SIDE {
+    while p < n {
         p <<= 1;
     }
     p

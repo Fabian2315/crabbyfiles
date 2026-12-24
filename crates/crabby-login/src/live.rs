@@ -63,12 +63,27 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
         .spawn()
         .map_err(|e| format!("could not run {program}: {}", clean_error(&e)))?;
     let mut stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
+    // Chunked reader over a channel (proof20): joining a
+    // read_to_end thread blocks past the deadline when a
+    // grandchild inherits stdout and holds the pipe open
+    // after the child exits. The drain below is bounded and
+    // keeps whatever chunks already arrived.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
         if let Some(out) = stdout.as_mut() {
-            let _ = out.take(16_384).read_to_end(&mut buf);
+            let mut limited = out.take(16_384);
+            loop {
+                let mut chunk = [0u8; 4096];
+                match limited.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        buf
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let status = loop {
@@ -87,7 +102,18 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
             }
         }
     };
-    let buf = reader.join().unwrap_or_default();
+    let mut buf = Vec::new();
+    let drain_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let Some(wait) = drain_deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(wait) {
+            Ok(chunk) => buf.extend_from_slice(&chunk),
+            Err(_) => break,
+        }
+    }
+    buf.truncate(16_384);
     Ok((status.success(), String::from_utf8_lossy(&buf).into_owned()))
 }
 
@@ -211,6 +237,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     for (index, (arg, quoted)) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
         let mut stripped_code = false;
+        let mut stripped_in_option_name = false;
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '%' {
@@ -226,6 +253,14 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                             return Err("session Exec program contains a % field code".into());
                         }
                         stripped_code = true;
+                        // A code stripped from the option-name
+                        // portion (before any `=`) manufactures
+                        // an option name the file never wrote:
+                        // `--%fforce` -> `--force` (proof20).
+                        // `--flag=%f` strips after `=` and stays.
+                        if cleaned.starts_with('-') && !cleaned.contains('=') {
+                            stripped_in_option_name = true;
+                        }
                     }
                     // Unknown codes (%x, %1) are not silently
                     // stripped into a different argv.
@@ -234,6 +269,9 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             } else {
                 cleaned.push(c);
             }
+        }
+        if stripped_in_option_name {
+            return Err("session Exec field code manufactures an option-like argument".into());
         }
         if stripped_code && cleaned.starts_with('-') {
             // Stripping must not manufacture an option the
@@ -1851,5 +1889,29 @@ mod proof19_tests {
         }
         let env = build_session_env("de_DE.UTF-8", SessionKind::Wayland);
         assert!(env.iter().any(|e| e == "LANG=de_DE.UTF-8"), "{env:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_exec_field_code_inside_option_name_refused() {
+        assert!(parse_exec_argv("prog --%fforce").is_err());
+        assert!(parse_exec_argv("prog --fo%frce").is_err());
+        assert!(parse_exec_argv("prog --flag=%f").is_ok());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof20_run_bounded_grandchild_stdout_does_not_hang() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_bounded("/bin/sh", &["-c", "sleep 30 & exit 0"]));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(8));
+        assert!(
+            matches!(got, Ok(Ok((true, _)))),
+            "run_bounded hung: {got:?}"
+        );
     }
 }

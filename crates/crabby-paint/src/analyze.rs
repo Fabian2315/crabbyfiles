@@ -32,7 +32,7 @@
 //!   surprise. Planning only; execution is the host's.
 //!
 //! Hostile-input rules: inconsistent canvases refused,
-//! parameters clamped/sanitised, allocations bounded by
+//! parameters refused, allocations bounded by
 //! the canvas caps, no panics, deterministic (no RNG).
 
 use crate::canonical::is_format_control;
@@ -274,21 +274,23 @@ fn scale_color(px: u32, old_luma: f32, new_luma: f32) -> u32 {
 }
 
 /// CLAHE: contrast-limited adaptive histogram equalisation.
-/// `tiles` is the grid edge (clamped 1..=32, and to the
+/// `tiles` is the grid edge (`1..=32`, no more than the
 /// image size), `clip_limit` caps each tile histogram bin
-/// at that multiple of the average bin count (clamped
-/// 1..=64, NaN = 4) with excess redistributed evenly.
-/// Tile mappings are bilinearly blended to hide seams.
+/// at that multiple of the average bin count (`1..=64`)
+/// with excess redistributed evenly. Out-of-range
+/// parameters are refused, not clamped/defaulted
+/// (proof20). Tile mappings are bilinearly blended.
 pub fn clahe(canvas: &Canvas, tiles: u32, clip_limit: f32) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas)
+        || !(1..=32).contains(&tiles)
+        || tiles > canvas.width
+        || tiles > canvas.height
+        || !(1.0..=64.0).contains(&clip_limit)
+    {
         return None;
     }
-    let tiles = tiles.clamp(1, 32).min(canvas.width).min(canvas.height) as usize;
-    let clip = if clip_limit.is_nan() {
-        4.0
-    } else {
-        clip_limit.clamp(1.0, 64.0)
-    };
+    let tiles = tiles as usize;
+    let clip = clip_limit;
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     // Per-tile LUTs.
     let mut luts: Vec<[u8; 256]> = Vec::with_capacity(tiles * tiles);
@@ -376,11 +378,20 @@ pub struct EdgeMap {
 impl EdgeMap {
     /// Render as a black-on-white canvas (or inverted).
     pub fn to_canvas(&self, invert: bool) -> Option<Canvas> {
-        // Hand-built maps may disagree with their geometry;
-        // never hand back an inconsistent canvas as success.
-        if self.width > MAX_CANVAS_DIM
+        // Hand-built maps may disagree with their geometry
+        // or their own count/density; never hand back an
+        // inconsistent canvas as success (proof20).
+        let count = self.edges.iter().filter(|&&e| e).count();
+        let total = self.width as u64 * self.height as u64;
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_CANVAS_DIM
             || self.height > MAX_CANVAS_DIM
             || self.edges.len() > MAX_ANALYZE_PIXELS
+            || self.edges.len() as u64 != total
+            || self.edge_count != count
+            || !self.density.is_finite()
+            || (self.density - count as f32 / total as f32).abs() > 1e-6
         {
             return None;
         }
@@ -401,10 +412,14 @@ impl EdgeMap {
 
 /// Canny edge detection. Thresholds are gradient magnitudes
 /// in Sobel units (a hard black/white step gives ~1020);
-/// `low`/`high` are clamped to 0..=2040 and ordered.
-/// Images smaller than 3x3 yield an empty map.
+/// `low <= high`, both in `0..=2040`, else refused
+/// (proof20). Images smaller than 3x3 yield an empty map.
 pub fn canny_edges(canvas: &Canvas, low: f32, high: f32) -> Option<EdgeMap> {
-    if !usable(canvas) {
+    if !usable(canvas)
+        || !(0.0..=2040.0).contains(&low)
+        || !(0.0..=2040.0).contains(&high)
+        || low > high
+    {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -418,17 +433,6 @@ pub fn canny_edges(canvas: &Canvas, low: f32, high: f32) -> Option<EdgeMap> {
             density: 0.0,
         });
     }
-    let low = if low.is_nan() {
-        50.0
-    } else {
-        low.clamp(0.0, 2040.0)
-    };
-    let high = if high.is_nan() {
-        150.0
-    } else {
-        high.clamp(0.0, 2040.0)
-    };
-    let (low, high) = (low.min(high), low.max(high));
     // Luma plane + 3x3 Gaussian-ish blur [1 2 1]^2 / 16.
     let raw: Vec<f32> = canvas.pixels.iter().map(|&px| luma(px)).collect();
     let mut blur = vec![0f32; w * h];
@@ -535,16 +539,11 @@ pub fn canny_edges(canvas: &Canvas, low: f32, high: f32) -> Option<EdgeMap> {
 }
 
 /// Laplacian zero-crossing-ish edges: |4-neighbour Laplacian|
-/// above `threshold` (0..=1020, NaN = 60).
+/// above `threshold` (`0..=1020`, else refused, proof20).
 pub fn laplacian_edges(canvas: &Canvas, threshold: f32) -> Option<EdgeMap> {
-    if !usable(canvas) {
+    if !usable(canvas) || !(0.0..=1020.0).contains(&threshold) {
         return None;
     }
-    let threshold = if threshold.is_nan() {
-        60.0
-    } else {
-        threshold.clamp(0.0, 1020.0)
-    };
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let raw: Vec<f32> = canvas.pixels.iter().map(|&px| luma(px)).collect();
     let mut edges = vec![false; w * h];
@@ -640,7 +639,8 @@ pub struct PrintPlan {
 }
 
 /// Plan printing a `width`x`height` image. Margins are mm
-/// per side (clamped so the printable area stays positive).
+/// per side and must leave a positive printable area;
+/// out-of-range margins are refused (proof20).
 pub fn plan_print(
     width: u32,
     height: u32,
@@ -654,11 +654,10 @@ pub fn plan_print(
     }
     let (pw, ph) = paper.mm();
     let (pw, ph) = if landscape { (ph, pw) } else { (pw, ph) };
-    let margin = if margin_mm.is_nan() {
-        10.0
-    } else {
-        margin_mm.clamp(0.0, (pw.min(ph) / 2.0 - 1.0).max(0.0))
-    };
+    if !(0.0..=(pw.min(ph) / 2.0 - 1.0).max(0.0)).contains(&margin_mm) {
+        return None;
+    }
+    let margin = margin_mm;
     let printable = (pw - 2.0 * margin, ph - 2.0 * margin);
     let (iw, ih) = (width as f32, height as f32);
     let (image_mm, cropped_px) = match fit {
@@ -740,22 +739,19 @@ pub fn plan_poster(
     if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
         return None;
     }
-    if !target_width_mm.is_finite() || target_width_mm <= 0.0 {
+    if !target_width_mm.is_finite() || target_width_mm <= 0.0 || target_width_mm > 100_000.0 {
         return None;
     }
-    let target_width_mm = target_width_mm.min(100_000.0);
     let (pw, ph) = paper.mm();
-    let margin = if margin_mm.is_nan() {
-        10.0
-    } else {
-        margin_mm.clamp(0.0, (pw.min(ph) / 2.0 - 1.0).max(0.0))
-    };
+    if !(0.0..=(pw.min(ph) / 2.0 - 1.0).max(0.0)).contains(&margin_mm) {
+        return None;
+    }
+    let margin = margin_mm;
     let printable = (pw - 2.0 * margin, ph - 2.0 * margin);
-    let overlap = if overlap_mm.is_nan() {
-        10.0
-    } else {
-        overlap_mm.clamp(0.0, printable.0.min(printable.1) / 2.0)
-    };
+    if !(0.0..=printable.0.min(printable.1) / 2.0).contains(&overlap_mm) {
+        return None;
+    }
+    let overlap = overlap_mm;
     let target_height_mm = target_width_mm * height as f32 / width as f32;
     let sheets_for = |target: f32, printable: f32| -> u32 {
         if target <= printable {
@@ -796,7 +792,8 @@ pub enum BatchOp {
     ResizeFit { max_width: u32, max_height: u32 },
     /// Resize to exactly this size (distorts).
     ResizeExact { width: u32, height: u32 },
-    /// Scale by a factor (0.01..=16, sanitised).
+    /// Scale by a factor (`0.01..=16`; outside is a
+    /// per-item error, as is a result past the canvas cap).
     Scale { factor: f32 },
     /// Convert format (extension label, e.g. "png").
     Convert { format: String },
@@ -944,13 +941,22 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
                     h = *height;
                 }
                 BatchOp::Scale { factor } => {
-                    let factor = if factor.is_nan() {
-                        1.0
-                    } else {
-                        factor.clamp(0.01, 16.0)
-                    };
-                    w = ((w as f32 * factor).round() as u32).clamp(1, MAX_CANVAS_DIM);
-                    h = ((h as f32 * factor).round() as u32).clamp(1, MAX_CANVAS_DIM);
+                    if !(0.01..=16.0).contains(factor) {
+                        error = Some(format!("scale factor {factor} is outside 0.01..=16"));
+                        break;
+                    }
+                    let nw = (w as f32 * factor).round();
+                    let nh = (h as f32 * factor).round();
+                    if nw < 1.0
+                        || nh < 1.0
+                        || nw > MAX_CANVAS_DIM as f32
+                        || nh > MAX_CANVAS_DIM as f32
+                    {
+                        error = Some("scaled size is outside the canvas cap".into());
+                        break;
+                    }
+                    w = nw as u32;
+                    h = nh as u32;
                 }
                 BatchOp::Convert { format } => {
                     let f = format.trim().trim_start_matches('.').to_ascii_lowercase();
@@ -1168,11 +1174,11 @@ mod tests {
         // Clip limit bounds the stretch by design; the
         // range still widens well past the original 40..=60.
         assert!(lumas.iter().cloned().fold(0f32, f32::max) > 110.0);
-        // Flat image unchanged; hostile params sanitised.
+        // Flat image unchanged; hostile params refused.
         let flat = Canvas::new(8, 8, 0xff40_4040);
         assert_eq!(equalize_histogram(&flat).unwrap().pixels, flat.pixels);
-        assert!(clahe(&c, 0, f32::NAN).is_some());
-        assert!(clahe(&c, u32::MAX, f32::INFINITY).is_some());
+        assert!(clahe(&c, 0, f32::NAN).is_none());
+        assert!(clahe(&c, u32::MAX, f32::INFINITY).is_none());
     }
 
     #[test]
@@ -1201,13 +1207,14 @@ mod tests {
         assert_eq!(flat.edge_count, 0);
         let lap = laplacian_edges(&c, 60.0).unwrap();
         assert!(lap.edge_count > 0);
-        // Tiny image: empty map, no panic.
+        // Tiny image: empty map; bad thresholds refused.
         assert_eq!(
-            canny_edges(&Canvas::new(2, 2, 0), f32::NAN, f32::NAN)
+            canny_edges(&Canvas::new(2, 2, 0), 50.0, 150.0)
                 .unwrap()
                 .edge_count,
             0
         );
+        assert!(canny_edges(&Canvas::new(2, 2, 0), f32::NAN, f32::NAN).is_none());
     }
 
     #[test]

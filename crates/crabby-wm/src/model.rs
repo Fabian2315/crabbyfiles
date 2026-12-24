@@ -62,8 +62,11 @@ impl Geo {
             && self.y < other.bottom()
             && other.y < self.bottom()
     }
-    /// Shrink by `n` on every side (never below 1x1).
+    /// Shrink by `n` on every side (never below 1x1, and
+    /// never escaping the rect: an oversized inset on a
+    /// tiny area used to land wholly outside it, proof20).
     pub fn inset(&self, n: i32) -> Geo {
+        let n = n.max(0).min(((self.w.min(self.h).max(1) - 1) / 2).max(0));
         Geo::new(
             self.x.saturating_add(n),
             self.y.saturating_add(n),
@@ -217,8 +220,9 @@ pub fn layout_rects(kind: LayoutKind, area: Geo, n: usize, cfg: &LayoutConfig) -
     }
     let n = n.min(MAX_TILES);
     let cfg = &cfg.sanitized();
-    let inner = area.sanitized().inset(cfg.outer_gap);
-    match kind {
+    let area = area.sanitized();
+    let inner = area.inset(cfg.outer_gap);
+    let rects = match kind {
         LayoutKind::Bsp => {
             let mut out = Vec::with_capacity(n);
             bsp(inner, n, cfg.gap, &mut out);
@@ -227,7 +231,10 @@ pub fn layout_rects(kind: LayoutKind, area: Geo, n: usize, cfg: &LayoutConfig) -
         LayoutKind::Grid => grid(inner, n, cfg.gap),
         LayoutKind::MasterStack => master_stack(inner, n, cfg),
         LayoutKind::Floating => unreachable!(),
-    }
+    };
+    // Containment is the promise (proof20): max gaps on a
+    // tiny area must not push tiles outside it.
+    rects.into_iter().map(|r| r.clamped_inside(area)).collect()
 }
 
 fn bsp(area: Geo, n: usize, gap: i32, out: &mut Vec<Geo>) {
@@ -422,7 +429,7 @@ pub fn snap_rect(zone: SnapZone, area: Geo, gap: i32) -> Geo {
         }
         SnapZone::Maximize => (area.x, area.y, area.w, area.h),
     };
-    Geo::new(x, y, w.max(1), h.max(1))
+    Geo::new(x, y, w.max(1), h.max(1)).clamped_inside(area)
 }
 
 /// Drag-to-edge detection: which zone a pointer at (px, py)
@@ -2559,6 +2566,29 @@ mod proof17_tests {
                 "hostile external window case {case} added: {:?}",
                 wm.windows.iter().map(|w| w.id).collect::<Vec<_>>()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_tiny_area_max_gap_rects_stay_inside() {
+        let area = Geo::new(0, 0, 10, 10);
+        let inside = |r: Geo| r.x >= 0 && r.y >= 0 && r.right() <= 10 && r.bottom() <= 10;
+        for zone in SnapZone::ALL {
+            assert!(inside(snap_rect(zone, area, 256)), "{zone:?} escaped");
+        }
+        let cfg = LayoutConfig {
+            gap: 256,
+            outer_gap: 256,
+            ..Default::default()
+        };
+        for kind in LayoutKind::ALL {
+            for r in layout_rects(kind, area, 4, &cfg) {
+                assert!(inside(r), "{kind:?} tile {r:?} escaped");
+            }
         }
     }
 }

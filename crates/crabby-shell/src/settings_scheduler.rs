@@ -552,6 +552,14 @@ impl Scheduler {
         when: DateTime,
         result: i32,
     ) -> Result<(), SchedulerError> {
+        // An impossible time is not a run (proof20): it
+        // suppressed due slots lexicographically and
+        // round-tripped as a different real time.
+        if !when.is_valid() {
+            return Err(SchedulerError::InvalidTrigger(format!(
+                "invalid run time {when:?}"
+            )));
+        }
         match self.tasks.iter_mut().find(|t| t.id == id) {
             Some(t) => {
                 t.last_run = Some(when);
@@ -589,7 +597,7 @@ impl Scheduler {
                 // run: it must not suppress due slots forever.
                 let already_ran = t
                     .last_run
-                    .map(|lr| lr >= slot && lr <= now)
+                    .map(|lr| lr.is_valid() && lr >= slot && lr <= now)
                     .unwrap_or(false);
                 if already_ran {
                     None
@@ -1419,6 +1427,45 @@ mod proof18_tests {
         assert!(
             !parsed.scheduler.enabled,
             "missing master switch defaulted on"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_scheduler_record_run_invalid_time_refused() {
+        let mut sched = Scheduler {
+            tasks: vec![Task {
+                id: "job".into(),
+                name: "Job".into(),
+                program: "crabby-backup".into(),
+                args: vec![],
+                trigger: Trigger::Daily { hour: 9, min: 0 },
+                enabled: true,
+                missed: MissedPolicy::RunOnce,
+                last_run: None,
+                last_result: None,
+            }],
+            enabled: true,
+        };
+        let bad = DateTime {
+            year: 2026,
+            month: 12,
+            day: 18,
+            hour: 9,
+            min: 60,
+        };
+        assert!(
+            sched.record_run("job", bad, 0).is_err(),
+            "impossible run time accepted"
+        );
+        let now = DateTime::new(2026, 12, 18, 10, 0).unwrap();
+        assert_eq!(
+            sched.due_tasks(now).len(),
+            1,
+            "invalid last_run suppressed due task"
         );
     }
 }

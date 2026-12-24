@@ -194,6 +194,9 @@ pub(crate) fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
     // ambiguous — first-wins hid a GPS block behind a clean
     // first block. Ambiguity reads as no EXIF, never as the
     // convenient half.
+    if !crate::metadata::container_has_image(data) {
+        return None;
+    }
     let mut found: Option<&[u8]> = None;
     if data.starts_with(&[0xFF, 0xD8]) {
         // JPEG segments until SOS/EOI.
@@ -1433,7 +1436,10 @@ mod tests {
         jpeg.extend_from_slice(&len.to_be_bytes());
         jpeg.extend_from_slice(b"Exif\0\0");
         jpeg.extend_from_slice(&tiff);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         jpeg
     }
 
@@ -1512,9 +1518,9 @@ mod tests {
     fn png_exif_chunk() {
         // Reuse the TIFF blob from the JPEG fixture inside a PNG eXIf.
         let jpeg = exif_jpeg();
-        let tiff = &jpeg[12..jpeg.len() - 2];
+        let tiff = &jpeg[12..jpeg.len() - 26];
         let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
-        let mut chunk = |png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
+        let chunk = |png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
             png.extend_from_slice(&(body.len() as u32).to_be_bytes());
             png.extend_from_slice(kind);
             png.extend_from_slice(body);
@@ -1523,6 +1529,11 @@ mod tests {
         };
         chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
         chunk(&mut png, b"eXIf", tiff);
+        chunk(
+            &mut png,
+            b"IDAT",
+            &[0x78, 0x01, 0x01, 4, 0, 0xFB, 0xFF, 0, 0, 0, 0, 0, 4, 0, 1],
+        );
         chunk(&mut png, b"IEND", &[]);
         let fields = parse_exif_fields(&png);
         assert!(fields.iter().any(|(l, v)| l == "ISO" && v == "400"));
@@ -1845,7 +1856,13 @@ mod hostile_exif_tests {
         jpeg.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
         jpeg.extend_from_slice(b"Exif\0\0");
         jpeg.extend_from_slice(tiff);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        // SOF0 + SOS + scan byte: a metadata claim needs an
+        // image to attach to (container_has_image), so a bare
+        // SOI+APP1+EOI stub now reports no EXIF by design.
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         jpeg
     }
 

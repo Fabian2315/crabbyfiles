@@ -31,7 +31,7 @@
 //!
 //! Hostile-input rules: inconsistent canvases refused,
 //! pixel counts capped at [`MAX_SUPERPIXEL_PIXELS`], region
-//! and seed counts clamped, iterations capped, no panics.
+//! and seed counts/iterations refused past caps, no panics.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -134,12 +134,13 @@ impl SuperpixelMap {
     }
 }
 
-/// SLIC superpixels: approximately `k` regions (clamped to
-/// `1..=`[`MAX_SUPERPIXELS`] and to the pixel count),
-/// `compactness` (clamped `0.1..=100`, typical 5–20; higher
+/// SLIC superpixels: approximately `k` regions
+/// (`1..=`[`MAX_SUPERPIXELS`], capped by the pixel count),
+/// `compactness` in `0.1..=100` (typical 5–20; higher
 /// = more regular shapes, lower = tighter colour adherence),
-/// `iterations` clamped to `1..=`[`MAX_SLIC_ITERATIONS`]
-/// (10 is plenty). Centres start on a regular grid nudged
+/// `iterations` in `1..=`[`MAX_SLIC_ITERATIONS`]
+/// (10 is plenty); outside is refused (proof20).
+/// Centres start on a regular grid nudged
 /// to the lowest-gradient pixel in their 3×3 neighbourhood,
 /// per the original paper. Empty regions are dropped and
 /// labels compacted, so the returned count may be under `k`
@@ -151,18 +152,16 @@ pub fn slic(
     compactness: f32,
     iterations: usize,
 ) -> Option<SuperpixelMap> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas)
+        || !(1..=MAX_SUPERPIXELS).contains(&k)
+        || !(0.1..=100.0).contains(&compactness)
+        || !(1..=MAX_SLIC_ITERATIONS).contains(&iterations)
+    {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let n = w * h;
-    let k = k.clamp(1, MAX_SUPERPIXELS).min(n);
-    let compactness = if compactness.is_finite() {
-        compactness.clamp(0.1, 100.0)
-    } else {
-        10.0
-    };
-    let iterations = iterations.clamp(1, MAX_SLIC_ITERATIONS);
+    let k = k.min(n);
     // Work cap: pixels x iterations bounded (the search
     // windows revisit each pixel a few times per round).
     let iterations = iterations.min((67_108_864usize / n.max(1)).max(1));
@@ -399,20 +398,21 @@ pub fn region_adjacency(map: &SuperpixelMap) -> Vec<Adjacency> {
 }
 
 /// Merge adjacent regions whose mean colours are within
-/// `threshold` (RGB Euclidean distance, sanitised
-/// `0..=442`): union-find over the adjacency graph, then
-/// relabel compactly and recompute centres as count-weighted
+/// `threshold` (RGB Euclidean distance, `0..=442`):
+/// union-find over the adjacency graph, then relabel
+/// compactly and recompute centres as count-weighted
 /// means. Returns the merged map; region count only ever
-/// shrinks. An inconsistent map is returned unchanged.
+/// shrinks. An inconsistent map or out-of-range threshold
+/// yields the empty refusal map (proof20).
 pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
-    if !map.centers_consistent() {
-        return map.clone();
+    if !map.centers_consistent() || !(0.0..=442.0).contains(&threshold) {
+        return SuperpixelMap {
+            width: 0,
+            height: 0,
+            labels: Vec::new(),
+            centers: Vec::new(),
+        };
     }
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(0.0, 442.0)
-    } else {
-        0.0
-    };
     let n = map.centers.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -588,12 +588,13 @@ pub struct GrownRegion {
 
 /// Adaptive region growing from `(seed_x, seed_y)`: a
 /// neighbour joins when its RGB distance to the region's
-/// *running mean* is within `tolerance` (sanitised
+/// *running mean* is within `tolerance` (
 /// `0..=442`), so the region can follow a gradual ramp the
 /// fixed-seed wand would stop on — and, honestly, can also
 /// leak across a soft edge for the same reason; tolerance
 /// is the control. 4- or 8-connectivity. `None` on an
-/// inconsistent canvas or out-of-bounds seed.
+/// inconsistent canvas, out-of-bounds seed, or tolerance
+/// outside `0..=442` (proof20).
 pub fn region_grow(
     canvas: &Canvas,
     seed_x: u32,
@@ -604,11 +605,9 @@ pub fn region_grow(
     if !canvas_ok(canvas) || seed_x >= canvas.width || seed_y >= canvas.height {
         return None;
     }
-    let tolerance = if tolerance.is_finite() {
-        tolerance.clamp(0.0, 442.0)
-    } else {
-        0.0
-    };
+    if !(0.0..=442.0).contains(&tolerance) {
+        return None;
+    }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let mut mask = vec![false; w * h];
     let seed_idx = seed_y as usize * w + seed_x as usize;
@@ -719,7 +718,8 @@ mod tests {
         let map = slic(&flat, 9, 10.0, 5).unwrap();
         assert!(map.region_count() >= 1);
         let tiny = Canvas::new(1, 1, 0xffff_ffff);
-        let map = slic(&tiny, 100, f32::NAN, 0).unwrap();
+        assert!(slic(&tiny, 100, f32::NAN, 0).is_none());
+        let map = slic(&tiny, 100, 10.0, 5).unwrap();
         assert_eq!(map.region_count(), 1);
         let bad = Canvas {
             width: 5,

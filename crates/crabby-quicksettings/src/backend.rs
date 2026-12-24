@@ -978,8 +978,14 @@ pub fn write_brightness(device: &Path, percent: u8) -> Result<u32, String> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("brightness is not a regular file; refusing to write through it".into());
     }
-    // The panel floor: never write a black panel via this API.
-    let percent = percent.clamp(5, 100);
+    // Refuse, don't clamp (proof20): a forged percent
+    // outside the panel floor..=100 is not a request this
+    // API honours, and must never verify against its clamp.
+    if !(5..=100).contains(&percent) {
+        return Err(format!(
+            "brightness percent {percent} outside 5..=100; refusing"
+        ));
+    }
     let value = brightness_value(percent, max);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).truncate(true);
@@ -1015,6 +1021,17 @@ pub fn execute_plan(
 ) -> BackendOutcome {
     let mut prior_attempts: Vec<Vec<String>> = Vec::new();
     let mut prior_reasons: Vec<String> = Vec::new();
+    // A directly-forged plan must not clamp-apply and verify
+    // (proof20): brightness outside 5..=100 refuses whole,
+    // before sysfs or brightnessctl.
+    if let Change::Slider(Slider::Brightness, v) = plan.change {
+        if !(5..=100).contains(&v) {
+            return BackendOutcome::Unavailable {
+                argv: Vec::new(),
+                reason: format!("brightness percent {v} outside 5..=100; refusing"),
+            };
+        }
+    }
     if let Change::Slider(Slider::Brightness, v) = plan.change {
         if let Some(device) = find_backlight(sysfs_root) {
             if dry_run {
@@ -1039,7 +1056,7 @@ pub fn execute_plan(
                     // value or rounds back to the same percent;
                     // anything further off still disagrees.
                     let max = read_sysfs_u32(&device.join("max_brightness")).unwrap_or(0);
-                    let want_percent = v.clamp(5, 100) as u64;
+                    let want_percent = v as u64;
                     // No actual_brightness = unverified
                     // (proof14): falling back to the requested
                     // `brightness` file verified itself.
@@ -2458,6 +2475,74 @@ mod proof19_tests {
         // ambiguous and must not verify wifi-off.
         let text = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n\
                     0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    use crate::model::QuickState;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof20_forged_brightness_plan_refused_not_clamp_verified() {
+        let dir = std::env::temp_dir().join(format!("crabby-qs-proof20-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = dir.join("intel_backlight");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("max_brightness"), "255").unwrap();
+        std::fs::write(device.join("brightness"), "10").unwrap();
+        std::fs::write(device.join("actual_brightness"), "255").unwrap();
+        let state = QuickState::default();
+        let mut p = state.plan(Change::Slider(Slider::Brightness, 50)).unwrap();
+        p.change = Change::Slider(Slider::Brightness, 255);
+        let outcome = execute_plan(&p, &mut OkRunner, &dir, false);
+        let after = std::fs::read_to_string(device.join("brightness")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !matches!(
+                outcome,
+                BackendOutcome::Applied {
+                    verified: Some(true),
+                    ..
+                }
+            ),
+            "forged brightness verified: {outcome:?}"
+        );
+        assert_eq!(after, "10", "forged brightness written");
+    }
+    #[test]
+    fn proof20_pactl_incoherent_raw_percent_db_unverifiable() {
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "pactl",
+                // Main canonical shape (padded percent, cubic
+                // dB): raw 0 cannot describe 50% / 0.00 dB.
+                "Volume: front-left: 0 /  50% / 0.00 dB"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "pactl",
+                "Volume: front-left: 32768 /  50% / -18.06 dB"
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn proof20_rfkill_leading_zero_index_alias_unverifiable() {
+        let text = "00: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n0: phy1: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n";
         assert_eq!(
             parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
             None

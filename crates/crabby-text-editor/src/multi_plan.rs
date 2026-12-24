@@ -681,14 +681,19 @@ fn increment_one(
     // orders of magnitude (1e3 -> 2e3).
     let after = bytes.get(e).copied();
     let before = if s > 0 { Some(bytes[s - 1]) } else { None };
-    let part_of_literal = matches!(after, Some(b'_'))
+    // Identifier-glued digits and 0b/0o literals too
+    // (proof20: 0b101 incremented to 1b101, abc123 to
+    // abc124; transforms::adjust_number refuses these).
+    let radix_literal = !hex
+        && body_start + 1 < e
+        && bytes[body_start] == b'0'
+        && matches!(bytes[body_start + 1], b'b' | b'B' | b'o' | b'O');
+    let part_of_literal = radix_literal
+        || matches!(after, Some(b'_'))
+        || after.is_some_and(|b| b.is_ascii_alphanumeric())
         || (after == Some(b'.') && bytes.get(e + 1).is_some_and(|b| b.is_ascii_digit()))
-        || (matches!(after, Some(b'e' | b'E'))
-            && bytes
-                .get(e + 1)
-                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-')))
-        || matches!(before, Some(b'_' | b'.'))
-        || (matches!(before, Some(b'e' | b'E')) && s >= 2 && bytes[s - 2].is_ascii_digit());
+        || before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || matches!(before, Some(b'.'));
     if part_of_literal {
         return Err("selection is part of a non-integer number".to_string());
     }

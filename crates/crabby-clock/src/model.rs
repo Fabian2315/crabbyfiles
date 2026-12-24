@@ -2325,6 +2325,10 @@ impl FocusSession {
             }
             TimerState::Idle | TimerState::Finished => {
                 self.state = TimerState::Idle;
+                // A forged end instant must not survive the
+                // re-arm: Idle carrying an end is a state
+                // every save refuses (proof 20).
+                self.ends_at_ms = None;
                 self.remaining_when_paused_ms = self.phase_duration_ms();
                 self.phase_credit_ms = self.phase_duration_ms();
             }

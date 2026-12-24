@@ -66,8 +66,38 @@ impl Locale {
         // (fr-FR-FR) are junk.
         let mut stage = 0u8; // 0 script, 1 region, 2 variant
         let mut seen_variants: Vec<String> = Vec::new();
-        let mut shape_ok = subtags.len() <= 4;
+        let mut shape_ok = subtags.len() <= 12;
+        let mut ext_singletons: Vec<String> = Vec::new();
+        let mut in_extension = false;
+        let mut ext_has_subtag = false;
         for t in &subtags {
+            // BCP 47 extension / private-use singletons
+            // (fr-FR-u-ca-buddhist, de-DE-x-private): the
+            // singleton needs at least one following
+            // 2-8 alnum subtag; contents are ignored.
+            if t.len() == 1 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
+                if in_extension && !ext_has_subtag {
+                    shape_ok = false;
+                    break;
+                }
+                let folded = t.to_ascii_lowercase();
+                if ext_singletons.contains(&folded) {
+                    shape_ok = false;
+                    break;
+                }
+                ext_singletons.push(folded);
+                in_extension = true;
+                ext_has_subtag = false;
+                continue;
+            }
+            if in_extension {
+                if !(2..=8).contains(&t.len()) || !t.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    shape_ok = false;
+                    break;
+                }
+                ext_has_subtag = true;
+                continue;
+            }
             let alpha = t.chars().all(|c| c.is_ascii_alphabetic());
             let digit = t.chars().all(|c| c.is_ascii_digit());
             let alnum = t.chars().all(|c| c.is_ascii_alphanumeric());
@@ -95,6 +125,9 @@ impl Locale {
                 }
                 seen_variants.push(folded);
             }
+        }
+        if in_extension && !ext_has_subtag {
+            shape_ok = false;
         }
         if !shape_ok {
             return None;

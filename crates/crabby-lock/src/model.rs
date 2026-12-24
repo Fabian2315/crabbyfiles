@@ -463,6 +463,14 @@ fn fold_for_sensitivity(text: &str) -> String {
             '\u{b3}' => '3',
             '\u{2074}'..='\u{2079}' => char::from_u32('4' as u32 + c as u32 - 0x2074).unwrap_or(c),
             '\u{2080}'..='\u{2089}' => char::from_u32('0' as u32 + c as u32 - 0x2080).unwrap_or(c),
+            // Dingbat / negative-circled / double-circled
+            // digits (proof20): a code written in them is
+            // still a code. 10-forms are left unfolded.
+            '\u{24ff}' => '0',
+            '\u{2776}'..='\u{277e}' => char::from_u32('1' as u32 + c as u32 - 0x2776).unwrap_or(c),
+            '\u{2780}'..='\u{2788}' => char::from_u32('1' as u32 + c as u32 - 0x2780).unwrap_or(c),
+            '\u{278a}'..='\u{2792}' => char::from_u32('1' as u32 + c as u32 - 0x278a).unwrap_or(c),
+            '\u{24f5}'..='\u{24fd}' => char::from_u32('1' as u32 + c as u32 - 0x24f5).unwrap_or(c),
             _ => c,
         };
         // Mathematical alphanumeric, circled/parenthesised
@@ -849,6 +857,9 @@ impl MediaSession {
             // Nothing to play: a stopped/empty session stays
             // stopped instead of claiming to play silence.
             PlaybackState::Stopped if self.duration_secs <= 0 => PlaybackState::Stopped,
+            // Same for a paused empty/stale session (proof20):
+            // toggling must not claim to play silence.
+            PlaybackState::Paused if self.duration_secs <= 0 => PlaybackState::Paused,
             _ => PlaybackState::Playing,
         };
     }
@@ -947,7 +958,7 @@ impl BatteryStatus {
                 Some(percent as u8)
             },
             state,
-            minutes_remaining: minutes_remaining.filter(|m| (0..=7 * 24 * 60).contains(m)),
+            minutes_remaining: minutes_remaining.filter(|m| (1..=7 * 24 * 60).contains(m)),
         }
     }
     /// Honest absent-battery state (desktop / VM / no sysfs entry).
@@ -982,13 +993,13 @@ impl BatteryStatus {
                 format!("Battery {p}% · not charging")
             }
             (BatteryState::Charging, Some(p)) => match self.minutes_remaining {
-                Some(m) if (0..=7 * 24 * 60).contains(&m) => {
+                Some(m) if (1..=7 * 24 * 60).contains(&m) => {
                     format!("Battery {p}% · charging, {} to full", fmt_mins(m))
                 }
                 _ => format!("Battery {p}% · charging"),
             },
             (BatteryState::Discharging, Some(p)) => match self.minutes_remaining {
-                Some(m) if (0..=7 * 24 * 60).contains(&m) => {
+                Some(m) if (1..=7 * 24 * 60).contains(&m) => {
                     format!("Battery {p}% · {} left", fmt_mins(m))
                 }
                 _ => format!("Battery {p}%"),
@@ -1012,6 +1023,9 @@ fn fmt_mins(m: i64) -> String {
 pub enum NetworkKind {
     Wifi,
     Ethernet,
+    /// Default route through a tunnel interface (wg/tun/...):
+    /// online, but not Ethernet (proof20).
+    Tunnel,
     Offline,
     AirplaneMode,
 }
@@ -1060,12 +1074,18 @@ impl NetworkStatus {
                 None => "Wi-Fi".into(),
             },
             NetworkKind::Ethernet => "Ethernet".into(),
+            NetworkKind::Tunnel => "Tunnel".into(),
             NetworkKind::Offline => "Offline".into(),
             NetworkKind::AirplaneMode => "Airplane mode".into(),
         };
         // A forged Offline/Airplane status must not claim a
         // VPN (proof16): the claim needs a live link kind.
-        if self.vpn_active && matches!(self.kind, NetworkKind::Wifi | NetworkKind::Ethernet) {
+        if self.vpn_active
+            && matches!(
+                self.kind,
+                NetworkKind::Wifi | NetworkKind::Ethernet | NetworkKind::Tunnel
+            )
+        {
             format!("{base} · VPN on")
         } else {
             base
@@ -3466,5 +3486,47 @@ mod proof19_tests {
             3600,
             -100_000
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_dingbat_digit_code_is_sensitive() {
+        assert!(notification_is_sensitive("Mail", "➊➋➌➍➎➏", "", ""));
+        assert!(notification_is_sensitive("Mail", "⓵⓶⓷⓸⓹⓺", "", ""));
+        assert!(notification_is_sensitive("Mail", "➀➁➂➃➄➅", "", ""));
+    }
+    #[test]
+    fn proof20_battery_zero_minutes_is_unknown() {
+        assert_eq!(
+            BatteryStatus::new(50, BatteryState::Charging, Some(0)).label(),
+            "Battery 50% · charging"
+        );
+        let forged = BatteryStatus {
+            percent: Some(50),
+            state: BatteryState::Discharging,
+            minutes_remaining: Some(0),
+        };
+        assert_eq!(forged.label(), "Battery 50%");
+    }
+    #[test]
+    fn proof20_paused_empty_media_does_not_play() {
+        let mut m = MediaSession {
+            title: "t".into(),
+            artist: String::new(),
+            album: String::new(),
+            state: PlaybackState::Paused,
+            position_secs: 0,
+            duration_secs: 0,
+            volume: None,
+            can_next: false,
+            can_previous: false,
+            can_play_pause: true,
+            can_control: true,
+        };
+        m.toggle();
+        assert_eq!(m.state, PlaybackState::Paused);
     }
 }

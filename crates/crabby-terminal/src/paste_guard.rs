@@ -170,8 +170,25 @@ impl PasteReport {
     /// (plain paste submitting lines). A dangerous-looking
     /// single line with no trailing newline only gets *typed*,
     /// so the user still has to press Enter themselves.
+    /// Effective risk: pub fields let a forged report claim
+    /// Clean over Danger findings (proof 20), so the
+    /// findings themselves are part of the verdict. A
+    /// findings list past any real report's size fails
+    /// closed as Danger rather than being scanned whole.
+    fn effective_risk(&self) -> PasteRisk {
+        if self.findings.len() > 4096 {
+            return PasteRisk::Danger;
+        }
+        self.findings
+            .iter()
+            .map(|f| f.risk)
+            .max()
+            .unwrap_or(PasteRisk::Clean)
+            .max(self.risk)
+    }
+
     pub fn should_confirm(&self) -> bool {
-        self.risk == PasteRisk::Danger && self.submitting_lines > 0
+        self.effective_risk() == PasteRisk::Danger && self.submitting_lines > 0
     }
 
     /// Compact status-bar summary, e.g.
@@ -179,14 +196,15 @@ impl PasteReport {
     /// `None` for a clean paste (the caller shows its usual
     /// "Pasted from clipboard").
     pub fn summary(&self) -> Option<String> {
-        if self.risk == PasteRisk::Clean {
+        let risk = self.effective_risk();
+        if risk == PasteRisk::Clean {
             return None;
         }
         // Highest risk first: three notices must not crowd
         // the Danger finding (or "runs on paste") out of the
         // three-label summary (proof round 9).
         let mut ranked: Vec<(PasteRisk, &'static str)> = Vec::new();
-        for f in &self.findings {
+        for f in self.findings.iter().take(4096) {
             let label = f.kind.label();
             if !ranked.iter().any(|(_, l)| *l == label) {
                 ranked.push((f.risk, label));
@@ -195,7 +213,7 @@ impl PasteReport {
         ranked.sort_by_key(|(risk, _)| std::cmp::Reverse(*risk));
         let mut labels: Vec<&'static str> = ranked.iter().take(3).map(|(_, l)| *l).collect();
         if self.submitting_lines > 0
-            && self.risk == PasteRisk::Danger
+            && risk == PasteRisk::Danger
             && !labels.contains(&FindingKind::AutoSubmits.label())
         {
             if labels.len() == 3 {
@@ -204,7 +222,7 @@ impl PasteReport {
                 labels.push(FindingKind::AutoSubmits.label());
             }
         }
-        let head = match self.risk {
+        let head = match risk {
             PasteRisk::Danger => "paste warning",
             _ => "pasted",
         };
@@ -253,7 +271,12 @@ fn logical_lines(text: &str) -> Vec<(&str, bool)> {
 /// wrapper is spelled. The word after a wrapper (past its
 /// flags/assignments) is also a command-position word.
 const COMMAND_WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "exec", "xargs", "nice", "nohup", "time", "stdbuf", "timeout",
+    "sudo", "doas", "env", "command", "exec", "xargs", "nice", "nohup", "time", "stdbuf",
+    "timeout",
+    // Multicall binaries run the next word as the command:
+    // `curl … | busybox sh` is a pipe into a shell
+    // (proof 20).
+    "busybox", "toybox",
 ];
 
 fn is_assignment(word: &str) -> bool {
@@ -651,10 +674,22 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
             max_risk = risk;
         }
         // One finding per (kind, line); duplicates add noise.
-        if findings.len() < MAX_FINDINGS
-            && !findings.iter().any(|f| f.kind == kind && f.line == line)
-        {
+        if findings.iter().any(|f| f.kind == kind && f.line == line) {
+            return;
+        }
+        if findings.len() < MAX_FINDINGS {
             findings.push(PasteFinding { risk, kind, line });
+        } else if risk == PasteRisk::Danger {
+            // A Danger finding evicts a stored Notice: 64
+            // notices must not crowd the actual danger out
+            // of the summary (proof 20).
+            if let Some(slot) = findings
+                .iter_mut()
+                .rev()
+                .find(|f| f.risk != PasteRisk::Danger)
+            {
+                *slot = PasteFinding { risk, kind, line };
+            }
         }
     };
 
@@ -775,7 +810,11 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
             .any(|c| SHELLS.contains(&c.as_str()) || matches!(c.as_str(), "eval" | "source" | "."))
         {
             for inner in quoted_substrings(line) {
-                if inner.contains('|') || inner.contains("$(") {
+                // Every quoted shell/eval string is analysed,
+                // not only pipe/substitution shapes:
+                // `bash -c 'rm -rf /'` hid a recursive delete
+                // (proof 20). Bounded total.
+                if nested.len() < 256 {
                     nested.push((*idx, inner));
                 }
             }
@@ -814,7 +853,8 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         // command/process substitution (or backticks) under
         // eval/source/a shell executes what it downloads
         // exactly like `curl | sh` (proof 14).
-        let substitution = line.contains("$(") || line.contains("<(") || line.contains('`');
+        let substitution =
+            line.contains("$(") || line.contains("<(") || line.contains(">(") || line.contains('`');
         // Tokens, not just command words: the fetcher hides
         // inside quotes/substitution (`eval "$(curl …)"`).
         let words: Vec<String> = toks
