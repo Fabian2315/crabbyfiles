@@ -644,6 +644,13 @@ pub fn transfer_color(canvas: &mut Canvas, reference: &Canvas, strength: f32) ->
     let mut changed = 0usize;
     for px in &mut canvas.pixels {
         if *px >> 24 == 0 {
+            // Canonicalise like the sibling passes: alpha-0
+            // stored RGB must not survive a successful pass
+            // (proof24).
+            if *px != 0 {
+                changed += 1;
+                *px = 0;
+            }
             continue;
         }
         let c = channels(*px);

@@ -181,13 +181,20 @@ pub fn parse_canonical_bool(s: &str) -> Option<bool> {
 }
 
 /// Parse a canonically-spelled ARGB colour: exactly eight
-/// lower-case hex digits, as `{:08x}` writes.
+/// lower-case hex digits, as `{:08x}` writes. Alpha-0 with
+/// stored RGB is not canonical (`00000000` is the only
+/// transparent spelling) and refuses (proof24).
 pub fn parse_canonical_hex_color(s: &str) -> Option<u32> {
     if s.len() == 8
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        u32::from_str_radix(s, 16).ok()
+        let v = u32::from_str_radix(s, 16).ok()?;
+        if v >> 24 == 0 && v != 0 {
+            None
+        } else {
+            Some(v)
+        }
     } else {
         None
     }

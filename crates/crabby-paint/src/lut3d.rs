@@ -451,9 +451,23 @@ impl Lut3d {
             ));
         }
         for entry in &self.data {
+            // Negative zero / tiny negatives format as
+            // "-0.000000", which parse_cube refuses: the
+            // encoder must not emit what its parser rejects
+            // (proof24).
+            let fmt = |v: f32| {
+                let s = format!("{v:.6}");
+                if s == "-0.000000" {
+                    "0.000000".to_string()
+                } else {
+                    s
+                }
+            };
             out.push_str(&format!(
-                "{:.6} {:.6} {:.6}\n",
-                entry[0], entry[1], entry[2]
+                "{} {} {}\n",
+                fmt(entry[0]),
+                fmt(entry[1]),
+                fmt(entry[2])
             ));
         }
         out
@@ -464,7 +478,7 @@ impl Lut3d {
 /// `-`, digits, optional fraction with digits on both
 /// sides, optional exponent. `+0.5`, `.5`, `5.` and `-0`
 /// are silently-repaired variants (proof round 14), as
-/// are values that underflow to a signed zero.
+/// are values that underflow to zero (either sign).
 fn parse_cube_number(token: &str) -> Option<f32> {
     let body = token.strip_prefix('-').unwrap_or(token);
     let (mantissa, exponent) = match body.split_once(['e', 'E']) {
@@ -487,8 +501,15 @@ fn parse_cube_number(token: &str) -> Option<f32> {
         return None;
     }
     let v: f32 = token.parse().ok()?;
-    if v == 0.0 && token.starts_with('-') {
-        return None;
+    if v == 0.0 {
+        // "-0" and underflow ("1e-50", "-1e-50") both
+        // silently decode to a zero the file does not say
+        // (proof24); a true zero mantissa is the only
+        // legal zero.
+        let mantissa_nonzero = mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b));
+        if token.starts_with('-') || mantissa_nonzero {
+            return None;
+        }
     }
     Some(v)
 }
@@ -625,6 +646,16 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
             // every colour and we do not implement it.
             "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
                 return Err("1D/input-range LUT stages are not supported".into());
+            }
+            // Semantic vendor keywords change how every
+            // entry is interpreted; ignoring them misrenders
+            // silently (proof24), like the 1D stages.
+            "LUT_3D_ORDER" | "LUT_1D_ORDER" | "GAMMA" | "COLORSPACE" | "COLOURSPACE"
+            | "INPUT_COLORSPACE" | "OUTPUT_COLORSPACE" | "DOMAIN" => {
+                return Err(format!(
+                    "line {}: semantic LUT keyword {head:?} is not supported",
+                    lineno + 1
+                ));
             }
             // Vendor keywords before the data block are
             // ignored per spec, but only keyword-shaped

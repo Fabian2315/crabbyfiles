@@ -78,9 +78,19 @@ fn channels(px: u32) -> [f32; 4] {
 
 fn seam_valid(canvas: &Canvas, seam: &Seam) -> bool {
     // A seam steps at most one column per row; a jumping
-    // path tears the image and is not a seam.
+    // path tears the image and is not a seam. The metadata
+    // must also match producer invariants (proof24):
+    // energies are non-negative, mean is cost/length, and
+    // cost cannot exceed per-pixel energy (gradient plus
+    // protection) summed over the path.
+    let len = seam.path.len() as f32;
     seam.cost.is_finite()
         && seam.mean_energy.is_finite()
+        && seam.cost >= 0.0
+        && seam.mean_energy >= 0.0
+        && seam.cost <= len * (PROTECT_ENERGY + 4096.0)
+        && (seam.mean_energy - seam.cost / len.max(1.0)).abs()
+            <= 0.001 * (1.0 + seam.cost / len.max(1.0))
         && seam.path.len() == canvas.height as usize
         && seam
             .path
