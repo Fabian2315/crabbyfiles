@@ -8,9 +8,9 @@
 //! pattern, schedule label, retention label and exclusion
 //! count. Cloning records a template from stated job facts;
 //! instantiating produces an approver plan naming the exact
-//! new job — it does not create a job, write a jobs file or
-//! run a backup (job creation stays in the editor / jobs
-//! file). Secret-like labels (password/token/key material)
+//! new job — the plan itself creates nothing; real
+//! materialization into a disabled jobs-file job lives in
+//! [`crate::job_materialize`] (`--template-instantiate-apply`). Secret-like labels (password/token/key material)
 //! are refused so credentials are never stored. Persistence
 //! is strict atomic owner-only (0600); symlink / corrupt /
 //! oversized files are refused and bounds refuse rather
@@ -36,7 +36,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "job template {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("job template {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -120,20 +120,16 @@ impl JobTemplate {
                 "job template spec {spec:?} wants name|sources|destination|schedule|retention|exclusions"
             ));
         }
+        // Exact grammar (proof153): no trim repair, empty
+        // source segments poison.
         let template = JobTemplate {
-            name: parts[0].trim().to_string(),
-            sources: parts[1]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            destination: parts[2].trim().to_string(),
-            schedule: parts[3].trim().to_string(),
-            retention: parts[4].trim().to_string(),
-            exclusions: parts[5]
-                .trim()
-                .parse()
-                .map_err(|_| format!("job template spec {spec:?} has a bad exclusion count"))?,
+            name: parts[0].to_string(),
+            sources: parts[1].split(',').map(str::to_string).collect(),
+            destination: parts[2].to_string(),
+            schedule: parts[3].to_string(),
+            retention: parts[4].to_string(),
+            exclusions: crate::parse_canonical_u64(parts[5])
+                .ok_or_else(|| format!("job template spec {spec:?} has a bad exclusion count"))?,
         };
         template.validate()?;
         Ok(template)
@@ -227,7 +223,7 @@ impl JobTemplates {
                 "Schedule: {}; retention: {}; exclusions: {}",
                 template.schedule, template.retention, template.exclusions
             ),
-            "Plan only: no job is created, no jobs file is written and no backup runs; create the job in the editor with these exact values.".into(),
+            "Plan only: no job is created by this plan; materialize it disabled into the jobs file with --template-instantiate-apply <template>=<job> --jobs <path>, or create the job in the editor with these exact values. No backup runs either way.".into(),
         ])
     }
 
@@ -244,7 +240,7 @@ impl JobTemplates {
             lines.push(template.line());
         }
         lines.push(
-            "Templates only: instantiating is a plan; no job is created and no backup runs from a template."
+            "Templates: --template-instantiate prints a plan; --template-instantiate-apply materializes a disabled job into the jobs file. No backup runs from a template."
                 .into(),
         );
         lines
@@ -257,7 +253,7 @@ impl JobTemplates {
             sources: vec!["~/Documents".into(), "~/Desktop".into()],
             destination: "/media/backup/crabby".into(),
             schedule: "daily 02:00".into(),
-            retention: "gfs 7d/4w/6m".into(),
+            retention: "keep 7/30".into(),
             exclusions: 12,
         });
         let _ = book.record(JobTemplate {
@@ -265,7 +261,7 @@ impl JobTemplates {
             sources: vec!["~/Pictures".into()],
             destination: "/media/backup/photos".into(),
             schedule: "weekly 0 03:00".into(),
-            retention: "gfs 4w/12m".into(),
+            retention: "keep 4/365".into(),
             exclusions: 3,
         });
         book
@@ -314,9 +310,8 @@ impl JobTemplates {
                 destination: unesc(parts[2])?,
                 schedule: unesc(parts[3])?,
                 retention: unesc(parts[4])?,
-                exclusions: parts[5]
-                    .parse()
-                    .map_err(|_| format!("job template record {line:?} has a bad count"))?,
+                exclusions: crate::parse_canonical(parts[5])
+                    .ok_or_else(|| format!("job template record {line:?} has a bad count"))?,
             })?;
         }
         Ok(book)
@@ -332,27 +327,34 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of job templates file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of job_templates file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in job_templates file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in job templates file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in job templates file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "job templates file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn job_templates_path(dir: &Path) -> PathBuf {
@@ -372,7 +374,8 @@ pub fn load_job_templates(dir: &Path) -> Result<Option<JobTemplates>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_JOB_TEMPLATES_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -443,7 +446,7 @@ mod tests {
         let book = JobTemplates::demo();
         let text = book.lines(10).join("\n");
         assert!(text.contains("Documents nightly"), "{text}");
-        assert!(text.contains("no job is created"), "{text}");
+        assert!(text.contains("--template-instantiate-apply"), "{text}");
         let plan = book
             .instantiate_plan("Documents nightly", "Documents copy")
             .unwrap()
@@ -507,5 +510,18 @@ mod tests {
             assert!(save_job_templates(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_job_template_spec_exact_no_trim_repair() {
+        for bad in [
+            " Docs|~/Documents|/media/x|daily 02:00|keep 7|2",
+            "Docs| ~/Documents|/media/x|daily 02:00|keep 7|2",
+            "Docs|~/Documents,,~/Desktop|/media/x|daily 02:00|keep 7|2",
+            "Docs|~/Documents|/media/x|daily 02:00|keep 7| 2",
+        ] {
+            assert!(JobTemplate::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(JobTemplate::parse_spec("Docs|~/Documents|/media/x|daily 02:00|keep 7|2").is_ok());
     }
 }

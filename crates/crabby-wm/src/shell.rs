@@ -62,35 +62,14 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         .chars()
         .take(max_chars.saturating_mul(32).saturating_add(1024))
     {
+        // Canonical extended set (proof105): the narrower list
+        // missed Mongolian separators, deprecated formats,
+        // braille blank and shorthand/musical format controls.
+        // Proof8's musical format tail U+1D17B..=U+1D182 is
+        // beyond the canonical set's U+1D17A end, so keep it.
         let hostile = c.is_control()
-            || matches!(
-                c,
-                // Bidi embedding/override/isolate controls and
-                // directional marks: classic name-spoofing kit.
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200E}' | '\u{200F}' | '\u{061C}'
-                    // Zero-width space/joiners, word joiner,
-                    // soft hyphen, Mongolian vowel separator, BOM.
-                    | '\u{200B}'..='\u{200D}'
-                    | '\u{2060}'..='\u{2065}' | '\u{00AD}' | '\u{034F}'
-                    | '\u{180E}' | '\u{FEFF}'
-                    // Variation selectors, interlinear anchors,
-                    // object replacement, Hangul fillers and
-                    // Unicode tag characters (invisible payload).
-                    | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
-                    | '\u{FFF9}'..='\u{FFFB}' | '\u{FFFC}'
-                    | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
-                    | '\u{17B4}' | '\u{17B5}'
-                    // Deprecated format controls, Mongolian
-                    // free variation selectors, shorthand /
-                    // musical / Egyptian format controls and
-                    // interlinear annotation anchors.
-                    | '\u{206A}'..='\u{206F}' | '\u{180B}'..='\u{180D}'
-                    | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D182}'
-                    | '\u{13430}'..='\u{1343F}' | '\u{FFF0}'..='\u{FFF8}'
-                    | '\u{E0000}'..='\u{E00FF}'
-            );
+            || crate::rules::is_format_char(c)
+            || matches!(c, '\u{1D17B}'..='\u{1D182}' | '\u{E0080}'..='\u{E00FF}');
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -1270,5 +1249,15 @@ mod proof23_tests {
     #[test]
     fn proof23_sanitise_tag_and_format_holes() {
         assert_eq!(sanitize_display_text("a\u{2065}b\u{e0080}c", 80), "abc");
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_sanitize_display_canonical_set() {
+        let out = sanitize_display_text("A\u{180b}B\u{206a}C\u{2800}D\u{1bca0}E\u{1d173}F", 64);
+        assert_eq!(out, "ABCDEF");
     }
 }

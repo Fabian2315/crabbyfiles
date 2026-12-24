@@ -300,10 +300,16 @@ fn key_of(path: &Path, mode: CaseMode) -> String {
     // Lossy is deliberate for comparison keys: two distinct
     // non-UTF-8 names that lossy-render identically are treated
     // as colliding, which is the safe direction.
-    let text = path.to_string_lossy();
+    // Separator-normalized: a snapshot path spelled with `/`
+    // and a generated candidate joined with `\\` (Windows)
+    // are the same destination and must collide as one.
+    let text = path.to_string_lossy().replace('\\', "/");
     match mode {
-        CaseMode::Insensitive => text.to_lowercase(),
-        CaseMode::Sensitive => text.into_owned(),
+        // Case-folded and canonical-normalization-folded: NFC
+        // and NFD spellings are one name on APFS, final sigma
+        // and sigma are one name on NTFS/APFS, and so on.
+        CaseMode::Insensitive => crate::unicode_norm::equivalence_key(&text),
+        CaseMode::Sensitive => text,
     }
 }
 
@@ -410,11 +416,18 @@ pub fn plan_batch_renames(
             row.issue = Some(RenameIssue::BadTarget);
             continue;
         }
-        let name = row
-            .requested_to
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // Last raw segment, not file_name(): on Windows
+        // Path::file_name() of a destination built from the
+        // invalid name "a:b" reports "b" (drive-relative
+        // parsing), hiding the colon validate_new_name must
+        // reject. The raw segment keeps it visible.
+        let raw = row.requested_to.to_string_lossy();
+        let name = raw
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
         if let Err(why) = validate_new_name(&name) {
             row.issue = Some(RenameIssue::InvalidName(why));
             continue;
@@ -428,18 +441,20 @@ pub fn plan_batch_renames(
         }
     }
 
-    // Pass 2: duplicate sources (exact key; the second and later
-    // occurrences are the duplicates, the first stays eligible).
-    let mut seen_sources: HashMap<String, usize> = HashMap::new();
+    // Pass 2: duplicate sources (equivalence key).
+    // Register every row's source, including unchanged or
+    // invalid ones: an unchanged `a.txt` row still occupies
+    // the equivalence key, so a moving `A.txt` row (in either
+    // order) is a duplicate source, not a free name for
+    // another row to land on. Every eligible row sharing a
+    // duplicated key is flagged.
+    let mut source_counts: HashMap<String, usize> = HashMap::new();
+    for row in rows.iter() {
+        *source_counts.entry(key_of(&row.from, mode)).or_default() += 1;
+    }
     for row in rows.iter_mut() {
-        if row.issue.is_some() {
-            continue;
-        }
-        let key = key_of(&row.from, mode);
-        if seen_sources.contains_key(&key) {
+        if row.issue.is_none() && source_counts[&key_of(&row.from, mode)] > 1 {
             row.issue = Some(RenameIssue::DuplicateSource);
-        } else {
-            seen_sources.insert(key, row.index);
         }
     }
 
@@ -665,6 +680,19 @@ fn order_steps(
     existing_keys: &HashSet<String>,
     mode: CaseMode,
 ) -> Vec<ExecutionStep> {
+    order_steps_probed(rows, existing_keys, mode, None)
+}
+
+/// `probe`, when supplied (journal undo/redo/recovery, where no
+/// folder snapshot exists), additionally rejects temp names
+/// that already exist on disk, so a squatter on the predictable
+/// temp name cannot wedge every retry of the same plan.
+fn order_steps_probed(
+    rows: &[PlannedRename],
+    existing_keys: &HashSet<String>,
+    mode: CaseMode,
+    probe: Option<&dyn Fn(&Path) -> Existence>,
+) -> Vec<ExecutionStep> {
     #[derive(Clone)]
     struct Pending {
         row: usize,
@@ -730,7 +758,9 @@ fn order_steps(
                         Some(dir) => dir.join(&name),
                         None => PathBuf::from(&name),
                     };
-                    if !forbidden.contains(&key_of(&candidate, mode)) {
+                    if !forbidden.contains(&key_of(&candidate, mode))
+                        && probe.is_none_or(|p| p(&candidate) == Existence::Missing)
+                    {
                         break candidate;
                     }
                 };
@@ -1950,6 +1980,400 @@ pub fn assess_step(kind: &JournalStepKind, probe: &dyn Fn(&Path) -> Existence) -
     }
 }
 
+/// Jointly assess every step of one transaction. Per-step
+/// probing ([`assess_step`]) cannot classify chains and cycles:
+/// after a swap `a->b, b->a` both names exist, and after a chain
+/// `a->b, b->c` the middle name exists, so each step in
+/// isolation looks ambiguous and undo/redo/recovery of exactly
+/// the batches the planner stages through temp names would
+/// always demand manual review. Rename-like steps are therefore
+/// assessed as a mapping: an applied-set is consistent when the
+/// observed occupancy of every involved name matches
+/// "occupied iff some applied step lands there or some
+/// not-applied step starts there". Steps applied in every
+/// consistent set are `Applied`, in none `NotApplied`, and
+/// varying steps stay `Ambiguous` (a pending swap with both
+/// names present is genuinely indistinguishable and is never
+/// guessed). Recorded `Done`/`Failed` states break ties
+/// between occupancy-consistent sets; occupancy itself wins
+/// over the record (a manually reverted rename reads
+/// `NotApplied` even though the journal says `Done`).
+/// Returns one verdict per step, `None` for skipped steps.
+fn assess_transaction(
+    txn: &JournalTransaction,
+    probe: &dyn Fn(&Path) -> Existence,
+) -> Vec<Option<StepVerdict>> {
+    let mut verdicts: Vec<Option<StepVerdict>> = vec![None; txn.steps.len()];
+    let rename_like: Vec<usize> = txn
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.state != StepState::Skipped
+                && matches!(
+                    s.kind,
+                    JournalStepKind::Rename { .. }
+                        | JournalStepKind::Move { .. }
+                        | JournalStepKind::Trash { .. }
+                )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let path_key = |p: &Path| key_of(p, CaseMode::Insensitive);
+    let before_key = |i: usize| path_key(txn.steps[i].kind.before_after().0.expect("rename-like"));
+    let after_key = |i: usize| path_key(txn.steps[i].kind.before_after().1);
+
+    // Duplicate sources/destinations make the mapping model
+    // unsound (sequential reuse of a name); fall back to
+    // per-step probing for the whole transaction, which fails
+    // closed to manual on the ambiguous shapes.
+    let mut seen_before: HashSet<String> = HashSet::new();
+    let mut seen_after: HashSet<String> = HashSet::new();
+    let mut mapping_sound = true;
+    for &i in &rename_like {
+        if !seen_before.insert(before_key(i)) || !seen_after.insert(after_key(i)) {
+            mapping_sound = false;
+        }
+    }
+
+    if mapping_sound {
+        // Components: steps linked by a shared name.
+        let mut parent: Vec<usize> = (0..rename_like.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for a in 0..rename_like.len() {
+            for b in a + 1..rename_like.len() {
+                let (i, j) = (rename_like[a], rename_like[b]);
+                if before_key(i) == before_key(j)
+                    || before_key(i) == after_key(j)
+                    || after_key(i) == before_key(j)
+                    || after_key(i) == after_key(j)
+                {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    if ra != rb {
+                        parent[ra] = rb;
+                    }
+                }
+            }
+        }
+        let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (pos, &i) in rename_like.iter().enumerate() {
+            components
+                .entry(find(&mut parent, pos))
+                .or_default()
+                .push(i);
+        }
+        for component in components.values() {
+            assess_component(txn, component, probe, &mut verdicts);
+        }
+    } else {
+        for &i in &rename_like {
+            verdicts[i] = Some(assess_step(&txn.steps[i].kind, probe));
+        }
+    }
+
+    // Copy/create steps: individual probing, unless the created
+    // path is also a rename-like endpoint, where occupancy is
+    // jointly determined and guessing could trash the wrong
+    // object. Those fail closed to manual.
+    let rename_keys: HashSet<String> = rename_like
+        .iter()
+        .flat_map(|&i| [before_key(i), after_key(i)])
+        .collect();
+    for (i, step) in txn.steps.iter().enumerate() {
+        if step.state == StepState::Skipped || verdicts[i].is_some() {
+            continue;
+        }
+        let (_, after) = step.kind.before_after();
+        verdicts[i] = Some(if rename_keys.contains(&path_key(after)) {
+            StepVerdict::Ambiguous(format!(
+                "{} is also a rename endpoint in this transaction",
+                after.display()
+            ))
+        } else {
+            assess_step(&step.kind, probe)
+        });
+    }
+    verdicts
+}
+
+/// One connected component of rename-like steps (see
+/// [`assess_transaction`]).
+fn assess_component(
+    txn: &JournalTransaction,
+    component: &[usize],
+    probe: &dyn Fn(&Path) -> Existence,
+    verdicts: &mut [Option<StepVerdict>],
+) {
+    let ambiguous_all = |verdicts: &mut [Option<StepVerdict>], reason: String| {
+        for &i in component {
+            verdicts[i] = Some(StepVerdict::Ambiguous(reason.clone()));
+        }
+    };
+    // Occupancy per equivalence key. Two distinct spellings of
+    // one key both existing means two objects occupy equivalent
+    // names (possible on Linux); that is outside interference.
+    let mut occupancy: HashMap<String, bool> = HashMap::new();
+    let mut spellings: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for &i in component {
+        let (before, after) = txn.steps[i].kind.before_after();
+        for path in [before.expect("rename-like"), after] {
+            spellings
+                .entry(key_of(path, CaseMode::Insensitive))
+                .or_default()
+                .push(path.to_path_buf());
+        }
+    }
+    for (key, paths) in &spellings {
+        // The same spelling listed twice (chain middle) is one
+        // object; distinct equivalent spellings both present
+        // are two.
+        let mut distinct_existing: HashSet<&PathBuf> = HashSet::new();
+        for path in paths {
+            match probe(path) {
+                Existence::Exists => {
+                    distinct_existing.insert(path);
+                }
+                Existence::Missing => {}
+                Existence::Unknown => {
+                    ambiguous_all(verdicts, format!("cannot probe {}", path.display()));
+                    return;
+                }
+            }
+        }
+        if distinct_existing.len() > 1 {
+            ambiguous_all(
+                verdicts,
+                "equivalent names both exist; outside interference".into(),
+            );
+            return;
+        }
+        occupancy.insert(key.clone(), !distinct_existing.is_empty());
+    }
+
+    let n = component.len();
+    let before_keys: Vec<String> = component
+        .iter()
+        .map(|&i| {
+            key_of(
+                txn.steps[i].kind.before_after().0.expect("rename-like"),
+                CaseMode::Insensitive,
+            )
+        })
+        .collect();
+    let after_keys: Vec<String> = component
+        .iter()
+        .map(|&i| key_of(txn.steps[i].kind.before_after().1, CaseMode::Insensitive))
+        .collect();
+    let consistent = |applied: &[bool]| -> bool {
+        occupancy.iter().all(|(key, &present)| {
+            let predicted = component.iter().enumerate().any(|(pos, _)| {
+                (applied[pos] && &after_keys[pos] == key)
+                    || (!applied[pos] && &before_keys[pos] == key)
+            });
+            predicted == present
+        })
+    };
+    // Enumerate applied-sets. Components are chains/cycles in
+    // practice; a huge component is only classified when the
+    // recorded states already determine it (the committed
+    // large-batch case), otherwise it fails closed.
+    const MAX_ENUMERATED: usize = 18;
+    let mut sets: Vec<Vec<bool>> = Vec::new();
+    if n <= MAX_ENUMERATED {
+        for mask in 0..(1usize << n) {
+            let applied: Vec<bool> = (0..n).map(|pos| mask & (1 << pos) != 0).collect();
+            if consistent(&applied) {
+                sets.push(applied);
+            }
+        }
+    } else if component
+        .iter()
+        .all(|&i| matches!(txn.steps[i].state, StepState::Done | StepState::Failed))
+    {
+        let applied: Vec<bool> = component
+            .iter()
+            .map(|&i| txn.steps[i].state == StepState::Done)
+            .collect();
+        if consistent(&applied) {
+            sets.push(applied);
+        }
+    } else {
+        ambiguous_all(
+            verdicts,
+            format!("rename component of {n} steps is too large to classify safely"),
+        );
+        return;
+    }
+    if sets.is_empty() {
+        ambiguous_all(
+            verdicts,
+            "filesystem state matches no applied-set of this transaction".into(),
+        );
+        return;
+    }
+    if sets.len() > 1 {
+        // Recorded states break the tie when they can. A
+        // `Done` step in an `Undone`/`Aborted` transaction was
+        // applied and then reversed, so it currently reads
+        // not-applied; in every other state `Done` reads
+        // applied. This is what makes redo of a swap (both
+        // names present, occupancy alone ambiguous) plan the
+        // forward moves instead of vacuously succeeding.
+        let done_means_applied = !matches!(
+            txn.state,
+            TransactionState::Undone | TransactionState::Aborted
+        );
+        let recorded: Vec<Vec<bool>> = sets
+            .iter()
+            .filter(|applied| {
+                component
+                    .iter()
+                    .enumerate()
+                    .all(|(pos, &i)| match txn.steps[i].state {
+                        StepState::Done => applied[pos] == done_means_applied,
+                        StepState::Failed => !applied[pos],
+                        _ => true,
+                    })
+            })
+            .cloned()
+            .collect();
+        if !recorded.is_empty() {
+            sets = recorded;
+        }
+    }
+    for (pos, &i) in component.iter().enumerate() {
+        verdicts[i] = Some(if sets.iter().all(|s| s[pos]) {
+            StepVerdict::Applied
+        } else if sets.iter().all(|s| !s[pos]) {
+            StepVerdict::NotApplied
+        } else {
+            StepVerdict::Ambiguous(
+                "applied and not-applied are indistinguishable from the filesystem".into(),
+            )
+        });
+    }
+}
+
+/// Order rename-like move actions so no step lands on a pending
+/// source; cycles and case/normalization-only renames stage
+/// through a temp name (same ordering as the batch planner).
+fn ordered_move_actions(
+    moves: Vec<(PathBuf, PathBuf)>,
+    probe: &dyn Fn(&Path) -> Existence,
+) -> Vec<RecoveryAction> {
+    let moves: Vec<(PathBuf, PathBuf)> =
+        moves.into_iter().filter(|(from, to)| from != to).collect();
+    let mut from_keys: HashSet<String> = HashSet::new();
+    let mut to_keys: HashSet<String> = HashSet::new();
+    let mut sound = true;
+    for (from, to) in &moves {
+        if !from_keys.insert(key_of(from, CaseMode::Insensitive))
+            || !to_keys.insert(key_of(to, CaseMode::Insensitive))
+        {
+            sound = false;
+        }
+    }
+    if !sound {
+        // Duplicate endpoints: keep the caller's order; the
+        // no-overwrite executor fails closed on the collision.
+        return moves
+            .into_iter()
+            .map(|(from, to)| RecoveryAction::Move { from, to })
+            .collect();
+    }
+    let rows: Vec<PlannedRename> = moves
+        .iter()
+        .enumerate()
+        .map(|(index, (from, to))| PlannedRename {
+            index,
+            from: from.clone(),
+            requested_to: to.clone(),
+            final_to: Some(to.clone()),
+            issue: None,
+            suffixed: false,
+            skipped: false,
+        })
+        .collect();
+    let existing: HashSet<String> = from_keys.union(&to_keys).cloned().collect();
+    order_steps_probed(&rows, &existing, CaseMode::Insensitive, Some(probe))
+        .into_iter()
+        .map(|step| RecoveryAction::Move {
+            from: step.from,
+            to: step.to,
+        })
+        .collect()
+}
+
+/// Build the action list for one transaction in one direction.
+/// Rename-like moves are ordered/staged jointly (chains,
+/// cycles, case-only) and spliced at the position of the first
+/// move; other actions keep their relative order. Interleaved
+/// non-rename actions that touch rename endpoints were already
+/// classified ambiguous, so the splice cannot reorder a
+/// dependent pair.
+fn transaction_actions(
+    txn: &JournalTransaction,
+    verdicts: &[Option<StepVerdict>],
+    undo: bool,
+    probe: &dyn Fn(&Path) -> Existence,
+) -> Vec<RecoveryAction> {
+    enum Slot {
+        Move,
+        Action(RecoveryAction),
+    }
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let indices: Vec<usize> = if undo {
+        (0..txn.steps.len()).rev().collect()
+    } else {
+        (0..txn.steps.len()).collect()
+    };
+    for index in indices {
+        let step = &txn.steps[index];
+        let Some(verdict) = &verdicts[index] else {
+            continue;
+        };
+        let actions = match (undo, verdict) {
+            (true, StepVerdict::Applied) => inverse_actions(&step.kind),
+            (false, StepVerdict::NotApplied) => forward_actions(&step.kind),
+            (_, StepVerdict::Ambiguous(reason)) => vec![RecoveryAction::Manual {
+                reason: format!("step {index}: {reason}"),
+            }],
+            _ => Vec::new(),
+        };
+        for action in actions {
+            match action {
+                RecoveryAction::Move { from, to } => {
+                    slots.push(Slot::Move);
+                    moves.push((from, to));
+                }
+                other => slots.push(Slot::Action(other)),
+            }
+        }
+    }
+    let ordered = ordered_move_actions(moves, probe);
+    let mut out: Vec<RecoveryAction> = Vec::new();
+    let mut spliced = false;
+    for slot in slots {
+        match slot {
+            Slot::Move => {
+                if !spliced {
+                    out.extend(ordered.iter().cloned());
+                    spliced = true;
+                }
+            }
+            Slot::Action(action) => out.push(action),
+        }
+    }
+    out
+}
+
 /// One concrete filesystem action in a recovery/undo/redo plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryAction {
@@ -2082,59 +2506,35 @@ pub fn plan_recovery(
     probe: &dyn Fn(&Path) -> Existence,
 ) -> RecoveryPlan {
     let mut assessments = Vec::new();
-    let mut per_txn: Vec<(u64, Vec<(usize, StepVerdict)>)> = Vec::new();
-    for txn in journal
+    let txns: Vec<&JournalTransaction> = journal
         .transactions
         .iter()
         .filter(|t| t.state.needs_recovery_check())
-    {
-        let mut verdicts = Vec::new();
-        for (index, step) in txn.steps.iter().enumerate() {
-            if step.state == StepState::Skipped {
-                continue;
+        .collect();
+    let mut per_txn: Vec<(&JournalTransaction, Vec<Option<StepVerdict>>)> = Vec::new();
+    for txn in &txns {
+        let verdicts = assess_transaction(txn, probe);
+        for (index, verdict) in verdicts.iter().enumerate() {
+            if let Some(verdict) = verdict {
+                assessments.push(StepAssessment {
+                    transaction_id: txn.id,
+                    step_index: index,
+                    verdict: verdict.clone(),
+                });
             }
-            let verdict = assess_step(&step.kind, probe);
-            assessments.push(StepAssessment {
-                transaction_id: txn.id,
-                step_index: index,
-                verdict: verdict.clone(),
-            });
-            verdicts.push((index, verdict));
         }
-        per_txn.push((txn.id, verdicts));
+        per_txn.push((txn, verdicts));
     }
     let mut actions = Vec::new();
     match direction {
         RecoveryDirection::Rollback => {
-            for (txn_id, verdicts) in per_txn.iter().rev() {
-                let txn = journal.get(*txn_id).expect("txn from journal");
-                for (index, verdict) in verdicts.iter().rev() {
-                    match verdict {
-                        StepVerdict::Applied => {
-                            actions.extend(inverse_actions(&txn.steps[*index].kind))
-                        }
-                        StepVerdict::NotApplied => {}
-                        StepVerdict::Ambiguous(reason) => actions.push(RecoveryAction::Manual {
-                            reason: format!("transaction {txn_id} step {index}: {reason}"),
-                        }),
-                    }
-                }
+            for (txn, verdicts) in per_txn.iter().rev() {
+                actions.extend(transaction_actions(txn, verdicts, true, probe));
             }
         }
         RecoveryDirection::RollForward => {
-            for (txn_id, verdicts) in &per_txn {
-                let txn = journal.get(*txn_id).expect("txn from journal");
-                for (index, verdict) in verdicts {
-                    match verdict {
-                        StepVerdict::NotApplied => {
-                            actions.extend(forward_actions(&txn.steps[*index].kind))
-                        }
-                        StepVerdict::Applied => {}
-                        StepVerdict::Ambiguous(reason) => actions.push(RecoveryAction::Manual {
-                            reason: format!("transaction {txn_id} step {index}: {reason}"),
-                        }),
-                    }
-                }
+            for (txn, verdicts) in &per_txn {
+                actions.extend(transaction_actions(txn, verdicts, false, probe));
             }
         }
     }
@@ -2169,30 +2569,23 @@ impl UndoPlan {
 /// undoable.
 pub fn plan_undo(journal: &Journal, probe: &dyn Fn(&Path) -> Existence) -> Option<UndoPlan> {
     let txn = journal.next_undoable()?;
-    let mut actions = Vec::new();
-    let mut assessments = Vec::new();
-    for (index, step) in txn.steps.iter().enumerate().rev() {
-        if step.state == StepState::Skipped {
-            continue;
-        }
-        let verdict = assess_step(&step.kind, probe);
-        match &verdict {
-            StepVerdict::Applied => actions.extend(inverse_actions(&step.kind)),
-            StepVerdict::NotApplied => {}
-            StepVerdict::Ambiguous(reason) => actions.push(RecoveryAction::Manual {
-                reason: format!("undo step {index}: {reason}"),
-            }),
-        }
-        assessments.push(StepAssessment {
-            transaction_id: txn.id,
-            step_index: index,
-            verdict,
-        });
-    }
+    let verdicts = assess_transaction(txn, probe);
+    let assessments = verdicts
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(index, verdict)| {
+            verdict.clone().map(|verdict| StepAssessment {
+                transaction_id: txn.id,
+                step_index: index,
+                verdict,
+            })
+        })
+        .collect();
     Some(UndoPlan {
         transaction_id: txn.id,
         description: txn.describe(),
-        actions,
+        actions: transaction_actions(txn, &verdicts, true, probe),
         assessments,
     })
 }
@@ -2201,30 +2594,22 @@ pub fn plan_undo(journal: &Journal, probe: &dyn Fn(&Path) -> Existence) -> Optio
 /// [`Journal::next_redoable`] for the linear-history rule).
 pub fn plan_redo(journal: &Journal, probe: &dyn Fn(&Path) -> Existence) -> Option<UndoPlan> {
     let txn = journal.next_redoable()?;
-    let mut actions = Vec::new();
-    let mut assessments = Vec::new();
-    for (index, step) in txn.steps.iter().enumerate() {
-        if step.state == StepState::Skipped {
-            continue;
-        }
-        let verdict = assess_step(&step.kind, probe);
-        match &verdict {
-            StepVerdict::NotApplied => actions.extend(forward_actions(&step.kind)),
-            StepVerdict::Applied => {}
-            StepVerdict::Ambiguous(reason) => actions.push(RecoveryAction::Manual {
-                reason: format!("redo step {index}: {reason}"),
-            }),
-        }
-        assessments.push(StepAssessment {
-            transaction_id: txn.id,
-            step_index: index,
-            verdict,
-        });
-    }
+    let verdicts = assess_transaction(txn, probe);
+    let assessments = verdicts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, verdict)| {
+            verdict.clone().map(|verdict| StepAssessment {
+                transaction_id: txn.id,
+                step_index: index,
+                verdict,
+            })
+        })
+        .collect();
     Some(UndoPlan {
         transaction_id: txn.id,
         description: txn.describe(),
-        actions,
+        actions: transaction_actions(txn, &verdicts, false, probe),
         assessments,
     })
 }
@@ -2255,6 +2640,25 @@ pub fn execute_recovery_actions(
     actions: &[RecoveryAction],
     trash_dir: Option<&Path>,
 ) -> RecoveryReport {
+    execute_recovery_actions_mode(actions, trash_dir, false)
+}
+
+/// [`execute_recovery_actions`] routing `RemoveToTrash` to
+/// each item's own volume trash (home trash on the home
+/// volume) instead of one flat folder, so undo-of-copy items
+/// land where the Trash browser can see and restore them.
+/// An explicit `$CRABBY_TRASH_DIR` override still pins the
+/// flat directory, matching [`crate::ops::move_to_trash`].
+pub fn execute_recovery_actions_routed(actions: &[RecoveryAction]) -> RecoveryReport {
+    execute_recovery_actions_mode(actions, None, true)
+}
+
+fn execute_recovery_actions_mode(
+    actions: &[RecoveryAction],
+    trash_dir: Option<&Path>,
+    route_per_volume: bool,
+) -> RecoveryReport {
+    let mut trash_router = crate::trash_service::TrashRouter::per_volume();
     let mut report = RecoveryReport::default();
     for action in actions {
         let description = action.describe();
@@ -2277,6 +2681,19 @@ pub fn execute_recovery_actions(
                                 }
                             }
                             rename_no_overwrite(from, to)?;
+                            // Journal undo of a trash move: the
+                            // payload left its trash root, so
+                            // remove its .trashinfo (only when
+                            // it records this destination).
+                            // Redo moves it back in: recreate
+                            // the info so the Trash browser
+                            // lists it again. Best-effort; the
+                            // move itself already succeeded.
+                            let _ =
+                                crate::trash::Trash::remove_info_for_payload_if_original(from, to);
+                            if crate::trash::Trash::payload_in_trash_root(to) {
+                                let _ = crate::trash::Trash::ensure_info_for_payload(to, from);
+                            }
                             Ok(true)
                         }
                         (Existence::Missing, Existence::Exists) => Ok(false),
@@ -2297,9 +2714,31 @@ pub fn execute_recovery_actions(
                     if probe_existence(path) == Existence::Missing {
                         return Ok(false);
                     }
-                    let trash = trash_dir.ok_or_else(|| {
-                        "no trash folder supplied; refusing to hard-delete".to_string()
-                    })?;
+                    if route_per_volume && crate::ops::trash_override_dir().is_none() {
+                        trash_router
+                            .route(path)
+                            .trash(path)
+                            .map_err(|e| format!("trash {}: {e}", path.display()))?;
+                        return Ok(true);
+                    }
+                    // Flat-folder path: an explicit folder, or
+                    // the $CRABBY_TRASH_DIR override in routed
+                    // mode. No folder at all still refuses —
+                    // never a hard delete.
+                    let trash_owned: PathBuf = match trash_dir {
+                        Some(dir) => dir.to_path_buf(),
+                        None if route_per_volume => {
+                            crate::ops::trash_override_dir().ok_or_else(|| {
+                                "no trash folder supplied; refusing to hard-delete".to_string()
+                            })?
+                        }
+                        None => {
+                            return Err(
+                                "no trash folder supplied; refusing to hard-delete".to_string()
+                            );
+                        }
+                    };
+                    let trash = trash_owned.as_path();
                     std::fs::create_dir_all(trash)
                         .map_err(|e| format!("create trash {}: {e}", trash.display()))?;
                     let name = path
@@ -2404,6 +2843,31 @@ pub fn execute_undo(
     Ok(report)
 }
 
+/// [`execute_undo`] with per-volume trash routing for
+/// undo-of-copy removals. This is the app path.
+pub fn execute_undo_routed(
+    journal: &mut Journal,
+    plan: &UndoPlan,
+) -> Result<RecoveryReport, JournalError> {
+    let report = execute_recovery_actions_routed(&plan.actions);
+    if report.succeeded() {
+        journal.transition(plan.transaction_id, TransactionState::Undone)?;
+    }
+    Ok(report)
+}
+
+/// [`execute_redo`] with per-volume trash routing. App path.
+pub fn execute_redo_routed(
+    journal: &mut Journal,
+    plan: &UndoPlan,
+) -> Result<RecoveryReport, JournalError> {
+    let report = execute_recovery_actions_routed(&plan.actions);
+    if report.succeeded() {
+        journal.transition(plan.transaction_id, TransactionState::Redone)?;
+    }
+    Ok(report)
+}
+
 /// Execute a redo plan and, when it fully succeeds, mark the
 /// transaction `Redone`.
 pub fn execute_redo(
@@ -2488,8 +2952,25 @@ pub fn execute_recovery(
     direction: RecoveryDirection,
     trash_dir: Option<&Path>,
 ) -> Result<(RecoveryPlan, RecoveryReport), JournalError> {
+    execute_recovery_mode(journal, direction, trash_dir, false)
+}
+
+/// [`execute_recovery`] with per-volume trash routing. App path.
+pub fn execute_recovery_routed(
+    journal: &mut Journal,
+    direction: RecoveryDirection,
+) -> Result<(RecoveryPlan, RecoveryReport), JournalError> {
+    execute_recovery_mode(journal, direction, None, true)
+}
+
+fn execute_recovery_mode(
+    journal: &mut Journal,
+    direction: RecoveryDirection,
+    trash_dir: Option<&Path>,
+    route_per_volume: bool,
+) -> Result<(RecoveryPlan, RecoveryReport), JournalError> {
     let plan = plan_recovery(journal, direction, &probe_existence);
-    let report = execute_recovery_actions(&plan.actions, trash_dir);
+    let report = execute_recovery_actions_mode(&plan.actions, trash_dir, route_per_volume);
     if report.succeeded() {
         let ids: Vec<u64> = journal
             .transactions
@@ -2717,9 +3198,20 @@ mod tests {
             req("/d/a.txt", "/d/y.txt"), // dup source
         ];
         let p = plan(&requests, &["/d/a.txt", "/d/b.txt"], CollisionPolicy::Fail);
+        // Both rows sharing a duplicated source are flagged, so
+        // neither reads as ready in preview.
+        assert_eq!(p.rows[0].issue, Some(RenameIssue::DuplicateSource));
+        // Row 1's target only duplicated a blocked row's target,
+        // so cascade re-judging leaves it eligible; the batch as
+        // a whole still cannot execute.
+        assert_eq!(p.rows[1].issue, None);
+        assert_eq!(p.rows[2].issue, Some(RenameIssue::DuplicateSource));
+        assert!(!p.can_execute());
+        // Duplicate target among eligible rows flags the later row.
+        let requests = vec![req("/d/a.txt", "/d/x.txt"), req("/d/b.txt", "/d/X.txt")];
+        let p = plan(&requests, &["/d/a.txt", "/d/b.txt"], CollisionPolicy::Fail);
         assert_eq!(p.rows[0].issue, None);
         assert_eq!(p.rows[1].issue, Some(RenameIssue::DuplicateTarget));
-        assert_eq!(p.rows[2].issue, Some(RenameIssue::DuplicateSource));
         assert!(!p.can_execute());
     }
 
@@ -3321,6 +3813,56 @@ mod tests {
     }
 
     #[test]
+    fn chief1341_journal_trash_move_keeps_trashinfo_consistent() {
+        let dir = TempDir::new("chief1341-journal-info");
+        let trash = crate::trash::Trash::at(dir.path().join("Trash"));
+        let file = dir.write("gone.txt", b"data");
+        let item = trash.trash(&file).unwrap();
+        // Journal undo of the trash move (payload -> original):
+        // info removed, no orphan.
+        let undo = [RecoveryAction::Move {
+            from: item.trashed_path.clone(),
+            to: file.clone(),
+        }];
+        let report = execute_recovery_actions(&undo, None);
+        assert!(report.succeeded(), "{report:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"data");
+        assert!(trash.list().unwrap().is_empty());
+        assert!(!dir.path().join("Trash/info/gone.txt.trashinfo").exists());
+        // Redo (original -> payload): info recreated, listed.
+        let redo = [RecoveryAction::Move {
+            from: file.clone(),
+            to: item.trashed_path.clone(),
+        }];
+        let report = execute_recovery_actions(&redo, None);
+        assert!(report.succeeded(), "{report:?}");
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_path, file);
+        // A generic move out of an unrelated files/ folder must
+        // not delete a stranger's .trashinfo: plant one whose
+        // recorded origin differs from the move destination.
+        let other = dir.write("elsewhere/files/keep.txt", b"x");
+        std::fs::create_dir_all(dir.path().join("elsewhere/info")).unwrap();
+        let info = dir.path().join("elsewhere/info/keep.txt.trashinfo");
+        std::fs::write(
+            &info,
+            "[Trash Info]\nPath=/somewhere/else/keep.txt\nDeletionDate=2026-01-01T00:00:00\n",
+        )
+        .unwrap();
+        let dest = dir.path().join("moved-keep.txt");
+        let report = execute_recovery_actions(
+            &[RecoveryAction::Move {
+                from: other,
+                to: dest.clone(),
+            }],
+            None,
+        );
+        assert!(report.succeeded(), "{report:?}");
+        assert!(info.exists(), "stranger trashinfo must survive");
+    }
+
+    #[test]
     fn undo_copy_goes_to_trash_not_delete() {
         let dir = TempDir::new("opjournal-undo-copy");
         let src = dir.write("src.txt", b"data");
@@ -3577,5 +4119,413 @@ mod tests {
             TransactionState::InProgress,
             "state untouched for retry"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1741_tests {
+    use super::*;
+    use crate::entry::testutil::TempDir;
+
+    fn req(from: &str, to: &str) -> RenameRequest {
+        RenameRequest::new(PathBuf::from(from), PathBuf::from(to))
+    }
+    fn plan(requests: &[RenameRequest], existing: &[&str]) -> BatchRenamePlan {
+        plan_batch_renames(
+            requests,
+            &existing.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            BatchRenameOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn chief1741_normalization_and_fold_collisions() {
+        // NFC cafe+acute vs NFD e+combining acute: same name on
+        // normalization-insensitive volumes (APFS).
+        let nfc = "/d/caf\u{e9}.txt";
+        let nfd = "/d/cafe\u{301}.txt";
+        let p = plan(
+            &[req("/d/a.txt", nfc), req("/d/b.txt", nfd)],
+            &["/d/a.txt", "/d/b.txt"],
+        );
+        assert!(
+            !p.can_execute(),
+            "NFC/NFD duplicate targets planned ready: {p:?}"
+        );
+        assert_eq!(p.summary.blocked, 1);
+        // Existing NFD blocks an NFC target.
+        let p = plan(&[req("/d/a.txt", nfc)], &["/d/a.txt", nfd]);
+        assert_eq!(p.rows[0].issue, Some(RenameIssue::TargetExists));
+        // Canonical ordering: acute(230) before cedilla(202) is the
+        // same name as cedilla before acute.
+        let p = plan(
+            &[
+                req("/d/a.txt", "/d/e\u{301}\u{327}.txt"),
+                req("/d/b.txt", "/d/e\u{327}\u{301}.txt"),
+            ],
+            &["/d/a.txt", "/d/b.txt"],
+        );
+        assert!(!p.can_execute(), "combining-order duplicate planned ready");
+        // Hangul syllable vs jamo sequence.
+        let p = plan(
+            &[
+                req("/d/a.txt", "/d/\u{ac00}.txt"),
+                req("/d/b.txt", "/d/\u{1100}\u{1161}.txt"),
+            ],
+            &["/d/a.txt", "/d/b.txt"],
+        );
+        assert!(!p.can_execute(), "Hangul NFC/NFD duplicate planned ready");
+        // Case folds lowercase misses: final sigma, micro sign, long s.
+        for (a, b) in [
+            ("/d/\u{3c2}.txt", "/d/\u{3c3}.txt"),
+            ("/d/\u{b5}.txt", "/d/\u{3bc}.txt"),
+            ("/d/\u{17f}.txt", "/d/s.txt"),
+        ] {
+            let p = plan(
+                &[req("/d/x.txt", a), req("/d/y.txt", b)],
+                &["/d/x.txt", "/d/y.txt"],
+            );
+            assert!(!p.can_execute(), "{a} vs {b} planned ready");
+        }
+        // Normalization-only rename stages like case-only.
+        let p = plan(&[req(nfd, nfc)], &[nfd]);
+        assert!(p.can_execute(), "{p:?}");
+        assert_eq!(p.summary.staged, 1, "normalization-only rename must stage");
+    }
+
+    fn journal_rename_roundtrip(tag: &str, names: &[&str], targets: &[&str]) {
+        let dir = TempDir::new(tag);
+        let from: Vec<PathBuf> = names.iter().map(|n| dir.write(n, n.as_bytes())).collect();
+        let requests: Vec<RenameRequest> = from
+            .iter()
+            .zip(targets)
+            .map(|(f, t)| RenameRequest::in_place(f.clone(), t))
+            .collect();
+        let p = plan_batch_renames_fs(&requests, BatchRenameOptions::default()).unwrap();
+        assert!(p.can_execute(), "{p:?}");
+        assert!(execute_batch_rename_plan(&p).succeeded());
+        let mut journal = Journal::new();
+        journal
+            .record_committed_renames("batch", &p.executing_pairs(), 1)
+            .unwrap();
+        let undo = plan_undo(&journal, &probe_existence).unwrap();
+        assert_eq!(undo.manual_count(), 0, "undo manual: {:?}", undo.actions);
+        let report = execute_undo(&mut journal, &undo, None).unwrap();
+        assert!(report.succeeded(), "{report:?}");
+        for (path, name) in from.iter().zip(names) {
+            assert_eq!(std::fs::read(path).unwrap(), name.as_bytes(), "undo {name}");
+        }
+        let redo = plan_redo(&journal, &probe_existence).unwrap();
+        assert_eq!(redo.manual_count(), 0, "redo manual: {:?}", redo.actions);
+        let report = execute_redo(&mut journal, &redo, None).unwrap();
+        assert!(report.succeeded(), "{report:?}");
+        for (name, target) in names.iter().zip(targets) {
+            assert_eq!(
+                std::fs::read(dir.path().join(target)).unwrap(),
+                name.as_bytes(),
+                "redo {name}->{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn chief1741_undo_redo_swap_chain_cycle() {
+        journal_rename_roundtrip("chief1741-swap", &["a.txt", "b.txt"], &["b.txt", "a.txt"]);
+        journal_rename_roundtrip("chief1741-chain", &["a.txt", "b.txt"], &["b.txt", "c.txt"]);
+        journal_rename_roundtrip(
+            "chief1741-cycle3",
+            &["a.txt", "b.txt", "c.txt"],
+            &["b.txt", "c.txt", "a.txt"],
+        );
+        journal_rename_roundtrip("chief1741-caseonly", &["B.txt"], &["b.txt"]);
+    }
+
+    #[test]
+    fn chief1741_recovery_chain_fully_applied_pending_steps() {
+        // Crash after both chain steps, journal steps still Pending:
+        // joint existence {b,c} uniquely means both applied.
+        let dir = TempDir::new("chief1741-recchain");
+        let b = dir.write("b.txt", b"a");
+        let c = dir.write("c.txt", b"b");
+        let a = dir.path().join("a.txt");
+        let mut journal = Journal::new();
+        let id = journal
+            .begin(
+                "chain",
+                vec![
+                    JournalStep::new(JournalStepKind::Rename {
+                        from: a.clone(),
+                        to: b.clone(),
+                    }),
+                    JournalStep::new(JournalStepKind::Rename {
+                        from: b.clone(),
+                        to: c.clone(),
+                    }),
+                ],
+                1,
+            )
+            .unwrap();
+        journal
+            .transition(id, TransactionState::InProgress)
+            .unwrap();
+        let plan = plan_recovery(&journal, RecoveryDirection::Rollback, &probe_existence);
+        assert_eq!(plan.manual_count(), 0, "{:?}", plan.actions);
+        assert!(execute_recovery_actions(&plan.actions, None).succeeded());
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        assert!(!c.exists());
+    }
+
+    #[test]
+    fn chief1741_recovery_pending_swap_stays_manual() {
+        // Both names exist and no step is recorded Done: applied and
+        // not-applied are indistinguishable; never guess.
+        let mut journal = Journal::new();
+        let id = journal
+            .begin(
+                "swap",
+                vec![
+                    JournalStep::new(JournalStepKind::Rename {
+                        from: PathBuf::from("/d/a"),
+                        to: PathBuf::from("/d/b"),
+                    }),
+                    JournalStep::new(JournalStepKind::Rename {
+                        from: PathBuf::from("/d/b"),
+                        to: PathBuf::from("/d/a"),
+                    }),
+                ],
+                1,
+            )
+            .unwrap();
+        journal
+            .transition(id, TransactionState::InProgress)
+            .unwrap();
+        let plan = plan_recovery(&journal, RecoveryDirection::Rollback, &|_| {
+            Existence::Exists
+        });
+        assert_eq!(plan.manual_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod chief1741_generated_tests {
+    use super::*;
+    use crate::entry::testutil::TempDir;
+    use std::collections::HashMap;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn chief1741_generated_plans_vs_naive_model() {
+        // Random mappings over a small name pool (permutations,
+        // chains, collisions, case/normalization variants).
+        // Naive model: simulate the plan's steps on a
+        // name->content map with a no-overwrite rule; a ready
+        // plan must land exactly the requested mapping, a
+        // blocked plan must carry no steps.
+        let pool = [
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "d.txt",
+            "A.txt",
+            "caf\u{e9}.txt",
+            "cafe\u{301}.txt",
+            "x.txt",
+        ];
+        let mut rng = Lcg(0x1741_0001);
+        for case in 0..300 {
+            let n = 1 + rng.below(5);
+            let mut sources: Vec<&str> = Vec::new();
+            while sources.len() < n {
+                let cand = pool[rng.below(pool.len())];
+                if !sources.contains(&cand) {
+                    sources.push(cand);
+                }
+            }
+            let requests: Vec<RenameRequest> = sources
+                .iter()
+                .map(|from| {
+                    RenameRequest::new(
+                        PathBuf::from(format!("/d/{from}")),
+                        PathBuf::from(format!("/d/{}", pool[rng.below(pool.len())])),
+                    )
+                })
+                .collect();
+            let existing: Vec<PathBuf> = sources
+                .iter()
+                .map(|s| PathBuf::from(format!("/d/{s}")))
+                .collect();
+            let policy = match rng.below(3) {
+                0 => CollisionPolicy::Fail,
+                1 => CollisionPolicy::Skip,
+                _ => CollisionPolicy::AutoSuffix,
+            };
+            let plan = plan_batch_renames(
+                &requests,
+                &existing,
+                BatchRenameOptions {
+                    case_mode: CaseMode::Insensitive,
+                    collision: policy,
+                },
+            )
+            .unwrap();
+            if plan.summary.blocked > 0 {
+                assert!(plan.steps.is_empty(), "case {case}: blocked plan has steps");
+                continue;
+            }
+            // Simulate with equivalence-key occupancy: a step may
+            // only land on a name no object currently occupies
+            // (case/normalization-insensitive volume semantics).
+            let mut objects: HashMap<String, String> = sources
+                .iter()
+                .map(|s| (format!("/d/{s}"), s.to_string()))
+                .collect();
+            for step in &plan.steps {
+                let from = step.from.to_string_lossy().into_owned();
+                let to = step.to.to_string_lossy().into_owned();
+                let content = objects
+                    .remove(&from)
+                    .unwrap_or_else(|| panic!("case {case}: step from missing {from}"));
+                let to_key = crate::unicode_norm::equivalence_key(&to);
+                assert!(
+                    !objects
+                        .keys()
+                        .any(|k| crate::unicode_norm::equivalence_key(k) == to_key),
+                    "case {case}: step lands on occupied {to}; requests {requests:?} policy {policy:?} plan {plan:?} objects {objects:?}"
+                );
+                objects.insert(to, content);
+            }
+            for row in &plan.rows {
+                if let Some(final_to) = &row.final_to {
+                    let want = row.from.file_name().unwrap().to_string_lossy().into_owned();
+                    assert_eq!(
+                        objects.get(&final_to.to_string_lossy().into_owned()),
+                        Some(&want),
+                        "case {case}: row {} content misplaced",
+                        row.index
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chief1741_generated_permutation_undo_redo() {
+        let mut rng = Lcg(0x1741_0002);
+        for case in 0..40 {
+            let n = 2 + rng.below(4);
+            let names: Vec<String> = (0..n).map(|i| format!("f{i}.txt")).collect();
+            let mut perm: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                perm.swap(i, rng.below(i + 1));
+            }
+            let dir = TempDir::new("chief1741-perm");
+            let from: Vec<PathBuf> = names
+                .iter()
+                .map(|name| dir.write(name, name.as_bytes()))
+                .collect();
+            let requests: Vec<RenameRequest> = from
+                .iter()
+                .zip(&perm)
+                .map(|(f, &t)| RenameRequest::in_place(f.clone(), &names[t]))
+                .collect();
+            if perm.iter().enumerate().all(|(i, &t)| i == t) {
+                continue; // identity: nothing to execute or journal
+            }
+            let plan = plan_batch_renames_fs(&requests, BatchRenameOptions::default()).unwrap();
+            assert!(plan.can_execute(), "case {case} perm {perm:?}: {plan:?}");
+            assert!(execute_batch_rename_plan(&plan).succeeded(), "case {case}");
+            let mut journal = Journal::new();
+            journal
+                .record_committed_renames("perm", &plan.executing_pairs(), 1)
+                .unwrap();
+            let undo = plan_undo(&journal, &probe_existence).unwrap();
+            assert_eq!(undo.manual_count(), 0, "case {case} perm {perm:?}");
+            assert!(execute_undo(&mut journal, &undo, None).unwrap().succeeded());
+            for (path, name) in from.iter().zip(&names) {
+                assert_eq!(
+                    std::fs::read(path).unwrap(),
+                    name.as_bytes(),
+                    "case {case} undo"
+                );
+            }
+            let redo = plan_redo(&journal, &probe_existence).unwrap();
+            assert_eq!(redo.manual_count(), 0, "case {case} perm {perm:?} redo");
+            assert!(execute_redo(&mut journal, &redo, None).unwrap().succeeded());
+            for (name, &t) in names.iter().zip(&perm) {
+                assert_eq!(
+                    std::fs::read(dir.path().join(&names[t])).unwrap(),
+                    name.as_bytes(),
+                    "case {case} redo"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chief1741_manually_reverted_rename_undo_is_noop() {
+        let dir = TempDir::new("chief1741-revert");
+        let a = dir.write("a.txt", b"1");
+        let b = dir.path().join("b.txt");
+        let mut journal = Journal::new();
+        journal
+            .record_committed_renames("r", &[(a.clone(), b.clone())], 1)
+            .unwrap();
+        // User already moved it back by hand; undo must not
+        // demand manual review or move anything.
+        let undo = plan_undo(&journal, &probe_existence).unwrap();
+        assert_eq!(undo.manual_count(), 0);
+        assert!(undo.actions.is_empty(), "{:?}", undo.actions);
+        assert!(execute_undo(&mut journal, &undo, None).unwrap().succeeded());
+        assert_eq!(std::fs::read(&a).unwrap(), b"1");
+    }
+
+    #[test]
+    fn chief1741_hostile_journal_decode_fails_closed() {
+        let mut journal = Journal::new();
+        journal
+            .record_committed_renames(
+                "swap",
+                &[
+                    (PathBuf::from("/d/a.txt"), PathBuf::from("/d/b.txt")),
+                    (PathBuf::from("/d/b.txt"), PathBuf::from("/d/a.txt")),
+                ],
+                7,
+            )
+            .unwrap();
+        let encoded = encode_journal(&journal).unwrap();
+        // Every truncation: recover never panics; strict decode
+        // of a proper prefix never succeeds.
+        for cut in 0..encoded.len() {
+            let prefix = &encoded[..cut];
+            let _ = decode_journal_recover(prefix);
+            if cut < encoded.trim_end().len() {
+                assert!(decode_journal(prefix).is_err(), "prefix {cut} decoded");
+            }
+        }
+        // Single-byte flips in record bodies break CRCs: strict
+        // decode must reject (header flips included).
+        let bytes = encoded.as_bytes();
+        for pos in (0..bytes.len()).step_by(7) {
+            let mut mutated = bytes.to_vec();
+            mutated[pos] = if mutated[pos] == b'0' { b'1' } else { b'0' };
+            let text = String::from_utf8_lossy(&mutated).into_owned();
+            assert!(decode_journal(&text).is_err(), "flip at {pos} decoded");
+            let _ = decode_journal_recover(&text);
+        }
     }
 }

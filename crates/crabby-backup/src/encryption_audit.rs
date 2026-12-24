@@ -34,7 +34,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             "encryption audit {what} over {max} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("encryption audit {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -62,7 +62,8 @@ pub enum Algorithm {
 
 impl Algorithm {
     pub fn parse(text: &str) -> Result<Algorithm, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): no trim/case repair.
+        match text {
             "none" => Ok(Algorithm::None),
             "aes-128" => Ok(Algorithm::Aes128),
             "aes-256" => Ok(Algorithm::Aes256),
@@ -138,6 +139,16 @@ impl AuditEntry {
                 self.algorithm.key()
             ));
         }
+        if let Some(expected) = self.algorithm.expected_bits() {
+            if self.key_bits != expected {
+                return Err(format!(
+                    "encryption audit job {:?} claims {} with {} key bits (expected {expected}); refusing inconsistent facts",
+                    self.job,
+                    self.algorithm.key(),
+                    self.key_bits
+                ));
+            }
+        }
         if self.coverage_pct > 100 {
             return Err(format!(
                 "encryption audit job {:?} coverage {}% over 100; refusing, not clamping",
@@ -159,19 +170,18 @@ impl AuditEntry {
             return Err(format!("encryption audit spec {spec:?} wants job|algorithm|key_bits|key_age_days|coverage_pct|last_verified_day|enabled"));
         }
         let num = |i: usize, what: &str| {
-            parts[i]
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("encryption audit {what} wants a number, got {:?}", parts[i]))
+            crate::parse_canonical_u64(parts[i]).ok_or_else(|| {
+                format!("encryption audit {what} wants a number, got {:?}", parts[i])
+            })
         };
         let entry = AuditEntry {
-            job: parts[0].trim().into(),
+            job: parts[0].into(),
             algorithm: Algorithm::parse(parts[1])?,
             key_bits: num(2, "key bits")?,
             key_age_days: num(3, "key age")?,
             coverage_pct: num(4, "coverage")?,
             last_verified_day: num(5, "last verified day")?,
-            enabled: match parts[6].trim() {
+            enabled: match parts[6] {
                 "yes" => true,
                 "no" => false,
                 other => {
@@ -250,6 +260,11 @@ impl AuditEntry {
         if today_day > 0 {
             if self.last_verified_day == 0 {
                 out.push(format!("warn: {} encryption was never verified", self.job));
+            } else if self.last_verified_day > today_day {
+                out.push(format!(
+                    "critical: {} last verified day {} is in the future (today {today_day}); evidence is not trusted",
+                    self.job, self.last_verified_day
+                ));
             } else if today_day.saturating_sub(self.last_verified_day) > VERIFY_STALE_DAYS {
                 out.push(format!(
                     "warn: {} last verified {}d ago (over {VERIFY_STALE_DAYS}d)",
@@ -289,8 +304,12 @@ impl EncryptionAuditBook {
 
     pub fn parse_spec(entries: &str) -> Result<EncryptionAuditBook, String> {
         let mut book = EncryptionAuditBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(AuditEntry::parse_spec(part.trim())?)?;
+        // Whole-empty spec = empty book; empty entries between
+        // separators poison rather than being filtered away.
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(AuditEntry::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -350,6 +369,13 @@ impl EncryptionAuditBook {
 
     /// Remediation plan naming exact jobs. Plan only.
     pub fn remediation_plan(&self, today_day: u64) -> Vec<String> {
+        if self.entries.is_empty() {
+            return vec![
+                "Remediation plan: no encryption posture recorded; nothing is proven strong."
+                    .into(),
+                "Plan only: nothing was re-encrypted or rotated.".into(),
+            ];
+        }
         let findings = self.all_findings(today_day);
         if findings.is_empty() {
             return vec![
@@ -448,18 +474,14 @@ impl EncryptionAuditBook {
                 book.record(AuditEntry {
                     job: unesc(parts[0])?,
                     algorithm: Algorithm::parse(parts[1])?,
-                    key_bits: parts[2]
-                        .parse()
-                        .map_err(|_| "encryption audit key bits is malformed".to_string())?,
-                    key_age_days: parts[3]
-                        .parse()
-                        .map_err(|_| "encryption audit key age is malformed".to_string())?,
-                    coverage_pct: parts[4]
-                        .parse()
-                        .map_err(|_| "encryption audit coverage is malformed".to_string())?,
-                    last_verified_day: parts[5]
-                        .parse()
-                        .map_err(|_| "encryption audit verified day is malformed".to_string())?,
+                    key_bits: crate::parse_canonical(parts[2])
+                        .ok_or_else(|| "encryption audit key bits is malformed".to_string())?,
+                    key_age_days: crate::parse_canonical(parts[3])
+                        .ok_or_else(|| "encryption audit key age is malformed".to_string())?,
+                    coverage_pct: crate::parse_canonical(parts[4])
+                        .ok_or_else(|| "encryption audit coverage is malformed".to_string())?,
+                    last_verified_day: crate::parse_canonical(parts[5])
+                        .ok_or_else(|| "encryption audit verified day is malformed".to_string())?,
                     enabled: match parts[6] {
                         "yes" => true,
                         "no" => false,
@@ -490,27 +512,34 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of encryption audit file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of encryption_audit file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in encryption_audit file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in encryption audit file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in encryption audit file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "encryption audit file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn encryption_audit_path(dir: &Path) -> PathBuf {
@@ -530,7 +559,8 @@ pub fn load_encryption_audit(dir: &Path) -> Result<Option<EncryptionAuditBook>, 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_ENCRYPTION_AUDIT_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -677,5 +707,49 @@ mod tests {
             assert!(save_encryption_audit(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_empty_book_and_future_verification_are_not_strong() {
+        let empty = EncryptionAuditBook::default();
+        let plan = empty.remediation_plan(21_000).join("\n");
+        assert!(!plan.contains("no findings"), "{plan}");
+        let book = EncryptionAuditBook::parse_spec("a|aes-256|256|10|100|99999|yes").unwrap();
+        let f = book.all_findings(21_000).join("\n");
+        assert!(f.contains("future"), "{f}");
+    }
+    #[test]
+    fn proof23_key_bits_must_match_algorithm() {
+        assert!(AuditEntry::parse_spec("a|aes-256|1|10|100|21000|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|aes-128|256|10|100|21000|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|des|256|10|100|21000|yes").is_err());
+    }
+    #[test]
+    fn proof148_algorithm_and_audit_spec_exact_no_trim_repair() {
+        for bad in ["AES-256", " aes-256", "aes-256 "] {
+            assert!(Algorithm::parse(bad).is_err(), "algorithm {bad:?}");
+        }
+        assert!(EncryptionAuditBook::decode(
+            "crabby-backup-encryption-audit v1\nentry: a|AES-256|256|10|100|990|yes\n"
+        )
+        .is_err());
+        for bad in [
+            " a|aes-256|256|10|100|990|yes",
+            "a|aes-256| 256|10|100|990|yes",
+            "a|aes-256|256|10|100|990| yes",
+        ] {
+            assert!(AuditEntry::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        // Doubled/leading separators mint no empty entry.
+        assert!(EncryptionAuditBook::parse_spec(
+            "a|aes-256|256|10|100|990|yes;;b|aes-256|256|10|100|990|yes"
+        )
+        .is_err());
+        assert!(EncryptionAuditBook::parse_spec(";a|aes-256|256|10|100|990|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|aes-256|256|10|100|990|yes").is_ok());
     }
 }

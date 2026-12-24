@@ -61,7 +61,7 @@ use crate::sieve::{
 use crate::threading::{plan_threads_from_messages, ThreadPlan, ThreadingConfig};
 use crate::{
     Address, Attachment, ComposeDraft, FolderKind, JmapVacation, MailStore, Message, OutboxEntry,
-    PendingJmapEdit, PendingVacation, SearchQuery,
+    OutgoingMessage, PendingJmapEdit, PendingVacation, QueuedMessage, SearchQuery,
 };
 
 /// Cap on rows returned by one read, so a single call cannot
@@ -1485,6 +1485,69 @@ impl AgentApi {
         }
     }
 
+    /// Interpret a caller-supplied IMAP capability list (and
+    /// ENABLE-confirmed set) as a session profile: rev1/rev2
+    /// state, folded-in extensions, REPLACE availability and
+    /// RFC 9738 limits with a batch plan for `batch_total`
+    /// messages at the caller's chunk size. Stateless and
+    /// read-only: no server is contacted and this facade
+    /// holds no credentials; the capability text is bounded
+    /// and never echoed back verbatim.
+    pub fn plan_imap_session(
+        &mut self,
+        capabilities: &str,
+        enabled: &str,
+        batch_total: usize,
+        chunk: usize,
+        now: i64,
+    ) -> Result<crate::imap_rev2::ImapSessionProfile, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_imap_session",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if capabilities.len() > 8192 || enabled.len() > 2048 {
+            let msg = "capability text exceeds the plan_imap_session bound".to_string();
+            self.log(
+                now,
+                "plan_imap_session",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let caps: Vec<String> = capabilities
+            .split_whitespace()
+            .take(256)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let enabled: Vec<String> = enabled
+            .split_whitespace()
+            .take(64)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let profile = crate::imap_rev2::session_profile(&caps, &enabled);
+        let batches = profile.limits.plan_batches(
+            crate::imap_rev2::LimitKind::Save,
+            batch_total,
+            chunk.max(1),
+        );
+        self.log(
+            now,
+            "plan_imap_session",
+            format!("{}; save batches {:?}", profile.summary(), batches),
+            true,
+            "read-only plan",
+        );
+        Ok(profile)
+    }
+
     /// Server-reported mailbox quota (Leap-15): the snapshots
     /// the sync cycle last fetched (RFC 2087/9208), with
     /// pressure and staleness in each summary. Read-only and
@@ -1815,6 +1878,60 @@ impl AgentApi {
             ),
         }
         parsed
+    }
+
+    /// URLAUTH (RFC 4467) minting plan: validate a GENURLAUTH
+    /// rump + mechanism and report the access/expiry warnings
+    /// a human should see before a pawn ticket is created.
+    /// Stateless and read-gated; nothing is minted, contacted,
+    /// or stored, and the audit entry carries only the
+    /// redacted rump. Bus catalog wiring is owed outside this
+    /// crate, like the other stateless planners.
+    pub fn plan_urlauth(
+        &mut self,
+        rump_url: &str,
+        mechanism: &str,
+        now: i64,
+    ) -> Result<crate::imap_urlauth::UrlAuthPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_urlauth",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        match crate::imap_urlauth::plan_urlauth(rump_url, mechanism, now) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_urlauth",
+                    format!(
+                        "access {} via {}, {} warning(s), rump {}",
+                        plan.access.as_str(),
+                        plan.mechanism,
+                        plan.warnings.len(),
+                        plan.redacted_rump
+                    ),
+                    true,
+                    "read-only plan; nothing minted or contacted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                let e = e.to_string();
+                self.log(
+                    now,
+                    "plan_urlauth",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
     }
 
     // ---------- Leap-26 contacts / delivery / ARC / CardDAV ----------
@@ -4040,6 +4157,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             info(
+                "plan_urlauth",
+                "Plan IMAP URLAUTH (RFC 4467) authorized-URL minting for a rump URL: access/expiry warnings, redacted rump; stateless, nothing minted or contacted",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
                 "list_deferrals",
                 "List snoozed messages and scheduled sends as one ordered queue",
                 p.can_read,
@@ -4321,6 +4445,13 @@ impl AgentApi {
             info(
                 "carddav_status",
                 "CardDAV configuration status (server, collection, last sync/error; no password held, no live sync in this facade)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_imap_session",
+                "Interpret supplied IMAP capabilities as a session profile (IMAP4rev2 folded-in extensions, REPLACE, MESSAGELIMIT/SAVELIMIT batch plan); stateless, no server contacted, no credentials held",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -4650,6 +4781,27 @@ impl AgentApi {
         };
         match draft.queue_outbox(now) {
             Ok(entry) => {
+                // Persistent queued entry, mirroring the GUI,
+                // carrying any compose delivery options; the
+                // GUI sync cycle is what actually sends it.
+                let from = self.from_address(&draft.account_id);
+                let outgoing = OutgoingMessage::from_draft(&draft, from, now);
+                let queued = draft
+                    .parsed_send_options()
+                    .map_err(|e| format!("cannot queue: {e}"))
+                    .and_then(|options| {
+                        QueuedMessage::new_with_options(
+                            &format!("queue-{}", draft.id),
+                            &draft.account_id,
+                            &draft.id,
+                            &outgoing,
+                            now,
+                            options,
+                        )
+                        .map_err(|e| format!("cannot queue: {e}"))
+                    })?;
+                self.store.outbox_queue.retain(|q| q.id != queued.id);
+                self.store.outbox_queue.push(queued);
                 // Materialize into the Outbox as a queued message,
                 // mirroring the GUI; it is labelled queued.
                 if let Some(outbox) = self
@@ -5407,6 +5559,39 @@ mod tests {
         assert!(!find("sync_account").allowed);
     }
     #[test]
+    fn plan_imap_session_verb_is_stateless_and_honest() {
+        let perms = AgentPermissions {
+            can_read: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _a, _i) = demo_api(perms);
+        let now = 1_700_000_100;
+        let profile = api
+            .plan_imap_session(
+                "IMAP4rev1 IMAP4rev2 REPLACE SAVELIMIT=250",
+                "",
+                600,
+                500,
+                now,
+            )
+            .unwrap();
+        assert!(profile.rev2_advertised && !profile.rev2_enabled);
+        assert!(profile.replace_advertised);
+        assert_eq!(profile.limits.save_limit, Some(250));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_imap_session" && a.allowed));
+        // Oversized capability text refused, audited.
+        assert!(api
+            .plan_imap_session(&"X ".repeat(5000), "", 0, 1, now)
+            .is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "plan_imap_session" && !e.ok));
+    }
+    #[test]
     fn accounts_export_import_unsubscribe_invite_verbs() {
         let perms = AgentPermissions {
             can_read: true,
@@ -5962,6 +6147,40 @@ mod tests {
                 "{name} advertised"
             );
         }
+    }
+
+    #[test]
+    fn plan_urlauth_verb_is_read_gated_and_redacted() {
+        let now = 1_700_000_100i64;
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let plan = api
+            .plan_urlauth(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=anonymous",
+                "INTERNAL",
+                now,
+            )
+            .unwrap();
+        assert_eq!(plan.warnings.len(), 2);
+        assert!(api.actions().iter().any(|a| a.name == "plan_urlauth"));
+        assert!(api
+            .plan_urlauth(
+                "imap://example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now
+            )
+            .is_err());
+        let denied_perms = AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        };
+        let (mut denied, _a, _i) = demo_api(denied_perms);
+        assert!(denied
+            .plan_urlauth(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now
+            )
+            .is_err());
     }
 
     #[test]

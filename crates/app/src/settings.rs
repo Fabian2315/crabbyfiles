@@ -299,72 +299,10 @@ pub(crate) fn folder_views_path() -> PathBuf {
 
 /// Local UTC offset in minutes at `now_unix`, for Modified group
 /// buckets and structured-filter dates (local day, not UTC day).
-/// Unix: `TZ` fixed-offset form first, then `/etc/localtime` TZif
-/// (zone names in `TZ` resolve through the zoneinfo file when it
-/// exists). Windows: `GetTimeZoneInformation` bias + DST bias.
-/// Falls back to 0 (UTC) when no source answers — never guesses.
+/// Delegates to the core resolver so Explorer grouping and trash
+/// `DeletionDate` agree on what "local" means.
 pub(crate) fn local_utc_offset_minutes(now_unix: i64) -> i32 {
-    #[cfg(windows)]
-    {
-        if let Some(offset) = windows_utc_offset_minutes() {
-            return offset;
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(tz) = std::env::var("TZ") {
-            if let Some(offset) = crabby_core::posix_tz_utc_offset_minutes(&tz) {
-                return offset;
-            }
-            // Zone name: read its TZif file (reject path escapes).
-            let name = tz.trim().trim_start_matches(':');
-            if !name.is_empty()
-                && !name.contains("..")
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
-            {
-                for base in ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo"] {
-                    if let Ok(bytes) = std::fs::read(format!("{base}/{name}")) {
-                        if let Some(offset) = crabby_core::tzif_utc_offset_minutes(&bytes, now_unix)
-                        {
-                            return offset;
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(bytes) = std::fs::read("/etc/localtime") {
-            if let Some(offset) = crabby_core::tzif_utc_offset_minutes(&bytes, now_unix) {
-                return offset;
-            }
-        }
-    }
-    let _ = now_unix;
-    0
-}
-
-#[cfg(windows)]
-fn windows_utc_offset_minutes() -> Option<i32> {
-    // TIME_ZONE_INFORMATION: LONG bias, WCHAR[32] standard name,
-    // SYSTEMTIME (8 x WORD) standard date, LONG standard bias,
-    // WCHAR[32] daylight name, SYSTEMTIME daylight date, LONG
-    // daylight bias = 172 bytes. Returns 1 = standard, 2 =
-    // daylight, 0xFFFF_FFFF = failure. UTC = local + bias, so the
-    // UTC offset is the negated effective bias.
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetTimeZoneInformation(info: *mut u8) -> u32;
-    }
-    let mut info = [0u8; 172];
-    let rc = unsafe { GetTimeZoneInformation(info.as_mut_ptr()) };
-    if rc == 0xFFFF_FFFF {
-        return None;
-    }
-    let long_at = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().unwrap());
-    let bias = long_at(0);
-    let extra = if rc == 2 { long_at(168) } else { long_at(84) };
-    Some(-(bias + extra))
+    crabby_core::local_utc_offset_minutes(now_unix)
 }
 
 pub(crate) fn plugins_dir() -> PathBuf {
@@ -569,6 +507,11 @@ pub(crate) struct AppSettings {
     pub auto_backup: bool,
     /// No settings file existed at load (true first run). Not persisted.
     pub first_run: bool,
+    /// The settings file could not be safely interpreted (corrupt,
+    /// unreadable, or a future/invalid `meta.schema_version`):
+    /// defaults are in use and `save` refuses to overwrite the
+    /// original. Not persisted.
+    pub schema_blocked: bool,
 }
 
 impl Default for AppSettings {
@@ -633,19 +576,216 @@ impl Default for AppSettings {
             bounce_keys_window_ms: 500,
             auto_backup: true,
             first_run: false,
+            schema_blocked: false,
         }
     }
 }
 
+/// Bidi/format controls that make a displayed name or path read
+/// differently from the bytes that will be used (spoofing), plus
+/// C0/C1 controls. Such a value is refused whole, never repaired
+/// by stripping characters out of the middle of it.
+fn has_hostile_format(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    })
+}
+
+/// Trim a free-text setting; refuse (empty) when it carries
+/// hostile format characters or exceeds `max_chars` — an
+/// overlong value is not silently truncated into a different
+/// name/path than the one that was written.
+fn clean_text(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() > max_chars || has_hostile_format(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Canonical accent: `#RRGGBB` uppercase. Short/lowercase forms
+/// canonicalize (` #e11 ` -> `#EE1111`); a translucent accent
+/// (alpha other than opaque) is refused, not made opaque.
+fn canonical_accent(value: &str) -> Option<String> {
+    let color = Color::from_hex(value)?;
+    (color.a == 255).then(|| color.to_hex())
+}
+
+/// Canonical language tag: `system`, or BCP-47-shaped
+/// `primary[-subtag...]` with a 2-3 letter primary subtag and
+/// 2-8 character alphanumeric subtags, case-canonicalized
+/// (`pt-br` -> `pt-BR`, `zh-hans` -> `zh-Hans`). Anything else
+/// (underscores, spaces, empty subtags, a bare letter, a full
+/// language name) is refused so the caller falls back to
+/// `system` rather than guessing.
+fn canonical_language(value: &str) -> Option<String> {
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    if value == "system" {
+        return Some(value.to_string());
+    }
+    let mut subtags = value.split('-');
+    let primary = subtags.next()?;
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out = primary.to_ascii_lowercase();
+    for subtag in subtags {
+        if !(2..=8).contains(&subtag.len()) || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        out.push('-');
+        if subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            out.push_str(&subtag.to_ascii_uppercase());
+        } else if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let lower = subtag.to_ascii_lowercase();
+            out.push((lower.as_bytes()[0] as char).to_ascii_uppercase());
+            out.push_str(&lower[1..]);
+        } else {
+            out.push_str(&subtag.to_ascii_lowercase());
+        }
+    }
+    Some(out)
+}
+
+/// Exact update-manifest URL grammar. HTTPS anywhere; plain
+/// HTTP only to a loopback host (local test manifests). No
+/// userinfo, fragment, backslash, whitespace/control/format
+/// characters, non-canonical port (leading zero, 0, >65535),
+/// uppercase/trailing-dot/underscore host, or malformed
+/// percent-encoding. Returns the URL unchanged when valid —
+/// a near-miss is refused, never repaired into a different
+/// endpoint than the one written.
+fn valid_update_url(value: &str) -> Option<String> {
+    let url = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    if url.is_empty()
+        || url.len() > 2048
+        || has_hostile_format(url)
+        || url
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') || !path.starts_with('/') {
+        return None;
+    }
+    // Path/query: printable ASCII minus the characters that are
+    // never valid unencoded, with well-formed %HH escapes.
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return None;
+                }
+                i += 3;
+            }
+            b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}' => return None,
+            0x21..=0x7e => i += 1,
+            _ => return None,
+        }
+    }
+    // Authority: host[:port], host bracketed IPv6 or reg-name/IPv4.
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?),
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || (port.len() > 1 && port.starts_with('0'))
+        {
+            return None;
+        }
+        match port.parse::<u32>() {
+            Ok(1..=65535) => {}
+            _ => return None,
+        }
+    }
+    let loopback = if authority.starts_with('[') {
+        let addr: std::net::Ipv6Addr = host.parse().ok()?;
+        addr.is_loopback()
+    } else if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        // Dotted-decimal shape must be a canonical IPv4 address,
+        // not a reg-name that other parsers read as an address.
+        let octets: Vec<&str> = host.split('.').collect();
+        if octets.len() != 4
+            || octets.iter().any(|o| {
+                o.is_empty()
+                    || (o.len() > 1 && o.starts_with('0'))
+                    || o.parse::<u32>().map_or(true, |v| v > 255)
+            })
+        {
+            return None;
+        }
+        octets[0] == "127"
+    } else {
+        if host.len() > 253 || host.ends_with('.') {
+            return None;
+        }
+        for label in host.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return None;
+            }
+        }
+        host == "localhost"
+    };
+    if scheme == "http" && !loopback {
+        return None;
+    }
+    Some(url.to_string())
+}
+
 fn string_array(cfg: &Config, path: &str) -> Vec<String> {
-    cfg.get_array(path)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
+    // A non-string item poisons the whole list: silently
+    // dropping it would index a different set of roots than
+    // the file describes. Absent key is simply empty.
+    match cfg.get_array(path) {
+        Some(items) if items.iter().all(|v| v.as_str().is_some()) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Read the settings file, preserving a corrupt/unreadable/
@@ -653,36 +793,200 @@ fn string_array(cfg: &Config, path: &str) -> Vec<String> {
 /// are used and a later save overwrites it. A missing file is a
 /// first run, not corruption. Returns the parsed config (empty
 /// on any failure, so startup never bricks on settings).
+#[cfg(test)]
 fn read_settings_config(path: &Path) -> Config {
+    read_settings_config_state(path).0
+}
+
+/// As [`read_settings_config`], plus whether an existing file was
+/// unreadable/corrupt/oversized/non-regular. A blocked file is
+/// preserved (`.corrupt-backup` where copying is safe) and a later
+/// save must refuse to overwrite it: defaults in memory must never
+/// destroy the only copy of settings this build cannot interpret.
+/// A missing file is a first run, not blocked.
+fn read_settings_config_state(path: &Path) -> (Config, bool) {
     let text = match std::fs::metadata(path) {
+        // A directory/FIFO/device at the settings path is not a
+        // corrupt settings file: never read it (a FIFO read
+        // would block startup) and never preserve it as a
+        // `.corrupt-backup` copy. It still blocks saving: a
+        // rename over it would destroy whatever it is.
+        Ok(meta) if !meta.is_file() => return (Config::default(), true),
         Ok(meta) if meta.len() > crabby_core::library::MAX_SIDECAR_BYTES => {
             crabby_core::library::preserve_unreadable(path);
-            return Config::default();
+            return (Config::default(), true);
         }
         Ok(_) => match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(_) => {
                 crabby_core::library::preserve_unreadable(path);
-                return Config::default();
+                return (Config::default(), true);
             }
         },
-        Err(_) => return Config::default(),
+        Err(_) => return (Config::default(), false),
     };
     match Config::parse(&text) {
-        Ok(cfg) => cfg,
+        Ok(cfg) => (cfg, false),
         Err(_) => {
             crabby_core::library::preserve_unreadable(path);
-            Config::default()
+            (Config::default(), true)
         }
     }
 }
 
-/// Trim, drop empties/duplicates, and cap a persisted string
-/// list (index roots/exclusions from a hand-edited file).
+/// Current `meta.schema_version` written to settings.toml.
+/// Version 0 is every pre-versioning file (no `meta` table, or an
+/// explicit 0): canonical keys plus legacy shell-era aliases
+/// (`personalization.*`, `display.scale_pct`, `power.plan`, ...).
+/// A file from a newer build (version above this) or with a
+/// malformed version value fails closed: defaults in memory, and
+/// saving refuses to overwrite it, so a downgrade never silently
+/// rewrites settings whose semantics this build does not know.
+/// Unknown keys are preserved at every version.
+pub(crate) const SETTINGS_SCHEMA_VERSION: i64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchemaState {
+    /// Pre-versioning file; aliases migrate to canonical keys.
+    Legacy,
+    Current,
+    /// Written by a newer build; do not interpret or overwrite.
+    Future(i64),
+    /// Version present but not a non-negative integer.
+    Invalid,
+}
+
+fn schema_state(cfg: &Config) -> SchemaState {
+    match cfg.get("meta.schema_version") {
+        None => SchemaState::Legacy,
+        Some(ConfigValue::Integer(0)) => SchemaState::Legacy,
+        Some(ConfigValue::Integer(v)) if *v == SETTINGS_SCHEMA_VERSION => SchemaState::Current,
+        Some(ConfigValue::Integer(v)) if *v > SETTINGS_SCHEMA_VERSION => SchemaState::Future(*v),
+        Some(_) => SchemaState::Invalid,
+    }
+}
+
+/// Migrate a legacy (v0) config in place to the current schema:
+/// fill each canonical key from its legacy alias only when the
+/// canonical key is absent and the alias value is exactly valid
+/// (canonical always wins; invalid aliases are left untouched,
+/// never laundered), keep legacy and unknown keys, then stamp
+/// the current version. Current files are untouched; future or
+/// invalid files are returned unmutated. Idempotent.
+pub(crate) fn migrate_settings_config(cfg: &mut Config) -> SchemaState {
+    let state = schema_state(cfg);
+    if state != SchemaState::Legacy {
+        return state;
+    }
+    let s = |v: &str| ConfigValue::String(v.to_string());
+    // String aliases with an exact valid-id set, optionally mapped.
+    let fill_str = |cfg: &mut Config, canonical: &str, legacy: &str, map: &[(&str, &str)]| {
+        if cfg.get(canonical).is_none() {
+            if let Some(v) = cfg.get_string(legacy) {
+                if let Some((_, mapped)) = map.iter().find(|(from, _)| *from == v) {
+                    let mapped = mapped.to_string();
+                    cfg.set(canonical, s(&mapped));
+                }
+            }
+        }
+    };
+    fill_str(
+        cfg,
+        "appearance.theme",
+        "personalization.theme",
+        &[("light", "light"), ("dark", "dark"), ("glass", "glass")],
+    );
+    fill_str(
+        cfg,
+        "appearance.accent",
+        "personalization.accent",
+        &[
+            ("orange", "#EA580C"),
+            ("blue", "#0067C0"),
+            ("green", "#16A34A"),
+            ("purple", "#7C3AED"),
+        ],
+    );
+    // Density: shell preset ids first, then the mirrored
+    // personalization key (canonical density ids).
+    fill_str(
+        cfg,
+        "appearance.density",
+        "appearance.density_preset",
+        &[
+            ("compact", "compact"),
+            ("default", "comfortable"),
+            ("spacious", "spacious"),
+            ("large", "spacious"),
+        ],
+    );
+    fill_str(
+        cfg,
+        "appearance.density",
+        "personalization.density",
+        &[
+            ("compact", "compact"),
+            ("comfortable", "comfortable"),
+            ("spacious", "spacious"),
+        ],
+    );
+    fill_str(
+        cfg,
+        "power.mode",
+        "power.plan",
+        &[
+            ("saver", "saver"),
+            ("balanced", "balanced"),
+            ("performance", "performance"),
+        ],
+    );
+    // Integer / bool aliases, same type on both sides. Range
+    // clamping stays with the loader, exactly as for canonical
+    // values, so migration cannot change a value's meaning.
+    for (canonical, legacy) in [
+        ("appearance.ui_scale_pct", "display.scale_pct"),
+        ("appearance.text_scale_pct", "accessibility.text_scale_pct"),
+    ] {
+        if cfg.get(canonical).is_none() {
+            if let Some(v) = cfg.get_int(legacy) {
+                cfg.set(canonical, ConfigValue::Integer(v));
+            }
+        }
+    }
+    for (canonical, legacy) in [
+        ("behavior.reduce_motion", "accessibility.reduce_motion"),
+        ("accessibility.large_pointer", "accessibility.large_cursor"),
+        ("updates.check_on_startup", "update.auto"),
+    ] {
+        if cfg.get(canonical).is_none() {
+            if let Some(v) = cfg.get_bool(legacy) {
+                cfg.set(canonical, ConfigValue::Bool(v));
+            }
+        }
+    }
+    // Language: shell `time.language` tags canonicalize through
+    // the same grammar the loader applies to the canonical key.
+    if cfg.get("appearance.language").is_none() {
+        if let Some(v) = cfg.get_string("time.language").and_then(canonical_language) {
+            cfg.set("appearance.language", s(&v));
+        }
+    }
+    cfg.set(
+        "meta.schema_version",
+        ConfigValue::Integer(SETTINGS_SCHEMA_VERSION),
+    );
+    state
+}
+
+/// Trim, drop empties/duplicates/hostile-or-overlong items,
+/// and cap a persisted string list (index roots/exclusions
+/// from a hand-edited file). Individual bad items drop; a
+/// non-string item poisons the list earlier, in
+/// `string_array`.
 fn clean_string_list(items: Vec<String>, cap: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in items {
-        let item = item.trim().to_string();
+        let item = clean_text(&item, 4096);
         if item.is_empty() || out.contains(&item) {
             continue;
         }
@@ -696,15 +1000,34 @@ fn clean_string_list(items: Vec<String>, cap: usize) -> Vec<String> {
 
 impl AppSettings {
     pub(crate) fn load() -> Self {
-        let path = settings_path();
+        Self::load_from(&settings_path())
+    }
+
+    pub(crate) fn load_from(path: &Path) -> Self {
         let first_run = !path.exists();
-        let cfg = read_settings_config(&path);
+        let (cfg, blocked_file) = read_settings_config_state(path);
         let mut settings = Self::from_config(&cfg);
         settings.first_run = first_run;
+        settings.schema_blocked |= blocked_file;
         settings
     }
 
     pub(crate) fn from_config(cfg: &Config) -> Self {
+        // Interpret through the schema gate: legacy files read
+        // with their aliases migrated; future/invalid files fail
+        // closed to defaults (their key semantics are not this
+        // build's to guess) and block saving over them.
+        let mut migrated = cfg.clone();
+        match migrate_settings_config(&mut migrated) {
+            SchemaState::Legacy | SchemaState::Current => {}
+            SchemaState::Future(_) | SchemaState::Invalid => {
+                return AppSettings {
+                    schema_blocked: true,
+                    ..AppSettings::default()
+                };
+            }
+        }
+        let cfg = &migrated;
         let d = AppSettings::default();
         Self {
             theme_pref: cfg
@@ -713,8 +1036,7 @@ impl AppSettings {
                 .unwrap_or(d.theme_pref),
             accent_hex: cfg
                 .get_string("appearance.accent")
-                .filter(|s| Color::from_hex(s).is_some())
-                .map(|s| s.to_string())
+                .and_then(canonical_accent)
                 .unwrap_or(d.accent_hex),
             density: cfg
                 .get_string("appearance.density")
@@ -762,22 +1084,15 @@ impl AppSettings {
             reduce_motion: cfg
                 .get_bool("behavior.reduce_motion")
                 .unwrap_or(d.reduce_motion),
-            device_name: cfg
-                .get_string("nearby.device_name")
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(64)
-                .collect(),
+            device_name: clean_text(cfg.get_string("nearby.device_name").unwrap_or_default(), 64),
             visibility: cfg
                 .get_string("nearby.visibility")
                 .and_then(Visibility::from_id)
                 .unwrap_or(d.visibility),
-            receive_folder: cfg
-                .get_string("nearby.receive_folder")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
+            receive_folder: clean_text(
+                cfg.get_string("nearby.receive_folder").unwrap_or_default(),
+                4096,
+            ),
             index_roots: clean_string_list(string_array(cfg, "index.roots"), 64),
             index_exclusions: clean_string_list(string_array(cfg, "index.exclusions"), 256),
             thumb_budget_mb: cfg
@@ -786,19 +1101,15 @@ impl AppSettings {
                 .clamp(1, 256),
             language: cfg
                 .get_string("appearance.language")
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or("system")
-                .to_string(),
+                .and_then(canonical_language)
+                .unwrap_or_else(|| "system".to_string()),
             update_check_on_startup: cfg
                 .get_bool("updates.check_on_startup")
                 .unwrap_or(d.update_check_on_startup),
             update_manifest_url: cfg
                 .get_string("updates.manifest_url")
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(2048)
-                .collect(),
+                .and_then(valid_update_url)
+                .unwrap_or_default(),
             shell_default: cfg.get_bool("shell.default_file_manager").unwrap_or(false),
             shell_context_menus: cfg.get_bool("shell.context_menus").unwrap_or(false),
             shell_handlers: cfg
@@ -875,29 +1186,61 @@ impl AppSettings {
                 .clamp(50, 5000),
             auto_backup: cfg.get_bool("recovery.auto_backup").unwrap_or(true),
             first_run: false,
+            schema_blocked: false,
         }
     }
 
     pub(crate) fn apply_to_config(&self, cfg: &mut Config) {
+        // A save must never persist a value the loader would
+        // refuse or repair differently: in-memory state can be
+        // set by dialogs/imports that bypass `from_config`, so
+        // apply the same canonicalization/clamps here. Enum-like
+        // ids are exact (no trim/case repair): a near-miss falls
+        // back to the default rather than guessing intent.
         let s = |v: &str| ConfigValue::String(v.to_string());
+        let accent = canonical_accent(&self.accent_hex).unwrap_or_else(|| "#EA580C".into());
+        let scale = ui::UiScaleSettings::new(self.density, self.ui_scale_pct, self.text_scale_pct);
+        let language = canonical_language(&self.language).unwrap_or_else(|| "system".to_string());
+        let device_name = clean_text(&self.device_name, 64);
+        let receive_folder = clean_text(&self.receive_folder, 4096);
+        let index_roots = clean_string_list(self.index_roots.clone(), 64);
+        let index_exclusions = clean_string_list(self.index_exclusions.clone(), 256);
+        let update_manifest_url = valid_update_url(&self.update_manifest_url).unwrap_or_default();
+        let power_mode = if ["saver", "balanced", "performance"].contains(&self.power_mode.as_str())
+        {
+            self.power_mode.as_str()
+        } else {
+            "balanced"
+        };
+        let perm = |v: &str| match v {
+            "allow" => "allow",
+            "deny" => "deny",
+            _ => "ask",
+        };
         cfg.set("appearance.theme", s(self.theme_pref.id()));
-        cfg.set("appearance.accent", s(&self.accent_hex));
+        cfg.set("appearance.accent", s(&accent));
         cfg.set("appearance.density", s(self.density.id()));
-        cfg.set("appearance.font_size", ConfigValue::Integer(self.font_size));
+        cfg.set(
+            "appearance.font_size",
+            ConfigValue::Integer(self.font_size.clamp(11, 20)),
+        );
         cfg.set(
             "appearance.ui_scale_pct",
-            ConfigValue::Integer(self.ui_scale_pct),
+            ConfigValue::Integer(scale.ui_scale_pct as i64),
         );
         cfg.set(
             "appearance.text_scale_pct",
-            ConfigValue::Integer(self.text_scale_pct),
+            ConfigValue::Integer(scale.text_scale_pct as i64),
         );
         // Mirror to the shell's legacy keys: one shared file, so
         // changing scale in Explorer moves the shell/suite too.
-        cfg.set("display.scale_pct", ConfigValue::Integer(self.ui_scale_pct));
+        cfg.set(
+            "display.scale_pct",
+            ConfigValue::Integer(scale.ui_scale_pct as i64),
+        );
         cfg.set(
             "accessibility.text_scale_pct",
-            ConfigValue::Integer(self.text_scale_pct),
+            ConfigValue::Integer(scale.text_scale_pct as i64),
         );
         cfg.set("personalization.density", s(self.density.id()));
         cfg.set(
@@ -911,7 +1254,7 @@ impl AppSettings {
         cfg.set("appearance.preview_pane", ConfigValue::Bool(self.preview));
         cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
         cfg.set("appearance.view", s(self.view.id()));
-        cfg.set("appearance.language", s(&self.language));
+        cfg.set("appearance.language", s(&language));
         cfg.set("behavior.show_hidden", ConfigValue::Bool(self.show_hidden));
         cfg.set(
             "behavior.confirm_delete",
@@ -933,9 +1276,9 @@ impl AppSettings {
                 "double"
             }),
         );
-        cfg.set("nearby.device_name", s(&self.device_name));
+        cfg.set("nearby.device_name", s(&device_name));
         cfg.set("nearby.visibility", s(self.visibility.id()));
-        cfg.set("nearby.receive_folder", s(&self.receive_folder));
+        cfg.set("nearby.receive_folder", s(&receive_folder));
         let arr = |items: &[String]| {
             ConfigValue::Array(
                 items
@@ -944,8 +1287,8 @@ impl AppSettings {
                     .collect(),
             )
         };
-        cfg.set("index.roots", arr(&self.index_roots));
-        cfg.set("index.exclusions", arr(&self.index_exclusions));
+        cfg.set("index.roots", arr(&index_roots));
+        cfg.set("index.exclusions", arr(&index_exclusions));
         cfg.set(
             "cache.thumb_budget_mb",
             ConfigValue::Integer(self.thumb_budget_mb.clamp(1, 256)),
@@ -954,7 +1297,7 @@ impl AppSettings {
             "updates.check_on_startup",
             ConfigValue::Bool(self.update_check_on_startup),
         );
-        cfg.set("updates.manifest_url", s(&self.update_manifest_url));
+        cfg.set("updates.manifest_url", s(&update_manifest_url));
         cfg.set(
             "shell.default_file_manager",
             ConfigValue::Bool(self.shell_default),
@@ -979,7 +1322,7 @@ impl AppSettings {
         cfg.set("migration.wizard_done", ConfigValue::Bool(self.wizard_done));
         cfg.set(
             "display.brightness_pct",
-            ConfigValue::Integer(self.brightness_pct),
+            ConfigValue::Integer(self.brightness_pct.clamp(5, 100)),
         );
         cfg.set("display.night_light", ConfigValue::Bool(self.night_light));
         cfg.set("display.hdr", ConfigValue::Bool(self.hdr_pref));
@@ -987,10 +1330,10 @@ impl AppSettings {
             "display.adaptive_brightness",
             ConfigValue::Bool(self.adaptive_brightness),
         );
-        cfg.set("power.mode", s(&self.power_mode));
+        cfg.set("power.mode", s(power_mode));
         cfg.set(
             "power.battery_saver_pct",
-            ConfigValue::Integer(self.battery_saver_pct),
+            ConfigValue::Integer(self.battery_saver_pct.clamp(5, 95)),
         );
         cfg.set(
             "power.battery_saver",
@@ -998,17 +1341,20 @@ impl AppSettings {
         );
         cfg.set(
             "power.screen_off_min",
-            ConfigValue::Integer(self.screen_off_min),
+            ConfigValue::Integer(self.screen_off_min.clamp(0, 240)),
         );
-        cfg.set("power.sleep_min", ConfigValue::Integer(self.sleep_min));
+        cfg.set(
+            "power.sleep_min",
+            ConfigValue::Integer(self.sleep_min.clamp(0, 480)),
+        );
         cfg.set("privacy.diagnostics", ConfigValue::Bool(self.diagnostics));
         cfg.set(
             "privacy.activity_history",
             ConfigValue::Bool(self.activity_history),
         );
-        cfg.set("privacy.perm_camera", s(&self.perm_camera));
-        cfg.set("privacy.perm_microphone", s(&self.perm_microphone));
-        cfg.set("privacy.perm_location", s(&self.perm_location));
+        cfg.set("privacy.perm_camera", s(perm(&self.perm_camera)));
+        cfg.set("privacy.perm_microphone", s(perm(&self.perm_microphone)));
+        cfg.set("privacy.perm_location", s(perm(&self.perm_location)));
         cfg.set(
             "accessibility.high_contrast",
             ConfigValue::Bool(self.high_contrast),
@@ -1029,7 +1375,7 @@ impl AppSettings {
         cfg.set("accessibility.slow_keys", ConfigValue::Bool(self.slow_keys));
         cfg.set(
             "accessibility.slow_keys_delay_ms",
-            ConfigValue::Integer(self.slow_keys_delay_ms),
+            ConfigValue::Integer(self.slow_keys_delay_ms.clamp(50, 5000)),
         );
         cfg.set(
             "accessibility.bounce_keys",
@@ -1037,9 +1383,19 @@ impl AppSettings {
         );
         cfg.set(
             "accessibility.bounce_keys_window_ms",
-            ConfigValue::Integer(self.bounce_keys_window_ms),
+            ConfigValue::Integer(self.bounce_keys_window_ms.clamp(50, 5000)),
         );
         cfg.set("recovery.auto_backup", ConfigValue::Bool(self.auto_backup));
+        // Stamp the schema this build writes, but never downgrade
+        // a future/invalid stamp already in the document: that
+        // file belongs to semantics this build does not know.
+        match schema_state(cfg) {
+            SchemaState::Legacy | SchemaState::Current => cfg.set(
+                "meta.schema_version",
+                ConfigValue::Integer(SETTINGS_SCHEMA_VERSION),
+            ),
+            SchemaState::Future(_) | SchemaState::Invalid => {}
+        }
     }
 
     pub(crate) fn smb_options(&self) -> crabby_core::SmbOptions {
@@ -1059,8 +1415,26 @@ impl AppSettings {
 
     /// Persist, preserving unknown keys already in the file.
     pub(crate) fn save(&self) {
-        let path = settings_path();
-        let mut cfg = read_settings_config(&path);
+        let _ = self.save_to(&settings_path());
+    }
+
+    /// Persist to `path`; false when nothing was written. Fails
+    /// closed without overwriting when the existing file is
+    /// corrupt/unreadable/non-regular or carries a future/invalid
+    /// schema version (re-checked at save time, so a file swapped
+    /// in after load is protected too). Legacy files migrate on
+    /// save: aliases fill canonical keys, unknown keys survive.
+    pub(crate) fn save_to(&self, path: &Path) -> bool {
+        let (mut cfg, blocked_file) = read_settings_config_state(path);
+        if blocked_file
+            || matches!(
+                schema_state(&cfg),
+                SchemaState::Future(_) | SchemaState::Invalid
+            )
+        {
+            return false;
+        }
+        migrate_settings_config(&mut cfg);
         self.apply_to_config(&mut cfg);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1071,7 +1445,7 @@ impl AppSettings {
         // Exclusive-create unique temp: never write through a
         // pre-planted file/symlink at a guessed name.
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let mut tmp = path.clone();
+        let mut tmp = path.to_path_buf();
         let written = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut file = None;
@@ -1107,9 +1481,11 @@ impl AppSettings {
             file.write_all(cfg.serialize().as_bytes())?;
             file.sync_all()
         })();
-        if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        if written.is_err() || std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return false;
         }
+        true
     }
 
     pub(crate) fn accent_color(&self) -> Color {
@@ -4200,8 +4576,8 @@ mod tests {
     #[test]
     fn explorer_theme_carries_crabby_identity() {
         // Default accent is crab orange, and every theme's surfaces
-        // come from the shared suite palette (warm paper / harbor
-        // navy / glass), never the generic grey/blue defaults.
+        // come from the shared suite palette (neutral mica /
+        // charcoal / glass), never the generic grey/blue defaults.
         assert_eq!(AppSettings::default().accent_hex, "#EA580C");
         for (pref, kind) in [
             (ThemePref::Light, ui::ThemeKind::Light),
@@ -4238,8 +4614,9 @@ mod tests {
             let sel = t.surface_selected.blend_over(content);
             assert!(t.text.contrast_ratio(sel) >= 4.5, "{pref:?} selection");
         }
-        // Light and Dark are visibly different materials, and Dark
-        // is harbor navy (blue-dominant), not neutral grey.
+        // Light and Dark are visibly different materials, both
+        // neutral OS surfaces (mica / charcoal) per the neutral
+        // design system; crab identity rides the accent.
         let light = AppSettings {
             theme_pref: ThemePref::Light,
             ..AppSettings::default()
@@ -4251,8 +4628,10 @@ mod tests {
         }
         .theme();
         assert_ne!(light.background, dark.background);
-        assert!(dark.background.b > dark.background.r + 20);
-        assert!(light.background.r > light.background.b);
+        assert!(dark.background.r.abs_diff(dark.background.b) <= 8);
+        assert!(light.background.r.abs_diff(light.background.b) <= 8);
+        assert!(dark.background.r < 64);
+        assert!(light.background.r > 200);
     }
 
     #[test]
@@ -4284,5 +4663,372 @@ mod tests {
         assert_eq!(settings.screen_off_min, 0);
         assert_eq!(settings.sleep_min, 480);
         assert_eq!(settings.index_roots, ["/a", "/b"]);
+    }
+
+    #[test]
+    fn chief0116_hostile_strings_and_list_poison() {
+        let long = "x".repeat(5000);
+        let cfg = Config::parse(&format!(
+            "[nearby]\ndevice_name = \"PC\u{202e}evil\"\nreceive_folder = \"/tmp/a\\nb\"\n[index]\nroots = [\"/ok\", 42]\nexclusions = [\"/ok\", \"/bad\u{200b}\", \"{long}\"]\n"
+        )).unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.device_name, "");
+        assert_eq!(s.receive_folder, "");
+        assert!(
+            s.index_roots.is_empty(),
+            "non-string item poisons list: {:?}",
+            s.index_roots
+        );
+        assert_eq!(s.index_exclusions, ["/ok"]);
+        let cfg =
+            Config::parse("[nearby]\ndevice_name = \"  My PC  \"\nreceive_folder = \" ~/In \"\n")
+                .unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.device_name, "My PC");
+        assert_eq!(s.receive_folder, "~/In");
+    }
+
+    #[test]
+    fn chief0116_language_and_accent_canonical() {
+        for bad in [
+            "pt_BR",
+            "es\u{202e}",
+            "ENGLISH",
+            "e",
+            "en-",
+            "-en",
+            "en--US",
+            "en US",
+        ] {
+            let cfg = Config::parse(&format!("[appearance]\nlanguage = \"{bad}\"\n")).unwrap();
+            assert_eq!(AppSettings::from_config(&cfg).language, "system", "{bad:?}");
+        }
+        let cfg =
+            Config::parse("[appearance]\nlanguage = \"pt-BR\"\naccent = \" #e11 \"\n").unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.language, "pt-BR");
+        assert_eq!(s.accent_hex, "#EE1111");
+    }
+
+    #[test]
+    fn chief0116_update_url_exact_grammar() {
+        for bad in [
+            "http://example.com/m.json",
+            "https://user@example.com/m.json",
+            "https://example.com/m.json#frag",
+            "https://example.com\\m.json",
+            "https://example.com:0443/m.json",
+            "https://example.com:0/m.json",
+            "https://example.com:99999/m.json",
+            "https://exa mple.com/m.json",
+            "javascript:alert(1)",
+            "//example.com/m.json",
+        ] {
+            // Escape for the config text so the backslash case
+            // reaches settings validation instead of failing
+            // config parsing first.
+            let escaped = bad.replace('\\', "\\\\");
+            let cfg = Config::parse(&format!("[updates]\nmanifest_url = \"{escaped}\"\n")).unwrap();
+            assert_eq!(
+                AppSettings::from_config(&cfg).update_manifest_url,
+                "",
+                "{bad}"
+            );
+        }
+        for good in [
+            "https://example.com/m.json",
+            "http://127.0.0.1:8080/m.json",
+            "http://localhost/m.json",
+            "https://[::1]/m.json",
+        ] {
+            let cfg = Config::parse(&format!("[updates]\nmanifest_url = \"{good}\"\n")).unwrap();
+            assert_eq!(AppSettings::from_config(&cfg).update_manifest_url, good);
+        }
+    }
+
+    #[test]
+    fn chief0116_apply_sanitizes_in_memory_values() {
+        let mut s = AppSettings::default();
+        s.power_mode = "Performance ".into();
+        s.perm_camera = "allow ".into();
+        s.language = "junk tag!".into();
+        s.brightness_pct = 999;
+        s.font_size = 99;
+        s.slow_keys_delay_ms = 1;
+        s.device_name = "PC\u{202e}".into();
+        s.update_manifest_url = "http://example.com/m.json".into();
+        s.index_roots = vec!["/a".into(), "/a".into(), "/b\u{7}".into()];
+        s.accent_hex = "junk".into();
+        let mut cfg = Config::default();
+        s.apply_to_config(&mut cfg);
+        let text = cfg.serialize();
+        for junk in ["Performance", "allow ", "junk tag", "999", "example.com"] {
+            assert!(!text.contains(junk), "{junk} in {text}");
+        }
+        let back = AppSettings::from_config(&Config::parse(&text).unwrap());
+        assert_eq!(back.power_mode, "balanced");
+        assert_eq!(back.perm_camera, "ask");
+        assert_eq!(back.language, "system");
+        assert_eq!(back.brightness_pct, 100);
+        assert_eq!(back.font_size, 20);
+        assert_eq!(back.slow_keys_delay_ms, 50);
+        assert_eq!(back.device_name, "");
+        assert_eq!(back.index_roots, ["/a"]);
+        assert_eq!(back.accent_hex, "#EA580C");
+    }
+
+    #[test]
+    fn chief0116_non_regular_settings_path_not_preserved_or_read() {
+        let dir = std::env::temp_dir().join(format!("crabby-settings-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = read_settings_config(&dir);
+        assert!(cfg.get_string("appearance.theme").is_none());
+        let backup = dir.with_extension("corrupt-backup");
+        assert!(
+            !backup.exists(),
+            "directory must not be copied as corrupt file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief0116_canonical_pins() {
+        // Language/accent canonicalize case; translucent accent
+        // and non-canonical hosts refuse rather than repair.
+        let cfg =
+            Config::parse("[appearance]\nlanguage = \"zh-hans-cn\"\naccent = \"#e11d4800\"\n")
+                .unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.language, "zh-Hans-CN");
+        assert_eq!(s.accent_hex, "#EA580C");
+        for bad in [
+            "https://EXAMPLE.com/m.json",
+            "https://example.com./m.json",
+            "https://exa_mple.com/m.json",
+            "https://0177.0.0.1/m.json",
+            "https://example.com/%zz",
+            "https://example.com",
+            "http://192.168.1.1/m.json",
+        ] {
+            let cfg = Config::parse(&format!("[updates]\nmanifest_url = \"{bad}\"\n")).unwrap();
+            assert_eq!(
+                AppSettings::from_config(&cfg).update_manifest_url,
+                "",
+                "{bad}"
+            );
+        }
+        let cfg = Config::parse(
+            "[updates]\nmanifest_url = \"https://example.com:8443/a%20b.json?x=1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            AppSettings::from_config(&cfg).update_manifest_url,
+            "https://example.com:8443/a%20b.json?x=1"
+        );
+    }
+
+    // ---- schema versioning / migration (lane5 1741) ----
+
+    #[test]
+    fn chief1741_legacy_v0_aliases_migrate_semantics_preserved() {
+        // Generated old-version (unversioned v0, shell-legacy keys
+        // only) settings: migrate -> canonical semantics preserved,
+        // legacy + unknown keys kept, migration idempotent.
+        let themes = ["light", "dark", "glass"];
+        let accents = [
+            ("orange", "#EA580C"),
+            ("blue", "#0067C0"),
+            ("green", "#16A34A"),
+            ("purple", "#7C3AED"),
+        ];
+        let presets = [
+            ("compact", Density::Compact),
+            ("default", Density::Comfortable),
+            ("spacious", Density::Spacious),
+            ("large", Density::Spacious),
+        ];
+        let mut seed = 0x1741_5eed_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..120 {
+            let theme = themes[(next() % 3) as usize];
+            let (accent_name, accent_hex) = accents[(next() % 4) as usize];
+            let (preset, density) = presets[(next() % 4) as usize];
+            let ui_scale = 75 + (next() % 26) as i64 * 5;
+            let text_scale = 80 + (next() % 30) as i64 * 5;
+            let reduce = next() % 2 == 0;
+            let large_cursor = next() % 2 == 0;
+            let power = ["saver", "balanced", "performance"][(next() % 3) as usize];
+            let auto_update = next() % 2 == 0;
+            let text = format!(
+                "[personalization]\ntheme = \"{theme}\"\naccent = \"{accent_name}\"\n\
+                 [appearance]\ndensity_preset = \"{preset}\"\n\
+                 [display]\nscale_pct = {ui_scale}\n\
+                 [accessibility]\ntext_scale_pct = {text_scale}\nreduce_motion = {reduce}\nlarge_cursor = {large_cursor}\n\
+                 [power]\nplan = \"{power}\"\n[update]\nauto = {auto_update}\n\
+                 [custom]\nkeep_{case} = \"me\"\n"
+            );
+            let mut cfg = Config::parse(&text).unwrap();
+            assert_eq!(
+                migrate_settings_config(&mut cfg),
+                SchemaState::Legacy,
+                "{text}"
+            );
+            assert_eq!(
+                cfg.get_int("meta.schema_version"),
+                Some(SETTINGS_SCHEMA_VERSION)
+            );
+            let s = AppSettings::from_config(&cfg);
+            assert_eq!(s.theme_pref.id(), theme, "{text}");
+            assert_eq!(s.accent_hex, accent_hex, "{text}");
+            assert_eq!(s.density, density, "{text}");
+            assert_eq!(s.ui_scale_pct, ui_scale, "{text}");
+            assert_eq!(s.text_scale_pct, text_scale, "{text}");
+            assert_eq!(s.reduce_motion, reduce, "{text}");
+            assert_eq!(s.large_pointer, large_cursor, "{text}");
+            assert_eq!(s.power_mode, power, "{text}");
+            assert_eq!(s.update_check_on_startup, auto_update, "{text}");
+            assert!(!s.schema_blocked);
+            // Legacy + unknown keys survive; second migration is a no-op.
+            let once = cfg.serialize();
+            assert!(once.contains(&format!("keep_{case}")), "{once}");
+            assert!(once.contains("density_preset"), "{once}");
+            let mut again = Config::parse(&once).unwrap();
+            assert_eq!(migrate_settings_config(&mut again), SchemaState::Current);
+            assert_eq!(again.serialize(), once);
+            // Round-trip through save form keeps semantics.
+            let mut saved = Config::parse(&once).unwrap();
+            s.apply_to_config(&mut saved);
+            let back = AppSettings::from_config(&Config::parse(&saved.serialize()).unwrap());
+            assert_eq!(back.theme_pref.id(), theme);
+            assert_eq!(back.density, density);
+            assert_eq!(back.ui_scale_pct, ui_scale);
+        }
+    }
+
+    #[test]
+    fn chief1741_canonical_wins_and_invalid_legacy_not_migrated() {
+        // Canonical key present: legacy alias must not override it.
+        let mut cfg = Config::parse(
+            "[appearance]\ntheme = \"light\"\ndensity = \"compact\"\n[personalization]\ntheme = \"dark\"\n[display]\nscale_pct = 150\n",
+        )
+        .unwrap();
+        cfg.set("appearance.ui_scale_pct", ConfigValue::Integer(100));
+        migrate_settings_config(&mut cfg);
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.theme_pref, ThemePref::Light);
+        assert_eq!(s.density, Density::Compact);
+        assert_eq!(s.ui_scale_pct, 100);
+        // Invalid legacy values are not laundered into canonical keys.
+        let mut cfg = Config::parse(
+            "[personalization]\ntheme = \"neon\"\naccent = \"pink\"\n[appearance]\ndensity_preset = \"custom\"\n[power]\nplan = \"turbo\"\n",
+        )
+        .unwrap();
+        migrate_settings_config(&mut cfg);
+        assert!(cfg.get("appearance.theme").is_none());
+        assert!(cfg.get("appearance.accent").is_none());
+        assert!(cfg.get("appearance.density").is_none());
+        assert!(cfg.get("power.mode").is_none());
+        // Explicit version 0 migrates like unversioned.
+        let mut cfg =
+            Config::parse("[meta]\nschema_version = 0\n[personalization]\ntheme = \"dark\"\n")
+                .unwrap();
+        assert_eq!(migrate_settings_config(&mut cfg), SchemaState::Legacy);
+        assert_eq!(AppSettings::from_config(&cfg).theme_pref, ThemePref::Dark);
+    }
+
+    #[test]
+    fn chief1741_future_and_invalid_schema_fail_closed_no_overwrite() {
+        let dir = std::env::temp_dir().join(format!("crabby-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            (
+                "future",
+                "[meta]\nschema_version = 99\n[appearance]\ntheme = \"dark\"\n[future]\nknob = 7\n",
+            ),
+            (
+                "neg",
+                "[meta]\nschema_version = -1\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            (
+                "str",
+                "[meta]\nschema_version = \"1\"\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            (
+                "float",
+                "[meta]\nschema_version = 1.5\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            (
+                "bool",
+                "[meta]\nschema_version = true\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            ("corrupt", "this is [not toml\n"),
+        ] {
+            let path = dir.join(format!("settings-{name}.toml"));
+            std::fs::write(&path, text).unwrap();
+            // Load: defaults, blocked, file untouched.
+            let s = AppSettings::load_from(&path);
+            assert!(s.schema_blocked, "{name}: {text}");
+            assert_eq!(s.theme_pref, ThemePref::System, "{name}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name}");
+            // Save refuses to overwrite the blocked file.
+            let mut changed = AppSettings::default();
+            changed.theme_pref = ThemePref::Dark;
+            assert!(!changed.save_to(&path), "{name}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                text,
+                "{name} overwritten"
+            );
+            // apply_to_config never downgrades a future stamp.
+            if name == "future" {
+                let mut cfg = Config::parse(text).unwrap();
+                assert_eq!(migrate_settings_config(&mut cfg), SchemaState::Future(99));
+                assert_eq!(cfg.serialize(), Config::parse(text).unwrap().serialize());
+                changed.apply_to_config(&mut cfg);
+                assert_eq!(cfg.get_int("meta.schema_version"), Some(99));
+                assert_eq!(cfg.get_int("future.knob"), Some(7));
+            }
+        }
+        // Corrupt original also preserved as backup.
+        assert!(dir.join("settings-corrupt.toml.corrupt-backup").exists());
+        // Legacy + current files save normally and stamp the version.
+        for (name, text) in [
+            (
+                "legacy",
+                "[personalization]\ntheme = \"glass\"\n[custom]\nkeep = 1\n",
+            ),
+            (
+                "current",
+                "[meta]\nschema_version = 1\n[appearance]\ntheme = \"dark\"\n",
+            ),
+            ("fresh", ""),
+        ] {
+            let path = dir.join(format!("settings-{name}.toml"));
+            if name != "fresh" {
+                std::fs::write(&path, text).unwrap();
+            }
+            let s = AppSettings::load_from(&path);
+            assert!(!s.schema_blocked, "{name}");
+            assert!(s.save_to(&path), "{name}");
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let cfg = Config::parse(&saved).unwrap();
+            assert_eq!(
+                cfg.get_int("meta.schema_version"),
+                Some(SETTINGS_SCHEMA_VERSION),
+                "{name}: {saved}"
+            );
+            if name == "legacy" {
+                assert_eq!(cfg.get_string("appearance.theme"), Some("glass"), "{saved}");
+                assert_eq!(cfg.get_int("custom.keep"), Some(1), "{saved}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

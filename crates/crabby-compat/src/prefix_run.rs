@@ -352,15 +352,15 @@ mod tests {
         let header = render_header(&prefix, &program);
         let lines: Vec<&str> = header.lines().collect();
         assert_eq!(lines.len(), 3, "{header}");
-        assert_eq!(
-            lines[0],
-            format!("prefix: game ({})", prefix.path.display())
-        );
+        // Rendered paths are esc_display-escaped (backslashes
+        // doubled) so stored text cannot forge lines.
+        let shown = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        assert_eq!(lines[0], format!("prefix: game ({})", shown(&prefix.path)));
         assert_eq!(
             lines[1],
             "  kind: Wine prefix  arch: win64  runtime: (kind default)"
         );
-        assert_eq!(lines[2], format!("  program: {}", program.display()));
+        assert_eq!(lines[2], format!("  program: {}", shown(&program)));
 
         prefix.runtime_id = Some("proton-9".into());
         prefix.kind = PrefixKind::ProtonCompatData;

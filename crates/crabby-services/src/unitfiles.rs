@@ -48,6 +48,8 @@ pub struct UnitFile {
     /// [Path] triggers: (directive, path).
     pub path_triggers: Vec<(String, String)>,
     pub also: Vec<String>,
+    /// [Install] Alias= names this unit can be enabled as.
+    pub aliases: Vec<String>,
 }
 
 impl UnitFile {
@@ -113,7 +115,12 @@ impl UnitFile {
             Startup::Masked
         } else if self.enabled_link {
             Startup::Enabled
-        } else if self.has_install {
+        } else if self.has_install
+            && (!self.wanted_by.is_empty() || !self.also.is_empty() || !self.aliases.is_empty())
+        {
+            // An [Install] section with no WantedBy/Also/Alias
+            // (or one reset to empty) cannot be enabled: static,
+            // not disabled.
             Startup::Disabled
         } else {
             Startup::Static
@@ -159,7 +166,9 @@ fn split_list(v: &str) -> Vec<String> {
     // `:` alone passed the old character filter and entered the
     // graph as phantom dependencies. De-duplicated as well.
     let mut seen: HashSet<&str> = HashSet::new();
-    v.split_whitespace()
+    // ASCII space/tab are systemd's separators; an NBSP-joined
+    // token is one invalid name and mints no dependencies.
+    v.split([' ', '\t'])
         .filter(|s| s.contains('.') && crate::validate_service_id(s).is_ok() && seen.insert(s))
         .take(MAX_DEPS)
         .map(str::to_string)
@@ -170,7 +179,7 @@ fn split_list(v: &str) -> Vec<String> {
 /// unit files routinely carry `--password=...` / `--token ...`.
 /// Environment= lines are never parsed at all.
 pub(crate) fn redact_exec(exec: &str) -> String {
-    const KEYS: [&str; 11] = [
+    const KEYS: [&str; 17] = [
         "password",
         "passwd",
         "token",
@@ -182,11 +191,37 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         "credential",
         "private-key",
         "private_key",
+        "passphrase",
+        "pwd",
+        "pass",
+        "access-key",
+        "session",
+        "cookie",
     ];
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
-    for arg in exec.split_whitespace() {
+    // A quoted credential containing spaces splits into several
+    // whitespace args: keep redacting until the closing quote.
+    let mut redact_quote: Option<char> = None;
+    for arg in exec.split([' ', '\t']).filter(|a| !a.is_empty()) {
         if redact_next {
+            if let Some(q) = redact_quote {
+                out.push("[redacted]".into());
+                if arg.contains(q) {
+                    redact_quote = None;
+                    redact_next = false;
+                }
+                continue;
+            }
+            if let Some(q) = arg.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                out.push("[redacted]".into());
+                if arg.len() < 2 || !arg[1..].contains(q) {
+                    redact_quote = Some(q);
+                } else {
+                    redact_next = false;
+                }
+                continue;
+            }
             // `Authorization: Bearer <token>`: the scheme word is
             // not the credential; keep waiting for the token.
             if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
@@ -207,13 +242,38 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         }
         if let Some((scheme, rest)) = arg.split_once("://") {
             if let Some((userinfo, host)) = rest.split_once('@') {
-                if userinfo.contains(':') {
+                // user:pass or a bare token as userinfo: either
+                // way the userinfo is credential material.
+                if !userinfo.is_empty() {
                     out.push(format!("{scheme}://[redacted]@{host}"));
                     continue;
                 }
             }
         }
-        let lower = arg.to_ascii_lowercase();
+        // Fold the key side for credential detection: fullwidth
+        // letters, combining marks and format chars between
+        // letters (`tok\u{200b}en=`, `pass\u{301}word=`) must
+        // not slip a credential past redaction.
+        let lower: String = arg
+            .chars()
+            .filter_map(|c| {
+                if crate::bundle::is_format_char(c)
+                    || matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+                        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+                        | '\u{fe20}'..='\u{fe2f}')
+                {
+                    None
+                } else if ('\u{ff21}'..='\u{ff3a}').contains(&c) {
+                    Some(char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c))
+                } else if ('\u{ff41}'..='\u{ff5a}').contains(&c) {
+                    Some(char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c))
+                } else if ('\u{ff10}'..='\u{ff19}').contains(&c) {
+                    Some(char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c))
+                } else {
+                    Some(c.to_ascii_lowercase())
+                }
+            })
+            .collect();
         // Normalise the key side: strip option dashes and JSON /
         // quoting punctuation so `{"password":`, `--client_secret`
         // and `X-Api-Key:` are recognised, not just `--password=`.
@@ -222,19 +282,30 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 .trim_end_matches(['"', '\''])
                 .to_string()
         };
+        // Segment-wise: `?token=`, `;password=` and
+        // `https://host/x?token=` carry the key after URL /
+        // punctuation separators, not at the arg start.
         let is_cred = |k: &str| {
-            let k = norm(k);
-            !k.is_empty()
-                && k.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                && KEYS.iter().any(|s| k.contains(s))
+            k.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                .any(|seg| {
+                    let seg = norm(seg);
+                    !seg.is_empty() && KEYS.iter().any(|s| seg.contains(s))
+                })
         };
-        if let Some((k, _)) = lower.split_once('=') {
+        if let Some((k, v)) = lower.split_once('=') {
             if is_cred(k) {
                 out.push(format!(
                     "{}=[redacted]",
                     &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
                 ));
+                // `--password="two words"`: the tail arg is
+                // still credential until the closing quote.
+                if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    if v.len() < 2 || !v[1..].contains(q) {
+                        redact_next = true;
+                        redact_quote = Some(q);
+                    }
+                }
                 continue;
             }
         } else if let Some((k, v)) = lower.split_once(':') {
@@ -260,6 +331,65 @@ pub(crate) fn redact_exec(exec: &str) -> String {
     sanitize_text(&out.join(" "), 512)
 }
 
+/// Strip a valid systemd ExecStart prefix run, or `None` for a
+/// duplicated / mutually-exclusive run systemd refuses. Each of
+/// `-`, `:`, `+`, `@` may appear once, `!`/`!!` counts as one
+/// category, and `+` cannot combine with `!` (verified against
+/// systemd-analyze).
+fn strip_exec_prefixes(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let mut seen = [false; 5]; // - : + @ !
+    let mut i = 0;
+    while i < bytes.len() {
+        let slot = match bytes[i] {
+            b'-' => 0,
+            b':' => 1,
+            b'+' => 2,
+            b'@' => 3,
+            b'!' => 4,
+            _ => break,
+        };
+        if seen[slot] {
+            return None;
+        }
+        seen[slot] = true;
+        i += 1;
+        if slot == 4 && bytes.get(i) == Some(&b'!') {
+            i += 1; // !! is one category, a third ! is refused above
+        }
+    }
+    if seen[2] && seen[4] {
+        return None;
+    }
+    Some(&value[i..])
+}
+
+/// Full systemd boolean set (parse_boolean): 1/yes/y/true/t/on and
+/// 0/no/n/false/f/off, case-insensitive. Missing on/off/y/n/t/f
+/// left the previous verdict standing for a real assignment.
+fn systemd_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
+        "0" | "no" | "n" | "false" | "f" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Identity/config value judged whole: a format/control char
+/// (or, for single-token fields, whitespace) refuses the value
+/// instead of sanitizing it into a clean identity — `Type=
+/// oneshot\u{200b}` must not mint `oneshot`.
+fn clean_identity(value: &str, cap: usize, allow_space: bool) -> Option<String> {
+    if value.chars().any(|c| {
+        (c.is_control() && c != '\t')
+            || crate::bundle::is_format_char(c)
+            || (!allow_space && c.is_whitespace())
+    }) {
+        return None;
+    }
+    Some(sanitize_text(value, cap))
+}
+
 /// Parse one `.service` unit file. Repeated list keys accumulate
 /// (systemd semantics); an empty assignment resets the list;
 /// `ExecStart=` empty resets, otherwise the last wins for display.
@@ -282,6 +412,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
     let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut section = String::new();
     let mut exec_start_count = 0usize;
+    let mut exec_start_invalid = false;
     for raw in joined.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -306,6 +437,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             ("Unit", "Conflicts") => Some(&mut u.conflicts),
             ("Install", "WantedBy") => Some(&mut u.wanted_by),
             ("Install", "Also") => Some(&mut u.also),
+            ("Install", "Alias") => Some(&mut u.aliases),
             _ => None,
         };
         if let Some(slot) = list_slot {
@@ -328,35 +460,66 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             ("Service", "ExecStart") => {
                 if value.is_empty() {
                     exec_start_count = 0;
+                    exec_start_invalid = false;
                     u.exec_start.clear();
                 } else {
                     exec_start_count += 1;
-                    u.exec_start = redact_exec(value.trim_start_matches(['-', '+', '!', '@', ':']));
+                    // systemd prefix grammar: each of - : + @ once,
+                    // ! or !! once, + and ! mutually exclusive.
+                    // Stripping every prefix char minted a runnable
+                    // binary for units systemd refuses (--, @@, !+).
+                    match strip_exec_prefixes(value) {
+                        Some(rest)
+                            if !exec_start_invalid
+                                && !value.chars().any(|c| {
+                                    (c.is_control() && c != '\t')
+                                        || crate::bundle::is_format_char(c)
+                                }) =>
+                        {
+                            u.exec_start = redact_exec(rest);
+                        }
+                        _ => {
+                            exec_start_invalid = true;
+                            u.exec_start.clear();
+                        }
+                    }
                 }
             }
-            ("Service", "User") => u.user = sanitize_text(value, 64),
-            ("Service", "Type") => u.service_type = sanitize_text(value, 64),
-            ("Service", "Restart") => u.restart = sanitize_text(value, 64),
+            ("Service", "User") => u.user = clean_identity(value, 64, false).unwrap_or_default(),
+            ("Service", "Type") => {
+                u.service_type = clean_identity(value, 64, false).unwrap_or_default()
+            }
+            ("Service", "Restart") => {
+                u.restart = clean_identity(value, 64, false).unwrap_or_default()
+            }
             ("Socket", "ListenStream")
             | ("Socket", "ListenDatagram")
             | ("Socket", "ListenSequentialPacket") => {
                 if value.is_empty() {
-                    u.socket_listen.clear();
-                } else if u.socket_listen.len() < 64 {
+                    // Empty resets only this directive's list:
+                    // ListenStream= must not clear datagram listens.
                     let kind = key.trim_start_matches("Listen").to_ascii_lowercase();
                     u.socket_listen
-                        .push(format!("{kind}:{}", sanitize_text(value, 256)));
+                        .retain(|l| !l.starts_with(&format!("{kind}:")));
+                } else if u.socket_listen.len() < 64 {
+                    if let Some(v) = clean_identity(value, 256, false) {
+                        let kind = key.trim_start_matches("Listen").to_ascii_lowercase();
+                        u.socket_listen.push(format!("{kind}:{v}"));
+                    }
                 }
             }
             ("Socket", "Accept") => {
-                u.socket_accept = match value.to_ascii_lowercase().as_str() {
-                    "yes" | "true" | "1" => Some(true),
-                    "no" | "false" | "0" => Some(false),
-                    _ => None,
+                // An invalid boolean is ignored by systemd; it
+                // must not erase a previously parsed value.
+                if let Some(b) = systemd_bool(value) {
+                    u.socket_accept = Some(b);
                 }
             }
             ("Socket", "Service") | ("Timer", "Unit") | ("Path", "Unit") => {
-                if crate::validate_service_id(value).is_ok() {
+                if value.is_empty() {
+                    // Empty resets to the same-stem default below.
+                    u.triggered_unit.clear();
+                } else if crate::validate_service_id(value).is_ok() {
                     u.triggered_unit = value.to_string();
                 }
             }
@@ -364,7 +527,9 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 if value.is_empty() {
                     u.timer_on_calendar.clear();
                 } else if u.timer_on_calendar.len() < 64 {
-                    u.timer_on_calendar.push(sanitize_text(value, 256));
+                    if let Some(v) = clean_identity(value, 256, true) {
+                        u.timer_on_calendar.push(v);
+                    }
                 }
             }
             ("Timer", "OnActiveSec")
@@ -375,13 +540,16 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 if value.is_empty() {
                     u.timer_monotonic.retain(|(k, _)| k != key);
                 } else if u.timer_monotonic.len() < 64 {
-                    u.timer_monotonic
-                        .push((key.to_string(), sanitize_text(value, 128)));
+                    if let Some(v) = clean_identity(value, 128, true) {
+                        u.timer_monotonic.push((key.to_string(), v));
+                    }
                 }
             }
             ("Timer", "Persistent") => {
-                u.timer_persistent =
-                    matches!(value.to_ascii_lowercase().as_str(), "yes" | "true" | "1")
+                // Invalid boolean ignored, previous value kept.
+                if let Some(b) = systemd_bool(value) {
+                    u.timer_persistent = b;
+                }
             }
             ("Path", "PathExists")
             | ("Path", "PathExistsGlob")
@@ -391,8 +559,9 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 if value.is_empty() {
                     u.path_triggers.retain(|(k, _)| k != key);
                 } else if u.path_triggers.len() < 64 {
-                    u.path_triggers
-                        .push((key.to_string(), sanitize_text(value, 512)));
+                    if let Some(v) = clean_identity(value, 512, true) {
+                        u.path_triggers.push((key.to_string(), v));
+                    }
                 }
             }
             _ => {}
@@ -401,7 +570,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
     // Multiple ExecStart= is invalid unless Type=oneshot; systemd
     // refuses such a unit. Keeping the last one would let proc
     // evidence mark a refused unit Running off the wrong binary.
-    if exec_start_count > 1 && u.service_type != "oneshot" {
+    if exec_start_invalid || (exec_start_count > 1 && u.service_type != "oneshot") {
         u.exec_start.clear();
     }
     if u.triggered_unit.is_empty() {
@@ -440,7 +609,14 @@ fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     let m = f.metadata().ok()?;
@@ -560,15 +736,24 @@ pub fn enumerate_unit_files() -> Vec<UnitFile> {
 
 /// argv from a `/proc/<pid>/cmdline` blob (NUL-separated).
 pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
     bytes
         .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
+        .enumerate()
+        // An empty argv[0] is preserved (it is evidence of no
+        // argv0, and must not shift argv[1] into its place);
+        // later empty fields are terminator padding here.
+        .filter(|(i, p)| *i == 0 || !p.is_empty())
         .take(64)
-        .map(|p| {
+        .map(|(_, p)| {
             // An oversized arg is blanked, not truncated: a cut
             // argv[0] must not become proc evidence, and the
             // lossy conversion must not allocate the whole arg.
-            if p.len() > 2048 {
+            // The cap matches the sanitize cap, so no arg is
+            // silently shortened into a different path.
+            if p.len() > 512 {
                 String::new()
             } else {
                 sanitize_text(&String::from_utf8_lossy(p), 512)
@@ -596,18 +781,25 @@ pub fn apply_proc_evidence(
     let mut binary_owners: HashMap<String, usize> = HashMap::new();
     let mut unit_by_id: HashMap<&str, &UnitFile> = HashMap::new();
     for u in units {
-        unit_by_id.entry(u.id.as_str()).or_insert(u);
+        // Duplicate unit definitions: first wins, and the copy
+        // must not make the binary look claimed by two units.
+        if unit_by_id.contains_key(u.id.as_str()) {
+            continue;
+        }
+        unit_by_id.insert(u.id.as_str(), u);
         if u.masked {
             continue;
         }
         if let Some(bin) = u.exec_start.split_whitespace().next() {
-            let base = basename(bin);
-            if !base.is_empty() {
-                *binary_owners.entry(base.to_string()).or_default() += 1;
+            // systemd ExecStart binaries are absolute paths; a
+            // relative name is not runnable evidence.
+            if bin.starts_with('/') && !basename(bin).is_empty() {
+                *binary_owners.entry(basename(bin).to_string()).or_default() += 1;
             }
         }
     }
-    let mut proc_hits: HashMap<String, Vec<u32>> = HashMap::new();
+    // basename -> distinct (pid, argv0) evidence.
+    let mut proc_hits: HashMap<String, Vec<(u32, String)>> = HashMap::new();
     for (pid, argv) in procs.iter().take(8192) {
         // PID 0 is the kernel/idle, never a service main pid.
         if *pid == 0 {
@@ -618,8 +810,9 @@ pub fn apply_proc_evidence(
                 continue;
             }
             let hits = proc_hits.entry(basename(a).to_string()).or_default();
-            if hits.len() < 2 {
-                hits.push(*pid);
+            // Duplicate evidence for the same pid is one process.
+            if hits.len() < 64 && !hits.iter().any(|(p, _)| p == pid) {
+                hits.push((*pid, a.clone()));
             }
         }
     }
@@ -644,13 +837,26 @@ pub fn apply_proc_evidence(
             continue;
         };
         let base = basename(bin);
-        if base.is_empty() || binary_owners.get(base).copied().unwrap_or(0) != 1 {
+        if !bin.starts_with('/')
+            || base.is_empty()
+            || binary_owners.get(base).copied().unwrap_or(0) != 1
+        {
             continue;
         }
         if let Some(hits) = proc_hits.get(base) {
-            if hits.len() == 1 {
+            // Path-compatible evidence only: argv0 is either the
+            // exact ExecStart path or a bare name (the common
+            // daemon spelling). A same-basename binary at a
+            // different absolute path is evidence against, not
+            // for, this unit running.
+            let compatible: Vec<u32> = hits
+                .iter()
+                .filter(|(_, argv0)| argv0 == bin || !argv0.contains('/'))
+                .map(|(pid, _)| *pid)
+                .collect();
+            if compatible.len() == 1 {
                 svc.state = ServiceState::Running;
-                svc.main_pid = Some(hits[0]);
+                svc.main_pid = Some(compatible[0]);
                 svc.active_state = "active".into();
                 svc.sub_state = "proc-match".into();
                 matched += 1;
@@ -658,6 +864,15 @@ pub fn apply_proc_evidence(
         }
     }
     matched
+}
+
+/// A `/proc` entry name is a pid only in canonical spelling:
+/// `+123`/`0123`/`0` are not entries the kernel creates, and
+/// accepting them lets a planted directory mint Running evidence.
+fn proc_pid_from_name(name: &str) -> Option<u32> {
+    crate::parse_canonical_u64(name)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|p| *p != 0 && *p <= i32::MAX as u32)
 }
 
 pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
@@ -671,7 +886,7 @@ pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
                 break;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Ok(pid) = name.parse::<u32>() {
+            if let Some(pid) = proc_pid_from_name(&name) {
                 use std::io::Read;
                 let bytes = std::fs::File::open(e.path().join("cmdline")).and_then(|mut f| {
                     let mut b = Vec::new();
@@ -1007,5 +1222,261 @@ mod tests {
             parse_unit_file("a.service", "/x/a.service", &big_unit).exec_start,
             ""
         );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_install_without_target_is_static() {
+        let empty = parse_unit_file(
+            "a.service",
+            "/x",
+            "[Service]\nExecStart=/bin/a\n[Install]\n",
+        );
+        assert_eq!(empty.startup(), Startup::Static);
+        let reset = parse_unit_file(
+            "a.service",
+            "/x",
+            "[Install]\nWantedBy=multi-user.target\nWantedBy=\n",
+        );
+        assert_eq!(reset.startup(), Startup::Static);
+        let wanted = parse_unit_file("a.service", "/x", "[Install]\nWantedBy=multi-user.target\n");
+        assert_eq!(wanted.startup(), Startup::Disabled);
+        let also = parse_unit_file("a.service", "/x", "[Install]\nAlso=other.service\n");
+        assert_eq!(also.startup(), Startup::Disabled);
+        let alias = parse_unit_file("a.service", "/x", "[Install]\nAlias=alias.service\n");
+        assert_eq!(alias.startup(), Startup::Disabled);
+    }
+
+    #[test]
+    fn proof49_socket_reset_bool_and_trigger_reset() {
+        let sock = parse_unit_file(
+            "app.socket",
+            "/x",
+            "[Socket]\nListenStream=/run/a.sock\nListenDatagram=127.0.0.1:5353\nListenStream=\nAccept=yes\nAccept=banana\nService=other.service\nService=\n",
+        );
+        assert_eq!(sock.socket_listen, vec!["datagram:127.0.0.1:5353"]);
+        assert_eq!(sock.socket_accept, Some(true));
+        assert_eq!(sock.triggered_unit, "app.service");
+        let timer = parse_unit_file(
+            "backup.timer",
+            "/x",
+            "[Timer]\nPersistent=yes\nPersistent=banana\nUnit=other.service\nUnit=\n",
+        );
+        assert!(timer.timer_persistent);
+        assert_eq!(timer.triggered_unit, "backup.service");
+    }
+
+    #[test]
+    fn proof49_proc_evidence_path_and_cmdline_truncation() {
+        let unit = parse_unit_file("a.service", "/x", "[Service]\nExecStart=/usr/sbin/daemon\n");
+        let run = |units: &[UnitFile], procs: &[(u32, Vec<String>)]| {
+            let mut svcs: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
+            // Duplicate service rows would confuse the count; keep one.
+            svcs.truncate(1);
+            apply_proc_evidence(&mut svcs, units, procs)
+        };
+        // Same basename, different absolute path: not evidence.
+        assert_eq!(run(&[unit.clone()], &[(42, vec!["/tmp/daemon".into()])]), 0);
+        assert_eq!(run(&[unit.clone()], &[(42, vec!["daemon".into()])]), 1);
+        assert_eq!(
+            run(&[unit.clone()], &[(42, vec!["/usr/sbin/daemon".into()])]),
+            1
+        );
+        // Duplicate identical evidence is still one process/unit.
+        assert_eq!(
+            run(
+                &[unit.clone(), unit.clone()],
+                &[(42, vec!["daemon".into()]), (42, vec!["daemon".into()])],
+            ),
+            1
+        );
+        // Relative ExecStart is not a systemd-runnable binary path.
+        let rel = parse_unit_file("b.service", "/x", "[Service]\nExecStart=daemon\n");
+        assert_eq!(run(&[rel], &[(42, vec!["/tmp/daemon".into()])]), 0);
+        // Empty argv0 is evidence of no argv0, not a shift to argv1.
+        assert_eq!(parse_proc_cmdline(b"\0/bin/evil\0"), vec!["", "/bin/evil"]);
+        // A >512-byte arg is blanked, never truncated into a match.
+        let long = format!("/{}daemon", "x/".repeat(300));
+        assert_eq!(parse_proc_cmdline(long.as_bytes()), vec![String::new()]);
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_redact_more_credential_forms() {
+        for exec in [
+            "/bin/app https://host/x?token=sekrit1&y=2",
+            "/bin/app ;password=sekrit2",
+            "/bin/app --passphrase sekrit3",
+            "/bin/app --pwd=sekrit4",
+            "/bin/app https://sekrit5@host/x",
+            "/bin/app --password \"sekrit6 tail\"",
+            "/bin/app --password=\"sekrit7 tail\"",
+        ] {
+            let red = redact_exec(exec);
+            assert!(!red.contains("sekrit"), "{exec} -> {red}");
+            assert!(!red.contains("tail"), "{exec} -> {red}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof117_tests {
+    use super::*;
+
+    #[test]
+    fn proof117_proc_pid_name_canonical() {
+        assert_eq!(proc_pid_from_name("123"), Some(123));
+        for bad in [
+            "+123",
+            "0123",
+            "0",
+            "",
+            " 123",
+            "123 ",
+            "self",
+            "9999999999",
+        ] {
+            assert_eq!(proc_pid_from_name(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof126_tests {
+    use super::*;
+
+    #[test]
+    fn proof126_exec_start_prefix_grammar_and_systemd_booleans() {
+        // systemd refuses duplicated/mutually-exclusive ExecStart
+        // prefixes; stripping them all minted a runnable binary
+        // (and proc-evidence Running) for a refused unit.
+        for bad in ["--", "@@", "!!!", "::", "++", "!+", "+!"] {
+            let u = parse_unit_file(
+                "x.service",
+                "/x",
+                &format!("[Service]\nExecStart={bad}/bin/true argv0\n"),
+            );
+            assert_eq!(u.exec_start, "", "{bad:?} prefix accepted");
+        }
+        // Valid combinations keep working (verified against
+        // systemd-analyze): each category once, !! as one, @ argv0.
+        for good in ["-", "+", "!", "!!", ":", "@", "-+", ":+", "-!!", "-@"] {
+            let u = parse_unit_file(
+                "x.service",
+                "/x",
+                &format!("[Service]\nExecStart={good}/bin/true argv0\n"),
+            );
+            assert!(u.exec_start.starts_with("/bin/true"), "{good:?}: {u:?}");
+        }
+        // A later invalid ExecStart poisons, an empty reset clears.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=oneshot\nExecStart=/bin/true\nExecStart=--/bin/evil\n",
+        );
+        assert_eq!(u.exec_start, "");
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nExecStart=--/bin/evil\nExecStart=\nExecStart=/bin/true\n",
+        );
+        assert_eq!(u.exec_start, "/bin/true");
+        // Full systemd boolean set: on/off/y/n/t/f are real values,
+        // not invalid text that keeps the previous verdict.
+        let sock = parse_unit_file("a.socket", "/x", "[Socket]\nAccept=off\nAccept=on\n");
+        assert_eq!(sock.socket_accept, Some(true));
+        let timer = parse_unit_file("a.timer", "/x", "[Timer]\nPersistent=yes\nPersistent=n\n");
+        assert!(!timer.timer_persistent);
+    }
+}
+
+#[cfg(test)]
+mod proof147_tests {
+    use super::*;
+
+    #[test]
+    fn proof147_format_spoof_identity_not_sanitized_into_truth() {
+        // Sanitizing a format char out of Type= minted `oneshot`
+        // and let a second ExecStart stand; User/Restart likewise
+        // became clean identities. Refuse, do not repair.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=oneshot\u{200b}\nUser=ro\u{200b}ot\nRestart=on-\u{200b}failure\nExecStart=/bin/a\nExecStart=/bin/b\n",
+        );
+        assert_eq!(u.service_type, "");
+        assert_eq!(u.user, "");
+        assert_eq!(u.restart, "");
+        assert_eq!(u.exec_start, "", "multiple ExecStart without real oneshot");
+        // Format-spoofed ExecStart binary must not sanitize into a
+        // runnable path (proc-match evidence).
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nExecStart=/bin/tr\u{200b}ue\n",
+        );
+        assert_eq!(u.exec_start, "");
+        // Socket/timer/path config values: refused whole, not repaired.
+        let u = parse_unit_file(
+            "x.socket",
+            "/x",
+            "[Socket]\nListenStream=/run/x\u{200b}.sock\n",
+        );
+        assert!(u.socket_listen.is_empty(), "{:?}", u.socket_listen);
+        let u = parse_unit_file(
+            "x.timer",
+            "/x",
+            "[Timer]\nOnCalendar=Mon\u{200b} *-*-*\nOnBootSec=5\u{200b}min\n",
+        );
+        assert!(u.timer_on_calendar.is_empty());
+        assert!(u.timer_monotonic.is_empty());
+        let u = parse_unit_file("x.path", "/x", "[Path]\nPathExists=/tmp/\u{200b}x\n");
+        assert!(u.path_triggers.is_empty());
+        // Clean pins still parse.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=oneshot\nUser=root\nRestart=on-failure\nExecStart=/bin/true\n",
+        );
+        assert_eq!(u.service_type, "oneshot");
+        assert_eq!(u.user, "root");
+        assert_eq!(u.exec_start, "/bin/true");
+    }
+
+    #[test]
+    fn proof147_list_unicode_separator_and_redact_key_folding() {
+        // NBSP is not a systemd list separator: the joined token is
+        // invalid and mints no dependencies. ASCII tab/space are.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nAfter=db.service\u{a0}cache.service\n",
+        );
+        assert!(u.after.is_empty(), "{:?}", u.after);
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nAfter=db.service\tcache.service\n",
+        );
+        assert_eq!(u.after, vec!["db.service", "cache.service"]);
+        // Credential keys spelled fullwidth / with combining or
+        // format chars between letters still redact the value.
+        for exec in [
+            "/bin/x --\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}=hunter2",
+            "/bin/x --tok\u{200b}en=hunter2",
+            "/bin/x --pass\u{301}word=hunter2",
+            "/bin/x --\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e} hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        assert_eq!(redact_exec("/bin/x --verbose"), "/bin/x --verbose");
     }
 }

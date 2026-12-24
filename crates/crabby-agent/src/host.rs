@@ -72,6 +72,7 @@ use crate::bus::{
 pub use crate::bus::RESERVED_ARGUMENT_KEYS;
 use crate::json::Json;
 
+use crabby_agent_types::is_invisible_format_char;
 pub use crabby_agent_types::SessionQuota;
 
 /// Default lifetime of a confirmation token, in seconds.
@@ -182,7 +183,7 @@ impl ApprovalStatus {
 /// `token` is the handle for a deferred decision: an approver
 /// returning [`ApprovalDecision::Defer`] (async GUI prompt)
 /// keeps it and later calls [`Host::approve`]/[`Host::deny`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ApprovalRequest {
     pub token: ConfirmationToken,
     pub session_id: SessionId,
@@ -193,6 +194,25 @@ pub struct ApprovalRequest {
     pub plan_hash: String,
     pub arguments: Json,
     pub expires_at: i64,
+}
+
+impl std::fmt::Debug for ApprovalRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Arguments may carry bodies/argv the approver must see
+        // in the prompt, but Debug output ends up in logs: keep
+        // the values out of it (as PendingSummary already does).
+        f.debug_struct("ApprovalRequest")
+            .field("token", &self.token)
+            .field("session_id", &self.session_id)
+            .field("actor", &self.actor)
+            .field("action_id", &self.action_id)
+            .field("description", &self.description)
+            .field("plan", &self.plan)
+            .field("plan_hash", &self.plan_hash)
+            .field("arguments", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Largest arguments rendering an approver prompt will show
@@ -215,25 +235,17 @@ fn escape_for_prompt(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+            // C0, DEL and C1 controls (U+0080..=U+009F: U+009B
+            // is CSI, a terminal escape introducer).
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
-            // Bidi overrides/isolates, zero-width and BOM:
-            // invisible reordering of the displayed request.
-            // Also line/paragraph separators and NEL (some
-            // renderers break lines on them, forging prompt
-            // lines), soft hyphen, and variation selectors
-            // (invisible glyph substitution).
-            '\u{0085}'
-            | '\u{00ad}'
-            | '\u{061c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}' => {
+            // Bidi overrides/isolates, zero-width, line/paragraph
+            // separators, and every other invisible format char
+            // (canonical list in crabby-agent-types, shared with
+            // actor validation and audit rendering so the lists
+            // cannot drift apart again).
+            c if is_invisible_format_char(c) => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
             c => out.push(c),
@@ -290,7 +302,10 @@ pub fn approval_prompt_text(request: &ApprovalRequest) -> String {
         truncate_for_prompt(&escape_for_prompt(&request.plan), 4096),
         arguments,
         warning,
-        request.plan_hash,
+        // Host-derived in practice, but the field is public:
+        // escape it like every other prompt field so a forged
+        // value cannot forge prompt lines.
+        truncate_for_prompt(&escape_for_prompt(&request.plan_hash), 512),
         request.expires_at,
     )
 }
@@ -698,14 +713,16 @@ impl Host {
         // characters would let one label impersonate another
         // in prompts and audit views. Host-chosen, so reject
         // loudly instead of silently rewriting it.
+        // Padding / exotic whitespace / invisible format
+        // characters let one label impersonate another
+        // ("agent " vs "agent", NBSP/tag/variation-selector
+        // variants) in prompts and audit views.
         if actor.trim().is_empty()
+            || actor != actor.trim()
+            || actor.contains("  ")
             || actor.chars().count() > 128
             || actor.chars().any(|c| {
-                (c as u32) < 0x20
-                    || (c as u32) == 0x7f
-                    || matches!(c, '\u{0085}' | '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                c.is_control() || (c.is_whitespace() && c != ' ') || is_invisible_format_char(c)
             })
         {
             return Err(HostError::InvalidSession {
@@ -918,7 +935,8 @@ impl Host {
         // plan itself is already recorded (redacted where
         // required) by the planning step.
         let detail = match err {
-            HostError::ConfirmationNotApproved { .. } => err.code().to_string(),
+            HostError::ConfirmationNotApproved { .. }
+            | HostError::Bus(BusError::NeedsConfirmation { .. }) => err.code().to_string(),
             _ => err.to_string(),
         };
         self.registry
@@ -999,7 +1017,7 @@ impl Host {
         let charge_mutation = !dry_run
             && descriptor
                 .as_ref()
-                .is_some_and(|d| d.mutates && !d.requires_confirmation);
+                .is_some_and(|d| d.mutates && !d.effective_requires_confirmation());
         if let Err(e) = self.charge_quota(session, true, charge_mutation, now_unix) {
             self.audit_denial(&actor, action_id, &e, now_unix);
             return Err(e);
@@ -1155,7 +1173,7 @@ impl Host {
             return Err(err);
         }
 
-        if !descriptor.requires_confirmation && !dry_run {
+        if !descriptor.effective_requires_confirmation() && !dry_run {
             // Ungated action: registry re-checks its own grants.
             // `confirmed` is never forwarded from the agent.
             let result = self.registry.call(
@@ -1188,7 +1206,7 @@ impl Host {
                 action_id: action_id.to_string(),
                 plan: planned.plan,
                 mutates: planned.descriptor.mutates,
-                requires_confirmation: planned.descriptor.requires_confirmation,
+                requires_confirmation: planned.descriptor.effective_requires_confirmation(),
             });
         }
 

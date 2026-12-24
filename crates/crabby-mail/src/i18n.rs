@@ -898,6 +898,34 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Der Server sendet diese Antwort für Sie (JMAP VacationResponse). Speichern reiht sie für die nächste Synchronisierung ein.",
     ),
     (
+        "vacation_days",
+        "Repeat at most every (days)",
+        "Repetir como máximo cada (días)",
+        "Répéter au plus tous les (jours)",
+        "Wiederholen höchstens alle (Tage)",
+    ),
+    (
+        "vacation_addresses",
+        "Only for mail to (optional, comma-separated)",
+        "Solo para correo a (opcional, separado por comas)",
+        "Uniquement pour le courrier à (facultatif, séparé par des virgules)",
+        "Nur für Mail an (optional, kommagetrennt)",
+    ),
+    (
+        "vacation_local_note",
+        "This device sends this reply: new Inbox mail queues it in the Outbox on sync. Dates are whole UTC days.",
+        "Este dispositivo envía esta respuesta: el correo nuevo la pone en la bandeja de salida al sincronizar. Las fechas son días UTC completos.",
+        "Cet appareil envoie cette réponse : le nouveau courrier la met dans la boîte d'envoi à la synchro. Dates en jours UTC entiers.",
+        "Dieses Gerät sendet diese Antwort: Neue Post reiht sie beim Synchronisieren in den Postausgang ein. Daten sind ganze UTC-Tage.",
+    ),
+    (
+        "vacation_local_save",
+        "Save on this device",
+        "Guardar en este dispositivo",
+        "Enregistrer sur cet appareil",
+        "Auf diesem Gerät speichern",
+    ),
+    (
         "find_settings",
         "Find settings",
         "Buscar ajustes",
@@ -1208,8 +1236,8 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     (
         "duplicates_hint",
         "Review each group and choose the copy to keep. Nothing moves until you confirm; duplicates go to Trash, never permanent deletion.",
-        "Revisa cada grupo y elige la copia a conservar. Nada se mueve sin confirmar.",
-        "Examinez chaque groupe et choisissez la copie à garder. Rien ne bouge sans confirmation.",
+        "Revisa cada grupo y elige la copia a conservar. Nada se mueve sin confirmar; los duplicados van a la papelera, nunca se eliminan de forma permanente.",
+        "Examinez chaque groupe et choisissez la copie à garder. Rien ne bouge sans confirmation ; les doublons vont à la corbeille, jamais supprimés définitivement.",
         "Jede Gruppe prüfen und die zu behaltende Kopie wählen. Nichts bewegt sich ohne Bestätigung.",
     ),
     (
@@ -1222,7 +1250,7 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     (
         "duplicates_apply",
         "Move to Trash",
-        "Mover a Papelera",
+        "Mover a la papelera",
         "Mettre à la corbeille",
         "In Papierkorb",
     ),

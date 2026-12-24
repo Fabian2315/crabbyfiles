@@ -27,9 +27,9 @@ pub fn valid_collection(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= 40
         && name.trim() == name
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        && name.chars().all(|c| {
+            (c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')) && !crate::is_format_char(c)
+        })
 }
 
 impl Wishlist {

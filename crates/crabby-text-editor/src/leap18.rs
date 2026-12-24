@@ -32,7 +32,7 @@
 //! closed; forged public-field values are re-validated
 //! iteratively before bounded recursion; slicing is char-boundary
 //! safe and inflatable arithmetic is checked/saturating.
-use crate::leap17::{validate_json_value, JsonValue};
+use crate::leap17::{json_scalar_bytes, validate_json_value, JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -83,24 +83,22 @@ fn check_bytes(text: &str) -> Res<()> {
     }
     Ok(())
 }
-fn obj_get_mut<'a>(value: &'a mut JsonValue, key: &str) -> Option<&'a mut JsonValue> {
-    match value {
-        JsonValue::Object(members) => members.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
-}
-
-/// Insert into an object value; error on duplicate key.
-fn obj_insert(value: &mut JsonValue, key: String, item: JsonValue) -> Res<()> {
+/// Push without duplicate scan; caller checked the
+/// member index (proof17: obj_insert scan per key made
+/// wide tables quadratic). Returns member position.
+fn obj_push(value: &mut JsonValue, key: String, item: JsonValue) -> Res<usize> {
     match value {
         JsonValue::Object(members) => {
-            if members.iter().any(|(k, _)| *k == key) {
-                return Err(err(format!("duplicate key {key:?}")));
-            }
             members.push((key, item));
-            Ok(())
+            Ok(members.len() - 1)
         }
         _ => Err(err("expected a table/mapping")),
+    }
+}
+fn obj_at_mut<'v>(value: &'v mut JsonValue, idx: usize) -> Option<&'v mut JsonValue> {
+    match value {
+        JsonValue::Object(members) => members.get_mut(idx).map(|(_, v)| v),
+        _ => None,
     }
 }
 
@@ -135,16 +133,75 @@ struct TomlParser<'a> {
     text: &'a str,
     pos: usize,
     nodes: usize,
-    /// Paths of tables defined by an explicit `[header]`.
-    explicit: HashSet<String>,
+    /// Paths of tables defined by an explicit `[header]`,
+    /// as interned path IDs (proof18: joined path keys made
+    /// every assignment under a long header re-join and
+    /// re-hash the whole header, and stored a full copy of
+    /// it per frozen key).
+    /// Each entry carries an epoch stamp: the generations
+    /// of the array-of-tables ancestors it was recorded
+    /// under. Appending a `[[header]]` element bumps that
+    /// header's epoch, which lazily invalidates every
+    /// entry recorded under the previous element
+    /// (proof22: clearing by rescanning the whole frozen
+    /// set per append was root-keys x appends, and the
+    /// explicit/table-array sets were not cleared at all,
+    /// so `[fruit.physical]` under a second `[[fruit]]`
+    /// element was refused as defined twice).
+    explicit: HashMap<usize, Vec<(usize, u64)>>,
     /// Paths that may not be extended: inline tables, values,
     /// static arrays and everything inside them.
-    frozen: HashSet<String>,
-    /// Paths that are arrays of tables (`[[header]]`).
-    table_arrays: HashSet<String>,
+    frozen: HashMap<usize, Vec<(usize, u64)>>,
+    /// Paths that are arrays of tables (`[[header]]`) in
+    /// the current element context.
+    table_arrays: HashMap<usize, Vec<(usize, u64)>>,
+    /// Current epoch per array-of-tables path ID, bumped
+    /// on every `[[header]]` append.
+    epochs: HashMap<usize, u64>,
+    /// Member index: table path ID -> key -> member position
+    /// (proof17 duplicate/navigation scans).
+    member_index: HashMap<usize, MemberEntry>,
+    /// Interned paths: parent ID -> segment -> path ID.
+    /// Root is ID 0.
+    path_children: HashMap<usize, HashMap<String, usize>>,
+    /// Path ID -> parent path ID (root's parent is itself).
+    path_parents: Vec<usize>,
+    /// Last navigated path and how to walk it again: member
+    /// positions are append-only-stable, and an array-of-
+    /// tables level resolves to its (possibly new) last
+    /// element, so assignments under one header navigate in
+    /// O(depth) with no segment hashing.
+    cached_path: Vec<String>,
+    cached_ids: Vec<usize>,
+    cached_positions: Vec<usize>,
+    cached_is_array: Vec<bool>,
 }
-fn path_key(path: &[String]) -> String {
-    path.join("\u{1}")
+
+/// Intern `(parent, segment)` as a path ID.
+fn child_path_id(
+    children: &mut HashMap<usize, HashMap<String, usize>>,
+    parents: &mut Vec<usize>,
+    parent: usize,
+    segment: &str,
+) -> usize {
+    if let Some(&id) = children.get(&parent).and_then(|m| m.get(segment)) {
+        return id;
+    }
+    let id = parents.len();
+    parents.push(parent);
+    children
+        .entry(parent)
+        .or_default()
+        .insert(segment.to_string(), id);
+    id
+}
+
+/// Member index entry with its epoch stamp (see
+/// `TomlParser::explicit`).
+#[derive(Default)]
+struct MemberEntry {
+    stamp: Vec<(usize, u64)>,
+    members: HashMap<String, usize>,
 }
 impl<'a> TomlParser<'a> {
     fn err(&self, message: impl Into<String>) -> Leap18Error {
@@ -414,6 +471,9 @@ impl<'a> TomlParser<'a> {
     fn parse_inline_table(&mut self, depth: usize) -> Res<JsonValue> {
         self.pos += 1; // {
         let mut table = JsonValue::Object(Vec::new());
+        let mut index: HashMap<usize, MemberEntry> = HashMap::new();
+        let mut children: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+        let mut parents: Vec<usize> = vec![0];
         self.skip_ws();
         if self.eat('}') {
             return Ok(table);
@@ -425,7 +485,16 @@ impl<'a> TomlParser<'a> {
                 return Err(self.err("expected '=' in inline table"));
             }
             let value = self.parse_value(depth + 1)?;
-            insert_dotted(&mut table, &key, value).map_err(|e| self.err(e.message))?;
+            insert_dotted(
+                &mut table,
+                &key,
+                value,
+                &mut index,
+                &mut children,
+                &mut parents,
+                0,
+            )
+            .map_err(|e| self.err(e.message))?;
             self.skip_ws();
             if self.eat(',') {
                 self.skip_ws();
@@ -455,16 +524,48 @@ impl<'a> TomlParser<'a> {
 
 /// Insert `value` at a dotted path inside `table`, creating
 /// intermediate tables; duplicates and non-table collisions
-fn insert_dotted(table: &mut JsonValue, key: &[String], value: JsonValue) -> Res<()> {
+fn insert_dotted(
+    table: &mut JsonValue,
+    key: &[String],
+    value: JsonValue,
+    index: &mut HashMap<usize, MemberEntry>,
+    children: &mut HashMap<usize, HashMap<String, usize>>,
+    parents: &mut Vec<usize>,
+    base_id: usize,
+) -> Res<()> {
     let mut cur = table;
+    let mut parent_id = base_id;
     for (i, segment) in key.iter().enumerate() {
+        let existing = index
+            .get(&parent_id)
+            .and_then(|entry| entry.members.get(segment))
+            .copied();
         if i + 1 == key.len() {
-            return obj_insert(cur, segment.clone(), value);
+            if existing.is_some() {
+                return Err(err(format!("duplicate key {segment:?}")));
+            }
+            let pos = obj_push(cur, segment.clone(), value)?;
+            index
+                .entry(parent_id)
+                .or_default()
+                .members
+                .insert(segment.clone(), pos);
+            return Ok(());
         }
-        if obj_get_mut(cur, segment).is_none() {
-            obj_insert(cur, segment.clone(), JsonValue::Object(Vec::new()))?;
-        }
-        cur = obj_get_mut(cur, segment).expect("just inserted");
+        let pos = match existing {
+            Some(pos) => pos,
+            None => {
+                let pos = obj_push(cur, segment.clone(), JsonValue::Object(Vec::new()))?;
+                index
+                    .entry(parent_id)
+                    .or_default()
+                    .members
+                    .insert(segment.clone(), pos);
+                pos
+            }
+        };
+        parent_id = child_path_id(children, parents, parent_id, segment);
+        cur = obj_at_mut(cur, pos).expect("indexed member");
         if !matches!(cur, JsonValue::Object(_)) {
             return Err(err(format!("key {segment:?} is not a table")));
         }
@@ -491,7 +592,9 @@ fn toml_scalar(raw: &str) -> Option<JsonValue> {
     }
     for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(digits) = clean.strip_prefix(prefix) {
-            if digits.is_empty() {
+            // `from_str_radix` accepts a sign after the prefix
+            // (`0x-1`); TOML does not (proof9).
+            if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
                 return None;
             }
             let v = i64::from_str_radix(digits, radix).ok()?;
@@ -512,12 +615,25 @@ fn toml_scalar(raw: &str) -> Option<JsonValue> {
     None
 }
 fn valid_underscores(raw: &str) -> bool {
-    // Underscores must sit between digits (or after 0x/0o/0b).
+    // Underscores must sit between digits of the value's own
+    // radix (proof9: alphanumeric neighbours let `1_e2` and
+    // `0x_ff` through; TOML allows neither).
     let b = raw.as_bytes();
+    let digit = |c: u8| -> bool {
+        if raw.starts_with("0x") {
+            c.is_ascii_hexdigit()
+        } else if raw.starts_with("0o") {
+            (b'0'..=b'7').contains(&c)
+        } else if raw.starts_with("0b") {
+            c == b'0' || c == b'1'
+        } else {
+            c.is_ascii_digit()
+        }
+    };
     for (i, &c) in b.iter().enumerate() {
         if c == b'_' {
-            let prev_ok = i > 0 && (b[i - 1].is_ascii_alphanumeric());
-            let next_ok = i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric();
+            let prev_ok = i > 0 && digit(b[i - 1]);
+            let next_ok = i + 1 < b.len() && digit(b[i + 1]);
             if !prev_ok || !next_ok {
                 return false;
             }
@@ -582,9 +698,17 @@ pub fn parse_toml(text: &str) -> Res<JsonValue> {
         text,
         pos: 0,
         nodes: 0,
-        explicit: HashSet::new(),
-        frozen: HashSet::new(),
-        table_arrays: HashSet::new(),
+        explicit: HashMap::new(),
+        frozen: HashMap::new(),
+        table_arrays: HashMap::new(),
+        epochs: HashMap::new(),
+        member_index: HashMap::new(),
+        path_children: HashMap::new(),
+        path_parents: vec![0],
+        cached_path: Vec::new(),
+        cached_ids: vec![0],
+        cached_positions: Vec::new(),
+        cached_is_array: Vec::new(),
     };
     let mut root = JsonValue::Object(Vec::new());
     let mut current: Vec<String> = Vec::new();
@@ -615,52 +739,179 @@ pub fn parse_toml(text: &str) -> Res<JsonValue> {
             }
             let value = p.parse_value(0)?;
             p.expect_line_end()?;
-            let mut full = current.clone();
-            full.extend(key.iter().cloned());
             p.assign(&mut root, &current, &key, value)?;
-            // Everything assigned by key=value is frozen: later
-            for i in (current.len() + 1)..=full.len() {
-                p.frozen.insert(path_key(&full[..i]));
-            }
         }
     }
     Ok(root)
 }
 impl<'a> TomlParser<'a> {
-    fn is_frozen(&self, path: &[String]) -> bool {
-        // Frozen if the path or any ancestor was assigned.
-        for i in 1..=path.len() {
-            if self.frozen.contains(&path_key(&path[..i])) {
-                return true;
-            }
+    /// Interned IDs for every prefix of `path` (root first).
+    fn ids_for(&mut self, path: &[String]) -> Vec<usize> {
+        let mut ids = Vec::with_capacity(path.len() + 1);
+        let mut parent = 0usize;
+        ids.push(parent);
+        for segment in path {
+            parent = child_path_id(
+                &mut self.path_children,
+                &mut self.path_parents,
+                parent,
+                segment,
+            );
+            ids.push(parent);
         }
-        false
+        ids
+    }
+    /// True when every stamped epoch is still current.
+    fn stamp_current(&self, stamp: &[(usize, u64)]) -> bool {
+        stamp
+            .iter()
+            .all(|(id, epoch)| self.epochs.get(id) == Some(epoch))
+    }
+    /// Epoch stamp for an entry recorded at `id`: the
+    /// generations of the array-of-tables ancestors that
+    /// are valid in the current element context (a stale
+    /// nested array from a previous element must not be
+    /// stamped, or redeclaring it would invalidate
+    /// unrelated entries). `include_self` for entries
+    /// belonging to the last element of `id` itself
+    /// (the member index).
+    fn stamp_for(&self, id: usize, include_self: bool) -> Vec<(usize, u64)> {
+        let mut stamp = Vec::new();
+        let mut cur = if include_self {
+            id
+        } else {
+            self.path_parents[id]
+        };
+        loop {
+            if cur == 0 {
+                break;
+            }
+            if let Some(entry_stamp) = self.table_arrays.get(&cur) {
+                if self.stamp_current(entry_stamp) {
+                    stamp.push((cur, self.epochs.get(&cur).copied().unwrap_or(0)));
+                }
+            }
+            cur = self.path_parents[cur];
+        }
+        stamp
+    }
+    fn frozen_valid(&self, id: usize) -> bool {
+        self.frozen
+            .get(&id)
+            .is_some_and(|stamp| self.stamp_current(stamp))
+    }
+    fn explicit_valid(&self, id: usize) -> bool {
+        self.explicit
+            .get(&id)
+            .is_some_and(|stamp| self.stamp_current(stamp))
+    }
+    fn table_array_valid(&self, id: usize) -> bool {
+        self.table_arrays
+            .get(&id)
+            .is_some_and(|stamp| self.stamp_current(stamp))
+    }
+    /// Member position of `segment` under `parent_id` in
+    /// the current element, dropping a stale entry left
+    /// by a previous array element.
+    fn member_pos(&mut self, parent_id: usize, segment: &str) -> Option<usize> {
+        let stale = self
+            .member_index
+            .get(&parent_id)
+            .is_some_and(|entry| !self.stamp_current(&entry.stamp));
+        if stale {
+            self.member_index.remove(&parent_id);
+            return None;
+        }
+        self.member_index
+            .get(&parent_id)
+            .and_then(|entry| entry.members.get(segment))
+            .copied()
+    }
+    fn member_insert(&mut self, parent_id: usize, segment: String, pos: usize) {
+        let stale = self
+            .member_index
+            .get(&parent_id)
+            .is_some_and(|entry| !self.stamp_current(&entry.stamp));
+        if stale {
+            self.member_index.remove(&parent_id);
+        }
+        let stamp = self.stamp_for(parent_id, true);
+        self.member_index
+            .entry(parent_id)
+            .or_insert_with(|| MemberEntry {
+                stamp,
+                members: HashMap::new(),
+            })
+            .members
+            .insert(segment, pos);
+    }
+    fn is_frozen_ids(&self, ids: &[usize]) -> bool {
+        // Frozen if the path or any ancestor was assigned
+        // in the current element context.
+        ids[1..].iter().any(|id| self.frozen_valid(*id))
     }
     /// Navigate to the table at `path`, creating implicit
     /// intermediate tables. Returns a mutable reference.
     fn navigate<'v>(&mut self, root: &'v mut JsonValue, path: &[String]) -> Res<&'v mut JsonValue> {
+        if path == self.cached_path.as_slice() && self.cached_positions.len() == path.len() {
+            let mut cur = root;
+            for (i, &pos) in self.cached_positions.iter().enumerate() {
+                if self.cached_is_array[i] {
+                    cur = match obj_at_mut(cur, pos) {
+                        Some(JsonValue::Array(items)) => items
+                            .last_mut()
+                            .ok_or_else(|| self.err("array of tables is empty"))?,
+                        _ => return Err(self.err("array of tables was replaced")),
+                    };
+                } else {
+                    cur = obj_at_mut(cur, pos).expect("indexed member");
+                    if !matches!(cur, JsonValue::Object(_)) {
+                        return Err(self.err(format!("key {:?} is not a table", path[i])));
+                    }
+                }
+            }
+            return Ok(cur);
+        }
+        let ids = self.ids_for(path);
+        let mut positions = Vec::with_capacity(path.len());
+        let mut is_array = Vec::with_capacity(path.len());
         let mut cur = root;
         for (i, segment) in path.iter().enumerate() {
-            let prefix = &path[..=i];
-            if self.table_arrays.contains(&path_key(prefix)) {
-                cur = match obj_get_mut(cur, segment) {
+            let parent_id = ids[i];
+            let existing = self.member_pos(parent_id, segment);
+            if self.table_array_valid(ids[i + 1]) {
+                let pos = existing.ok_or_else(|| self.err("array of tables was replaced"))?;
+                cur = match obj_at_mut(cur, pos) {
                     Some(JsonValue::Array(items)) => items
                         .last_mut()
                         .ok_or_else(|| self.err("array of tables is empty"))?,
                     _ => return Err(self.err("array of tables was replaced")),
                 };
+                positions.push(pos);
+                is_array.push(true);
                 continue;
             }
-            if obj_get_mut(cur, segment).is_none() {
-                self.charge()?;
-                obj_insert(cur, segment.clone(), JsonValue::Object(Vec::new()))
-                    .map_err(|e| self.err(e.message))?;
-            }
-            cur = obj_get_mut(cur, segment).expect("present");
+            let pos = match existing {
+                Some(pos) => pos,
+                None => {
+                    self.charge()?;
+                    let pos = obj_push(cur, segment.clone(), JsonValue::Object(Vec::new()))
+                        .map_err(|e| self.err(e.message))?;
+                    self.member_insert(parent_id, segment.clone(), pos);
+                    pos
+                }
+            };
+            cur = obj_at_mut(cur, pos).expect("indexed member");
             if !matches!(cur, JsonValue::Object(_)) {
                 return Err(self.err(format!("key {segment:?} is not a table")));
             }
+            positions.push(pos);
+            is_array.push(false);
         }
+        self.cached_path = path.to_vec();
+        self.cached_ids = ids;
+        self.cached_positions = positions;
+        self.cached_is_array = is_array;
         Ok(cur)
     }
     fn open_table(
@@ -669,46 +920,58 @@ impl<'a> TomlParser<'a> {
         header: &[String],
         array_table: bool,
     ) -> Res<()> {
-        if self.is_frozen(header) {
+        let ids = self.ids_for(header);
+        if self.is_frozen_ids(&ids) {
             return Err(self.err("table was already defined by a key/value pair"));
         }
-        let key = path_key(header);
+        let key_id = *ids.last().expect("non-empty header");
         if array_table {
-            if self.explicit.contains(&key) {
+            if self.explicit_valid(key_id) {
                 return Err(self.err("table already defined; cannot become an array"));
             }
             let (last, parent_path) = header.split_last().expect("non-empty header");
+            let parent_id = ids[header.len() - 1];
             let parent = self.navigate(root, parent_path)?;
-            match obj_get_mut(parent, last) {
+            let existing = self.member_pos(parent_id, last);
+            match existing {
                 None => {
                     self.charge()?;
-                    obj_insert(
+                    let pos = obj_push(
                         parent,
                         last.clone(),
                         JsonValue::Array(vec![JsonValue::Object(Vec::new())]),
                     )
                     .map_err(|e| self.err(e.message))?;
+                    self.member_insert(parent_id, last.clone(), pos);
                 }
-                Some(JsonValue::Array(items)) => {
-                    if !self.table_arrays.contains(&key) {
-                        return Err(self.err("static array cannot become an array of tables"));
+                Some(pos) => match obj_at_mut(parent, pos) {
+                    Some(JsonValue::Array(items)) => {
+                        if !self.table_array_valid(key_id) {
+                            return Err(self.err("static array cannot become an array of tables"));
+                        }
+                        self.charge()?;
+                        items.push(JsonValue::Object(Vec::new()));
                     }
-                    self.charge()?;
-                    items.push(JsonValue::Object(Vec::new()));
-                }
-                Some(_) => return Err(self.err("key already holds a non-array value")),
+                    _ => return Err(self.err("key already holds a non-array value")),
+                },
             }
-            let prefix = format!("{key}\u{1}");
-            self.frozen.retain(|f| !f.starts_with(&prefix));
-            self.table_arrays.insert(key);
+            // New array element (proof22): bump the epoch
+            // so frozen/explicit/table-array/member entries
+            // recorded under the previous element go stale
+            // lazily, instead of rescanning those sets.
+            let stamp = self.stamp_for(key_id, false);
+            *self.epochs.entry(key_id).or_insert(0) += 1;
+            self.table_arrays.insert(key_id, stamp);
             return Ok(());
         }
-        if self.table_arrays.contains(&key) {
+        if self.table_array_valid(key_id) {
             return Err(self.err("array of tables cannot be redefined as a table"));
         }
-        if !self.explicit.insert(key) {
+        if self.explicit_valid(key_id) {
             return Err(self.err("table defined twice"));
         }
+        let stamp = self.stamp_for(key_id, false);
+        self.explicit.insert(key_id, stamp);
         self.navigate(root, header)?;
         Ok(())
     }
@@ -719,21 +982,89 @@ impl<'a> TomlParser<'a> {
         key: &[String],
         value: JsonValue,
     ) -> Res<()> {
-        // Dotted-key intermediates are frozen once defined, so
-        for i in 1..key.len() {
-            let mut prefix = current.to_vec();
-            prefix.extend(key[..i].iter().cloned());
-            if self.is_frozen(&prefix) {
+        let table = self.navigate(root, current)?;
+        // navigate cached `current`; its ID is the base for
+        // dotted-key frozen checks and insertion.
+        let base_id = self.cached_ids[current.len()];
+        // Dotted-key intermediates are frozen once defined.
+        let mut parent = base_id;
+        let mut parent_ids = vec![base_id];
+        for segment in &key[..key.len().saturating_sub(1)] {
+            parent = child_path_id(
+                &mut self.path_children,
+                &mut self.path_parents,
+                parent,
+                segment,
+            );
+            if self.frozen_valid(parent) {
                 return Err(self.err("dotted-key table cannot be extended"));
             }
+            parent_ids.push(parent);
         }
-        let table = self.navigate(root, current)?;
-        insert_dotted(table, key, value).map_err(|e| self.err(e.message))
+        // Drop stale member entries (previous array
+        // element) along the key path before the duplicate
+        // check in insert_dotted; entries it creates are
+        // stamped below.
+        for &parent_id in &parent_ids {
+            let stale = self
+                .member_index
+                .get(&parent_id)
+                .is_some_and(|entry| !self.stamp_current(&entry.stamp));
+            if stale {
+                self.member_index.remove(&parent_id);
+            }
+        }
+        insert_dotted(
+            table,
+            key,
+            value,
+            &mut self.member_index,
+            &mut self.path_children,
+            &mut self.path_parents,
+            base_id,
+        )
+        .map_err(|e| self.err(e.message))?;
+        for &parent_id in &parent_ids {
+            let stamp = self.stamp_for(parent_id, true);
+            if let Some(entry) = self.member_index.get_mut(&parent_id) {
+                entry.stamp = stamp;
+            }
+        }
+        // Everything assigned by key=value is frozen: later
+        // headers/dotted keys may not extend it.
+        let mut parent = base_id;
+        for segment in key {
+            parent = child_path_id(
+                &mut self.path_children,
+                &mut self.path_parents,
+                parent,
+                segment,
+            );
+            let stamp = self.stamp_for(parent, false);
+            self.frozen.insert(parent, stamp);
+        }
+        Ok(())
     }
 }
 
 /// Serialize a data value as TOML. The root must be an object;
 /// `null` anywhere is an error (TOML has no null), as are
+/// A forged `Number` must be representable in the target
+/// format (proof18: `1e999` and 20-digit integers were
+/// emitted verbatim and parsed back lossy/different).
+fn check_serializable_number(n: &str) -> Res<()> {
+    let ok = if n.contains(['.', 'e', 'E']) {
+        n.parse::<f64>().map(|v| v.is_finite()).unwrap_or(false)
+    } else {
+        n.parse::<i64>().is_ok()
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(err(format!("number {n:?} is not representable")))
+    }
+}
+
 pub fn serialize_toml(value: &JsonValue) -> Res<String> {
     validate_json_value(value).map_err(|e| err(e.message))?;
     let JsonValue::Object(members) = value else {
@@ -785,20 +1116,38 @@ fn toml_inline(value: &JsonValue, depth: usize) -> Res<String> {
     Ok(match value {
         JsonValue::Null => return Err(err("TOML has no null")),
         JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Number(n) => n.clone(),
+        JsonValue::Number(n) => {
+            check_serializable_number(n)?;
+            n.clone()
+        }
         JsonValue::String(s) => toml_string(s),
         JsonValue::Array(items) => {
-            let parts: Res<Vec<String>> = items.iter().map(|i| toml_inline(i, depth + 1)).collect();
-            format!("[{}]", parts?.join(", "))
+            let mut parts = Vec::new();
+            let mut total = 0usize;
+            for item in items {
+                let part = toml_inline(item, depth + 1)?;
+                total = total.saturating_add(part.len());
+                if total > MAX_LEAP18_BYTES {
+                    return Err(err("serialized TOML exceeds cap"));
+                }
+                parts.push(part);
+            }
+            format!("[{}]", parts.join(", "))
         }
         JsonValue::Object(members) => {
             let mut seen = HashSet::new();
             let mut parts = Vec::new();
+            let mut total = 0usize;
             for (k, v) in members {
                 if !seen.insert(k) {
                     return Err(err(format!("duplicate key {k:?}")));
                 }
-                parts.push(format!("{} = {}", toml_key(k), toml_inline(v, depth + 1)?));
+                let part = format!("{} = {}", toml_key(k), toml_inline(v, depth + 1)?);
+                total = total.saturating_add(part.len());
+                if total > MAX_LEAP18_BYTES {
+                    return Err(err("serialized TOML exceeds cap"));
+                }
+                parts.push(part);
             }
             format!("{{{}}}", parts.join(", "))
         }
@@ -826,9 +1175,18 @@ fn write_toml_table(
     for (k, v) in members {
         if !matches!(v, JsonValue::Object(_)) && !is_table_array(v) {
             out.push_str(&format!("{} = {}\n", toml_key(k), toml_inline(v, depth)?));
+            if out.len() > MAX_LEAP18_BYTES {
+                return Err(err("serialized TOML exceeds cap"));
+            }
         }
     }
     for (k, v) in members {
+        // Header only for table members (proof21: the
+        // full path was rebuilt, cloning every segment,
+        // for every scalar member and then discarded).
+        if !matches!(v, JsonValue::Object(_)) && !is_table_array(v) {
+            continue;
+        }
         let mut child_path = path.to_vec();
         child_path.push(k.clone());
         let header = child_path
@@ -838,6 +1196,14 @@ fn write_toml_table(
             .join(".");
         match v {
             JsonValue::Object(sub) => {
+                // Check before repeating a long header per
+                // table-array item (proof18: the cap was
+                // only checked after a whole member, so a
+                // long key x many items allocated far past
+                // it before refusing).
+                if out.len().saturating_add(header.len()) > MAX_LEAP18_BYTES {
+                    return Err(err("serialized TOML exceeds cap"));
+                }
                 out.push_str(&format!("\n[{header}]\n"));
                 write_toml_table(sub, &child_path, out, depth + 1)?;
             }
@@ -846,6 +1212,9 @@ fn write_toml_table(
                     let JsonValue::Object(sub) = item else {
                         unreachable!("checked by is_table_array")
                     };
+                    if out.len().saturating_add(header.len()) > MAX_LEAP18_BYTES {
+                        return Err(err("serialized TOML exceeds cap"));
+                    }
                     out.push_str(&format!("\n[[{header}]]\n"));
                     write_toml_table(sub, &child_path, out, depth + 1)?;
                 }
@@ -879,6 +1248,8 @@ struct YamlParser {
     pos: usize,
     anchors: HashMap<String, JsonValue>,
     nodes: usize,
+    /// Aggregate scalar bytes copied by alias expansion.
+    alias_scalar_bytes: usize,
 }
 fn strip_yaml_comment(s: &str) -> &str {
     let bytes = s.as_bytes();
@@ -986,14 +1357,23 @@ pub fn parse_yaml_documents(text: &str) -> Res<Vec<JsonValue>> {
     if docs.len() > 256 {
         return Err(err("too many documents"));
     }
-    docs.iter().map(|d| parse_yaml_one(d)).collect()
+    // Node/alias budgets are aggregate across the stream
+    // (proof16: each document reset them, so 256 documents
+    // expanded >200 MB of alias scalars from <1 MiB input).
+    let mut budget = (0usize, 0usize);
+    let mut out = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        out.push(parse_yaml_one(doc, &mut budget)?);
+    }
+    Ok(out)
 }
-fn parse_yaml_one(text: &str) -> Res<JsonValue> {
+fn parse_yaml_one(text: &str, budget: &mut (usize, usize)) -> Res<JsonValue> {
     let mut p = YamlParser {
         lines: yaml_lines(text)?,
         pos: 0,
         anchors: HashMap::new(),
-        nodes: 0,
+        nodes: budget.0,
+        alias_scalar_bytes: budget.1,
     };
     let value = p.parse_block(0, 0)?;
     p.skip_blank();
@@ -1004,6 +1384,7 @@ fn parse_yaml_one(text: &str) -> Res<JsonValue> {
             "unexpected content (bad indentation?)",
         ));
     }
+    *budget = (p.nodes, p.alias_scalar_bytes);
     Ok(value)
 }
 impl YamlParser {
@@ -1048,6 +1429,9 @@ impl YamlParser {
     fn parse_map(&mut self, indent: usize, depth: usize) -> Res<JsonValue> {
         self.charge(1)?;
         let mut members: Vec<(String, JsonValue)> = Vec::new();
+        // Seen-key set (proof18: `members.iter().any` per
+        // key was quadratic on wide maps).
+        let mut seen: HashSet<String> = HashSet::new();
         let mut merges: Vec<JsonValue> = Vec::new();
         while let Some((ind, content, offset)) = self.peek() {
             if ind != indent {
@@ -1059,17 +1443,23 @@ impl YamlParser {
             self.pos += 1;
             let key = self.parse_key(&key_raw, offset)?;
             let rest = rest.trim();
-            let value = if rest.is_empty() {
+            let mut value = if rest.is_empty() {
                 self.parse_nested(indent, depth)?
             } else {
                 let v = self.parse_value_after_key(rest, indent, depth)?;
                 self.fold_plain_continuation(v, indent)?
             };
-            if key == "<<" {
-                match value {
-                    JsonValue::Object(_) => merges.push(value),
-                    JsonValue::Array(items) => {
-                        for item in items {
+            // Only a plain (unquoted) `<<` is a merge key
+            // (proof18: a quoted "<<" emitted for a literal
+            // key parsed back as a merge, losing the key).
+            if key == "<<" && key_raw.trim() == "<<" {
+                // JsonValue implements Drop (proof21), so
+                // fields cannot move out; drain instead.
+                if matches!(value, JsonValue::Object(_)) {
+                    merges.push(value);
+                } else if let JsonValue::Array(items) = &mut value {
+                    {
+                        for item in items.drain(..) {
                             if !matches!(item, JsonValue::Object(_)) {
                                 return Err(Leap18Error::at(
                                     offset,
@@ -1079,19 +1469,20 @@ impl YamlParser {
                             merges.push(item);
                         }
                     }
-                    _ => return Err(Leap18Error::at(offset, "merge key value must be a mapping")),
+                } else {
+                    return Err(Leap18Error::at(offset, "merge key value must be a mapping"));
                 }
                 continue;
             }
-            if members.iter().any(|(k, _)| *k == key) {
+            if !seen.insert(key.clone()) {
                 return Err(Leap18Error::at(offset, format!("duplicate key {key:?}")));
             }
             members.push((key, value));
         }
-        for merge in merges {
-            if let JsonValue::Object(pairs) = merge {
-                for (k, v) in pairs {
-                    if !members.iter().any(|(ek, _)| *ek == k) {
+        for mut merge in merges {
+            if let JsonValue::Object(pairs) = &mut merge {
+                for (k, v) in pairs.drain(..) {
+                    if seen.insert(k.clone()) {
                         members.push((k, v));
                     }
                 }
@@ -1201,9 +1592,9 @@ impl YamlParser {
         if raw == "?" {
             return Err(Leap18Error::at(offset, "complex keys are not supported"));
         }
-        match self.parse_inline(raw, MAX_DATA_DEPTH)? {
-            JsonValue::String(s) => Ok(s),
-            JsonValue::Number(n) => Ok(n),
+        match &self.parse_inline(raw, MAX_DATA_DEPTH)? {
+            JsonValue::String(s) => Ok(s.clone()),
+            JsonValue::Number(n) => Ok(n.clone()),
             JsonValue::Bool(b) => Ok(b.to_string()),
             JsonValue::Null => Ok("null".into()),
             _ => Err(Leap18Error::at(offset, "mapping key must be a scalar")),
@@ -1292,15 +1683,27 @@ impl YamlParser {
             if !valid_anchor_name(name) {
                 return Err(err("bad alias"));
             }
-            let target = self
-                .anchors
+            let (scalar_bytes, nodes) = {
+                let target = self
+                    .anchors
+                    .get(name)
+                    .ok_or_else(|| err(format!("unknown alias *{name}")))?;
+                (json_scalar_bytes(target), count_nodes(target))
+            };
+            // Alias expansion is charged per node copied, so
+            // exponential anchor bombs hit the cap — and per
+            // scalar byte copied, checked *before* cloning:
+            // node count alone let a 400KB anchored scalar be
+            // aliased 50k times (~20GB) inside the input cap.
+            if self.alias_scalar_bytes.saturating_add(scalar_bytes) > MAX_LEAP18_BYTES {
+                return Err(err("alias expansion exceeds scalar byte cap"));
+            }
+            self.charge(nodes)?;
+            self.alias_scalar_bytes += scalar_bytes;
+            self.anchors
                 .get(name)
                 .cloned()
-                .ok_or_else(|| err(format!("unknown alias *{name}")))?;
-            // Alias expansion is charged per node copied, so
-            // exponential anchor bombs hit the cap.
-            self.charge(count_nodes(&target))?;
-            target
+                .ok_or_else(|| err(format!("unknown alias *{name}")))?
         } else if body.starts_with('[') {
             if !body.ends_with(']') {
                 return Err(err("unterminated flow sequence"));
@@ -1320,6 +1723,7 @@ impl YamlParser {
             }
             let inner = &body[1..body.len() - 1];
             let mut members: Vec<(String, JsonValue)> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
             for part in split_flow(inner)? {
                 if part.trim().is_empty() {
                     continue;
@@ -1327,7 +1731,7 @@ impl YamlParser {
                 let (k, v) = split_yaml_key(part.trim())
                     .ok_or_else(|| err("flow mapping entry needs ':'"))?;
                 let key = self.parse_key(&k, 0)?;
-                if members.iter().any(|(ek, _)| *ek == key) {
+                if !seen.insert(key.clone()) {
                     return Err(err(format!("duplicate key {key:?}")));
                 }
                 members.push((key, self.parse_inline(v.trim(), depth + 1)?));
@@ -1389,9 +1793,9 @@ fn split_yaml_prefixes(text: &str) -> (Option<String>, Option<String>, &str) {
 fn apply_yaml_tag(tag: Option<&str>, value: JsonValue, body: &str) -> Res<JsonValue> {
     let Some(tag) = tag else { return Ok(value) };
     match tag {
-        "!!str" => Ok(JsonValue::String(match value {
-            JsonValue::String(s) => s,
-            JsonValue::Number(n) => n,
+        "!!str" => Ok(JsonValue::String(match &value {
+            JsonValue::String(s) => s.clone(),
+            JsonValue::Number(n) => n.clone(),
             JsonValue::Bool(b) => b.to_string(),
             JsonValue::Null => "null".into(),
             _ => body.to_string(),
@@ -1552,15 +1956,30 @@ fn yaml_plain_scalar(body: &str) -> Res<JsonValue> {
     if s.contains(": ") || s.ends_with(':') {
         return Err(err(format!("bad plain scalar {s:?}")));
     }
-    let clean: String = s.chars().filter(|c| *c != '_').collect();
+    // Underscores only between digits (proof9: `_1`, `1__2`,
+    // `1_`, `0_x10` decoded as numbers); a leading '+' is not
+    // YAML 1.2 core-schema numeric either, and a sign after a
+    // radix prefix (`0x-1`) is a plain string.
+    if s.starts_with('+') {
+        return Ok(JsonValue::String(s.to_string()));
+    }
+    let clean: String = if valid_underscores(s) {
+        s.chars().filter(|c| *c != '_').collect()
+    } else {
+        s.to_string()
+    };
     if let Some(hex) = clean.strip_prefix("0x") {
-        if let Ok(v) = i64::from_str_radix(hex, 16) {
-            return Ok(JsonValue::Number(v.to_string()));
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(v) = i64::from_str_radix(hex, 16) {
+                return Ok(JsonValue::Number(v.to_string()));
+            }
         }
     }
     if let Some(oct) = clean.strip_prefix("0o") {
-        if let Ok(v) = i64::from_str_radix(oct, 8) {
-            return Ok(JsonValue::Number(v.to_string()));
+        if !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            if let Ok(v) = i64::from_str_radix(oct, 8) {
+                return Ok(JsonValue::Number(v.to_string()));
+            }
         }
     }
     if is_toml_decimal_int(&clean)
@@ -1580,7 +1999,11 @@ fn yaml_plain_scalar(body: &str) -> Res<JsonValue> {
     Ok(JsonValue::String(s.to_string()))
 }
 fn is_yaml_float(s: &str) -> bool {
-    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    // No leading '+' in the YAML 1.2 core schema (proof9).
+    if s.starts_with('+') {
+        return false;
+    }
+    let body = s.strip_prefix('-').unwrap_or(s);
     if body.is_empty() {
         return false;
     }
@@ -1618,7 +2041,31 @@ fn fold_block_lines(lines: &[String]) -> String {
 /// Emit a data value as block-style YAML.
 pub fn emit_yaml(value: &JsonValue) -> Res<String> {
     validate_json_value(value).map_err(|e| err(e.message))?;
+    // Aggregate scalar precheck, as in serialize_json: the
+    // post-write cap alone let forged values expand to
+    // nodes x string-cap bytes first.
+    if json_scalar_bytes(value) > MAX_LEAP18_BYTES {
+        return Err(err("emitted YAML exceeds cap"));
+    }
+    // Refuse unrepresentable forged numbers (proof18).
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            JsonValue::Number(n) => check_serializable_number(n)?,
+            JsonValue::Array(items) => stack.extend(items.iter()),
+            JsonValue::Object(members) => stack.extend(members.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
     let mut out = String::new();
+    // Empty root containers are scalars ({} / []): the block
+    // emitter wrote nothing for them, which parses back as
+    // null (proof14).
+    if let Some(scalar) = yaml_scalar_text(value) {
+        out.push_str(&scalar);
+        out.push('\n');
+        return Ok(out);
+    }
     emit_yaml_block(value, 0, &mut out)?;
     if out.len() > MAX_LEAP18_BYTES {
         return Err(err("emitted YAML exceeds cap"));
@@ -1757,8 +2204,23 @@ impl XmlElement {
 
 /// Validate a (possibly forged) XML tree iteratively: depth,
 /// node/attribute caps, name shapes, duplicate attributes.
+fn valid_xml_chars(s: &str) -> bool {
+    // ASCII fast path: validating many under-cap texts
+    // char-by-char dominated serialize_xml (proof18).
+    if s.bytes()
+        .all(|b| matches!(b, 0x9 | 0xA | 0xD | 0x20..=0x7E))
+    {
+        return true;
+    }
+    s.chars().all(|c| xml_char(c as u32).is_some())
+}
+
 pub fn validate_xml(root: &XmlElement) -> Res<usize> {
-    let mut nodes = 0usize;
+    // Count each node exactly once (proof18: element
+    // children were counted in the parent loop and again
+    // when popped, so valid trees under the cap were
+    // refused and Ok counts could exceed the cap).
+    let mut nodes = 1usize;
     let mut stack: Vec<(&XmlElement, usize)> = vec![(root, 1)];
     while let Some((elem, depth)) = stack.pop() {
         if depth > MAX_XML_DEPTH {
@@ -1775,11 +2237,10 @@ pub fn validate_xml(root: &XmlElement) -> Res<usize> {
             if !valid_xml_name(k) || !seen.insert(k) {
                 return Err(err(format!("invalid or duplicate attribute {k:?}")));
             }
-            if v.len() > MAX_LEAP18_BYTES {
-                return Err(err("attribute value exceeds cap"));
+            if v.len() > MAX_LEAP18_BYTES || !valid_xml_chars(v) {
+                return Err(err("attribute value exceeds cap or has invalid chars"));
             }
         }
-        nodes = nodes.saturating_add(1);
         for child in &elem.children {
             nodes = nodes.saturating_add(1);
             if nodes > MAX_XML_NODES {
@@ -1787,13 +2248,32 @@ pub fn validate_xml(root: &XmlElement) -> Res<usize> {
             }
             match child {
                 XmlNode::Element(e) => stack.push((e, depth + 1)),
-                XmlNode::Text(t) | XmlNode::CData(t) | XmlNode::Comment(t) => {
-                    if t.len() > MAX_LEAP18_BYTES {
-                        return Err(err("XML text exceeds cap"));
+                XmlNode::Text(t) => {
+                    if t.len() > MAX_LEAP18_BYTES || !valid_xml_chars(t) {
+                        return Err(err("XML text exceeds cap or has invalid chars"));
+                    }
+                }
+                XmlNode::CData(t) => {
+                    if t.len() > MAX_LEAP18_BYTES || !valid_xml_chars(t) || t.contains("]]>") {
+                        return Err(err("invalid CDATA content"));
+                    }
+                }
+                XmlNode::Comment(t) => {
+                    if t.len() > MAX_LEAP18_BYTES
+                        || !valid_xml_chars(t)
+                        || t.contains("--")
+                        || t.ends_with('-')
+                    {
+                        return Err(err("invalid comment content"));
                     }
                 }
                 XmlNode::ProcessingInstruction { target, data } => {
-                    if !valid_xml_name(target) || data.len() > MAX_LEAP18_BYTES {
+                    if !valid_xml_name(target)
+                        || target.eq_ignore_ascii_case("xml")
+                        || data.len() > MAX_LEAP18_BYTES
+                        || !valid_xml_chars(data)
+                        || data.contains("?>")
+                    {
                         return Err(err("invalid processing instruction"));
                     }
                 }
@@ -1855,6 +2335,11 @@ impl<'a> XmlParser<'a> {
     }
     /// Decode entity/character references in a raw chunk.
     fn decode_entities(&self, raw: &str, base: usize) -> Res<String> {
+        // Literal invalid XML chars (proof18: `&#1;` was
+        // refused but a literal control char parsed).
+        if !valid_xml_chars(raw) {
+            return Err(Leap18Error::at(base, "invalid XML character"));
+        }
         if !raw.contains('&') {
             return Ok(raw.replace("\r\n", "\n").replace('\r', "\n"));
         }
@@ -1910,8 +2395,8 @@ impl<'a> XmlParser<'a> {
             .find("-->")
             .ok_or_else(|| self.err("unterminated comment"))?;
         let body = &self.rest()[..end];
-        if body.contains("--") {
-            return Err(self.err("'--' inside XML comment"));
+        if body.contains("--") || !valid_xml_chars(body) {
+            return Err(self.err("invalid XML comment"));
         }
         let node = XmlNode::Comment(body.to_string());
         self.pos += end + 3;
@@ -1926,7 +2411,11 @@ impl<'a> XmlParser<'a> {
             .rest()
             .find("?>")
             .ok_or_else(|| self.err("unterminated processing instruction"))?;
-        let data = self.rest()[..end].trim_end().to_string();
+        let raw_data = &self.rest()[..end];
+        if !valid_xml_chars(raw_data) {
+            return Err(self.err("invalid XML character in processing instruction"));
+        }
+        let data = raw_data.trim_end().to_string();
         self.pos += end + 2;
         self.charge()?;
         Ok(XmlNode::ProcessingInstruction { target, data })
@@ -1937,6 +2426,9 @@ impl<'a> XmlParser<'a> {
             .rest()
             .find("]]>")
             .ok_or_else(|| self.err("unterminated CDATA section"))?;
+        if !valid_xml_chars(&self.rest()[..end]) {
+            return Err(self.err("invalid XML character in CDATA"));
+        }
         let body = self.rest()[..end].replace("\r\n", "\n").replace('\r', "\n");
         self.pos += end + 3;
         self.charge()?;
@@ -2146,6 +2638,39 @@ pub fn parse_xml(text: &str) -> Res<XmlElement> {
 /// Serialize an XML tree. With `pretty`, element-only content
 /// is indented; mixed content is left untouched so text is
 pub fn serialize_xml(root: &XmlElement, pretty: bool) -> Res<String> {
+    // Aggregate lower-bound precheck first (proof18: many
+    // individually-under-cap texts were escaped/copied
+    // into a far-over-cap output before refusing).
+    let mut total = 0usize;
+    let mut stack: Vec<&XmlElement> = vec![root];
+    while let Some(elem) = stack.pop() {
+        total = total
+            .saturating_add(elem.name.len().saturating_mul(2))
+            .saturating_add(5);
+        for (k, v) in &elem.attributes {
+            total = total
+                .saturating_add(k.len())
+                .saturating_add(v.len())
+                .saturating_add(4);
+        }
+        for child in &elem.children {
+            match child {
+                XmlNode::Element(e) => stack.push(e),
+                XmlNode::Text(t) => total = total.saturating_add(t.len()),
+                XmlNode::CData(t) => total = total.saturating_add(t.len()).saturating_add(12),
+                XmlNode::Comment(t) => total = total.saturating_add(t.len()).saturating_add(7),
+                XmlNode::ProcessingInstruction { target, data } => {
+                    total = total
+                        .saturating_add(target.len())
+                        .saturating_add(data.len())
+                        .saturating_add(5)
+                }
+            }
+        }
+        if total > MAX_LEAP18_BYTES {
+            return Err(err("serialized XML exceeds cap"));
+        }
+    }
     validate_xml(root)?;
     let mut out = String::new();
     write_xml_element(root, pretty, 0, &mut out)?;
@@ -2176,6 +2701,9 @@ fn write_xml_element(elem: &XmlElement, pretty: bool, depth: usize, out: &mut St
     out.push('<');
     out.push_str(&elem.name);
     for (k, v) in &elem.attributes {
+        if out.len().saturating_add(k.len()).saturating_add(v.len()) > MAX_LEAP18_BYTES {
+            return Err(err("serialized XML exceeds cap"));
+        }
         out.push_str(&format!(" {k}=\"{}\"", xml_escape_attr(v)));
     }
     if elem.children.is_empty() {
@@ -2196,7 +2724,12 @@ fn write_xml_element(elem: &XmlElement, pretty: bool, depth: usize, out: &mut St
         }
         match child {
             XmlNode::Element(e) => write_xml_element(e, pretty, depth + 1, out)?,
-            XmlNode::Text(t) => out.push_str(&xml_escape_text(t)),
+            XmlNode::Text(t) => {
+                if out.len().saturating_add(t.len()) > MAX_LEAP18_BYTES {
+                    return Err(err("serialized XML exceeds cap"));
+                }
+                out.push_str(&xml_escape_text(t))
+            }
             XmlNode::CData(t) => {
                 if t.contains("]]>") {
                     return Err(err("CDATA content contains ']]>'"));
@@ -2251,15 +2784,31 @@ pub fn xpath_lite<'a>(root: &'a XmlElement, path: &str) -> Res<Vec<XpathHit<'a>>
     let mut current: Vec<&XmlElement> = vec![root];
     for (i, step) in steps.iter().enumerate() {
         let mut next: Vec<&XmlElement> = Vec::new();
-        for elem in &current {
-            let parents: Vec<&XmlElement> = if step.descendant {
-                descendants_or_self(elem)
-            } else if i == 0 && !step.anchored {
-                vec![*elem]
-            } else {
-                vec![*elem]
-            };
+        // Dedup parents by identity before applying
+        // predicates (proof18: repeated `//a` steps
+        // rescanned overlapping subtrees per current
+        // element). Predicates are per-parent, so dedup
+        // preserves their semantics.
+        let parents: Vec<&XmlElement> = if step.descendant {
+            descendants_or_self_many(&current)
+        } else {
+            current.clone()
+        };
+        {
             for parent in parents {
+                // No predicates and no first-step special
+                // cases: collect directly, no per-parent
+                // allocation (proof18).
+                if i > 0 && step.predicates.is_empty() {
+                    for child in &parent.children {
+                        if let XmlNode::Element(e) = child {
+                            if step.matches_name(&e.name) {
+                                next.push(e);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let mut matched: Vec<&XmlElement> = Vec::new();
                 if i == 0 && !step.anchored {
                     if step.matches_name(&parent.name)
@@ -2285,7 +2834,7 @@ pub fn xpath_lite<'a>(root: &'a XmlElement, path: &str) -> Res<Vec<XpathHit<'a>>
                 next.extend(matched);
             }
         }
-        let mut seen: HashSet<*const XmlElement> = HashSet::new();
+        let mut seen: PtrSet = PtrSet::default();
         next.retain(|e| seen.insert(*e as *const XmlElement));
         if next.len() > MAX_XML_NODES {
             return Err(err("result exceeds cap"));
@@ -2295,29 +2844,85 @@ pub fn xpath_lite<'a>(root: &'a XmlElement, path: &str) -> Res<Vec<XpathHit<'a>>
             break;
         }
     }
+    // A descendant terminal (//@id, //text()) applies to
+    // descendants-or-self of the current set (proof17: the
+    // flag was dropped, so //@id silently returned nothing).
+    let expand = |current: Vec<&'a XmlElement>, descendant: bool| -> Vec<&'a XmlElement> {
+        if !descendant {
+            return current;
+        }
+        descendants_or_self_many(&current)
+    };
     Ok(match terminal {
         None => current.into_iter().map(XpathHit::Element).collect(),
-        Some(XpathTerminal::Attribute(name)) => current
+        Some(XpathTerminal::Attribute(name, descendant)) => expand(current, descendant)
             .into_iter()
             .filter_map(|e| {
                 e.attr(&name)
                     .map(|value| XpathHit::Attribute { element: e, value })
             })
             .collect(),
-        Some(XpathTerminal::Text) => current
+        Some(XpathTerminal::Text(true)) => {
+            // //text() is descendant text nodes, not the
+            // aggregated text of every descendant element.
+            let mut hits = Vec::new();
+            for elem in expand(current, true) {
+                for child in &elem.children {
+                    if let XmlNode::Text(t) | XmlNode::CData(t) = child {
+                        hits.push(XpathHit::Text(t.clone()));
+                    }
+                }
+            }
+            hits
+        }
+        Some(XpathTerminal::Text(false)) => current
             .into_iter()
             .map(|e| XpathHit::Text(e.text()))
             .collect(),
     })
 }
-fn descendants_or_self<'a>(root: &'a XmlElement) -> Vec<&'a XmlElement> {
+/// Fast hasher for element-pointer sets: SipHash over
+/// pointers dominated repeated descendant steps in debug
+/// builds (proof18).
+#[derive(Default)]
+struct PtrHasher(u64);
+impl std::hash::Hasher for PtrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16;
+    }
+}
+type PtrSet = HashSet<*const XmlElement, std::hash::BuildHasherDefault<PtrHasher>>;
+
+/// Descendants-or-self of every element in `roots`,
+/// deduped by identity, without re-traversing subtrees
+/// already covered by an earlier root (proof18: repeated
+/// `//a` steps rescanned overlapping subtrees).
+fn descendants_or_self_many<'a>(roots: &[&'a XmlElement]) -> Vec<&'a XmlElement> {
     let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(elem) = stack.pop() {
-        out.push(elem);
-        for child in elem.children.iter().rev() {
-            if let XmlNode::Element(e) = child {
-                stack.push(e);
+    let mut seen: PtrSet = PtrSet::default();
+    let mut stack: Vec<&XmlElement> = Vec::new();
+    for root in roots {
+        if seen.contains(&(*root as *const XmlElement)) {
+            continue;
+        }
+        stack.push(root);
+        while let Some(elem) = stack.pop() {
+            if !seen.insert(elem as *const XmlElement) {
+                continue;
+            }
+            out.push(elem);
+            for child in elem.children.iter().rev() {
+                if let XmlNode::Element(e) = child {
+                    stack.push(e);
+                }
             }
         }
     }
@@ -2325,8 +2930,8 @@ fn descendants_or_self<'a>(root: &'a XmlElement) -> Vec<&'a XmlElement> {
 }
 #[derive(Debug)]
 enum XpathTerminal {
-    Attribute(String),
-    Text,
+    Attribute(String, bool),
+    Text(bool),
 }
 #[derive(Debug)]
 struct XpathStep {
@@ -2424,14 +3029,14 @@ fn parse_xpath(path: &str) -> Res<(Vec<XpathStep>, Option<XpathTerminal>)> {
             if !is_last || !valid_xml_name(attr) {
                 return Err(err("bad @attribute step"));
             }
-            terminal = Some(XpathTerminal::Attribute(attr.to_string()));
+            terminal = Some(XpathTerminal::Attribute(attr.to_string(), *descendant));
             continue;
         }
         if raw == "text()" {
             if !is_last {
                 return Err(err("text() must be the final step"));
             }
-            terminal = Some(XpathTerminal::Text);
+            terminal = Some(XpathTerminal::Text(*descendant));
             continue;
         }
         let (name, preds_raw) = match raw.find('[') {
@@ -2579,7 +3184,9 @@ impl CivilDate {
         };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
-        let mp = ((self.month + 9) % 12) as i64;
+        // i64 month arithmetic (proof18: forged
+        // month = u32::MAX overflowed `month + 9`).
+        let mp = (self.month as i64 + 9) % 12;
         let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         era * 146_097 + doe - 719_468
@@ -2658,7 +3265,13 @@ impl CivilDate {
 impl fmt::Display for CivilDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.year < 0 {
-            write!(f, "-{:04}-{:02}-{:02}", -self.year, self.month, self.day)
+            write!(
+                f,
+                "-{:04}-{:02}-{:02}",
+                -(self.year as i64),
+                self.month,
+                self.day
+            )
         } else {
             write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
         }
@@ -2751,7 +3364,7 @@ impl fmt::Display for CivilDateTime {
             Some(0) => write!(f, "Z"),
             Some(o) => {
                 let sign = if o < 0 { '-' } else { '+' };
-                let a = o.abs();
+                let a = (o as i64).abs();
                 write!(f, "{sign}{:02}:{:02}", a / 60, a % 60)
             }
         }
@@ -3555,7 +4168,10 @@ pub fn parse_rrule(value: &str) -> Res<RRule> {
             "BYDAY" | "BYWEEKDAY" => {
                 for item in val.split(',') {
                     let item = item.trim().to_ascii_uppercase();
-                    if item.len() < 2 {
+                    // ASCII check before slicing the weekday
+                    // code off the end (proof16: a multibyte
+                    // item panicked in split_at).
+                    if item.len() < 2 || !item.is_ascii() {
                         return Err(err("bad BYDAY entry"));
                     }
                     let (ordinal, code) = item.split_at(item.len() - 2);
@@ -3596,6 +4212,7 @@ pub fn parse_rrule(value: &str) -> Res<RRule> {
     if rule.count.is_some() && rule.until.is_some() {
         return Err(err("COUNT and UNTIL must not both appear"));
     }
+    validate_rrule(&rule)?;
     Ok(rule)
 }
 fn rrule_u32(val: &str, max: u32) -> Res<u32> {
@@ -3616,14 +4233,25 @@ fn rrule_ints(val: &str, lo: i32, hi: i32) -> Res<Vec<i32>> {
         .collect()
 }
 fn validate_rrule(rule: &RRule) -> Res<()> {
-    let ok = (1..=10_000).contains(&rule.interval)
+    // Ordinal BYDAY is only meaningful monthly/yearly
+    // (per month here), and a month has at most 5 of a
+    // weekday (proof16: WEEKLY silently dropped the
+    // ordinal, YEARLY 20MO walked past year 9999 and
+    // panicked; both are refused as unsupported instead).
+    let ordinal_ok = rule.byday.iter().all(|(o, _)| match o {
+        None => true,
+        Some(n) => {
+            matches!(rule.freq, RRuleFreq::Monthly | RRuleFreq::Yearly)
+                && *n != 0
+                && (-5..=5).contains(n)
+        }
+    });
+    let ok = ordinal_ok
+        && (1..=10_000).contains(&rule.interval)
         && rule.count.is_none_or(|n| n >= 1)
         && rule.until.is_none_or(|u| u.is_valid())
         && rule.byday.len() <= 64
-        && rule
-            .byday
-            .iter()
-            .all(|(o, w)| *w <= 6 && o.is_none_or(|n| n != 0 && (-53..=53).contains(&n)))
+        && rule.byday.iter().all(|(_, w)| *w <= 6)
         && rule.bymonthday.len() <= 64
         && rule
             .bymonthday
@@ -3729,7 +4357,10 @@ pub fn expand_rrule(start: CivilDateTime, rule: &RRule, limit: usize) -> Res<Vec
             }
             RRuleFreq::Yearly => {
                 let year = start.date.year as i64 + period * interval;
-                let Ok(year) = i32::try_from(year) else { break };
+                if !(1..=9999).contains(&year) {
+                    break;
+                }
+                let year = year as i32;
                 let months: Vec<u32> = if rule.bymonth.is_empty() {
                     vec![start.date.month]
                 } else {
@@ -3757,6 +4388,11 @@ pub fn expand_rrule(start: CivilDateTime, rule: &RRule, limit: usize) -> Res<Vec
         if stop {
             break;
         }
+    }
+    // A COUNT that the period cap / calendar range could
+    // not reach returned a silent subset (proof16).
+    if rule.count.is_some() && out.len() < want {
+        return Err(err("COUNT cannot be reached within the expansion range"));
     }
     Ok(out)
 }
@@ -3802,7 +4438,9 @@ fn rrule_month_days(rule: &RRule, year: i32, month: u32, default_day: u32) -> Ve
         }
     }
     for &(ordinal, weekday) in &rule.byday {
-        let first = CivilDate::new(year, month, 1).expect("valid month");
+        let Some(first) = CivilDate::new(year, month, 1) else {
+            return Vec::new();
+        };
         let offset = (weekday + 7 - first.weekday()) % 7;
         let mut occurrences: Vec<u32> = Vec::new();
         let mut day = 1 + offset;
@@ -4178,5 +4816,61 @@ mod tests {
         };
         assert!(bad_date.add_days(1).is_none());
         assert!(parse_duration("P999999999999999999Y").is_none());
+    }
+    #[test]
+    fn proof8_yaml_alias_charges_scalar_bytes() {
+        // Alias expansion charged node count only: a 400KB
+        // anchored scalar aliased 50k times cloned ~20GB
+        // inside the 1MiB input cap.
+        let yaml = format!(
+            "a: &a \"{}\"\nb: [{}]\n",
+            "x".repeat(400_000),
+            vec!["*a"; 50_000].join(",")
+        );
+        assert!(parse_yaml(&yaml).is_err());
+        // Ordinary aliases still work.
+        let v = parse_yaml("a: &a hello\nb: *a\n").unwrap();
+        assert_eq!(v.get("b").and_then(|v| v.as_str()), Some("hello"));
+    }
+    #[test]
+    fn proof9_radix_sign_and_underscore_laxity() {
+        // A sign after the radix prefix is not a number in
+        // TOML or YAML; Rust's from_str_radix accepts one.
+        for bad in [
+            "a = 0x-1\n",
+            "a = 0b-1\n",
+            "a = 0o+17\n",
+            "a = 1_e2\n",
+            "a = 0x_ff\n",
+        ] {
+            assert!(parse_toml(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(parse_toml("a = 0xff\n").is_ok());
+        assert!(parse_toml("a = 1_000\n").is_ok());
+        for (doc, want) in [
+            ("a: 0x-1\n", "0x-1"),
+            ("a: 0x+ff\n", "0x+ff"),
+            ("a: _1\n", "_1"),
+            ("a: 1__2\n", "1__2"),
+            ("a: 1_\n", "1_"),
+            ("a: +12\n", "+12"),
+        ] {
+            let v = parse_yaml(doc).unwrap();
+            assert_eq!(v.get("a").and_then(|v| v.as_str()), Some(want), "{doc:?}");
+        }
+        let v = parse_yaml("a: 0xff\n").unwrap();
+        assert_eq!(v.get("a").and_then(|v| v.as_f64()), Some(255.0));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_yaml_empty_root_containers_roundtrip() {
+        for value in [JsonValue::Object(vec![]), JsonValue::Array(vec![])] {
+            let text = emit_yaml(&value).unwrap();
+            assert_eq!(parse_yaml(&text).unwrap(), value, "emitted {text:?}");
+        }
     }
 }

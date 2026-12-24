@@ -68,27 +68,27 @@ pub const MAX_IDENTITY_BYTES: usize = 96;
 pub const REFRESH_SECS: u64 = 60;
 
 /// Normalize and validate a raw app identity (`WM_CLASS`
-/// class): surrounding whitespace is trimmed, then the seam
+/// class): exact form only, no trim repair (proof170), then the seam
 /// rules apply — non-empty, at most [`MAX_IDENTITY_BYTES`]
-/// bytes, no control characters, not the reserved `none`
+/// bytes, no control or invisible/format characters (a
+/// format-spoofed `none\u{200b}` or look-alike app id is not
+/// an identity), not the reserved `none`
 /// (exact, lower-case; `None` is a distinct legal identity,
 /// as the reader treats it). Anything else is `None`, the
 /// explicit unknown, never a repaired guess.
 pub fn normalize_identity(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_IDENTITY_BYTES
-        || trimmed == "none"
-        || trimmed.chars().any(char::is_control)
-        // Bidi/zero-width/variation-selector spoof characters
-        // (proof13): an identity that only *looks* like an
-        // allowed app, or like the reserved `none` plus an
-        // invisible suffix, is not that identity.
-        || !crate::shell::is_clean_label(trimmed, MAX_IDENTITY_BYTES)
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.len() > MAX_IDENTITY_BYTES
+        || raw == "none"
+        || raw.chars().any(|c| {
+            c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+        })
+        || !crate::shell::is_clean_label(raw, MAX_IDENTITY_BYTES)
     {
         return None;
     }
-    Some(trimmed.to_string())
+    Some(raw.to_string())
 }
 
 /// The foreground identity an EWMH snapshot establishes, or
@@ -418,8 +418,8 @@ mod tests {
     fn identity_matrix() {
         for (raw, want) in [
             ("Firefox", Some("Firefox")),
-            ("  Firefox  ", Some("Firefox")),
-            ("\tReader: Kids\n", Some("Reader: Kids")),
+            ("  Firefox  ", None), // proof170: no trim repair
+            ("\tReader: Kids\n", None),
             ("None", Some("None")),
             ("NONE", Some("NONE")),
             ("", None),
@@ -446,11 +446,8 @@ mod tests {
             Some(96)
         );
         assert_eq!(normalize_identity(&"é".repeat(49)), None);
-        // Padding does not count toward the bound.
-        assert_eq!(
-            normalize_identity(&format!("  {}  ", "P".repeat(96))).map(|s| s.len()),
-            Some(96)
-        );
+        // Padding is refused, not trimmed (proof170).
+        assert_eq!(normalize_identity(&format!("  {}  ", "P".repeat(96))), None);
     }
 
     #[test]
@@ -463,9 +460,9 @@ mod tests {
             Some(0x200),
         );
         assert_eq!(identity_from_snapshot(&good).as_deref(), Some("Browser"));
-        // Padded class normalizes.
+        // Padded class is not repaired (proof170).
         let padded = snap(vec![window(0x200, " Browser ", false)], Some(0x200));
-        assert_eq!(identity_from_snapshot(&padded).as_deref(), Some("Browser"));
+        assert_eq!(identity_from_snapshot(&padded), None);
 
         let mut unsupported = good.clone();
         unsupported.supported = false;
@@ -511,10 +508,8 @@ mod tests {
             render(None, 4242, 1_000_000).unwrap(),
             "crabby-foreground-app 1\napp\tnone\nwriter-pid\t4242\nupdated-epoch-secs\t1000000\n"
         );
-        // Padded identity renders normalized, not padded.
-        assert!(render(Some(" Firefox "), 7, 1)
-            .unwrap()
-            .contains("app\tFirefox\n"));
+        // Padded identity is refused (proof170).
+        assert!(render(Some(" Firefox "), 7, 1).is_err());
         for bad in ["", "none", "a\tb", "a\nb"] {
             assert!(render(Some(bad), 7, 1).is_err(), "{bad:?}");
         }
@@ -554,9 +549,10 @@ mod tests {
         assert!(should_publish(Some(&firefox), Some("Paint"), 1_001));
         assert!(should_publish(Some(&firefox), None, 1_001));
         assert!(should_publish(Some(&none), Some("Firefox"), 1_001));
-        // Invalid current counts as none; padding normalizes.
+        // Invalid current counts as none; padding is invalid
+        // (proof170), so it publishes as a change to none.
         assert!(should_publish(Some(&firefox), Some("none"), 1_001));
-        assert!(!should_publish(Some(&firefox), Some(" Firefox "), 1_001));
+        assert!(should_publish(Some(&firefox), Some(" Firefox "), 1_001));
         // Clock moved backwards past the stamp: republish.
         assert!(should_publish(Some(&firefox), Some("Firefox"), 999));
     }
@@ -722,5 +718,43 @@ mod proof22_tests {
             }],
         };
         assert_eq!(identity_from_snapshot(&snap), None);
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_identity_format_spoof_refused() {
+        for bad in [
+            "none\u{200b}",
+            "org\u{115f}x",
+            "a\u{e0041}b",
+            "Fire\u{1d173}fox",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        assert_eq!(normalize_identity("Firefox").as_deref(), Some("Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_identity_no_trim_or_nbsp_repair() {
+        for bad in [
+            " Firefox",
+            "Firefox ",
+            "\tFirefox\n",
+            "Fire\u{a0}fox",
+            "none ",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            normalize_identity("Reader: Kids").as_deref(),
+            Some("Reader: Kids")
+        );
     }
 }

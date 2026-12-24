@@ -22,9 +22,18 @@
 //! (native watcher per platform - inotify/ReadDirectoryChangesW/FSEvents - polling fallback, + armed next-run timer, ticked by the
 //! overlay loop; `--index-maintain` one-shot), clipboard
 //! reads the real Crabby Clipboard store
-//! when one is supplied (`--clipboard-store`, loaded once
-//! read-only, sensitive entries excluded) and is honestly
-//! not wired otherwise, the global-hotkey chord/overlay model
+//! (canonical default location or `--clipboard-store` /
+//! `CRABBY_CLIPBOARD_STORE`, `--no-clipboard-store` opts
+//! out; read-only, refreshes when the store file changes,
+//! sensitive entries excluded), saved searches read/write
+//! the saved-searches store (canonical default location or
+//! `--saved-searches` / `CRABBY_SEARCH_SAVED_SEARCHES`,
+//! `--no-saved-searches` opts out; refreshes when the store
+//! file changes, foreign files never overwritten; demo
+//! fixture labelled; with no usable per-user data directory
+//! both stay honestly not wired; Enter applies the saved
+//! query and records the run, Ctrl+S saves, Delete removes
+//! with confirmation; see `store_paths`), the global-hotkey chord/overlay model
 //! exists (`overlay`) but OS registration is the shell's
 //! platform job, and the
 //! agent API is a library facade, not a network endpoint.
@@ -39,15 +48,21 @@ pub mod index_maintenance;
 pub mod installed_apps;
 pub mod model;
 pub mod overlay;
+pub mod overlay_chips;
 pub use crabby_suite_ui::png;
 pub mod providers;
+pub mod query_recovery;
+pub mod saved_searches;
+pub mod settings_catalog;
 pub mod smart_folder;
+pub mod store_paths;
 pub mod unit_convert;
 
 pub use agent::{
-    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, HostPlan, IndexMaintenanceView, ResultView, RootPlanView,
-    SmartFolderMatchView, SmartFolderView,
+    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, DiagnosticView, Execution,
+    ExplainView, FederationResultView, FederationView, ForgetPlanView, HostPlan,
+    IndexMaintenanceView, RelaxationView, ResultView, RootPlanView, SavedSearchView,
+    SavedSearchesView, SmartFolderMatchView, SmartFolderView, SuggestionView, MAX_EXPLAIN_RESULTS,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
@@ -82,16 +97,37 @@ pub use overlay::{
     empty_state_message, hotkey_conflict, sanitize_query_text, EscapeResult, HotkeyChord,
     OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS, MAX_PROVIDER_LABEL_CHARS,
 };
+pub use overlay_chips::{
+    build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,
+    MAX_DIAGNOSTIC_CHIPS, MAX_EXPLANATION_CHIPS, MAX_RECOVERY_CHIPS,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
-    conversion_item, conversion_item_from_id, demo_providers, live_providers,
-    live_providers_indexed, live_providers_indexed_with_clipboard, live_providers_with_clipboard,
-    ClipboardProvider, FilesProvider, UnitConversionProvider,
+    conversion_item, conversion_item_from_id, demo_providers, demo_providers_with_saved,
+    live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
+    live_providers_indexed_with_clipboard_and_saved, live_providers_with_clipboard,
+    live_providers_with_clipboard_and_saved, ClipboardProvider, FilesProvider,
+    UnitConversionProvider,
+};
+pub use query_recovery::{
+    diagnose_query, plan_relaxations, recovery_report, DiagnosticKind, QueryDiagnostic,
+    RecoveryReport, Relaxation, RelaxationKind, Severity, KNOWN_OPERATORS,
+};
+pub use saved_searches::{saved_item_id, AppliedSavedSearch, SavedSearches, SavedSearchesProvider};
+pub use settings_catalog::{
+    is_openable_settings_page, settings_page, SettingsBackend, SettingsPage, LEGACY_SETTINGS_SLUGS,
+    SETTINGS_PAGES,
 };
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,
     validate_smart_folder, Criterion, FileEntry, FileKind, MatchMode, SmartFolder,
     SmartFolderResult, SmartMatch, SmartSort,
+};
+pub use store_paths::{
+    default_clipboard_store_path, default_clipboard_store_path_from, default_saved_searches_path,
+    default_saved_searches_path_from, resolve_clipboard_store_path,
+    resolve_clipboard_store_path_from, resolve_saved_searches_path,
+    resolve_saved_searches_path_from, CLIPBOARD_STORE_ENV, SAVED_SEARCHES_ENV,
 };
 
 /// Wall-clock Unix seconds.
@@ -110,7 +146,7 @@ pub fn demo_history(now: i64) -> History {
         ("apps:terminal", 14, 1_800),
         ("apps:files", 22, 7_200),
         ("files:~/Documents/Quarterly report.pdf", 6, 86_400),
-        ("settings:appearance", 4, 2 * 86_400),
+        ("settings:personalization.theme", 4, 2 * 86_400),
         ("apps:calculator", 9, 3 * 86_400),
         ("actions:theme-glass", 3, 4 * 86_400),
     ] {

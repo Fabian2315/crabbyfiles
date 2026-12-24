@@ -60,6 +60,9 @@ impl Playlist {
             return false;
         }
         let to = to.min(self.track_ids.len() - 1);
+        if to == from {
+            return false; // clamped no-op is not a move
+        }
         let id = self.track_ids.remove(from);
         self.track_ids.insert(to, id);
         true
@@ -116,12 +119,18 @@ pub struct RecentlyPlayed {
 impl RecentlyPlayed {
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.clamp(1, MAX_RECENT_CAPACITY),
+            // Zero is a real capacity (no history retained),
+            // not a request for one entry; only the upper
+            // bound clamps.
+            capacity: capacity.min(MAX_RECENT_CAPACITY),
             entries: Vec::new(),
         }
     }
 
     pub fn record(&mut self, id: u64, now_secs: u64) {
+        if self.capacity == 0 {
+            return;
+        }
         let count = match self.entries.iter().position(|(t, _, _)| *t == id) {
             Some(pos) => {
                 let (_, _, c) = self.entries.remove(pos);
@@ -168,6 +177,9 @@ impl RecentlyPlayed {
     /// at capacity; duplicate ids keep their first (newest) entry.
     pub fn restore(&mut self, entries: Vec<(u64, u64, u32)>) {
         self.entries.clear();
+        if self.capacity == 0 {
+            return;
+        }
         // Index seen ids once: the any() scan per entry made
         // restoring a duplicate-heavy history quadratic in
         // the input length.
@@ -287,5 +299,51 @@ mod proof19_tests {
             "add past playlist cap claimed success"
         );
         assert_eq!(pl.track_ids.len(), 100_000);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_move_entry_noop_reports_false() {
+        let mut pl = Playlist::new("x");
+        pl.track_ids = vec![1, 2, 3];
+        assert!(!pl.move_entry(1, 1));
+        assert!(!pl.move_entry(2, 99), "clamped to same slot is no move");
+        assert_eq!(pl.track_ids, vec![1, 2, 3]);
+        assert!(pl.move_entry(2, 0));
+    }
+}
+
+#[cfg(test)]
+mod proof178_tests {
+    use super::*;
+
+    #[test]
+    fn proof178_recent_zero_capacity_retains_nothing() {
+        // Capacity was clamped up to 1: a caller asking for
+        // no history (capacity 0) still retained the most
+        // recent track through both record and restore.
+        let mut recent = RecentlyPlayed::new(0);
+        recent.record(1, 100);
+        recent.record(2, 110);
+        assert!(
+            recent.ids().is_empty(),
+            "zero capacity recorded {:?}",
+            recent.ids()
+        );
+        assert_eq!(recent.play_count(2), 0);
+        recent.restore(vec![(1, 100, 3), (2, 110, 1)]);
+        assert!(
+            recent.entries().is_empty(),
+            "zero capacity restored {:?}",
+            recent.entries()
+        );
+        // Capacity 1 still retains exactly the newest entry.
+        let mut recent = RecentlyPlayed::new(1);
+        recent.record(1, 100);
+        recent.record(2, 110);
+        assert_eq!(recent.ids(), vec![2]);
     }
 }

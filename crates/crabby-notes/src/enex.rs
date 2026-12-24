@@ -25,7 +25,17 @@
 //!   with the decoded size precomputed against the cap;
 //! - drops `javascript:`/`data:` and other non-http(s)/mailto
 //!   link targets during ENML conversion, and strips
-//!   script/style subtrees instead of carrying them into a note.
+//!   script/style subtrees instead of carrying them into a note;
+//! - escapes ENML plain text so it cannot inject markdown
+//!   block/inline constructs (headings, checkboxes, quotes,
+//!   tables, autolinks) into the stored body, and writes
+//!   attachment embeds in a destination form Notes' own
+//!   markdown parser reads back as the exact path (deduped
+//!   names contain spaces and parens);
+//! - names every dropped or truncated field (bad dates,
+//!   unsafe source-url, over-cap title/tags, unsupported
+//!   resource encoding/MIME) in the import warnings instead
+//!   of losing it silently.
 //!
 //! The `<en-media hash="...">` reference inside ENML names its
 //! resource by MD5 of the resource bytes (that is the ENEX
@@ -39,7 +49,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::Path;
 
-use crate::attachments::{dedupe_file_name, safe_file_name, sha256_hex};
+use crate::attachments::{dedupe_file_name, markdown_destination, safe_file_name, sha256_hex};
 use crate::markdown::{parse_markdown, Block, Span};
 use crate::model::{
     civil_from_unix, normalize_tag, unix_from_civil, Attachment, Id, Note, Reminder, Store,
@@ -261,6 +271,9 @@ impl<'a> XmlReader<'a> {
             if !rest.starts_with('<') {
                 let end = rest.find('<').unwrap_or(rest.len());
                 let raw = &rest[..end];
+                if raw.contains("]]>") {
+                    return Err(fmt_err("stray CDATA terminator in text"));
+                }
                 self.pos += end;
                 return Ok(Some(XmlEvent::Text(Self::decode_entities(raw)?)));
             }
@@ -303,7 +316,13 @@ impl<'a> XmlReader<'a> {
                     return Err(fmt_err("unterminated DOCTYPE"));
                 }
                 let decl = &rest[..=i];
-                if decl.contains("<!ENTITY") || decl.contains("<!entity") {
+                // Case-insensitive: `<!EnTiTy` declares entities
+                // to a lenient reader just the same.
+                let declares_entity = decl
+                    .as_bytes()
+                    .windows(8)
+                    .any(|w| w.eq_ignore_ascii_case(b"<!ENTITY"));
+                if declares_entity {
                     return Err(fmt_err("DOCTYPE entity declarations are not accepted"));
                 }
                 self.pos += i + 1;
@@ -424,13 +443,20 @@ fn parse_tag_inner(inner: &str) -> Result<(String, Vec<(String, String)>), EnexE
             .find(quote)
             .ok_or_else(|| fmt_err("unterminated attribute value"))?;
         let raw_value = &after_eq[value_start..value_start + value_end];
+        if raw_value.contains('<') {
+            return Err(fmt_err("raw '<' in attribute value"));
+        }
         if raw_value.len() > MAX_ATTR_BYTES {
             return Err(EnexError::TooLarge("attribute value too large".into()));
         }
         let value = XmlReader::decode_entities(raw_value)?;
-        if !attrs.iter().any(|(n, _)| n == &attr_name) {
-            attrs.push((attr_name, value));
+        // Duplicate attributes are malformed XML; first-wins
+        // would let a second href/hash hide behind the first
+        // for one reader and win for another.
+        if attrs.iter().any(|(n, _)| n == &attr_name) {
+            return Err(fmt_err(format!("duplicate attribute {attr_name:?}")));
         }
+        attrs.push((attr_name, value));
         rest = after_eq[value_start + value_end + quote.len_utf8()..].trim_start();
     }
     Ok((name.to_string(), attrs))
@@ -485,6 +511,8 @@ impl Node {
 }
 
 fn parse_dom(src: &str) -> Result<Node, EnexError> {
+    // Real exports may carry a UTF-8 BOM; it is not content.
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut reader = XmlReader::new(src);
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
@@ -727,10 +755,73 @@ fn format_enex_date(unix: i64) -> String {
 
 fn escape_md_text(text: &str, out: &mut String) {
     for c in text.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '~') {
+        // Inline constructs: emphasis/code/link brackets, the
+        // `<https://...>` autolink opener, and the table cell
+        // separator. Block constructs are handled per line by
+        // `escape_block_leading`.
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '<' | '|') {
             out.push('\\');
         }
         out.push(c);
+    }
+}
+
+/// Escape a line-leading markdown block construct in plain
+/// text (`# heading`, `- [x] todo`, `> quote`, `1. ordered`,
+/// `---`/`===` rule/setext) so ENML text stays a paragraph
+/// when the stored body is parsed back. Only the construct
+/// character is escaped; the line stays readable.
+fn escape_block_leading(line: &str) -> String {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let indent = &line[..line.len() - trimmed.len()];
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    let ordered_punct = {
+        let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+        (digits > 0
+            && matches!(trimmed[digits..].chars().next(), Some('.' | ')'))
+            && trimmed[digits + 1..].starts_with(char::is_whitespace))
+        .then_some(digits)
+    };
+    if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(char::is_whitespace) {
+        format!("{indent}\\{}", &trimmed[..])
+    } else if trimmed.starts_with('>')
+        || (matches!(trimmed.chars().next(), Some('-' | '+'))
+            && trimmed[1..].starts_with(char::is_whitespace))
+        || (!trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|c| c == trimmed.chars().next().unwrap())
+            && (trimmed.starts_with('=') || (trimmed.len() >= 2 && trimmed.starts_with('-'))))
+    {
+        format!("{indent}\\{trimmed}")
+    } else if let Some(digits) = ordered_punct {
+        format!(
+            "{indent}{}\\{}{}",
+            &trimmed[..digits],
+            &trimmed[digits..digits + 1],
+            &trimmed[digits + 1..]
+        )
+    } else {
+        line.to_string()
+    }
+}
+
+/// `escape_block_leading` on every line of a plain-text block
+/// (a `<br/>` can put a construct at the start of a later line).
+fn escape_text_block(text: &str) -> String {
+    text.lines()
+        .map(escape_block_leading)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Escape block constructs on continuation lines only: the
+/// first line already sits behind a generated marker
+/// (heading/list), later lines start fresh blocks.
+fn escape_continuation_lines(text: &str) -> String {
+    match text.split_once('\n') {
+        Some((first, rest)) => format!("{first}\n{}", escape_text_block(rest)),
+        None => text.to_string(),
     }
 }
 
@@ -740,9 +831,33 @@ fn safe_link_target(href: &str) -> Option<String> {
     if (lower.starts_with("https://")
         || lower.starts_with("http://")
         || lower.starts_with("mailto:"))
-        && !href.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20)
+        && !href
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) < 0x20 || c == '\u{7f}')
     {
-        Some(href.replace('(', "%28").replace(')', "%29"))
+        // Percent-encode everything that would break out of a
+        // markdown `(destination)` or a table cell: parens end
+        // the destination, a trailing backslash escapes the
+        // closing paren, brackets/angle brackets/backtick/quote
+        // and `|` corrupt link, label, or table structure.
+        let mut out = String::with_capacity(href.len());
+        for c in href.chars() {
+            match c {
+                '(' => out.push_str("%28"),
+                ')' => out.push_str("%29"),
+                '<' => out.push_str("%3C"),
+                '>' => out.push_str("%3E"),
+                '[' => out.push_str("%5B"),
+                ']' => out.push_str("%5D"),
+                '\\' => out.push_str("%5C"),
+                '|' => out.push_str("%7C"),
+                '`' => out.push_str("%60"),
+                '"' => out.push_str("%22"),
+                '\'' => out.push_str("%27"),
+                _ => out.push(c),
+            }
+        }
+        Some(out)
     } else {
         None
     }
@@ -819,7 +934,11 @@ fn render_inline_elem(el: &Node, resources: &[EnexResource], out: &mut String) {
         "img" => {
             let alt = el.attr("alt").unwrap_or("image");
             match el.attr("src").and_then(safe_link_target) {
-                Some(src) => out.push_str(&format!("![{}]({src})", alt.replace(['[', ']'], ""))),
+                Some(src) => {
+                    let mut label = String::new();
+                    escape_md_text(alt, &mut label);
+                    out.push_str(&format!("![{label}]({src})"));
+                }
                 None => escape_md_text(alt, out),
             }
         }
@@ -856,11 +975,13 @@ fn collect_text(node: &Node, out: &mut String) {
 fn media_embed(el: &Node, resources: &[EnexResource]) -> Option<String> {
     let hash = el.attr("hash")?.to_ascii_lowercase();
     let res = resources.iter().find(|r| r.md5_hex == hash)?;
-    let label = res.file_name.replace(['[', ']'], "");
+    let mut label = String::new();
+    escape_md_text(&res.file_name, &mut label);
+    let dest = markdown_destination(&format!("attachments/{}", res.file_name));
     if res.mime.starts_with("image/") {
-        Some(format!("![{label}](attachments/{})", res.file_name))
+        Some(format!("![{label}]({dest})"))
     } else {
-        Some(format!("[{label}](attachments/{})", res.file_name))
+        Some(format!("[{label}]({dest})"))
     }
 }
 
@@ -873,7 +994,7 @@ fn render_blocks(node: &Node, resources: &[EnexResource], out: &mut String, list
                 if !t.trim().is_empty() {
                     let mut line = String::new();
                     escape_md_text(t.trim(), &mut line);
-                    push_block(out, &line);
+                    push_block(out, &escape_text_block(&line));
                 }
             }
             Child::Elem(el) => render_block_elem(el, resources, out, list_depth),
@@ -900,7 +1021,7 @@ fn render_block_elem(el: &Node, resources: &[EnexResource], out: &mut String, li
             let level = el.name[1..].parse::<usize>().unwrap_or(1);
             let mut inner = String::new();
             render_inline(el, resources, &mut inner);
-            let inner = inner.trim();
+            let inner = escape_continuation_lines(inner.trim());
             if !inner.is_empty() {
                 push_block(out, &format!("{} {inner}", "#".repeat(level)));
             }
@@ -917,7 +1038,7 @@ fn render_block_elem(el: &Node, resources: &[EnexResource], out: &mut String, li
             } else {
                 let mut inner = String::new();
                 render_inline(el, resources, &mut inner);
-                push_block(out, inner.trim());
+                push_block(out, &escape_text_block(inner.trim()));
             }
         }
         "blockquote" => {
@@ -975,7 +1096,7 @@ fn render_block_elem(el: &Node, resources: &[EnexResource], out: &mut String, li
             } else {
                 let mut inner = String::new();
                 render_inline(el, resources, &mut inner);
-                push_block(out, inner.trim());
+                push_block(out, &escape_text_block(inner.trim()));
             }
         }
     }
@@ -1032,7 +1153,7 @@ fn render_list(
                 }
             }
         }
-        let inner = inner.trim();
+        let inner = escape_continuation_lines(inner.trim());
         let marker = match todo {
             Some(t)
                 if t.attr("checked")
@@ -1047,7 +1168,7 @@ fn render_list(
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&format!("{indent}{marker} {inner}"));
+        out.push_str(&format!("{indent}{marker} {}", inner.as_str()));
         number += 1;
         for child in &item.children {
             if let Child::Elem(e) = child {
@@ -1077,7 +1198,7 @@ fn render_table(table: &Node, resources: &[EnexResource]) -> Option<String> {
                         }) {
                             let mut inner = String::new();
                             render_inline(cell, resources, &mut inner);
-                            row.push(inner.trim().replace('|', "\\|").replace('\n', " "));
+                            row.push(inner.trim().replace('\n', " "));
                         }
                         if !row.is_empty() {
                             out.push(row);
@@ -1142,11 +1263,27 @@ fn enml_to_markdown(
                 "note {title:?}: ENML not parseable ({e}); kept as plain text"
             ));
             // Strip tags with the tokenizer, best effort.
+            // Script/style/head/title subtrees are dropped even
+            // here, the recovered text is markdown-escaped like
+            // any other ENML text, and markup-only content
+            // yields an empty body — never the raw ENML, which
+            // would smuggle live markup into the stored note.
             let mut reader = XmlReader::new(content);
             let mut text = String::new();
+            let mut suppressed = 0usize;
             loop {
                 match reader.next_event() {
-                    Ok(Some(XmlEvent::Text(t))) => {
+                    Ok(Some(XmlEvent::Start { name, .. }))
+                        if matches!(name.as_str(), "script" | "style" | "head" | "title") =>
+                    {
+                        suppressed += 1;
+                    }
+                    Ok(Some(XmlEvent::End { name }))
+                        if matches!(name.as_str(), "script" | "style" | "head" | "title") =>
+                    {
+                        suppressed = suppressed.saturating_sub(1);
+                    }
+                    Ok(Some(XmlEvent::Text(t))) if suppressed == 0 => {
                         text.push_str(&t);
                         text.push('\n');
                     }
@@ -1154,12 +1291,9 @@ fn enml_to_markdown(
                     _ => break,
                 }
             }
-            let text = text.trim().to_string();
-            if text.is_empty() {
-                content.trim().to_string()
-            } else {
-                text
-            }
+            let mut escaped = String::new();
+            escape_md_text(text.trim(), &mut escaped);
+            escape_text_block(&escaped)
         }
     }
 }
@@ -1220,13 +1354,17 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
     let mut import = EnexImport::default();
     let mut total_resource_bytes: usize = 0;
     for note in note_nodes {
-        let title = trunc_bytes(
-            note.first("title")
-                .map(|n| n.text().trim().to_string())
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "Untitled note".to_string()),
-            MAX_TITLE_BYTES,
-        );
+        let raw_title = note
+            .first("title")
+            .map(|n| n.text().trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Untitled note".to_string());
+        if raw_title.len() > MAX_TITLE_BYTES {
+            import.warnings.push(format!(
+                "note title over {MAX_TITLE_BYTES} bytes, truncated"
+            ));
+        }
+        let title = trunc_bytes(raw_title, MAX_TITLE_BYTES);
         let mut tags: Vec<String> = note
             .child_elems("tag")
             .map(|n| normalize_tag(&n.text()))
@@ -1234,24 +1372,53 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             .collect();
         tags.sort();
         tags.dedup();
-        tags.truncate(MAX_TAGS_PER_NOTE);
-        let created_at = note
-            .first("created")
-            .and_then(|n| parse_enex_date(&n.text()));
-        let updated_at = note
-            .first("updated")
-            .and_then(|n| parse_enex_date(&n.text()));
+        if tags.len() > MAX_TAGS_PER_NOTE {
+            import.warnings.push(format!(
+                "note {title:?}: more than {MAX_TAGS_PER_NOTE} tags, extras dropped"
+            ));
+            tags.truncate(MAX_TAGS_PER_NOTE);
+        }
+        let mut date_field = |name: &str| -> Option<i64> {
+            let node = note.first(name)?;
+            let parsed = parse_enex_date(&node.text());
+            if parsed.is_none() {
+                import
+                    .warnings
+                    .push(format!("note {title:?}: {name} date unparseable, dropped"));
+            }
+            parsed
+        };
+        let created_at = date_field("created");
+        let updated_at = date_field("updated");
         let attrs = note.first("note-attributes");
         let source_url = attrs
             .and_then(|a| a.first("source-url"))
             .map(|n| n.text().trim().to_string())
-            .and_then(|u| safe_link_target(&u));
+            .filter(|u| !u.is_empty())
+            .and_then(|u| {
+                let safe = safe_link_target(&u);
+                if safe.is_none() {
+                    import.warnings.push(format!(
+                        "note {title:?}: source-url dropped (not http/https/mailto)"
+                    ));
+                }
+                safe
+            });
         let reminder = attrs.and_then(|a| {
-            let at = a
-                .first("reminder-time")
-                .and_then(|n| parse_enex_date(&n.text()))?;
+            let node = a.first("reminder-time")?;
+            let Some(at) = parse_enex_date(&node.text()) else {
+                import.warnings.push(format!(
+                    "note {title:?}: reminder-time unparseable, dropped"
+                ));
+                return None;
+            };
             let done = a.first("reminder-done-time").is_some();
-            if done || !crate::model::valid_reminder_at(at) {
+            if done {
+                None
+            } else if !crate::model::valid_reminder_at(at) {
+                import.warnings.push(format!(
+                    "note {title:?}: reminder-time out of range, dropped"
+                ));
                 None
             } else {
                 Some(Reminder {
@@ -1272,11 +1439,21 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         let mut resources: Vec<EnexResource> = Vec::new();
         let mut used_names: Vec<String> = Vec::new();
         for (idx, res) in resource_nodes.iter().enumerate() {
-            let mime = res
-                .first("mime")
-                .map(|n| n.text().trim().to_ascii_lowercase())
-                .filter(|m| valid_mime(m))
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let mime = match res.first("mime") {
+                Some(n) => {
+                    let raw = n.text().trim().to_ascii_lowercase();
+                    if valid_mime(&raw) {
+                        raw
+                    } else {
+                        import.warnings.push(format!(
+                            "note {title:?}: resource {} mime {raw:?} invalid,                              recorded as application/octet-stream",
+                            idx + 1
+                        ));
+                        "application/octet-stream".to_string()
+                    }
+                }
+                None => "application/octet-stream".to_string(),
+            };
             let Some(data) = res.first("data") else {
                 import.warnings.push(format!(
                     "note {title:?}: resource {} has no data, skipped",
@@ -1350,6 +1527,61 @@ pub struct EnexImportReport {
     pub warnings: Vec<String>,
 }
 
+/// Rewrite `attachments/<old>` embed destinations to the
+/// names actually written, in one left-to-right pass. A naive
+/// per-resource `str::replace` rescans its own output: when
+/// one rename lands on another resource's original name, the
+/// second replace rewrites the first embed too and both end
+/// up pointing at the wrong file. Handles both the plain and
+/// angle-bracket destination forms; replacement destinations
+/// use whichever form the final name needs.
+fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String {
+    if renames.is_empty() {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        let plain = rest.find("](attachments/");
+        let angle = rest.find("](<attachments/");
+        let (idx, angle_form) = match (plain, angle) {
+            (Some(p), Some(a)) if a < p => (a, true),
+            (Some(p), _) => (p, false),
+            (None, Some(a)) => (a, true),
+            (None, None) => break,
+        };
+        let name_start = idx
+            + if angle_form {
+                "](<attachments/".len()
+            } else {
+                "](attachments/".len()
+            };
+        let tail = &rest[name_start..];
+        let terminator = if angle_form { ">)" } else { ")" };
+        let Some(end) = tail.find(terminator) else {
+            break;
+        };
+        let name = &tail[..end];
+        match renames.iter().find(|(old, _)| old == name) {
+            Some((_, final_name)) => {
+                out.push_str(&rest[..idx]);
+                out.push_str("](");
+                out.push_str(&markdown_destination(&format!("attachments/{final_name}")));
+                out.push(')');
+                rest = &tail[end + terminator.len()..];
+            }
+            None => {
+                // Not a renamed embed: copy through the opener
+                // and keep scanning after it.
+                out.push_str(&rest[..name_start]);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Parse `text` and import every note into `store`, writing
 /// resource bytes under `attachment_dir` — the store's
 /// `attachments/` folder, matching the `attachments/<name>`
@@ -1384,9 +1616,9 @@ pub fn import_enex_to_dir(
         ..Default::default()
     };
     for note in parsed.notes {
-        let mut body = note.body_markdown.clone();
         let mut imported_attachments: Vec<ImportedAttachment> = Vec::new();
         let mut hashes: Vec<(String, String, String)> = Vec::new(); // (rel path, sha, mime)
+        let mut renames: Vec<(String, String)> = Vec::new();
         for res in &note.resources {
             let final_name = dedupe_file_name(&res.file_name, &taken);
             taken.push(final_name.clone());
@@ -1399,10 +1631,7 @@ pub fn import_enex_to_dir(
                 ))
             })?;
             if final_name != res.file_name {
-                body = body.replace(
-                    &format!("](attachments/{})", res.file_name),
-                    &format!("](attachments/{final_name})"),
-                );
+                renames.push((res.file_name.clone(), final_name.clone()));
             }
             let rel = format!("attachments/{final_name}");
             imported_attachments.push(ImportedAttachment {
@@ -1414,6 +1643,7 @@ pub fn import_enex_to_dir(
             report.resources_written += 1;
             report.resource_bytes += res.bytes.len() as u64;
         }
+        let body = rewrite_attachment_embeds(&note.body_markdown, &renames);
         let id = import_into(
             store,
             ImportedNote {
@@ -1983,5 +2213,174 @@ mod tests {
         assert_eq!(parse_enex_date("20260230T000000Z"), None, "Feb 30");
         assert_eq!(parse_enex_date("20261201T250000Z"), None, "hour 25");
         assert_eq!(parse_enex_date("garbage"), None);
+    }
+
+    #[test]
+    fn enml_text_does_not_inject_markdown_constructs() {
+        let doc = "<en-export><note><title>t</title><content><![CDATA[<en-note>\
+            <div># not a heading</div><div>- [x] not a todo</div>\
+            <div>&gt; not a quote</div><div>1. not ordered</div>\
+            <div>---</div><div>&lt;https://example.com&gt;</div>\
+            <div>hello<br/># still text</div>\
+            </en-note>]]></content></note></en-export>";
+        let import = parse_enex(doc).unwrap();
+        let body = &import.notes[0].body_markdown;
+        for block in parse_markdown(body) {
+            assert!(
+                matches!(block, Block::Paragraph { .. }),
+                "ENML text injected a block construct: {block:?}\n{body}"
+            );
+        }
+        assert!(body.contains("\\# not a heading"), "{body}");
+        assert!(body.contains("\\- \\[x\\] not a todo"), "{body}");
+        assert!(body.contains("\\> not a quote"), "{body}");
+        assert!(body.contains("1\\. not ordered"), "{body}");
+        assert!(body.contains("\\<https://example.com>"), "{body}");
+        assert!(body.contains("\\# still text"), "{body}");
+    }
+
+    #[test]
+    fn malformed_enml_fallback_never_returns_raw_markup() {
+        let doc = "<en-export><note><title>t</title><content><![CDATA[\
+            <en-note><script>alert(1)</script><div># kept text\
+            ]]></content></note></en-export>";
+        let import = parse_enex(doc).unwrap();
+        let body = &import.notes[0].body_markdown;
+        assert!(body.contains("kept text"), "{body}");
+        assert!(!body.contains("alert"), "script text kept: {body}");
+        assert!(!body.contains('<'), "raw markup kept: {body}");
+        assert!(body.contains("\\# kept text"), "{body}");
+        assert_eq!(import.warnings.len(), 1, "{:?}", import.warnings);
+
+        let only_markup = "<en-export><note><title>t</title><content><![CDATA[\
+            <script src=\"https://example.com/x.js\">\
+            ]]></content></note></en-export>";
+        let import = parse_enex(only_markup).unwrap();
+        assert_eq!(import.notes[0].body_markdown, "", "markup-only ENML");
+    }
+
+    #[test]
+    fn media_embed_with_spaced_name_parses_back_exactly() {
+        let bytes = b"IMG";
+        let hash = md5_hex(bytes);
+        let doc = format!(
+            "<en-export><note><title>t</title><content><![CDATA[<en-note>\
+             <div><en-media type=\"image/png\" hash=\"{hash}\"/></div></en-note>]]>\
+             </content><resource><data encoding=\"base64\">{}</data>\
+             <mime>image/png</mime><resource-attributes>\
+             <file-name>my map.png</file-name></resource-attributes>\
+             </resource></note></en-export>",
+            base64_encode(bytes)
+        );
+        let import = parse_enex(&doc).unwrap();
+        let body = &import.notes[0].body_markdown;
+        assert_eq!(
+            crate::attachments::referenced_paths(body),
+            vec!["attachments/my map.png".to_string()],
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn import_rename_rewrites_embed_to_written_file() {
+        let (a, b) = (b"AAAA".as_slice(), b"BBBB".as_slice());
+        let doc = format!(
+            "<en-export><note><title>t</title><content><![CDATA[<en-note>\
+             <div><en-media type=\"image/png\" hash=\"{}\"/></div>\
+             <div><en-media type=\"image/png\" hash=\"{}\"/></div></en-note>]]>\
+             </content>\
+             <resource><data encoding=\"base64\">{}</data><mime>image/png</mime>\
+             <resource-attributes><file-name>a.png</file-name></resource-attributes></resource>\
+             <resource><data encoding=\"base64\">{}</data><mime>image/png</mime>\
+             <resource-attributes><file-name>a -2-.png</file-name></resource-attributes></resource>\
+             </note></en-export>",
+            md5_hex(a),
+            md5_hex(b),
+            base64_encode(a),
+            base64_encode(b)
+        );
+        let dir = std::env::temp_dir().join(format!("crabby-enex-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"old").unwrap();
+        let mut store = Store::new();
+        let report = import_enex_to_dir(&mut store, &doc, None, &dir, 1_800_000_000).unwrap();
+        let note = store.note(report.note_ids[0]).unwrap();
+        assert_eq!(
+            crate::attachments::referenced_paths(&note.body),
+            vec![
+                "attachments/a (2).png".to_string(),
+                "attachments/a -2-.png".to_string()
+            ],
+            "{}",
+            note.body
+        );
+        assert_eq!(std::fs::read(dir.join("a (2).png")).unwrap(), a);
+        assert_eq!(std::fs::read(dir.join("a -2-.png")).unwrap(), b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_or_truncated_fields_are_named_in_warnings() {
+        let tags: String = (0..300).map(|i| format!("<tag>t{i}</tag>")).collect();
+        let doc = format!(
+            "<en-export><note><title>{}</title>\
+             <created>not-a-date</created><updated>20261301T000000Z</updated>{tags}\
+             <note-attributes><source-url>javascript:alert(1)</source-url>\
+             <reminder-time>bogus</reminder-time></note-attributes>\
+             </note></en-export>",
+            "x".repeat(5_000)
+        );
+        let import = parse_enex(&doc).unwrap();
+        let warnings = import.warnings.join("\n");
+        for named in [
+            "title",
+            "created",
+            "updated",
+            "tag",
+            "source-url",
+            "reminder-time",
+        ] {
+            assert!(
+                warnings.contains(named),
+                "no warning naming {named}: {warnings}"
+            );
+        }
+        assert_eq!(import.notes[0].source_url, None);
+        assert!(import.notes[0].reminder.is_none());
+    }
+
+    #[test]
+    fn xml_exactness_bom_duplicate_attrs_and_entity_case() {
+        let bom = "\u{feff}<en-export><note><title>t</title></note></en-export>";
+        assert_eq!(parse_enex(bom).unwrap().notes.len(), 1, "BOM accepted");
+        let dup = "<en-export><note><title>t</title><content><![CDATA[<en-note>\
+            <div><a href=\"https://example.com\" href=\"javascript:alert(1)\">x</a></div>\
+            </en-note>]]></content></note></en-export>";
+        // Duplicate attributes are malformed XML; the note degrades
+        // with a warning and no javascript: target survives.
+        let import = parse_enex(dup).unwrap();
+        assert!(!import.notes[0].body_markdown.contains("javascript:"));
+        assert_eq!(import.warnings.len(), 1, "{:?}", import.warnings);
+        let dup_outer = "<en-export version=\"1\" version=\"2\"></en-export>";
+        assert!(parse_enex(dup_outer).is_err(), "duplicate attribute");
+        let mixed = "<!DOCTYPE en-export [<!EnTiTy a \"x\">]><en-export></en-export>";
+        assert!(parse_enex(mixed).is_err(), "mixed-case ENTITY");
+        let raw_lt = "<en-export note=\"a<b\"></en-export>";
+        assert!(parse_enex(raw_lt).is_err(), "raw < in attribute");
+    }
+
+    #[test]
+    fn safe_link_destination_encodes_markdown_breakers() {
+        let doc = "<en-export><note><title>t</title><content><![CDATA[<en-note>\
+            <div><a href=\"https://example.com/a|b\\c[d]\">x</a></div>\
+            </en-note>]]></content></note></en-export>";
+        let import = parse_enex(doc).unwrap();
+        let body = &import.notes[0].body_markdown;
+        assert!(
+            body.contains("https://example.com/a%7Cb%5Cc%5Bd%5D"),
+            "{body}"
+        );
+        assert!(!body.contains('|'), "{body}");
     }
 }

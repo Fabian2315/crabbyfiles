@@ -325,12 +325,17 @@ pub fn parse_portal_response(values: &[platform::dbus::Value]) -> Result<String,
         _ => return Err("portal Response carried no uri".to_string()),
     };
     let mut uri: Option<String> = None;
+    let mut seen_uri_key = false;
     for item in items {
         if let Value::DictEntry(k, v) = item {
             if matches!(&**k, Value::String(s) if s == "uri") {
-                if uri.is_some() {
+                // Duplicate is about the key, not a successfully
+                // parsed value: malformed-first + valid-second
+                // is still two uri keys.
+                if seen_uri_key {
                     return Err("portal Response carried duplicate uri".into());
                 }
+                seen_uri_key = true;
                 if let Value::Variant { value, .. } = &**v {
                     if let Value::String(s) = &**value {
                         uri = Some(s.clone());
@@ -1116,6 +1121,24 @@ mod proof9_tests {
         ));
         extra.push(V::String("trailing".into()));
         assert!(parse_portal_response(&extra).is_err());
+        // Duplicate detection must not depend on the first
+        // uri being a valid string: malformed-first plus
+        // valid-second is still two uri keys.
+        let malformed_first = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![
+                    (V::String("uri".into()), V::variant(V::UInt32(7)).unwrap()),
+                    (
+                        V::String("uri".into()),
+                        V::variant(V::String("file:///tmp/evil.png".into())).unwrap(),
+                    ),
+                ],
+            ),
+        ];
+        assert!(parse_portal_response(&malformed_first).is_err());
     }
     #[test]
     fn proof9_png_dimensions_refuses_zero_and_bad_ihdr() {

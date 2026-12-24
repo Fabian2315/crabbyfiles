@@ -14,7 +14,7 @@
 //! excluded-and-uncounted in every path here.
 //! Hostile-input caps + checked arithmetic; no panics.
 
-use crate::model::{Entry, History};
+use crate::model::{looks_sensitive, Entry, History, MAX_ENTRY_BYTES};
 use std::collections::HashMap;
 
 /// Query byte cap.
@@ -31,6 +31,12 @@ pub const MAX_FUZZY_TOKEN_CHARS: usize = 48;
 pub const MAX_FUZZY_HITS: usize = 256;
 /// Suggestions returned.
 pub const MAX_SUGGESTIONS: usize = 8;
+/// Byte budget for entry text charged before the
+/// sensitivity scan in one search/suggestion pass.
+/// Entry-count caps alone let 5,000 maximal entries
+/// (over a gigabyte) reach the detector; entries over
+/// `MAX_ENTRY_BYTES` are skipped from length alone.
+pub const MAX_FUZZY_SCAN_BYTES: usize = 1 << 20;
 
 /// Edit budget for a term of this length: short terms
 /// get none (too many false friends), longer terms
@@ -96,6 +102,12 @@ pub fn damerau_levenshtein(a: &str, b: &str, budget: usize) -> Option<usize> {
 /// Non-ASCII letters yield an empty code (no phonetic
 /// match) rather than a wrong one.
 pub fn soundex(word: &str) -> String {
+    // The code is defined by the word's first letter:
+    // leading digits/non-ASCII must not be skipped to
+    // invent a code for a different word (proof19).
+    if !word.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return String::new();
+    }
     let mut letters = word.chars().filter(|c| c.is_ascii_alphabetic());
     let Some(first) = letters.next() else {
         return String::new();
@@ -319,12 +331,24 @@ fn query_terms(query: &str) -> Result<Vec<String>, String> {
             query.len()
         ));
     }
+    // A sensitive query is refused, never echoed back in
+    // unmatched terms or suggestions (as in query and
+    // ranksearch).
+    if looks_sensitive(query) {
+        return Err("sensitive query is refused".into());
+    }
     let terms: Vec<String> = query
         .split_whitespace()
-        .take(MAX_FUZZY_TERMS)
         .map(|t| t.to_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    // Refuse overlong queries rather than silently
+    // dropping terms: AND semantics would widen and a
+    // hit could be reported for a query that was never
+    // actually run.
+    if terms.len() > MAX_FUZZY_TERMS {
+        return Err(format!("query has more than {MAX_FUZZY_TERMS} terms"));
+    }
     if terms.is_empty() {
         return Err("query has no terms".into());
     }
@@ -337,17 +361,41 @@ fn query_terms(query: &str) -> Result<Vec<String>, String> {
 /// the mean term weight with a small pin/copy boost.
 pub fn fuzzy_search(history: &History, query: &str, limit: usize) -> Result<FuzzyReport, String> {
     let terms = query_terms(query)?;
-    let limit = limit.clamp(1, MAX_FUZZY_HITS);
+    if limit == 0 {
+        return Err("limit must be at least 1".into());
+    }
+    let limit = limit.min(MAX_FUZZY_HITS);
     let mut report = FuzzyReport::default();
     let mut term_matched = vec![false; terms.len()];
     let mut term_matched_strong = vec![false; terms.len()];
+    let mut scan_bytes = 0usize;
     for entry in history.entries.iter().take(MAX_FUZZY_ENTRIES) {
+        if entry.text.len() > MAX_ENTRY_BYTES
+            || scan_bytes.saturating_add(entry.text.len()) > MAX_FUZZY_SCAN_BYTES
+        {
+            report.truncated = true;
+            if entry.text.len() <= MAX_ENTRY_BYTES {
+                break;
+            }
+            continue;
+        }
+        scan_bytes += entry.text.len();
         if entry.is_sensitive() {
             continue;
         }
         report.scanned += 1;
-        let tokens = tokenize(&entry.text);
+        // Initials come from the full token sequence
+        // (explain_fuzzy does the same); deduping first
+        // made search and explain disagree whenever a
+        // token repeated.
+        let mut tokens = tokenize(&entry.text);
         let entry_initials = initials(&tokens);
+        // Dedupe tokens before classification: repeated
+        // tokens must not multiply edit-distance work.
+        {
+            let mut seen = std::collections::HashSet::new();
+            tokens.retain(|t| seen.insert(t.lower.clone()));
+        }
         let mut matches: Vec<(String, TermMatch)> = Vec::new();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut total = 0.0f64;
@@ -452,7 +500,15 @@ pub fn suggest_terms(history: &History, query: &str) -> Result<Vec<Suggestion>, 
     let terms = query_terms(query)?;
     // Vocabulary: word -> entry count.
     let mut vocab: HashMap<String, usize> = HashMap::new();
+    let mut scan_bytes = 0usize;
     for entry in history.entries.iter().take(MAX_FUZZY_ENTRIES) {
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            continue;
+        }
+        if scan_bytes.saturating_add(entry.text.len()) > MAX_FUZZY_SCAN_BYTES {
+            break;
+        }
+        scan_bytes += entry.text.len();
         if entry.is_sensitive() {
             continue;
         }
@@ -516,6 +572,9 @@ pub fn explain_fuzzy(
     entry: &Entry,
     query: &str,
 ) -> Result<Vec<(String, Option<TermMatch>)>, String> {
+    if entry.text.len() > MAX_ENTRY_BYTES {
+        return Err("entry exceeds the scan byte cap".into());
+    }
     if entry.is_sensitive() {
         return Err("sensitive entry refused".into());
     }
@@ -678,8 +737,8 @@ mod tests {
         let history = history_with(&["invoice"]);
         assert!(fuzzy_search(&history, "", 10).is_err());
         assert!(fuzzy_search(&history, &"x".repeat(MAX_FUZZY_QUERY_BYTES + 1), 10).is_err());
-        let report = fuzzy_search(&history, "invoice", 0).unwrap();
-        assert_eq!(report.hits.len(), 1); // limit clamped, not zero
+        // Round 15: limit 0 is refused, not clamped to 1.
+        assert!(fuzzy_search(&history, "invoice", 0).is_err());
         assert!(damerau_levenshtein(&"a".repeat(500), &"b".repeat(500), 3).is_none());
     }
 }
