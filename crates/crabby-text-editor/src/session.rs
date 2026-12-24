@@ -481,10 +481,27 @@ impl SessionState {
         }
         let dir = parent.unwrap_or_else(|| Path::new("."));
         let text = self.serialize();
+        // Temp names come from a counter seeded once with
+        // pid + time (proof24): the old names were the same
+        // 64 predictable `tmp-{pid}-{attempt}` names on
+        // every call, so planting those 64 files made every
+        // save fail until restart. Each attempt still uses
+        // create_new + 0600, so a planted name or symlink
+        // is never followed — it just costs one attempt.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let seed = *SEED.get_or_init(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15
+        });
         let mut last_err = None;
-        for attempt in 0..64u32 {
+        for _ in 0..64u32 {
+            let n = seed.wrapping_add(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             let tmp = dir.join(format!(
-                ".crabby-text-editor-session.tmp-{}-{attempt}",
+                ".crabby-text-editor-session.tmp-{}-{n}",
                 std::process::id()
             ));
             let mut opts = std::fs::OpenOptions::new();
@@ -527,7 +544,64 @@ impl SessionState {
     /// [`MAX_SESSION_BYTES`]+1 bytes so a crafted/growing file
     /// cannot exhaust memory before the size check.
     pub fn load_from(path: &Path) -> io::Result<SessionState> {
-        let file = std::fs::File::open(path)?;
+        // Refuse non-regular files without blocking on them
+        // (proof24): opening a FIFO (or a symlink to one)
+        // for reading blocks until a writer appears. On
+        // Unix open with O_NONBLOCK first — harmless for a
+        // regular file, and it makes the FIFO open return
+        // immediately so the type check below can refuse
+        // it; a symlink to a regular file still loads. The
+        // flag value differs per OS, so name the ones known
+        // and fall back to a plain open elsewhere on Unix.
+        // Non-Unix gets a metadata pre-check instead.
+        #[cfg(not(unix))]
+        {
+            let meta = std::fs::metadata(path)?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "session path is not a regular file",
+                ));
+            }
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            opts.custom_flags(0o4000); // O_NONBLOCK
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            opts.custom_flags(0x4); // O_NONBLOCK
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session path is not a regular file",
+            ));
+        }
         let mut bytes = Vec::new();
         file.take(MAX_SESSION_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -707,8 +781,14 @@ impl SessionState {
                 ["recovery", idx, text] => {
                     if let Some(idx) = canonical_usize(idx) {
                         if idx < tab_count && text.len() <= 4 * MAX_RECOVERY_BYTES {
-                            let text = unescape(text);
-                            if text.len() <= MAX_RECOVERY_BYTES {
+                            // Strict UTF-8 (proof24): lossy
+                            // decoding put U+FFFD into the
+                            // unsaved buffer and still returned
+                            // Ok. A corrupt record is skipped,
+                            // keeping any earlier valid one.
+                            if let Some(text) =
+                                unescape_strict(text).filter(|t| t.len() <= MAX_RECOVERY_BYTES)
+                            {
                                 // Duplicate index: last wins,
                                 // with the total budget adjusted
                                 // rather than double-counted.
@@ -729,16 +809,31 @@ impl SessionState {
                 }
                 ["folds", idx, entries] => {
                     if let Some(idx) = canonical_usize(idx) {
-                        if idx < tab_count && fold_total < MAX_TOTAL_FOLDS {
-                            let folds = decode_folds(entries, MAX_TOTAL_FOLDS - fold_total);
+                        if idx < tab_count {
+                            // Duplicate index: credit the old
+                            // set against the total budget, as
+                            // recovery/cursors already do
+                            // (proof24). Without the credit a
+                            // replacement near the cap truncated
+                            // to the remaining sliver. Decoding
+                            // with budget+1 detects a set that
+                            // does not fit net; that keeps the
+                            // old set whole instead of swapping
+                            // in a truncated one.
                             let old_len = tab_folds
                                 .iter()
                                 .find(|(i, _)| *i == idx)
                                 .map(|(_, f)| f.len())
                                 .unwrap_or(0);
-                            fold_total = fold_total - old_len + folds.len();
-                            tab_folds.retain(|(i, _)| *i != idx);
-                            tab_folds.push((idx, folds));
+                            let budget = MAX_TOTAL_FOLDS - (fold_total - old_len);
+                            if budget > 0 || old_len > 0 {
+                                let folds = decode_folds(entries, budget + 1);
+                                if folds.len() <= budget {
+                                    fold_total = fold_total - old_len + folds.len();
+                                    tab_folds.retain(|(i, _)| *i != idx);
+                                    tab_folds.push((idx, folds));
+                                }
+                            }
                         }
                     }
                 }
@@ -815,13 +910,29 @@ impl SessionState {
                         || replace.len() > 4 * MAX_FIND_TEXT_BYTES
                     {
                         // Cannot decode within the find caps.
-                    } else if let (Some(open), Some(case), Some(whole), Some(regex)) =
-                        (flag(open), flag(case), flag(whole), regex)
-                    {
+                    } else if let (
+                        Some(open),
+                        Some(case),
+                        Some(whole),
+                        Some(regex),
+                        // Strict UTF-8, as recovery: a lossy
+                        // query would search for text the user
+                        // never typed. Invalid skips the
+                        // record, keeping any earlier valid one.
+                        Some(query),
+                        Some(replace),
+                    ) = (
+                        flag(open),
+                        flag(case),
+                        flag(whole),
+                        regex,
+                        unescape_strict(query),
+                        unescape_strict(replace),
+                    ) {
                         let find = FindState {
                             open,
-                            query: unescape(query),
-                            replace: unescape(replace),
+                            query,
+                            replace,
                             case_sensitive: case,
                             whole_word: whole,
                             regex,
@@ -1173,8 +1284,20 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// Lossy unescape, retained only for non-Unix paths (where
+/// unpaired-surrogate paths are already documented lossy).
+/// Text records (recovery, find) must use
+/// [`unescape_strict`]: a `\xNN` escape sequence that is not
+/// valid UTF-8 is corruption, and lossy-decoding it put
+/// U+FFFD into the user's buffer/query (proof24). Unix
+/// paths stay byte-lossless via `unescape_bytes` directly.
+#[cfg(not(unix))]
 fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&unescape_bytes(s)).into_owned()
+}
+
+fn unescape_strict(s: &str) -> Option<String> {
+    String::from_utf8(unescape_bytes(s)).ok()
 }
 
 #[cfg(test)]

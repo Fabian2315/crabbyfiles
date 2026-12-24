@@ -217,11 +217,15 @@ pub fn plan_utf16(bytes: &[u8], endian: Endian) -> Utf16Plan {
         }
         _ => {}
     }
+    // Oddness is a property of the whole body, not of the
+    // capped scan: capping first (to an even cap) erased a
+    // real odd trailing byte (proof24).
+    plan.odd_trailing_byte = body.len() % 2 == 1;
+    let full_body_len = body.len();
     if body.len() > MAX_AUDIT_BYTES {
         plan.truncated = true;
         body = &body[..MAX_AUDIT_BYTES];
     }
-    plan.odd_trailing_byte = body.len() % 2 == 1;
     let unit = |idx: usize| -> u16 {
         let pair = [body[idx * 2], body[idx * 2 + 1]];
         match endian {
@@ -242,6 +246,14 @@ pub fn plan_utf16(bytes: &[u8], endian: Endian) -> Utf16Plan {
                 plan.codepoints += 1;
                 plan.estimated_utf8_bytes += 4;
                 i += 2;
+            } else if plan.truncated && i + 1 == plan.units && full_body_len - body.len() >= 2 {
+                // High surrogate at the scan cap with a whole
+                // unseen unit after it: it may be half of a
+                // pair straddling the cap, so it is neither
+                // unpaired nor a codepoint the scan can claim
+                // (proof24). With only one byte past the cap
+                // no pair is possible and it counts unpaired.
+                i += 1;
             } else {
                 plan.unpaired_high += 1;
                 record_unpaired(&mut plan, bom_len + i * 2);
@@ -534,8 +546,12 @@ pub fn audit_bytes(bytes: &[u8]) -> EncodingAudit {
         bytes
     };
     let bom = detect_bom(scan);
-    let utf8 = audit_utf8(scan);
-    let single_byte = audit_single_byte(scan);
+    // Hand the sub-audits the original bytes: they cap
+    // internally and mark themselves truncated. Passing the
+    // pre-capped scan made the UTF-8 audit claim `valid`
+    // for a tail it never examined (proof24).
+    let utf8 = audit_utf8(bytes);
+    let single_byte = audit_single_byte(bytes);
     let line_endings = census_line_endings(scan);
     let nul_bytes = scan.iter().filter(|&&b| b == 0).count();
     let control_bytes = scan
@@ -554,7 +570,10 @@ pub fn audit_bytes(bytes: &[u8]) -> EncodingAudit {
                 // BOM-less UTF-16/32 the decoder's heuristic
                 // owns; the audit only flags it.
                 LikelyEncoding::Binary
-            } else if utf8.valid {
+            } else if utf8.valid || (truncated && utf8.invalid_sequences == 0) {
+                // A truncated scan cannot claim validity, but
+                // a clean scanned head is still most likely
+                // UTF-8 rather than Windows-1252.
                 LikelyEncoding::Utf8
             } else if control_bytes * 10 > scan.len().max(1) {
                 LikelyEncoding::Binary

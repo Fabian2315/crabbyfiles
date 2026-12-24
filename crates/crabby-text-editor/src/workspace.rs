@@ -459,6 +459,21 @@ pub fn plan_restore(
                     if n > opts.max_recovery_bytes {
                         Class::DropRecovery(n)
                     } else {
+                        if tab.saved_mtime.is_none() && tab.saved_size.is_none() {
+                            // No saved baseline: changed_on_disk
+                            // can never fire, so this recovery
+                            // is not known-clean — say so rather
+                            // than presenting it as checked
+                            // (proof24; session-shaped inputs
+                            // routinely lack a baseline).
+                            push_warning(
+                                &mut warnings,
+                                format!(
+                                    "tab {i}: dirty recovery for {} has no saved mtime/size baseline; cannot tell whether it changed on disk",
+                                    tab.path
+                                ),
+                            );
+                        }
                         Class::Recover(n)
                     }
                 } else {
@@ -725,9 +740,18 @@ pub fn eviction_plan(
 /// within a group.
 pub fn group_tabs(desired: &[DesiredTab]) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    // Directory -> group index, so grouping is not a linear
+    // scan (with a string compare) per tab.
+    let mut index: HashMap<String, usize> = HashMap::new();
     for (i, tab) in desired.iter().take(MAX_DESIRED_TABS).enumerate() {
         let dir = if tab.path.is_empty() {
             "(untitled)".to_string()
+        } else if tab.path.len() > MAX_PATH_BYTES {
+            // Same path cap every sibling entry point
+            // enforces (proof24): bucket overlong paths
+            // without normalising them, keeping the tab
+            // index accounted for in the output.
+            "(overlong)".to_string()
         } else {
             let norm = normalize_path(&tab.path);
             match norm.rfind('/') {
@@ -736,9 +760,12 @@ pub fn group_tabs(desired: &[DesiredTab]) -> Vec<(String, Vec<usize>)> {
                 None => ".".to_string(),
             }
         };
-        match groups.iter_mut().find(|(d, _)| *d == dir) {
-            Some((_, tabs)) => tabs.push(i),
-            None => groups.push((dir, vec![i])),
+        match index.get(&dir) {
+            Some(&g) => groups[g].1.push(i),
+            None => {
+                index.insert(dir.clone(), groups.len());
+                groups.push((dir, vec![i]));
+            }
         }
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));

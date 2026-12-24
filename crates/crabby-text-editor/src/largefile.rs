@@ -302,6 +302,15 @@ impl LineIndex {
         // lines each, quadratic in the window size.
         let mut at = self.line_start(bytes, line);
         while out.len() < count && line < self.line_count {
+            // A buffer shorter than the indexed one must not
+            // fabricate phantom empty rows up to the claimed
+            // line count (proof24). The one legitimate row
+            // at/past the end is the final claimed line
+            // itself (e.g. the trailing empty line of
+            // "a\n", or the sole line of an empty buffer).
+            if at >= bytes.len() && line + 1 < self.line_count {
+                break;
+            }
             let mut end = bytes[at.min(bytes.len())..]
                 .iter()
                 .position(|&b| b == b'\n')

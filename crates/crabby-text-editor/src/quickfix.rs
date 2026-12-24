@@ -562,18 +562,36 @@ pub fn parse_output(text: &str) -> ParseReport {
         }
     };
 
+    // A pending header only binds to an immediately
+    // following location/snippet line (proof24): anything
+    // else — blank, another parsed item, prose — clears it
+    // (counted unparsed) instead of letting it fabricate an
+    // item from some later diagnostic's location.
+    macro_rules! clear_pending {
+        () => {
+            if pending.take().is_some() {
+                report.unparsed_lines += 1;
+            }
+        };
+    }
+
     for raw in lines.iter().take(MAX_PARSE_LINES) {
         let line = raw.trim_end();
         if line.trim().is_empty() {
             // An ESLint block ends at the blank line; rows
             // after it must not attach to the stale header.
             eslint_path = None;
+            clear_pending!();
             continue;
         }
         let trimmed = line.trim_start();
 
-        // rustc location line for a pending header.
-        if let Some(rest) = trimmed.strip_prefix("-->") {
+        // rustc location line for a pending header (`-->`
+        // primary, `:::` secondary span).
+        if let Some(rest) = trimmed
+            .strip_prefix("-->")
+            .or_else(|| trimmed.strip_prefix(":::"))
+        {
             if let Some((severity, code, message)) = pending.take() {
                 if let Some((path, l, c)) = parse_location(rest.trim()) {
                     let mut item = QuickfixItem::new(path, l, c, severity, message);
@@ -595,14 +613,15 @@ pub fn parse_output(text: &str) -> ParseReport {
             pending = Some((severity, code, message));
             continue;
         }
-        // rustc follow-ups and source snippets are not items.
-        if trimmed.starts_with("= ")
-            || trimmed.starts_with('|')
-            || trimmed.starts_with("...")
-            || trimmed.contains(" | ")
-        {
+        // rustc follow-ups and source snippets are not
+        // items. Anchored shapes only (proof24): a bare
+        // `contains(" | ")` swallowed valid location lines
+        // whose message contains a pipe.
+        if is_snippet_line(trimmed) {
             continue;
         }
+        // Any other line ends the pending header's window.
+        clear_pending!();
         // Python traceback frame.
         if let Some(item) = parse_python_frame(trimmed) {
             if let Some(idx) = push(&mut report, item) {
@@ -683,6 +702,17 @@ pub fn parse_output(text: &str) -> ParseReport {
         report.unparsed_lines += 1;
     }
     report
+}
+
+/// rustc snippet/follow-up line shapes: `| …`, `4 | …`,
+/// `= note: …`, `...`. Anchored at the line start so a
+/// message containing ` | ` is not mistaken for a snippet.
+fn is_snippet_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("= ") || trimmed.starts_with('|') || trimmed.starts_with("...") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && trimmed[digits..].trim_start().starts_with('|')
 }
 
 /// `path:line:col` or `path:line` (1-based in, 0-based out).
