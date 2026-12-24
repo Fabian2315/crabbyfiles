@@ -1301,6 +1301,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// TileOffsets with matching TileByteCounts naming
 /// tile data likewise under a whole TileWidth/
 /// TileLength geometry, never more than one layout;
+/// FreeOffsets with matching FreeByteCounts naming
+/// free blocks inside the profile likewise;
 /// GPS
 /// references pair with their values (latitude,
 /// longitude, altitude, speed, track, image
@@ -1375,6 +1377,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut strip_counts: Option<Vec<u32>> = None;
         let mut tile_offsets: Option<Vec<u32>> = None;
         let mut tile_counts: Option<Vec<u32>> = None;
+        let mut free_offsets: Option<Vec<u32>> = None;
+        let mut free_counts: Option<Vec<u32>> = None;
         let (mut tile_width, mut tile_length) = (false, false);
         let mut jpeg_offset: Option<u32> = None;
         let mut jpeg_length: Option<u32> = None;
@@ -1505,6 +1509,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x011D
                     | 0x011E
                     | 0x011F
+                    | 0x0120
+                    | 0x0121
                     | 0x0122
                     | 0x0128
                     | 0x0129
@@ -1710,6 +1716,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         4 => longs(value),
                         _ => return false,
                     });
+                    true
+                }
+                // FreeOffsets/FreeByteCounts state LONG
+                // values only, unlike the strip/tile
+                // pairs' SHORT-or-LONG forms.
+                0x0120 => {
+                    if ty != 4 {
+                        return false;
+                    }
+                    free_offsets = Some(longs(value));
+                    true
+                }
+                0x0121 => {
+                    if ty != 4 {
+                        return false;
+                    }
+                    free_counts = Some(longs(value));
                     true
                 }
                 0x011A | 0x011B => ty == 5 && n == 1 && rats(value)[0].0 > 0,
@@ -2344,6 +2367,28 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     || strip_offsets.is_some()
                     || jpeg_offset.is_some()
                 {
+                    return false;
+                }
+                for (offset, count) in offsets.iter().zip(counts) {
+                    let (offset, count) = (*offset as usize, *count as usize);
+                    if offset < 8
+                        || offset % 2 != 0
+                        || offset.checked_add(count).is_none_or(|e| e > data.len())
+                    {
+                        return false;
+                    }
+                    value_ranges.push((offset, offset + count));
+                }
+            }
+            _ => return false,
+        }
+        // The free-block pair states whole blocks in
+        // whichever IFD states it, as strips do; it
+        // is not a layout, so it combines with any.
+        match (&free_offsets, &free_counts) {
+            (None, None) => {}
+            (Some(offsets), Some(counts)) => {
+                if offsets.len() != counts.len() || counts.iter().any(|c| *c == 0) {
                     return false;
                 }
                 for (offset, count) in offsets.iter().zip(counts) {
@@ -3743,7 +3788,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// exact and consumed whole. `calt` is a `dtim`
 /// element stating a real calibration date/time.
 /// `rig0` is a `sig`
-/// element stating `prmg`, `vued`/`scrd` are `mluc`/
+/// element stating `prmg`, `rig2` a `sig` element
+/// of exactly one value (its value unpinned), `vued`/`scrd` are `mluc`/
 /// `desc` descriptions, and `resp`/`devs`/`scrn`/
 /// `bfd ` state their own element types (`resp` an
 /// `rcs2` set with its channel/measurement-count
@@ -4597,6 +4643,13 @@ fn icc_tag_element_exact(
             // element stating prmg, the perceptual
             // reference medium gamut.
             kind == b"sig " && element.len() == 12 && &element[8..12] == b"prmg"
+        }
+        b"rig2" => {
+            // saturationRenderingIntentGamutTag: a sig
+            // element of exactly one value, as rig0
+            // states; its value is not confirmable
+            // here and stays unpinned.
+            kind == b"sig " && element.len() == 12
         }
         b"vued" | b"scrd" => match kind {
             // Viewing-conditions / screening
@@ -26771,5 +26824,284 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf tile pair cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof253_heif_icc_rig2_fixed_tag_form() {
+        // rig2 (saturationRenderingIntentGamutTag)
+        // is the fixed ICC tag rig0's pair: as rig0
+        // (proof246) and ps2i (proof252) state, it is
+        // a sig element of exactly one value. Its
+        // stated value stays unpinned here, as ps2i
+        // intent values do; no other element type
+        // states the tag.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], payload: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(payload);
+            e
+        };
+        add(
+            &extra(b"rig2", elem(b"sig ", b"srmg")),
+            true,
+            "pin: rig2 sig element",
+        );
+        add(
+            &extra(b"rig2", elem(b"sig ", b"zzzz")),
+            true,
+            "pin: rig2 value unpinned",
+        );
+        add(
+            &extra(b"rig2", elem(b"text", b"rig2\0")),
+            false,
+            "rig2 text element",
+        );
+        add(
+            &extra(b"rig2", elem(b"sig ", b"srmg\0\0\0\0")),
+            false,
+            "rig2 sig trailing bytes",
+        );
+        add(
+            &extra(b"rig2", elem(b"sig ", &[])),
+            false,
+            "rig2 sig no value",
+        );
+        add(
+            &extra(b"rig2", elem(b"data", &[0, 0, 0, 0])),
+            false,
+            "rig2 data element",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC rig2 cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof253_png_exif_free_pair_ranges() {
+        // FreeOffsets/FreeByteCounts are the TIFF
+        // free-block blob pair, as StripOffsets/
+        // StripByteCounts are the strip layout's
+        // (proof251) and TileOffsets/TileByteCounts
+        // the tile layout's (proof252): stated
+        // together with matching nonzero counts,
+        // naming free blocks inside the profile in
+        // whichever main/SubIFD states the pair.
+        // Unlike strips/tiles their stated type is
+        // LONG only. Whether a free block may alias
+        // live strip/tile/JPEG data exactly stays
+        // unpinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // Whole pair in IFD0: 2 entries end at 38.
+        let pair = |offset: u32, count: u32, extra: &[u8]| {
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0120, 4, 1, lg(offset)),
+                        entry(0x0121, 4, 1, lg(count)),
+                    ],
+                    0,
+                ),
+                extra,
+            ))
+        };
+        add(
+            &pair(38, 4, &[1, 2, 3, 4]),
+            true,
+            "pin: IFD0 free pair inside",
+        );
+        // Two blocks: offset array at 38, count array
+        // at 46, blocks at 54 and 58.
+        let mut extra = lg(54).to_vec();
+        extra.extend_from_slice(&lg(58));
+        extra.extend_from_slice(&lg(4));
+        extra.extend_from_slice(&lg(4));
+        extra.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        add(
+            &rgb(exif(
+                ifd(
+                    &[entry(0x0120, 4, 2, lg(38)), entry(0x0121, 4, 2, lg(46))],
+                    0,
+                ),
+                &extra,
+            )),
+            true,
+            "pin: two free blocks inside",
+        );
+        // Pair stated whole, LONG only.
+        add(
+            &rgb(exif(ifd(&[entry(0x0120, 4, 1, lg(26))], 0), &[1, 2, 3, 4])),
+            false,
+            "FreeOffsets without FreeByteCounts",
+        );
+        add(
+            &rgb(exif(ifd(&[entry(0x0121, 4, 1, lg(4))], 0), &[])),
+            false,
+            "FreeByteCounts without FreeOffsets",
+        );
+        add(
+            &rgb(exif(
+                ifd(
+                    &[entry(0x0120, 3, 1, sh(38)), entry(0x0121, 4, 1, lg(4))],
+                    0,
+                ),
+                &[1, 2, 3, 4],
+            )),
+            false,
+            "FreeOffsets SHORT form",
+        );
+        add(
+            &rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0120, 4, 1, lg(38)),
+                        entry(0x0121, 2, 2, [b'4', 0, 0, 0]),
+                    ],
+                    0,
+                ),
+                &[1, 2, 3, 4],
+            )),
+            false,
+            "FreeByteCounts ASCII form",
+        );
+        // Two offsets, one count: array at 38.
+        let mut extra = lg(46).to_vec();
+        extra.extend_from_slice(&lg(50));
+        extra.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        add(
+            &rgb(exif(
+                ifd(
+                    &[entry(0x0120, 4, 2, lg(38)), entry(0x0121, 4, 1, lg(4))],
+                    0,
+                ),
+                &extra,
+            )),
+            false,
+            "free offsets/counts mismatch",
+        );
+        add(&pair(38, 0, &[]), false, "free byte count zero");
+        // Ranges lie inside the profile, word-aligned,
+        // outside the header and every IFD, as strips.
+        for (offset, count, label) in [
+            (999u32, 4u32, "free past profile end"),
+            (38, 99, "free count past end"),
+            (39, 2, "free offset odd"),
+            (0, 4, "free in header"),
+            (20, 4, "free inside IFD0"),
+        ] {
+            add(&pair(offset, count, &[1, 2, 3, 4]), false, label);
+        }
+        // SubIFD pair: pointer IFD0 ends at 26, SubIFD
+        // 2 entries end at 56.
+        let sub = |offset: u32, extra: &[u8]| {
+            let mut d = ifd(
+                &[entry(0x0120, 4, 1, lg(offset)), entry(0x0121, 4, 1, lg(4))],
+                0,
+            );
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(0x014A, 4, 1, lg(26))], 0), &d))
+        };
+        add(
+            &sub(56, &[1, 2, 3, 4]),
+            true,
+            "pin: SubIFD free pair inside",
+        );
+        add(&sub(999, &[]), false, "SubIFD free past profile end");
+        add(&sub(26, &[1, 2, 3, 4]), false, "SubIFD free inside SubIFD");
+        // A main-IFD pair stated in the Exif IFD: the
+        // pointer IFD0 ends at 26, the Exif IFD's 2
+        // entries end at 56.
+        let mut d = ifd(
+            &[entry(0x0120, 4, 1, lg(56)), entry(0x0121, 4, 1, lg(4))],
+            0,
+        );
+        d.extend_from_slice(&[1, 2, 3, 4]);
+        add(
+            &rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &d)),
+            false,
+            "free pair in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf free pair cases wrong: {bad:?}");
     }
 }
