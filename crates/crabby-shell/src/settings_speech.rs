@@ -221,9 +221,13 @@ impl SpeechProfile {
         // An empty/invalid microphone name (forged pub-field
         // state) is not a calibrated microphone, however the
         // calibration is labelled.
-        self.microphone_name
-            .as_deref()
-            .is_some_and(valid_microphone_name)
+        // The whole profile must validate (proof25): a
+        // calibrated label on an invalid profile is not ready.
+        self.validate().is_ok()
+            && self
+                .microphone_name
+                .as_deref()
+                .is_some_and(valid_microphone_name)
             && self.calibration == CalibrationState::Calibrated
     }
 }
@@ -457,11 +461,8 @@ impl SpeechSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
-                if key != "speech.profile" {
-                    if seen_scalars.contains(&key) {
-                        return None;
-                    }
-                    seen_scalars.push(key);
+                if key != "speech.profile" && seen_scalars.contains(&key) {
+                    return None;
                 }
                 match key {
                     "speech.enabled" => pending_enabled = parse_bool(value)?,
@@ -498,6 +499,12 @@ impl SpeechSettings {
                         settings.add_profile(profile).ok()?;
                     }
                     _ => return None,
+                }
+                // Mark seen only after a valid parse
+                // (proof25): garbage must not block the
+                // first valid scalar.
+                if key != "speech.profile" {
+                    seen_scalars.push(key);
                 }
                 Some(())
             })();
@@ -964,20 +971,27 @@ mod proof25_tests {
     #[test]
     fn proof25_enable_requires_valid_profile_and_first_valid_scalar() {
         let profile = SpeechProfile {
-            name: "Sam".into(), language_tag: "EN".into(),
+            name: "Sam".into(),
+            language_tag: "EN".into(),
             microphone_name: Some("Mic".into()),
             calibration: CalibrationState::Calibrated,
-            training_sessions_completed: 0, training_progress_pct: 0 };
+            training_sessions_completed: 0,
+            training_progress_pct: 0,
+        };
         assert!(profile.validate().is_err());
-        assert!(!profile.has_calibrated_microphone(), "invalid profile is not ready");
+        assert!(
+            !profile.has_calibrated_microphone(),
+            "invalid profile is not ready"
+        );
         let mut s = SpeechSettings::default();
         s.profiles.push(profile);
         s.active_profile = Some("Sam".into());
         assert!(s.set_enabled(true).is_err());
         assert!(!s.enabled);
         // First VALID scalar wins; garbage must not block it.
-        let (parsed, skipped) = SpeechSettings::from_text(
-            "speech.push_to_talk=banana\nspeech.push_to_talk=false\n").unwrap();
+        let (parsed, skipped) =
+            SpeechSettings::from_text("speech.push_to_talk=banana\nspeech.push_to_talk=false\n")
+                .unwrap();
         assert!(!parsed.push_to_talk);
         assert_eq!(skipped, 1);
     }

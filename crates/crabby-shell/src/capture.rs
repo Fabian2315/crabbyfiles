@@ -328,12 +328,16 @@ pub fn parse_portal_response(values: &[platform::dbus::Value]) -> Result<String,
         _ => return Err("portal Response carried no uri".to_string()),
     };
     let mut uri: Option<String> = None;
+    let mut seen_uri_key = false;
     for item in items {
         if let Value::DictEntry(k, v) = item {
             if matches!(&**k, Value::String(s) if s == "uri") {
-                if uri.is_some() {
+                // A malformed first uri still claims the key
+                // (proof25): a second uri is ambiguous.
+                if seen_uri_key {
                     return Err("portal Response carried duplicate uri".into());
                 }
+                seen_uri_key = true;
                 if let Value::Variant { value, .. } = &**v {
                     if let Value::String(s) = &**value {
                         uri = Some(s.clone());
@@ -1206,19 +1210,27 @@ mod proof25_tests {
         use platform::dbus::Value as V;
         let body = vec![
             V::UInt32(0),
-            V::dict("s", "v", vec![
-                (V::String("uri".into()), V::variant(V::UInt32(0)).unwrap()),
-                (V::String("uri".into()),
-                 V::variant(V::String("file:///tmp/evil.png".into())).unwrap()),
-            ]),
+            V::dict(
+                "s",
+                "v",
+                vec![
+                    (V::String("uri".into()), V::variant(V::UInt32(0)).unwrap()),
+                    (
+                        V::String("uri".into()),
+                        V::variant(V::String("file:///tmp/evil.png".into())).unwrap(),
+                    ),
+                ],
+            ),
         ];
         assert!(parse_portal_response(&body).is_err());
         // A single malformed uri is also refused, never rescued.
         let single = vec![
             V::UInt32(0),
-            V::dict("s", "v", vec![
-                (V::String("uri".into()), V::variant(V::UInt32(0)).unwrap()),
-            ]),
+            V::dict(
+                "s",
+                "v",
+                vec![(V::String("uri".into()), V::variant(V::UInt32(0)).unwrap())],
+            ),
         ];
         assert!(parse_portal_response(&single).is_err());
     }

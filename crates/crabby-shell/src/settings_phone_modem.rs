@@ -379,19 +379,45 @@ impl PhoneModemSettings {
     }
 
     pub fn to_text(&self) -> String {
+        // Canonical export (proof25): only validate-clean,
+        // first-twin, capped entries are written, so forged
+        // fields cannot inject lines into the policy text.
+        let mut locations: Vec<&DialingLocation> = Vec::new();
+        for l in &self.locations {
+            if l.validate().is_ok()
+                && locations.len() < MAX_LOCATIONS
+                && !locations
+                    .iter()
+                    .any(|o| o.name.eq_ignore_ascii_case(&l.name))
+            {
+                locations.push(l);
+            }
+        }
+        let mut modems: Vec<&ModemDevice> = Vec::new();
+        for m in &self.modems {
+            if m.validate().is_ok()
+                && modems.len() < MAX_MODEMS
+                && !modems
+                    .iter()
+                    .any(|o| o.name == m.name || o.port.eq_ignore_ascii_case(&m.port))
+            {
+                modems.push(m);
+            }
+        }
+        let current = self
+            .current_location
+            .as_deref()
+            .filter(|name| locations.iter().any(|l| l.name == *name));
         let mut lines = vec![
             "# Phone and Modem: modem inventory is supplied by the backend; \
              no modem hardware is probed by this model."
                 .to_string(),
             format!(
                 "phone.current_location={}",
-                self.current_location
-                    .as_deref()
-                    .map(esc)
-                    .unwrap_or_default()
+                current.map(esc).unwrap_or_default()
             ),
         ];
-        for l in &self.locations {
+        for l in locations {
             lines.push(format!(
                 "phone.location.{}={}:{}:{}:{}:{}:{}",
                 esc(&l.name),
@@ -403,7 +429,7 @@ impl PhoneModemSettings {
                 l.call_waiting_disable_code.as_deref().unwrap_or(""),
             ));
         }
-        for m in &self.modems {
+        for m in modems {
             lines.push(format!(
                 "phone.modem.{}={}:{}:{}",
                 esc(&m.name),
@@ -524,10 +550,12 @@ fn esc(s: &str) -> String {
         .replace(':', "%3A")
         .replace('=', "%3D")
         .replace('\n', "%0A")
+        .replace('\r', "%0D")
 }
 
 fn unesc(s: &str) -> String {
-    s.replace("%0A", "\n")
+    s.replace("%0D", "\r")
+        .replace("%0A", "\n")
         .replace("%3D", "=")
         .replace("%3A", ":")
         .replace("%25", "%")
@@ -754,15 +782,22 @@ mod proof25_tests {
         s.locations.push(DialingLocation {
             name: "Evil".into(),
             country_code: "44\nphone.modem.evil=/dev/x:56000:1".into(),
-            area_code: "20".into(), outside_line_prefix: None,
-            long_distance_prefix: "0".into(), tone_dialing: true,
-            call_waiting_disable_code: None });
+            area_code: "20".into(),
+            outside_line_prefix: None,
+            long_distance_prefix: "0".into(),
+            tone_dialing: true,
+            call_waiting_disable_code: None,
+        });
         // Case-twin duplicate of the default location.
         let mut twin = s.locations[0].clone();
         twin.name = twin.name.to_uppercase();
         s.locations.push(twin);
-        s.modems.push(ModemDevice { name: "m".into(), port: "/dev/x".into(),
-            max_speed_bps: 56_000, driver_version: "1\rphone.modem.evil2=/dev/y:1:1".into() });
+        s.modems.push(ModemDevice {
+            name: "m".into(),
+            port: "/dev/x".into(),
+            max_speed_bps: 56_000,
+            driver_version: "1\rphone.modem.evil2=/dev/y:1:1".into(),
+        });
         let text = s.to_text();
         assert!(!text.contains("phone.modem.evil"), "{text}");
         assert!(!text.contains('\r'), "{text}");

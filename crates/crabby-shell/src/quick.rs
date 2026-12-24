@@ -53,7 +53,13 @@ pub fn tiles(s: &Settings, interfaces_up: usize) -> Vec<TileState> {
         TileState {
             tile: Tile::Bluetooth,
             label: "Bluetooth",
-            detail: if s.bluetooth_enabled { "On" } else { "Off" }.into(),
+            detail: if s.airplane_mode {
+                "Off (airplane mode)".into()
+            } else if s.bluetooth_enabled {
+                "On".into()
+            } else {
+                "Off".into()
+            },
             on: s.bluetooth_enabled && !s.airplane_mode,
             apply_id: "network.bluetooth",
         },
@@ -92,7 +98,7 @@ pub fn tiles(s: &Settings, interfaces_up: usize) -> Vec<TileState> {
             detail: if s.muted {
                 "Muted".into()
             } else {
-                format!("Volume {}%", s.volume_pct)
+                format!("Volume {}%", s.volume_pct.min(100))
             },
             on: s.muted,
             apply_id: "sound.muted",

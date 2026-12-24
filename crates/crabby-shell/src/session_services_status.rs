@@ -391,11 +391,31 @@ impl SessionServicesStatus {
         } else {
             None
         };
+        // Lifecycle invariants (proof25): Starting is
+        // published before the first tick, Running after
+        // one, Finished has no next wake.
+        let ticks = count(4, "ticks")?;
+        match state {
+            SessionServicesState::Starting
+                if ticks != 0
+                    || next_wake_delay_secs.is_some()
+                    || updated_epoch_secs != started_epoch_secs =>
+            {
+                return Err("starting status carries tick state; refusing".into());
+            }
+            SessionServicesState::Running if ticks == 0 => {
+                return Err("running status with no ticks; refusing".into());
+            }
+            SessionServicesState::Finished if next_wake_delay_secs.is_some() => {
+                return Err("finished status carries a next wake; refusing".into());
+            }
+            _ => {}
+        }
         Ok(SessionServicesStatus {
             state,
             started_epoch_secs,
             updated_epoch_secs,
-            ticks: count(4, "ticks")?,
+            ticks,
             executed: count(5, "executed")?,
             refusals: count(6, "refusals")?,
             failures: count(7, "failures")?,
@@ -417,7 +437,8 @@ impl SessionServicesStatus {
     /// the version 1 migration window refuses an unstamped
     /// snapshot on this rather than judging it.
     pub fn is_stamped(&self) -> bool {
-        self.writer_pid.is_some()
+        // Pid 0 is no stamp (proof25).
+        self.writer_pid.is_some_and(|pid| pid > 0)
     }
 
     /// Judge this snapshot against the proc root (usually
@@ -608,6 +629,22 @@ pub fn publish_status(path: &Path, status: &SessionServicesStatus) -> io::Result
                 format!("next_wake_delay_secs {delay} is negative; refusing to publish"),
             ));
         }
+    }
+    // Lifecycle invariants, as parse enforces (proof25).
+    let lifecycle_ok = match status.state {
+        SessionServicesState::Starting => {
+            status.ticks == 0
+                && status.next_wake_delay_secs.is_none()
+                && status.updated_epoch_secs == status.started_epoch_secs
+        }
+        SessionServicesState::Running => status.ticks > 0,
+        SessionServicesState::Finished => status.next_wake_delay_secs.is_none(),
+    };
+    if !lifecycle_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "status lifecycle state is inconsistent; refusing to publish",
+        ));
     }
     if status.writer_pid == Some(0) {
         return Err(io::Error::new(
@@ -1484,12 +1521,21 @@ mod proof25_tests {
     fn base() -> SessionServicesStatus {
         SessionServicesStatus {
             state: SessionServicesState::Running,
-            started_epoch_secs: 100, updated_epoch_secs: 120,
-            ticks: 3, executed: 2, refusals: 1, failures: 0,
-            family_blocks: 0, family_gate_publishes: 0, family_gate_errors: 0,
-            audit_errors: 0, status_errors: 0,
-            next_wake_delay_secs: Some(60), dry_run: false,
-            family_child_configured: false, writer_pid: Some(4242),
+            started_epoch_secs: 100,
+            updated_epoch_secs: 120,
+            ticks: 3,
+            executed: 2,
+            refusals: 1,
+            failures: 0,
+            family_blocks: 0,
+            family_gate_publishes: 0,
+            family_gate_errors: 0,
+            audit_errors: 0,
+            status_errors: 0,
+            next_wake_delay_secs: Some(60),
+            dry_run: false,
+            family_child_configured: false,
+            writer_pid: Some(4242),
         }
     }
     #[test]

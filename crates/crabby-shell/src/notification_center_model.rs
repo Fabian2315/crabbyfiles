@@ -447,6 +447,17 @@ impl ToastQueue {
         if self.do_not_disturb && n.urgency != Urgency::Critical {
             return ToastDecision::SuppressedDnd;
         }
+        // One id, one banner (proof25): a duplicate id
+        // (visible or queued) is a replay, never a second
+        // banner dismissal would remove together.
+        if self
+            .visible
+            .iter()
+            .chain(self.queued.iter())
+            .any(|t| t.notification_id == n.id)
+        {
+            return ToastDecision::Dropped;
+        }
         // Coalesce into a visible same-app toast in-window
         // (critical always gets its own banner).
         if n.urgency != Urgency::Critical {
@@ -962,6 +973,6 @@ mod proof25_tests {
         }
         assert_eq!(q2.offer(&notif(5, "e"), 100), ToastDecision::Queued);
         assert_eq!(q2.offer(&notif(5, "a"), 110), ToastDecision::Dropped);
-        assert_eq!(q2.queued_len(), 1);
+        assert_eq!(q2.queued_len(), 2);
     }
 }

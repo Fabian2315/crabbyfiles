@@ -273,6 +273,12 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
             {
                 return Err("settings row belongs to a different category".into());
             }
+            // A case variant of a known module/core row is
+            // not that row (proof25): the UI row id is the
+            // exact spelling, so focus would silently miss.
+            if case_variant_known_row(r, category) {
+                return Err("settings row belongs to a different category".into());
+            }
             if let Some(module) = r.strip_prefix("ext.") {
                 // An ext row must name a known module hosted in
                 // this link's category (proof14: a display link
@@ -333,6 +339,41 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
         slug: category_slug(category),
         row,
     })
+}
+
+/// Whether `row` is a case variant (not the exact spelling)
+/// of a known module prefix or core page id (proof25).
+fn case_variant_known_row(row: &str, category: Category) -> bool {
+    // Known setting ids in this category, bare or ext.-prefixed.
+    let bare = row.strip_prefix("ext.").unwrap_or(row);
+    if crate::settings::category_setting_ids(category)
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(bare) && *id != bare)
+    {
+        return true;
+    }
+    if settings_core::CORE_PAGES
+        .iter()
+        .any(|p| p.id.eq_ignore_ascii_case(row) && p.id != row)
+    {
+        return true;
+    }
+    let Some((prefix, _)) = row.split_once('.') else {
+        return false;
+    };
+    // ext.<module>.<row>: the module segment must be exact.
+    let module_seg = if prefix == "ext" {
+        row.split('.').nth(1).unwrap_or("")
+    } else {
+        prefix
+    };
+    settings_registry::PAGES
+        .iter()
+        .any(|p| p.module.eq_ignore_ascii_case(module_seg) && p.module != module_seg)
+        || settings_core::CORE_PAGES.iter().any(|p| {
+            p.ext_module
+                .is_some_and(|m| m.eq_ignore_ascii_case(module_seg) && m != module_seg)
+        })
 }
 
 /// Whether a bare native row id (`<module>.<row>`) names a
@@ -705,7 +746,9 @@ mod proof25_tests {
         assert!(parse_settings_deeplink("crabby-settings://sound/ext.notifications.DND").is_err());
         assert!(parse_settings_deeplink("settings://notifications/Notifications.DND").is_err());
         // Exact spellings still parse.
-        assert!(parse_settings_deeplink("settings://sound/notifications.dnd").is_ok()
-            || parse_settings_deeplink("settings://notifications/notifications.dnd").is_ok());
+        assert!(
+            parse_settings_deeplink("settings://sound/notifications.dnd").is_ok()
+                || parse_settings_deeplink("settings://notifications/notifications.dnd").is_ok()
+        );
     }
 }

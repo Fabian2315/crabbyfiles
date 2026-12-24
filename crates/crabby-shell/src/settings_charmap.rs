@@ -248,11 +248,18 @@ pub fn block_page(block: &UnicodeBlock, page: usize) -> Vec<char> {
     let Some(skip) = page.checked_mul(PAGE_SIZE) else {
         return Vec::new();
     };
+    // Forged ranges clamp to the scalar space (proof25):
+    // past U+10FFFF no codepoint is valid, so walking a
+    // forged end=u32::MAX iterated billions of dead points.
+    let end = block.end.min(0x10_FFFF);
+    if block.start > end {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut cp = block.start;
     let mut skipped = 0usize;
     loop {
-        if cp > block.end || out.len() >= PAGE_SIZE {
+        if cp > end || out.len() >= PAGE_SIZE {
             break;
         }
         if let Some(c) = char::from_u32(cp) {
@@ -262,7 +269,7 @@ pub fn block_page(block: &UnicodeBlock, page: usize) -> Vec<char> {
                 skipped += 1;
             }
         }
-        if cp == block.end {
+        if cp == end {
             break;
         }
         cp += 1;
@@ -271,10 +278,19 @@ pub fn block_page(block: &UnicodeBlock, page: usize) -> Vec<char> {
 }
 
 pub fn block_page_count(block: &UnicodeBlock) -> usize {
-    let count = (block.start..=block.end)
-        .filter(|cp| char::from_u32(*cp).is_some())
-        .count();
-    count.div_ceil(PAGE_SIZE).max(1)
+    // Arithmetic, never a walk over a forged range (proof25).
+    let end = block.end.min(0x10_FFFF);
+    if block.start > end {
+        return 0;
+    }
+    let mut count = (end - block.start + 1) as usize;
+    let (surr_lo, surr_hi) = (0xD800u32, 0xDFFFu32);
+    if block.start <= surr_hi && end >= surr_lo {
+        let lo = block.start.max(surr_lo);
+        let hi = end.min(surr_hi);
+        count -= (hi - lo + 1) as usize;
+    }
+    count.div_ceil(PAGE_SIZE)
 }
 
 /// `U+2192` style codepoint label.
@@ -756,16 +772,28 @@ mod proof25_tests {
     use super::*;
     #[test]
     fn proof25_forged_block_range_is_bounded() {
-        let forged = UnicodeBlock { name: "x", start: 0, end: u32::MAX };
+        let forged = UnicodeBlock {
+            name: "x",
+            start: 0,
+            end: u32::MAX,
+        };
         // Valid scalar values only: 0x110000 - 0x800 surrogates.
         assert_eq!(block_page_count(&forged), (0x11_0000 - 0x800) / PAGE_SIZE);
         assert!(block_page(&forged, 100_000).is_empty());
         let last = block_page(&forged, block_page_count(&forged) - 1);
         assert_eq!(last.last(), Some(&'\u{10ffff}'));
-        let inverted = UnicodeBlock { name: "x", start: 10, end: 5 };
+        let inverted = UnicodeBlock {
+            name: "x",
+            start: 10,
+            end: 5,
+        };
         assert_eq!(block_page_count(&inverted), 0);
         assert!(block_page(&inverted, 0).is_empty());
-        let beyond = UnicodeBlock { name: "x", start: 0x11_0000, end: 0x11_0100 };
+        let beyond = UnicodeBlock {
+            name: "x",
+            start: 0x11_0000,
+            end: 0x11_0100,
+        };
         assert_eq!(block_page_count(&beyond), 0);
         assert!(block_page(&beyond, 0).is_empty());
     }
