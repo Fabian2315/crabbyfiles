@@ -60,7 +60,7 @@ use crate::{
     BundleTrustPolicy, ChainHealth, Churn, ConflictPolicy, DeletedFile, FileEntry, FileVersion,
     GcPlan, GfsDecision, HistoryEntry, JobDraft, QuotaForecast, RestorePlan, RestoreReport,
     RunReport, SharedGcPlan, SharedGcReport, SharedStorePlan, SharedStorePolicy, SnapshotDiff,
-    SnapshotGrowth, Timeline, TimelineRestorePlan, VerifyReport,
+    SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestorePlan, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,6 +243,20 @@ impl From<ChainHealth> for ChainHealthView {
     }
 }
 
+/// Aggregate timeline report (Leap-28): the same bounded
+/// report lines the GUI Timeline dialog and `--timeline` CLI
+/// show (chain/growth/churn/most-changed/deleted, plus one
+/// file's history when asked), as one read-only audited verb
+/// so an agent need not stitch five reads together. Lines are
+/// capped at [`MAX_AGENT_LIST`] with the exact total kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineReportView {
+    pub job_id: String,
+    pub snapshots: usize,
+    pub lines: Vec<String>,
+    pub lines_total: usize,
+}
+
 /// Point-in-time listing (Leap-6): the snapshot in effect at a
 /// time, with a bounded file list and the exact total.
 #[derive(Clone, Debug, PartialEq)]
@@ -333,6 +347,17 @@ struct PendingSharedGc {
     job_ids: Vec<String>,
     shared_store: PathBuf,
     fingerprint: String,
+}
+
+/// Approver-facing identity of a pending shared-store plan:
+/// exactly the jobs, destination and fingerprint the matching
+/// execute verb will re-plan and check. No chunk inventory or
+/// donor paths leave the facade through this view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSharedPlanView {
+    pub job_ids: Vec<String>,
+    pub shared_store: PathBuf,
+    pub fingerprint: String,
 }
 
 /// Build a bundle trust policy from hex trusted keys
@@ -589,7 +614,7 @@ impl AgentApi {
     /// keys (64 hex each, bounded). Read-only; audited. There
     /// is deliberately no signing verb: a seed must never pass
     /// through the facade into audit trails — signing is CLI
-    /// with a seed file. Bus registration is chief-batch work.
+    /// with a seed file. Bus registration landed Leap-31.
     pub fn verify_signatures(
         &mut self,
         job_id: &str,
@@ -631,7 +656,7 @@ impl AgentApi {
     /// must never pass through the facade — execution is CLI
     /// (`--rotate-signing-key <job>:<fingerprint>
     /// --signing-key-file <new-seed>`), which also repoints
-    /// auto-sign custody.
+    /// auto-sign custody. Bus registration landed Leap-31.
     pub fn rotation_plan(
         &mut self,
         job_id: &str,
@@ -727,11 +752,65 @@ impl AgentApi {
         Ok(tick)
     }
 
+    /// What-if failure simulation over the orchestration
+    /// plan (Leap-30): if `fail_job_id` fails, which planned
+    /// jobs still succeed, which dependents skip (root
+    /// cause named) and the exact rerun set. Read-only;
+    /// runs nothing. Honest refusal when the job is not in
+    /// the due-now plan.
+    pub fn orchestration_simulate(
+        &mut self,
+        fail_job_id: &str,
+        orch: &OrchestrationPolicy,
+        now: i64,
+    ) -> Result<crate::orchestration::OutcomeSimulation, String> {
+        self.read_gate("orchestration_simulate", now)?;
+        let (plan, _, _) = plan_due_orchestration(
+            &self.jobs,
+            now.max(0) as u64,
+            CatchUpPolicy::RunOnceNow,
+            orch,
+        );
+        if !plan
+            .waves
+            .iter()
+            .any(|w| w.jobs.iter().any(|j| j.job_id == fail_job_id))
+        {
+            return Err(format!(
+                "{fail_job_id} is not in the due-now orchestration plan; nothing simulated"
+            ));
+        }
+        let nodes: Vec<crate::orchestration::JobNode> = self
+            .jobs
+            .iter()
+            .map(|j| j.orchestration.node(&j.id, j.enabled, None))
+            .collect();
+        let mut outcomes = std::collections::BTreeMap::new();
+        outcomes.insert(
+            fail_job_id.to_string(),
+            crate::orchestration::SimulatedOutcome::Failed,
+        );
+        let sim = crate::orchestration::simulate_outcomes(&plan, &nodes, &outcomes, orch);
+        self.log(
+            now,
+            "orchestration_simulate",
+            format!(
+                "if {fail_job_id} fails: {} succeed, {} skipped, rerun {}",
+                sim.succeeded.len(),
+                sim.skipped.len(),
+                sim.rerun.len()
+            ),
+            true,
+            "simulation only; nothing ran",
+        );
+        Ok(sim)
+    }
+
     /// OS service install plan (Leap-19): generated unit /
     /// plist / task text plus install/uninstall steps.
     /// Read-only and audited; writes and installs nothing —
     /// a host/user runs the steps deliberately. Bus
-    /// registration is chief-batch shared work.
+    /// registration landed Leap-31.
     pub fn service_plan(
         &mut self,
         kind: &str,
@@ -785,6 +864,50 @@ impl AgentApi {
             format!("{} job(s) in {}", out.len(), zone.label()),
             true,
             "no state changed",
+        );
+        Ok(out)
+    }
+
+    /// Local-time due assessment per job in a stated zone
+    /// (Leap-32): the UTC daemon assessment mirrored over
+    /// local wall-clock occurrences, from real history last
+    /// successes. Read-only; runs nothing (the Leap-36
+    /// stated-zone tick executes on this assessment).
+    pub fn local_due(
+        &mut self,
+        zone: &str,
+        grace_secs: u64,
+        now: i64,
+    ) -> Result<Vec<crate::DueAssessment>, String> {
+        self.read_gate("local_due", now)?;
+        let zone = crate::service::TimeZone::parse(zone).map_err(|e| e.to_string())?;
+        let now_u = now.max(0) as u64;
+        let out: Vec<crate::DueAssessment> = self
+            .jobs
+            .iter()
+            .take(MAX_AGENT_LIST)
+            .map(|job| {
+                let history = load_history(&job.job_dir());
+                let last = last_success_from_history(&history, &job.id);
+                crate::service::assess_job_local(job, last, zone, now_u, grace_secs)
+            })
+            .collect();
+        self.log(
+            now,
+            "local_due",
+            format!(
+                "{} job(s) in {} ({} due/overdue/never-run)",
+                out.len(),
+                zone.label(),
+                out.iter()
+                    .filter(|a| matches!(
+                        a.state,
+                        crate::DueState::Due | crate::DueState::Overdue | crate::DueState::NeverRun
+                    ))
+                    .count()
+            ),
+            true,
+            "assessment only; nothing ran",
         );
         Ok(out)
     }
@@ -1022,6 +1145,11 @@ impl AgentApi {
                 pinned: pinned_ids.iter().any(|p| p == &s.id),
                 locked: false,
                 verified: None,
+                // list_snapshots only lists snapshots with a
+                // whole, parseable manifest; partial runs are
+                // the retention_integrity discard path, never
+                // listed here.
+                complete: true,
                 parent_id: s.manifest.parent_id.clone(),
             })
             .collect();
@@ -1397,6 +1525,61 @@ impl AgentApi {
             "no state changed",
         );
         Ok(versions)
+    }
+
+    /// Aggregate timeline report for one job (Leap-28),
+    /// matching the GUI dialog / `--timeline` lines. Optional
+    /// `file` adds that path's version history; `limit` bounds
+    /// each report section (clamped by the engine). Read-only;
+    /// audited; restores nothing.
+    pub fn timeline_report(
+        &mut self,
+        job_id: &str,
+        file: Option<&str>,
+        limit: usize,
+        now: i64,
+    ) -> Result<TimelineReportView, String> {
+        self.read_gate("timeline_report", now)?;
+        if let Some(file) = file {
+            if file.chars().count() > 4096 {
+                self.log(
+                    now,
+                    "timeline_report",
+                    format!("{job_id}: file path over agent limit refused"),
+                    false,
+                    "no state changed",
+                );
+                return Err("file path over the 4096-character agent limit".into());
+            }
+        }
+        let timeline = self.timeline(job_id)?;
+        let mut lines = timeline.report_lines(&TimelineReportOptions {
+            file: file.filter(|f| !f.trim().is_empty()).map(str::to_string),
+            at_unix: None,
+            quota_bytes: None,
+            limit: Self::bounded_limit(limit),
+        });
+        let lines_total = lines.len();
+        lines.truncate(MAX_AGENT_LIST);
+        let view = TimelineReportView {
+            job_id: job_id.to_string(),
+            snapshots: timeline.snapshots().len(),
+            lines,
+            lines_total,
+        };
+        self.log(
+            now,
+            "timeline_report",
+            format!(
+                "{job_id}: {} snapshot(s), {} report line(s), {} returned",
+                view.snapshots,
+                view.lines_total,
+                view.lines.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(view)
     }
 
     /// Deleted-file recovery candidates: paths absent from the
@@ -1933,6 +2116,34 @@ impl AgentApi {
         }
     }
 
+    /// The pending shared-store migration plan, if any, so an
+    /// approver sees exactly what `execute_shared_store` runs
+    /// (job ids, shared store, plan fingerprint).
+    /// `None` = execute will refuse.
+    pub fn pending_shared_store_summary(&self) -> Option<PendingSharedPlanView> {
+        self.pending_shared_store
+            .as_ref()
+            .map(|p| PendingSharedPlanView {
+                job_ids: p.job_ids.clone(),
+                shared_store: p.shared_store.clone(),
+                fingerprint: p.fingerprint.clone(),
+            })
+    }
+
+    /// The pending shared-store GC plan, if any, so an approver
+    /// sees exactly what `execute_shared_gc` runs (job ids,
+    /// shared store, plan fingerprint).
+    /// `None` = execute will refuse.
+    pub fn pending_shared_gc_summary(&self) -> Option<PendingSharedPlanView> {
+        self.pending_shared_gc
+            .as_ref()
+            .map(|p| PendingSharedPlanView {
+                job_ids: p.job_ids.clone(),
+                shared_store: p.shared_store.clone(),
+                fingerprint: p.fingerprint.clone(),
+            })
+    }
+
     /// Plan a cross-job shared chunk-store migration for
     /// `job_ids` into `shared_store` (Leap-20). Writes nothing
     /// and stores the plan fingerprint for a later confirmed
@@ -2309,31 +2520,6 @@ impl AgentApi {
     /// arguments, so without this the approval would be for an
     /// empty argument object — and (b) refuse an Overwrite
     /// plan presented through the non-overwrite verb.
-    /// Pending shared-store migration identity for an
-    /// approver prompt: (job ids, shared store, plan
-    /// fingerprint). `None` = execute will refuse.
-    pub fn pending_shared_store_summary(&self) -> Option<(Vec<String>, PathBuf, String)> {
-        self.pending_shared_store.as_ref().map(|p| {
-            (
-                p.job_ids.clone(),
-                p.shared_store.clone(),
-                p.fingerprint.clone(),
-            )
-        })
-    }
-
-    /// Pending shared-store GC identity, same shape as
-    /// [`Self::pending_shared_store_summary`].
-    pub fn pending_shared_gc_summary(&self) -> Option<(Vec<String>, PathBuf, String)> {
-        self.pending_shared_gc.as_ref().map(|p| {
-            (
-                p.job_ids.clone(),
-                p.shared_store.clone(),
-                p.fingerprint.clone(),
-            )
-        })
-    }
-
     pub fn pending_restore_summary(&self) -> Option<RestorePlanSummary> {
         self.pending_restore
             .as_ref()
@@ -2411,8 +2597,308 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "verify_signatures",
+                "Manifest signature verdicts (trusted/untrusted/unsigned/invalid) + parent chain; public keys only, never a seed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "rotation_plan",
+                "Signing-key rotation plan + confirmation fingerprint for a new public key; executes nothing, seed never crosses the facade",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "service_plan",
+                "OS service install plan (systemd/launchd/Windows task text + steps); writes and installs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "local_next_runs",
+                "Next local-time run per job in a stated zone (fixed offset or US/EU DST rules); jobs file stays UTC",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "local_due",
+                "Due assessment per job with schedules read as local wall-clock in a stated zone (missed count, next run; assessment only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "verification_schedule",
+                "Verification schedule + integrity history: due state, bounded recent records; runs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "set_verification_schedule",
+                "Set the per-job verification schedule (assessment only; nothing verifies itself)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "record_verification",
+                "Run a real verification of a snapshot and append the result to the integrity history",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "recovery_kit_plan",
+                "Recovery-kit printable summary for a job (fingerprint + escrow choice; no secret material, contacts nothing)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "recovery_kit_record",
+                "Record the recovery-kit plan in the job directory (fingerprint + escrow only; never secret material)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "transfer_window_assess",
+                "Bandwidth + schedule-window assessment for a job (throttle, allowed hours, metered/battery policy, ETA); the stated-zone daemon tick enforces the gate and runs are paced",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "set_transfer_window",
+                "Record the per-job bandwidth + schedule-window policy (rate/start/end/metered/battery spec); enforced by the stated-zone daemon tick gate and run pacing",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "zone_tick_plan",
+                "Stated-zone daemon tick plan: exact jobs that would run/skip/back off with schedules read as local wall-clock in the stated zone (DST honoured); runs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "zone_tick_run",
+                "Run one stated-zone daemon tick: due jobs back up under the per-job lock with failure backoff; retention never runs implicitly",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "target_health_list",
+                "Recorded backup target health for a job (reachability, capacity, last success, stale warnings); local records only, nothing contacted",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "target_health_check",
+                "Probe the job destination target (local metadata only, writes nothing to the target) and record reachability in the job directory",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_templates_list",
+                "Recorded job templates for a job (sources, destination, schedule, retention, exclusions); templates only, instantiating creates nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_template_clone",
+                "Clone a job into a recorded template under an exact new name in its job directory; no job is created and no backup runs",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "backup_set_export",
+                "Export a recorded backup set for a job as portable JSON (job definitions only, secrets excluded); exports nothing to disk and creates no job",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "backup_set_import",
+                "Import portable backup-set JSON into the job directory book under an exact conflict strategy (refuse|skip|rename); secret fields refuse the whole import, no job is created and no backup runs",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "restore_remap_plan",
+                "Alternate-location restore plan for a job (recorded path remapping rules, mapped/unmapped files, collisions); plan only, nothing restored, copied or overwritten and the alternate location is not probed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_remap_record",
+                "Record an alternate-location restore plan (exact name, snapshot, remap rules and recorded files) in the job directory; records only, nothing is restored",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_deps_order",
+                "Backup job dependency order plan for a job directory (waves, exclusive groups, critical path, blocked jobs); plan only, nothing scheduled or run and the daemon does not enforce it yet",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_deps_record",
+                "Record one job node (name:deps:group:minutes:enabled) in the job directory dependency graph; cycles and duplicates refuse, nothing is scheduled or run",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_hooks_plan",
+                "Recorded job hook run-order plan for a job directory (pre/post/on-failure, timeouts, failure policies); plan only, executes nothing (job_hooks_run executes; the daemon does not run hooks automatically yet)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_hooks_record",
+                "Record one job hook (id|phase|program|timeout|abort|continue|enabled|env-names) in the job directory; shell metacharacters and secret material refuse, nothing is executed",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_hooks_run",
+                "Execute one phase (pre|post|on-failure) of enabled recorded job hooks for real: no shell, absolute program path, env-name allowlist from the caller environment, timeout kill, abort/continue policy; reports per-hook status and bounded output",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "media_rotation_plan",
+                "Recorded media rotation next-media plan for a job directory (oldest available first, offsite-due warnings); recorded facts only, no drive is probed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "media_rotation_record",
+                "Record one media item (id|label|kind|capacity-gb|state|last-used-day|writes) in the job directory pool; duplicates refuse, nothing is mounted or ejected",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "encryption_audit_plan",
+                "Recorded encryption posture audit for a job directory (algorithm, key age, coverage, severity findings, score, remediation plan); recorded facts only, no key material stored and nothing re-encrypted",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "encryption_audit_record",
+                "Record one encryption posture entry (job|algorithm|key-bits|key-age-days|coverage-pct|last-verified-day|enabled) in the job directory; secret material and inconsistent facts refuse, nothing is re-encrypted",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "restore_tags_plan",
+                "Recorded restore points with tags and pins plus retention plan for a job directory; pinned real snapshots are never pruned by retention, nothing deleted",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_tags_record",
+                "Record one restore point (point|day|size-mb|tags|pinned|note) or pin/unpin/tag step in the job directory; pin:<snapshot-id> pins a real snapshot against retention pruning; duplicates and illegal repeats refuse, nothing is deleted",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_priority_plan",
+                "Recorded job priorities and queue states with computed run order and starvation findings for a job directory; queue model only, no scheduler touched",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_priority_record",
+                "Record one priority job (job|priority|weight|queued-day|est-minutes|state) or state transition in the job directory; illegal transitions refuse, nothing is started or reordered",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_health_plan",
+                "Recorded job health facts with computed 0-100 scores, stale/failing audit and worst-first attention plan for a job directory; recorded facts only, nothing run or repaired",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_health_record",
+                "Record one job health entry (job|last-success|last-failure|ok-30d|fail-30d|verify-age|drill-age|free-pct) or outcome step in the job directory; duplicates and predated outcomes refuse, nothing is run or repaired",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "restore_compare_plan",
+                "Recorded restore-point comparison (added/removed/changed counts, size and file deltas, tag/pin state) with diff plan for a job directory; recorded facts only, no snapshot read, restored or deleted",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_compare_record",
+                "Record one restore point (point|day|size-mb|files|added|removed|changed|tags|pinned) or compare/pin/tag step in the job directory; duplicates refuse, nothing is restored or deleted",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "notification_rules_plan",
+                "Recorded notification rules (event, severity, channel label, quiet window, throttle) with coverage audit and dispatch plan for a job directory; recorded rules only, nothing is sent",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "notification_rules_record",
+                "Record one notification rule (name|event|severity|channel-label|quiet-start|quiet-end|throttle-min|enabled) or enable/disable/throttle step in the job directory; duplicates and critical-disable refuse, nothing is sent",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; counts refresh from real manifests via catalog_search_record refresh; nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_search_all", "Search one pattern across every job's snapshot manifests: distinct (job, path, kind) matches with newest snapshot, deleted-since marking, exact totals and bounded hits; malformed or spliced manifests refuse, nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("partial_snapshots", "Interrupted-backup / bundle-import partial snapshots for a job, with checkpoint/resumable state; bounded rows, exact total; read-only, nothing discarded", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_check", "Whole-catalog consistency for a job: chain issues/warnings, partials, unparseable snapshot dirs and non-directory entries named; bounded rows, exact totals; read-only, nothing repaired or deleted", self.permissions.can_read, false, read_reason.clone()),
+            mk("envelope_inspect", "Header report for a .crabenc encrypted export (v2 envelope or v1: format, payload kind, plaintext size/digest, recovery-slot presence, authenticated metadata); no credential is accepted and nothing is decrypted", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step, or refresh to recompute all counts from the job snapshot manifests, in the job directory; duplicates refuse, nothing restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "orchestration_simulate",
+                "What-if: if one planned job fails, who succeeds, who skips, exact rerun set; runs nothing",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2497,6 +2983,13 @@ impl AgentApi {
             mk(
                 "file_history",
                 "Every version of one path across snapshots (bounded)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "timeline_report",
+                "Aggregate timeline report lines (chain/growth/churn/most-changed/deleted, optional file history), bounded; restores nothing",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2701,11 +3194,15 @@ impl AgentApi {
                 },
             ),
             mk(
-                "rotation_plan",
-                "Signing-key rotation plan for a job (snapshots, current keys, blockers, confirmation fingerprint; plan only, execution is CLI with the seed file)",
-                self.permissions.can_read,
-                false,
-                read_reason.clone(),
+                "discard_partials",
+                "Explicitly discard interrupted partial snapshots (deletes partial directories under the job lock; needs can_prune; symlinks/malformed names refuse by name, chunks stay in the store)",
+                self.permissions.can_control && self.permissions.can_prune,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_prune {
+                    "permission denied: discarding partials needs can_prune".into()
+                } else {
+                    control_reason.clone()
+                },
             ),
             mk(
                 "apply_retention",
@@ -2721,6 +3218,1233 @@ impl AgentApi {
         ]
     }
 
+    /// Verification schedule + integrity history (Leap-33):
+    /// schedule label, due assessment and bounded recent
+    /// records for one job. Read-only; runs no verification.
+    pub fn verification_schedule(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("verification_schedule", now)?;
+        let job = self.job(job_id)?.clone();
+        let history = crate::load_verify_history(&job.job_dir())
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = history.lines(now.max(0) as u64, 20);
+        self.log(
+            now,
+            "verification_schedule",
+            format!("{job_id}: {}", history.assess(now.max(0) as u64).summary()),
+            true,
+            "no state changed",
+        );
+        Ok(lines)
+    }
+
+    /// Set the verification schedule (control +
+    /// confirmation). Assessment only: nothing verifies
+    /// itself in the background.
+    pub fn set_verification_schedule(
+        &mut self,
+        job_id: &str,
+        schedule: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("set_verification_schedule", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let parsed = crate::VerifySchedule::parse(schedule)?;
+        let assessment = crate::set_verification_schedule(&job, parsed, now.max(0) as u64)?;
+        let summary = format!("{job_id}: {}; {}", parsed.label(), assessment.summary());
+        self.log(
+            now,
+            "set_verification_schedule",
+            summary.clone(),
+            true,
+            "set the schedule again to change it; records kept",
+        );
+        Ok(summary)
+    }
+
+    /// Run a real verification (latest snapshot when
+    /// `snapshot_id` is empty) and record the result in
+    /// the integrity history (control + confirmation).
+    /// Full-hash re-hashes; manifest tier is labelled.
+    pub fn record_verification(
+        &mut self,
+        job_id: &str,
+        snapshot_id: &str,
+        tier: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("record_verification", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let tier = if tier.is_empty() {
+            crate::VerifyTier::FullHash
+        } else {
+            crate::VerifyTier::parse(tier)?
+        };
+        let (record, assessment) =
+            crate::run_and_record_verification(&job, snapshot_id, tier, now.max(0) as u64)?;
+        let summary = format!(
+            "{job_id}: recorded {}; {}",
+            record.label(),
+            assessment.summary()
+        );
+        self.log(
+            now,
+            "record_verification",
+            summary.clone(),
+            record.healthy,
+            "record kept as evidence; re-verify to supersede",
+        );
+        Ok(summary)
+    }
+
+    /// Recovery-kit plan (Leap-34): printable summary
+    /// from a caller-supplied key fingerprint (hex groups
+    /// only; secret-shaped input refuses) and escrow
+    /// choice. Read-only; contacts no escrow service.
+    pub fn recovery_kit_plan(
+        &mut self,
+        job_id: &str,
+        fingerprint: &str,
+        escrow: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("recovery_kit_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let escrow = if escrow.is_empty() {
+            crate::EscrowChoice::PrintOnly
+        } else {
+            crate::EscrowChoice::parse(escrow)?
+        };
+        let plan = crate::RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            fingerprint,
+            escrow,
+            crate::list_snapshots(&job).len(),
+            now.max(0) as u64,
+        )?;
+        let lines = plan.printable_lines();
+        self.log(
+            now,
+            "recovery_kit_plan",
+            plan.summary(),
+            true,
+            "no state changed; no secret material handled",
+        );
+        Ok(lines)
+    }
+
+    /// Record the recovery-kit plan in the job directory
+    /// (control + confirmation). Stores fingerprint +
+    /// escrow only.
+    pub fn recovery_kit_record(
+        &mut self,
+        job_id: &str,
+        fingerprint: &str,
+        escrow: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("recovery_kit_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let escrow = if escrow.is_empty() {
+            crate::EscrowChoice::PrintOnly
+        } else {
+            crate::EscrowChoice::parse(escrow)?
+        };
+        let plan = crate::RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            fingerprint,
+            escrow,
+            crate::list_snapshots(&job).len(),
+            now.max(0) as u64,
+        )?;
+        crate::save_kit(&job.job_dir(), &plan)
+            .map_err(|e| format!("could not save recovery kit: {e}"))?;
+        let summary = format!("recorded {}", plan.summary());
+        self.log(
+            now,
+            "recovery_kit_record",
+            summary.clone(),
+            true,
+            "record again to replace the plan; no secret material stored",
+        );
+        Ok(summary)
+    }
+
+    /// Transfer-window assessment (Leap-35): the recorded
+    /// policy (or a caller spec) assessed at a minute of
+    /// day. Read-only; starts and throttles nothing.
+    pub fn transfer_window_assess(
+        &mut self,
+        job_id: &str,
+        spec: &str,
+        minute: u32,
+        metered_now: bool,
+        on_battery: bool,
+        bytes: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("transfer_window_assess", now)?;
+        let job = self.job(job_id)?.clone();
+        let window = if spec.is_empty() {
+            crate::load_window(&job.job_dir())?.ok_or_else(|| {
+                format!("no transfer window recorded for job {job_id}; set one first")
+            })?
+        } else {
+            crate::TransferWindow::parse_spec(job_id, spec, now.max(0) as u64)?
+        };
+        let assessment = window.assess(minute, metered_now, on_battery, bytes)?;
+        let mut lines = window.lines();
+        lines.extend(assessment.lines());
+        self.log(
+            now,
+            "transfer_window_assess",
+            assessment.summary(),
+            true,
+            "assessment only; nothing started or throttled",
+        );
+        Ok(lines)
+    }
+
+    /// Record the transfer-window policy (control +
+    /// confirmation). Assessment only until the daemon
+    /// enforces it, and the summary says so.
+    pub fn set_transfer_window(
+        &mut self,
+        job_id: &str,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("set_transfer_window", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let window = crate::TransferWindow::parse_spec(job_id, spec, now.max(0) as u64)?;
+        crate::save_window(&job.job_dir(), &window)
+            .map_err(|e| format!("could not save transfer window: {e}"))?;
+        let summary = format!("recorded {}", window.summary());
+        self.log(
+            now,
+            "set_transfer_window",
+            summary.clone(),
+            true,
+            "record again to replace; daemon enforcement is still owed",
+        );
+        Ok(summary)
+    }
+
+    /// Stated-zone daemon tick plan (Leap-36). Read-only;
+    /// runs and writes nothing.
+    pub fn zone_tick_plan(
+        &mut self,
+        zone: &str,
+        skip_missed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("zone_tick_plan", now)?;
+        let zone = crate::service::TimeZone::parse(zone).map_err(|e| e.to_string())?;
+        let policy = if skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let plan = crate::plan_zone_tick(&self.jobs, zone, now.max(0) as u64, policy);
+        let mut lines = plan.lines();
+        lines.push(plan.confirm_text());
+        self.log(
+            now,
+            "zone_tick_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing ran",
+        );
+        Ok(lines)
+    }
+
+    /// Run one stated-zone daemon tick (Leap-36; control +
+    /// confirmation). Due jobs back up through the shared
+    /// lock/backoff path; retention never runs implicitly.
+    pub fn zone_tick_run(
+        &mut self,
+        zone: &str,
+        skip_missed: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("zone_tick_run", confirmed, now)?;
+        let zone = crate::service::TimeZone::parse(zone).map_err(|e| e.to_string())?;
+        let policy = if skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let tick = crate::run_zone_tick(&self.jobs, zone, now.max(0) as u64, policy);
+        self.log(
+            now,
+            "zone_tick_run",
+            format!(
+                "zone tick in {}: {} ran, {} failed",
+                zone.label(),
+                tick.ran(),
+                tick.failed()
+            ),
+            tick.failed() == 0,
+            "due jobs backed up; retention not run",
+        );
+        Ok(tick.lines())
+    }
+
+    /// Recorded target health for one job (Leap-36).
+    /// Read-only; contacts nothing.
+    pub fn target_health_list(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("target_health_list", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_target_health(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(now.max(0) as u64, 50);
+        self.log(
+            now,
+            "target_health_list",
+            book.summary(now.max(0) as u64),
+            true,
+            "local records only; nothing contacted",
+        );
+        Ok(lines)
+    }
+
+    /// Probe + record the job destination target's
+    /// reachability (Leap-36; control + confirmation).
+    /// Local metadata probe only; the target is not written.
+    pub fn target_health_check(
+        &mut self,
+        job_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("target_health_check", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_target_health(&job.job_dir())?.unwrap_or_default();
+        if book.get(&job.id).is_none() {
+            let history = load_history(&job.job_dir());
+            book.record(crate::TargetHealth {
+                id: job.id.clone(),
+                label: job.name.clone(),
+                kind: crate::TargetKind::Local,
+                location: job.destination.display().to_string(),
+                capacity_bytes: None,
+                used_bytes: None,
+                last_success_unix: last_success_from_history(&history, &job.id),
+                last_check_unix: None,
+                reachability: crate::Reachability::Unknown,
+                stale_after_secs: crate::target_health::DEFAULT_STALE_AFTER_SECS,
+            })?;
+        }
+        let lines = book.record_check(&job.id, now.max(0) as u64)?;
+        crate::save_target_health(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save target health: {e}"))?;
+        self.log(
+            now,
+            "target_health_check",
+            lines.first().cloned().unwrap_or_default(),
+            true,
+            "local metadata probe only; target not written",
+        );
+        Ok(lines)
+    }
+
+    /// Recorded job templates for one job (Leap-37).
+    /// Read-only; creates nothing.
+    pub fn job_templates_list(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("job_templates_list", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_templates(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "job_templates_list",
+            book.summary(),
+            true,
+            "templates only; nothing created",
+        );
+        Ok(lines)
+    }
+
+    /// Clone a job into a recorded template (Leap-37;
+    /// control + confirmation). No job is created, no jobs
+    /// file is written and no backup runs.
+    pub fn job_template_clone(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_template_clone", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_job_templates(&job.job_dir())?.unwrap_or_default();
+        let template = crate::JobTemplate {
+            name: name.to_string(),
+            sources: job
+                .sources
+                .iter()
+                .map(|s| s.display().to_string())
+                .collect(),
+            destination: job.destination.display().to_string(),
+            schedule: job.schedule.label(),
+            retention: job.retention.label(),
+            exclusions: job.excludes.len() as u64,
+        };
+        let lines = book.apply_clone(template)?;
+        crate::save_job_templates(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job templates: {e}"))?;
+        self.log(
+            now,
+            "job_template_clone",
+            format!("cloned job {job_id} as template {name:?}"),
+            true,
+            "template recorded only; no job created, no backup ran",
+        );
+        Ok(lines)
+    }
+
+    /// Export a recorded backup set as portable JSON
+    /// (Leap-38). Read-only; secrets are excluded by
+    /// construction and secret-carrying labels refuse.
+    pub fn backup_set_export(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("backup_set_export", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_backup_sets(&job.job_dir())?.unwrap_or_default();
+        let set = if name.trim().is_empty() {
+            // Export the job itself as a one-job set.
+            crate::BackupSet {
+                name: format!("{} set", job.name),
+                jobs: vec![crate::SetJob {
+                    name: job.name.clone(),
+                    sources: job
+                        .sources
+                        .iter()
+                        .map(|s| s.display().to_string())
+                        .collect(),
+                    destination: job.destination.display().to_string(),
+                    schedule: job.schedule.label(),
+                    retention: job.retention.label(),
+                    exclusions: job.excludes.len() as u64,
+                }],
+            }
+        } else {
+            book.get(name)
+                .cloned()
+                .ok_or_else(|| format!("no backup set {name:?} recorded for job {job_id}"))?
+        };
+        let json = set.export_json()?;
+        self.log(
+            now,
+            "backup_set_export",
+            format!("exported backup set {:?} for job {job_id}", set.name),
+            true,
+            "portable definitions only; secrets excluded, nothing created",
+        );
+        let mut lines = vec![set.line()];
+        lines.extend(json.lines().map(|l| l.to_string()));
+        Ok(lines)
+    }
+
+    /// Import portable backup-set JSON (Leap-38; control +
+    /// confirmation). Records the set in the job directory
+    /// book only; no job is created and no backup runs.
+    pub fn backup_set_import(
+        &mut self,
+        job_id: &str,
+        json: &str,
+        strategy: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("backup_set_import", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let set = crate::BackupSet::import_json(json)?;
+        let strategy = crate::ConflictStrategy::parse(strategy)?;
+        let mut book = crate::load_backup_sets(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_import(&set, strategy)?;
+        crate::save_backup_sets(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save backup sets: {e}"))?;
+        self.log(
+            now,
+            "backup_set_import",
+            format!("imported backup set {:?} for job {job_id}", set.name),
+            true,
+            "set recorded only; no job created, no backup ran",
+        );
+        Ok(lines)
+    }
+
+    /// Alternate-location restore plan (Leap-39). Read-only;
+    /// empty `name` lists recorded plans.
+    pub fn restore_remap_plan(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("restore_remap_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_restore_remap(&job.job_dir())?.unwrap_or_default();
+        let lines = if name.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.plan_for(name)?
+        };
+        self.log(
+            now,
+            "restore_remap_plan",
+            format!("read restore remap plans for job {job_id}"),
+            true,
+            "plan only; nothing restored, copied or overwritten",
+        );
+        Ok(lines)
+    }
+
+    /// Record an alternate-location restore plan (Leap-39;
+    /// control + confirmation). Records only.
+    pub fn restore_remap_record(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        snapshot: &str,
+        rules: &str,
+        files: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("restore_remap_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let plan = crate::RestoreRemapPlan::parse_spec(name, snapshot, rules, files)?;
+        let mut book = crate::load_restore_remap(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(plan)?;
+        crate::save_restore_remap(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save restore remap plans: {e}"))?;
+        self.log(
+            now,
+            "restore_remap_record",
+            format!("recorded restore remap plan {name:?} for job {job_id}"),
+            true,
+            "plan recorded only; nothing restored",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Plan only: nothing was restored, copied or overwritten.".into(),
+        ])
+    }
+
+    /// Job dependency order plan (Leap-39). Read-only.
+    pub fn job_deps_order(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("job_deps_order", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_deps(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "job_deps_order",
+            format!("read job dependency order for job {job_id}"),
+            true,
+            "plan only; nothing scheduled or run",
+        );
+        Ok(lines)
+    }
+
+    /// Record one job node (Leap-39; control +
+    /// confirmation). Cycles/duplicates refuse.
+    pub fn job_deps_record(
+        &mut self,
+        job_id: &str,
+        node_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_deps_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let node = crate::DepJobNode::parse_spec(node_spec)?;
+        let mut book = crate::load_job_deps(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(node)?;
+        crate::save_job_deps(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job deps: {e}"))?;
+        self.log(
+            now,
+            "job_deps_record",
+            format!("recorded job node for job {job_id}: {line}"),
+            true,
+            "graph recorded only; nothing scheduled or run",
+        );
+        let mut lines = vec![format!("Recorded {line}"), book.summary()];
+        match book.order_plan() {
+            Ok(plan) => lines.extend(plan),
+            Err(e) => lines.push(format!("Order plan refused: {e}")),
+        }
+        Ok(lines)
+    }
+
+    /// Job hook run-order plan (Leap-40). Read-only;
+    /// empty phase lists the recorded book.
+    pub fn job_hooks_plan(
+        &mut self,
+        job_id: &str,
+        phase: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("job_hooks_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
+        let lines = if phase.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.run_plan(phase)?
+        };
+        self.log(
+            now,
+            "job_hooks_plan",
+            format!("read job hook plan for job {job_id}"),
+            true,
+            "plan only; nothing executed",
+        );
+        Ok(lines)
+    }
+
+    /// Record one job hook (Leap-40; control +
+    /// confirmation). Shell/secret material refuses.
+    pub fn job_hooks_record(
+        &mut self,
+        job_id: &str,
+        hook_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_hooks_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let hook = crate::Hook::parse_spec(hook_spec)?;
+        let mut book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(hook)?;
+        crate::save_hooks(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job hooks: {e}"))?;
+        self.log(
+            now,
+            "job_hooks_record",
+            format!("recorded job hook for job {job_id}: {line}"),
+            true,
+            "plan recorded only; nothing executed",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Recorded only: nothing was executed; job_hooks_run executes a phase explicitly (the daemon does not run hooks automatically yet).".into(),
+        ])
+    }
+
+    /// Execute one phase of enabled recorded job hooks
+    /// (Leap-40; control + confirmation). No shell;
+    /// absolute program path, env-name allowlist from this
+    /// process environment, timeout kill, abort/continue
+    /// policy. A phase with any failed/timed-out/refused
+    /// hook returns Err carrying the full report lines.
+    pub fn job_hooks_run(
+        &mut self,
+        job_id: &str,
+        phase: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_hooks_run", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
+        let report = book.execute_phase(phase, Some(&job.job_dir()), &|name| {
+            std::env::var(name).ok()
+        })?;
+        let lines = report.lines();
+        self.log(
+            now,
+            "job_hooks_run",
+            format!(
+                "ran {} hooks for job {job_id}: {} executed, aborted={}",
+                report.phase.key(),
+                report.outcomes.len(),
+                report.aborted
+            ),
+            report.success(),
+            if report.success() {
+                "all enabled hooks succeeded"
+            } else {
+                "a hook failed, timed out, or was refused"
+            },
+        );
+        if report.success() {
+            Ok(lines)
+        } else {
+            Err(lines.join("\n"))
+        }
+    }
+
+    /// Media rotation next-media plan (Leap-40).
+    /// Read-only; day 0 lists the recorded pool.
+    pub fn media_rotation_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("media_rotation_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_media_rotation(&job.job_dir())?.unwrap_or_default();
+        let lines = if today_day == 0 {
+            book.lines(50)
+        } else {
+            book.next_plan(today_day)
+        };
+        self.log(
+            now,
+            "media_rotation_plan",
+            format!("read media rotation plan for job {job_id}"),
+            true,
+            "plan only; no drive probed",
+        );
+        Ok(lines)
+    }
+
+    /// Record one media item (Leap-40; control +
+    /// confirmation). Duplicates refuse.
+    pub fn media_rotation_record(
+        &mut self,
+        job_id: &str,
+        media_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("media_rotation_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let item = crate::MediaItem::parse_spec(media_spec)?;
+        let mut book = crate::load_media_rotation(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(item)?;
+        crate::save_media_rotation(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save media rotation: {e}"))?;
+        self.log(
+            now,
+            "media_rotation_record",
+            format!("recorded media item for job {job_id}: {line}"),
+            true,
+            "facts recorded only; no drive probed",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Recorded facts only: nothing was mounted, written or ejected.".into(),
+        ])
+    }
+
+    /// Encryption posture audit (Leap-41). Read-only;
+    /// day 0 skips day checks and says so.
+    pub fn encryption_audit_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("encryption_audit_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_encryption_audit(&job.job_dir())?.unwrap_or_default();
+        let mut lines = book.lines_as_of(today_day, 50);
+        lines.extend(book.remediation_plan(today_day));
+        self.log(
+            now,
+            "encryption_audit_plan",
+            format!("read encryption audit for job {job_id}"),
+            true,
+            "recorded facts only; nothing re-encrypted",
+        );
+        Ok(lines)
+    }
+
+    /// Record one encryption posture entry (Leap-41;
+    /// control + confirmation). No key material accepted.
+    pub fn encryption_audit_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("encryption_audit_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let entry = crate::AuditEntry::parse_spec(entry_spec)?;
+        let mut book = crate::load_encryption_audit(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(entry)?;
+        crate::save_encryption_audit(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save encryption audit: {e}"))?;
+        self.log(
+            now,
+            "encryption_audit_record",
+            format!("recorded encryption posture for job {job_id}: {line}"),
+            true,
+            "facts recorded only; nothing re-encrypted",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Recorded facts only: no key material was accepted and nothing was re-encrypted."
+                .into(),
+        ])
+    }
+
+    /// Restore tags/pins (Leap-42). Read-only; day 0
+    /// skips day checks and says so.
+    pub fn restore_tags_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("restore_tags_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_restore_tags(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines_as_of(today_day, 50);
+        self.log(
+            now,
+            "restore_tags_plan",
+            format!("read restore tags for job {job_id}"),
+            true,
+            "pinned real snapshots are kept by retention; nothing deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Record one restore point / pin step (Leap-42;
+    /// control + confirmation).
+    pub fn restore_tags_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("restore_tags_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        // pin:<id> / unpin:<id> go through the backend pin
+        // path when the id names a real snapshot (recorded
+        // or not), so the protection retention enforces is
+        // exactly what was asked for; other specs are
+        // recorded-point steps as before.
+        if let Some(id) = entry_spec.strip_prefix("pin:") {
+            let line = crate::pin_snapshot(&job, id).map_err(|e| e.to_string())?;
+            self.log(
+                now,
+                "restore_tags_record",
+                format!("pinned snapshot {id} for job {job_id}"),
+                true,
+                "pinned against retention pruning; nothing deleted",
+            );
+            return Ok(vec![
+                line,
+                format!("Retention will never prune snapshot {id:?} while pinned."),
+            ]);
+        }
+        if let Some(id) = entry_spec.strip_prefix("unpin:") {
+            let line = crate::unpin_snapshot(&job, id).map_err(|e| e.to_string())?;
+            self.log(
+                now,
+                "restore_tags_record",
+                format!("unpinned snapshot {id} for job {job_id}"),
+                true,
+                "pin removed; nothing deleted",
+            );
+            return Ok(vec![
+                line,
+                format!("Retention may prune snapshot {id:?} again."),
+            ]);
+        }
+        let mut book = crate::load_restore_tags(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_restore_tags(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save restore tags: {e}"))?;
+        self.log(
+            now,
+            "restore_tags_record",
+            format!("recorded restore point for job {job_id}"),
+            true,
+            "recorded point; pinned real snapshots are kept by retention, nothing deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Job priority/queue (Leap-42). Read-only.
+    pub fn job_priority_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("job_priority_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_priority(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines_as_of(today_day, 50);
+        self.log(
+            now,
+            "job_priority_plan",
+            format!("read job priority for job {job_id}"),
+            true,
+            "queue model only; no scheduler touched",
+        );
+        Ok(lines)
+    }
+
+    /// Record one priority job / transition (Leap-42;
+    /// control + confirmation).
+    pub fn job_priority_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_priority_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_job_priority(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_job_priority(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job priority: {e}"))?;
+        self.log(
+            now,
+            "job_priority_record",
+            format!("recorded job priority for job {job_id}"),
+            true,
+            "queue model only; nothing started or reordered",
+        );
+        Ok(lines)
+    }
+
+    /// Job health scoring (Leap-44). Read-only.
+    pub fn job_health_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("job_health_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_health(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines_as_of(today_day, 50);
+        self.log(
+            now,
+            "job_health_plan",
+            format!("read job health for job {job_id}"),
+            true,
+            "recorded facts only; nothing run or repaired",
+        );
+        Ok(lines)
+    }
+
+    /// Record one job health entry / outcome (Leap-44;
+    /// control + confirmation).
+    pub fn job_health_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_health_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_job_health(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_job_health(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job health: {e}"))?;
+        self.log(
+            now,
+            "job_health_record",
+            format!("recorded job health for job {job_id}"),
+            true,
+            "recorded facts only; nothing run or repaired",
+        );
+        Ok(lines)
+    }
+
+    /// Restore-point comparison (Leap-45). Read-only.
+    pub fn restore_compare_plan(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("restore_compare_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_restore_compare(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "restore_compare_plan",
+            format!("read restore comparison for job {job_id}"),
+            true,
+            "recorded facts only; no snapshot read, restored or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Record one restore point / step (Leap-45; control
+    /// + confirmation).
+    pub fn restore_compare_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("restore_compare_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_restore_compare(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_restore_compare(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save restore comparison: {e}"))?;
+        self.log(
+            now,
+            "restore_compare_record",
+            format!("recorded restore comparison for job {job_id}"),
+            true,
+            "recorded facts only; no snapshot read, restored or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Notification rules (Leap-46). Read-only.
+    pub fn notification_rules_plan(
+        &mut self,
+        job_id: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("notification_rules_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_notification_rules(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "notification_rules_plan",
+            format!("read notification rules for job {job_id}"),
+            true,
+            "recorded rules only; nothing is sent",
+        );
+        Ok(lines)
+    }
+
+    /// Record one notification rule / step (Leap-46;
+    /// control + confirmation).
+    pub fn notification_rules_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("notification_rules_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_notification_rules(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_notification_rules(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save notification rules: {e}"))?;
+        self.log(
+            now,
+            "notification_rules_record",
+            format!("recorded notification rules for job {job_id}"),
+            true,
+            "recorded rules only; nothing is sent",
+        );
+        Ok(lines)
+    }
+
+    pub fn catalog_search_plan(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_search_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_catalog_search(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "catalog_search_plan",
+            format!("read catalog search for job {job_id}"),
+            true,
+            "recorded only; no catalog searched",
+        );
+        Ok(lines)
+    }
+    pub fn catalog_search_all(
+        &mut self,
+        pattern: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_search_all", now)?;
+        let report = crate::search_across_jobs(&self.jobs, pattern, limit)?;
+        let lines = report.lines();
+        self.log(
+            now,
+            "catalog_search_all",
+            format!(
+                "searched {:?} across {} job(s): {} match(es)",
+                pattern, report.jobs_searched, report.total_matches
+            ),
+            true,
+            "manifests only; nothing restored",
+        );
+        Ok(lines)
+    }
+    /// Credential-free `.crabenc` header report (Leap-49).
+    /// No password or recovery key ever passes through this
+    /// facade; sealing/opening stays a CLI act with the
+    /// credential sourced from the operator's environment
+    /// or file.
+    pub fn envelope_inspect(&mut self, path: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("envelope_inspect", now)?;
+        let lines = crate::envelope_inspect_lines(Path::new(path)).map_err(|e| e.to_string())?;
+        let name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        self.log(
+            now,
+            "envelope_inspect",
+            format!("inspected encrypted export {name}"),
+            true,
+            "header only; nothing decrypted",
+        );
+        Ok(lines)
+    }
+    /// Interrupted partial snapshots for a job (Leap-48
+    /// surfaces). Read-only; discarding is the separate
+    /// prune-gated verb below.
+    pub fn partial_snapshots(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("partial_snapshots", now)?;
+        let job = self.job(job_id)?.clone();
+        let lines = crate::partial_report_lines(&job);
+        self.log(
+            now,
+            "partial_snapshots",
+            format!("listed partial snapshots for job {job_id}"),
+            true,
+            "read-only; nothing discarded",
+        );
+        Ok(lines)
+    }
+
+    /// Whole-catalog consistency report for a job.
+    /// Read-only; repairs and deletes nothing.
+    pub fn catalog_check(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_check", now)?;
+        let job = self.job(job_id)?.clone();
+        let report = crate::catalog_consistency(&job);
+        let lines = crate::catalog_report_lines(&job);
+        self.log(
+            now,
+            "catalog_check",
+            format!("catalog check for job {job_id}: {}", report.summary()),
+            true,
+            "read-only; nothing repaired or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Explicitly discard interrupted partial snapshots.
+    /// Deletes directories: needs `can_prune` + control +
+    /// confirmation, runs under the job lock, and refuses
+    /// symlinks/malformed names by name. Ingested chunks
+    /// stay in the store for the resumed run.
+    pub fn discard_partials(
+        &mut self,
+        job_id: &str,
+        min_age_secs: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("discard_partials", confirmed, now)?;
+        if !self.permissions.can_prune {
+            self.log(
+                now,
+                "discard_partials",
+                "refused: can_prune not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: discarding partials needs can_prune".into());
+        }
+        let job = match self.job(job_id) {
+            Ok(j) => j.clone(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match crate::discard_partial_snapshots(&job, now.max(0) as u64, min_age_secs) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    format!("{job_id}: {}", report.summary()),
+                    report.refused.is_empty(),
+                    "discarded partials cannot be resumed; chunks stay in the store",
+                );
+                Ok(crate::discard_report_lines(&report))
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "some partials may already have been discarded",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn catalog_search_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("catalog_search_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_catalog_search(&job.job_dir())?.unwrap_or_default();
+        // `refresh` derives counts from the job's real snapshot
+        // manifests (read-only over manifests; the refreshed
+        // book is the only write). Any other spec records.
+        let refreshed = entry_spec == "refresh";
+        let lines = if refreshed {
+            let timeline = self.timeline(job_id)?;
+            book.refresh_from_timeline(&timeline)?
+        } else {
+            book.apply_record(entry_spec)?
+        };
+        crate::save_catalog_search(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save catalog search: {e}"))?;
+        self.log(
+            now,
+            "catalog_search_record",
+            format!("recorded catalog search for job {job_id}"),
+            true,
+            if refreshed {
+                "counts refreshed from snapshot manifests; nothing restored"
+            } else {
+                "recorded only; nothing searched or restored"
+            },
+        );
+        Ok(lines)
+    }
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
         if !self.permissions.can_control {
             self.log(
@@ -2765,9 +4489,12 @@ impl AgentApi {
                     now,
                     "run_backup",
                     format!(
-                        "{job_id}: snapshot {} ({} files)",
+                        "{job_id}: snapshot {} ({} files; {} new chunk bytes stored as {} after {} compression saving)",
                         report.snapshot_id,
-                        report.manifest.files.len()
+                        report.manifest.files.len(),
+                        report.new_chunk_bytes,
+                        report.stored_chunk_bytes,
+                        report.compression_saved_bytes
                     ),
                     true,
                     "the new snapshot can be pruned by retention; sources were not modified",
@@ -3888,5 +5615,69 @@ mod tests {
         assert!(blind.restore_point_verify_plan(&id, None, 1).is_err());
         assert!(blind.restore_point_prune_guard(&id, &[], 1).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn partial_and_catalog_verbs_are_gated() {
+        let (root, job) = setup("partial-catalog");
+        let id = job.id.clone();
+        let snapshots = job.snapshots_dir();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api.run_backup(&id, true, 1_700_000_000).unwrap();
+        std::fs::create_dir_all(snapshots.join(".partial-20231114-221320")).unwrap();
+        let lines = api.partial_snapshots(&id, 1_700_000_100).unwrap();
+        assert!(lines[0].contains("1 partial snapshot(s)"), "{lines:?}");
+        let lines = api.catalog_check(&id, 1_700_000_101).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("partial .partial-20231114-221320")),
+            "{lines:?}"
+        );
+        // Discard needs can_prune on top of control+confirm.
+        assert!(api.discard_partials(&id, 0, true, 1_700_000_102).is_err());
+        assert!(snapshots.join(".partial-20231114-221320").exists());
+        // Catalog advertises the three verbs with honest gates.
+        let actions = api.actions();
+        for name in ["partial_snapshots", "catalog_check", "discard_partials"] {
+            assert!(actions.iter().any(|a| a.name == name), "{name} missing");
+        }
+        let discard = actions
+            .iter()
+            .find(|a| a.name == "discard_partials")
+            .unwrap();
+        assert!(
+            !discard.allowed,
+            "no can_prune, discard must not be allowed"
+        );
+        // With can_prune the discard runs and is audited.
+        let (root2, job2) = setup("partial-catalog-prune");
+        let id2 = job2.id.clone();
+        let snapshots2 = job2.snapshots_dir();
+        let mut api2 = AgentApi::new(
+            vec![job2],
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                can_prune: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api2.run_backup(&id2, true, 1_700_000_000).unwrap();
+        std::fs::create_dir_all(snapshots2.join(".partial-20231114-221320")).unwrap();
+        let lines = api2.discard_partials(&id2, 0, true, 1_700_000_200).unwrap();
+        assert!(
+            lines[0].contains("1 partial snapshot(s) discarded"),
+            "{lines:?}"
+        );
+        assert!(!snapshots2.join(".partial-20231114-221320").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

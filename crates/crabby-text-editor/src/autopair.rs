@@ -235,6 +235,16 @@ pub fn plan_typing(
             if ch == '\'' && before.is_some_and(is_word_char) {
                 return plain(caret, ch);
             }
+            // Same for a double quote in prose: after a word
+            // it is a closing quote, not an opener (the module
+            // rules promised this; only `'` was guarded —
+            // proof11).
+            if ch == '"'
+                && matches!(lang, Language::Plain | Language::Markdown)
+                && before.is_some_and(is_word_char)
+            {
+                return plain(caret, ch);
+            }
             // A quote opening directly before a word character
             // is wrapping existing text from the left in a way
             // pairing would corrupt (`"word` + auto `"` after
@@ -336,7 +346,12 @@ pub fn plan_enter(text: &str, caret: usize, unit: &str) -> Option<TypingPlan> {
     let line = &text[line_start..caret];
     let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
     let indent = &line[..indent_len];
-    let unit: String = unit.chars().take(16).collect();
+    // A forged unit was inserted verbatim (proof18): only a
+    // short run of spaces/tabs is an indent unit.
+    if unit.chars().count() > 16 || !unit.chars().all(|c| c == ' ' || c == '\t') {
+        return None;
+    }
+    let unit: String = unit.to_string();
     let after = char_at(text, caret);
     if after == closing_for(before, Language::Plain) {
         // {|} -> {\n<indent+unit>|\n<indent>}
@@ -402,9 +417,16 @@ pub fn apply_plan(text: &str, plan: &TypingPlan) -> Option<(String, usize, usize
     out.push_str(&text[..start]);
     out.push_str(&plan.insert);
     out.push_str(&text[end..]);
-    let caret = clamp_boundary(&out, plan.caret);
-    let anchor = clamp_boundary(&out, plan.anchor);
-    Some((out, caret, anchor))
+    // Forged caret/anchor were silently clamped into the
+    // new text (proof18); a stale plan refuses whole.
+    if plan.caret > out.len()
+        || plan.anchor > out.len()
+        || !out.is_char_boundary(plan.caret)
+        || !out.is_char_boundary(plan.anchor)
+    {
+        return None;
+    }
+    Some((out, plan.caret, plan.anchor))
 }
 
 #[cfg(test)]
@@ -642,5 +664,31 @@ mod tests {
         assert_eq!(opening_for('x'), None);
         assert!(is_bracket_open('[') && !is_bracket_open('"'));
         assert!(is_quote('`') && !is_quote('('));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_plain_prose_double_quote_after_word_does_not_pair() {
+        let plan = plan_typing("hello", 5, None, '"', Language::Plain);
+        assert_eq!(
+            plan.kind,
+            PlanKind::Plain,
+            "closing quote in prose sprouted a partner"
+        );
+        assert_eq!(plan.insert, "\"");
+        let plan = plan_typing("hello", 5, None, '"', Language::Markdown);
+        assert_eq!(plan.kind, PlanKind::Plain);
+        // Opening quote in prose still pairs; code still pairs after a word.
+        assert_eq!(
+            plan_typing("say ", 4, None, '"', Language::Plain).kind,
+            PlanKind::PairInserted
+        );
+        assert_eq!(
+            plan_typing("x=", 2, None, '"', Language::Rust).kind,
+            PlanKind::PairInserted
+        );
     }
 }

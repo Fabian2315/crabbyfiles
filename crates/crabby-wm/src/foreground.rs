@@ -68,22 +68,27 @@ pub const MAX_IDENTITY_BYTES: usize = 96;
 pub const REFRESH_SECS: u64 = 60;
 
 /// Normalize and validate a raw app identity (`WM_CLASS`
-/// class): surrounding whitespace is trimmed, then the seam
+/// class): exact form only, no trim repair (proof170), then the seam
 /// rules apply — non-empty, at most [`MAX_IDENTITY_BYTES`]
-/// bytes, no control characters, not the reserved `none`
+/// bytes, no control or invisible/format characters (a
+/// format-spoofed `none\u{200b}` or look-alike app id is not
+/// an identity), not the reserved `none`
 /// (exact, lower-case; `None` is a distinct legal identity,
 /// as the reader treats it). Anything else is `None`, the
 /// explicit unknown, never a repaired guess.
 pub fn normalize_identity(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_IDENTITY_BYTES
-        || trimmed == "none"
-        || trimmed.chars().any(char::is_control)
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.len() > MAX_IDENTITY_BYTES
+        || raw == "none"
+        || raw.chars().any(|c| {
+            c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+        })
+        || !crate::shell::is_clean_label(raw, MAX_IDENTITY_BYTES)
     {
         return None;
     }
-    Some(trimmed.to_string())
+    Some(raw.to_string())
 }
 
 /// The foreground identity an EWMH snapshot establishes, or
@@ -97,9 +102,23 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
         return None;
     }
     let active = snap.active_window.filter(|id| *id != 0)?;
-    let window = snap.windows.iter().find(|w| w.id == active)?;
+    // Duplicate client-list entries for the active id are
+    // ambiguous evidence: first-wins would let a planted twin
+    // claim the foreground identity (proof13).
+    let mut matches = snap.windows.iter().filter(|w| w.id == active);
+    let window = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
     if window.minimized {
         return None;
+    }
+    // An active window on another desktop is not the
+    // foreground app here (proof22); sticky (None) is.
+    if let (Some(current), Some(desktop)) = (snap.current_desktop, window.desktop) {
+        if desktop != current {
+            return None;
+        }
     }
     normalize_identity(&window.app)
 }
@@ -399,8 +418,8 @@ mod tests {
     fn identity_matrix() {
         for (raw, want) in [
             ("Firefox", Some("Firefox")),
-            ("  Firefox  ", Some("Firefox")),
-            ("\tReader: Kids\n", Some("Reader: Kids")),
+            ("  Firefox  ", None), // proof170: no trim repair
+            ("\tReader: Kids\n", None),
             ("None", Some("None")),
             ("NONE", Some("NONE")),
             ("", None),
@@ -427,11 +446,8 @@ mod tests {
             Some(96)
         );
         assert_eq!(normalize_identity(&"é".repeat(49)), None);
-        // Padding does not count toward the bound.
-        assert_eq!(
-            normalize_identity(&format!("  {}  ", "P".repeat(96))).map(|s| s.len()),
-            Some(96)
-        );
+        // Padding is refused, not trimmed (proof170).
+        assert_eq!(normalize_identity(&format!("  {}  ", "P".repeat(96))), None);
     }
 
     #[test]
@@ -444,9 +460,9 @@ mod tests {
             Some(0x200),
         );
         assert_eq!(identity_from_snapshot(&good).as_deref(), Some("Browser"));
-        // Padded class normalizes.
+        // Padded class is not repaired (proof170).
         let padded = snap(vec![window(0x200, " Browser ", false)], Some(0x200));
-        assert_eq!(identity_from_snapshot(&padded).as_deref(), Some("Browser"));
+        assert_eq!(identity_from_snapshot(&padded), None);
 
         let mut unsupported = good.clone();
         unsupported.supported = false;
@@ -492,10 +508,8 @@ mod tests {
             render(None, 4242, 1_000_000).unwrap(),
             "crabby-foreground-app 1\napp\tnone\nwriter-pid\t4242\nupdated-epoch-secs\t1000000\n"
         );
-        // Padded identity renders normalized, not padded.
-        assert!(render(Some(" Firefox "), 7, 1)
-            .unwrap()
-            .contains("app\tFirefox\n"));
+        // Padded identity is refused (proof170).
+        assert!(render(Some(" Firefox "), 7, 1).is_err());
         for bad in ["", "none", "a\tb", "a\nb"] {
             assert!(render(Some(bad), 7, 1).is_err(), "{bad:?}");
         }
@@ -535,9 +549,10 @@ mod tests {
         assert!(should_publish(Some(&firefox), Some("Paint"), 1_001));
         assert!(should_publish(Some(&firefox), None, 1_001));
         assert!(should_publish(Some(&none), Some("Firefox"), 1_001));
-        // Invalid current counts as none; padding normalizes.
+        // Invalid current counts as none; padding is invalid
+        // (proof170), so it publishes as a change to none.
         assert!(should_publish(Some(&firefox), Some("none"), 1_001));
-        assert!(!should_publish(Some(&firefox), Some(" Firefox "), 1_001));
+        assert!(should_publish(Some(&firefox), Some(" Firefox "), 1_001));
         // Clock moved backwards past the stamp: republish.
         assert!(should_publish(Some(&firefox), Some("Firefox"), 999));
     }
@@ -621,5 +636,125 @@ mod tests {
         let err = publish(&linked_dir.join("foreground-app.txt"), None, 7, 1).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(!real_dir.join("foreground-app.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::ewmh::EwmhWindow;
+
+    #[test]
+    fn proof13_foreground_identity_spoof_and_duplicate_active_refused() {
+        for bad in [
+            "Fire\u{202e}fox",
+            "Fire\u{200b}fox",
+            "none\u{200b}",
+            "Fire\u{fe0f}fox",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        let win = |app: &str, minimized: bool| EwmhWindow {
+            id: 7,
+            title: "t".into(),
+            app: app.into(),
+            desktop: Some(0),
+            pid: None,
+            rect: None,
+            minimized,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: vec![],
+        };
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: Some(0),
+            desktop_count: 1,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![win("Firefox", false), win("Reader", true)],
+        };
+        assert_eq!(
+            identity_from_snapshot(&snap),
+            None,
+            "duplicate active id first-won"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    use crate::ewmh::{EwmhSnapshot, EwmhWindow};
+    #[test]
+    fn proof22_active_window_on_other_desktop_is_not_foreground() {
+        let snap = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: Some(0),
+            desktop_count: 2,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 7,
+                title: "t".into(),
+                app: "Firefox".into(),
+                desktop: Some(1),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        };
+        assert_eq!(identity_from_snapshot(&snap), None);
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_identity_format_spoof_refused() {
+        for bad in [
+            "none\u{200b}",
+            "org\u{115f}x",
+            "a\u{e0041}b",
+            "Fire\u{1d173}fox",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        assert_eq!(normalize_identity("Firefox").as_deref(), Some("Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_identity_no_trim_or_nbsp_repair() {
+        for bad in [
+            " Firefox",
+            "Firefox ",
+            "\tFirefox\n",
+            "Fire\u{a0}fox",
+            "none ",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            normalize_identity("Reader: Kids").as_deref(),
+            Some("Reader: Kids")
+        );
     }
 }

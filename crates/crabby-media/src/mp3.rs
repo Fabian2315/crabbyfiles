@@ -141,17 +141,36 @@ pub fn parse_frame_header(b: &[u8]) -> Option<FrameHeader> {
 }
 
 /// Byte offset where audio frames start (after ID3v2, if present).
+/// A header with no defined layout (unknown major, reserved
+/// flag bits, or a tag size that is not syncsafe) states no
+/// trustworthy boundary: masking the size repaired it into
+/// an offset the file does not claim, landing the scan
+/// inside the tag or past real frames. Returning 0 lets
+/// the frame scan resynchronise on chained headers instead.
+/// The footer flag exists only in v2.4.
 pub fn audio_start(data: &[u8]) -> usize {
-    if data.len() >= 10 && &data[0..3] == b"ID3" {
-        let size = ((data[6] as usize & 0x7F) << 21)
-            | ((data[7] as usize & 0x7F) << 14)
-            | ((data[8] as usize & 0x7F) << 7)
-            | (data[9] as usize & 0x7F);
-        let footer = if data[5] & 0x10 != 0 { 10 } else { 0 };
-        (10 + size + footer).min(data.len())
+    if data.len() < 10 || &data[0..3] != b"ID3" {
+        return 0;
+    }
+    let allowed_flags = match data[3] {
+        2 => 0xC0, // unsynchronisation, compression
+        3 => 0xE0, // unsynchronisation, extended, experimental
+        4 => 0xF0, // plus footer
+        _ => return 0,
+    };
+    if data[5] & !allowed_flags != 0 || data[6..10].iter().any(|b| b & 0x80 != 0) {
+        return 0;
+    }
+    let size = ((data[6] as usize) << 21)
+        | ((data[7] as usize) << 14)
+        | ((data[8] as usize) << 7)
+        | (data[9] as usize);
+    let footer = if data[3] == 4 && data[5] & 0x10 != 0 {
+        10
     } else {
         0
-    }
+    };
+    (10 + size + footer).min(data.len())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -781,5 +800,33 @@ mod tests {
         out.clear();
         assert_eq!(dec.read_frames(&mut out, 1152).unwrap(), 1152);
         assert_eq!(dec.position_frames(), 4 * 1152);
+    }
+}
+
+#[cfg(test)]
+mod proof221b_tests {
+    use super::*;
+
+    #[test]
+    fn proof221b_audio_start_no_masking() {
+        // Honest tags: v2.2/v2.3 plain, v2.4 with footer.
+        assert_eq!(audio_start(b"ID3\x02\x00\x00\x00\x00\x00\x14"), 10);
+        assert_eq!(audio_start(b"ID3\x03\x00\x00\x00\x00\x00\x14"), 10);
+        let mut v4 = b"ID3\x04\x00\x10\x00\x00\x00\x14".to_vec();
+        v4.resize(50, 0);
+        assert_eq!(audio_start(&v4), 40);
+        // A size byte with the high bit set is not syncsafe:
+        // masking it repaired a size the file does not state.
+        // No trustworthy tag boundary -> scan from 0.
+        assert_eq!(audio_start(b"ID3\x03\x00\x00\x00\x00\x00\x94"), 0);
+        assert_eq!(audio_start(b"ID3\x04\x00\x00\x80\x00\x00\x14"), 0);
+        // Reserved header flags and unknown majors have no
+        // defined layout; the v2.4 footer flag is reserved
+        // in v2.3.
+        assert_eq!(audio_start(b"ID3\x03\x00\x01\x00\x00\x00\x14"), 0);
+        assert_eq!(audio_start(b"ID3\x03\x00\x10\x00\x00\x00\x14"), 0);
+        assert_eq!(audio_start(b"ID3\x05\x00\x00\x00\x00\x00\x14"), 0);
+        // Claimed tag past the buffer still clamps to the end.
+        assert_eq!(audio_start(b"ID3\x03\x00\x00\x00\x00\x00\x14"), 10);
     }
 }

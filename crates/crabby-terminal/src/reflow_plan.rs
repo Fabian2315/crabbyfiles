@@ -27,7 +27,7 @@
 //! - Caps: row/line counts and total cells are bounded; excess
 //!   is reported in the plan, not allocated.
 
-use crate::width::{cluster_width, clusters, str_width, Ambiguous};
+use crate::width::{cluster_ranges, cluster_width, str_width, Ambiguous};
 
 /// Max old rows accepted.
 pub const MAX_ROWS: usize = 200_000;
@@ -35,6 +35,10 @@ pub const MAX_ROWS: usize = 200_000;
 pub const MAX_CELLS: usize = 8_000_000;
 /// Max anchors remapped in one plan.
 pub const MAX_ANCHORS: usize = 4096;
+/// Max planned output rows. Input caps alone allowed
+/// 200k rows x 40 cells to rewrap at 1 column into 8M
+/// planned rows (proof 12); excess is truncated+reported.
+pub const MAX_PLANNED_ROWS: usize = 1_000_000;
 /// Grid dimension ceiling.
 pub const MAX_DIM: usize = 1024;
 
@@ -106,7 +110,14 @@ pub struct ReflowPlan {
 
 impl ReflowPlan {
     pub fn screen_rows(&self) -> &[PlannedRow] {
-        &self.rows[self.screen_start.min(self.rows.len())..]
+        // Never more than new_rows rows, even when the cursor
+        // pulled screen_start above the tail window or the
+        // plan fields were forged (proof14 late audit).
+        let start = self.screen_start.min(self.rows.len());
+        let end = start
+            .saturating_add(self.new_rows.min(MAX_DIM))
+            .min(self.rows.len());
+        &self.rows[start..end]
     }
     pub fn scrollback_rows(&self) -> usize {
         self.screen_start.min(self.rows.len())
@@ -126,6 +137,9 @@ impl ReflowPlan {
 
 struct LogicalLine {
     text: String,
+    /// Byte offset where the last constituent row begins;
+    /// TrimLastRow may only trim at/after it (proof 19).
+    last_row_start: usize,
     first_old_row: usize,
     /// Cell offset where each constituent old row starts.
     row_offsets: Vec<(usize, usize)>, // (old_row, cell offset)
@@ -178,12 +192,14 @@ pub fn plan_reflow(
         cells = cells.saturating_add(taken);
         let line = current.get_or_insert_with(|| LogicalLine {
             text: String::new(),
+            last_row_start: 0,
             first_old_row: idx,
             row_offsets: Vec::new(),
             width: 0,
         });
         line.row_offsets.push((idx, line.width));
         line.width = line.width.saturating_add(str_width(&text, amb));
+        line.last_row_start = line.text.len();
         line.text.push_str(&text);
         if !row.soft_wrap {
             lines.push(current.take().expect("current set above"));
@@ -195,6 +211,7 @@ pub fn plan_reflow(
     if lines.is_empty() {
         lines.push(LogicalLine {
             text: String::new(),
+            last_row_start: 0,
             first_old_row: 0,
             row_offsets: vec![(0, 0)],
             width: 0,
@@ -204,7 +221,15 @@ pub fn plan_reflow(
     // interior padding is real content positions.
     if policy == TrailingPolicy::TrimLastRow {
         for line in &mut lines {
-            let trimmed = line.text.trim_end_matches(' ').len();
+            // Only the last constituent row's padding is
+            // trimmable; interior rows are exact, so an
+            // interior trailing space survives even when
+            // the last row is empty (proof 19).
+            let trimmed = line
+                .text
+                .trim_end_matches(' ')
+                .len()
+                .max(line.last_row_start);
             line.text.truncate(trimmed);
         }
     }
@@ -216,7 +241,20 @@ pub fn plan_reflow(
     let mut line_row_ranges: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
     for (line_idx, line) in lines.iter().enumerate() {
         let range_start = rows.len();
-        let wrapped = hard_wrap(&line.text, new_cols, amb);
+        if rows.len() >= MAX_PLANNED_ROWS {
+            truncated = true;
+            dropped_rows = dropped_rows.saturating_add(line.row_offsets.len());
+            line_row_ranges.push((range_start, range_start));
+            continue;
+        }
+        let budget = MAX_PLANNED_ROWS - rows.len();
+        let mut wrapped = hard_wrap_capped(&line.text, new_cols, amb, budget + 1);
+        let line_truncated = wrapped.len() > budget;
+        if line_truncated {
+            truncated = true;
+            dropped_rows = dropped_rows.saturating_add(1);
+            wrapped.truncate(budget);
+        }
         let mut offset = 0usize;
         let count = wrapped.len();
         // Constituent-row pointer: planned offsets increase
@@ -238,7 +276,7 @@ pub fn plan_reflow(
                 .unwrap_or(line.first_old_row);
             rows.push(PlannedRow {
                 text,
-                soft_wrap: i + 1 < count,
+                soft_wrap: i + 1 < count || line_truncated,
                 logical_line: line_idx,
                 logical_offset: offset,
                 old_row,
@@ -277,7 +315,10 @@ pub fn plan_reflow(
         // Last planned row of that line starting at or before offset.
         let idx = slice.partition_point(|r| r.logical_offset <= offset);
         if idx == 0 {
-            return Anchor { row: start, col: 0 };
+            return Anchor {
+                row: start.min(rows.len().saturating_sub(1)),
+                col: 0,
+            };
         }
         let r = &slice[idx - 1];
         Anchor {
@@ -322,29 +363,87 @@ pub fn plan_reflow(
 /// A wide cluster that would straddle moves to the next row.
 /// Always returns at least one row (possibly empty).
 pub fn hard_wrap(text: &str, cols: usize, amb: Ambiguous) -> Vec<String> {
+    hard_wrap_capped(text, cols, amb, MAX_CELLS)
+}
+
+fn hard_wrap_capped(text: &str, cols: usize, amb: Ambiguous, max_rows: usize) -> Vec<String> {
     let cols = cols.max(1);
     if text.is_empty() {
         return vec![String::new()];
     }
-    let cluster_list: Vec<&str> = clusters(text).iter().map(|&(s, e)| &text[s..e]).collect();
+    // Stream clusters (proof22): materialising every
+    // cluster first meant the row cap could not stop
+    // anything, and one mega zero-width cluster landed
+    // whole in a single row. Rows are also byte-capped;
+    // a cluster past the cap is split across rows at
+    // char boundaries so concatenation stays lossless.
+    // Chief-call: 8192-byte row cap, split not truncate.
+    const MAX_ROW_BYTES: usize = 8192;
     let mut rows = Vec::new();
+    let row_cap = max_rows.saturating_add(1);
     let mut current = String::new();
     let mut used = 0usize;
-    for cluster in cluster_list {
+    for (s, e) in cluster_ranges(text) {
+        let cluster = &text[s..e];
         let w = cluster_width(cluster, amb);
-        if w > 0 && used + w > cols {
+        if w > 0 && used + w > cols && used > 0 {
             rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
             used = 0;
         }
-        current.push_str(cluster);
+        if cluster.len() <= MAX_ROW_BYTES
+            && !current.is_empty()
+            && current.len() + cluster.len() > MAX_ROW_BYTES
+        {
+            rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
+            used = 0;
+        }
+        let mut rest = cluster;
+        while !rest.is_empty() {
+            let room = MAX_ROW_BYTES - current.len();
+            if rest.len() <= room {
+                current.push_str(rest);
+                break;
+            }
+            if room == 0 {
+                rows.push(std::mem::take(&mut current));
+                if rows.len() >= row_cap {
+                    return rows;
+                }
+                used = 0;
+                continue;
+            }
+            let mut cut = room.min(rest.len());
+            while cut > 0 && !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut == 0 {
+                rows.push(std::mem::take(&mut current));
+                if rows.len() >= row_cap {
+                    return rows;
+                }
+                used = 0;
+                continue;
+            }
+            current.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
+            used = 0;
+        }
         used = used.saturating_add(w);
         if used >= cols {
-            // Row exactly full: close it now so a following
-            // zero-width cluster starts the next row with its
-            // base — except zero-width clusters belong to the
-            // previous base, handled because clusters() already
-            // grouped them.
             rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
             used = 0;
         }
     }

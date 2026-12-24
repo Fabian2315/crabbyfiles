@@ -216,7 +216,11 @@ pub fn file_uri_for_path(path: &std::path::Path) -> String {
 /// Local path from a `file://` URI, or `None` for non-file URIs,
 /// remote hosts, and malformed input. Accepts `file:///path`,
 /// `file://localhost/path`, `file:/path`, and Windows drive forms
-/// (`file:///C:/path`, `file:///C|/path` legacy).
+/// (`file:///C:/path`, `file:///C|/path` legacy). A decoded path
+/// opening with two separators (`file:////host/share`,
+/// `file:///%5C%5Chost%5Cshare`) is a UNC form, however it was
+/// spelled, and is refused — mirroring
+/// `links::path_from_file_url`.
 pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     let uri = uri.trim();
     let rest = uri
@@ -245,6 +249,20 @@ pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     };
     let decoded = percent_decode(&path_part)?;
     if decoded.contains('\0') || decoded.len() > MAX_CLIPBOARD_PATH_LEN {
+        return None;
+    }
+    // A decoded path opening with two separators (`//host/share`,
+    // `/\host\share`, or the percent-encoded spellings) is a UNC
+    // remote-host form on Windows and implementation-defined on
+    // POSIX. It must not slip past the remote-host refusal above
+    // just because the URI authority was empty/localhost: refuse
+    // rather than guess which reader's meaning wins (parity with
+    // `links::path_from_file_url`). The deliberate Windows
+    // `file://host/share` -> `\\host\share` form above opens with
+    // backslashes, not `/`, and is unaffected; a backslash deeper
+    // in the path stays filename data.
+    let db = decoded.as_bytes();
+    if db.len() >= 2 && db[0] == b'/' && matches!(db[1], b'/' | b'\\') {
         return None;
     }
     // /C:/... or /C|/... -> C:\... (only when it really looks like
@@ -1023,6 +1041,38 @@ mod tests {
         assert_eq!(
             file_uri_for_path(&PathBuf::from("C:\\a b\\c.txt")),
             "file:///C:/a%20b/c.txt"
+        );
+    }
+
+    #[test]
+    fn seeded_file_uri_double_separator_is_not_a_local_path() {
+        // Mirror of the `links::path_from_file_url` refusal: a
+        // decoded path opening with two separators is a UNC
+        // (remote-host) form on Windows and implementation-defined
+        // on POSIX, so it must not slip past the remote-host
+        // refusal just because the URI authority was empty or
+        // `localhost`. Raw, percent-encoded, and mixed `/` + `\`
+        // spellings all name the same remote share.
+        for uri in [
+            "file:////evil.example/share/x",
+            "file://localhost//evil.example/share/x",
+            "file:///%5C%5Cevil.example%5Cshare%5Cx",
+            "file:///%5cevil.example%5cshare",
+            "file:///\\evil.example\\share\\x",
+            "file:/%5C%5Cevil.example%5Cshare",
+        ] {
+            assert_eq!(path_from_file_uri(uri), None, "accepted: {uri}");
+        }
+        // A single leading separator stays a plain local path, and
+        // an encoded backslash inside a component stays filename
+        // data on POSIX.
+        assert_eq!(
+            path_from_file_uri("file:///tmp/a%5Cb"),
+            Some(PathBuf::from("/tmp/a\\b"))
+        );
+        assert_eq!(
+            path_from_file_uri("file://localhost/tmp/a"),
+            Some(PathBuf::from("/tmp/a"))
         );
     }
 

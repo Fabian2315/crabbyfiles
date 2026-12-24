@@ -26,7 +26,10 @@
 
 use crate::exec::shell_escape_posix;
 use crate::vm::SeamlessVmSpec;
-use crate::vmimage::{inspect_image, ImageInspection, Snapshot, VmImage, VmImageRegistry};
+use crate::vmimage::{
+    inspect_image, validate_backing_chain_detailed, ImageInspection, Snapshot, VmImage,
+    VmImageRegistry,
+};
 use std::path::PathBuf;
 
 /// Escape a stored name/path/reason for rendered output:
@@ -139,7 +142,7 @@ pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
         return report;
     }
     report.size_bytes = Some(meta.len());
-    let inspection = inspect_image(&spec.disk_path);
+    let mut inspection = inspect_image(&spec.disk_path);
     // A file whose name claims a verifiable format (qcow2/VDI/
     // VMDK, or raw carrying foreign magic / a non-sector size)
     // but whose header does not parse as claimed is refused,
@@ -151,9 +154,29 @@ pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
     let unparseable_claim = inspection
         .warnings
         .iter()
-        .find(|w| w.contains("does not parse"));
+        .find(|w| w.contains("does not parse"))
+        .cloned();
     report.state = match unparseable_claim {
-        Some(reason) => VmDiskState::Refused(reason.clone()),
+        Some(reason) => VmDiskState::Refused(reason),
+        // A qcow2 header that parses is not a disk that opens:
+        // a missing/corrupt base, or a backing file with no
+        // backing-format extension (QEMU would have to probe),
+        // refuses here instead of reporting Ready. A raw
+        // backing element stays Ready, with its unverified
+        // warning attached to the inspection.
+        None if inspection.qcow2.is_some() => {
+            match validate_backing_chain_detailed(&spec.disk_path) {
+                Ok((_chain, chain_warnings)) => {
+                    for w in chain_warnings {
+                        if !inspection.warnings.contains(&w) {
+                            inspection.warnings.push(w);
+                        }
+                    }
+                    VmDiskState::Ready
+                }
+                Err(e) => VmDiskState::Refused(format!("backing chain: {e}")),
+            }
+        }
         None => VmDiskState::Ready,
     };
     report.inspection = Some(inspection);
@@ -599,7 +622,10 @@ mod tests {
 
         let status = render_vm_disk_status(&report);
         assert!(status.contains("win-apps"), "{status}");
-        assert!(status.contains(&disk.display().to_string()), "{status}");
+        assert!(
+            status.contains(&disk.display().to_string().replace('\\', "\\\\")),
+            "{status}"
+        );
         assert!(status.contains("state: ready"), "{status}");
         assert!(status.contains("size on disk: 262144 bytes"), "{status}");
         assert!(status.contains("64 GiB"), "{status}");
@@ -608,8 +634,11 @@ mod tests {
 
         let plan = render_vm_disk_plan(&spec, &report);
         assert!(plan.contains("state: ready"), "{plan}");
+        // The raw command shell-quotes and render-escapes the
+        // path, so on Windows it is not the bare display form.
+        assert!(plan.contains("image inspect"), "{plan}");
         assert!(
-            plan.contains(&format!("image inspect {}", disk.display())),
+            plan.contains(&disk.display().to_string().replace('\\', "\\\\")),
             "{plan}"
         );
         assert!(plan.contains("--image-registry"), "{plan}");
@@ -673,6 +702,99 @@ mod tests {
             );
             assert!(!render_vm_disk_status(&report).contains("state: ready"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    use std::path::Path;
+    fn overlay_bytes(backing: &str, fmt: Option<&str>) -> Vec<u8> {
+        let cluster = 65536u64;
+        let total = 4u64;
+        let mut b = vec![0u8; (total * cluster) as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        b[4..8].copy_from_slice(&3u32.to_be_bytes());
+        b[20..24].copy_from_slice(&16u32.to_be_bytes());
+        b[24..32].copy_from_slice(&(64u64 * 1024 * 1024 * 1024).to_be_bytes());
+        b[36..40].copy_from_slice(&128u32.to_be_bytes());
+        b[40..48].copy_from_slice(&(3 * cluster).to_be_bytes());
+        b[48..56].copy_from_slice(&cluster.to_be_bytes());
+        b[56..60].copy_from_slice(&1u32.to_be_bytes());
+        b[96..100].copy_from_slice(&4u32.to_be_bytes());
+        b[100..104].copy_from_slice(&104u32.to_be_bytes());
+        b[cluster as usize..cluster as usize + 8].copy_from_slice(&(2 * cluster).to_be_bytes());
+        for c in 0..total as usize {
+            let at = 2 * cluster as usize + c * 2;
+            b[at..at + 2].copy_from_slice(&1u16.to_be_bytes());
+        }
+        b[8..16].copy_from_slice(&512u64.to_be_bytes());
+        b[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+        b[512..512 + backing.len()].copy_from_slice(backing.as_bytes());
+        if let Some(fmt) = fmt {
+            b[104..108].copy_from_slice(&0xe279_2acau32.to_be_bytes());
+            b[108..112].copy_from_slice(&(fmt.len() as u32).to_be_bytes());
+            b[112..112 + fmt.len()].copy_from_slice(fmt.as_bytes());
+        }
+        b
+    }
+    fn spec_at(disk: &Path) -> SeamlessVmSpec {
+        SeamlessVmSpec::windows_default("win-apps", disk.to_path_buf())
+    }
+
+    #[test]
+    fn proof14_broken_backing_chain_not_ready() {
+        // The overlay header parses, but its base is gone: a
+        // Ready verdict would send QEMU at a disk that cannot
+        // open. Same for a missing backing format.
+        let dir = fixture_dir("proof14-disk-chain");
+        let disk = dir.join("win.qcow2");
+        std::fs::write(&disk, overlay_bytes("gone.qcow2", Some("qcow2"))).unwrap();
+        let report = probe_vm_disk(&spec_at(&disk));
+        assert!(
+            matches!(&report.state, VmDiskState::Refused(r) if r.contains("backing")),
+            "{:?}",
+            report.state
+        );
+        std::fs::write(dir.join("base.raw"), vec![0u8; 512]).unwrap();
+        std::fs::write(&disk, overlay_bytes("base.raw", None)).unwrap();
+        let report = probe_vm_disk(&spec_at(&disk));
+        assert!(
+            matches!(&report.state, VmDiskState::Refused(r) if r.contains("backing format")),
+            "{:?}",
+            report.state
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof14_raw_backing_and_unknown_ext_signal_unverified() {
+        let dir = fixture_dir("proof14-disk-raw");
+        std::fs::write(dir.join("base.raw"), vec![0u8; 512]).unwrap();
+        let disk = dir.join("win.qcow2");
+        std::fs::write(&disk, overlay_bytes("base.raw", Some("raw"))).unwrap();
+        let report = probe_vm_disk(&spec_at(&disk));
+        assert_eq!(report.state, VmDiskState::Ready);
+        let warnings = &report.inspection.as_ref().unwrap().warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("raw") && w.contains("unverified")),
+            "raw backing silent: {warnings:?}"
+        );
+        // Unknown extension, plain sectors: ready only with the
+        // unverified warning the module docs promise.
+        let plain = dir.join("disk.bin");
+        std::fs::write(&plain, vec![0u8; 512]).unwrap();
+        let report = probe_vm_disk(&spec_at(&plain));
+        assert_eq!(report.state, VmDiskState::Ready);
+        let warnings = &report.inspection.as_ref().unwrap().warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("unverified")),
+            "unknown extension silent: {warnings:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
