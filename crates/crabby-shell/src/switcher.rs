@@ -254,19 +254,12 @@ pub fn prefs_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 impl SwitcherPrefs {
     pub fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|t| SwitcherPrefs::from_text(&t))
-            .unwrap_or_default()
+        SwitcherPrefs::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
     /// Atomic-ish save (temp + rename) so a crash mid-write
     /// keeps the previous prefs.
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_write_private(path, self.to_text().as_bytes())
     }
 }
 
@@ -634,6 +627,11 @@ pub struct SwitcherTile {
     pub title: String,
     pub app: String,
     pub workspace: Option<usize>,
+    /// True only for genuinely sticky windows. `workspace:
+    /// None` with `sticky: false` is an orphan (unknown
+    /// workspace id in the snapshot), shown nowhere -- the
+    /// label must not claim it is on all workspaces.
+    pub sticky: bool,
     pub minimized: bool,
     pub urgent: bool,
     pub group_ids: Vec<u64>,
@@ -663,7 +661,8 @@ impl SwitcherTile {
         }
         match self.workspace {
             Some(ws) => s.push_str(&format!(", workspace {}", ws + 1)),
-            None => s.push_str(", on all workspaces"),
+            None if self.sticky => s.push_str(", on all workspaces"),
+            None => s.push_str(", workspace unknown"),
         }
         s
     }
@@ -765,8 +764,25 @@ impl SwitcherSession {
         reverse: bool,
         now_ms: u64,
     ) -> Option<Self> {
-        let mut windows = windows;
-        windows.truncate(MAX_WINDOWS);
+        // Hostile snapshot: duplicate window ids are one
+        // window (first report wins) in every order/grouping,
+        // and duplicate/closed MRU ids collapse. Without
+        // this, Creation/Alphabetical order and ByApp groups
+        // carried the same window twice and quick-switch
+        // could commit the focused window itself.
+        let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut windows: Vec<WindowEntry> = windows
+            .into_iter()
+            .filter(|w| seen.insert(w.id))
+            .take(MAX_WINDOWS)
+            .collect();
+        windows.shrink_to_fit();
+        let live: std::collections::BTreeSet<u64> = windows.iter().map(|w| w.id).collect();
+        let mut mru_seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mru: Vec<u64> = mru
+            .into_iter()
+            .filter(|id| live.contains(id) && mru_seen.insert(*id))
+            .collect();
         let scope_app = focused
             .and_then(|id| windows.iter().find(|w| w.id == id))
             .map(|w| w.app.clone());
@@ -800,7 +816,7 @@ impl SwitcherSession {
         } else {
             s.tiles
                 .iter()
-                .position(|t| Some(t.window_id) != s.focused)
+                .position(|t| !s.focused.is_some_and(|f| t.group_ids.contains(&f)))
                 .unwrap_or(0)
         };
         Some(s)
@@ -813,7 +829,7 @@ impl SwitcherSession {
         match self.scope {
             SwitcherScope::All => true,
             SwitcherScope::CurrentWorkspace => {
-                w.workspace.is_none() || w.workspace == Some(self.current_workspace)
+                w.sticky || w.workspace == Some(self.current_workspace)
             }
             SwitcherScope::App => self.scope_app.as_deref() == Some(w.app.as_str()),
         }
@@ -875,16 +891,30 @@ impl SwitcherSession {
                     title: w.title.clone(),
                     app: w.app.clone(),
                     workspace: w.workspace,
+                    sticky: w.sticky,
                     minimized: w.minimized,
                     urgent: w.urgent,
                     group_ids: vec![w.id],
                 })
                 .collect(),
             SwitcherGrouping::ByApp => {
+                // Group key is the trimmed app id, so padded
+                // reports of one app stay one tile. Windows
+                // with no app id are orphans: each gets its
+                // own tile instead of merging unrelated
+                // windows into one phantom app group.
                 let mut tiles: Vec<SwitcherTile> = Vec::new();
                 for w in visible {
-                    if let Some(t) = tiles.iter_mut().find(|t| t.app == w.app) {
-                        t.group_ids.push(w.id);
+                    let key = w.app.trim();
+                    let existing = if key.is_empty() {
+                        None
+                    } else {
+                        tiles.iter_mut().find(|t| t.app.trim() == key)
+                    };
+                    if let Some(t) = existing {
+                        if !t.group_ids.contains(&w.id) {
+                            t.group_ids.push(w.id);
+                        }
                         t.urgent |= w.urgent;
                     } else {
                         tiles.push(SwitcherTile {
@@ -892,6 +922,7 @@ impl SwitcherSession {
                             title: w.title.clone(),
                             app: w.app.clone(),
                             workspace: w.workspace,
+                            sticky: w.sticky,
                             minimized: w.minimized,
                             urgent: w.urgent,
                             group_ids: vec![w.id],
@@ -1542,6 +1573,7 @@ mod tests {
             title: title.into(),
             app: app.into(),
             workspace: ws,
+            sticky: ws.is_none(),
             minimized: false,
             urgent: false,
         }
@@ -2165,5 +2197,41 @@ mod tests {
         assert_eq!(s.selected_tile().unwrap().window_id, 2);
         s.mark_minimized(2);
         assert!(s.selected_tile().unwrap().minimized);
+    }
+
+    #[test]
+    fn lane5_hostile_snapshot_duplicates_orphans_grouping() {
+        // Duplicate ids, duplicate/closed MRU, orphan workspace,
+        // padded + empty app ids, in Creation order + ByApp
+        // (the orders that previously duplicated tiles).
+        let mut orphan = win(6, "Orphan", "", None);
+        orphan.sticky = false;
+        let windows = vec![
+            win(1, "Files A", " files ", Some(0)),
+            win(1, "Files A copy", "files", Some(0)),
+            win(2, "Files B", "files", Some(0)),
+            win(3, "NoApp A", "", Some(0)),
+            orphan,
+        ];
+        let prefs = SwitcherPrefs {
+            grouping: SwitcherGrouping::ByApp,
+            order: SwitcherOrder::Creation,
+            ..SwitcherPrefs::default()
+        };
+        let s = SwitcherSession::begin(windows, vec![2, 2, 999, 1], 0, Some(2), prefs, false, 0)
+            .unwrap();
+        // files group (1,2) + two separate no-app tiles.
+        assert_eq!(s.tiles().len(), 3);
+        assert_eq!(s.tiles()[0].group_ids, vec![1, 2]);
+        assert_eq!(s.tiles()[1].group_ids, vec![3]);
+        assert_eq!(s.tiles()[2].group_ids, vec![6]);
+        // Focused 2 is inside the files group, so the first
+        // selection is the next tile, not its own group.
+        assert_eq!(s.selected_tile().unwrap().window_id, 3);
+        // Orphan label is honest; sticky label unchanged.
+        assert!(s.tiles()[2].a11y_label(2, 3).contains("workspace unknown"));
+        let sticky = session(SwitcherPrefs::default());
+        let mail = sticky.tiles().iter().find(|t| t.window_id == 5).unwrap();
+        assert!(mail.a11y_label(0, 1).contains("on all workspaces"));
     }
 }

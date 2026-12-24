@@ -31,6 +31,7 @@ use std::path::Path;
 
 use crate::helper::{refuse_symlinked_dir_components, valid_disk_device, valid_disk_serial};
 use crate::manifest::InstallManifest;
+use crate::model::is_format_char;
 
 /// Exact first line of the canonical journal text.
 const HEADER: &str = "crabby-install-journal v1";
@@ -175,8 +176,8 @@ fn valid_failure_code(text: &str) -> bool {
 }
 
 /// The JSON string token `model::json_str` emits for a job
-/// title: quoted, with only `\"`, `\\`, `\n` and `\uXXXX`
-/// escapes, and no raw control characters.
+/// title: quoted, canonical escapes only (`\uXXXX` lowercase,
+/// solely for control/format chars), no raw control/format.
 fn valid_json_string_token(text: &str) -> bool {
     let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
         return false;
@@ -188,15 +189,27 @@ fn valid_json_string_token(text: &str) -> bool {
             '\\' => match chars.next() {
                 Some('"' | '\\' | 'n') => {}
                 Some('u') => {
-                    for _ in 0..4 {
-                        if !chars.next().is_some_and(|h| h.is_ascii_hexdigit()) {
-                            return false;
-                        }
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4
+                        || !hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return false;
+                    }
+                    let Some(n) = u32::from_str_radix(&hex, 16).ok() else {
+                        return false;
+                    };
+                    let Some(ch) = char::from_u32(n) else {
+                        return false;
+                    };
+                    if n == 0x0a || !((n < 0x20) || n == 0x7f || is_format_char(ch)) {
+                        return false;
                     }
                 }
                 _ => return false,
             },
-            c if c.is_control() => return false,
+            c if c.is_control() || is_format_char(c) => return false,
             _ => {}
         }
     }

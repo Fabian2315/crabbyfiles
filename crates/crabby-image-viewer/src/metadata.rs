@@ -570,11 +570,17 @@ fn jpeg_xmp(data: &[u8]) -> Option<&[u8]> {
         if marker == 0xED {
             for header in [&b"Photoshop 3.0\0"[..], b"Adobe_Photoshop2.5:"] {
                 if let Some(irb) = seg.strip_prefix(header) {
-                    // An IRB that does not parse whole may
-                    // carry an old packet past the junk:
-                    // embed drops it whole, so the APP1
-                    // packet alone is not the whole story.
-                    if photoshop_irb_resource(irb, 0x0424).is_some()
+                    // Tri-state, not is_some(): the plain
+                    // lookup returns None on duplicate 0x0424
+                    // resources and malformed IRB tails, which
+                    // read as "absent" here while embed
+                    // removes both packets. Anything but a
+                    // proven absence is a second carrier. An
+                    // IRB that does not parse whole may also
+                    // carry an old packet past the junk: embed
+                    // drops it whole, so the APP1 packet alone
+                    // is not the whole story.
+                    if photoshop_irb_presence(irb, 0x0424) != IrbPresence::Absent
                         || !photoshop_irb_well_formed(irb)
                     {
                         ambiguous = true;
@@ -1946,18 +1952,37 @@ fn photoshop_irb_well_formed(mut data: &[u8]) -> bool {
     true
 }
 
-fn photoshop_irb_resource(mut data: &[u8], want: u16) -> Option<&[u8]> {
+/// Presence of one resource id in a Photoshop IRB stream.
+/// `Ambiguous` covers duplicates and any malformed or
+/// truncated block: absence cannot be proven past bytes
+/// that do not parse, so callers deciding "is there a
+/// second carrier?" must not read it as `Absent`.
+#[derive(PartialEq, Eq)]
+enum IrbPresence<'a> {
+    Absent,
+    One(&'a [u8]),
+    Ambiguous,
+}
+
+fn photoshop_irb_resource(data: &[u8], want: u16) -> Option<&[u8]> {
+    match photoshop_irb_presence(data, want) {
+        IrbPresence::One(block) => Some(block),
+        IrbPresence::Absent | IrbPresence::Ambiguous => None,
+    }
+}
+
+fn photoshop_irb_presence(mut data: &[u8], want: u16) -> IrbPresence<'_> {
     // Iterative, never recursive: the duplicate scan used
     // to recurse once per IPTC block, so a TIFF Photoshop
     // tag packed with tiny 0x0404 resources overflowed the
     // stack (recursion depth as an allocation vector).
-    // Exactly one IPTC resource, and every block must
+    // Exactly one wanted resource, and every block must
     // parse: a malformed tail makes the whole IRB
     // ambiguous rather than leaving the first block clean.
     let mut found: Option<&[u8]> = None;
     while !data.is_empty() {
         if data.len() < 7 || &data[0..4] != b"8BIM" {
-            return None;
+            return IrbPresence::Ambiguous;
         }
         let id = u16::from_be_bytes([data[4], data[5]]);
         let name_len = data[6] as usize;
@@ -1970,23 +1995,39 @@ fn photoshop_irb_resource(mut data: &[u8], want: u16) -> Option<&[u8]> {
         };
         let size_at = 6 + name_field;
         if data.len() < size_at + 4 {
-            return None;
+            return IrbPresence::Ambiguous;
         }
-        let size = u32::from_be_bytes(data[size_at..size_at + 4].try_into().ok()?) as usize;
+        let size = match data[size_at..size_at + 4].try_into() {
+            Ok(bytes) => u32::from_be_bytes(bytes) as usize,
+            Err(_) => return IrbPresence::Ambiguous,
+        };
         let start = size_at + 4;
-        let block = data.get(start..start.checked_add(size)?)?;
+        let Some(end) = start.checked_add(size) else {
+            return IrbPresence::Ambiguous;
+        };
+        let Some(block) = data.get(start..end) else {
+            return IrbPresence::Ambiguous;
+        };
         if id == want {
             if found.is_some() {
-                return None;
+                return IrbPresence::Ambiguous;
             }
             found = Some(block);
         }
-        let advance = start.checked_add(size)?.checked_add(size & 1)?;
+        let Some(advance) = end.checked_add(size & 1) else {
+            return IrbPresence::Ambiguous;
+        };
         // The pad byte is part of the block: a final block
         // missing it is truncated, not complete.
-        data = data.get(advance..)?;
+        let Some(rest) = data.get(advance..) else {
+            return IrbPresence::Ambiguous;
+        };
+        data = rest;
     }
-    found
+    match found {
+        Some(block) => IrbPresence::One(block),
+        None => IrbPresence::Absent,
+    }
 }
 
 /// Parse an IIM dataset stream: 0x1C, record, dataset,
@@ -2493,6 +2534,7 @@ struct JpegCodingState {
     segments_seen: usize,
     coding_seen: bool,
     adobe_transform: Option<u8>,
+    sof_precision: u8,
     dri: Option<u16>,
     seen_sos: bool,
     seen_dnl: bool,
@@ -2530,6 +2572,7 @@ impl JpegCodingState {
                 if seg.len() >= 6 {
                     self.sof_height = u16::from_be_bytes([seg[1], seg[2]]);
                     self.sof_width = u16::from_be_bytes([seg[3], seg[4]]);
+                    self.sof_precision = seg[0];
                     self.sof_ids = (0..seg[5] as usize)
                         .filter_map(|c| seg.get(6 + 3 * c).copied())
                         .collect();
@@ -2733,10 +2776,13 @@ impl JpegCodingState {
                                 ));
                             }
                             if class == 0 && !self.lossless() {
+                                // 12-bit samples reach DC
+                                // category 12 (audit parity).
+                                let dc_cap = if self.sof_precision >= 12 { 12 } else { 11 };
                                 if let Some(table) = self.dht.get(&key) {
-                                    if table[17..].iter().any(|&sym| sym > 11) {
+                                    if table[17..].iter().any(|&sym| sym > dc_cap) {
                                         return Err(format!(
-                                            "{what}: JPEG DC Huffman table symbol past 11"
+                                            "{what}: JPEG DC Huffman table symbol past {dc_cap}"
                                         ));
                                     }
                                 }
@@ -3430,12 +3476,22 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     // kept arbitrary multi-chunk payload verbatim while
     // the reader rejected the assembly.
     let mut icc_chunks: Vec<(u8, u8, Vec<u8>)> = Vec::new();
+    let mut icc_stub = false;
     walk_jpeg_segments_pub(data, &mut |marker, seg| {
-        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") && seg.len() >= 14 {
-            icc_chunks.push((seg[12], seg[13], seg[14..].to_vec()));
+        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") {
+            if seg.len() >= 14 {
+                icc_chunks.push((seg[12], seg[13], seg[14..].to_vec()));
+            } else {
+                // 12-13-byte stub: no seq/total pair. The
+                // reader voids the whole set on one; if
+                // collection just skipped it, the keep arm
+                // below carried the stub through beside a
+                // valid set.
+                icc_stub = true;
+            }
         }
     });
-    let icc_set_valid = {
+    let icc_set_valid = !icc_stub && {
         let total = icc_chunks.first().map(|c| c.1).unwrap_or(0);
         total >= 1
             && icc_chunks.len() == total as usize
@@ -3704,10 +3760,20 @@ pub(crate) fn profile_exact(profile: &[u8]) -> bool {
             _ => return false,
         }
     }
-    profile
-        .iter()
-        .enumerate()
-        .all(|(i, &b)| b == 0 || ranges.iter().any(|&(start, end)| i >= start && i < end))
+    // Sort and merge the ranges (shared/overlapping tag
+    // bodies, e.g. one TRC shared by r/g/b, merge into
+    // one span), then sweep the gaps once: work is
+    // O(profile + count log count), not profile x count
+    // on a crafted many-tag profile.
+    ranges.sort_unstable();
+    let mut covered_to = 0usize;
+    for (start, end) in ranges {
+        if start > covered_to && profile[covered_to..start].iter().any(|&b| b != 0) {
+            return false;
+        }
+        covered_to = covered_to.max(end);
+    }
+    profile[covered_to..].iter().all(|&b| b == 0)
 }
 
 /// A profile a keep-ICC strip may carry: only colour-

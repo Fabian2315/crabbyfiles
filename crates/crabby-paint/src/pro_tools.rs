@@ -58,6 +58,9 @@ use crate::canvas::{blend_over, clamp_or, Canvas, MAX_CANVAS_DIM};
 /// 8192x8192 canvas is 67M pixels; refusing past this keeps
 /// error buffers / float work planes bounded.
 pub const MAX_PRO_PIXELS: u64 = 16_777_216;
+/// Pixels x palette budget for dithering (nearest-colour
+/// scans the whole palette per pixel).
+const MAX_DITHER_WORK: u64 = 536_870_912;
 /// Most points one path operation will read.
 pub const MAX_PATH_POINTS: usize = 100_000;
 /// Most points one path operation will emit.
@@ -66,6 +69,14 @@ pub const MAX_PATH_OUTPUT: usize = 200_000;
 pub const MAX_PATH_GLYPHS: usize = 10_000;
 /// Most frames one animation will hold.
 pub const MAX_ANIM_FRAMES: usize = 512;
+/// Most frame-pixels (frames x pixels per frame) one
+/// animation may retain. Capping frames (512) and frame
+/// size (16.7M px) separately still allowed 34 GiB of
+/// retained canvases via `duplicate_frame` alone; this
+/// aggregate cap (128 MiB of pixels) is the binding one
+/// for large frames, while small frames still reach the
+/// 512-frame cap.
+pub const MAX_ANIM_TOTAL_PIXELS: u64 = 33_554_432;
 /// Per-frame duration bounds in milliseconds.
 pub const MIN_FRAME_MS: u32 = 1;
 pub const MAX_FRAME_MS: u32 = 60_000;
@@ -223,52 +234,35 @@ impl Homography {
             }
         }
         m[8] = 1.0;
-        Some(Self { m })
+        let h = Self { m };
+        // Degenerate destination sets (three collinear /
+        // duplicate) solve to a singular matrix that
+        // does not map its own correspondences
+        // (proof round 15).
+        h.inverse()?;
+        for i in 0..4 {
+            let (u, v) = h.apply(src[i].0 as f64, src[i].1 as f64)?;
+            let tol = 1e-6 * (1.0 + dst[i].0.abs().max(dst[i].1.abs()) as f64);
+            if (u - dst[i].0 as f64).abs() > tol || (v - dst[i].1 as f64).abs() > tol {
+                return None;
+            }
+        }
+        Some(h)
     }
 
     /// Map a point; `None` on the horizon line (divide by ~0)
-    /// or for non-finite input.
+    /// or for non-finite input. Delegates to the leap14
+    /// matrix so both homography types share the
+    /// scale-relative horizon test (proof round 15).
     pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        let w = self.m[6] * x + self.m[7] * y + self.m[8];
-        if w.abs() < 1e-12 {
-            return None;
-        }
-        let u = (self.m[0] * x + self.m[1] * y + self.m[2]) / w;
-        let v = (self.m[3] * x + self.m[4] * y + self.m[5]) / w;
-        if u.is_finite() && v.is_finite() {
-            Some((u, v))
-        } else {
-            None
-        }
+        crate::leap14::HomographyMatrix { m: self.m }.apply(x, y)
     }
 
     /// The inverse transform, or `None` when singular.
     pub fn inverse(&self) -> Option<Self> {
-        let m = &self.m;
-        let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
-            + m[2] * (m[3] * m[7] - m[4] * m[6]);
-        if !det.is_finite() || det.abs() < 1e-18 {
-            return None;
-        }
-        let inv = [
-            (m[4] * m[8] - m[5] * m[7]) / det,
-            (m[2] * m[7] - m[1] * m[8]) / det,
-            (m[1] * m[5] - m[2] * m[4]) / det,
-            (m[5] * m[6] - m[3] * m[8]) / det,
-            (m[0] * m[8] - m[2] * m[6]) / det,
-            (m[2] * m[3] - m[0] * m[5]) / det,
-            (m[3] * m[7] - m[4] * m[6]) / det,
-            (m[1] * m[6] - m[0] * m[7]) / det,
-            (m[0] * m[4] - m[1] * m[3]) / det,
-        ];
-        if inv.iter().all(|v| v.is_finite()) {
-            Some(Self { m: inv })
-        } else {
-            None
-        }
+        crate::leap14::HomographyMatrix { m: self.m }
+            .inverse()
+            .map(|h| Self { m: h.m })
     }
 }
 
@@ -389,9 +383,18 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
 /// Total polyline length. Non-finite points are skipped
 /// (the segments either side of one are not joined).
 pub fn path_length(points: &[(f32, f32)]) -> f32 {
-    clean_path(points)
+    // Iterate the original windows: cleaning first would join
+    // the segments either side of a dropped non-finite point
+    // into a segment that was never in the path.
+    points
+        .iter()
+        .take(MAX_PATH_POINTS)
+        .collect::<Vec<_>>()
         .windows(2)
-        .map(|w| dist(w[0], w[1]))
+        .filter_map(|w| match (sane_point(*w[0]), sane_point(*w[1])) {
+            (Some(a), Some(b)) => Some(dist(a, b)),
+            _ => None,
+        })
         .sum()
 }
 
@@ -420,8 +423,23 @@ pub fn simplify_path(points: &[(f32, f32)], epsilon: f32) -> Vec<(f32, f32)> {
     keep[0] = true;
     keep[pts.len() - 1] = true;
     let mut stack = vec![(0usize, pts.len() - 1)];
+    // RDP is quadratic in the worst case (a 100k zigzag at
+    // epsilon 0 splits next to an endpoint repeatedly:
+    // ~5B distance evals). Charge evals; when the budget
+    // runs out, keep every point in the unsplit segment
+    // instead of hanging or falsely simplifying it away
+    // (proof round 8).
+    let mut evals = 0u64;
+    const MAX_SIMPLIFY_EVALS: u64 = 33_554_432;
     while let Some((lo, hi)) = stack.pop() {
         if hi <= lo + 1 {
+            continue;
+        }
+        evals = evals.saturating_add((hi - lo - 1) as u64);
+        if evals > MAX_SIMPLIFY_EVALS {
+            for k in &mut keep[lo..=hi] {
+                *k = true;
+            }
             continue;
         }
         let (mut worst, mut worst_d) = (lo, -1f32);
@@ -1040,6 +1058,12 @@ pub fn quantize_dithered(
         return 0;
     }
     let palette = &palette[..palette.len().min(1024)];
+    // Pixels x palette product budget: nearest-colour
+    // scans the whole palette per pixel (1.7e10 distance
+    // evaluations at the separate caps, proof round 7).
+    if (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK {
+        return 0;
+    }
     let (w, h) = (canvas.width as i32, canvas.height as i32);
     let strength = clamp_or(strength, 0.0, 1.0, 1.0);
     let mut changed = 0usize;
@@ -1101,7 +1125,16 @@ pub fn quantize_dithered(
             }
             canvas.pixels[i] = out;
             let nc = channels(nearest);
-            let residual = [rgb[0] - nc[1], rgb[1] - nc[2], rgb[2] - nc[3]];
+            // Scale the diffused residual by alpha: a nearly
+            // transparent pixel must not push an opaque
+            // neighbour across a palette boundary as if it
+            // were opaque (alpha 0 is skipped entirely above).
+            let k = a as f32 / 255.0;
+            let residual = [
+                (rgb[0] - nc[1]) * k,
+                (rgb[1] - nc[2]) * k,
+                (rgb[2] - nc[3]) * k,
+            ];
             for &(dx, dy, weight) in taps {
                 let nx = x + if reverse { -dx } else { dx };
                 let ny = y + dy;
@@ -1158,6 +1191,17 @@ pub fn dither_preview(
     strength: f32,
 ) -> Option<DitherPreview> {
     if palette.is_empty() || !consistent(canvas) {
+        return None;
+    }
+    // A palette past the cap would be truncated before
+    // measuring, and an over-budget quantize refuses
+    // whole — both reported a clean mean_abs_error of 0,
+    // indistinguishable from already-on-palette
+    // (proof round 11). Refuse instead of scoring work
+    // that was not done against a different palette.
+    if palette.len() > 1024
+        || (canvas.pixels.len() as u64).saturating_mul(palette.len() as u64) > MAX_DITHER_WORK
+    {
         return None;
     }
     let mut copy = canvas.clone();
@@ -1272,11 +1316,21 @@ impl Animation {
             && consistent(&frame.canvas)
     }
 
+    /// True when one more frame stays within the aggregate
+    /// retained-pixel budget.
+    fn has_room_for_frame(&self) -> bool {
+        let frame_pixels = self.width as u64 * self.height as u64;
+        (self.frames.len() as u64 + 1).saturating_mul(frame_pixels) <= MAX_ANIM_TOTAL_PIXELS
+    }
+
     /// Append a frame; false when full, mis-sized or
     /// inconsistent. Duration is clamped on the way in.
     pub fn add_frame(&mut self, canvas: Canvas, duration_ms: u32) -> bool {
         let frame = AnimFrame::new(canvas, duration_ms);
-        if self.frames.len() >= MAX_ANIM_FRAMES || !self.frame_fits(&frame) {
+        if self.frames.len() >= MAX_ANIM_FRAMES
+            || !self.frame_fits(&frame)
+            || !self.has_room_for_frame()
+        {
             return false;
         }
         self.frames.push(frame);
@@ -1288,6 +1342,7 @@ impl Animation {
         if index > self.frames.len()
             || self.frames.len() >= MAX_ANIM_FRAMES
             || !self.frame_fits(&frame)
+            || !self.has_room_for_frame()
         {
             return false;
         }
@@ -1306,7 +1361,10 @@ impl Animation {
     /// Duplicate a frame in place (inserted right after it),
     /// the standard "hold this pose" edit.
     pub fn duplicate_frame(&mut self, index: usize) -> bool {
-        if index >= self.frames.len() || self.frames.len() >= MAX_ANIM_FRAMES {
+        if index >= self.frames.len()
+            || self.frames.len() >= MAX_ANIM_FRAMES
+            || !self.has_room_for_frame()
+        {
             return false;
         }
         let copy = self.frames[index].clone();
@@ -1473,12 +1531,19 @@ pub fn frame_diff(a: &Canvas, b: &Canvas) -> Option<FrameDiff> {
     }
     let (mut changed, mut delta_sum) = (0usize, 0f64);
     let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    // Premultiplied comparison: different stored RGB under
+    // alpha 0 is not a visible change.
+    let premul = |px: u32| -> [f32; 4] {
+        let c = channels(px);
+        let k = c[0] / 255.0;
+        [c[0], c[1] * k, c[2] * k, c[3] * k]
+    };
     for (i, (pa, pb)) in a.pixels.iter().zip(b.pixels.iter()).enumerate() {
-        if pa == pb {
+        let (ca, cb) = (premul(*pa), premul(*pb));
+        if ca == cb {
             continue;
         }
         changed += 1;
-        let (ca, cb) = (channels(*pa), channels(*pb));
         delta_sum += (0..4).map(|ch| (ca[ch] - cb[ch]).abs() as f64).sum::<f64>() / 4.0;
         let (x, y) = (i as u32 % a.width, i as u32 / a.width);
         bounds = Some(match bounds {
@@ -1638,16 +1703,20 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
         return false;
     }
     let (w, h) = (canvas.width, canvas.height);
-    let blend = blend.min(w / 2).min(h / 2);
-    if blend == 0 {
+    // Per-axis blends: a 1xN canvas can still blend its rows
+    // (and Nx1 its columns). A shared min() made blend 0 and
+    // reported seamless without touching the seam.
+    let blend_x = blend.min(w / 2);
+    let blend_y = blend.min(h / 2);
+    if blend_x == 0 && blend_y == 0 {
         return true;
     }
     // Columns first, then rows on the result (corners get
     // both blends, which keeps all four edges consistent).
     let src = canvas.pixels.clone();
     for y in 0..h {
-        for i in 0..blend {
-            let t = 0.5 * (1.0 - i as f32 / blend as f32);
+        for i in 0..blend_x {
+            let t = 0.5 * (1.0 - i as f32 / blend_x as f32);
             let left = src[(y * w + i) as usize];
             let right = src[(y * w + (w - 1 - i)) as usize];
             canvas.pixels[(y * w + i) as usize] = mix_px(left, right, t);
@@ -1656,8 +1725,8 @@ pub fn make_seamless(canvas: &mut Canvas, blend: u32) -> bool {
     }
     let src = canvas.pixels.clone();
     for x in 0..w {
-        for i in 0..blend {
-            let t = 0.5 * (1.0 - i as f32 / blend as f32);
+        for i in 0..blend_y {
+            let t = 0.5 * (1.0 - i as f32 / blend_y as f32);
             let top = src[(i * w + x) as usize];
             let bottom = src[((h - 1 - i) * w + x) as usize];
             canvas.pixels[(i * w + x) as usize] = mix_px(top, bottom, t);

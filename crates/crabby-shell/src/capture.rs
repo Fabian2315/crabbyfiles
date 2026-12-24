@@ -111,8 +111,32 @@ pub fn convert_pixels(
     masks: (u32, u32, u32),
     little_endian: bool,
 ) -> Vec<u32> {
-    let mut out = Vec::with_capacity(width as usize * height as usize);
+    // Hostile geometry (broken/hostile X server, direct
+    // caller): absurd dimensions, an unsupported depth, a
+    // stride that cannot hold one row, or a buffer too short
+    // for the claimed image are corrupt — return empty
+    // rather than panicking on shift/offset arithmetic,
+    // reserving width*height up front, or fabricating black
+    // pixels for missing data. 16384x16384 is far beyond any
+    // real framebuffer this converts.
+    const MAX_PIXELS: u64 = 16384 * 16384;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_PIXELS || !matches!(bits_per_pixel, 8 | 16 | 24 | 32) {
+        return Vec::new();
+    }
     let bytes_pp = (bits_per_pixel / 8).max(1) as usize;
+    let row_bytes = (width as usize).checked_mul(bytes_pp);
+    let needed = match (row_bytes, height) {
+        (Some(row), h) if h > 0 && bytes_per_line >= row => (h as usize - 1)
+            .checked_mul(bytes_per_line)
+            .and_then(|n| n.checked_add(row)),
+        (Some(_), 0) => Some(0),
+        _ => None,
+    };
+    if needed.map_or(true, |n| data.len() < n) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(pixels as usize);
     for y in 0..height as usize {
         for x in 0..width as usize {
             let off = y * bytes_per_line + x * bytes_pp;
@@ -150,13 +174,18 @@ pub fn crop_pixels(
     w: u32,
     h: u32,
 ) -> (Vec<u32>, u32, u32) {
+    // A slice shorter than width*height is corrupt input,
+    // not a smaller image: slicing rows out of it panicked.
+    if (pixels.len() as u64) < u64::from(width) * u64::from(height) {
+        return (Vec::new(), 0, 0);
+    }
     let x = x.min(width);
     let y = y.min(height);
     let w = w.min(width - x);
     let h = h.min(height - y);
     let mut out = Vec::with_capacity(w as usize * h as usize);
     for row in y..y + h {
-        let start = (row * width + x) as usize;
+        let start = (u64::from(row) * u64::from(width) + u64::from(x)) as usize;
         out.extend_from_slice(&pixels[start..start + w as usize]);
     }
     (out, w, h)
@@ -166,7 +195,10 @@ pub fn crop_pixels(
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    if !rest.starts_with('/') {
+    // Only the empty/localhost authority, no query/fragment:
+    // those are not part of a filesystem path and must not be
+    // silently folded into a filename.
+    if !rest.starts_with('/') || rest.contains(['?', '#']) {
         return None;
     }
     let mut bytes = Vec::with_capacity(rest.len());
@@ -180,6 +212,17 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         } else {
             bytes.push(b);
         }
+    }
+    if bytes.contains(&0) {
+        return None;
+    }
+    // Percent-encoded traversal (%2e%2e, %2f..) must not
+    // decode into a path that escapes where it points.
+    if bytes
+        .split(|b| *b == b'/')
+        .any(|seg| seg == b".." || seg == b".")
+    {
+        return None;
     }
     #[cfg(unix)]
     {
@@ -196,7 +239,31 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 /// `/org/freedesktop/portal/request/<sender>/<token>` where the
 /// sender has `:` stripped and `.` replaced by `_`.
 pub fn portal_handle_path(unique_name: &str, token: &str) -> String {
-    let sender = unique_name.trim_start_matches(':').replace('.', "_");
+    // Both segments are interpolated into an object path and
+    // an AddMatch rule string: keep only the D-Bus element
+    // alphabet so a hostile sender/token cannot inject extra
+    // path segments or match-rule fragments.
+    let clean = |s: &str| -> String {
+        s.chars()
+            .take(128)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let sender = clean(unique_name.trim_start_matches(':'));
+    let token = clean(token);
+    // Empty elements are not valid object-path segments.
+    let sender = if sender.is_empty() {
+        "_".into()
+    } else {
+        sender
+    };
+    let token = if token.is_empty() { "_".into() } else { token };
     format!("/org/freedesktop/portal/request/{sender}/{token}")
 }
 
@@ -234,22 +301,37 @@ pub fn parse_portal_response(values: &[platform::dbus::Value]) -> Result<String,
     if response != 0 {
         return Err(format!("portal screenshot failed (response {response})"));
     }
-    match values.get(1) {
-        Some(Value::Array { items, .. }) => items.iter().find_map(|item| match item {
-            Value::DictEntry(k, v) if matches!(&**k, Value::String(s) if s == "uri") => {
-                match &**v {
-                    Value::Variant { value, .. } => match &**value {
-                        Value::String(s) => Some(s.clone()),
-                        _ => None,
-                    },
-                    _ => None,
+    // Exact (u, a{sv}) shape; a duplicate "uri" key is
+    // ambiguous (which file did the portal mean?) and extra
+    // trailing values are not this signal.
+    if values.len() != 2 {
+        return Err("portal Response body is not (response, results); no uri".into());
+    }
+    let items = match values.get(1) {
+        Some(Value::Array { items, .. }) => items,
+        _ => return Err("portal Response carried no uri".to_string()),
+    };
+    let mut uri: Option<String> = None;
+    let mut seen_uri_key = false;
+    for item in items {
+        if let Value::DictEntry(k, v) = item {
+            if matches!(&**k, Value::String(s) if s == "uri") {
+                // Duplicate is about the key, not a successfully
+                // parsed value: malformed-first + valid-second
+                // is still two uri keys.
+                if seen_uri_key {
+                    return Err("portal Response carried duplicate uri".into());
+                }
+                seen_uri_key = true;
+                if let Value::Variant { value, .. } = &**v {
+                    if let Value::String(s) = &**value {
+                        uri = Some(s.clone());
+                    }
                 }
             }
-            _ => None,
-        }),
-        _ => None,
+        }
     }
-    .ok_or_else(|| "portal Response carried no uri".to_string())
+    uri.ok_or_else(|| "portal Response carried no uri".to_string())
 }
 
 /// Gate the file a portal hands back before copying it into the
@@ -271,8 +353,17 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
             src.display()
         ));
     }
-    let meta = std::fs::metadata(src)
+    // symlink_metadata, not metadata: a portal-returned
+    // shot.png -> ~/.ssh/id_rsa must refuse, not copy the
+    // target into Pictures under an image extension.
+    let meta = std::fs::symlink_metadata(src)
         .map_err(|e| format!("portal file {} unreadable: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "portal path {} is a symlink; refusing to copy its target",
+            src.display()
+        ));
+    }
     if !meta.is_file() {
         return Err(format!(
             "portal path {} is not a regular file",
@@ -285,6 +376,49 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
             "portal file {} has implausible size {} bytes",
             src.display(),
             meta.len()
+        ));
+    }
+    // Extension is not proof of content: the magic bytes must
+    // match the claimed format, so a secret renamed .png (or
+    // JPEG bytes mislabelled .png) is refused, not copied
+    // into Pictures. Open no-follow where available so a
+    // swap after the stat cannot redirect the check.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        opts.custom_flags(FLAGS);
+    }
+    let mut head = [0u8; 12];
+    let read = opts
+        .open(src)
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut n = 0;
+            while n < head.len() {
+                match f.read(&mut head[n..])? {
+                    0 => break,
+                    m => n += m,
+                }
+            }
+            Ok(n)
+        })
+        .map_err(|e| format!("portal file {} unreadable: {e}", src.display()))?;
+    let magic_ok = match ext.as_str() {
+        "png" => read >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n",
+        "jpg" | "jpeg" => read >= 3 && head[..3] == [0xff, 0xd8, 0xff],
+        "webp" => read >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP",
+        _ => false,
+    };
+    if !magic_ok {
+        return Err(format!(
+            "portal file {} content does not match .{ext}; refusing to copy",
+            src.display()
         ));
     }
     Ok(ext)
@@ -400,13 +534,21 @@ pub fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
     let mut buf = [0u8; 24];
     use std::io::Read;
     std::fs::File::open(path).ok()?.read_exact(&mut buf).ok()?;
-    if &buf[..8] != b"\x89PNG\r\n\x1a\n" || &buf[12..16] != b"IHDR" {
+    // IHDR chunk length is exactly 13 and dimensions are
+    // non-zero (and within PNG's 2^31-1 bound); anything else
+    // is not a PNG header, not a 0-sized screenshot.
+    if &buf[..8] != b"\x89PNG\r\n\x1a\n"
+        || &buf[12..16] != b"IHDR"
+        || u32::from_be_bytes(buf[8..12].try_into().ok()?) != 13
+    {
         return None;
     }
-    Some((
-        u32::from_be_bytes(buf[16..20].try_into().ok()?),
-        u32::from_be_bytes(buf[20..24].try_into().ok()?),
-    ))
+    let w = u32::from_be_bytes(buf[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(buf[20..24].try_into().ok()?);
+    if w == 0 || h == 0 || w > 0x7fff_ffff || h > 0x7fff_ffff {
+        return None;
+    }
+    Some((w, h))
 }
 
 // ----- X11 backend (direct libX11 FFI, like platform::x11) -----
@@ -703,7 +845,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("shot.PNG");
-        std::fs::write(&png, b"not really a png but a regular file").unwrap();
+        std::fs::write(&png, crate::encode_png(1, 1, &[0xff00_0000])).unwrap();
         assert_eq!(validate_portal_image(&png).unwrap(), "png");
         let key = dir.join("id_rsa");
         std::fs::write(&key, b"secret").unwrap();
@@ -824,5 +966,191 @@ mod integration_tests {
         portal.join().unwrap();
         let _ = bus.kill();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn convert_pixels_hostile_dimensions_never_panic_or_overallocate() {
+        // Absurd dimensions with a tiny buffer: no panic, no
+        // multi-gigabyte reservation, empty result.
+        let out = convert_pixels(
+            &[0u8; 16],
+            u32::MAX,
+            u32::MAX,
+            4,
+            32,
+            (0xff0000, 0xff00, 0xff),
+            true,
+        );
+        assert!(out.is_empty());
+        // 64bpp big-endian shifted >= 32 and panicked; an
+        // unsupported depth is refused, not converted.
+        let out = convert_pixels(&[0xffu8; 64], 2, 2, 16, 64, (0xff0000, 0xff00, 0xff), false);
+        assert!(out.is_empty());
+        // Stride too small for the width is corrupt, not black pixels.
+        let out = convert_pixels(&[0u8; 64], 100, 2, 4, 32, (0xff0000, 0xff00, 0xff), true);
+        assert!(out.is_empty());
+    }
+    #[test]
+    fn crop_pixels_short_slice_never_panics() {
+        let (out, w, h) = crop_pixels(&[1, 2, 3], 100, 100, 0, 0, 50, 50);
+        assert!(out.is_empty() && w == 0 && h == 0);
+        let (out, w, h) = crop_pixels(&[1, 2, 3, 4], 2, 2, 1, 1, 1, 1);
+        assert_eq!((out, w, h), (vec![4], 1, 1));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof6_tests {
+    use super::*;
+
+    #[test]
+    fn proof6_portal_symlink_to_secret_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof6-portal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("id_rsa");
+        std::fs::write(&secret, b"secret").unwrap();
+        let shot = dir.join("shot.png");
+        std::os::unix::fs::symlink(&secret, &shot).unwrap();
+        assert!(
+            validate_portal_image(&shot).is_err(),
+            "symlink copied as screenshot"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_portal_image_content_must_match_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof9-capture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A secret renamed .png is not a screenshot.
+        let fake = dir.join("shot.png");
+        std::fs::write(&fake, b"-----BEGIN OPENSSH PRIVATE KEY-----").unwrap();
+        assert!(validate_portal_image(&fake).is_err());
+        // JPEG bytes under a .png name are mislabelled.
+        let mis = dir.join("shot2.png");
+        std::fs::write(&mis, [0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert!(validate_portal_image(&mis).is_err());
+        let real = dir.join("shot3.png");
+        std::fs::write(&real, crate::encode_png(2, 2, &[0xff00_0000; 4])).unwrap();
+        assert_eq!(validate_portal_image(&real).unwrap(), "png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof9_handle_path_and_file_uri_refuse_injection() {
+        // Sender/token must not inject path segments or
+        // AddMatch rule fragments.
+        let h = portal_handle_path(":1.42',member='Pwned", "tok/../evil");
+        assert!(!h.contains('\''), "{h}");
+        assert!(!h.contains(".."), "{h}");
+        assert_eq!(
+            h.matches('/').count(),
+            6,
+            "extra path segments injected: {h}"
+        );
+        assert!(file_uri_to_path("file:///tmp/a%00.png").is_none());
+        assert!(file_uri_to_path("file:///tmp/a.png?query").is_none());
+        assert!(file_uri_to_path("file:///tmp/a.png#frag").is_none());
+        assert!(file_uri_to_path("file://evilhost/tmp/a.png").is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof9_portal_response_duplicate_uri_is_ambiguous() {
+        use platform::dbus::Value as V;
+        let dup = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![
+                    (
+                        V::String("uri".into()),
+                        V::variant(V::String("file:///tmp/good.png".into())).unwrap(),
+                    ),
+                    (
+                        V::String("uri".into()),
+                        V::variant(V::String("file:///tmp/evil.png".into())).unwrap(),
+                    ),
+                ],
+            ),
+        ];
+        assert!(parse_portal_response(&dup).is_err());
+        // Extra trailing body values are not the (u, a{sv}) shape.
+        let mut extra = dup[..1].to_vec();
+        extra.push(V::dict(
+            "s",
+            "v",
+            vec![(
+                V::String("uri".into()),
+                V::variant(V::String("file:///tmp/a.png".into())).unwrap(),
+            )],
+        ));
+        extra.push(V::String("trailing".into()));
+        assert!(parse_portal_response(&extra).is_err());
+        // Duplicate detection must not depend on the first
+        // uri being a valid string: malformed-first plus
+        // valid-second is still two uri keys.
+        let malformed_first = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![
+                    (V::String("uri".into()), V::variant(V::UInt32(7)).unwrap()),
+                    (
+                        V::String("uri".into()),
+                        V::variant(V::String("file:///tmp/evil.png".into())).unwrap(),
+                    ),
+                ],
+            ),
+        ];
+        assert!(parse_portal_response(&malformed_first).is_err());
+    }
+    #[test]
+    fn proof9_png_dimensions_refuses_zero_and_bad_ihdr() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof9-pngdim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = crate::encode_png(2, 2, &[0xff00_0000; 4]);
+        bytes[16..20].copy_from_slice(&0u32.to_be_bytes());
+        let p = dir.join("zero.png");
+        std::fs::write(&p, &bytes).unwrap();
+        assert_eq!(png_dimensions(&p), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof9_file_uri_encoded_traversal_and_empty_handle() {
+        assert!(file_uri_to_path("file:///tmp/%2e%2e/etc/passwd.png").is_none());
+        assert!(file_uri_to_path("file:///tmp/%2f..%2fetc.png").is_none());
+        assert!(file_uri_to_path("file:///tmp/ok.png").is_some());
+        let h = portal_handle_path("", "");
+        assert!(!h.ends_with("//") && !h.contains("//"), "{h}");
     }
 }

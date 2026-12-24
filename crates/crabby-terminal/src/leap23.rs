@@ -1247,18 +1247,24 @@ pub mod ls_colors {
                 if let Some(ind) = Indicator::from_key(key) {
                     let ok = if ind == Indicator::Symlink {
                         value == "target" || valid_sgr(value)
-                    } else if matches!(
-                        ind,
-                        Indicator::LeftCode | Indicator::RightCode | Indicator::EndCode
-                    ) {
+                    } else if ind == Indicator::LeftCode {
                         // lc/rc/ec wrap the SGR; GNU allows raw
-                        // escape text there. We accept only the
-                        // conventional forms: an optional ESC and
-                        // bracket/letter bytes, no other controls.
-                        value.len() <= 16
-                            && value
-                                .bytes()
-                                .all(|b| b == 0x1b || (0x20..=0x7e).contains(&b))
+                        // escape text there, which is an
+                        // injection channel (`lc=ESC]52;c;?ESC\\`
+                        // emits a clipboard query around every
+                        // filename). Only the conventional forms
+                        // survive: lc is ESC or ESC[, rc one
+                        // final byte, ec a whole SGR sequence
+                        // (proof round 6).
+                        matches!(value, "\u{1b}" | "\u{1b}[")
+                    } else if ind == Indicator::RightCode {
+                        value.len() == 1 && value.bytes().all(|b| (0x40..=0x7e).contains(&b))
+                    } else if ind == Indicator::EndCode {
+                        value.is_empty()
+                            || value
+                                .strip_prefix("\u{1b}[")
+                                .and_then(|rest| rest.strip_suffix('m'))
+                                .is_some_and(valid_sgr)
                     } else {
                         valid_sgr(value)
                     };
@@ -2368,7 +2374,7 @@ pub mod shell_expand {
         ] {
             if let Some(pat) = rest.strip_prefix(prefix) {
                 let pat = expand_rec(pat, env, specials, depth + 1)?;
-                return Ok(trim_pattern(&value, &pat, longest, from_start));
+                return trim_pattern(&value, &pat, longest, from_start);
             }
         }
 
@@ -2424,7 +2430,67 @@ pub mod shell_expand {
         Err(ExpandError::BadSubstitution)
     }
 
-    fn trim_pattern(value: &str, pat: &str, longest: bool, from_start: bool) -> String {
+    /// True when `pat` has no unescaped glob metacharacters, so
+    /// it can be matched literally in linear time.
+    fn glob_is_literal(pat: &str) -> bool {
+        let mut escaped = false;
+        for c in pat.chars() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if matches!(c, '*' | '?' | '[') {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn unescape_glob(pat: &str) -> String {
+        let mut out = String::with_capacity(pat.len());
+        let mut escaped = false;
+        for c in pat.chars() {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else {
+                out.push(c);
+            }
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out
+    }
+
+    /// Longest value a glob (non-literal) trim/substitute will
+    /// scan. The naive piece-by-piece glob_match is O(n^2) or
+    /// worse in copied substrings; past this the expansion is
+    /// refused rather than burning unbounded work (the module
+    /// promises capped work). Literal patterns stay linear and
+    /// are not subject to this cap.
+    const MAX_GLOB_PATTERN_VALUE: usize = 2048;
+
+    fn trim_pattern(
+        value: &str,
+        pat: &str,
+        longest: bool,
+        from_start: bool,
+    ) -> Result<String, ExpandError> {
+        if glob_is_literal(pat) {
+            let lit = unescape_glob(pat);
+            let out = if from_start {
+                value.strip_prefix(&lit).unwrap_or(value)
+            } else {
+                value.strip_suffix(&lit).unwrap_or(value)
+            };
+            return Ok(out.to_string());
+        }
+        if value.chars().count() > MAX_GLOB_PATTERN_VALUE {
+            return Err(ExpandError::OutputTooLarge);
+        }
         let chars: Vec<char> = value.chars().collect();
         let opts = GlobOptions {
             escape: true,
@@ -2444,11 +2510,11 @@ pub mod shell_expand {
                 }
             }
         }
-        match best {
+        Ok(match best {
             None => value.to_string(),
             Some(cut) if from_start => chars[cut..].iter().collect(),
             Some(cut) => chars[..chars.len() - cut].iter().collect(),
-        }
+        })
     }
 
     fn substring(
@@ -2467,7 +2533,7 @@ pub mod shell_expand {
         let chars: Vec<char> = value.chars().collect();
         let len = chars.len() as i64;
         let start = if offset < 0 {
-            (len + offset).max(0)
+            len.saturating_add(offset).max(0)
         } else {
             offset.min(len)
         };
@@ -2476,9 +2542,9 @@ pub mod shell_expand {
             Some(l) => {
                 let l = eval_arithmetic(l.trim(), env, depth + 1)?;
                 if l < 0 {
-                    (len + l).max(start)
+                    len.saturating_add(l).max(start)
                 } else {
-                    (start + l).min(len)
+                    start.saturating_add(l).min(len)
                 }
             }
         };
@@ -2519,6 +2585,34 @@ pub mod shell_expand {
         let rep = expand_rec(rep_raw, env, specials, depth + 1)?;
         if pat.is_empty() {
             return Err(ExpandError::BadSubstitution);
+        }
+        if glob_is_literal(&pat) {
+            let lit = unescape_glob(&pat);
+            if lit.is_empty() {
+                return Err(ExpandError::BadSubstitution);
+            }
+            let out = if anchor_start {
+                match value.strip_prefix(&lit) {
+                    Some(rest) => format!("{rep}{rest}"),
+                    None => value.to_string(),
+                }
+            } else if anchor_end {
+                match value.strip_suffix(&lit) {
+                    Some(rest) => format!("{rest}{rep}"),
+                    None => value.to_string(),
+                }
+            } else if global {
+                value.replace(&lit, &rep)
+            } else {
+                value.replacen(&lit, &rep, 1)
+            };
+            if out.len() > MAX_OUTPUT {
+                return Err(ExpandError::OutputTooLarge);
+            }
+            return Ok(out);
+        }
+        if value.chars().count() > MAX_GLOB_PATTERN_VALUE {
+            return Err(ExpandError::OutputTooLarge);
         }
         let opts = GlobOptions {
             escape: true,
