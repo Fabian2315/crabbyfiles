@@ -539,7 +539,12 @@ mod tests {
             body.extend(subs);
             webp_chunk(b"ANMF", &body)
         };
-        let img = webp_chunk(b"VP8 ", &[0, 0, 0, 0x9D, 0x01, 0x2A, 2, 0, 2, 0]);
+        let img = webp_chunk(
+            b"VP8 ",
+            &[
+                0x90, 0, 0, 0x9D, 0x01, 0x2A, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
         let good = webp_wrap(
             [
                 webp_chunk(b"VP8X", &vp8x),

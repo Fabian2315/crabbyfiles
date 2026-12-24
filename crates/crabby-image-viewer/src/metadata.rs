@@ -878,7 +878,7 @@ fn namespace_ok(xml: &str, prefix: &str, uri: &str) -> bool {
 /// "Created" is a false claim, and embedding it writes the
 /// lie into the copy. Validate the calendar, not just the
 /// shape.
-fn valid_xmp_date(text: &str) -> bool {
+pub(crate) fn valid_xmp_date(text: &str) -> bool {
     let b = text.as_bytes();
     let digits = |range: std::ops::Range<usize>| -> Option<u32> {
         let part = text.get(range)?;
@@ -950,6 +950,16 @@ fn valid_xmp_date(text: &str) -> bool {
 /// The one value a field claims, or `None` when duplicate
 /// occurrences disagree: entry order must not decide which
 /// rating/title the viewer reports.
+/// Every stated value of an xmp:* property (attribute and
+/// element forms), for the audit's rating/date checks.
+pub(crate) fn xmp_property_values(xml: &str, tag: &str) -> Vec<String> {
+    let xml = normalize_xml(xml);
+    attr_values(&xml, tag)
+        .into_iter()
+        .chain(element_texts(&xml, tag))
+        .collect()
+}
+
 fn unique_value(values: Vec<String>) -> Option<String> {
     let mut iter = values.into_iter();
     let first = iter.next()?;
@@ -1886,11 +1896,12 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
             }
             continue;
         }
-        // Singleton datasets (everything but keywords):
-        // a duplicate makes the field ambiguous, exactly
-        // as duplicate EXIF/XMP/ICC blocks already are.
-        // First-wins let entry order choose the headline.
-        if dataset != 25 && !seen_singletons.insert(dataset) {
+        // Singleton datasets (everything but the repeatable
+        // 20/25/80/85/118): a duplicate makes the field
+        // ambiguous, exactly as duplicate EXIF/XMP/ICC
+        // blocks already are. First-wins let entry order
+        // choose the headline.
+        if !matches!(dataset, 20 | 25 | 80 | 85 | 118) && !seen_singletons.insert(dataset) {
             ambiguous.insert(dataset);
             match dataset {
                 5 => out.headline = None,
@@ -1932,6 +1943,31 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
             Some(end) => &value[..end],
             None => value,
         };
+        // Per-dataset spec maxima: an oversized field is
+        // void, not truncated into a partial-as-complete
+        // value (audit errors on the same shapes).
+        let max_len = match dataset {
+            5 => Some(64),
+            80 | 90 | 110 => Some(32),
+            101 => Some(64),
+            116 => Some(128),
+            120 => Some(2000),
+            _ => None,
+        };
+        if max_len.is_some_and(|max| value.len() > max) {
+            ambiguous.insert(dataset);
+            match dataset {
+                5 => out.headline = None,
+                80 => out.byline = None,
+                90 => out.city = None,
+                101 => out.country = None,
+                110 => out.credit = None,
+                116 => out.copyright = None,
+                120 => out.caption = None,
+                _ => {}
+            }
+            continue;
+        }
         let text = String::from_utf8_lossy(value)
             .trim()
             .chars()
@@ -1964,7 +2000,16 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
                 out.date_created = format_iim_date(&text);
             }
             80 => {
-                out.byline.get_or_insert(text);
+                // Byline repeats legitimately: report all.
+                match &mut out.byline {
+                    Some(existing) => {
+                        if !existing.split("; ").any(|b| b == text) {
+                            existing.push_str("; ");
+                            existing.push_str(&text);
+                        }
+                    }
+                    None => out.byline = Some(text),
+                }
             }
             90 => {
                 out.city.get_or_insert(text);
@@ -2249,6 +2294,10 @@ struct JpegCodingState {
     last_scan_ids: Vec<u8>,
     seen_adobe: bool,
     seen_jfxx: bool,
+    seen_jfif: bool,
+    segments_seen: usize,
+    coding_seen: bool,
+    adobe_transform: Option<u8>,
     sof_precision: u8,
     dri: Option<u16>,
     seen_sos: bool,
@@ -2276,6 +2325,11 @@ impl JpegCodingState {
     fn observe(&mut self, marker: u8, seg: &[u8], what: &str) -> Result<(), String> {
         let was_after_first_scan = self.after_first_scan;
         self.after_first_scan = false;
+        let was_coding_seen = self.coding_seen;
+        self.segments_seen += 1;
+        if !matches!(marker, 0xE0..=0xEF | 0xFE) {
+            self.coding_seen = true;
+        }
         match marker {
             0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
                 self.sof_marker = Some(marker);
@@ -2357,8 +2411,24 @@ impl JpegCodingState {
                     return Err(format!("{what}: JPEG has duplicate Adobe APP14 segments"));
                 }
                 self.seen_adobe = true;
+                if seg.len() == 12 {
+                    self.adobe_transform = Some(seg[11]);
+                }
+            }
+            0xE0 if seg.starts_with(b"JFIF\0") => {
+                if was_coding_seen {
+                    return Err(format!(
+                        "{what}: JPEG JFIF APP0 appears after a coding segment"
+                    ));
+                }
+                self.seen_jfif = true;
             }
             0xE0 if seg.starts_with(b"JFXX\0") => {
+                if !self.seen_jfif {
+                    return Err(format!(
+                        "{what}: JPEG JFXX APP0 without a preceding JFIF APP0"
+                    ));
+                }
                 if self.seen_jfxx {
                     return Err(format!("{what}: JPEG has duplicate JFXX APP0 segments"));
                 }
@@ -2608,6 +2678,20 @@ impl JpegCodingState {
     }
 
     fn finish(&self, what: &str) -> Result<(), String> {
+        if let Some(transform) = self.adobe_transform {
+            let comps = self.sof_ids.len();
+            let ok = match transform {
+                0 => matches!(comps, 1 | 3 | 4),
+                1 => comps == 3,
+                2 => comps == 4,
+                _ => false,
+            };
+            if self.sof_marker.is_some() && !ok {
+                return Err(format!(
+                    "{what}: JPEG Adobe transform {transform} disagrees with {comps} frame components"
+                ));
+            }
+        }
         if self.sof_marker.is_some() && self.sof_height == 0 {
             return Err(format!(
                 "{what}: JPEG SOF height is zero and no DNL defined it"
@@ -2661,6 +2745,7 @@ fn validate_png_zlib(
     stream: &[u8],
     expected: usize,
     row_lens: &[usize],
+    palette: Option<(u32, u32, u8, u8, usize)>,
     what: &str,
 ) -> Result<(), String> {
     if stream.len() < 6
@@ -2691,6 +2776,13 @@ fn validate_png_zlib(
                 }
             }
             at += row_len;
+        }
+    }
+    if let Some((w, h, depth, interlace, entries)) = palette {
+        if !png_palette_indices_ok(&out, w, h, depth, interlace, entries) {
+            return Err(format!(
+                "{what}: PNG palette index past the {entries}-entry PLTE"
+            ));
         }
     }
     if zlib_exact_len(stream) != Some(stream.len()) {
@@ -2891,7 +2983,13 @@ pub(crate) fn zlib_exact_len(stream: &[u8]) -> Option<usize> {
 }
 
 /// Raw scanline bytes for a PNG image/frame.
-fn png_raw_size(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) -> Option<usize> {
+pub(crate) fn png_raw_size(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+) -> Option<usize> {
     let channels: u64 = match color_type {
         0 | 3 => 1,
         2 => 3,
@@ -2948,6 +3046,102 @@ fn png_raw_size(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) ->
 
 /// Row lengths (filter byte included) for filter-byte
 /// validation, in stream order including Adam7 passes.
+/// Palette indices in an inflated IDAT/fdAT stream must
+/// name PLTE entries. Unfilters each Adam7 pass (filter
+/// bpp is 1 at palette depths) and unpacks sub-byte
+/// indices; `raw` is exactly the declared raw size.
+pub(crate) fn png_palette_indices_ok(
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    interlace: u8,
+    entries: usize,
+) -> bool {
+    let passes: &[(u64, u64, u64, u64)] = if interlace == 1 {
+        &[
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ]
+    } else {
+        &[(0, 0, 1, 1)]
+    };
+    let mut at = 0usize;
+    for &(x0, y0, dx, dy) in passes {
+        let pw = (w as u64).saturating_sub(x0).div_ceil(dx);
+        let ph = (h as u64).saturating_sub(y0).div_ceil(dy);
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        let row_bytes = (pw * bit_depth as u64).div_ceil(8) as usize;
+        let mut prev = vec![0u8; row_bytes];
+        for _ in 0..ph {
+            let Some(filter) = raw.get(at).copied() else {
+                return false;
+            };
+            let Some(row) = raw.get(at + 1..at + 1 + row_bytes) else {
+                return false;
+            };
+            let mut cur = row.to_vec();
+            for i in 0..row_bytes {
+                let left = if i == 0 { 0 } else { cur[i - 1] };
+                let up = prev[i];
+                let up_left = if i == 0 { 0 } else { prev[i - 1] };
+                let predictor = match filter {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => ((left as u16 + up as u16) / 2) as u8,
+                    4 => {
+                        let p = left as i32 + up as i32 - up_left as i32;
+                        let (pa, pb, pc) = (
+                            (p - left as i32).abs(),
+                            (p - up as i32).abs(),
+                            (p - up_left as i32).abs(),
+                        );
+                        if pa <= pb && pa <= pc {
+                            left
+                        } else if pb <= pc {
+                            up
+                        } else {
+                            up_left
+                        }
+                    }
+                    _ => return false,
+                };
+                cur[i] = cur[i].wrapping_add(predictor);
+            }
+            for x in 0..pw as usize {
+                let index = match bit_depth {
+                    8 => cur[x] as usize,
+                    4 => {
+                        let byte = cur[x / 2];
+                        if x % 2 == 0 {
+                            (byte >> 4) as usize
+                        } else {
+                            (byte & 0x0F) as usize
+                        }
+                    }
+                    2 => ((cur[x / 4] >> (6 - 2 * (x % 4))) & 0x03) as usize,
+                    1 => ((cur[x / 8] >> (7 - x % 8)) & 1) as usize,
+                    _ => return false,
+                };
+                if index >= entries {
+                    return false;
+                }
+            }
+            prev = cur;
+            at += 1 + row_bytes;
+        }
+    }
+    at == raw.len()
+}
+
 fn png_row_lens(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) -> Vec<usize> {
     let channels: u64 = match color_type {
         0 | 3 => 1,
@@ -2989,6 +3183,7 @@ struct PngStreamCheck {
     frame: Option<(u32, u32)>,
     ranges: Vec<(usize, usize)>,
     stream_is_fdat: Option<bool>,
+    palette_entries: Option<usize>,
 }
 
 impl PngStreamCheck {
@@ -3016,6 +3211,12 @@ impl PngStreamCheck {
             &stream,
             expected,
             &png_row_lens(w, h, depth, color, interlace),
+            if color == 3 {
+                self.palette_entries
+                    .map(|entries| (w, h, depth, interlace, entries))
+            } else {
+                None
+            },
             what,
         )
     }
@@ -3491,6 +3692,8 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     // against, and the palette size hIST/tRNS must agree with.
     let (mut bit_depth, mut color_type) = (8u8, 2u8);
     let mut palette_entries: Option<usize> = None;
+    let mut seen_plte = false;
+    let mut trns_bkgd_before_plte = false;
     loop {
         if pos + 8 > data.len() {
             return Err("strip metadata: truncated PNG".into());
@@ -3598,7 +3801,12 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                 if len == 0 || len % 3 != 0 || len > 768 {
                     return Err("strip metadata: PNG PLTE has an invalid length".into());
                 }
+                if trns_bkgd_before_plte {
+                    return Err("strip metadata: PNG tRNS/bKGD appears before PLTE".into());
+                }
+                seen_plte = true;
                 palette_entries = Some(len / 3);
+                stream_check.palette_entries = palette_entries;
                 false
             }
             b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" | b"sPLT" | b"oFFs" | b"gIFg"
@@ -3686,7 +3894,11 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         }
         // A kept iCCP whose profile carries bytes past its
         // declared size is smuggling, not colour: drop it.
-        let iccp_malformed = kind == b"iCCP" && !strip_icc && !png_iccp_profile_exact(body);
+        if matches!(kind, b"tRNS" | b"bKGD") && !seen_plte {
+            trns_bkgd_before_plte = true;
+        }
+        let iccp_malformed =
+            kind == b"iCCP" && !strip_icc && (!png_iccp_profile_exact(body) || seen_plte);
         // Colour/rendering chunks after IDAT are out of
         // spec order and the colour reader voids them:
         // keeping them certified a strip output whose
@@ -3862,6 +4074,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     let mut pos = 12usize;
     let mut seen_image = false;
     let mut seen_vp8x = false;
+    let mut seen_anim = false;
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
@@ -3872,6 +4085,9 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             .and_then(|v| v.checked_add(padded))
             .filter(|&e| e <= end_limit)
             .ok_or("strip metadata: truncated WebP chunk")?;
+        if kind == b"ANIM" {
+            seen_anim = true;
+        }
         // Two image chunks of different kinds (VP8+VP8L)
         // are as ambiguous as two of the same kind.
         if matches!(kind, b"VP8 " | b"VP8L")
@@ -3938,7 +4154,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             // ICCP after the image chunk is out of order
             // and the colour reader voids it; keeping it
             // certified a disagreeing output.
-            b"ICCP" if image_before => Some("late ICC profile"),
+            b"ICCP" if image_before || seen_anim => Some("late ICC profile"),
             // Image/animation/alpha/colour chunks are kept;
             // unknown chunks are descriptive payload a
             // privacy strip must not pass through.
@@ -4281,6 +4497,7 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     let mut inserted = false;
     let (mut seen_sof, mut seen_sos, mut seen_eoi) = (false, false, false);
     let mut coding = JpegCodingState::default();
+    let mut icc_chunks: Vec<(u8, u8, usize)> = Vec::new();
     let mut pos = 2usize;
     let mut first_segment = true;
     loop {
@@ -4368,6 +4585,21 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         }
         validate_jpeg_coding_segment(marker, seg, "embed XMP")?;
         coding.observe(marker, seg, "embed XMP")?;
+        // Kept EXIF must be a well-formed TIFF blob and the
+        // kept ICC set one complete sequence (audit parity;
+        // strip drops both instead).
+        if marker == 0xE1
+            && seg.starts_with(b"Exif\0\0")
+            && crate::hostile::audit_exif_tiff(&seg[6..]).has_errors()
+        {
+            return Err("embed XMP: JPEG EXIF payload is not a well-formed TIFF blob".into());
+        }
+        if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") {
+            if seg.len() < 14 {
+                return Err("embed XMP: JPEG ICC APP2 segment is truncated".into());
+            }
+            icc_chunks.push((seg[12], seg[13], seg.len() - 14));
+        }
         // Namespace-prefix APP1 without the terminating
         // NUL is the same old packet in noncanonical dress
         // (strip already removes it as XMP).
@@ -4448,6 +4680,16 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     if !seen_sof || !seen_sos || !seen_eoi {
         return Err("embed XMP: JPEG has no complete frame/scan".into());
     }
+    if !icc_chunks.is_empty() {
+        let total = icc_chunks[0].1;
+        let ok = total >= 1
+            && icc_chunks.len() == total as usize
+            && icc_chunks.iter().all(|c| c.1 == total && c.2 > 0)
+            && (1..=total).all(|seq| icc_chunks.iter().filter(|c| c.0 == seq).count() == 1);
+        if !ok {
+            return Err("embed XMP: JPEG ICC APP2 sequence does not form one complete set".into());
+        }
+    }
     coding.finish("embed XMP")?;
     let bytes_after = out.len();
     Ok((
@@ -4496,6 +4738,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
     // against, mirroring strip_png.
     let (mut bit_depth, mut color_type) = (8u8, 2u8);
     let mut palette_entries: Option<usize> = None;
+    let mut trns_bkgd_before_plte = false;
     loop {
         if pos + 8 > data.len() {
             return Err("embed XMP: truncated PNG".into());
@@ -4546,6 +4789,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
                 | b"oFFs"
                 | b"pCAL"
                 | b"sCAL"
+                | b"sTER"
         ) {
             let key: [u8; 4] = kind.try_into().unwrap();
             if seen_singletons.contains(&key) {
@@ -4578,8 +4822,8 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             b"IEND" => len != 0,
             b"PLTE" => len == 0 || len % 3 != 0 || len > 768,
             b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" | b"tEXt" | b"zTXt" | b"iTXt"
-            | b"iCCP" | b"sPLT" | b"oFFs" | b"gIFg" | b"gIFt" | b"pCAL" | b"sCAL" | b"cLLI"
-            | b"tIME" => !crate::hostile::png_ancillary_value_ok(kind, body),
+            | b"iCCP" | b"sPLT" | b"oFFs" | b"gIFg" | b"gIFt" | b"gIFx" | b"pCAL" | b"sCAL"
+            | b"cLLI" | b"tIME" | b"sTER" => !crate::hostile::png_ancillary_value_ok(kind, body),
             b"sRGB" => len != 1 || body[0] > 3,
             b"acTL" => len != 8,
             b"fcTL" => len != 26,
@@ -4620,6 +4864,24 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         if kind == b"eXIf" && seen_idat {
             return Err("embed XMP: PNG eXIf chunk after IDAT".into());
         }
+        if kind == b"eXIf" && crate::hostile::audit_exif_tiff(body).has_errors() {
+            return Err("embed XMP: PNG eXIf chunk is not a well-formed TIFF blob".into());
+        }
+        if seen_idat && matches!(kind, b"sTER" | b"gIFg" | b"gIFt" | b"gIFx") {
+            return Err(format!(
+                "embed XMP: PNG {} chunk after IDAT",
+                String::from_utf8_lossy(kind)
+            ));
+        }
+        if kind == b"iCCP" && (palette_entries.is_some() || seen_idat) {
+            return Err("embed XMP: PNG iCCP chunk after PLTE/IDAT".into());
+        }
+        if matches!(kind, b"tRNS" | b"bKGD") && palette_entries.is_none() {
+            trns_bkgd_before_plte = true;
+        }
+        if kind == b"PLTE" && trns_bkgd_before_plte {
+            return Err("embed XMP: PNG tRNS/bKGD appears before PLTE".into());
+        }
         if malformed_kept {
             return Err(format!(
                 "embed XMP: PNG {} chunk is malformed",
@@ -4633,6 +4895,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         }
         if kind == b"PLTE" {
             palette_entries = Some(len / 3);
+            stream_check.palette_entries = palette_entries;
         }
         match kind {
             b"IHDR" => {
@@ -4735,6 +4998,9 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     };
     let mut pos = 12usize;
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
+    let mut seen_anim = false;
+    let mut seen_anmf = false;
+    let mut metadata_after_anmf = false;
     while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
@@ -4770,6 +5036,29 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             // keeping it early certified a container audit
             // refuses (strip drops it instead).
             return Err("embed XMP: WebP EXIF chunk before the image chunk".into());
+        }
+        if matches!(kind, b"EXIF" | b"XMP ") && seen_anmf {
+            metadata_after_anmf = true;
+        }
+        if kind == b"ANMF" && metadata_after_anmf {
+            return Err("embed XMP: WebP EXIF/XMP chunk between ANMF frames".into());
+        }
+        if kind == b"ANIM" {
+            seen_anim = true;
+        }
+        if kind == b"ANMF" {
+            seen_anmf = true;
+        }
+        if kind == b"ICCP" && (seen_image || seen_anim || seen_anmf) {
+            return Err("embed XMP: WebP ICCP chunk after image/animation".into());
+        }
+        if kind == b"EXIF"
+            && crate::hostile::audit_exif_tiff(&data[pos + 8..pos + 8 + len]).has_errors()
+        {
+            return Err("embed XMP: WebP EXIF chunk is not a well-formed TIFF blob".into());
+        }
+        if kind == b"ICCP" && !profile_exact(&data[pos + 8..pos + 8 + len]) {
+            return Err("embed XMP: WebP ICCP chunk is not an exact ICC profile".into());
         }
         if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
             seen_image = true;
@@ -5356,8 +5645,9 @@ mod tests {
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
         jpeg.extend(b"JFIF\0");
         jpeg.extend([1, 1, 0, 0, 1, 0, 1, 0, 0]); // v1.1, no thumbnail
-        jpeg.extend([0xFF, 0xE1, 0, 8]);
+        jpeg.extend([0xFF, 0xE1, 0, 22]);
         jpeg.extend(b"Exif\0\0");
+        jpeg.extend(b"II*\0\x08\0\0\0\0\0\0\0\0\0");
         jpeg.extend([0xFF, 0xDB, 0, 67, 0]);
         jpeg.extend([16u8; 64]);
         jpeg.extend([0xFF, 0xC4, 0, 20, 0, 1]);

@@ -855,7 +855,7 @@ fn trim_num(v: f64) -> String {
 /// A stated EXIF datetime must be a real calendar moment:
 /// "9999:99:99 99:99:99" reported as Taken/Modified is a
 /// false claim, not a tolerant read.
-fn valid_exif_datetime(s: &str) -> bool {
+pub(crate) fn valid_exif_datetime(s: &str) -> bool {
     let b = s.trim().trim_matches('\0').trim().as_bytes();
     if b.len() != 19
         || b[4] != b':'
@@ -995,8 +995,66 @@ pub fn apply_orientation(img: Image, orientation: u16) -> Image {
 }
 
 /// Parse EXIF from any supported container. Empty when none present.
+/// Container pixel dimensions when the wrapper states
+/// them (JPEG SOF, PNG IHDR, WebP VP8X/VP8/VP8L), for
+/// cross-checking EXIF PixelX/YDimension claims.
+fn container_dims(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let (segments, _) = crate::hostile::jpeg_segments(data);
+        for segment in segments {
+            if (0xC0..=0xCF).contains(&segment.marker)
+                && !matches!(segment.marker, 0xC4 | 0xC8 | 0xCC)
+            {
+                let body = &data[segment.payload];
+                if body.len() >= 5 {
+                    let h = u16::from_be_bytes([body[1], body[2]]) as u32;
+                    let w = u16::from_be_bytes([body[3], body[4]]) as u32;
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        if data.len() >= 24 && &data[12..16] == b"IHDR" {
+            let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
+            let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
+            (w > 0 && h > 0).then_some((w, h))
+        } else {
+            None
+        }
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let mut pos = 12usize;
+        while pos + 8 <= data.len() {
+            let kind = &data[pos..pos + 4];
+            let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+            let body = data.get(pos + 8..pos + 8 + len)?;
+            match kind {
+                b"VP8X" if len == 10 => {
+                    let w = (body[4] as u32 | (body[5] as u32) << 8 | (body[6] as u32) << 16) + 1;
+                    let h = (body[7] as u32 | (body[8] as u32) << 8 | (body[9] as u32) << 16) + 1;
+                    return Some((w, h));
+                }
+                b"VP8 " | b"VP8L" => {
+                    let kind4: [u8; 4] = kind.try_into().ok()?;
+                    return crate::hostile::webp_image_dims(&kind4, body)
+                        .map(|(w, h)| (w as u32, h as u32));
+                }
+                _ => {}
+            }
+            pos += 8 + len + (len & 1);
+        }
+        None
+    } else {
+        None
+    }
+}
+
 pub fn parse_exif_fields(data: &[u8]) -> Fields {
     let mut fields = Fields::new();
+    let container = container_dims(data);
     let Some(blob) = tiff_blob(data) else {
         return fields;
     };
@@ -1173,29 +1231,38 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 ),
                 0xA002 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if (1..=1_000_000).contains(&v) {
+                        // A dimension disagreeing with the
+                        // container frame is not the image's
+                        // dimension (orientation transposes
+                        // are the reader's separate concern:
+                        // EXIF dims are coded dims).
+                        if (1..=1_000_000).contains(&v) && container.is_none_or(|(w, _)| v == w) {
                             push(&mut fields, "EXIF width", v.to_string());
                         }
                     }
                 }
                 0xA003 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if (1..=1_000_000).contains(&v) {
+                        if (1..=1_000_000).contains(&v) && container.is_none_or(|(_, h)| v == h) {
                             push(&mut fields, "EXIF height", v.to_string());
                         }
                     }
                 }
                 0x9209 => {
+                    // Flash bits 0..=6 are defined; reserved
+                    // bits make the claim unknowable.
                     if let Some(v) = t.long(e, ty, count) {
-                        push(
-                            &mut fields,
-                            "Flash",
-                            if v & 1 == 1 {
-                                "Fired".into()
-                            } else {
-                                "Did not fire".into()
-                            },
-                        );
+                        if v & !0x7F == 0 {
+                            push(
+                                &mut fields,
+                                "Flash",
+                                if v & 1 == 1 {
+                                    "Fired".into()
+                                } else {
+                                    "Did not fire".into()
+                                },
+                            );
+                        }
                     }
                 }
                 0xA001 => {

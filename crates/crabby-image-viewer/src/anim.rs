@@ -225,6 +225,12 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32, Option<u16>)> {
                     // Extensions are a GIF89a feature.
                     return Some((MAX_ANIM_FRAMES + 1, w, h, None));
                 }
+                if label == 0x01 {
+                    // Plain text is a graphic rendering block:
+                    // it consumes a pending GCE (audit parity).
+                    gce_pending = false;
+                    pending_trans = None;
+                }
                 if label == 0x01 && data.get(pos + 2) == Some(&12) {
                     let le = |at: usize| -> u32 {
                         u16::from_le_bytes([

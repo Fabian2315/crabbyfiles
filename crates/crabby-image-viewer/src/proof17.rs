@@ -227,13 +227,15 @@ mod tests {
         assert_jpeg_bad(&build(vec![adobe(3)]), "Adobe transform 3");
         // Two Adobe segments disagreeing on the transform.
         assert_jpeg_bad(&build(vec![adobe(1), adobe(2)]), "duplicate Adobe APP14");
-        assert_jpeg_good(&build(vec![adobe(1)]), "Adobe transform 1");
+        assert_jpeg_good(&build(vec![adobe(0)]), "Adobe transform 0");
     }
 
     #[test]
     fn jpeg_jfxx_shape() {
         let build = |body: Vec<u8>| {
-            let mut parts = vec![seg(0xE0, &body)];
+            let mut jfif = b"JFIF\0".to_vec();
+            jfif.extend([1, 1, 0, 0, 1, 0, 1, 0, 0]);
+            let mut parts = vec![seg(0xE0, &jfif), seg(0xE0, &body)];
             parts.extend(tables());
             parts.push(sof(0xC0, 1, 1, &[(1, 0x11, 0)]));
             parts.push(scan(&[(1, 0)], 0, 63, 0, &[0x11]));

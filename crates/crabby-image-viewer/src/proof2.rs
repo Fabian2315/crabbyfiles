@@ -519,7 +519,7 @@ mod tests {
         jpeg.extend(jpeg_segment(0xE0, &jfif));
         jpeg.extend(jpeg_segment(0xE2, b"MP Extension\0secret"));
         let mut adobe = b"Adobe".to_vec();
-        adobe.extend([0, 100, 0, 0, 0, 0, 2]);
+        adobe.extend([0, 100, 0, 0, 0, 0, 0]);
         jpeg.extend(jpeg_segment(0xEE, &adobe));
         jpeg.extend(jpeg_tables());
         jpeg.extend(sof0(2, 2));
