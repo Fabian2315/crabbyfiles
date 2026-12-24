@@ -248,10 +248,10 @@ pub fn patterns_for(node: &A11yNode) -> Vec<i32> {
         }
         _ => {}
     }
-    if matches!(node.role, Role::List | Role::Tree | Role::TabList) && node.action_id.is_some() {
+    if matches!(node.role, Role::List | Role::Tree | Role::TabList) && node.has_valid_action_id() {
         patterns.push(PATTERN_SELECTION);
     }
-    if node.role == Role::TextField && node.action_id.is_some() {
+    if node.role == Role::TextField && node.has_valid_action_id() {
         patterns.push(PATTERN_VALUE);
     }
     if node.range.is_some() && matches!(node.role, Role::ProgressBar | Role::ScrollBar) {
@@ -259,7 +259,7 @@ pub fn patterns_for(node: &A11yNode) -> Vec<i32> {
     }
     if matches!(node.role, Role::TreeItem | Role::Menu)
         && !node.children.is_empty()
-        && node.action_id.is_some()
+        && node.has_valid_action_id()
     {
         patterns.push(PATTERN_EXPAND_COLLAPSE);
     }
@@ -297,8 +297,14 @@ pub fn property_value(
                 .name()
                 .to_string(),
         ),
-        PROP_NAME => UiaValue::Bstr(node.name.clone()),
-        PROP_AUTOMATION_ID => UiaValue::Bstr(node.action_id.clone().unwrap_or_default()),
+        PROP_NAME => UiaValue::Bstr(crate::accessibility::clean_display_text(&node.name, false)),
+        PROP_AUTOMATION_ID => UiaValue::Bstr(
+            node.action_id
+                .as_deref()
+                .filter(|id| crate::accessibility::valid_action_id(id))
+                .unwrap_or_default()
+                .to_string(),
+        ),
         PROP_CLASS_NAME => UiaValue::Bstr("CrabbyFiles".to_string()),
         PROP_FRAMEWORK_ID => UiaValue::Bstr("crabby-ui".to_string()),
         // Description/value text rides in HelpText/ItemStatus: UIA
@@ -321,12 +327,29 @@ pub fn property_value(
             }
         }
         PROP_PROCESS_ID => UiaValue::I4(std::process::id() as i32),
-        PROP_BOUNDING_RECTANGLE => UiaValue::Rect([
-            origin.0 + node.bounds.x() as f64,
-            origin.1 + node.bounds.y() as f64,
-            node.bounds.width() as f64,
-            node.bounds.height() as f64,
-        ]),
+        PROP_BOUNDING_RECTANGLE => {
+            fn coord(origin: f64, v: f32) -> f64 {
+                let v = origin + v as f64;
+                if v.is_finite() {
+                    v
+                } else {
+                    0.0
+                }
+            }
+            fn size(v: f32) -> f64 {
+                if v.is_finite() {
+                    (v as f64).max(0.0)
+                } else {
+                    0.0
+                }
+            }
+            UiaValue::Rect([
+                coord(origin.0, node.bounds.x()),
+                coord(origin.1, node.bounds.y()),
+                size(node.bounds.width()),
+                size(node.bounds.height()),
+            ])
+        }
         PROP_IS_INVOKE_PATTERN_AVAILABLE => has(PATTERN_INVOKE),
         PROP_IS_TOGGLE_PATTERN_AVAILABLE => has(PATTERN_TOGGLE),
         PROP_IS_SELECTION_PATTERN_AVAILABLE => has(PATTERN_SELECTION),
@@ -347,19 +370,23 @@ pub fn property_value(
             .unwrap_or(UiaValue::Empty),
         PROP_RANGE_VALUE_MINIMUM => node
             .range
-            .map(|r| UiaValue::R8(r.min))
+            .map(|r| UiaValue::R8(r.sanitized().min))
             .unwrap_or(UiaValue::Empty),
         PROP_RANGE_VALUE_MAXIMUM => node
             .range
-            .map(|r| UiaValue::R8(r.max))
+            .map(|r| UiaValue::R8(r.sanitized().max))
             .unwrap_or(UiaValue::Empty),
         PROP_RANGE_VALUE_SMALL_CHANGE => node
             .range
-            .map(|r| UiaValue::R8(r.step))
+            .map(|r| UiaValue::R8(r.sanitized().step))
             .unwrap_or(UiaValue::Empty),
         PROP_RANGE_VALUE_LARGE_CHANGE => node
             .range
-            .map(|r| UiaValue::R8(((r.max - r.min) / 10.0).abs()))
+            .map(|r| {
+                let r = r.sanitized();
+                let v = (r.max - r.min) / 10.0;
+                UiaValue::R8(if v.is_finite() { v } else { f64::MAX })
+            })
             .unwrap_or(UiaValue::Empty),
         PROP_RANGE_VALUE_IS_READ_ONLY => {
             UiaValue::Bool(node.role == Role::ProgressBar || !node.is_actionable())
@@ -386,16 +413,25 @@ pub fn property_value(
 /// the provider's runtime-id prefix; the host adds its own for
 /// the root, whose runtime id we return as null).
 pub fn runtime_id(node: &A11yNode) -> Vec<i32> {
-    let key = match &node.action_id {
-        Some(action_id) => {
-            let mut hash: u32 = 0x811c_9dc5;
-            for byte in action_id.bytes() {
-                hash ^= u32::from(byte);
-                hash = hash.wrapping_mul(0x0100_0193);
-            }
-            hash as i32
+    fn fnv(bytes: &[u8]) -> i32 {
+        let mut hash: u32 = 0x811c_9dc5;
+        for byte in bytes {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
         }
-        None => node.id as i32,
+        hash as i32
+    }
+    let key = match node
+        .action_id
+        .as_deref()
+        .filter(|id| crate::accessibility::valid_action_id(id))
+    {
+        Some(action_id) => fnv(action_id.as_bytes()),
+        // Positional fallback: small ids verbatim (stable for
+        // existing clients), larger ids hashed instead of
+        // truncating into collisions.
+        None if node.id <= i32::MAX as u64 => node.id as i32,
+        None => fnv(&node.id.to_le_bytes()),
     };
     vec![0x43_46, key] // "CF" prefix marker
 }
@@ -1990,5 +2026,41 @@ mod tests {
                 16
             }
         );
+    }
+
+    #[test]
+    fn proof43_range_bounds_and_runtime_id_are_honest() {
+        let mut range = RangeValue::new(0.5, f64::NAN, f64::INFINITY);
+        range.step = -1.0;
+        let node = A11yNode::new(
+            1,
+            Role::ScrollBar,
+            "S",
+            foundation::Rect::new(f32::NAN, 0.0, -3.0, 10.0),
+        )
+        .range(range);
+        for prop in [
+            PROP_RANGE_VALUE_MINIMUM,
+            PROP_RANGE_VALUE_MAXIMUM,
+            PROP_RANGE_VALUE_SMALL_CHANGE,
+            PROP_RANGE_VALUE_LARGE_CHANGE,
+        ] {
+            match property_value(&node, prop, (f64::INFINITY, 0.0), 0) {
+                UiaValue::R8(v) => assert!(v.is_finite() && v >= 0.0, "{prop} {v}"),
+                other => panic!("{prop} {other:?}"),
+            }
+        }
+        assert_eq!(
+            property_value(&node, PROP_BOUNDING_RECTANGLE, (f64::INFINITY, 0.0), 0),
+            UiaValue::Rect([0.0, 0.0, 0.0, 10.0])
+        );
+        // Empty/invisible ids fall back to positional runtime ids
+        // instead of colliding on the hash of "".
+        let a = A11yNode::new(7, Role::Button, "A", foundation::Rect::ZERO).action_id("");
+        let b = A11yNode::new(8, Role::Button, "B", foundation::Rect::ZERO).action_id("\u{200b}");
+        assert_ne!(runtime_id(&a), runtime_id(&b));
+        // Patterns are not advertised for unaddressable nodes.
+        let field = A11yNode::new(9, Role::TextField, "F", foundation::Rect::ZERO).action_id("  ");
+        assert!(!patterns_for(&field).contains(&PATTERN_VALUE));
     }
 }

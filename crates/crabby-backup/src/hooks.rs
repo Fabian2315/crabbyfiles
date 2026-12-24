@@ -6,11 +6,21 @@
 //! CLI and the `job_hooks_plan` / `job_hooks_record`
 //! agent verbs.
 //!
-//! Honest scope: hooks are recorded plans only. Nothing
-//! is executed here and the daemon/service does not yet
-//! enforce or run them; an execute request refuses
-//! honestly. Shell metacharacters and secret-shaped
-//! material refuse, environment values are never accepted
+//! Execution (chief lane 4, 2026-12-23): enabled hooks
+//! for one phase run for real via `execute_phase` (CLI
+//! `--hook-run`, agent `job_hooks_run`) — no shell, argv
+//! split on whitespace, absolute program path required,
+//! environment cleared except the recorded env-name
+//! allowlist (values taken from the caller's environment
+//! at run time, never stored) plus hook id/phase context,
+//! per-hook timeout with kill, bounded captured output,
+//! and abort/continue failure-policy semantics. Honest
+//! limits: the daemon/service does not yet run hooks
+//! automatically around a backup, there is no GUI run
+//! surface, quoted arguments refuse (no shell tokenizer),
+//! and real Windows/macOS execution proof is owed. Shell
+//! metacharacters and secret-shaped material refuse at
+//! record time, environment values are never accepted
 //! (names only), and dangerous program labels refuse.
 //! Persistence is strict atomic owner-only (0600) beside
 //! one job; symlink / corrupt / oversized files are
@@ -33,7 +43,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("hooks {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("hooks {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -69,7 +79,9 @@ pub enum HookPhase {
 
 impl HookPhase {
     pub fn parse(text: &str) -> Result<HookPhase, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): padded or case-folded
+        // tokens refuse rather than repair into a phase.
+        match text {
             "pre" => Ok(HookPhase::Pre),
             "post" => Ok(HookPhase::Post),
             "on-failure" => Ok(HookPhase::OnFailure),
@@ -95,7 +107,7 @@ pub enum HookFailure {
 
 impl HookFailure {
     pub fn parse(text: &str) -> Result<HookFailure, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "abort" => Ok(HookFailure::Abort),
             "continue" => Ok(HookFailure::Continue),
             other => Err(format!(
@@ -217,24 +229,25 @@ impl Hook {
             ));
         }
         let hook = Hook {
-            id: parts[0].trim().to_string(),
+            id: parts[0].to_string(),
             phase: HookPhase::parse(parts[1])?,
-            program: parts[2].trim().to_string(),
-            timeout_secs: parts[3]
-                .trim()
-                .parse()
-                .map_err(|_| format!("hook timeout wants seconds, got {:?}", parts[3]))?,
+            program: parts[2].to_string(),
+            timeout_secs: crate::parse_canonical_u64(parts[3])
+                .ok_or_else(|| format!("hook timeout wants seconds, got {:?}", parts[3]))?,
             on_failure: HookFailure::parse(parts[4])?,
-            enabled: match parts[5].trim() {
+            enabled: match parts[5] {
                 "yes" => true,
                 "no" => false,
                 other => return Err(format!("hook enabled wants yes or no, got {other:?}")),
             },
-            env_names: parts[6]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            // Empty field = no env names; an empty entry
+            // between commas poisons via validate(), never
+            // filtered away.
+            env_names: if parts[6].is_empty() {
+                Vec::new()
+            } else {
+                parts[6].split(',').map(str::to_string).collect()
+            },
         };
         hook.validate()?;
         Ok(hook)
@@ -322,7 +335,7 @@ impl HooksBook {
                 hook.phase.key(),
                 if enabled { "enabled" } else { "disabled" }
             ),
-            "Plan only: nothing was executed and the daemon does not run hooks yet.".into(),
+            "Recorded only: run enabled hooks explicitly with --hook-run <phase> (the daemon does not run them automatically yet).".into(),
         ])
     }
 
@@ -373,19 +386,58 @@ impl HooksBook {
             ));
         }
         lines.push(
-            "Plan only: nothing was executed; daemon/service hook enforcement is still owed."
+            "Plan only: nothing was executed by listing; --hook-run <phase> executes enabled hooks (the daemon does not run them automatically yet)."
                 .into(),
         );
         Ok(lines)
     }
 
-    /// Honest refusal: there is no hook executor yet.
-    pub fn execute_refusal(&self, phase: &str) -> Result<Vec<String>, String> {
-        let _ = self.run_plan(phase)?;
-        Err(
-            "hook execution refused: no daemon/service hook executor exists yet; the recorded plan above is all that runs (nothing)"
-                .into(),
-        )
+    /// Execute every enabled hook of one phase in recorded
+    /// order. No shell: the recorded program label splits
+    /// on whitespace into argv, the program must be an
+    /// absolute path to an existing file, and quoted or
+    /// backslash-escaped arguments refuse by name (there is
+    /// no shell tokenizer to honor them honestly). The
+    /// child environment is cleared, then only the hook's
+    /// recorded env names are filled from `env_source`
+    /// (a named variable the caller does not provide fails
+    /// the hook before spawn) plus `CRABBY_BACKUP_HOOK_ID`
+    /// / `CRABBY_BACKUP_HOOK_PHASE` context. Each hook is
+    /// killed at its recorded timeout; stdout/stderr are
+    /// captured bounded and sanitized into the report. A
+    /// failed/timed-out/refused hook follows its recorded
+    /// policy: `abort` stops the phase (remaining hooks
+    /// are named not-run), `continue` proceeds.
+    pub fn execute_phase(
+        &self,
+        phase: &str,
+        cwd: Option<&Path>,
+        env_source: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<HookRunReport, String> {
+        self.validate()?;
+        let phase = HookPhase::parse(phase)?;
+        let mut report = HookRunReport {
+            phase,
+            outcomes: Vec::new(),
+            aborted: false,
+            not_run: Vec::new(),
+        };
+        let enabled: Vec<&Hook> = self
+            .hooks
+            .iter()
+            .filter(|h| h.phase == phase && h.enabled)
+            .collect();
+        for (index, hook) in enabled.iter().enumerate() {
+            let outcome = run_one_hook(hook, cwd, env_source);
+            let failed = outcome.status != HookRunStatus::Succeeded;
+            report.outcomes.push(outcome);
+            if failed && hook.on_failure == HookFailure::Abort {
+                report.aborted = true;
+                report.not_run = enabled[index + 1..].iter().map(|h| h.id.clone()).collect();
+                break;
+            }
+        }
+        Ok(report)
     }
 
     pub fn summary(&self) -> String {
@@ -417,7 +469,7 @@ impl HooksBook {
             lines.push(hook.line());
         }
         lines.push(
-            "Recorded plan only: nothing is executed and the daemon does not run hooks yet.".into(),
+            "Recorded hooks run only on explicit --hook-run <phase>; the daemon does not run them automatically yet.".into(),
         );
         lines
     }
@@ -479,9 +531,8 @@ impl HooksBook {
                 id: unesc(parts[0])?,
                 phase: HookPhase::parse(parts[1])?,
                 program: unesc(parts[2])?,
-                timeout_secs: parts[3]
-                    .parse()
-                    .map_err(|_| "hooks timeout is malformed".to_string())?,
+                timeout_secs: crate::parse_canonical(parts[3])
+                    .ok_or_else(|| "hooks timeout is malformed".to_string())?,
                 on_failure: HookFailure::parse(parts[4])?,
                 enabled: match parts[5] {
                     "yes" => true,
@@ -496,6 +547,279 @@ impl HooksBook {
     }
 }
 
+/// Bounded captured output kept per stream per hook.
+pub const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookRunStatus {
+    Succeeded,
+    /// Spawned and exited nonzero (or by signal).
+    Failed,
+    /// Killed at the recorded timeout.
+    TimedOut,
+    /// Never spawned: relative/missing program, quoted
+    /// arguments, or a named env var the caller lacks.
+    Refused,
+}
+
+impl HookRunStatus {
+    pub fn key(&self) -> &'static str {
+        match self {
+            HookRunStatus::Succeeded => "succeeded",
+            HookRunStatus::Failed => "failed",
+            HookRunStatus::TimedOut => "timed-out",
+            HookRunStatus::Refused => "refused",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookRunOutcome {
+    pub id: String,
+    pub phase: HookPhase,
+    pub status: HookRunStatus,
+    pub exit_code: Option<i32>,
+    pub elapsed_ms: u64,
+    /// Why a hook was refused / how it died, when known.
+    pub detail: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookRunReport {
+    pub phase: HookPhase,
+    pub outcomes: Vec<HookRunOutcome>,
+    /// An abort-policy hook failed; `not_run` names the rest.
+    pub aborted: bool,
+    pub not_run: Vec<String>,
+}
+
+impl HookRunReport {
+    pub fn success(&self) -> bool {
+        !self.aborted
+            && self
+                .outcomes
+                .iter()
+                .all(|o| o.status == HookRunStatus::Succeeded)
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "hook run [{}]: {} executed, {} succeeded, {} failed/timed-out/refused{}",
+            self.phase.key(),
+            self.outcomes.len(),
+            self.outcomes
+                .iter()
+                .filter(|o| o.status == HookRunStatus::Succeeded)
+                .count(),
+            self.outcomes
+                .iter()
+                .filter(|o| o.status != HookRunStatus::Succeeded)
+                .count(),
+            if self.aborted { ", aborted" } else { "" }
+        )];
+        if self.outcomes.is_empty() && self.not_run.is_empty() {
+            lines.push("  no enabled hooks recorded for this phase; nothing ran".into());
+        }
+        for outcome in &self.outcomes {
+            lines.push(format!(
+                "  [{}] {} {} ({} ms{}{})",
+                outcome.phase.key(),
+                outcome.id,
+                outcome.status.key(),
+                outcome.elapsed_ms,
+                match outcome.exit_code {
+                    Some(code) => format!(", exit {code}"),
+                    None => String::new(),
+                },
+                if outcome.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", outcome.detail)
+                }
+            ));
+            for (label, text) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)] {
+                for line in text.lines().take(20) {
+                    lines.push(format!("    {label}: {line}"));
+                }
+            }
+        }
+        for id in &self.not_run {
+            lines.push(format!(
+                "  [{}] {id} not run (earlier abort-policy hook failed)",
+                self.phase.key()
+            ));
+        }
+        lines
+    }
+}
+
+fn sanitize_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out: String = text
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\t' || !c.is_control() {
+                c
+            } else {
+                '\u{fffd}'
+            }
+        })
+        .collect();
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn run_one_hook(
+    hook: &Hook,
+    cwd: Option<&Path>,
+    env_source: &dyn Fn(&str) -> Option<String>,
+) -> HookRunOutcome {
+    let started = std::time::Instant::now();
+    let refused = |detail: String| HookRunOutcome {
+        id: hook.id.clone(),
+        phase: hook.phase,
+        status: HookRunStatus::Refused,
+        exit_code: None,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        detail,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let argv: Vec<&str> = hook.program.split_ascii_whitespace().collect();
+    let Some((program, args)) = argv.split_first() else {
+        return refused("empty program label".into());
+    };
+    if argv.iter().any(|a| a.contains(['"', '\'', '\\'])) {
+        return refused(
+            "quoted/backslash arguments refuse: hooks run without a shell, so quoting cannot be honored"
+                .into(),
+        );
+    }
+    if !Path::new(program).is_absolute() {
+        return refused(format!(
+            "program {program:?} is not an absolute path; refusing to search PATH for a hook"
+        ));
+    }
+    match fs::metadata(program) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return refused(format!("program {program:?} is not a regular file")),
+        Err(e) => return refused(format!("program {program:?} cannot be checked: {e}")),
+    }
+    let mut env: Vec<(String, String)> = Vec::new();
+    for name in &hook.env_names {
+        match env_source(name) {
+            Some(value) => env.push((name.clone(), value)),
+            None => {
+                return refused(format!(
+                    "named env var {name} is not set in the caller environment; refusing to run without it"
+                ));
+            }
+        }
+    }
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .env("CRABBY_BACKUP_HOOK_ID", &hook.id)
+        .env("CRABBY_BACKUP_HOOK_PHASE", hook.phase.key())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return refused(format!("spawn failed: {e}")),
+    };
+    // Drain both pipes on threads, bounded, so a chatty
+    // hook cannot deadlock on a full pipe or exhaust memory.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut kept: Vec<u8> = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let room = MAX_HOOK_OUTPUT_BYTES.saturating_sub(kept.len());
+                            kept.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+            kept
+        })
+    };
+    let stdout_thread = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let stderr_thread = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let deadline = started + std::time::Duration::from_secs(hook.timeout_secs);
+    let (status, exit_code, detail) = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => {
+                break (
+                    if exit.success() {
+                        HookRunStatus::Succeeded
+                    } else {
+                        HookRunStatus::Failed
+                    },
+                    exit.code(),
+                    if exit.success() {
+                        String::new()
+                    } else if exit.code().is_none() {
+                        "terminated by signal".into()
+                    } else {
+                        String::new()
+                    },
+                );
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break (
+                        HookRunStatus::TimedOut,
+                        None,
+                        format!("killed at recorded timeout {}s", hook.timeout_secs),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break (HookRunStatus::Failed, None, format!("wait failed: {e}"));
+            }
+        }
+    };
+    HookRunOutcome {
+        id: hook.id.clone(),
+        phase: hook.phase,
+        status,
+        exit_code,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        detail,
+        stdout: sanitize_output(&stdout_thread.join().unwrap_or_default()),
+        stderr: sanitize_output(&stderr_thread.join().unwrap_or_default()),
+    }
+}
+
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
         .replace('|', "%7C")
@@ -505,27 +829,30 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of hooks file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in hooks file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in hooks file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of hooks file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return Err(format!("non-canonical escape {code:?} in hooks file")),
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "hooks file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn hooks_path(dir: &Path) -> PathBuf {
@@ -545,7 +872,8 @@ pub fn load_hooks(dir: &Path) -> Result<Option<HooksBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_HOOKS_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -610,14 +938,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn run_plan_order_and_execute_refusal() {
+    fn run_plan_order() {
         let book = HooksBook::demo();
         let plan = book.run_plan("").unwrap().join("\n");
         assert!(plan.contains("1. [pre] quiesce-db"), "{plan}");
         assert!(plan.contains("2. [post] notify-team"), "{plan}");
         assert!(plan.contains("1 disabled hook(s) are skipped"), "{plan}");
-        assert!(book.execute_refusal("pre").is_err());
         assert!(book.run_plan("during").is_err());
+        assert!(book.execute_phase("during", None, &|_| None).is_err());
+    }
+
+    #[cfg(unix)]
+    fn book_of(specs: &[&str]) -> HooksBook {
+        let mut book = HooksBook::default();
+        for spec in specs {
+            book.record(Hook::parse_spec(spec).unwrap()).unwrap();
+        }
+        book
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_phase_runs_enabled_in_order_and_reports() {
+        let book = book_of(&[
+            "first|pre|/bin/echo hello-hook|10|abort|yes|",
+            "second|pre|/bin/true|10|abort|yes|",
+            "off|pre|/bin/false|10|abort|no|",
+            "later|post|/bin/false|10|continue|yes|",
+        ]);
+        let report = book.execute_phase("pre", None, &|_| None).unwrap();
+        assert!(report.success(), "{:?}", report.lines());
+        assert_eq!(report.outcomes.len(), 2, "disabled/other-phase skipped");
+        assert_eq!(report.outcomes[0].stdout, "hello-hook");
+        assert_eq!(report.outcomes[1].exit_code, Some(0));
+        assert!(report.lines().join("\n").contains("stdout: hello-hook"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_phase_abort_stops_and_continue_proceeds() {
+        let aborting = book_of(&[
+            "bad|pre|/bin/false|10|abort|yes|",
+            "never|pre|/bin/true|10|abort|yes|",
+        ]);
+        let report = aborting.execute_phase("pre", None, &|_| None).unwrap();
+        assert!(!report.success() && report.aborted);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.not_run, vec!["never".to_string()]);
+        assert_eq!(report.outcomes[0].status, HookRunStatus::Failed);
+        assert_eq!(report.outcomes[0].exit_code, Some(1));
+
+        let continuing = book_of(&[
+            "bad|pre|/bin/false|10|continue|yes|",
+            "after|pre|/bin/true|10|continue|yes|",
+        ]);
+        let report = continuing.execute_phase("pre", None, &|_| None).unwrap();
+        assert!(!report.success() && !report.aborted);
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[1].status, HookRunStatus::Succeeded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_phase_timeout_kills() {
+        let book = book_of(&["slow|pre|/bin/sleep 30|1|continue|yes|"]);
+        let report = book.execute_phase("pre", None, &|_| None).unwrap();
+        assert_eq!(report.outcomes[0].status, HookRunStatus::TimedOut);
+        assert!(
+            report.outcomes[0].elapsed_ms < 10_000,
+            "killed, not waited out"
+        );
+        assert!(report.outcomes[0].detail.contains("timeout 1s"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_phase_refusals_and_env_allowlist() {
+        // Relative program, missing program, quoted args and
+        // a missing named env var all refuse before spawn.
+        let book = book_of(&[
+            "rel|pre|true|10|continue|yes|",
+            "gone|pre|/no/such/hook-binary|10|continue|yes|",
+            "quoted|pre|/bin/echo \"hi there\"|10|continue|yes|",
+            "needs-env|pre|/bin/true|10|continue|yes|HOOK_MARKER",
+        ]);
+        let report = book.execute_phase("pre", None, &|_| None).unwrap();
+        assert_eq!(report.outcomes.len(), 4);
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .all(|o| o.status == HookRunStatus::Refused),
+            "{:?}",
+            report.lines()
+        );
+        assert!(report.outcomes[3].detail.contains("HOOK_MARKER"));
+
+        // Allowlist: only the named var (plus hook context)
+        // reaches the child; other caller vars do not.
+        let book = book_of(&["show|pre|/usr/bin/env|10|abort|yes|HOOK_MARKER"]);
+        let report = book
+            .execute_phase("pre", None, &|name| match name {
+                "HOOK_MARKER" => Some("marker-value".into()),
+                _ => Some("must-not-leak".into()),
+            })
+            .unwrap();
+        assert!(report.success(), "{:?}", report.lines());
+        let out = &report.outcomes[0].stdout;
+        assert!(out.contains("HOOK_MARKER=marker-value"), "{out}");
+        assert!(out.contains("CRABBY_BACKUP_HOOK_ID=show"), "{out}");
+        assert!(out.contains("CRABBY_BACKUP_HOOK_PHASE=pre"), "{out}");
+        assert!(!out.contains("must-not-leak"), "{out}");
     }
 
     #[test]
@@ -663,5 +1094,47 @@ mod tests {
             assert!(save_hooks(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof31_noncanonical_percent_escapes_refused() {
+        // esc() only emits %25/%7C/%2C/%0A/%0D. %2F decoding to
+        // a path separator (or lowercase %7c) is a forged second
+        // spelling of the hook program/id, never a stored value.
+        for bad in [
+            "crabby-backup-job-hooks v1\nhook: h1|pre|%2Fusr%2Fbin%2Fevil|30|continue|no|\n",
+            "crabby-backup-job-hooks v1\nhook: h%7c1|pre|/usr/bin/true|30|continue|no|\n",
+            "crabby-backup-job-hooks v1\nhook: h1|pre|/usr/bin/true|30|continue|no|PA%00TH\n",
+        ] {
+            assert!(HooksBook::decode(bad).is_err(), "{bad:?}");
+        }
+        // Canonical escapes still round-trip.
+        let ok = "crabby-backup-job-hooks v1\nhook: h1|pre|/usr/bin/a%25b|30|continue|no|\n";
+        assert!(HooksBook::decode(ok).is_ok());
+    }
+    #[test]
+    fn proof148_hook_tokens_and_spec_exact_no_trim_repair() {
+        // Writer emits key() spellings; padded/case-folded tokens
+        // in a stored record or spec must refuse, not repair.
+        for bad in ["PRE", " pre", "pre ", "\tpre", "pre\u{00a0}", "on_failure"] {
+            assert!(HookPhase::parse(bad).is_err(), "phase {bad:?}");
+        }
+        for bad in ["ABORT", " abort", "continue "] {
+            assert!(HookFailure::parse(bad).is_err(), "failure {bad:?}");
+        }
+        assert!(HooksBook::decode(
+            "crabby-backup-job-hooks v1\nhook: h1|PRE|/usr/bin/a|30|continue|no|\n"
+        )
+        .is_err());
+        for bad in [
+            " h1|pre|/usr/bin/a|30|continue|no|",
+            "h1|pre|/usr/bin/a| 30|continue|no|",
+            "h1|pre|/usr/bin/a|30|continue| yes|",
+            "h1|pre|/usr/bin/a|30|continue|yes| FOO",
+            "h1|pre|/usr/bin/a|30|continue|yes|FOO,,BAR",
+            "h1|pre|/usr/bin/a|30|continue|yes|,FOO",
+        ] {
+            assert!(Hook::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(Hook::parse_spec("h1|pre|/usr/bin/a|30|continue|yes|FOO").is_ok());
     }
 }

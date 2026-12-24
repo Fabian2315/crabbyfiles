@@ -17,7 +17,11 @@ pub fn visual_width(line: &str, char_col: usize) -> usize {
         if ch == '\t' {
             v += 4 - (v % 4);
         } else {
-            v += 1;
+            // Wide scalars take two columns, combining /
+            // invisible ones none (column::char_width is the
+            // canonical table); counting every char as 1
+            // wrapped CJK lines at half the visual width.
+            v += crate::column::char_width(ch);
         }
     }
     v
@@ -42,7 +46,7 @@ pub fn wrap_line(line: &str, width: usize) -> Vec<(usize, usize)> {
         if ch == '\t' {
             v += 4 - (v % 4);
         } else {
-            v += 1;
+            v += crate::column::char_width(ch);
         }
         vcol.push(v);
     }
@@ -76,7 +80,7 @@ pub fn wrap_line(line: &str, width: usize) -> Vec<(usize, usize)> {
             while i > start {
                 if chars[i - 1].is_whitespace() {
                     // Break after the whitespace run.
-                    if line[..].chars().take(i).all(|c| c.is_whitespace()) && start == 0 {
+                    if start == 0 && chars[..i].iter().all(|c| c.is_whitespace()) {
                         break;
                     }
                     brk = i;
@@ -126,10 +130,26 @@ pub fn segment_for_col_affinity(segments: &[(usize, usize)], col: usize, upstrea
 /// `<= goal_vcol` (tabs count by their expansion). Landing
 /// column for Up/Down with a preserved visual goal column.
 pub fn col_at_goal(line: &str, segment: (usize, usize), goal_vcol: usize) -> usize {
-    let (start, end) = segment;
+    // Clamp a stale/hostile segment into the line and walk it
+    // once, tracking visual width incrementally (recomputing
+    // visual_width per column was quadratic on long lines).
+    // Tab stops are absolute, so seed from the segment start.
+    let total = line.chars().count();
+    let start = segment.0.min(total);
+    let end = segment.1.clamp(start, total);
     let base = visual_width(line, start);
+    let mut v = base;
     let mut col = start;
-    while col < end && visual_width(line, col + 1) - base <= goal_vcol {
+    for ch in line.chars().take(end).skip(start) {
+        let w = if ch == '\t' {
+            4 - (v % 4)
+        } else {
+            crate::column::char_width(ch)
+        };
+        if v - base + w > goal_vcol {
+            break;
+        }
+        v += w;
         col += 1;
     }
     col
@@ -200,5 +220,20 @@ mod tests {
         // Tabs: goal counts visual columns, not chars.
         assert_eq!(col_at_goal("\tabcdef", (0, 7), 4), 1);
         assert_eq!(col_at_goal("\tabcdef", (0, 7), 5), 2);
+    }
+    #[test]
+    fn proof4_hostile_segment_and_long_line() {
+        // Segment past end of line clamps into the line, never past it.
+        assert_eq!(col_at_goal("abc", (10, 20), 5), 3);
+        assert_eq!(col_at_goal("abc", (2, 1), 5), 2);
+        let line = "word ".repeat(20_000);
+        let segs = wrap_line(&line, 40);
+        assert_eq!(segs.last().unwrap().1, line.chars().count());
+    }
+    #[test]
+    fn proof12_wide_and_combining_visual_width() {
+        assert_eq!(visual_width("你好x", 3), 5);
+        assert_eq!(visual_width("e\u{301}x", 3), 2);
+        assert_eq!(wrap_line("你好你好", 4), vec![(0, 2), (2, 4)]);
     }
 }

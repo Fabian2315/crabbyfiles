@@ -702,7 +702,16 @@ pub fn safe_attachment_name(name: &str) -> String {
     let cleaned: String = base
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            // Bidi/format spoofing chars (U+202E and friends)
+            // reorder the displayed name/extension.
+            let spoofing_format = matches!(c,
+        '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+        | '\u{feff}');
+            if c.is_control()
+                || spoofing_format
+                || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            {
                 '_'
             } else {
                 c
@@ -736,10 +745,18 @@ pub fn safe_attachment_name(name: &str) -> String {
     // Windows reserved device names (with or without an
     // extension) cannot be created there; prefix instead
     // of handing back a name the save will refuse.
-    let stem = out.split('.').next().unwrap_or(&out).to_ascii_uppercase();
+    // "CON .txt": Windows strips the stem's trailing
+    // space, so the reserved check must too.
+    let stem = out
+        .split('.')
+        .next()
+        .unwrap_or(&out)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+        "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+        "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&stem.as_str()) {
         format!("_{out}")
@@ -1612,5 +1629,18 @@ mod proof19_tests {
             "filename {} bytes exceeds filesystem limit",
             wide.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_attachment_name_spoofing_and_reserved() {
+        let spoof = safe_attachment_name("report\u{202e}fdp.exe");
+        assert!(!spoof.contains('\u{202e}'), "{spoof:?}");
+        assert_eq!(safe_attachment_name("CONIN$.txt"), "_CONIN$.txt");
+        assert_eq!(safe_attachment_name("COM0.txt"), "_COM0.txt");
+        assert_eq!(safe_attachment_name("CON .txt"), "_CON .txt");
     }
 }

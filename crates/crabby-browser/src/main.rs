@@ -650,9 +650,9 @@ struct App {
     script_dialogs: std::collections::VecDeque<String>,
     /// `location.href = ...` target waiting to be followed.
     pending_script_navigation: Option<String>,
-    /// Programmatic scroll waiting for the next page layout
-    /// (applied + clamped there, like `pending_anchor`).
-    pending_scroll_request: Option<ScrollRequest>,
+    /// Programmatic scrolls waiting for the next page layout
+    /// (applied in order + clamped there, like `pending_anchor`).
+    pending_scroll_requests: Vec<ScrollRequest>,
     /// Script-navigation chain for loop protection.
     script_nav_chain: Vec<String>,
     following_script_nav: bool,
@@ -891,7 +891,7 @@ impl App {
             pending_download_attr: None,
             script_dialogs: std::collections::VecDeque::new(),
             pending_script_navigation: None,
-            pending_scroll_request: None,
+            pending_scroll_requests: Vec::new(),
             script_nav_chain: Vec::new(),
             following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
@@ -1727,7 +1727,7 @@ impl App {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
-                let mut script_scroll = None;
+                let mut script_scroll = Vec::new();
                 let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
@@ -1743,7 +1743,7 @@ impl App {
                     let (report, page_runtime) = run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
-                    script_scroll = report.scroll_request;
+                    script_scroll = report.scroll_requests;
                     self.script_dialogs.extend(report.alert_messages);
                     runtime = Some(page_runtime);
                 } else if is_image {
@@ -1784,9 +1784,7 @@ impl App {
                     self.pending_script_navigation =
                         resolve_url(&fetched.final_url, &target).or(Some(target));
                 }
-                if script_scroll.is_some() {
-                    self.pending_scroll_request = script_scroll;
-                }
+                self.pending_scroll_requests.extend(script_scroll);
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage::new(
                     fetched.final_url,
@@ -2069,9 +2067,7 @@ impl App {
         doc.load_webfonts();
         let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
         self.script_dialogs.extend(report.alert_messages);
-        if report.scroll_request.is_some() {
-            self.pending_scroll_request = report.scroll_request;
-        }
+        self.pending_scroll_requests.extend(report.scroll_requests);
         doc.load_images();
         let title = doc.title.clone();
         self.page = Some(LoadedPage::new(url.to_string(), doc, false, Some(runtime)));
@@ -2201,6 +2197,44 @@ impl App {
         }
     }
 
+    /// Fire coalesced `scroll`/`scrollend` events queued by
+    /// shell scrolls (wheel/drag/keyboard/layout clamp) synced
+    /// into the realm during draw. Called from the event loop
+    /// after input handling, never during draw. Handler scroll
+    /// requests queue for the next layout like any dispatch.
+    fn dispatch_pending_scroll_events(&mut self) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        if !page
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.has_pending_scroll_events())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(runtime) = page.runtime.take() else {
+            return;
+        };
+        let (outcome, runtime) = dispatch_scroll_events(&mut page.doc, runtime);
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+        if self.pending_script_navigation.is_some() {
+            self.follow_script_navigation();
+        }
+    }
+
     /// Dispatch one input event into the loaded page's JS
     /// runtime. Queues alert dialogs, records script
     /// navigation for following, and surfaces handler errors
@@ -2227,9 +2261,8 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
-        if outcome.scroll_request.is_some() {
-            self.pending_scroll_request = outcome.scroll_request.clone();
-        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -2357,9 +2390,8 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
-        if outcome.scroll_request.is_some() {
-            self.pending_scroll_request = outcome.scroll_request.clone();
-        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -2393,9 +2425,8 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
-        if outcome.scroll_request.is_some() {
-            self.pending_scroll_request = outcome.scroll_request.clone();
-        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -3273,7 +3304,14 @@ impl App {
                 self.pending_document_referrer =
                     referrer_header(document_policy, &document_url, &submission.url)
                         .unwrap_or_default();
-                let fetched = fetch_request(&submission.url, &request);
+                // Form POST navigation: SameSite compares
+                // against the submitting document.
+                let fetched = fetch_request_from(
+                    &submission.url,
+                    &request,
+                    &document_url,
+                    document_policy,
+                );
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
                 {
@@ -7749,7 +7787,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // events before layout, so this frame paints sampled
     // values and handler mutations together.
     let anim_now_ms = app.tick_animations();
-    let (layout, webfonts) = {
+    let (mut layout, webfonts) = {
         let page = app.page_for_current().unwrap();
         let layout = layout_document_animated(
             &page.doc,
@@ -7767,6 +7805,51 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         (layout, page.doc.webfonts.clone())
     };
+    // Programmatic element scrolls resolve against this layout
+    // (path -> scroll box), then one relayout paints the content
+    // at the new offset in the same frame and the sync below
+    // reports the clamped position -- never a stale one.
+    {
+        let mut applied = false;
+        let mut rest = Vec::new();
+        for request in std::mem::take(&mut app.pending_scroll_requests) {
+            match request {
+                ScrollRequest::Element { path, x, y } => {
+                    if let Some(b) = layout.scroll_box_for_path(&path) {
+                        let key = b.key.clone();
+                        let (max_x, max_y) = (b.max_x(), b.max_y());
+                        app.scroll_state.set(
+                            &key,
+                            (x as f32 * zoom).clamp(0.0, max_x),
+                            (y as f32 * zoom).clamp(0.0, max_y),
+                        );
+                        applied = true;
+                    }
+                    // No scroll box at that path (not a scroller
+                    // or not laid out): no-op, as in browsers.
+                }
+                other => rest.push(other),
+            }
+        }
+        app.pending_scroll_requests = rest;
+        if applied {
+            let page = app.page_for_current().unwrap();
+            layout = layout_document_animated(
+                &page.doc,
+                canvas.width(),
+                canvas.height(),
+                zoom,
+                &|s, size, bold, webfont| match webfont {
+                    Some(font) => font.measure(s, size * crabby_suite_ui::current_density().text()),
+                    None => text.width(s, size) * if bold { 1.03 } else { 1.0 },
+                },
+                &app.form_state,
+                &app.scroll_state,
+                &page.anim,
+                anim_now_ms,
+            );
+        }
+    }
     let bg = layout.background.map(css_color).unwrap_or(Color::WHITE);
     if layout.viewport_radii.is_zero() {
         p.fill_rect(canvas, bg);
@@ -7790,11 +7873,15 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // scrollTop=) applies against this layout, then the same
     // clamp below bounds it -- a propagated `hidden` axis
     // locks at 0, exactly as browsers refuse the scroll.
-    if let Some(request) = app.pending_scroll_request.take() {
+    for request in std::mem::take(&mut app.pending_scroll_requests) {
         match request {
             ScrollRequest::To { x, y } => {
                 app.page_scroll_x = x as f32 * zoom;
                 app.page_scroll = y as f32 * zoom;
+            }
+            ScrollRequest::Element { .. } => {
+                // Element requests are applied (and relaid out)
+                // above, before painting; none reach here.
             }
             ScrollRequest::IntoView { path, block } => {
                 if let Some(y) = layout.element_y(&path) {
@@ -7831,6 +7918,29 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     if let Some(page) = &mut app.page {
         if let Some(runtime) = &mut page.runtime {
             runtime.set_scroll((scroll_x / zoom) as f64, (scroll / zoom) as f64);
+            // Element scroll boxes: sync metrics (client/scroll
+            // sizes) and the applied (clamped) position so
+            // `el.scrollTop`/`scrollHeight` read layout truth
+            // and wheel/drag scrolls queue their scroll events.
+            for b in &layout.scroll_boxes {
+                if b.path.is_empty() {
+                    continue;
+                }
+                runtime.set_element_scroll_metrics(
+                    &b.path,
+                    ElementScrollMetrics {
+                        client_width: (b.w / zoom) as f64,
+                        client_height: (b.h / zoom) as f64,
+                        scroll_width: (b.content_w / zoom) as f64,
+                        scroll_height: (b.content_h / zoom) as f64,
+                    },
+                );
+                runtime.set_element_scroll(
+                    &b.path,
+                    (b.scroll_x / zoom) as f64,
+                    (b.scroll_y / zoom) as f64,
+                );
+            }
         }
     }
     let ox = canvas.x() - scroll_x;
@@ -11436,9 +11546,18 @@ fn main() {
                 ((w as f32 * scale) as u32).max(1),
                 ((h as f32 * scale) as u32).max(1),
             );
-            let mut fb = Framebuffer::new(pw, ph);
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            // Draw, then fire scroll events the draw's sync
+            // queued (wheel/drag/keyboard/clamp); handlers that
+            // scroll or navigate get a bounded redraw round.
+            for _ in 0..4 {
+                let mut fb = Framebuffer::new(pw, ph);
+                draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+                app.dispatch_pending_scroll_events();
+                if app.pending_scroll_requests.is_empty() {
+                    break;
+                }
+            }
             dirty = false;
         }
     }

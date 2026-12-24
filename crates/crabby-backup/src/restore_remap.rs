@@ -33,8 +33,18 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("restore remap {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("restore remap {what} holds control characters"));
+    if text.chars().any(|c| c.is_control())
+        || crate::has_invisible_format(text)
+        || text.chars().any(|c| {
+            matches!(
+                c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{2028}' | '\u{2029}'
+            )
+        })
+    {
+        return Err(format!(
+            "restore remap {what} holds control or invisible format characters"
+        ));
     }
     let lower = text.to_ascii_lowercase();
     for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
@@ -53,18 +63,144 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
 pub fn normalise_path(text: &str, what: &str) -> Result<String, String> {
     valid_text(text, what, MAX_PATH_CHARS)?;
     let unified = text.replace('\\', "/");
-    for component in unified.split('/') {
+    // Empty components are a second spelling of the same path
+    // (`/a//b`, and `//server/share` UNC form whose meaning is
+    // platform-defined); the writer never emits them, refuse.
+    let body = unified.strip_prefix('/').unwrap_or(&unified);
+    if body.split('/').any(|component| component.is_empty())
+        && !(body.is_empty() && unified.starts_with('/'))
+    {
+        // A lone trailing slash is trimmed below; any other
+        // empty component (leading `//`, interior `//`) refuses.
+        let trimmed = unified.trim_end_matches('/');
+        if trimmed.contains("//") || unified.starts_with("//") {
+            return Err(format!(
+                "restore remap {what} {text:?} holds an empty path component; refusing"
+            ));
+        }
+    }
+    let drive = unified.len() >= 2
+        && unified.as_bytes()[0].is_ascii_alphabetic()
+        && unified.as_bytes()[1] == b':';
+    for (index, component) in unified.split('/').enumerate() {
         if component == ".." || component == "." {
             return Err(format!(
                 "restore remap {what} {text:?} holds a {component:?} component; refusing"
             ));
         }
+        if component.is_empty() || (drive && index == 0) {
+            continue;
+        }
+        // Windows-alias components: a restore onto a Windows or
+        // case-insensitive volume would silently land on a
+        // different file than the plan names (device names,
+        // trailing dot/space stripping, `file:stream` ADS,
+        // wildcard/reserved punctuation).
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0');
+        if reserved
+            || component.ends_with('.')
+            || component.ends_with(' ')
+            || component
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | ':'))
+        {
+            return Err(format!(
+                "restore remap {what} {text:?} holds Windows-alias component {component:?}; refusing"
+            ));
+        }
+    }
+    if drive && (unified.len() == 2 || !unified[2..].starts_with('/')) {
+        return Err(format!(
+            "restore remap {what} {text:?} is a bare or drive-relative path; refusing"
+        ));
     }
     let trimmed = unified.trim_end_matches('/');
     if trimmed.is_empty() {
         return Ok("/".to_string());
     }
+    if drive && trimmed.len() == 2 {
+        // `C:/` is the drive root, kept canonical as-is.
+        return Ok(format!("{trimmed}/"));
+    }
     Ok(trimmed.to_string())
+}
+
+fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/')
+        || (path.len() >= 3
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':'
+            && path.as_bytes()[2] == b'/')
+}
+
+/// An alternate-location target must be absolute and outside
+/// system directories: a relative/`~` target resolves against
+/// an unknown cwd/home at restore time, and a plan naming
+/// `/etc`, `/usr`, `C:/Windows` and friends (any conflict
+/// strategy, any case spelling) is a system-overwrite plan,
+/// not an alternate location.
+fn refuse_system_target(to_prefix: &str) -> Result<(), String> {
+    if !is_absolute_path(to_prefix) {
+        return Err(format!(
+            "restore remap alternate prefix {to_prefix:?} is not absolute; refusing a target that resolves against an unknown directory"
+        ));
+    }
+    let drive = to_prefix.len() >= 3 && to_prefix.as_bytes()[1] == b':';
+    if to_prefix == "/" || (drive && to_prefix.len() == 3) {
+        return Err(format!(
+            "restore remap alternate prefix {to_prefix:?} is a filesystem root; refusing"
+        ));
+    }
+    let components: Vec<String> = to_prefix
+        .split('/')
+        .filter(|c| !c.is_empty() && !(drive && c.len() == 2 && c.ends_with(':')))
+        .map(|c| c.to_lowercase())
+        .collect();
+    let first = components.first().map(String::as_str).unwrap_or("");
+    let system = if drive {
+        matches!(
+            first,
+            "windows"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+                | "system volume information"
+                | "$recycle.bin"
+                | "recovery"
+        )
+    } else {
+        matches!(
+            first,
+            "etc"
+                | "usr"
+                | "bin"
+                | "sbin"
+                | "boot"
+                | "sys"
+                | "proc"
+                | "dev"
+                | "lib"
+                | "lib64"
+                | "root"
+                | "system"
+        ) || (first == "private" && components.get(1).map(String::as_str) == Some("etc"))
+            || (matches!(first, "home" | "users" | "private") && components.len() == 1)
+    };
+    if system {
+        return Err(format!(
+            "restore remap alternate prefix {to_prefix:?} is inside a system directory; refusing"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,10 +212,13 @@ pub enum ConflictStrategy {
 
 impl ConflictStrategy {
     pub fn parse(text: &str) -> Result<ConflictStrategy, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): no trim/case repair,
+        // and no "overwrite" alias minting a second spelling
+        // of the stored overwrite-plan token.
+        match text {
             "skip" => Ok(ConflictStrategy::Skip),
             "rename" => Ok(ConflictStrategy::Rename),
-            "overwrite-plan" | "overwrite" => Ok(ConflictStrategy::OverwritePlan),
+            "overwrite-plan" => Ok(ConflictStrategy::OverwritePlan),
             other => Err(format!(
                 "restore remap conflict strategy wants skip|rename|overwrite-plan, got {other:?}"
             )),
@@ -103,12 +242,44 @@ pub struct RemapRule {
 
 impl RemapRule {
     pub fn validate(&self) -> Result<(), String> {
-        normalise_path(&self.from_prefix, "source prefix")?;
-        normalise_path(&self.to_prefix, "alternate prefix")?;
-        if self.from_prefix == self.to_prefix {
+        // Stored paths must already be canonical: a decoded or
+        // directly-built rule holding `/a/`, `C:\\a` or `/a//b`
+        // would prefix-match differently from the path it names.
+        if normalise_path(&self.from_prefix, "source prefix")? != self.from_prefix {
+            return Err(format!(
+                "restore remap source prefix {:?} is not in canonical form; refusing",
+                self.from_prefix
+            ));
+        }
+        if normalise_path(&self.to_prefix, "alternate prefix")? != self.to_prefix {
+            return Err(format!(
+                "restore remap alternate prefix {:?} is not in canonical form; refusing",
+                self.to_prefix
+            ));
+        }
+        if self.from_prefix.eq_ignore_ascii_case(&self.to_prefix) {
             return Err(format!(
                 "restore remap rule maps {:?} onto itself; refusing (not an alternate location)",
                 self.from_prefix
+            ));
+        }
+        refuse_system_target(&self.to_prefix)?;
+        // Target nested inside its own source re-enters the tree
+        // being restored (root/drive-root sources are the
+        // explicit full-restore case and stay allowed).
+        let from_is_root = self.from_prefix == "/"
+            || (self.from_prefix.len() == 3 && self.from_prefix.as_bytes()[1] == b':');
+        if !from_is_root
+            && self.to_prefix.len() > self.from_prefix.len()
+            && self
+                .to_prefix
+                .get(..self.from_prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&self.from_prefix))
+            && self.to_prefix.as_bytes()[self.from_prefix.len()] == b'/'
+        {
+            return Err(format!(
+                "restore remap alternate prefix {:?} is nested inside source {:?}; refusing",
+                self.to_prefix, self.from_prefix
             ));
         }
         Ok(())
@@ -123,8 +294,8 @@ impl RemapRule {
             .rsplit_once(':')
             .ok_or_else(|| format!("remap rule spec {spec:?} wants from>to:conflict"))?;
         let rule = RemapRule {
-            from_prefix: normalise_path(from.trim(), "source prefix")?,
-            to_prefix: normalise_path(to.trim(), "alternate prefix")?,
+            from_prefix: normalise_path(from, "source prefix")?,
+            to_prefix: normalise_path(to, "alternate prefix")?,
             conflict: ConflictStrategy::parse(conflict)?,
         };
         rule.validate()?;
@@ -143,7 +314,11 @@ impl RemapRule {
             return Some(self.to_prefix.clone());
         }
         let rest = path.strip_prefix(&self.from_prefix)?;
-        if rest.starts_with('/') {
+        if self.from_prefix.ends_with('/') {
+            // Root (`/`) or drive-root (`C:/`) source: the rest
+            // has no leading slash to join on.
+            Some(format!("{}/{}", self.to_prefix, rest))
+        } else if rest.starts_with('/') {
             Some(format!("{}{}", self.to_prefix, rest))
         } else {
             None
@@ -159,7 +334,12 @@ pub struct RestoreFile {
 
 impl RestoreFile {
     pub fn validate(&self) -> Result<(), String> {
-        normalise_path(&self.path, "file path")?;
+        if normalise_path(&self.path, "file path")? != self.path {
+            return Err(format!(
+                "restore remap file path {:?} is not in canonical form; refusing",
+                self.path
+            ));
+        }
         if self.bytes > MAX_BYTES {
             return Err(format!(
                 "restore remap file {:?} size out of bounds; refusing",
@@ -174,11 +354,9 @@ impl RestoreFile {
             .rsplit_once(':')
             .ok_or_else(|| format!("restore file spec {spec:?} wants path:bytes"))?;
         let file = RestoreFile {
-            path: normalise_path(path.trim(), "file path")?,
-            bytes: bytes
-                .trim()
-                .parse()
-                .map_err(|_| format!("restore file spec {spec:?} has a bad byte count"))?,
+            path: normalise_path(path, "file path")?,
+            bytes: crate::parse_canonical_u64(bytes)
+                .ok_or_else(|| format!("restore file spec {spec:?} has a bad byte count"))?,
         };
         file.validate()?;
         Ok(file)
@@ -211,27 +389,29 @@ impl RestoreRemapPlan {
                 self.files.len()
             ));
         }
-        let mut froms: Vec<&str> = Vec::new();
+        let mut froms: Vec<String> = Vec::new();
         for rule in &self.rules {
             rule.validate()?;
-            if froms.contains(&rule.from_prefix.as_str()) {
+            // Case-folded: on Windows/macOS volumes `/A` and
+            // `/a` are one prefix with two governing rules.
+            if froms.contains(&rule.from_prefix.to_lowercase()) {
                 return Err(format!(
                     "restore remap plan {:?} repeats source prefix {:?}; refusing",
                     self.name, rule.from_prefix
                 ));
             }
-            froms.push(&rule.from_prefix);
+            froms.push(rule.from_prefix.to_lowercase());
         }
-        let mut paths: Vec<&str> = Vec::new();
+        let mut paths: Vec<String> = Vec::new();
         for file in &self.files {
             file.validate()?;
-            if paths.contains(&file.path.as_str()) {
+            if paths.contains(&file.path.to_lowercase()) {
                 return Err(format!(
                     "restore remap plan {:?} repeats file {:?}; refusing",
                     self.name, file.path
                 ));
             }
-            paths.push(&file.path);
+            paths.push(file.path.to_lowercase());
         }
         Ok(())
     }
@@ -246,16 +426,22 @@ impl RestoreRemapPlan {
         files_spec: &str,
     ) -> Result<RestoreRemapPlan, String> {
         let mut rules: Vec<RemapRule> = Vec::new();
-        for part in rules_spec.split(';').filter(|s| !s.trim().is_empty()) {
-            rules.push(RemapRule::parse_spec(part.trim())?);
+        // Whole-empty files spec = rules-only plan; empty
+        // entries between separators poison, never filtered.
+        if !rules_spec.is_empty() {
+            for part in rules_spec.split(';') {
+                rules.push(RemapRule::parse_spec(part)?);
+            }
         }
         let mut files: Vec<RestoreFile> = Vec::new();
-        for part in files_spec.split(';').filter(|s| !s.trim().is_empty()) {
-            files.push(RestoreFile::parse_spec(part.trim())?);
+        if !files_spec.is_empty() {
+            for part in files_spec.split(';') {
+                files.push(RestoreFile::parse_spec(part)?);
+            }
         }
         let plan = RestoreRemapPlan {
-            name: name.trim().to_string(),
-            snapshot: snapshot.trim().to_string(),
+            name: name.to_string(),
+            snapshot: snapshot.to_string(),
             rules,
             files,
         };
@@ -265,6 +451,12 @@ impl RestoreRemapPlan {
 
     /// Longest-prefix mapping for one recorded path.
     pub fn mapped(&self, path: &str) -> Option<(String, &RemapRule)> {
+        // A non-canonical recorded path (`/a//x`, `/a/../etc`)
+        // must not map: the joined target would carry the
+        // traversal/alias straight into the restore plan.
+        if normalise_path(path, "file path").ok().as_deref() != Some(path) {
+            return None;
+        }
         let mut best: Option<(String, &RemapRule)> = None;
         for rule in &self.rules {
             if let Some(target) = rule.map(path) {
@@ -324,7 +516,7 @@ impl RestoreRemapPlan {
         let mut collisions = 0usize;
         for i in 0..targets.len() {
             for j in (i + 1)..targets.len() {
-                if targets[i].0 == targets[j].0 {
+                if targets[i].0.to_lowercase() == targets[j].0.to_lowercase() {
                     collisions += 1;
                     lines.push(format!(
                         "  collision: {:?} and {:?} both map to {:?} (governing strategies: {}, {}); resolve before any restore",
@@ -368,6 +560,25 @@ pub struct RestoreRemapBook {
 }
 
 impl RestoreRemapBook {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.plans.len() > MAX_PLANS {
+            return Err(format!("already {MAX_PLANS} restore remap plans; refusing"));
+        }
+        for (i, plan) in self.plans.iter().enumerate() {
+            plan.validate()?;
+            if self.plans[..i]
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&plan.name))
+            {
+                return Err(format!(
+                    "restore remap plan {:?} is recorded twice; refusing",
+                    plan.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn record(&mut self, plan: RestoreRemapPlan) -> Result<String, String> {
         plan.validate()?;
         if self
@@ -466,6 +677,7 @@ impl RestoreRemapBook {
         }
         let mut book = RestoreRemapBook::default();
         let mut current: Option<RestoreRemapPlan> = None;
+        let mut seen_file = false;
         for line in lines {
             if let Some(rest) = line.strip_prefix("plan: ") {
                 if current.is_some() {
@@ -475,6 +687,7 @@ impl RestoreRemapBook {
                 if parts.len() != 2 {
                     return Err(format!("restore remap plan record {line:?} is malformed"));
                 }
+                seen_file = false;
                 current = Some(RestoreRemapPlan {
                     name: unesc(parts[0])?,
                     snapshot: unesc(parts[1])?,
@@ -482,6 +695,11 @@ impl RestoreRemapBook {
                     files: Vec::new(),
                 });
             } else if let Some(rest) = line.strip_prefix("rule: ") {
+                if seen_file {
+                    return Err(
+                        "restore remap file splices a rule after file records; refusing".into(),
+                    );
+                }
                 let plan = current
                     .as_mut()
                     .ok_or("restore remap file has a rule outside a plan")?;
@@ -489,12 +707,19 @@ impl RestoreRemapBook {
                 if parts.len() != 3 {
                     return Err(format!("restore remap rule record {line:?} is malformed"));
                 }
+                let conflict = ConflictStrategy::parse(parts[2])?;
+                if parts[2] != conflict.key() {
+                    return Err(format!(
+                        "restore remap rule record {line:?} holds a non-canonical conflict strategy"
+                    ));
+                }
                 plan.rules.push(RemapRule {
                     from_prefix: unesc(parts[0])?,
                     to_prefix: unesc(parts[1])?,
-                    conflict: ConflictStrategy::parse(parts[2])?,
+                    conflict,
                 });
             } else if let Some(rest) = line.strip_prefix("file: ") {
+                seen_file = true;
                 let plan = current
                     .as_mut()
                     .ok_or("restore remap file has a file outside a plan")?;
@@ -504,9 +729,8 @@ impl RestoreRemapBook {
                 }
                 plan.files.push(RestoreFile {
                     path: unesc(parts[0])?,
-                    bytes: parts[1]
-                        .parse()
-                        .map_err(|_| "restore remap file has a bad byte count".to_string())?,
+                    bytes: crate::parse_canonical_u64(parts[1])
+                        .ok_or_else(|| "restore remap file has a bad byte count".to_string())?,
                 });
             } else if line == "end" {
                 let plan = current
@@ -532,27 +756,33 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of restore remap file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of restore_remap file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in restore_remap file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in restore remap file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in restore remap file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "restore remap file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn restore_remap_path(dir: &Path) -> PathBuf {
@@ -572,7 +802,8 @@ pub fn load_restore_remap(dir: &Path) -> Result<Option<RestoreRemapBook>, String
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_RESTORE_REMAP_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -589,6 +820,7 @@ pub fn load_restore_remap(dir: &Path) -> Result<Option<RestoreRemapBook>, String
 }
 
 pub fn save_restore_remap(dir: &Path, book: &RestoreRemapBook) -> Result<PathBuf, String> {
+    book.validate()?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = restore_remap_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -719,5 +951,171 @@ mod tests {
             assert!(save_restore_remap(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof71_system_relative_and_nested_targets_refuse() {
+        for spec in [
+            "/home/user>/etc:overwrite-plan",
+            "/home/user>/:skip",
+            "/home/user>/usr/local:rename",
+            "/home/user>/ETC:skip",
+            "/home/user>/boot/efi:skip",
+            "/home/user>/root/restore:skip",
+            "/home/user>/home:skip",
+            "C:\\Users\\a>C:\\Windows\\System32:overwrite-plan",
+            "C:\\Users\\a>C:\\:skip",
+            "/home/user>etc/restore:skip",
+            "/home/user>~/restore:skip",
+            "/a>/a/restore:rename",
+            "/a>/A:skip",
+        ] {
+            assert!(RemapRule::parse_spec(spec).is_err(), "{spec}");
+        }
+        assert!(RemapRule::parse_spec("/home/user>/mnt/restore:rename").is_ok());
+        assert!(RemapRule::parse_spec("/home/user>/home/user2/restore:rename").is_ok());
+    }
+
+    #[test]
+    fn proof71_noncanonical_and_windows_alias_paths_refuse() {
+        for spec in [
+            "//server/share:1",
+            "/a//b:1",
+            "/a/CON.txt:1",
+            "/a/NUL:1",
+            "/a/file.:1",
+            "/a/file:stream:1",
+        ] {
+            assert!(RestoreFile::parse_spec(spec).is_err(), "{spec}");
+        }
+        let trailing = RemapRule {
+            from_prefix: "/a/".into(),
+            to_prefix: "/out".into(),
+            conflict: ConflictStrategy::Skip,
+        };
+        assert!(trailing.validate().is_err());
+        let backslash = RemapRule {
+            from_prefix: "C:\\a".into(),
+            to_prefix: "/out".into(),
+            conflict: ConflictStrategy::Skip,
+        };
+        assert!(backslash.validate().is_err());
+        assert!(RestoreFile {
+            path: "/a//x".into(),
+            bytes: 1
+        }
+        .validate()
+        .is_err());
+        assert!(RestoreFile {
+            path: "/a/file ".into(),
+            bytes: 1
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn proof71_case_fold_duplicates_and_collisions() {
+        assert!(RestoreRemapPlan::parse_spec("p", "s", "/A>/out1:skip;/a>/out2:skip", "").is_err());
+        assert!(
+            RestoreRemapPlan::parse_spec("p", "s", "/a>/out:skip", "/a/X.txt:1;/a/x.txt:2")
+                .is_err()
+        );
+        let colliding = RestoreRemapPlan::parse_spec(
+            "p",
+            "s",
+            "/a>/out:skip;/b>/OUT:rename",
+            "/a/x.txt:1;/b/X.txt:2",
+        )
+        .unwrap();
+        let lines = colliding.plan_lines().join("\n");
+        assert!(lines.contains("1 collision(s)"), "{lines}");
+    }
+
+    #[test]
+    fn proof71_canonical_bytes_and_decode_strictness() {
+        assert!(RestoreFile::parse_spec("/a/x:+1").is_err());
+        assert!(RestoreFile::parse_spec("/a/x:001").is_err());
+        let head = "crabby-backup-restore-remap v1\nplan: p|s\n";
+        // Spliced order: file record before the rule record.
+        assert!(RestoreRemapBook::decode(&format!(
+            "{head}file: /a/x|1\nrule: /a|/out|skip\nend\n"
+        ))
+        .is_err());
+        assert!(RestoreRemapBook::decode(&format!(
+            "{head}rule: /a|/out|skip\nfile: /a/x|001\nend\n"
+        ))
+        .is_err());
+        assert!(RestoreRemapBook::decode(&format!("{head}rule: /a|/out|SKIP\nend\n")).is_err());
+        assert!(RestoreRemapBook::decode(&format!("{head}rule: /a|/out/|skip\nend\n")).is_err());
+        assert!(
+            RestoreRemapBook::decode(&format!("{head}rule: /a|/etc|overwrite-plan\nend\n"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn proof71_invisible_format_identities_refuse() {
+        assert!(RestoreRemapPlan::parse_spec("plan\u{202e}txt", "s", "/a>/out:skip", "").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p", "snap\u{200b}1", "/a>/out:skip", "").is_err());
+        assert!(RestoreFile::parse_spec("/a/\u{feff}x:1").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p\u{2028}forged", "s", "/a>/out:skip", "").is_err());
+    }
+
+    #[test]
+    fn proof71_save_validates_book() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup-restore-remap-proof71-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let book = RestoreRemapBook {
+            plans: vec![RestoreRemapPlan {
+                name: "p".into(),
+                snapshot: "s".into(),
+                rules: vec![RemapRule {
+                    from_prefix: "/a".into(),
+                    to_prefix: "/etc".into(),
+                    conflict: ConflictStrategy::OverwritePlan,
+                }],
+                files: Vec::new(),
+            }],
+        };
+        assert!(save_restore_remap(&dir, &book).is_err());
+        assert!(!restore_remap_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof71_mapped_rejects_noncanonical_and_maps_root() {
+        let plan = RestoreRemapPlan::parse_spec("p", "s", "/a>/out:skip", "").unwrap();
+        assert_eq!(
+            plan.mapped("/a/x").map(|(t, _)| t),
+            Some("/out/x".to_string())
+        );
+        assert!(plan.mapped("/a//x").is_none());
+        assert!(plan.mapped("/a/../etc/passwd").is_none());
+        assert!(plan.mapped("/a\\x").is_none());
+        let root = RestoreRemapPlan::parse_spec("p", "s", "/>/mnt/restore:skip", "").unwrap();
+        assert_eq!(
+            root.mapped("/etc/hosts").map(|(t, _)| t),
+            Some("/mnt/restore/etc/hosts".to_string())
+        );
+    }
+    #[test]
+    fn proof148_remap_strategy_and_spec_exact_no_trim_repair() {
+        for bad in ["SKIP", " skip", "rename ", "overwrite"] {
+            assert!(ConflictStrategy::parse(bad).is_err(), "strategy {bad:?}");
+        }
+        for bad in [" /a>/b:skip", "/a> /b:skip", "/a>/b: skip", "/a>/b:SKIP"] {
+            assert!(RemapRule::parse_spec(bad).is_err(), "rule {bad:?}");
+        }
+        assert!(RestoreFile::parse_spec(" /a.txt:1").is_err());
+        assert!(RestoreFile::parse_spec("/a.txt: 1").is_err());
+        // Padded identity and doubled separators refuse whole.
+        assert!(RestoreRemapPlan::parse_spec(" p", "s", "/a>/b:skip", "").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip;;/c>/d:rename", "").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip", "/a.txt:1;").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip", "").is_ok());
     }
 }

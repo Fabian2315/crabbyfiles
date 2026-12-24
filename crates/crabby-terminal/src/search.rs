@@ -79,6 +79,16 @@ pub struct SearchOptions {
     pub regex: bool,
 }
 
+/// Max plain-query characters examined; longer queries
+/// match nothing instead of allocating an unbounded
+/// needle/KMP table (proof14 late audit).
+pub const MAX_QUERY_CHARS: usize = 4096;
+/// Max characters examined per line; matches past this
+/// are not found by materialising a hostile line whole.
+pub const MAX_LINE_CHARS: usize = 100_000;
+/// Max lines examined in one find.
+pub const MAX_SEARCH_LINES: usize = 200_000;
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -110,53 +120,102 @@ pub fn find_matches_with(
         // show the error instead.
         return find_matches_checked(lines, query, options).unwrap_or_default();
     }
+    if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
+        return Vec::new();
+    }
     if query.trim().is_empty() {
         return Vec::new();
     }
     let sensitive = options.case.sensitive(query);
     let needle: Vec<char> = query.chars().flat_map(|c| fold(c, sensitive)).collect();
-    let qlen = query.chars().count();
+    let qchars: Vec<char> = query.chars().collect();
+    // KMP failure table: plain find was O(n*m) on
+    // a^100k-style queries, and whole-word re-collected the
+    // query per hit (proof 12).
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
     let mut out = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
-        // Folded char stream plus, for each folded char, the cell
-        // column it came from (lowercasing can expand a char).
+    for (line_idx, line) in lines.iter().take(MAX_SEARCH_LINES).enumerate() {
+        if out.len() >= MAX_PLAIN_MATCHES {
+            break;
+        }
         let mut hay: Vec<char> = Vec::new();
         let mut cols: Vec<usize> = Vec::new();
-        for (col, c) in line.chars().enumerate() {
+        for (col, c) in line.chars().take(MAX_LINE_CHARS).enumerate() {
             for f in fold(c, sensitive) {
                 hay.push(f);
                 cols.push(col);
             }
         }
-        let cells: Vec<char> = line.chars().collect();
-        let whole_word_ok = |col: usize| -> bool {
+        let mut cells: Vec<char> = line.chars().take(MAX_LINE_CHARS + 1).collect();
+        // A match ending at the examined cap has an
+        // unexamined next cell: whole-word cannot be
+        // confirmed there (proof 16).
+        let line_truncated = cells.len() > MAX_LINE_CHARS;
+        cells.truncate(MAX_LINE_CHARS);
+        // Whole-word uses the match's actual end cell: case
+        // folding can expand one cell to several folded
+        // chars (İ -> i + combining dot), so col + qlen is
+        // not the end (proof14 late audit).
+        let whole_word_ok = |col: usize, end_col: usize| -> bool {
             if !options.whole_word {
                 return true;
             }
-            let q: Vec<char> = query.chars().collect();
-            let before_ok = !is_word_char(q[0]) || col == 0 || !is_word_char(cells[col - 1]);
-            let end = col + qlen;
-            let after_ok =
-                !is_word_char(q[q.len() - 1]) || end >= cells.len() || !is_word_char(cells[end]);
+            // Edge word-ness from query or matched cell:
+            // under fold expansion the query edge can be a
+            // combining mark while the matched cell is a
+            // word char (İ vs i + combining dot).
+            let before_word = is_word_char(qchars[0]) || is_word_char(cells[col]);
+            let after_word =
+                is_word_char(qchars[qchars.len() - 1]) || is_word_char(cells[end_col - 1]);
+            let before_ok = !before_word || col == 0 || !is_word_char(cells[col - 1]);
+            let after_ok = !after_word
+                || (end_col < cells.len() && !is_word_char(cells[end_col]))
+                || (end_col >= cells.len() && !line_truncated);
             before_ok && after_ok
         };
+        let mut matched = 0usize; // needle prefix length
         let mut i = 0usize;
-        while i + needle.len() <= hay.len() {
-            if hay[i..i + needle.len()] == needle[..] && whole_word_ok(cols[i]) {
-                out.push(SearchMatch {
-                    line: line_idx,
-                    col: cols[i],
-                    len: qlen,
-                });
-                // Resume after this match's cells, not after the
-                // folded needle, so expansions cannot re-match
-                // inside the same cells.
-                let end_col = cols[i] + qlen;
-                while i < hay.len() && cols[i] < end_col {
-                    i += 1;
+        while i < hay.len() && out.len() < MAX_PLAIN_MATCHES {
+            while matched > 0 && hay[i] != needle[matched] {
+                matched = fail[matched - 1];
+            }
+            if hay[i] == needle[matched] {
+                matched += 1;
+            }
+            i += 1;
+            if matched == needle.len() {
+                let start = i - needle.len();
+                // Matches must align to cell boundaries in
+                // the haystack: starting or ending inside a
+                // fold expansion is not a cell match.
+                let starts_at_cell = start == 0 || cols[start] != cols[start - 1];
+                let ends_at_cell = i >= hay.len() || cols[i] != cols[i - 1];
+                let col = cols[start];
+                let end_col = cols[i - 1] + 1;
+                if starts_at_cell && ends_at_cell && whole_word_ok(col, end_col) {
+                    out.push(SearchMatch {
+                        line: line_idx,
+                        col,
+                        len: end_col - col,
+                    });
+                    // Resume after this match's cells.
+                    while i < hay.len() && cols[i] < end_col {
+                        i += 1;
+                    }
+                    matched = 0;
+                } else {
+                    matched = fail[matched - 1];
                 }
-            } else {
-                i += 1;
             }
         }
     }
@@ -165,9 +224,11 @@ pub fn find_matches_with(
 
 /// Match cap for regex find. Scrollback is bounded (2,000
 /// lines of grid width), so this only bites on a pattern like
-/// `.` over a huge grid; plain find keeps its historical
-/// uncapped behaviour.
+/// `.` over a huge grid.
 pub const MAX_REGEX_MATCHES: usize = 100_000;
+/// Match cap for plain find (proof 12): a one-char query over
+/// hostile scrollback must not mint unbounded matches.
+pub const MAX_PLAIN_MATCHES: usize = 100_000;
 
 /// [`find_matches_with`] that reports a regex pattern error
 /// instead of returning no matches, so the find bar can show
@@ -191,8 +252,13 @@ pub fn find_matches_checked(
     };
     let re = crate::regex::Regex::new(query, !sensitive)?;
     let mut out = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
-        let cells: Vec<char> = line.chars().collect();
+    for (line_idx, line) in lines.iter().take(MAX_SEARCH_LINES).enumerate() {
+        let mut cells: Vec<char> = line.chars().take(MAX_LINE_CHARS + 1).collect();
+        // A match ending at the examined cap may be
+        // anchored (`$`, whole-word) on a boundary that
+        // is not the line's: refuse it (proof 16).
+        let line_truncated = cells.len() > MAX_LINE_CHARS;
+        cells.truncate(MAX_LINE_CHARS);
         let mut from = 0usize;
         while from <= cells.len() && out.len() < MAX_REGEX_MATCHES {
             let Some((start, end)) = re.search_from(&cells, from) else {
@@ -203,6 +269,10 @@ pub fn find_matches_checked(
                 // it so a pattern like `a*` still finds the
                 // non-empty runs after a gap.
                 from = end + 1;
+                continue;
+            }
+            if line_truncated && end >= cells.len() {
+                from = start + 1;
                 continue;
             }
             if options.whole_word && !regex_whole_word_ok(&cells, start, end) {
@@ -237,6 +307,12 @@ fn regex_whole_word_ok(cells: &[char], start: usize, end: usize) -> bool {
 /// backward at the last.
 pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> Option<usize> {
     if matches.is_empty() {
+        return None;
+    }
+    // A forged/stale `current` past the end refuses
+    // instead of clamping into wrong navigation
+    // (proof16 supplement; supersedes proof9 clamp).
+    if current.is_some_and(|i| i >= matches.len()) {
         return None;
     }
     Some(match (current, forward) {
@@ -276,14 +352,18 @@ pub struct HighlightSpan {
 /// paint nothing and are dropped. Output is sorted by
 /// (line, start) so the painter can walk it once.
 pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<HighlightSpan> {
+    // Forged matches: examined count, column and length
+    // capped to the searched-line domain so no unbounded
+    // paint range is minted (proof16 supplement).
     let mut spans: Vec<HighlightSpan> = matches
         .iter()
+        .take(MAX_PLAIN_MATCHES)
         .enumerate()
-        .filter(|(_, m)| m.len > 0)
+        .filter(|(_, m)| m.len > 0 && m.col <= MAX_LINE_CHARS)
         .map(|(i, m)| HighlightSpan {
             line: m.line,
             start: m.col,
-            end: m.col.saturating_add(m.len),
+            end: m.col.saturating_add(m.len.min(MAX_LINE_CHARS)),
             current: current == Some(i),
         })
         .collect();
@@ -305,12 +385,27 @@ pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<H
 /// needs, via binary search over [`highlight_spans`] output
 /// (which is sorted by line).
 pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
-    let lo = spans.partition_point(|s| s.line < line);
-    let hi = spans.partition_point(|s| s.line <= line);
-    if lo >= hi {
-        &[]
+    // Sorted input (highlight_spans output) takes the
+    // binary-search path; unsorted forged input must not
+    // silently return the wrong rows, so fall back to the
+    // first contiguous run for the line (proof16
+    // supplement).
+    if spans.windows(2).all(|w| w[0].line <= w[1].line) {
+        let lo = spans.partition_point(|s| s.line < line);
+        let hi = spans.partition_point(|s| s.line <= line);
+        if lo >= hi {
+            &[]
+        } else {
+            &spans[lo..hi]
+        }
     } else {
-        &spans[lo..hi]
+        match spans.iter().position(|s| s.line == line) {
+            Some(start) => {
+                let end = start + spans[start..].iter().take_while(|s| s.line == line).count();
+                &spans[start..end]
+            }
+            None => &[],
+        }
     }
 }
 

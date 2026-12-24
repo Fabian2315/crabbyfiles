@@ -133,7 +133,9 @@ impl ViewState {
         self.page.saturating_add(1) < self.page_count
     }
     pub fn can_prev(&self) -> bool {
-        self.page > 0
+        // No pages (or a forged page past the end clamped
+        // to the only page) has nowhere to go back to.
+        self.page_count > 0 && self.page.min(self.page_count - 1) > 0
     }
 
     /// Parse a 1-based page number typed by the user ("3" -> page
@@ -217,6 +219,9 @@ impl ViewState {
         {
             return 1.0;
         }
+        // Negative padding is forged geometry, not extra
+        // room: it inflated the fit scale to the cap.
+        let padding = padding.max(0.0);
         let avail_w = (viewport_w - padding).max(10.0);
         let avail_h = (viewport_h - padding).max(10.0);
         let scale = match self.zoom {
@@ -469,5 +474,29 @@ mod proof17_tests {
         assert_eq!(v.page, 1);
         assert_eq!(v.goto_typed("12a"), None);
         assert_eq!(v.goto_typed(""), None);
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_negative_padding_cannot_inflate_fit_scale() {
+        let v = ViewState::new(1);
+        let honest = v.effective_scale(800.0, 1000.0, 612.0, 792.0, 0.0);
+        let forged = v.effective_scale(800.0, 1000.0, 612.0, 792.0, -10_000.0);
+        assert_eq!(forged, honest, "negative padding inflated fit scale");
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_can_prev_false_with_no_pages() {
+        let mut v = ViewState::new(0);
+        v.page = 5;
+        assert!(!v.can_prev());
+        assert!(!v.can_next());
     }
 }

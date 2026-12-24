@@ -19,8 +19,11 @@
 //! Kill uses
 //! The Startup tab (`startup` module) reads Linux XDG autostart
 //! `.desktop` files with user-shadows-system precedence and
-//! enables/disables by writing the user override; Windows/macOS
-//! startup backends do not exist yet and say so. Kill uses
+//! enables/disables by writing the user override, macOS
+//! LaunchAgents (XML and binary plists), and the Windows
+//! Startup folders plus registry Run/RunOnce keys with
+//! `StartupApproved` state (`.lnk` targets resolved for
+//! display by the `startup_binary` parsers). Kill uses
 //! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
 //! set-priority work on both: SIGSTOP/SIGCONT + `renice` on Unix,
 //! `NtSuspendProcess`/`NtResumeProcess` + `SetPriorityClass` on
@@ -31,9 +34,11 @@ pub mod bounded;
 pub mod history;
 pub mod insights;
 pub mod inspector;
+pub mod proctree;
 pub mod report;
 pub mod resource;
 pub mod startup;
+pub mod startup_binary;
 
 pub use resource::{
     filter_disks,
@@ -79,6 +84,8 @@ pub use insights::{
     StateCounts, SubtreeSummary, MAX_FINDINGS_PER_KIND,
 };
 
+pub use proctree::{canonical_rows, parent_link_plausible, protected_reason};
+
 pub use inspector::{
     classify_fd_target, decode_signal_mask, format_cpu_list, inspect_process,
     inspect_process_verified, parse_cgroup, parse_cpu_list, parse_limits, parse_smaps_rollup,
@@ -107,11 +114,26 @@ pub use report::{
 };
 
 pub use startup::{
-    autostart_dirs_from_env, filter_startup, launch_agent_dirs_from_env, parse_desktop_entry,
-    parse_launch_agent, parse_plist_dict, plist_get, scan_launch_agents_in, scan_startup,
-    scan_startup_in, scan_windows_startup_dirs, set_desktop_key, set_plist_disabled,
-    set_startup_enabled, windows_startup_dirs_from_env, ParsedDesktop, ParsedLaunchAgent,
-    PlistValue, StartupEntry, StartupKind, StartupScan, StartupSource, StartupStatus,
+    autostart_dirs_from_env, build_windows_registry_entries, decode_registry_string,
+    decode_startup_approved, dedupe_windows_run_records, filetime_from_unix, filetime_to_unix,
+    filter_startup, launch_agent_dirs_from_env, launch_daemon_dirs,
+    merge_windows_registry_into_scan, parse_desktop_entry, parse_launch_agent,
+    parse_launch_agent_bytes, parse_launch_daemon, parse_launch_daemon_bytes, parse_plist_dict,
+    parse_windows_run_command, parse_windows_run_record, parse_xdg_exec_command, plist_get,
+    scan_launch_agents_in, scan_launch_daemons_in, scan_macos_launchd_in, scan_startup,
+    scan_startup_in, scan_windows_startup, scan_windows_startup_dirs, set_desktop_key,
+    set_plist_disabled, set_startup_enabled, windows_registry_scope_of,
+    windows_startup_dirs_from_env, ParsedDesktop, ParsedLaunchAgent, ParsedStartupCommand,
+    PlistValue, RegistryValueIssue, StartupApprovedState, StartupCommandIssue, StartupEntry,
+    StartupKind, StartupScan, StartupSource, StartupStatus, WindowsRegistryKeyData,
+    WindowsRegistryScanStats, WindowsRegistryValue, WindowsRunRecord, WindowsRunScope,
+    MAX_LNK_BYTES, MAX_REGISTRY_VALUES_PER_KEY, MAX_REGISTRY_VALUE_BYTES, REG_BINARY,
+    REG_EXPAND_SZ, REG_SZ,
+};
+
+pub use startup_binary::{
+    parse_binary_plist_dict, parse_windows_shortcut, set_binary_plist_disabled,
+    write_binary_plist_dict, ParsedWindowsShortcut,
 };
 
 /// Windows priority class (platform layer). Re-exported so the UI
@@ -122,17 +144,72 @@ pub use platform::process_control::PriorityClass;
 
 use std::collections::HashMap;
 
+/// Canonical kernel decimal: digits only, no sign, no leading
+/// zero unless the value is exactly `0`. Rust's `parse` also
+/// accepts `+1`/`001`, which `/proc` never prints — accepting
+/// them lets a fake/hostile file pass as kernel output.
+fn canon_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn canon_u32(s: &str) -> Option<u32> {
+    canon_u64(s).and_then(|v| u32::try_from(v).ok())
+}
+
+/// Canonical kernel fixed-point with exactly two decimals
+/// (`12.34`, loadavg/PSI form), bounded by `max`.
+fn canon_decimal2(s: &str, max: f32) -> Option<f32> {
+    let (int, frac) = s.split_once('.')?;
+    if frac.len() != 2 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    canon_u64(int)?;
+    let v: f32 = s.parse().ok()?;
+    (v.is_finite() && (0.0..=max).contains(&v)).then_some(v)
+}
+
+/// Control / invisible-format / bidi / noncharacter code points
+/// that must never ride in a displayed kernel-supplied name.
+fn is_hostile_name_char(c: char) -> bool {
+    let u = c as u32;
+    c.is_control()
+        || matches!(u,
+            0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+            | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF0..=0xFFFF
+            | 0xFDD0..=0xFDEF)
+        || (u & 0xFFFE) == 0xFFFE
+}
+
 /// Parse `/proc/<pid>/io`. Only `read_bytes`/`write_bytes` (bytes
 /// that reached the storage layer) are kept; the char-level
 /// counters include pipes/terminals and would mislead as "disk I/O".
 pub fn parse_proc_io(text: &str) -> (Option<u64>, Option<u64>) {
+    // A duplicate key poisons that counter (even a malformed
+    // second line): last-wins would let a fake tail overwrite
+    // the kernel's value, first-wins the reverse.
     let mut read = None;
     let mut write = None;
+    let mut seen_read = false;
+    let mut seen_write = false;
     for line in text.lines().take(64) {
-        if let Some(v) = line.strip_prefix("read_bytes:") {
-            read = v.trim().parse().ok();
-        } else if let Some(v) = line.strip_prefix("write_bytes:") {
-            write = v.trim().parse().ok();
+        if line.starts_with("read_bytes:") {
+            if seen_read {
+                read = None;
+            } else {
+                seen_read = true;
+                read = line.strip_prefix("read_bytes: ").and_then(canon_u64);
+            }
+        } else if line.starts_with("write_bytes:") {
+            if seen_write {
+                write = None;
+            } else {
+                seen_write = true;
+                write = line.strip_prefix("write_bytes: ").and_then(canon_u64);
+            }
         }
     }
     (read, write)
@@ -170,16 +247,32 @@ impl Pressure {
 
 /// Extract `some avg10=` from one `/proc/pressure/*` file body.
 pub fn parse_pressure_some_avg10(text: &str) -> Option<f32> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("some ") {
-            for field in rest.split_whitespace() {
-                if let Some(v) = field.strip_prefix("avg10=") {
-                    return v.parse().ok();
+    // Exactly one `some` line carrying exactly one canonical
+    // avg10 in 0..=100: NaN/inf/negative/over-100/scientific
+    // values and duplicates are unavailable, never a stall %.
+    let mut found: Option<f32> = None;
+    let mut saw_some = false;
+    for line in text.lines().take(64) {
+        if line != "some" && !line.starts_with("some ") {
+            continue;
+        }
+        if saw_some {
+            return None;
+        }
+        saw_some = true;
+        for field in line.split_whitespace().skip(1).take(16) {
+            if let Some(v) = field.strip_prefix("avg10=") {
+                if found.is_some() {
+                    return None;
+                }
+                found = canon_decimal2(v, 100.0);
+                if found.is_none() {
+                    return None;
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// Clock ticks per second (`USER_HZ`). 100 on Linux x86_64/arm64, which
@@ -263,28 +356,49 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
     if close <= open {
         return None;
     }
-    let pid: u32 = stat[..open].trim().parse().ok()?;
-    // comm is kernel-capped at 15 chars on Linux, but the
-    // parser must not trust that: a hostile/fake stat line
-    // cannot mint an unbounded process name.
-    let name = bounded::truncate_chars(&stat[open + 1..close], bounded::MAX_NAME_CHARS);
+    // Kernel form is `<pid> (<comm>) <state> ...`: canonical
+    // non-zero pid, comm non-empty with no control/format
+    // spoofing chars (comm is kernel-capped at 15 chars, but
+    // the parser must not trust that for length either).
+    let pid = canon_u32(stat[..open].strip_suffix(' ')?).filter(|p| *p > 0)?;
+    let raw_name = &stat[open + 1..close];
+    if raw_name.is_empty() || raw_name.chars().any(is_hostile_name_char) {
+        return None;
+    }
+    let name = bounded::truncate_chars(raw_name, bounded::MAX_NAME_CHARS);
     let rest: Vec<&str> = stat[close + 1..].split_whitespace().take(64).collect();
+    // Fields through vsize (23) must all be present; a short
+    // line is not a process row with invented defaults.
+    if rest.len() < 21 {
+        return None;
+    }
     let get = |field: usize| rest.get(field - 3).copied();
-    let num = |field: usize| get(field).and_then(|v| v.parse::<u64>().ok());
+    let num = |field: usize| get(field).and_then(canon_u64);
+    let state_token = get(3)?;
+    let mut state_chars = state_token.chars();
+    let state = state_chars.next()?;
+    if state_chars.next().is_some()
+        || !matches!(
+            state,
+            'R' | 'S' | 'D' | 'Z' | 'T' | 't' | 'W' | 'X' | 'x' | 'K' | 'P' | 'I'
+        )
+    {
+        return None;
+    }
     Some(ProcInfo {
         pid,
         ppid: u32::try_from(num(4)?).ok()?,
-        start_ticks: num(22).unwrap_or(0),
+        start_ticks: num(22)?,
         name,
         cmdline: String::new(),
         user: String::new(),
         uid: 0,
-        state: get(3)?.chars().next()?,
+        state,
         ticks: num(14)?.saturating_add(num(15)?),
         rss_kb: 0,
-        vsize_kb: num(23).unwrap_or(0) / 1024,
+        vsize_kb: num(23)? / 1024,
         swap_kb: 0,
-        threads: u32::try_from(num(20).unwrap_or(1)).unwrap_or(u32::MAX),
+        threads: u32::try_from(num(20)?).ok()?,
         io_read_bytes: None,
         io_write_bytes: None,
         fd_count: None,
@@ -294,41 +408,77 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
 
 /// Fold `/proc/<pid>/status` fields (VmRSS, VmSwap, Uid, Threads) in.
 pub fn apply_status(p: &mut ProcInfo, status: &str) {
+    // Duplicate keys poison that field back to its pre-existing
+    // value; a malformed/wrong-unit value leaves it untouched.
+    // Neither last-wins nor an invented zero is kernel truth.
+    let original = (p.rss_kb, p.swap_kb, p.uid, p.threads);
+    let mut seen = [false; 4];
     for line in status.lines().take(256) {
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
-        let first = v.split_whitespace().next().unwrap_or("");
-        // An all-digits value too large for u64 saturates
-        // instead of becoming an invented 0; a malformed
-        // value leaves the field as it was.
-        let sat = |v: &str| -> Option<u64> {
-            v.parse().ok().or_else(|| {
-                (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then_some(u64::MAX)
-            })
+        let slot = match k {
+            "VmRSS" => 0,
+            "VmSwap" => 1,
+            "Uid" => 2,
+            "Threads" => 3,
+            _ => continue,
         };
-        match k {
-            "VmRSS" => {
-                if let Some(n) = sat(first) {
+        if seen[slot] {
+            match slot {
+                0 => p.rss_kb = original.0,
+                1 => p.swap_kb = original.1,
+                2 => p.uid = original.2,
+                _ => p.threads = original.3,
+            }
+            continue;
+        }
+        seen[slot] = true;
+        if !v.starts_with(['\t', ' ']) {
+            continue;
+        }
+        let fields: Vec<&str> = v.split_whitespace().take(8).collect();
+        // An all-digits canonical value too large for u64
+        // saturates instead of becoming an invented 0.
+        let sat_kb = |f: &[&str]| -> Option<u64> {
+            if f.len() != 2 || f[1] != "kB" {
+                return None;
+            }
+            let n = f[0];
+            if n.is_empty()
+                || !n.bytes().all(|b| b.is_ascii_digit())
+                || (n.len() > 1 && n.starts_with('0'))
+            {
+                return None;
+            }
+            Some(n.parse().unwrap_or(u64::MAX))
+        };
+        match slot {
+            0 => {
+                if let Some(n) = sat_kb(&fields) {
                     p.rss_kb = n;
                 }
             }
-            "VmSwap" => {
-                if let Some(n) = sat(first) {
+            1 => {
+                if let Some(n) = sat_kb(&fields) {
                     p.swap_kb = n;
                 }
             }
-            "Uid" => {
-                if let Ok(n) = first.parse() {
-                    p.uid = n;
+            2 => {
+                // Real, effective, saved, fs uids: 1..=4, all
+                // canonical, or the line is not trusted at all.
+                if (1..=4).contains(&fields.len()) && fields.iter().all(|f| canon_u32(f).is_some())
+                {
+                    p.uid = canon_u32(fields[0]).unwrap_or(p.uid);
                 }
             }
-            "Threads" => {
-                if let Ok(n) = first.parse() {
-                    p.threads = n;
+            _ => {
+                if fields.len() == 1 {
+                    if let Some(n) = canon_u32(fields[0]) {
+                        p.threads = n;
+                    }
                 }
             }
-            _ => {}
         }
     }
 }
@@ -372,18 +522,50 @@ pub fn parse_cmdline(raw: &[u8], name: &str) -> String {
 
 /// uid -> username from `/etc/passwd` contents.
 pub fn parse_passwd(text: &str) -> HashMap<u32, String> {
-    let mut map = HashMap::new();
+    // Exactly the 7-field passwd grammar with canonical
+    // uid/gid. A duplicate uid or name poisons both entries:
+    // either could be the spoof, so neither is attributable.
+    let mut map: HashMap<u32, String> = HashMap::new();
+    let mut poison_uids = std::collections::HashSet::new();
+    let mut poison_names = std::collections::HashSet::new();
+    let clean = |v: &str| {
+        !v.is_empty()
+            && !v
+                .chars()
+                .any(|c| c.is_whitespace() || is_hostile_name_char(c))
+    };
     for line in text.lines().take(65_536) {
         if map.len() >= 8_192 {
             break;
         }
-        let mut f = line.split(':');
-        if let (Some(name), Some(_), Some(uid)) = (f.next(), f.next(), f.next()) {
-            if let Ok(uid) = uid.parse() {
-                map.entry(uid)
-                    .or_insert_with(|| bounded::truncate_chars(name, bounded::MAX_USER_CHARS));
-            }
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7 {
+            continue;
         }
+        let (name, passwd, gecos, home, shell) = (f[0], f[1], f[4], f[5], f[6]);
+        let (Some(uid), Some(_gid)) = (canon_u32(f[2]), canon_u32(f[3])) else {
+            continue;
+        };
+        if !clean(name)
+            || name.starts_with(['#', '+', '-'])
+            || name.chars().count() > bounded::MAX_USER_CHARS
+            || !clean(passwd)
+            || gecos.chars().any(is_hostile_name_char)
+            || !clean(home)
+            || !clean(shell)
+        {
+            continue;
+        }
+        if poison_uids.contains(&uid) || poison_names.contains(name) {
+            continue;
+        }
+        if map.contains_key(&uid) || map.values().any(|n| n == name) {
+            map.retain(|u, n| *u != uid && n != name);
+            poison_uids.insert(uid);
+            poison_names.insert(name.to_string());
+            continue;
+        }
+        map.insert(uid, name.to_string());
     }
     map
 }
@@ -410,31 +592,88 @@ impl CpuTimes {
 /// Fields: user nice system idle iowait irq softirq steal guest guest_nice.
 /// guest is already inside user, so total sums the first 8 only.
 pub fn parse_proc_stat(text: &str) -> (CpuTimes, Vec<CpuTimes>) {
+    // A row whose counters do not all parse canonically is
+    // dropped whole — never filter-mapped, which would shift
+    // later counters into idle's slot and invent a busy%.
+    // Duplicate aggregate/core rows poison that entity.
     let mut total = CpuTimes::default();
-    let mut cores = Vec::new();
+    let mut saw_total = false;
+    let mut cores: Vec<(u32, CpuTimes)> = Vec::new();
+    let mut poison_cores = std::collections::HashSet::new();
     for line in text.lines().take(4_096) {
         let mut it = line.split_whitespace();
         let Some(label) = it.next() else { continue };
-        if !label.starts_with("cpu") {
+        let core_id = if label == "cpu" {
+            None
+        } else if let Some(rest) = label.strip_prefix("cpu") {
+            match canon_u32(rest) {
+                Some(id) => Some(id),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        let duplicate = match core_id {
+            None => {
+                let d = saw_total;
+                saw_total = true;
+                if d {
+                    total = CpuTimes::default();
+                }
+                d
+            }
+            Some(id) => {
+                if poison_cores.contains(&id) {
+                    continue;
+                }
+                if cores.iter().any(|(c, _)| *c == id) {
+                    cores.retain(|(c, _)| *c != id);
+                    poison_cores.insert(id);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if duplicate {
             continue;
         }
-        let vals: Vec<u64> = it.take(16).filter_map(|v| v.parse().ok()).collect();
-        if vals.len() < 5 {
+        let raw: Vec<&str> = it.take(16).collect();
+        if !(5..=10).contains(&raw.len()) {
+            continue;
+        }
+        let mut vals = [0u64; 10];
+        let mut ok = true;
+        for (slot, v) in vals.iter_mut().zip(&raw) {
+            match canon_u64(v) {
+                Some(n) => *slot = n,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
             continue;
         }
         let t = CpuTimes {
             // Saturating: hostile counters near u64::MAX must
             // not overflow-panic the sampler.
-            total: vals.iter().take(8).fold(0u64, |a, v| a.saturating_add(*v)),
+            total: vals[..raw.len().min(8)]
+                .iter()
+                .fold(0u64, |a, v| a.saturating_add(*v)),
             idle: vals[3].saturating_add(vals[4]),
         };
-        if label == "cpu" {
-            total = t;
-        } else if label[3..].chars().all(|c| c.is_ascii_digit()) && cores.len() < 1_024 {
-            cores.push(t);
+        match core_id {
+            None => total = t,
+            Some(id) => {
+                if cores.len() < 1_024 {
+                    cores.push((id, t));
+                }
+            }
         }
     }
-    (total, cores)
+    (total, cores.into_iter().map(|(_, t)| t).collect())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -471,22 +710,66 @@ fn pct(part: u64, whole: u64) -> f32 {
 }
 
 pub fn parse_meminfo(text: &str) -> MemInfo {
-    let get = |k: &str| {
-        text.lines()
-            .take(256)
-            .find_map(|l| l.strip_prefix(k))
-            .and_then(|v| v.split_whitespace().next())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    };
-    MemInfo {
-        total_kb: get("MemTotal:"),
-        avail_kb: get("MemAvailable:"),
-        free_kb: get("MemFree:"),
-        cached_kb: get("Cached:"),
-        swap_total_kb: get("SwapTotal:"),
-        swap_free_kb: get("SwapFree:"),
+    // Exact `<Key>: <canonical> kB` grammar; a duplicate key
+    // poisons that field to unknown (0), and a component
+    // larger than its total (or present without one) is
+    // inconsistent kernel data, not a usable value.
+    let mut m = MemInfo::default();
+    let mut seen = [false; 6];
+    for line in text.lines().take(256) {
+        let Some((key, v)) = line.split_once(':') else {
+            continue;
+        };
+        let slot = match key {
+            "MemTotal" => 0,
+            "MemAvailable" => 1,
+            "MemFree" => 2,
+            "Cached" => 3,
+            "SwapTotal" => 4,
+            "SwapFree" => 5,
+            _ => continue,
+        };
+        if seen[slot] {
+            match slot {
+                0 => m.total_kb = 0,
+                1 => m.avail_kb = 0,
+                2 => m.free_kb = 0,
+                3 => m.cached_kb = 0,
+                4 => m.swap_total_kb = 0,
+                _ => m.swap_free_kb = 0,
+            }
+            continue;
+        }
+        seen[slot] = true;
+        let fields: Vec<&str> = v.split_whitespace().take(4).collect();
+        if fields.len() != 2 || fields[1] != "kB" {
+            continue;
+        }
+        let Some(n) = canon_u64(fields[0]) else {
+            continue;
+        };
+        match slot {
+            0 => m.total_kb = n,
+            1 => m.avail_kb = n,
+            2 => m.free_kb = n,
+            3 => m.cached_kb = n,
+            4 => m.swap_total_kb = n,
+            _ => m.swap_free_kb = n,
+        }
     }
+    if m.avail_kb > m.total_kb {
+        m.avail_kb = 0;
+    }
+    if m.free_kb > m.total_kb {
+        m.free_kb = 0;
+    }
+    if m.cached_kb > m.total_kb {
+        m.cached_kb = 0;
+    }
+    if m.swap_free_kb > m.swap_total_kb {
+        m.swap_free_kb = 0;
+    }
+    m
 }
 
 /// Which process sampler produced (or would produce) a snapshot.
@@ -935,15 +1218,12 @@ fn sample_linux() -> SystemSnapshot {
 }
 
 pub fn parse_loadavg(text: &str) -> (f32, f32, f32) {
-    // Non-finite/negative/hostile magnitudes become 0 or the
-    // cap, never NaN/inf poisoning health thresholds.
-    let mut it = text.split_whitespace().map(|v| {
-        v.parse::<f32>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(|n| n.clamp(0.0, 100_000.0))
-            .unwrap_or(0.0)
-    });
+    // Canonical two-decimal kernel loads only: NaN/inf/
+    // negative/scientific/over-cap values become the unknown
+    // 0 slot, never clamped into a plausible-looking load.
+    let mut it = text
+        .split_whitespace()
+        .map(|v| canon_decimal2(v, 100_000.0).unwrap_or(0.0));
     (
         it.next().unwrap_or(0.0),
         it.next().unwrap_or(0.0),
@@ -1189,15 +1469,25 @@ impl SortKey {
     }
 }
 
+fn sane_cpu(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-1_000_000.0, 1_000_000.0)
+    }
+}
+
 /// Sort in place; `descending` is the natural direction for numeric
 /// keys (biggest first) and reversed-alphabetical for Name.
 pub fn sort_rows(rows: &mut [ProcRow], key: SortKey, descending: bool) {
     rows.sort_by(|a, b| {
         let ord = match key {
-            SortKey::Cpu => a
-                .cpu_pct
-                .partial_cmp(&b.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
+            // Sanitised before comparing: NaN treated as
+            // equal to everything is a non-transitive
+            // comparator (sort order undefined, may panic).
+            // Non-finite counts as 0, infinities clamp to the
+            // tracker's own cap; real values order as-is.
+            SortKey::Cpu => sane_cpu(a.cpu_pct).total_cmp(&sane_cpu(b.cpu_pct)),
             SortKey::Memory => a.proc.rss_kb.cmp(&b.proc.rss_kb),
             SortKey::Name => a
                 .proc
@@ -1251,25 +1541,28 @@ pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
 
 // ---------- process tree / priority ----------
 
-/// Direct children of `pid` in this snapshot.
+/// Direct children of `pid` in this snapshot, under the
+/// canonical process-tree model ([`proctree`]): duplicate
+/// pids count once, and a child whose recorded parent pid
+/// has been reused by a younger process is not a child.
 pub fn children_of<'a>(rows: &'a [ProcRow], pid: u32) -> Vec<&'a ProcRow> {
-    rows.iter().filter(|r| r.proc.ppid == pid).collect()
+    let canonical = proctree::canonical_rows(rows);
+    proctree::children_map(&canonical)
+        .remove(&pid)
+        .unwrap_or_default()
 }
 
 /// All descendants of `pid` (children, grandchildren, ...).
 /// Cycle-safe: a corrupt ppid loop cannot spin forever.
 pub fn descendant_count(rows: &[ProcRow], pid: u32) -> usize {
     // Children map first: rescanning all rows per descendant
-    // is O(n^2) on a fork-bomb snapshot.
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for row in rows {
-        if row.proc.ppid != row.proc.pid {
-            children
-                .entry(row.proc.ppid)
-                .or_default()
-                .push(row.proc.pid);
-        }
-    }
+    // is O(n^2) on a fork-bomb snapshot. Canonical model:
+    // duplicates once, reused-parent links severed.
+    let canonical = proctree::canonical_rows(rows);
+    let children: HashMap<u32, Vec<u32>> = proctree::children_map(&canonical)
+        .into_iter()
+        .map(|(parent, kids)| (parent, kids.iter().map(|k| k.proc.pid).collect()))
+        .collect();
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack = vec![pid];
     seen.insert(pid);
@@ -1302,9 +1595,12 @@ pub struct TreeRow<'a> {
 ///
 /// Sibling order is the input order, so the caller's sort key
 /// orders siblings (and roots) while children always follow
-/// their parent. A process is a root when its ppid is 0, equals
-/// its own pid, or names a pid absent from `rows` (orphan, or a
-/// search-filtered set whose parent did not match). Pids in
+/// their parent. A process is a root when it has no effective
+/// parent under the canonical model ([`proctree`]): ppid 0,
+/// self-parented, parent absent from `rows` (orphan, or a
+/// search-filtered set whose parent did not match), or parent
+/// pid reused by a process younger than the child. Duplicate
+/// pids appear once (first row), pid 0 never. Pids in
 /// `collapsed` keep their row but hide their descendants.
 /// Cycle-safe: members of a ppid loop unreachable from any root
 /// are appended as extra roots in input order, and every pid is
@@ -1322,15 +1618,17 @@ pub fn tree_rows_refs<'a>(
     rows: &[&'a ProcRow],
     collapsed: &std::collections::HashSet<u32>,
 ) -> Vec<TreeRow<'a>> {
-    use std::collections::{HashMap, HashSet};
-    let present: HashSet<u32> = rows.iter().map(|r| r.proc.pid).collect();
-    let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
+    use std::collections::HashSet;
+    // Canonical model (see `proctree`): first row per pid,
+    // pid 0 dropped, and a parent link to a reused pid
+    // (parent younger than child) makes the child a root.
+    let canonical = proctree::canonical_refs(rows);
+    let by_pid = proctree::index_by_pid(&canonical);
+    let children = proctree::children_map(&canonical);
     let mut roots: Vec<&ProcRow> = Vec::new();
-    for &r in rows {
-        if r.proc.ppid == 0 || r.proc.ppid == r.proc.pid || !present.contains(&r.proc.ppid) {
+    for &r in &canonical {
+        if proctree::effective_parent(r, &by_pid).is_none() {
             roots.push(r);
-        } else {
-            children.entry(r.proc.ppid).or_default().push(r);
         }
     }
     let mut out = Vec::with_capacity(rows.len());
@@ -1365,7 +1663,7 @@ pub fn tree_rows_refs<'a>(
         visit(root, &mut out, &mut seen);
     }
     // Anything left is in (or hangs below) a ppid cycle.
-    for &r in rows {
+    for &r in &canonical {
         if !seen.contains(&r.proc.pid) {
             visit(r, &mut out, &mut seen);
         }
@@ -1428,6 +1726,21 @@ pub fn kill_guard(pid: u32, self_pid: u32) -> Result<(), String> {
     }
     if pid == self_pid {
         return Err("Refusing to end Crabby Task Manager itself".into());
+    }
+    Ok(())
+}
+
+/// [`kill_guard`] for a snapshot row: also refuses protected
+/// rows ([`proctree::protected_reason`]: kernel/system and
+/// Windows critical processes) that a bare pid cannot see.
+pub fn kill_guard_row(row: &ProcRow, self_pid: u32) -> Result<(), String> {
+    kill_guard(row.proc.pid, self_pid)?;
+    if let Some(reason) = proctree::protected_reason(row, self_pid) {
+        return Err(format!(
+            "Refusing to end {} (pid {}): {reason}",
+            bounded::truncate_chars(&row.proc.name, bounded::MAX_NAME_CHARS),
+            row.proc.pid
+        ));
     }
     Ok(())
 }
@@ -1579,16 +1892,24 @@ pub fn kill_process_verified(
 /// Ancestors of `pid` in this snapshot (parent, grandparent,
 /// ...), nearest first. Cycle-safe; stops at a missing parent.
 pub fn ancestors_of(rows: &[ProcRow], pid: u32) -> Vec<u32> {
-    let by_pid: HashMap<u32, u32> = rows.iter().map(|r| (r.proc.pid, r.proc.ppid)).collect();
+    // Canonical model: a reused parent pid (younger than the
+    // child) ends the chain instead of adopting the child
+    // into an unrelated process's ancestry — this also keeps
+    // the ancestor-of-self kill refusal honest.
+    let canonical = proctree::canonical_rows(rows);
+    let by_pid = proctree::index_by_pid(&canonical);
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<u32> = [pid].into_iter().collect();
-    let mut cur = pid;
-    while let Some(ppid) = by_pid.get(&cur).copied() {
-        if ppid == 0 || !seen.insert(ppid) {
+    let mut cur = match by_pid.get(&pid) {
+        Some(row) => *row,
+        None => return out,
+    };
+    while let Some(parent) = proctree::effective_parent(cur, &by_pid) {
+        if !seen.insert(parent.proc.pid) {
             break;
         }
-        out.push(ppid);
-        cur = ppid;
+        out.push(parent.proc.pid);
+        cur = parent;
     }
     out
 }
@@ -1630,21 +1951,28 @@ impl EndTreePlan {
 
 /// Build (and safety-check) an end-tree plan for `root_pid`.
 ///
-/// Refuses: pid 0/1, ourselves, any ancestor of ourselves
-/// (ending it would end us mid-operation), a root absent
-/// from the snapshot, and — defensively, for corrupt/cyclic
-/// snapshots — any plan whose targets would include pid 0/1
-/// or ourselves. Cycle-safe; each pid appears at most once.
+/// Refuses: pid 0/1, ourselves, protected rows (kernel/system
+/// and Windows critical processes, root or descendant), any
+/// ancestor of ourselves (ending it would end us
+/// mid-operation), a root absent from the snapshot, and —
+/// defensively, for corrupt/cyclic snapshots — any plan whose
+/// targets would include pid 0/1 or ourselves. Descendants
+/// are the canonical model's ([`proctree`]): a child orphaned
+/// by pid reuse is not swept into the reused pid's tree.
+/// Cycle-safe; each pid appears at most once.
 pub fn end_tree_plan(
     rows: &[ProcRow],
     root_pid: u32,
     self_pid: u32,
 ) -> Result<EndTreePlan, String> {
     kill_guard(root_pid, self_pid)?;
-    let root = rows
+    let canonical = proctree::canonical_rows(rows);
+    let root = canonical
         .iter()
+        .copied()
         .find(|r| r.proc.pid == root_pid)
         .ok_or_else(|| format!("pid {root_pid} is no longer in the process list"))?;
+    kill_guard_row(root, self_pid)?;
     if ancestors_of(rows, self_pid).contains(&root_pid) {
         return Err(format!(
             "Refusing to end the tree of {} (pid {root_pid}): it is an ancestor of Crabby Task Manager",
@@ -1654,12 +1982,9 @@ pub fn end_tree_plan(
     // Iterative post-order DFS; children in snapshot order.
     let mut targets: Vec<(u32, String)> = Vec::new();
     let mut identities: Vec<ProcessIdentity> = Vec::new();
-    let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
-    for row in rows {
-        if row.proc.ppid != row.proc.pid {
-            children.entry(row.proc.ppid).or_default().push(row);
-        }
-    }
+    // Canonical children: duplicates once, and no descent
+    // into a child whose parent link is a reused pid.
+    let children = proctree::children_map(&canonical);
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack: Vec<(&ProcRow, bool)> = vec![(root, false)];
     while let Some((row, expanded)) = stack.pop() {
@@ -1689,10 +2014,14 @@ pub fn end_tree_plan(
             }
         }
     }
-    if let Some((pid, _)) = targets
-        .iter()
-        .find(|(pid, _)| *pid <= 1 || *pid == self_pid)
-    {
+    let by_pid = proctree::index_by_pid(&canonical);
+    if let Some((pid, _)) = targets.iter().find(|(pid, _)| {
+        *pid <= 1
+            || *pid == self_pid
+            || by_pid
+                .get(pid)
+                .is_some_and(|row| proctree::protected_reason(row, self_pid).is_some())
+    }) {
         return Err(format!(
             "Refusing to end tree of pid {root_pid}: it contains protected pid {pid}"
         ));
@@ -2262,24 +2591,56 @@ pub fn affinity_presets(online: u32) -> Vec<(&'static str, Vec<u32>)> {
 
 // ---------- formatting ----------
 
-/// Human byte count for I/O totals (binary units, like `human_kb`).
+/// Human byte count for I/O totals (binary units, like
+/// `human_kb`). Formatted from the byte count itself, not
+/// truncated to KiB first: 1535 B is "1.5 KiB", not "1 KiB",
+/// and 1_048_575 B promotes to "1.0 MiB", not "1023 KiB".
 pub fn human_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else {
-        human_kb(bytes / 1024)
+        human_kib(bytes as f64 / 1024.0)
     }
 }
 
 pub fn human_kb(kb: u64) -> String {
-    if kb >= 1_048_576 {
-        format!("{:.1} GiB", kb as f64 / 1_048_576.0)
-    } else if kb >= 1024 {
-        format!("{:.0} MiB", kb as f64 / 1024.0)
-    } else if kb > 0 {
-        format!("{kb} KiB")
-    } else {
+    if kb == 0 {
         "0".into()
+    } else {
+        human_kib(kb as f64)
+    }
+}
+
+/// Binary-unit formatting with rounding promotion: a value
+/// that rounds up to 1024 of one unit is shown as 1.0 of the
+/// next (`1024 MiB` and `2048.0 GiB` are never printed).
+fn human_kib(kib: f64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = kib;
+    let mut unit = 0;
+    while unit + 1 < UNITS.len() && value >= 1024.0 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 && value >= 1023.95 {
+        "1.0 MiB".into()
+    } else if unit == 0 {
+        // Whole KiB stay exact; fractional (from bytes) get
+        // one decimal.
+        if value == value.trunc() {
+            format!("{} KiB", value as u64)
+        } else {
+            format!("{value:.1} KiB")
+        }
+    } else if unit == 1 && value < 1023.5 {
+        format!("{value:.0} MiB")
+    } else {
+        // Promote when one-decimal rounding would reach 1024.
+        if value >= 1023.95 && unit + 1 < UNITS.len() {
+            format!("1.0 {}", UNITS[unit + 1])
+        } else {
+            format!("{value:.1} {}", UNITS[unit])
+        }
     }
 }
 
@@ -4939,6 +5300,15 @@ mod tests {
         assert_eq!(human_kb(512), "512 KiB");
         assert_eq!(human_kb(2048), "2 MiB");
         assert_eq!(human_kb(1_572_864), "1.5 GiB");
+        // Rounding promotion + TiB/PiB (chief1641 lane5):
+        // never "1024 MiB" or "2048.0 GiB".
+        assert_eq!(human_kb(1_048_575), "1.0 GiB");
+        assert_eq!(human_kb(2_147_483_648), "2.0 TiB");
+        assert_eq!(human_kb(1_099_511_627_776), "1.0 PiB");
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1535), "1.5 KiB");
+        assert_eq!(human_bytes(1_048_575), "1.0 MiB");
+        assert_eq!(human_bytes(1_073_741_824), "1.0 GiB");
         assert_eq!(human_duration(90_061), "1d 1h");
         assert_eq!(human_duration(3661), "1h 1m");
         assert_eq!(human_cpu_time(3725.0), "1:02:05");
@@ -5438,6 +5808,153 @@ mod tests {
             ..identity
         };
         assert!(verify_process_identity(&renamed).is_err());
+    }
+
+    #[test]
+    fn chief0100_proc_stat_never_shifts_or_duplicates() {
+        // A malformed counter must drop the row whole: filter_map
+        // shifting would read iowait as idle and invent a busy%.
+        let (total, cores) =
+            parse_proc_stat("cpu  100 0 X 800 0 0 0 0 0 0\ncpu0 60 0 40 400 0 0 0 0 0 0\n");
+        assert_eq!(total, CpuTimes::default());
+        assert_eq!(cores.len(), 1);
+        // Duplicate aggregate/core rows poison that entity; a
+        // non-canonical core index or counter drops the row.
+        let (total, cores) = parse_proc_stat(
+            "cpu 1 0 1 8 0 0 0 0 0 0\ncpu 2 0 2 6 0 0 0 0 0 0\n\
+             cpu0 1 0 1 8 0 0 0 0 0 0\ncpu0 1 0 1 8 0 0 0 0 0 0\n\
+             cpu01 1 0 1 8 0 0 0 0 0 0\ncpu1 +1 0 1 8 0 0 0 0 0 0\n\
+             cpu2 01 0 1 8 0 0 0 0 0 0\ncpu3 1 0 1 8 0 0 0 0 0 0 99\n",
+        );
+        assert_eq!(total, CpuTimes::default());
+        assert!(cores.is_empty(), "{cores:?}");
+    }
+
+    #[test]
+    fn chief0100_meminfo_exact_grammar_and_duplicates() {
+        let m = parse_meminfo(
+            "MemTotal: 8000000 kB\nMemTotal: 1 kB\nMemAvailable: 9000000 kB\n\
+             MemFree: 100 MB\nCached: 500000\nSwapTotal: +2000 kB\nSwapFree: 001500 kB\n",
+        );
+        // Duplicate poisons MemTotal; avail>total is inconsistent
+        // once total is known-good in the second fixture below.
+        assert_eq!(m.total_kb, 0);
+        assert_eq!(
+            (m.free_kb, m.cached_kb, m.swap_total_kb, m.swap_free_kb),
+            (0, 0, 0, 0)
+        );
+        let m = parse_meminfo(
+            "MemTotal: 8000 kB\nMemAvailable: 9000 kB\nMemFree: 9000 kB\n\
+             Cached: 9000 kB\nSwapTotal: 2000 kB\nSwapFree: 3000 kB\n",
+        );
+        assert_eq!(m.total_kb, 8000);
+        assert_eq!(
+            (m.avail_kb, m.free_kb, m.cached_kb, m.swap_free_kb),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(m.swap_total_kb, 2000);
+    }
+
+    #[test]
+    fn chief0100_pressure_and_loadavg_canonical() {
+        for bad in [
+            "some avg10=NaN avg60=0.00\n",
+            "some avg10=inf avg60=0.00\n",
+            "some avg10=-1.00 avg60=0.00\n",
+            "some avg10=100.01 avg60=0.00\n",
+            "some avg10=1e1 avg60=0.00\n",
+            "some avg10=+1.00 avg60=0.00\n",
+            "some avg10=01.00 avg60=0.00\n",
+            "some avg10=1.0 avg60=0.00\n",
+            "some avg10=1.00 avg10=2.00\n",
+            "some avg10=1.00\nsome avg10=2.00\n",
+        ] {
+            assert_eq!(parse_pressure_some_avg10(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_pressure_some_avg10("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
+            Some(0.0)
+        );
+        // Non-canonical / over-cap loads are unknown (0 slot),
+        // never clamped into a plausible-looking value.
+        assert_eq!(parse_loadavg("1e2 +1.00 01.00 1/10 42"), (0.0, 0.0, 0.0));
+        assert_eq!(
+            parse_loadavg("100000.01 1.5 -0.50 1/10 42"),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            parse_loadavg("0.00 12.34 100000.00 1/10 42"),
+            (0.0, 12.34, 100000.0)
+        );
+    }
+
+    #[test]
+    fn chief0100_proc_io_and_passwd_duplicates() {
+        assert_eq!(
+            parse_proc_io("read_bytes: 10\nread_bytes: junk\nwrite_bytes: 5\nwrite_bytes: 6\n"),
+            (None, None)
+        );
+        assert_eq!(
+            parse_proc_io("read_bytes:+10\nwrite_bytes: 005\n"),
+            (None, None)
+        );
+        assert_eq!(
+            parse_proc_io("read_bytes: 10 junk\nwrite_bytes: 5\n"),
+            (None, Some(5))
+        );
+        let users = parse_passwd(
+            "root:x:0:0:root:/root:/bin/bash\n\
+             dup:x:1000:1000::/home/dup:/bin/sh\n\
+             other:x:1000:1000::/home/other:/bin/sh\n\
+             root:x:1001:1001::/home/root2:/bin/sh\n\
+             short:x:1002\n\
+             bad name:x:1003:1003::/home/bad:/bin/sh\n\
+             plus:x:+1004:1004::/home/plus:/bin/sh\n\
+             ok:x:1005:1005::/home/ok:/bin/sh\n",
+        );
+        assert_eq!(users.get(&0).map(String::as_str), None, "{users:?}");
+        assert_eq!(users.get(&1000), None);
+        assert_eq!(users.get(&1001), None);
+        assert_eq!(users.get(&1002), None);
+        assert_eq!(users.get(&1003), None);
+        assert_eq!(users.get(&1004), None);
+        assert_eq!(users.get(&1005).map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn chief0100_stat_and_status_false_ready() {
+        let good = "4242 (proc) R 100 4242 4242 0 -1 4194304 10 0 0 0 150 50 0 0 20 0 7 0 9999 104857600 2500";
+        assert!(parse_stat(good).is_some());
+        for bad in [
+            good.replacen("4242", "0", 1),
+            good.replacen("4242", "+4242", 1),
+            good.replacen("4242", "04242", 1),
+            good.replacen("(proc)", "()", 1),
+            good.replacen("(proc)", "(pro\u{202e}c)", 1),
+            good.replacen(" R ", " Rjunk ", 1),
+            good.replacen(" R ", " ? ", 1),
+            // num_threads / starttime / vsize malformed must
+            // not default to 1 / 0 / 0.
+            good.replacen(" 7 0 9999", " x 0 9999", 1),
+            good.replacen(" 7 0 9999", " 7 0 x", 1),
+            good.replacen("104857600", "x", 1),
+        ] {
+            assert!(parse_stat(&bad).is_none(), "{bad}");
+        }
+        // Duplicate / wrong-unit status fields restore the
+        // pre-existing value instead of last-wins or invented 0.
+        let mut p = parse_stat(good).unwrap();
+        p.rss_kb = 111;
+        p.uid = 222;
+        p.threads = 3;
+        apply_status(
+            &mut p,
+            "VmRSS:\t20480 kB\nVmRSS:\t1 kB\nUid:\t1000\t1000\t1000\t1000\nUid:\t0\nThreads:\t9\nThreads:\t1\nVmSwap:\t512 MB\n",
+        );
+        assert_eq!((p.rss_kb, p.uid, p.threads, p.swap_kb), (111, 222, 3, 0));
+        let mut p = parse_stat(good).unwrap();
+        apply_status(&mut p, "VmRSS:\t+20480 kB\nUid:\t01000\nThreads:\tx\n");
+        assert_eq!((p.rss_kb, p.uid, p.threads), (0, 0, 7));
     }
 
     #[test]

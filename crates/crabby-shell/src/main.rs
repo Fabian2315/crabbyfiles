@@ -5150,6 +5150,53 @@ fn draw_taskbar_overflow(
     }
 }
 
+/// Draw a live SNI item's real decoded pixmap (attention /
+/// overlay composited) centred at `c` in a `size` box.
+/// Returns false when no usable pixmap arrived, so the
+/// caller draws the initial-tile fallback.
+fn draw_sni_icon(
+    p: &mut Painter,
+    item: &crabby_quicksettings::TrayItem,
+    c: Point,
+    size: f32,
+) -> bool {
+    let Some(icon) = item.display_icon() else {
+        return false;
+    };
+    let dim = icon.width.max(icon.height) as f32;
+    let tw = ((icon.width as f32 / dim) * size).round().max(1.0) as u32;
+    let th = ((icon.height as f32 / dim) * size).round().max(1.0) as u32;
+    let Some(small) = icon.scaled(tw, th) else {
+        return false;
+    };
+    let (x0, y0) = (c.x - tw as f32 / 2.0, c.y - th as f32 / 2.0);
+    for y in 0..th {
+        let mut x = 0;
+        while x < tw {
+            let i = ((y * tw + x) * 4) as usize;
+            let px = &small.rgba[i..i + 4];
+            if px[3] == 0 {
+                x += 1;
+                continue;
+            }
+            let mut run = 1;
+            while x + run < tw {
+                let j = ((y * tw + x + run) * 4) as usize;
+                if &small.rgba[j..j + 4] != px {
+                    break;
+                }
+                run += 1;
+            }
+            p.fill_rect(
+                Rect::new(x0 + x as f32, y0 + y as f32, run as f32, 1.0),
+                Color::rgb(px[0], px[1], px[2]).with_alpha(px[3]),
+            );
+            x += run;
+        }
+    }
+    true
+}
+
 fn draw_tray_glyph_for(p: &mut Painter, id: &str, c: Point, ink: Color, tok: &os::OsTokens) {
     match id {
         "notifications" => os::draw_tray_glyph(p, TrayGlyph::Bell, c, 11.0, ink),
@@ -6242,23 +6289,26 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             if r.contains(shell.hover) {
                 p.rounded_rect(r, 10.0, tok.hover);
             }
-            let initial = item
-                .title
-                .chars()
-                .next()
-                .unwrap_or('?')
-                .to_uppercase()
-                .to_string();
-            p.circle(r.center(), 13.0, tok.surface2);
-            p.circle_border(r.center(), 13.0, 1.0, tok.stroke);
-            text.draw(
-                p,
-                &initial,
-                r.center().x - text.width(&initial, 13.0) / 2.0,
-                r.center().y + 4.5,
-                13.0,
-                tok.text,
-            );
+            if !draw_sni_icon(p, item, r.center(), 26.0) {
+                // No usable IconPixmap: initial tile fallback.
+                let initial = item
+                    .title
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                p.circle(r.center(), 13.0, tok.surface2);
+                p.circle_border(r.center(), 13.0, 1.0, tok.stroke);
+                text.draw(
+                    p,
+                    &initial,
+                    r.center().x - text.width(&initial, 13.0) / 2.0,
+                    r.center().y + 4.5,
+                    13.0,
+                    tok.text,
+                );
+            }
             if item.status == crabby_quicksettings::TrayStatus::NeedsAttention {
                 p.circle(
                     Point::new(r.right() - 6.0, r.y() + 6.0),
@@ -6297,10 +6347,12 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
                 if row.contains(shell.hover) {
                     p.rounded_rect(row, 8.0, tok.hover);
                 }
+                let drew_icon =
+                    draw_sni_icon(p, item, Point::new(row.x() + 20.0, row.center().y), 22.0);
                 text.draw(
                     p,
-                    &text.fit(&item.title, 13.5, fw - 90.0),
-                    row.x() + 12.0,
+                    &text.fit(&item.title, 13.5, fw - 118.0),
+                    row.x() + if drew_icon { 40.0 } else { 12.0 },
                     row.center().y + 4.5,
                     13.5,
                     tok.text,

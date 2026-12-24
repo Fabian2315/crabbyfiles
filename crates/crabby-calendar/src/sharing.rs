@@ -493,6 +493,24 @@ pub fn build_rsvp_reply(
     push("METHOD:REPLY".into());
     push("BEGIN:VEVENT".into());
     push(format!("UID:{}", escape_text(event.uid())));
+    if let Some(rid) = event.recurrence_id {
+        // An instance reply must name the instance; without
+        // RECURRENCE-ID the organizer records it against the
+        // whole series.
+        use crate::datetime::TzKind;
+        match event.recurrence_id_timezone.kind {
+            TzKind::Utc => push(format!("RECURRENCE-ID:{}", utc_stamp(rid))),
+            TzKind::Floating => push(format!(
+                "RECURRENCE-ID:{}",
+                utc_stamp(rid).trim_end_matches('Z')
+            )),
+            _ => push(format!(
+                "RECURRENCE-ID;TZID={}:{}",
+                event.recurrence_id_timezone.id,
+                utc_stamp(rid).trim_end_matches('Z')
+            )),
+        }
+    }
     push(format!("DTSTAMP:{}", utc_stamp(dtstamp_utc)));
     push(format!("DTSTART:{}", utc_stamp(event.start)));
     push(format!("DTEND:{}", utc_stamp(event.end)));

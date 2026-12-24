@@ -222,75 +222,77 @@ fn mtf_symbols(last: &[u8], used: &[u8]) -> Vec<u16> {
 /// from symbol frequencies. Zero-frequency symbols still get
 /// a length (the format codes every alphabet symbol).
 fn huffman_lengths(freq: &[u64]) -> Vec<u8> {
+    // Package-merge: exact length-limited Huffman lengths
+    // (complete code, Kraft sum exactly 1) for the 20-bit
+    // cap. The earlier clamp+repair could stop at Kraft
+    // 2^20 - 1 on Fibonacci-shaped frequencies, emitting
+    // an incomplete code stricter decoders reject.
     let n = freq.len();
-    // Package-merge would be exact; instead build a Huffman
-    // tree with weights floored at 1, then clamp + Kraft repair.
-    #[derive(Clone)]
-    struct Node {
-        weight: u64,
-        symbol: Option<usize>,
-        left: Option<Box<Node>>,
-        right: Option<Box<Node>>,
+    if n == 0 {
+        return Vec::new();
     }
-    let mut heap: Vec<Node> = freq
+    if n == 1 {
+        return vec![1];
+    }
+    // Items are (weight, symbol counts). Package the two
+    // lightest, merge back, repeat for each of 20 levels;
+    // a symbol's length is how many selected packages
+    // contain it.
+    #[derive(Clone)]
+    struct Item {
+        weight: u128,
+        counts: Vec<u32>,
+    }
+    let leaves: Vec<Item> = freq
         .iter()
         .enumerate()
-        .map(|(s, &f)| Node {
-            weight: f.max(1),
-            symbol: Some(s),
-            left: None,
-            right: None,
+        .map(|(symbol, &f)| {
+            let mut counts = vec![0u32; n];
+            counts[symbol] = 1;
+            Item {
+                weight: f.max(1) as u128,
+                counts,
+            }
         })
         .collect();
-    // Small alphabet (<= 258): a sorted Vec is fine.
-    while heap.len() > 1 {
-        heap.sort_by_key(|nd| nd.weight);
-        let a = heap.remove(0);
-        let b = heap.remove(0);
-        heap.push(Node {
-            weight: a.weight.saturating_add(b.weight),
-            symbol: None,
-            left: Some(Box::new(a)),
-            right: Some(Box::new(b)),
-        });
-    }
-    let mut lengths = vec![0u8; n];
-    fn walk(node: &Node, depth: u8, lengths: &mut [u8]) {
-        if let Some(s) = node.symbol {
-            lengths[s] = depth.max(1);
-            return;
+    let mut list: Vec<Item> = leaves.clone();
+    list.sort_by_key(|item| item.weight);
+    for _ in 1..20 {
+        let mut packaged: Vec<Item> = Vec::with_capacity(list.len() / 2);
+        let mut i = 0;
+        while i + 1 < list.len() {
+            let mut counts = list[i].counts.clone();
+            for (dst, src) in counts.iter_mut().zip(&list[i + 1].counts) {
+                *dst += src;
+            }
+            packaged.push(Item {
+                weight: list[i].weight + list[i + 1].weight,
+                counts,
+            });
+            i += 2;
         }
-        if let Some(l) = &node.left {
-            walk(l, depth + 1, lengths);
-        }
-        if let Some(r) = &node.right {
-            walk(r, depth + 1, lengths);
-        }
-    }
-    if let Some(root) = heap.first() {
-        walk(root, 0, &mut lengths);
-    }
-    // Clamp to 20 and repair the Kraft sum by lengthening the
-    // cheapest (lowest-frequency) symbols that can still grow.
-    for l in lengths.iter_mut() {
-        *l = (*l).min(20).max(1);
-    }
-    loop {
-        // Kraft sum in units of 2^-20.
-        let kraft: u64 = lengths.iter().map(|&l| 1u64 << (20 - l)).sum();
-        if kraft <= (1u64 << 20) {
-            break;
-        }
-        // Lengthen the lowest-frequency symbol below the cap.
-        let mut best: Option<usize> = None;
-        for (i, &l) in lengths.iter().enumerate() {
-            if l < 20 && best.is_none_or(|b| freq[i] < freq[b]) {
-                best = Some(i);
+        // Merge packages with the leaves, lightest first.
+        let mut merged: Vec<Item> = Vec::with_capacity(leaves.len() + packaged.len());
+        let mut sorted_leaves = leaves.clone();
+        sorted_leaves.sort_by_key(|item| item.weight);
+        let (mut a, mut b) = (0, 0);
+        while a < sorted_leaves.len() || b < packaged.len() {
+            if b >= packaged.len()
+                || (a < sorted_leaves.len() && sorted_leaves[a].weight <= packaged[b].weight)
+            {
+                merged.push(sorted_leaves[a].clone());
+                a += 1;
+            } else {
+                merged.push(packaged[b].clone());
+                b += 1;
             }
         }
-        match best {
-            Some(i) => lengths[i] += 1,
-            None => break,
+        list = merged;
+    }
+    let mut lengths = vec![0u8; n];
+    for item in list.iter().take(2 * n - 2) {
+        for (symbol, &count) in item.counts.iter().enumerate() {
+            lengths[symbol] += count as u8;
         }
     }
     lengths
@@ -514,5 +516,22 @@ mod tests {
     fn multi_block_small_level() {
         let data: Vec<u8> = (0..250_000u32).map(|i| (i % 251) as u8).collect();
         round_trip(&data, 1);
+    }
+
+    #[test]
+    fn proof14_huffman_lengths_complete_code() {
+        // Fibonacci frequencies force depth past the
+        // 20-bit cap; clamp+repair stopped at Kraft sum
+        // 2^20 - 1, an incomplete Huffman code stricter
+        // decoders reject.
+        let mut freq = vec![1u64, 1];
+        while freq.len() < 23 {
+            let n = freq.len();
+            freq.push(freq[n - 1] + freq[n - 2]);
+        }
+        let lengths = huffman_lengths(&freq);
+        assert!(lengths.iter().all(|&l| (1..=20).contains(&l)));
+        let kraft: u64 = lengths.iter().map(|&l| 1u64 << (20 - l)).sum();
+        assert_eq!(kraft, 1u64 << 20, "incomplete Huffman code: {lengths:?}");
     }
 }

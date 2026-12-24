@@ -25,6 +25,35 @@ pub(crate) fn esc(field: &str) -> String {
 /// through this can neither forge extra verdict lines nor drive
 /// the terminal. This is stricter than [`esc`], which is only a
 /// store-format escaper.
+/// Invisible format/bidi/separator characters that spoof
+/// displayed text without being control characters: soft
+/// hyphen, combining grapheme joiner, Arabic letter mark,
+/// Khmer inherent vowels, Mongolian vowel separator, zero
+/// width/bidi marks and embeddings/isolates, line/paragraph
+/// separators, word joiner and deprecated format controls,
+/// Braille blank, Hangul filler, variation selectors, BOM,
+/// halfwidth Hangul filler, interlinear annotation anchors,
+/// and tag characters. One shared set so every display
+/// escaper and name/title/id validator refuses the same
+/// spoofing alphabet.
+pub(crate) fn is_format_char(c: char) -> bool {
+    // Canonical extended set (proof106-114 parity, completed
+    // proof145): Hangul fillers, Mongolian separators,
+    // shorthand/musical format chars, tag + variation-selector
+    // supplement, Egyptian format controls, unassigned
+    // specials and plane noncharacters were still missing.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
 pub fn esc_display(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -33,17 +62,7 @@ pub fn esc_display(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{feff}'
-                ) =>
-            {
+            c if c.is_control() || is_format_char(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),
@@ -52,23 +71,27 @@ pub fn esc_display(text: &str) -> String {
     out
 }
 
-pub(crate) fn unesc(field: &str) -> String {
+/// Strict inverse of [`esc`], the only decoder for store fields:: only the escapes `esc` can emit
+/// (`\\`, `\t`, `\n`, `\r`) decode. An unknown escape or a
+/// trailing backslash is corrupt/forged store text, not a field
+/// to silently rewrite (`\q` -> `q` changed identities/paths).
+pub(crate) fn unesc_strict(field: &str) -> Option<String> {
     let mut out = String::with_capacity(field.len());
     let mut chars = field.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                _ => return None,
             }
         } else {
             out.push(ch);
         }
     }
-    out
+    Some(out)
 }
 
 /// `Some(true)`/`Some(false)`/`None` as `1`/`0`/`-` for tri-state
@@ -104,7 +127,7 @@ mod tests {
             "line\nbreak",
             "C:\\Games\\x.exe",
         ] {
-            assert_eq!(unesc(&esc(s)), s);
+            assert_eq!(unesc_strict(&esc(s)).as_deref(), Some(s));
         }
         assert_eq!(parse_tri(tri(Some(true))), Some(Some(true)));
         assert_eq!(parse_tri(tri(None)), Some(None));
@@ -441,5 +464,73 @@ mod parent_guard_tests {
         std::fs::write(dir.join("afile"), "x").unwrap();
         assert!(refuse_symlinked_store_parent(&dir.join("afile/store.txt"), "store").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_esc_display_extended_format_set() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2065}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fffc}',
+            '\u{e0001}',
+            '\u{e0020}',
+        ] {
+            let out = esc_display(&format!("x{c}ready"));
+            assert!(!out.contains(c), "U+{:04X} leaked raw: {out:?}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_canonical_format_set_parity() {
+        for c in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180d}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_char(c), "U+{:04X} not format", c as u32);
+            assert!(
+                !esc_display(&format!("a{c}b")).contains(c),
+                "U+{:04X} unescaped",
+                c as u32
+            );
+        }
+        assert!(!is_format_char('a'));
     }
 }

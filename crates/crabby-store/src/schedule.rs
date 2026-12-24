@@ -529,6 +529,11 @@ impl AutoUpdatePolicy {
         if text.len() > 64 * 1024 {
             return Err("schedule policy text too large".into());
         }
+        // to_text always ends with a newline; a missing one is
+        // a torn write, not a policy to repair with defaults.
+        if !text.ends_with('\n') {
+            return Err("schedule policy text is truncated".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-schedule 1") {
             return Err("bad schedule policy header".into());
@@ -545,9 +550,14 @@ impl AutoUpdatePolicy {
             if key != "window" && !seen.insert(key) {
                 return Err(format!("duplicate schedule key {key:?}"));
             }
-            let parse_u64 = |v: &str| {
-                v.parse::<u64>()
-                    .map_err(|_| format!("bad number for {key}: {v:?}"))
+            let parse_u64 = |v: &str| -> Result<u64, String> {
+                let value: u64 = v
+                    .parse()
+                    .map_err(|_| format!("bad number for {key}: {v:?}"))?;
+                if value.to_string() != v {
+                    return Err(format!("bad number for {key}: {v:?}"));
+                }
+                Ok(value)
             };
             match key {
                 "mode" => {
@@ -569,8 +579,10 @@ impl AutoUpdatePolicy {
                     for (i, b) in parts[0].bytes().enumerate() {
                         days[i] = b == b'1';
                     }
-                    let start = parse_u64(parts[1])? as u16;
-                    let end = parse_u64(parts[2])? as u16;
+                    let start = u16::try_from(parse_u64(parts[1])?)
+                        .map_err(|_| format!("bad window {value:?}"))?;
+                    let end = u16::try_from(parse_u64(parts[2])?)
+                        .map_err(|_| format!("bad window {value:?}"))?;
                     policy.windows.push(
                         MaintenanceWindow::new(days, start, end)
                             .ok_or_else(|| format!("bad window {value:?}"))?,
@@ -594,13 +606,32 @@ impl AutoUpdatePolicy {
                     policy.security_defer_deadline_days = v as u32;
                 }
                 "snoozed-until" => {
-                    policy.snoozed_until_unix = Some(
-                        value
-                            .parse::<i64>()
-                            .map_err(|_| format!("bad snoozed-until {value:?}"))?,
-                    );
+                    let until: i64 = value
+                        .parse()
+                        .map_err(|_| format!("bad snoozed-until {value:?}"))?;
+                    if until.to_string() != value {
+                        return Err(format!("bad snoozed-until {value:?}"));
+                    }
+                    policy.snoozed_until_unix = Some(until);
                 }
                 _ => return Err(format!("unknown schedule key {key:?}")),
+            }
+        }
+        // Every field to_text emits (windows/snooze aside) must
+        // be present: a truncated file must not default the
+        // missing tail to permissive values.
+        for required in [
+            "mode",
+            "allow-metered",
+            "min-battery",
+            "defer-while-active",
+            "max-bytes-per-session",
+            "security-deadline-days",
+        ] {
+            if !seen.contains(required) {
+                return Err(format!(
+                    "schedule policy is missing {required}; refusing a truncated policy"
+                ));
             }
         }
         Ok(policy)
@@ -1460,6 +1491,21 @@ mod tests {
             UpdateAction::Defer(DeferReason::Backoff)
         );
         assert!(plan.decisions[0].retry_after_unix.unwrap() > now);
+    }
+
+    #[test]
+    fn proof51_truncated_policy_does_not_default_to_permissive() {
+        assert!(AutoUpdatePolicy::from_text("crabby-store-schedule 1\nmode: auto\n").is_err());
+        assert!(AutoUpdatePolicy::from_text("crabby-store-schedule 1\n").is_err());
+        let full = AutoUpdatePolicy::default().to_text();
+        assert!(AutoUpdatePolicy::from_text(&full[..full.len() - 1]).is_err());
+        let wrapped = full.replace(
+            "allow-metered:",
+            "window: 1111111 65596 65656\nallow-metered:",
+        );
+        assert!(AutoUpdatePolicy::from_text(&wrapped).is_err());
+        let plus = full.replace("min-battery: 30", "min-battery: +30");
+        assert!(AutoUpdatePolicy::from_text(&plus).is_err(), "{plus}");
     }
 
     #[test]

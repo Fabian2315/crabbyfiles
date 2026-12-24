@@ -655,6 +655,30 @@ pub(crate) fn draw_leap32_dialog(app: &App, text: &Text, p: &mut Painter, w: f32
                     "account".into(),
                     diag.reachability.contains("failed"),
                 ));
+                // IMAP session profile (RFC 9051/8508/9738):
+                // seeded profile for the demo mailbox, honest
+                // "after next sync" for a real account (the
+                // live profile rides the cycle summary).
+                let session_detail = if diag.reachability.contains("demo") {
+                    let caps: Vec<String> =
+                        ["IMAP4REV1", "IMAP4REV2", "REPLACE", "MESSAGELIMIT=1000"]
+                            .iter()
+                            .map(|c| c.to_string())
+                            .collect();
+                    format!(
+                        "{} (demo seed)",
+                        crate::imap_rev2::session_profile(&caps, &["IMAP4REV2".to_string()])
+                            .summary()
+                    )
+                } else {
+                    "recorded after next sync (rev1/rev2, atomic replace, message limits)".into()
+                };
+                rows.push((
+                    "IMAP session".into(),
+                    session_detail,
+                    "session".into(),
+                    false,
+                ));
                 rows.push((
                     "Quota".into(),
                     diag.quota_summary.clone(),

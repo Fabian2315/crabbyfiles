@@ -110,7 +110,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "target health {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("target health {what} holds control characters"));
     }
     Ok(())
@@ -447,9 +447,9 @@ impl TargetHealthBook {
                 if s == "-" {
                     Ok(None)
                 } else {
-                    s.parse()
+                    crate::parse_canonical_u64(s)
                         .map(Some)
-                        .map_err(|_| format!("target health record {line:?} has a bad number"))
+                        .ok_or_else(|| format!("target health record {line:?} has a bad number"))
                 }
             };
             let id = unesc(parts[0])?;
@@ -466,9 +466,9 @@ impl TargetHealthBook {
                 last_success_unix: opt(parts[6])?,
                 last_check_unix: opt(parts[7])?,
                 reachability: Reachability::parse(parts[8])?,
-                stale_after_secs: parts[9]
-                    .parse()
-                    .map_err(|_| format!("target health record {line:?} has a bad stale window"))?,
+                stale_after_secs: crate::parse_canonical(parts[9]).ok_or_else(|| {
+                    format!("target health record {line:?} has a bad stale window")
+                })?,
             })?;
         }
         Ok(book)
@@ -489,14 +489,13 @@ pub fn parse_target_spec(spec: &str) -> Result<TargetHealth, String> {
         if s == "-" {
             Ok(None)
         } else {
-            s.parse()
+            crate::parse_canonical_u64(s)
                 .map(Some)
-                .map_err(|_| format!("target spec {what} {s:?} is not a number"))
+                .ok_or_else(|| format!("target spec {what} {s:?} is not a number"))
         }
     };
-    let stale_days: u64 = parts[7]
-        .parse()
-        .map_err(|_| format!("target spec stale-days {:?} is not a number", parts[7]))?;
+    let stale_days: u64 = crate::parse_canonical_u64(parts[7])
+        .ok_or_else(|| format!("target spec stale-days {:?} is not a number", parts[7]))?;
     let target = TargetHealth {
         id: parts[0].into(),
         label: parts[1].into(),
@@ -521,27 +520,33 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of target health file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of target_health file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in target_health file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in target health file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in target health file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "target health file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn target_health_path(dir: &Path) -> PathBuf {
@@ -561,7 +566,8 @@ pub fn load_target_health(dir: &Path) -> Result<Option<TargetHealthBook>, String
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_TARGET_HEALTH_BYTES as u64 + 1)
         .read_to_end(&mut buf)

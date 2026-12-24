@@ -117,16 +117,39 @@
 //! parameters, or sending a UTF-8 envelope/header, to a
 //! server that did not advertise the extension is refused
 //! with [`MailError::Unsupported`] before `MAIL FROM`, never
-//! silently dropped or downgraded. All of it is mock-server
+//! silently dropped or downgraded. The remaining standard
+//! submission extensions ride the same options struct:
+//! REQUIRETLS (RFC 8689, refused on plaintext), FUTURERELEASE
+//! (RFC 4865 `HOLDFOR=`/`HOLDUNTIL=`, advertised maximum
+//! enforced), DELIVERBY (RFC 2852 `BY=`, advertised
+//! return-mode minimum enforced) and MT-PRIORITY (RFC 6710,
+//! -9..=9), each gated on its EHLO advertisement and
+//! reported on the receipt. All of it is mock-server
 //! tested.
+//!
+//! IMAP4rev2 (RFC 9051): folded-in extensions (ENABLE,
+//! NAMESPACE, UNSELECT, UIDPLUS, ESEARCH, SEARCHRES, IDLE,
+//! SASL-IR, LIST-EXTENDED, LIST-STATUS, MOVE, BINARY,
+//! SPECIAL-USE, STATUS=SIZE, LITERAL-) count as offered when
+//! `IMAP4rev2` is advertised even if the token itself is
+//! omitted; post-auth `ENABLE IMAP4rev2` is attempted
+//! best-effort (refusal keeps the honest rev1 session), after
+//! which STATUS asks DELETED instead of the removed RECENT
+//! item and UTF-8 mailbox names are session-legal. Atomic
+//! REPLACE / UID REPLACE (RFC 8508) and MESSAGELIMIT /
+//! SAVELIMIT (RFC 9738) pre-flight + batch planning live in
+//! `crate::imap_rev2`; draft upload uses UID REPLACE when
+//! advertised.
 //!
 //! Honest limits: BDAT chunks are sent stop-and-wait (each
 //! chunk's 250 is read before the next chunk) rather than
 //! pipelined together, so a mid-message rejection can `RSET`
 //! cleanly; BINARYMIME is never negotiated (content is
 //! CRLF-normalized text, so `BODY=BINARYMIME` would be a lie).
-//! DSN/SMTPUTF8 are protocol-layer only: no compose UI or
-//! outbox persistence for the options yet, quoted-string
+//! DSN/SMTPUTF8 and the submission extensions above are
+//! protocol-layer only: no compose UI or
+//! outbox persistence for the options yet, and no
+//! real-provider proof for any of them, quoted-string
 //! local-parts are not accepted, internationalized domain
 //! names are sent as U-labels (no IDNA/punycode conversion —
 //! the receiving server must handle them, which is exactly
@@ -151,15 +174,29 @@ use std::time::Duration;
 
 use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
+use crate::imap_esearch::{
+    capabilities_offer_search, parse_esearch_line, parse_sort_line, parse_thread_line,
+    sort_keys_wire, validate_search_charset, EsearchResult, EsearchReturn, PartialRange,
+    SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode,
+};
+use crate::imap_gmail::{
+    gmail_label_wire, gmail_labels_wire, imap_id_wire, parse_gmail_fetch_line, parse_imap_id_line,
+    validate_gmail_raw, within_wire, GmailFetch, WithinAge,
+};
+use crate::imap_multisearch::{
+    capabilities_offer_multisearch, collect_multisearch_results, MultiSearchMailboxResult,
+    MultiSearchRequest,
+};
 use crate::quota::{
     capabilities_offer_quota, parse_quota_responses, quota_resources_from_capabilities,
     validate_setquota, MailboxQuota, QuotaRoot, QuotaSnapshot,
 };
 use crate::{
-    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_imap_label_identity,
-    parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
-    MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig, SyncState,
-    TlsMode, MAX_STORED_ATTACHMENT_BYTES,
+    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, encode_quoted_printable,
+    mime_filename_param, parse_imap_label_identity, parse_mime_message,
+    text_body_needs_quoted_printable, valid_mime_section, Address, Attachment, ComposeDraft, Flags,
+    FolderKind, MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig,
+    SyncState, TlsMode, MAX_STORED_ATTACHMENT_BYTES,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -649,15 +686,21 @@ impl<T: Transport> Conn<T> {
     }
 }
 
-fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
-    if value.chars().any(|c| c.is_control()) {
+pub(crate) fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
+    // U+2028/U+2029 are line breaks to some parsers even
+    // though they are not Cc controls: refuse, never emit a
+    // header another reader could split differently.
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return invalid(format!("{what} contains control characters"));
     }
     Ok(())
 }
 
 /// IMAP quoted-string with `\` and `"` escaped.
-fn imap_quote(value: &str) -> MailResult<String> {
+pub(crate) fn imap_quote(value: &str) -> MailResult<String> {
     check_no_injection("IMAP string", value)?;
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -673,7 +716,7 @@ fn imap_quote(value: &str) -> MailResult<String> {
 
 /// Parse a quoted string at the start of `s`; returns
 /// (unescaped value, remainder after the closing quote).
-fn parse_quoted(s: &str) -> Option<(String, &str)> {
+pub(crate) fn parse_quoted(s: &str) -> Option<(String, &str)> {
     let s = s.strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = s.char_indices();
@@ -707,6 +750,9 @@ pub struct FolderStatus {
     pub uid_next: Option<u64>,
     pub uid_validity: Option<u64>,
     pub highest_modseq: Option<u64>,
+    /// RFC 9051 `DELETED` STATUS item (rev2 sessions ask for
+    /// it instead of the removed `RECENT`).
+    pub deleted: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1004,6 +1050,28 @@ pub struct ImapSearch {
     /// UID set/range criteria, e.g. `101:*` for incremental
     /// sync (validated as a UID set, no injection).
     pub uid_range: Option<String>,
+    /// RFC 6203 FUZZY: wrap the criteria above in one
+    /// `FUZZY (...)` search key and let the server match
+    /// inexactly (implementation-defined; results may vary
+    /// between searches). Needs at least one explicit
+    /// criterion and the `SEARCH=FUZZY` capability, both
+    /// enforced before anything is sent.
+    pub fuzzy: bool,
+    /// RFC 5032 WITHIN: internal-date age keys in seconds
+    /// (`OLDER n` / `YOUNGER n`); needs the `WITHIN`
+    /// capability, enforced before anything is sent.
+    pub older_secs: Option<u64>,
+    pub younger_secs: Option<u64>,
+    /// Gmail `X-GM-RAW` query (Gmail search syntax, passed
+    /// through uninterpreted); needs `X-GM-EXT-1`.
+    pub gmail_raw: Option<String>,
+    /// Gmail `X-GM-MSGID` / `X-GM-THRID` 64-bit IDs; needs
+    /// `X-GM-EXT-1`.
+    pub gmail_msgid: Option<u64>,
+    pub gmail_thrid: Option<u64>,
+    /// Gmail `X-GM-LABELS` single-label key; needs
+    /// `X-GM-EXT-1`.
+    pub gmail_label: Option<String>,
 }
 
 impl ImapSearch {
@@ -1062,14 +1130,48 @@ impl ImapSearch {
         if let Some(v) = &self.header_message_id {
             parts.push(format!("HEADER Message-ID {}", needle("HEADER", v)?));
         }
+        if let Some(secs) = self.older_secs {
+            parts.push(within_wire(WithinAge::Older(secs))?);
+        }
+        if let Some(secs) = self.younger_secs {
+            parts.push(within_wire(WithinAge::Younger(secs))?);
+        }
+        if let Some(v) = &self.gmail_raw {
+            if self.fuzzy {
+                return invalid("X-GM-RAW cannot ride inside a FUZZY search key");
+            }
+            parts.push(format!("X-GM-RAW {}", validate_gmail_raw(v)?));
+        }
+        if let Some(id) = self.gmail_msgid {
+            if id == 0 {
+                return invalid("X-GM-MSGID must be non-zero");
+            }
+            parts.push(format!("X-GM-MSGID {id}"));
+        }
+        if let Some(id) = self.gmail_thrid {
+            if id == 0 {
+                return invalid("X-GM-THRID must be non-zero");
+            }
+            parts.push(format!("X-GM-THRID {id}"));
+        }
+        if let Some(v) = &self.gmail_label {
+            parts.push(format!("X-GM-LABELS {}", gmail_label_wire(v)?));
+        }
         if let Some(v) = &self.uid_range {
             validate_uid_set(v)?;
             parts.push(format!("UID {v}"));
         }
         if parts.is_empty() {
+            if self.fuzzy {
+                return invalid("FUZZY search needs at least one explicit criterion, not bare ALL");
+            }
             parts.push("ALL".into());
         }
-        Ok(parts.join(" "))
+        if self.fuzzy {
+            Ok(format!("FUZZY ({})", parts.join(" ")))
+        } else {
+            Ok(parts.join(" "))
+        }
     }
 }
 
@@ -1095,7 +1197,9 @@ pub fn flags_to_imap(flags: &Flags) -> String {
 
 pub fn parse_imap_flags(list: &str) -> Flags {
     let mut flags = Flags::default();
-    for token in list.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+    // IMAP separates flags with SP only; NBSP/tab-glued
+    // tokens are not flags another reader would agree on.
+    for token in list.split([' ', '(', ')']) {
         match token.to_ascii_lowercase().as_str() {
             "\\seen" => flags.read = true,
             "\\flagged" => flags.flagged = true,
@@ -1108,9 +1212,9 @@ pub fn parse_imap_flags(list: &str) -> Flags {
     flags
 }
 
-struct ImapLine {
-    text: String,
-    literals: Vec<Vec<u8>>,
+pub(crate) struct ImapLine {
+    pub(crate) text: String,
+    pub(crate) literals: Vec<Vec<u8>>,
 }
 
 /// One untagged update received while idling.
@@ -1299,14 +1403,18 @@ impl<T: Transport> ImapClient<T> {
 
     /// Run a tagged command; returns untagged lines. `secret` is
     /// only used to scrub server text out of errors.
-    fn command(&mut self, cmd: &str, secret: Option<&Secret>) -> MailResult<Vec<ImapLine>> {
+    pub(crate) fn command(
+        &mut self,
+        cmd: &str,
+        secret: Option<&Secret>,
+    ) -> MailResult<Vec<ImapLine>> {
         Ok(self.command_with_tagged(cmd, secret)?.0)
     }
 
     /// Like [`ImapClient::command`], but also returns the tagged
     /// OK line text, for response codes that live there
     /// (`[MODIFIED uid-set]`, `[APPENDUID ...]`).
-    fn command_with_tagged(
+    pub(crate) fn command_with_tagged(
         &mut self,
         cmd: &str,
         secret: Option<&Secret>,
@@ -1372,8 +1480,32 @@ impl<T: Transport> ImapClient<T> {
         Ok(self.capabilities.clone())
     }
 
-    fn has_cap(&self, cap: &str) -> bool {
-        self.capabilities.iter().any(|c| c == cap)
+    pub(crate) fn has_cap(&self, cap: &str) -> bool {
+        // RFC 9051: IMAP4rev2 folds in extensions many servers
+        // then omit by name; they still count as offered.
+        crate::imap_rev2::capability_offered(&self.capabilities, cap)
+    }
+
+    /// True when the server advertises IMAP4rev2 (RFC 9051).
+    pub fn supports_imap4rev2(&self) -> bool {
+        self.has_cap("IMAP4REV2")
+    }
+    /// True once `ENABLE IMAP4rev2` was confirmed here.
+    pub fn imap4rev2_enabled(&self) -> bool {
+        self.enabled.iter().any(|c| c == "IMAP4REV2")
+    }
+    /// True when the server advertises REPLACE (RFC 8508).
+    pub fn supports_replace(&self) -> bool {
+        self.has_cap("REPLACE")
+    }
+    /// RFC 9738 MESSAGELIMIT/SAVELIMIT as advertised.
+    pub fn message_limits(&self) -> crate::imap_rev2::MessageLimits {
+        crate::imap_rev2::parse_message_limits(&self.capabilities)
+    }
+    /// Interpreted session profile (rev1/rev2, UTF-8 session,
+    /// REPLACE, limits) for status/diagnostics reporting.
+    pub fn session_profile(&self) -> crate::imap_rev2::ImapSessionProfile {
+        crate::imap_rev2::session_profile(&self.capabilities, &self.enabled)
     }
 
     pub fn supports_idle(&self) -> bool {
@@ -1614,10 +1746,15 @@ impl<T: Transport> ImapClient<T> {
     /// non-CONDSTORE server for it is a BAD, so it is included
     /// only when advertised.
     fn status_items(&self) -> &'static str {
-        if self.supports_condstore() {
-            "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ"
-        } else {
-            "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY"
+        // RFC 9051 removed the RECENT STATUS item (and the
+        // \Recent flag / UNSEEN response code); a rev2 session
+        // asks DELETED instead. Asking a strict rev2 server
+        // for RECENT is a BAD.
+        match (self.imap4rev2_enabled(), self.supports_condstore()) {
+            (true, true) => "MESSAGES UNSEEN DELETED UIDNEXT UIDVALIDITY HIGHESTMODSEQ",
+            (true, false) => "MESSAGES UNSEEN DELETED UIDNEXT UIDVALIDITY",
+            (false, true) => "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ",
+            (false, false) => "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY",
         }
     }
 
@@ -1908,9 +2045,13 @@ impl<T: Transport> ImapClient<T> {
         Ok((info, lines))
     }
 
-    /// UID SEARCH in the selected folder.
+    /// UID SEARCH in the selected folder. A `fuzzy` criteria
+    /// set (RFC 6203) is refused locally unless the server
+    /// advertises `SEARCH=FUZZY`.
     pub fn search(&mut self, criteria: &ImapSearch) -> MailResult<Vec<u64>> {
-        let lines = self.command(&format!("UID SEARCH {}", criteria.to_criteria()?), None)?;
+        let wire = criteria.to_criteria()?;
+        self.require_criteria_caps(criteria)?;
+        let lines = self.command(&format!("UID SEARCH {wire}"), None)?;
         let mut out = Vec::new();
         for line in &lines {
             let upper = line.text.to_ascii_uppercase();
@@ -1925,6 +2066,500 @@ impl<T: Transport> ImapClient<T> {
         Ok(out)
     }
 
+    // ---- ESEARCH / ESORT / SEARCHRES / SORT / THREAD ----
+    // Model and parsers live in crate::imap_esearch. Every
+    // command below is capability-gated by name: when the
+    // server's capabilities are known and the extension is
+    // absent, the call is refused locally with
+    // MailError::Unsupported and nothing is sent.
+
+    pub fn supports_esearch(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "ESEARCH")
+    }
+    /// RFC 7377 MULTISEARCH (multimailbox `ESEARCH IN`).
+    pub fn supports_multisearch(&self) -> bool {
+        capabilities_offer_multisearch(&self.capabilities)
+    }
+    pub fn supports_esort(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "ESORT")
+    }
+    pub fn supports_sort(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "SORT")
+    }
+    pub fn supports_thread(&self, algorithm: ThreadAlgorithm) -> bool {
+        capabilities_offer_search(&self.capabilities, algorithm.capability())
+    }
+    pub fn supports_searchres(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "SEARCHRES")
+    }
+    /// RFC 9394 PARTIAL (paged SEARCH/FETCH). The older
+    /// RFC 5267 `CONTEXT=SEARCH`/`CONTEXT=SORT` spellings
+    /// also accept the PARTIAL return option and are
+    /// honoured by the gates below.
+    pub fn supports_partial(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "PARTIAL")
+    }
+    /// RFC 6203 FUZZY search (`SEARCH=FUZZY`).
+    pub fn supports_fuzzy(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "SEARCH=FUZZY")
+    }
+    /// Gmail extensions (`X-GM-EXT-1`): labels, stable
+    /// message/thread IDs, raw Gmail search.
+    pub fn supports_gmail_ext(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "X-GM-EXT-1")
+    }
+    /// RFC 5032 WITHIN (`OLDER`/`YOUNGER` age keys).
+    pub fn supports_within(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "WITHIN")
+    }
+    /// RFC 2971 ID (client/server identification).
+    pub fn supports_imap_id(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "ID")
+    }
+
+    /// Capability gates for the criteria themselves, shared
+    /// by SEARCH/ESEARCH/SORT/ESORT/THREAD: FUZZY needs
+    /// `SEARCH=FUZZY`, age keys need `WITHIN`, Gmail keys
+    /// need `X-GM-EXT-1`. Refused locally, nothing sent.
+    fn require_criteria_caps(&mut self, criteria: &ImapSearch) -> MailResult<()> {
+        if criteria.fuzzy {
+            self.require_search_cap("SEARCH=FUZZY")?;
+        }
+        if criteria.older_secs.is_some() || criteria.younger_secs.is_some() {
+            self.require_search_cap("WITHIN")?;
+        }
+        if criteria.gmail_raw.is_some()
+            || criteria.gmail_msgid.is_some()
+            || criteria.gmail_thrid.is_some()
+            || criteria.gmail_label.is_some()
+        {
+            self.require_search_cap("X-GM-EXT-1")?;
+        }
+        Ok(())
+    }
+
+    fn require_search_cap(&mut self, capability: &str) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.capabilities.is_empty()
+            && !capabilities_offer_search(&self.capabilities, capability)
+        {
+            return Err(MailError::Unsupported(format!(
+                "server does not advertise IMAP {capability}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Like `require_search_cap`, but any one of the named
+    /// capabilities satisfies the gate (PARTIAL vs the
+    /// RFC 5267 CONTEXT spellings).
+    fn require_any_search_cap(&mut self, capabilities: &[&str], what: &str) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.capabilities.is_empty()
+            && !capabilities
+                .iter()
+                .any(|cap| capabilities_offer_search(&self.capabilities, cap))
+        {
+            return Err(MailError::Unsupported(format!(
+                "server does not advertise IMAP {} (needed for {what})",
+                capabilities.join(" or ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Gates shared by ESEARCH/ESORT: SAVE needs SEARCHRES,
+    /// PARTIAL needs PARTIAL (or the RFC 5267 CONTEXT
+    /// spelling for this command), FUZZY criteria and the
+    /// RELEVANCY return option need SEARCH=FUZZY, and
+    /// RELEVANCY without a FUZZY key is refused locally
+    /// (RFC 6203 section 4) rather than sent for a BAD.
+    fn require_return_option_caps(
+        &mut self,
+        criteria: &ImapSearch,
+        options: EsearchReturn,
+        context_capability: &str,
+    ) -> MailResult<()> {
+        if options.save {
+            self.require_search_cap("SEARCHRES")?;
+        }
+        if options.partial.is_some() {
+            self.require_any_search_cap(&["PARTIAL", context_capability], "PARTIAL return option")?;
+        }
+        if options.relevancy && !criteria.fuzzy {
+            return invalid("RELEVANCY return option needs a FUZZY search key (RFC 6203)");
+        }
+        self.require_criteria_caps(criteria)?;
+        Ok(())
+    }
+
+    fn require_selected(&self, what: &str) -> MailResult<()> {
+        if self.selected.is_none() {
+            return invalid(format!("{what} requires a selected folder"));
+        }
+        Ok(())
+    }
+
+    /// `UID SEARCH RETURN (...) criteria` (RFC 4731 ESEARCH;
+    /// SAVE in the return options is RFC 5182 SEARCHRES and
+    /// additionally requires that capability). Only the
+    /// requested aggregates cross the wire: COUNT/MIN/MAX
+    /// answers never transfer the full UID list.
+    pub fn esearch(
+        &mut self,
+        criteria: &ImapSearch,
+        options: EsearchReturn,
+    ) -> MailResult<EsearchResult> {
+        self.require_selected("UID SEARCH RETURN")?;
+        let wire = options.wire()?;
+        self.require_search_cap("ESEARCH")?;
+        self.require_return_option_caps(criteria, options, "CONTEXT=SEARCH")?;
+        let lines = self.command(
+            &format!("UID SEARCH {wire} {}", criteria.to_criteria()?),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_esearch_line(&line.text)? {
+                if !result.uid {
+                    return proto("ESEARCH reply to a UID SEARCH lacks the UID marker");
+                }
+                return Ok(result);
+            }
+        }
+        proto("server sent no ESEARCH reply")
+    }
+
+    /// `ESEARCH IN (...) [RETURN (...)] criteria`
+    /// (RFC 7377 MULTISEARCH): search many mailboxes in
+    /// one command without disturbing the selected
+    /// mailbox. One result per mailbox that had matches
+    /// (silent mailboxes had none, per RFC 7377 section
+    /// 2.1); an empty vec is the honest no-matches answer.
+    /// `options: None` sends no RETURN, which implies ALL.
+    /// SAVE is legal only for the sole-`selected` source
+    /// and a `selected` source needs a selected folder;
+    /// both are refused locally, nothing sent.
+    pub fn multisearch(
+        &mut self,
+        request: &MultiSearchRequest,
+        criteria: &ImapSearch,
+        options: Option<EsearchReturn>,
+    ) -> MailResult<Vec<MultiSearchMailboxResult>> {
+        let source_opts = request.source_opts_wire()?;
+        if request.includes_selected() {
+            self.require_selected("ESEARCH IN (selected ...)")?;
+        }
+        if let Some(options) = options {
+            if options.save && !request.is_sole_selected() {
+                return invalid(
+                    "SEARCHRES SAVE is only valid when selected is the sole MULTISEARCH source (RFC 7377 section 2.2)",
+                );
+            }
+        }
+        self.require_search_cap("MULTISEARCH")?;
+        match options {
+            Some(options) => {
+                self.require_return_option_caps(criteria, options, "CONTEXT=SEARCH")?;
+            }
+            None => {
+                if criteria.fuzzy {
+                    self.require_search_cap("SEARCH=FUZZY")?;
+                }
+            }
+        }
+        let return_opts = match options {
+            Some(options) => format!(" {}", options.wire()?),
+            None => String::new(),
+        };
+        let lines = self.command(
+            &format!(
+                "ESEARCH {source_opts}{return_opts} {}",
+                criteria.to_criteria()?
+            ),
+            None,
+        )?;
+        let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        collect_multisearch_results(&texts)
+    }
+
+    /// `UID SORT (keys) charset criteria` (RFC 5256): UIDs in
+    /// server sort order. DISPLAYFROM/DISPLAYTO keys
+    /// (RFC 5957) ride the same SORT capability.
+    pub fn sort_search(
+        &mut self,
+        criteria: &ImapSearch,
+        keys: &[SortCriterion],
+        charset: &str,
+    ) -> MailResult<Vec<u64>> {
+        self.require_selected("UID SORT")?;
+        validate_search_charset(charset)?;
+        let relevancy_sort = keys.iter().any(|k| k.key == SortKey::Relevancy);
+        if relevancy_sort && !criteria.fuzzy {
+            return invalid("RELEVANCY sort key needs a FUZZY search key (RFC 6203)");
+        }
+        let keys = sort_keys_wire(keys)?;
+        self.require_search_cap("SORT")?;
+        self.require_criteria_caps(criteria)?;
+        let lines = self.command(
+            &format!("UID SORT {keys} {charset} {}", criteria.to_criteria()?),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_sort_line(&line.text)? {
+                return Ok(result);
+            }
+        }
+        proto("server sent no SORT reply")
+    }
+
+    /// `UID SORT RETURN (...) (keys) charset criteria`
+    /// (RFC 5267 ESORT): ESEARCH aggregates over the sorted
+    /// result; ALL keeps sort order (see
+    /// [`EsearchResult::all`]).
+    pub fn esort_search(
+        &mut self,
+        criteria: &ImapSearch,
+        keys: &[SortCriterion],
+        charset: &str,
+        options: EsearchReturn,
+    ) -> MailResult<EsearchResult> {
+        self.require_selected("UID SORT RETURN")?;
+        validate_search_charset(charset)?;
+        if keys.iter().any(|k| k.key == SortKey::Relevancy) && !criteria.fuzzy {
+            return invalid("RELEVANCY sort key needs a FUZZY search key (RFC 6203)");
+        }
+        let keys = sort_keys_wire(keys)?;
+        let wire = options.wire()?;
+        self.require_search_cap("ESORT")?;
+        self.require_return_option_caps(criteria, options, "CONTEXT=SORT")?;
+        let lines = self.command(
+            &format!(
+                "UID SORT {wire} {keys} {charset} {}",
+                criteria.to_criteria()?
+            ),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_esearch_line(&line.text)? {
+                if !result.uid {
+                    return proto("ESORT reply to a UID SORT lacks the UID marker");
+                }
+                return Ok(result);
+            }
+        }
+        proto("server sent no ESEARCH reply to ESORT")
+    }
+
+    /// `UID THREAD algorithm charset criteria` (RFC 5256):
+    /// the server's thread forest, dummy roots (`id: None`)
+    /// preserved where a parent message is missing.
+    pub fn thread_search(
+        &mut self,
+        criteria: &ImapSearch,
+        algorithm: ThreadAlgorithm,
+        charset: &str,
+    ) -> MailResult<Vec<ThreadTreeNode>> {
+        self.require_selected("UID THREAD")?;
+        validate_search_charset(charset)?;
+        self.require_search_cap(algorithm.capability())?;
+        self.require_criteria_caps(criteria)?;
+        let lines = self.command(
+            &format!(
+                "UID THREAD {} {charset} {}",
+                algorithm.wire(),
+                criteria.to_criteria()?
+            ),
+            None,
+        )?;
+        for line in &lines {
+            if let Some(result) = parse_thread_line(&line.text)? {
+                return Ok(result);
+            }
+        }
+        proto("server sent no THREAD reply")
+    }
+
+    /// `UID FETCH $ (...)` (RFC 5182): headers for the saved
+    /// search result, without re-sending the UID list. The
+    /// saved set is whatever the last SAVE search stored;
+    /// this client does not track its contents, so callers
+    /// must use it immediately after that search.
+    pub fn fetch_saved_headers(&mut self) -> MailResult<Vec<RemoteMessage>> {
+        self.require_selected("UID FETCH $")?;
+        self.require_search_cap("SEARCHRES")?;
+        let items = if self.condstore_active {
+            "UID FLAGS MODSEQ INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
+             (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
+              LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        } else {
+            "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
+             (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
+              LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        };
+        let lines = self.command(&format!("UID FETCH $ ({items})"), None)?;
+        let mut out = Vec::new();
+        for line in lines {
+            if let Some(msg) = parse_fetch_line(line) {
+                out.push(msg);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `UID STORE $ +|-FLAGS (...)` (RFC 5182). `\\Deleted`
+    /// is refused like [`ImapClient::store_flags_set`]:
+    /// permanent deletion goes through the expunge path.
+    pub fn store_saved_flags(&mut self, add: &Flags, remove: &Flags) -> MailResult<()> {
+        self.require_selected("UID STORE $")?;
+        if add.deleted || remove.deleted {
+            return invalid("UID STORE $ flag delta must not carry \\Deleted");
+        }
+        self.require_search_cap("SEARCHRES")?;
+        for (sign, flags) in [('+', add), ('-', remove)] {
+            let list = flags_to_imap(flags);
+            if list == "()" {
+                continue;
+            }
+            self.command(&format!("UID STORE $ {sign}FLAGS {list}"), None)?;
+        }
+        Ok(())
+    }
+
+    fn saved_move_or_copy(&mut self, verb: &str, dest_folder: &str) -> MailResult<MoveResult> {
+        self.require_selected(&format!("UID {verb} $"))?;
+        if let Some(selected) = &self.selected {
+            let same = selected == dest_folder
+                || (selected.eq_ignore_ascii_case("INBOX")
+                    && dest_folder.eq_ignore_ascii_case("INBOX"));
+            if same {
+                return invalid(format!(
+                    "UID {verb} $ destination is the selected folder itself"
+                ));
+            }
+        }
+        self.require_search_cap("SEARCHRES")?;
+        if verb == "MOVE" {
+            self.require_search_cap("MOVE")?;
+        }
+        let queued_before = self.pending_events.len();
+        let (lines, tagged) =
+            self.command_with_tagged(&format!("UID {verb} $ {}", imap_quote(dest_folder)?), None)?;
+        self.pending_events.truncate(queued_before);
+        let mut result = parse_copyuid(&tagged);
+        result.used_move = verb == "MOVE";
+        result.source_removed = verb == "MOVE";
+        result.expunged = lines
+            .iter()
+            .filter_map(|l| parse_untagged_event(&l.text))
+            .filter_map(|e| match e {
+                MailboxEvent::Expunge { seq } => Some(seq),
+                _ => None,
+            })
+            .collect();
+        Ok(result)
+    }
+
+    /// `UID COPY $ dest` (RFC 5182): copy the saved search
+    /// result without re-sending its UID list.
+    pub fn copy_saved(&mut self, dest_folder: &str) -> MailResult<MoveResult> {
+        self.saved_move_or_copy("COPY", dest_folder)
+    }
+
+    /// `UID MOVE $ dest` (RFC 5182 + RFC 6851). No COPY +
+    /// expunge fallback: without MOVE this refuses honestly
+    /// rather than approximating a move of a set whose
+    /// contents this client has not enumerated.
+    pub fn move_saved(&mut self, dest_folder: &str) -> MailResult<MoveResult> {
+        self.saved_move_or_copy("MOVE", dest_folder)
+    }
+
+    /// `UID FETCH set (UID X-GM-MSGID X-GM-THRID
+    /// X-GM-LABELS)` (Gmail `X-GM-EXT-1`): stable cross-label
+    /// message ID, Gmail thread ID, and decoded label list
+    /// per message. Capability-gated; a malformed Gmail item
+    /// in any reply refuses the whole fetch by name rather
+    /// than returning half-trusted metadata.
+    pub fn fetch_gmail_meta(&mut self, uid_set: &str) -> MailResult<Vec<GmailFetch>> {
+        self.require_selected("UID FETCH X-GM")?;
+        validate_uid_set(uid_set)?;
+        self.require_search_cap("X-GM-EXT-1")?;
+        let lines = self.command(
+            &format!("UID FETCH {uid_set} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS)"),
+            None,
+        )?;
+        let mut out = Vec::new();
+        for line in &lines {
+            if let Some(meta) = parse_gmail_fetch_line(&line.text)? {
+                out.push(meta);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `UID STORE set [+|-]X-GM-LABELS[.SILENT] (labels)`
+    /// (Gmail `X-GM-EXT-1`): add, remove, or replace labels
+    /// without folder COPY/MOVE pretence. Replace with an
+    /// empty list clears all user/system labels the server
+    /// allows clearing; add/remove need at least one label.
+    /// Returns the FETCH records the server sent back (empty
+    /// under `.SILENT` on a conforming server).
+    pub fn store_gmail_labels(
+        &mut self,
+        uid_set: &str,
+        mode: FlagStoreMode,
+        labels: &[String],
+        silent: bool,
+    ) -> MailResult<Vec<GmailFetch>> {
+        self.require_selected("UID STORE X-GM-LABELS")?;
+        validate_uid_set(uid_set)?;
+        if labels.is_empty() && mode != FlagStoreMode::Replace {
+            return invalid("X-GM-LABELS add/remove needs at least one label");
+        }
+        let list = gmail_labels_wire(labels)?;
+        self.require_search_cap("X-GM-EXT-1")?;
+        let sign = match mode {
+            FlagStoreMode::Add => "+",
+            FlagStoreMode::Remove => "-",
+            FlagStoreMode::Replace => "",
+        };
+        let suffix = if silent { ".SILENT" } else { "" };
+        let lines = self.command(
+            &format!("UID STORE {uid_set} {sign}X-GM-LABELS{suffix} {list}"),
+            None,
+        )?;
+        let mut out = Vec::new();
+        for line in &lines {
+            if let Some(meta) = parse_gmail_fetch_line(&line.text)? {
+                out.push(meta);
+            }
+        }
+        Ok(out)
+    }
+
+    /// RFC 2971 `ID`: announce the given fields (empty list
+    /// announces `ID NIL`) and return the server's fields.
+    /// Capability-gated on `ID`; field validation lives in
+    /// [`crate::imap_gmail::imap_id_wire`]. Callers announce
+    /// product fields only — never account or host data.
+    pub fn identify(
+        &mut self,
+        fields: &[(String, Option<String>)],
+    ) -> MailResult<Vec<(String, Option<String>)>> {
+        let wire = imap_id_wire(fields)?;
+        self.require_search_cap("ID")?;
+        let lines = self.command(&wire, None)?;
+        for line in &lines {
+            if let Some(server) = parse_imap_id_line(&line.text)? {
+                return Ok(server);
+            }
+        }
+        proto("server sent no ID reply")
+    }
+
     fn fetch(&mut self, uid_set: &str, items: &str) -> MailResult<Vec<RemoteMessage>> {
         validate_uid_set(uid_set)?;
         let lines = self.command(&format!("UID FETCH {uid_set} ({items})"), None)?;
@@ -1937,14 +2572,14 @@ impl<T: Transport> ImapClient<T> {
         Ok(out)
     }
 
-    /// Headers + flags + size for a UID set (`1:*`, `4,9`, `12`).
-    /// BODY.PEEK so fetching never marks mail read server-side.
-    pub fn fetch_headers(&mut self, uid_set: &str) -> MailResult<Vec<RemoteMessage>> {
-        // MODSEQ is only a legal FETCH item with CONDSTORE
-        // active; asking otherwise earns a BAD on strict
-        // servers, so it rides along only then. List headers
-        // ride along always so unsubscribe survives sync.
-        let items = if self.condstore_active {
+    /// Header FETCH items shared by `fetch_headers` and
+    /// `fetch_headers_partial`. MODSEQ is only a legal FETCH
+    /// item with CONDSTORE active; asking otherwise earns a
+    /// BAD on strict servers, so it rides along only then.
+    /// List headers ride along always so unsubscribe
+    /// survives sync.
+    fn header_items(&self) -> &'static str {
+        if self.condstore_active {
             "UID FLAGS MODSEQ INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
              (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
               LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
@@ -1952,8 +2587,69 @@ impl<T: Transport> ImapClient<T> {
             "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
              (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES \
               LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)]"
+        }
+    }
+
+    /// Headers + flags + size for a UID set (`1:*`, `4,9`, `12`).
+    /// BODY.PEEK so fetching never marks mail read server-side.
+    pub fn fetch_headers(&mut self, uid_set: &str) -> MailResult<Vec<RemoteMessage>> {
+        self.fetch(uid_set, self.header_items())
+    }
+
+    /// `UID FETCH <set> (headers) (PARTIAL range)` (RFC 9394
+    /// section 3.3): only the requested page of a UID set
+    /// whose size the caller does not know (e.g. `1:*` with
+    /// `-1:-30` for the newest 30) crosses the wire. With
+    /// `changed_since`, the RFC 7162 CHANGEDSINCE modifier
+    /// rides in the same modifier list — the server selects
+    /// the page first, then reports flag changes inside it —
+    /// and CONDSTORE must be active, exactly as for
+    /// [`ImapClient::fetch_changed_since`]. Refused locally,
+    /// nothing sent, when PARTIAL is not advertised.
+    pub fn fetch_headers_partial(
+        &mut self,
+        uid_set: &str,
+        range: PartialRange,
+        changed_since: Option<u64>,
+    ) -> MailResult<Vec<RemoteMessage>> {
+        self.require_selected("UID FETCH (PARTIAL)")?;
+        validate_uid_set(uid_set)?;
+        if changed_since == Some(0) {
+            return invalid("CHANGEDSINCE needs a non-zero modseq");
+        }
+        self.require_search_cap("PARTIAL")?;
+        let modifiers = match changed_since {
+            Some(modseq) => {
+                if self.selected_nomodseq {
+                    return Err(MailError::Unsupported(
+                        "folder has no permanent modseqs ([NOMODSEQ]); CHANGEDSINCE is unavailable"
+                            .into(),
+                    ));
+                }
+                if !self.condstore_active {
+                    return Err(MailError::Unsupported(
+                        "CONDSTORE is not active for the selected folder; enable it or SELECT (CONDSTORE) first"
+                            .into(),
+                    ));
+                }
+                format!("PARTIAL {} CHANGEDSINCE {modseq}", range.wire())
+            }
+            None => format!("PARTIAL {}", range.wire()),
         };
-        self.fetch(uid_set, items)
+        let lines = self.command(
+            &format!(
+                "UID FETCH {uid_set} ({}) ({modifiers})",
+                self.header_items()
+            ),
+            None,
+        )?;
+        let mut out = Vec::new();
+        for line in lines {
+            if let Some(msg) = parse_fetch_line(line) {
+                out.push(msg);
+            }
+        }
+        Ok(out)
     }
 
     /// Full RFC 5322 message for one UID, parsed via the existing
@@ -2329,7 +3025,9 @@ impl<T: Transport> ImapClient<T> {
         self.has_cap("UTF8=ACCEPT")
     }
     pub fn utf8_accept_enabled(&self) -> bool {
-        self.enabled.iter().any(|c| c == "UTF8=ACCEPT")
+        // RFC 9051: an enabled rev2 session is UTF-8 by
+        // default, no separate UTF8=ACCEPT needed.
+        self.enabled.iter().any(|c| c == "UTF8=ACCEPT") || self.imap4rev2_enabled()
     }
 
     /// `ENABLE UTF8=ACCEPT` (RFC 6855): after this the server
@@ -2341,7 +3039,26 @@ impl<T: Transport> ImapClient<T> {
         self.enable_extension("UTF8=ACCEPT")
     }
 
+    /// `ENABLE IMAP4rev2` (RFC 9051 section 6.3.1 via RFC
+    /// 5161): switches the session to rev2 semantics (UTF-8
+    /// mailbox names, ESEARCH answers, no RECENT/UNSEEN,
+    /// STATUS DELETED). Refused locally when not advertised;
+    /// unconfirmed ENABLE is an honest error.
+    pub fn enable_imap4rev2(&mut self) -> MailResult<()> {
+        self.enable_extension("IMAP4REV2")
+    }
+
+    fn enable_rev2_best_effort(&mut self) {
+        // Post-auth nicety, never a sign-in failure: a server
+        // advertising rev2 but refusing ENABLE keeps the rev1
+        // session, and session_profile() reports exactly that.
+        if self.supports_imap4rev2() && self.has_cap("ENABLE") {
+            let _ = self.enable_imap4rev2();
+        }
+    }
+
     fn enable_utf8_accept_best_effort(&mut self) {
+        self.enable_rev2_best_effort();
         // Post-auth nicety, never a sign-in failure: servers
         // that advertise UTF8=ACCEPT but refuse ENABLE still
         // get plain-literal APPENDs, as before.
@@ -3003,6 +3720,895 @@ impl<T: Transport> ImapClient<T> {
         self.append_outgoing(folder, &flags, &msg)
     }
 
+    /// Atomic REPLACE (RFC 8508): replace message `id` in the
+    /// selected folder with `raw` filed into `folder`, in one
+    /// command — no APPEND/STORE/EXPUNGE window with two
+    /// copies. `by_uid` selects `UID REPLACE` (draft upload)
+    /// over sequence-number `REPLACE`. Refused locally when
+    /// REPLACE is not advertised, when nothing is selected
+    /// (REPLACE is a selected-state command), or when the
+    /// APPENDLIMIT / RFC 9738 save limit pre-flight fails.
+    /// APPENDUID is captured from the untagged OK form RFC
+    /// 8508 section 4.3 advises as well as the tagged OK.
+    pub fn replace_message(
+        &mut self,
+        id: u64,
+        by_uid: bool,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        raw: &[u8],
+    ) -> MailResult<crate::imap_rev2::ReplaceResult> {
+        crate::imap_rev2::validate_replace(id, raw.len(), MAX_LITERAL)?;
+        if raw.contains(&0) {
+            return invalid("message contains NUL bytes");
+        }
+        if self.selected.is_none() {
+            return invalid("REPLACE requires a selected folder");
+        }
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.supports_replace() {
+            return Err(MailError::Unsupported(
+                "server does not advertise IMAP REPLACE".into(),
+            ));
+        }
+        self.append_limit().check(raw.len())?;
+        self.message_limits()
+            .check(crate::imap_rev2::LimitKind::Save, 1)?;
+        let mut payload = raw.to_vec();
+        if !payload.ends_with(b"\n") {
+            payload.extend_from_slice(b"\r\n");
+        }
+        let date_part = match date_unix {
+            Some(unix) => format!(" \"{}\"", format_imap_internal_date(unix)),
+            None => String::new(),
+        };
+        // Same literal rules as APPEND: non-synchronizing when
+        // LITERAL+/LITERAL- (incl. rev2-implied) allows, UTF8
+        // literal8 for non-ASCII on a UTF-8 session.
+        let utf8_literal = self.utf8_accept_enabled() && !payload.is_ascii();
+        let marker = self.append_literal_marker(payload.len(), utf8_literal);
+        let head = format!(
+            "{}REPLACE {id} {} {}{}{}",
+            if by_uid { "UID " } else { "" },
+            imap_quote(folder)?,
+            flags_to_imap(flags),
+            date_part,
+            if utf8_literal {
+                format!(" UTF8 ({marker}")
+            } else {
+                format!(" {marker}")
+            }
+        );
+        let tail = if utf8_literal {
+            ")".to_string()
+        } else {
+            String::new()
+        };
+        let (untagged, ok) =
+            self.append_segments_with_untagged(vec![(head, Some(payload)), (tail, None)])?;
+        crate::imap_rev2::parse_replace_result(&untagged, &ok)
+    }
+
+    /// Replace a compose draft's server copy atomically
+    /// (`UID REPLACE` into the Drafts folder, `\Draft` set).
+    /// Caller must have the Drafts folder selected (REPLACE
+    /// names the old message in the selected folder).
+    pub fn replace_draft(
+        &mut self,
+        old_uid: u64,
+        folder: &str,
+        draft: &ComposeDraft,
+        from: Address,
+        now_unix: i64,
+    ) -> MailResult<crate::imap_rev2::ReplaceResult> {
+        let msg = OutgoingMessage::from_draft(draft, from, now_unix);
+        let raw = msg.build_raw()?;
+        let flags = Flags {
+            draft: true,
+            ..Flags::default()
+        };
+        self.replace_message(
+            old_uid,
+            true,
+            folder,
+            &flags,
+            Some(msg.date_unix),
+            raw.as_bytes(),
+        )
+    }
+
+    // -------------------------------------------------- IMAP access extensions
+    // BINARY (RFC 3516), CATENATE (RFC 4469), MULTIAPPEND
+    // (RFC 3502), APPENDLIMIT (RFC 7889), UNSELECT (RFC 3691),
+    // SAVEDATE (RFC 8514), PREVIEW (RFC 8970), OBJECTID
+    // (RFC 8474), STATUS=SIZE (RFC 8438). Model/parsers in
+    // `crate::imap_access`. Every method is capability-gated by
+    // name: an extension the server does not advertise is
+    // refused locally with `MailError::Unsupported` and nothing
+    // is sent (stricter than `require_cap`, which tolerates
+    // unknown capabilities for older paths).
+
+    fn require_access_cap(&mut self, cap: &str) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        // APPENDLIMIT may arrive as APPENDLIMIT=n.
+        let offered = self.has_cap(cap)
+            || (cap == "APPENDLIMIT"
+                && crate::imap_access::parse_append_limit(&self.capabilities).advertised);
+        if !offered {
+            return Err(MailError::Unsupported(format!(
+                "server does not advertise IMAP {cap}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn supports_binary(&self) -> bool {
+        self.has_cap("BINARY")
+    }
+    pub fn supports_catenate(&self) -> bool {
+        self.has_cap("CATENATE")
+    }
+    pub fn supports_multiappend(&self) -> bool {
+        self.has_cap("MULTIAPPEND")
+    }
+    pub fn supports_unselect(&self) -> bool {
+        self.has_cap("UNSELECT")
+    }
+    pub fn supports_savedate(&self) -> bool {
+        self.has_cap("SAVEDATE")
+    }
+    pub fn supports_preview(&self) -> bool {
+        self.has_cap("PREVIEW")
+    }
+    pub fn supports_objectid(&self) -> bool {
+        self.has_cap("OBJECTID")
+    }
+    pub fn supports_status_size(&self) -> bool {
+        self.has_cap("STATUS=SIZE")
+    }
+    pub fn supports_urlauth(&self) -> bool {
+        self.has_cap("URLAUTH")
+    }
+    /// RFC 7889 APPENDLIMIT state from current capabilities.
+    pub fn append_limit(&self) -> crate::imap_access::AppendLimit {
+        crate::imap_access::parse_append_limit(&self.capabilities)
+    }
+
+    /// Fetch one MIME part already transfer-decoded by the
+    /// server (RFC 3516 `UID FETCH (BINARY[section]<offset.len>
+    /// BINARY.SIZE[section])`), chunked like
+    /// `fetch_body_section` but the assembled bytes are the
+    /// decoded part, capped by `max_decoded`. `Ok(None)` means
+    /// the server reported no such part (NIL / no record). A
+    /// chunk for a different UID, a wrong partial offset, or
+    /// more bytes than requested is a protocol error.
+    pub fn fetch_binary_section(
+        &mut self,
+        uid: u64,
+        section: &str,
+        max_decoded: usize,
+    ) -> MailResult<Option<crate::imap_access::BinarySection>> {
+        if !valid_mime_section(section) {
+            return invalid(format!("bad MIME section {section:?}"));
+        }
+        if uid == 0 {
+            return invalid("UID is zero");
+        }
+        self.require_access_cap("BINARY")?;
+        let chunk_len = REFETCH_CHUNK_BYTES;
+        let mut out: Vec<u8> = Vec::new();
+        let mut binary_size: Option<u64> = None;
+        loop {
+            let offset = out.len();
+            let lines = self.command(
+                &format!(
+                    "UID FETCH {uid} (UID BINARY.SIZE[{section}] BINARY[{section}]<{offset}.{chunk_len}>)"
+                ),
+                None,
+            )?;
+            let mut record: Option<crate::imap_access::BinarySection> = None;
+            for line in &lines {
+                if !line.text.to_ascii_uppercase().contains(" FETCH ") {
+                    continue;
+                }
+                let parsed =
+                    crate::imap_access::parse_binary_section(&line.text, &line.literals, section)?;
+                if let Some(got) = parsed.uid {
+                    if got != uid {
+                        return proto(format!(
+                            "server returned UID {got} for a fetch of UID {uid}"
+                        ));
+                    }
+                }
+                if parsed.data.is_some() || parsed.binary_size.is_some() {
+                    record = Some(parsed);
+                }
+            }
+            let Some(record) = record else {
+                return Ok(if out.is_empty() {
+                    None
+                } else {
+                    Some(crate::imap_access::BinarySection {
+                        uid: Some(uid),
+                        data: Some(out),
+                        binary_size,
+                        partial_offset: Some(0),
+                    })
+                });
+            };
+            if record.binary_size.is_some() {
+                binary_size = record.binary_size;
+            }
+            if let Some(applied) = record.partial_offset {
+                if applied != offset as u64 {
+                    return proto(format!(
+                        "server applied BINARY offset {applied}, requested {offset}"
+                    ));
+                }
+            }
+            let Some(bytes) = record.data else {
+                return Ok(if out.is_empty() {
+                    None
+                } else {
+                    Some(crate::imap_access::BinarySection {
+                        uid: Some(uid),
+                        data: Some(out),
+                        binary_size,
+                        partial_offset: Some(0),
+                    })
+                });
+            };
+            if bytes.len() > chunk_len {
+                return proto(format!(
+                    "server returned {} bytes for a {chunk_len}-byte BINARY partial fetch",
+                    bytes.len()
+                ));
+            }
+            if out.len() + bytes.len() > max_decoded {
+                return proto("decoded BINARY part exceeds the caller cap");
+            }
+            let short = bytes.len() < chunk_len;
+            out.extend_from_slice(&bytes);
+            if short {
+                if let Some(size) = binary_size {
+                    if size != out.len() as u64 {
+                        return proto(format!(
+                            "BINARY.SIZE says {size} octets, assembled {}",
+                            out.len()
+                        ));
+                    }
+                }
+                return Ok(Some(crate::imap_access::BinarySection {
+                    uid: Some(uid),
+                    data: Some(out),
+                    binary_size,
+                    partial_offset: Some(0),
+                }));
+            }
+        }
+    }
+
+    /// Run one APPEND-family command built from alternating
+    /// text/literal segments: each `(text, Some(bytes))` sends
+    /// `text` as a line ending in the literal marker the caller
+    /// already placed, waits for the continuation unless the
+    /// marker is non-synchronizing (`+}`), then sends the raw
+    /// bytes; the final `(text, None)` segment is written plus
+    /// CRLF. Returns the tagged OK line text. A tagged refusal
+    /// before a synchronizing literal means the literal is
+    /// never sent.
+    fn append_segments(&mut self, segments: Vec<(String, Option<Vec<u8>>)>) -> MailResult<String> {
+        Ok(self.append_segments_with_untagged(segments)?.1)
+    }
+
+    /// Like `append_segments`, also returning untagged lines
+    /// (REPLACE reports APPENDUID/EXPUNGE there).
+    fn append_segments_with_untagged(
+        &mut self,
+        segments: Vec<(String, Option<Vec<u8>>)>,
+    ) -> MailResult<(Vec<String>, String)> {
+        self.tag = self.tag.wrapping_add(1).max(1);
+        let tag = format!("a{:03}", self.tag);
+        let mut first = true;
+        for (text, literal) in segments {
+            if first {
+                self.conn.write_line(&format!("{tag} {text}"))?;
+                first = false;
+            } else if literal.is_some() || !text.is_empty() {
+                // Continuation of the same command line after a
+                // literal: text (often starting with a space)
+                // then CRLF only when no literal follows.
+                self.conn.write_all(text.as_bytes())?;
+                if literal.is_some() {
+                    self.conn.write_all(b"\r\n")?;
+                }
+            }
+            if let Some(bytes) = literal {
+                if !text.ends_with("+}") {
+                    loop {
+                        let line = self.read_line()?;
+                        if line.text.starts_with('+') {
+                            break;
+                        }
+                        if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                            return Err(MailError::Server(scrub(rest, None)));
+                        }
+                        if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                            self.state = ConnectionState::Disconnected;
+                            self.selected = None;
+                            return Err(MailError::Server(scrub(&line.text, None)));
+                        }
+                        if let Some(event) = parse_untagged_event(&line.text) {
+                            if self.pending_events.len() < 10_000 {
+                                self.pending_events.push(event);
+                            }
+                        }
+                    }
+                }
+                self.conn.write_all(&bytes)?;
+            }
+        }
+        self.conn.write_all(b"\r\n")?;
+        let mut untagged: Vec<String> = Vec::new();
+        loop {
+            let line = self.read_line()?;
+            if line.text.starts_with('+') {
+                continue;
+            }
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("OK") {
+                    return Ok((untagged, line.text.clone()));
+                }
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                self.selected = None;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+            if let Some(event) = parse_untagged_event(&line.text) {
+                if self.pending_events.len() < 10_000 {
+                    self.pending_events.push(event);
+                }
+            }
+            if untagged.len() < 10_000 {
+                untagged.push(line.text.clone());
+            }
+        }
+    }
+
+    fn append_literal_marker(&self, len: usize, binary: bool) -> String {
+        let non_sync = use_non_synchronizing_literal(&self.capabilities, len);
+        format!(
+            "{}{{{}{}}}",
+            if binary { "~" } else { "" },
+            len,
+            if non_sync { "+" } else { "" }
+        )
+    }
+
+    fn append_head(
+        &self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+    ) -> MailResult<String> {
+        let date_part = match date_unix {
+            Some(unix) => format!(" \"{}\"", format_imap_internal_date(unix)),
+            None => String::new(),
+        };
+        Ok(format!(
+            "APPEND {} {}{}",
+            imap_quote(folder)?,
+            flags_to_imap(flags),
+            date_part
+        ))
+    }
+
+    /// APPEND with the RFC 3516 `BINARY` literal8 form, for a
+    /// message carrying raw 8-bit/binary content a plain literal
+    /// cannot hold. APPENDLIMIT pre-flight applies.
+    pub fn append_binary(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        raw: &[u8],
+    ) -> MailResult<AppendResult> {
+        if raw.is_empty() {
+            return invalid("cannot APPEND an empty message");
+        }
+        if raw.len() > MAX_LITERAL {
+            return invalid("message exceeds the 32 MiB APPEND cap");
+        }
+        self.require_access_cap("BINARY")?;
+        self.append_limit().check(raw.len())?;
+        let mut payload = raw.to_vec();
+        if !payload.ends_with(b"\n") {
+            payload.extend_from_slice(b"\r\n");
+        }
+        let head = format!(
+            "{} BINARY {}",
+            self.append_head(folder, flags, date_unix)?,
+            self.append_literal_marker(payload.len(), true)
+        );
+        let ok = self.append_segments(vec![(head, Some(payload)), (String::new(), None)])?;
+        Ok(parse_appenduid(&ok))
+    }
+
+    /// APPEND assembled server-side from CATENATE parts
+    /// (RFC 4469): client TEXT literals plus `imap://` URL
+    /// references to messages/parts the server already holds,
+    /// so forwarding does not re-upload the original. APPENDLIMIT
+    /// pre-flight covers the TEXT bytes (URL part sizes are the
+    /// server's to judge; a `[TOOBIG]` refusal is surfaced).
+    pub fn append_catenate(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        parts: &[crate::imap_access::CatenatePart],
+    ) -> MailResult<AppendResult> {
+        crate::imap_access::validate_catenate_parts(parts)?;
+        self.require_access_cap("CATENATE")?;
+        let text_bytes: usize = parts
+            .iter()
+            .map(|p| match p {
+                crate::imap_access::CatenatePart::Text(b) => b.len(),
+                crate::imap_access::CatenatePart::Url(_) => 0,
+            })
+            .sum();
+        self.append_limit().check(text_bytes)?;
+        let mut segments: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let mut pending = format!("{} CATENATE (", self.append_head(folder, flags, date_unix)?);
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                pending.push(' ');
+            }
+            match part {
+                crate::imap_access::CatenatePart::Text(bytes) => {
+                    pending.push_str(&format!(
+                        "TEXT {}",
+                        self.append_literal_marker(bytes.len(), false)
+                    ));
+                    segments.push((std::mem::take(&mut pending), Some(bytes.clone())));
+                }
+                crate::imap_access::CatenatePart::Url(url) => {
+                    pending.push_str(&format!("URL {}", imap_quote(url)?));
+                }
+            }
+        }
+        pending.push(')');
+        segments.push((pending, None));
+        let ok = self.append_segments(segments)?;
+        Ok(parse_appenduid(&ok))
+    }
+
+    // -------------------------------------------------- IMAP URLAUTH (RFC 4467)
+    // GENURLAUTH / URLFETCH / RESETKEY. Model in
+    // `crate::imap_urlauth`; every method is capability-gated
+    // by name and validates its inputs locally before anything
+    // is sent. Minted URLs are pawn tickets: they are returned
+    // to the caller and never logged here.
+
+    /// Mint authorized URLs for one or more rumps in a single
+    /// `GENURLAUTH` command (RFC 4467 BASE.6.3.GENURLAUTH).
+    /// Each request is `(rump_url, mechanism)`; the rump must
+    /// carry the owner userid and a `;URLAUTH=<access>` tail.
+    /// The server must return exactly one full authorized URL
+    /// per request, in order, for the same message/access/
+    /// expiry and mechanism -- anything else is a protocol
+    /// error and no ticket is handed back.
+    pub fn gen_urlauth(
+        &mut self,
+        requests: &[(&str, &str)],
+        now_unix: i64,
+    ) -> MailResult<Vec<crate::imap_urlauth::ImapUrl>> {
+        if requests.is_empty() {
+            return invalid("GENURLAUTH needs at least one URL/mechanism pair");
+        }
+        if requests.len() > crate::imap_urlauth::MAX_URLAUTH_BATCH {
+            return invalid(format!(
+                "GENURLAUTH batch of {} exceeds cap {}",
+                requests.len(),
+                crate::imap_urlauth::MAX_URLAUTH_BATCH
+            ));
+        }
+        let mut rumps = Vec::with_capacity(requests.len());
+        let mut mechanisms = Vec::with_capacity(requests.len());
+        let mut cmd = String::from("GENURLAUTH");
+        for (rump, mechanism) in requests {
+            let parsed = crate::imap_urlauth::parse_imap_url(rump)?;
+            crate::imap_urlauth::validate_rump(&parsed, now_unix)?;
+            let mechanism = crate::imap_urlauth::validate_mechanism(mechanism)?;
+            cmd.push(' ');
+            cmd.push_str(&imap_quote(&parsed.to_url())?);
+            cmd.push(' ');
+            cmd.push_str(&mechanism);
+            rumps.push(parsed);
+            mechanisms.push(mechanism);
+        }
+        self.require_access_cap("URLAUTH")?;
+        let lines = self.command(&cmd, None)?;
+        let mut minted: Vec<crate::imap_urlauth::ImapUrl> = Vec::new();
+        for line in &lines {
+            if let Some(urls) =
+                crate::imap_urlauth::parse_genurlauth_line(&line.text, &line.literals)?
+            {
+                minted.extend(urls);
+            }
+        }
+        if minted.len() != rumps.len() {
+            return proto(format!(
+                "GENURLAUTH returned {} URLs for {} requests",
+                minted.len(),
+                rumps.len()
+            ));
+        }
+        for ((rump, mechanism), url) in rumps.iter().zip(&mechanisms).zip(&minted) {
+            crate::imap_urlauth::validate_minted(rump, mechanism, url)?;
+        }
+        Ok(minted)
+    }
+
+    /// Mint one authorized URL (single-pair `GENURLAUTH`).
+    pub fn gen_urlauth_one(
+        &mut self,
+        rump_url: &str,
+        mechanism: &str,
+        now_unix: i64,
+    ) -> MailResult<crate::imap_urlauth::ImapUrl> {
+        Ok(self
+            .gen_urlauth(&[(rump_url, mechanism)], now_unix)?
+            .into_iter()
+            .next()
+            .unwrap())
+    }
+
+    /// Redeem full authorized URLs with `URLFETCH`
+    /// (RFC 4467 BASE.6.3.URLFETCH): the server returns the
+    /// named message/part data, or `NIL` per URL it will not
+    /// honour (invalid, expired, or access-denied -- that is
+    /// a per-URL answer, not a command failure). Results must
+    /// echo the requested URLs in order; data is capped.
+    pub fn urlfetch(
+        &mut self,
+        urls: &[&str],
+        now_unix: i64,
+    ) -> MailResult<Vec<crate::imap_urlauth::UrlFetchResult>> {
+        if urls.is_empty() {
+            return invalid("URLFETCH needs at least one authorized URL");
+        }
+        if urls.len() > crate::imap_urlauth::MAX_URLAUTH_BATCH {
+            return invalid(format!(
+                "URLFETCH batch of {} exceeds cap {}",
+                urls.len(),
+                crate::imap_urlauth::MAX_URLAUTH_BATCH
+            ));
+        }
+        let mut parsed_urls = Vec::with_capacity(urls.len());
+        let mut cmd = String::from("URLFETCH");
+        for url in urls {
+            let parsed = crate::imap_urlauth::parse_imap_url(url)?;
+            crate::imap_urlauth::validate_authorized(&parsed, now_unix)?;
+            cmd.push(' ');
+            cmd.push_str(&imap_quote(&parsed.to_url())?);
+            parsed_urls.push(parsed);
+        }
+        self.require_access_cap("URLAUTH")?;
+        let lines = self.command(&cmd, None)?;
+        let mut results: Vec<crate::imap_urlauth::UrlFetchResult> = Vec::new();
+        for line in &lines {
+            if let Some(batch) =
+                crate::imap_urlauth::parse_urlfetch_line(&line.text, &line.literals)?
+            {
+                results.extend(batch);
+            }
+        }
+        if results.len() != parsed_urls.len() {
+            return proto(format!(
+                "URLFETCH returned {} results for {} URLs",
+                results.len(),
+                parsed_urls.len()
+            ));
+        }
+        for (want, got) in parsed_urls.iter().zip(&results) {
+            // The echo must be the same ticket: same target,
+            // access, mechanism, and token. A server answering
+            // with a different URL's data is a protocol error.
+            if want.to_url().to_ascii_lowercase() != got.url.to_url().to_ascii_lowercase() {
+                return proto("URLFETCH response URL does not echo the requested authorized URL");
+            }
+        }
+        Ok(results)
+    }
+
+    /// Revoke authorized URLs with `RESETKEY` (RFC 4467
+    /// BASE.6.3.RESETKEY). With a mailbox: a fresh mailbox
+    /// access key is generated for it, revoking every URL
+    /// minted under the old key; the `[URLMECH ...]` code
+    /// (returned here, mechanism data redacted in `Debug`)
+    /// names the mechanisms now in force. With no mailbox:
+    /// all of the user's mailbox access keys are removed,
+    /// revoking every authorized URL they minted. This is
+    /// destructive to outstanding tickets by design -- there
+    /// is no undo, only re-minting.
+    pub fn resetkey(
+        &mut self,
+        mailbox: Option<&str>,
+        mechanisms: &[&str],
+    ) -> MailResult<Vec<crate::imap_urlauth::UrlMech>> {
+        let mut cmd = String::from("RESETKEY");
+        match mailbox {
+            Some(mailbox) => {
+                if mailbox.is_empty() {
+                    return invalid("RESETKEY mailbox is empty");
+                }
+                cmd.push(' ');
+                cmd.push_str(&imap_quote(mailbox)?);
+                for mechanism in mechanisms {
+                    cmd.push(' ');
+                    cmd.push_str(&crate::imap_urlauth::validate_mechanism(mechanism)?);
+                }
+            }
+            None => {
+                if !mechanisms.is_empty() {
+                    return invalid("RESETKEY mechanism names require a mailbox argument");
+                }
+            }
+        }
+        self.require_access_cap("URLAUTH")?;
+        let (lines, tagged) = self.command_with_tagged(&cmd, None)?;
+        for line in lines.iter().map(|l| &l.text).chain([&tagged]) {
+            if let Some(mechs) = crate::imap_urlauth::parse_urlmech(line)? {
+                return Ok(mechs);
+            }
+        }
+        // RFC 4467 expects a URLMECH code on the mailbox form;
+        // a server that omits it has still done the reset, so
+        // report the honest empty set instead of failing a
+        // completed revocation.
+        Ok(Vec::new())
+    }
+
+    /// CATENATE with URLAUTH minting: URL parts that are not
+    /// already full authorized URLs are minted first (plain
+    /// `imap://host/...` parts gain `owner` and `access`;
+    /// rump parts keep their own access), then the assembled
+    /// APPEND runs exactly like [`ImapClient::append_catenate`].
+    /// This is the forward-without-re-upload path: the server
+    /// copies the original part under a ticket scoped to
+    /// `access`, optionally expiring at `expire_unix`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_catenate_authorized(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        parts: &[crate::imap_access::CatenatePart],
+        owner: &str,
+        access: &crate::imap_urlauth::UrlAuthAccess,
+        expire_unix: Option<i64>,
+        now_unix: i64,
+    ) -> MailResult<AppendResult> {
+        crate::imap_urlauth::validate_enc_userid(&crate::imap_urlauth::pct_encode_component(
+            owner,
+        ))?;
+        let mut resolved: Vec<crate::imap_access::CatenatePart> = Vec::with_capacity(parts.len());
+        let mut to_mint: Vec<(usize, String)> = Vec::new();
+        for part in parts {
+            match part {
+                crate::imap_access::CatenatePart::Text(_) => resolved.push(part.clone()),
+                crate::imap_access::CatenatePart::Url(url) => {
+                    let mut parsed = crate::imap_urlauth::parse_imap_url(url)?;
+                    if parsed.is_authorized() {
+                        crate::imap_urlauth::validate_authorized(&parsed, now_unix)?;
+                        resolved.push(crate::imap_access::CatenatePart::Url(parsed.to_url()));
+                    } else {
+                        if parsed.uid.is_none() {
+                            return invalid(
+                                "CATENATE URL part names no specific message                                  (;UID= missing); URLAUTH cannot mint it",
+                            );
+                        }
+                        if parsed.owner.is_none() {
+                            parsed.owner = Some(crate::imap_urlauth::pct_encode_component(owner));
+                        }
+                        if parsed.access.is_none() {
+                            parsed.access = Some(access.clone());
+                        }
+                        if parsed.expire_unix.is_none() {
+                            parsed.expire_unix = expire_unix;
+                        }
+                        crate::imap_urlauth::validate_rump(&parsed, now_unix)?;
+                        to_mint.push((resolved.len(), parsed.to_url()));
+                        resolved.push(crate::imap_access::CatenatePart::Url(String::new()));
+                    }
+                }
+            }
+        }
+        if !to_mint.is_empty() {
+            let requests: Vec<(&str, &str)> = to_mint
+                .iter()
+                .map(|(_, rump)| (rump.as_str(), "INTERNAL"))
+                .collect();
+            let minted = self.gen_urlauth(&requests, now_unix)?;
+            for ((index, _), url) in to_mint.iter().zip(minted) {
+                resolved[*index] = crate::imap_access::CatenatePart::Url(url.to_url());
+            }
+        }
+        self.append_catenate(folder, flags, date_unix, &resolved)
+    }
+
+    /// Append several messages in one command (RFC 3502
+    /// MULTIAPPEND), each with its own flags/date. All-or-
+    /// nothing on the server. APPENDLIMIT pre-flight applies to
+    /// every message; the APPENDUID set must not claim more
+    /// messages than were sent.
+    pub fn append_multi(
+        &mut self,
+        folder: &str,
+        messages: &[(Flags, Option<i64>, Vec<u8>)],
+    ) -> MailResult<crate::imap_access::MultiAppendResult> {
+        if messages.is_empty() {
+            return invalid("MULTIAPPEND needs at least one message");
+        }
+        if messages.len() > crate::imap_access::MAX_MULTIAPPEND_MESSAGES {
+            return invalid(format!(
+                "MULTIAPPEND message count {} exceeds cap {}",
+                messages.len(),
+                crate::imap_access::MAX_MULTIAPPEND_MESSAGES
+            ));
+        }
+        self.require_access_cap("MULTIAPPEND")?;
+        self.message_limits()
+            .check(crate::imap_rev2::LimitKind::Save, messages.len())?;
+        let mut segments: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        for (i, (flags, date_unix, raw)) in messages.iter().enumerate() {
+            if raw.is_empty() {
+                return invalid("cannot APPEND an empty message");
+            }
+            if raw.len() > MAX_LITERAL {
+                return invalid("message exceeds the 32 MiB APPEND cap");
+            }
+            if raw.contains(&0) {
+                return invalid("message contains NUL bytes");
+            }
+            self.append_limit().check(raw.len())?;
+            let mut payload = raw.clone();
+            if !payload.ends_with(b"\n") {
+                payload.extend_from_slice(b"\r\n");
+            }
+            let head = if i == 0 {
+                format!(
+                    "{} {}",
+                    self.append_head(folder, flags, *date_unix)?,
+                    self.append_literal_marker(payload.len(), false)
+                )
+            } else {
+                let date_part = match date_unix {
+                    Some(unix) => format!(" \"{}\"", format_imap_internal_date(*unix)),
+                    None => String::new(),
+                };
+                format!(
+                    " {}{} {}",
+                    flags_to_imap(flags),
+                    date_part,
+                    self.append_literal_marker(payload.len(), false)
+                )
+            };
+            segments.push((head, Some(payload)));
+        }
+        segments.push((String::new(), None));
+        let ok = self.append_segments(segments)?;
+        crate::imap_access::parse_multi_appenduid(&ok, messages.len())
+    }
+
+    /// Leave the selected folder without expunging (RFC 3691
+    /// UNSELECT). Local selected state clears only on tagged
+    /// OK; a refusal leaves the selection as it was.
+    pub fn unselect(&mut self) -> MailResult<()> {
+        if self.selected.is_none() {
+            return invalid("UNSELECT requires a selected folder");
+        }
+        self.require_access_cap("UNSELECT")?;
+        self.command("UNSELECT", None)?;
+        self.selected = None;
+        self.condstore_active = false;
+        Ok(())
+    }
+
+    /// SAVEDATE (RFC 8514) / PREVIEW (RFC 8970) / OBJECTID
+    /// (RFC 8474) metadata for a UID set. Each requested item
+    /// is capability-gated by name before anything is sent;
+    /// asking for none is refused locally.
+    pub fn fetch_message_meta(
+        &mut self,
+        uid_set: &str,
+        want_savedate: bool,
+        preview: Option<(Option<u32>, bool)>,
+        want_objectid: bool,
+    ) -> MailResult<Vec<crate::imap_access::MessageMeta>> {
+        validate_uid_set(uid_set)?;
+        if !want_savedate && preview.is_none() && !want_objectid {
+            return invalid("fetch_message_meta asked for no metadata items");
+        }
+        let mut items = vec!["UID".to_string()];
+        if want_savedate {
+            self.require_access_cap("SAVEDATE")?;
+            items.push("SAVEDATE".to_string());
+        }
+        if let Some((length, fuzzy)) = preview {
+            self.require_access_cap("PREVIEW")?;
+            items.push(format!(
+                "PREVIEW{}",
+                crate::imap_access::preview_param(length, fuzzy)?
+            ));
+        }
+        if want_objectid {
+            self.require_access_cap("OBJECTID")?;
+            items.push("EMAILID".to_string());
+            items.push("THREADID".to_string());
+        }
+        let lines = self.command(&format!("UID FETCH {uid_set} ({})", items.join(" ")), None)?;
+        let mut out = Vec::new();
+        for line in &lines {
+            if line.text.to_ascii_uppercase().contains(" FETCH ") {
+                out.push(crate::imap_access::parse_message_meta(
+                    &line.text,
+                    &line.literals,
+                )?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// STATUS with the SIZE (RFC 8438) and MAILBOXID
+    /// (RFC 8474) items the server advertises, alongside the
+    /// base items. Neither extension advertised is refused
+    /// locally -- plain `status()` is the honest path then.
+    pub fn status_extended(
+        &mut self,
+        folder: &str,
+    ) -> MailResult<crate::imap_access::ExtendedFolderStatus> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        let mut items = self.status_items().to_string();
+        let mut extended = false;
+        if self.supports_status_size() {
+            items.push_str(" SIZE");
+            extended = true;
+        }
+        if self.supports_objectid() {
+            items.push_str(" MAILBOXID");
+            extended = true;
+        }
+        if !extended {
+            return Err(MailError::Unsupported(
+                "server advertises neither STATUS=SIZE nor OBJECTID".into(),
+            ));
+        }
+        let cmd = format!("STATUS {} ({})", imap_quote(folder)?, items);
+        let lines = self.command(&cmd, None)?;
+        for line in &lines {
+            if let Some((name, status)) = crate::imap_access::parse_extended_status_line(&line.text)
+            {
+                if name == folder
+                    || (name.eq_ignore_ascii_case("INBOX") && folder.eq_ignore_ascii_case("INBOX"))
+                {
+                    return Ok(status);
+                }
+            }
+        }
+        proto(format!("STATUS {folder:?} returned no status line"))
+    }
+
     /// EXPUNGE the selected folder: permanently remove every
     /// `\Deleted` message. Returns the expunged sequence numbers
     /// in arrival order (each is valid only as reported, since
@@ -3350,13 +4956,80 @@ fn nth_number(text: &str) -> Option<u64> {
     text.split_whitespace().find_map(|w| w.parse::<u64>().ok())
 }
 
+/// Exact IMAP nz-number: digits, no sign, no leading zero,
+/// non-zero, within `max`. No trim-repair of glued junk.
+fn exact_nz_number(raw: &str, max: u64) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|n| *n > 0 && *n <= max)
+}
+
+/// The `UID <nz>` item of a FETCH record, exactly. Outer
+/// `None` is a malformed/duplicate UID item (refuse the
+/// record); inner `None` is a record with no UID item.
+fn fetch_uid(text: &str) -> Option<Option<u64>> {
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut found: Option<u64> = None;
+    for pair in words.windows(2) {
+        if pair[0].eq_ignore_ascii_case("UID") || pair[0].eq_ignore_ascii_case("(UID") {
+            if found.is_some() {
+                return None;
+            }
+            let raw = pair[1].strip_suffix(')').unwrap_or(pair[1]);
+            found = Some(exact_nz_number(raw, u64::from(u32::MAX))?);
+        }
+    }
+    Some(found)
+}
+
 fn bracket_number(text: &str, key: &str) -> Option<u64> {
+    // Exact key boundary and value terminator: a lookalike
+    // key (`UIDVALIDITYX`), a value glued to junk
+    // (`10abc`), or a later stray number after a non-numeric
+    // value vouches for nothing. UIDVALIDITY/UIDNEXT are
+    // nz-numbers; MODSEQ in a FETCH record is parenthesized;
+    // RFC822.SIZE alone may be zero.
     let upper = text.to_ascii_uppercase();
-    let i = upper.find(key)? + key.len();
-    text[i..]
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok())
+    let mut from = 0;
+    loop {
+        let i = upper[from..].find(key)? + from;
+        let before_ok = i == 0 || matches!(text.as_bytes()[i - 1], b'[' | b'(' | b' ');
+        let after = &text[i + key.len()..];
+        if !before_ok || !after.starts_with(' ') {
+            from = i + key.len();
+            continue;
+        }
+        let rest = &after[1..];
+        let (digits, tail) = if key == "MODSEQ" {
+            let inner = rest.strip_prefix('(')?;
+            let close = inner.find(')')?;
+            (&inner[..close], &inner[close + 1..])
+        } else {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        };
+        if digits.is_empty()
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || !(tail.is_empty() || tail.starts_with([' ', ']', ')']))
+        {
+            return None;
+        }
+        let n: u64 = digits.parse().ok()?;
+        let max = match key {
+            "UIDVALIDITY" | "UIDNEXT" => u64::from(u32::MAX),
+            _ => u64::MAX,
+        };
+        if n > max || (n == 0 && key != "RFC822.SIZE") {
+            return None;
+        }
+        return Some(n);
+    }
 }
 
 fn folder_kind(name: &str, attributes: &[String]) -> FolderKind {
@@ -3449,6 +5122,7 @@ fn parse_status_line(text: &str) -> Option<(String, FolderStatus)> {
             "UIDNEXT" => status.uid_next = Some(n),
             "UIDVALIDITY" => status.uid_validity = Some(n),
             "HIGHESTMODSEQ" => status.highest_modseq = Some(n),
+            "DELETED" => status.deleted = Some(n),
             _ => {}
         }
     }
@@ -3508,19 +5182,7 @@ fn parse_fetch_line(line: ImapLine) -> Option<RemoteMessage> {
     let seq = nth_number(&line.text)
         .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
         .unwrap_or(0);
-    let uid = {
-        let mut found = None;
-        let words: Vec<&str> = line.text.split_whitespace().collect();
-        for pair in words.windows(2) {
-            if pair[0].trim_start_matches('(').eq_ignore_ascii_case("UID") {
-                found = pair[1]
-                    .trim_matches(|c: char| !c.is_ascii_digit())
-                    .parse::<u64>()
-                    .ok();
-            }
-        }
-        found
-    };
+    let uid = fetch_uid(&line.text)?;
     let flags = match (upper.find("FLAGS ("), line.text.find(')')) {
         (Some(i), _) => {
             let rest = &line.text[i + 7..];
@@ -3601,13 +5263,12 @@ fn validate_uid_set(uid_set: &str) -> MailResult<()> {
 /// `None`, never a panic.
 pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
     let upper = text.to_ascii_uppercase();
-    if upper.starts_with("* BYE") {
+    if upper == "* BYE" || upper.starts_with("* BYE ") {
         return Some(MailboxEvent::Bye(scrub(text, None)));
     }
-    if let Some(rest) = upper.strip_prefix("* VANISHED") {
-        let rest = rest.trim_start();
-        let (earlier, set) = match rest.strip_prefix("(EARLIER)") {
-            Some(r) => (true, r.trim()),
+    if let Some(rest) = upper.strip_prefix("* VANISHED ") {
+        let (earlier, set) = match rest.strip_prefix("(EARLIER) ") {
+            Some(r) => (true, r),
             None => (false, rest),
         };
         if validate_uid_set(set).is_ok() {
@@ -3618,40 +5279,51 @@ pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
         }
         return None;
     }
-    // * <seq> EXISTS|RECENT|EXPUNGE|FETCH (...)
+    // * <seq> EXISTS|RECENT|EXPUNGE|FETCH (...) with exact
+    // SP separation and an exact sequence number.
     let mut words = text.splitn(4, ' ');
     if words.next()? != "*" {
         return None;
     }
-    let seq: u32 = words.next()?.parse().ok()?;
-    match words.next()?.to_ascii_uppercase().as_str() {
-        "EXISTS" => Some(MailboxEvent::Exists { count: seq }),
-        "RECENT" => Some(MailboxEvent::Recent { count: seq }),
-        "EXPUNGE" => Some(MailboxEvent::Expunge { seq }),
-        "FETCH" => {
+    let seq_raw = words.next()?;
+    if seq_raw.is_empty()
+        || !seq_raw.bytes().all(|b| b.is_ascii_digit())
+        || (seq_raw.len() > 1 && seq_raw.starts_with('0'))
+    {
+        return None;
+    }
+    let seq: u32 = seq_raw.parse().ok()?;
+    let verb = words.next()?.to_ascii_uppercase();
+    let tail = words.next();
+    match verb.as_str() {
+        "EXISTS" if tail.is_none() => Some(MailboxEvent::Exists { count: seq }),
+        "RECENT" if tail.is_none() => Some(MailboxEvent::Recent { count: seq }),
+        "EXPUNGE" if tail.is_none() && seq > 0 => Some(MailboxEvent::Expunge { seq }),
+        "FETCH" if seq > 0 => {
             // Body/header fetches are command results, not flag
             // events; only flag-only FETCH records count here.
             if upper.contains("BODY[") || upper.contains("BODY.PEEK[") {
                 return None;
             }
-            let flags_at = upper.find("FLAGS (")?;
+            let flags_at = upper
+                .find(" FLAGS (")
+                .map(|i| i + 1)
+                .or_else(|| upper.find("(FLAGS (").map(|i| i + 1))?;
             let rest = &text[flags_at + 7..];
             let end = rest.find(')')?;
+            if rest[..end].contains('(') {
+                return None;
+            }
             let flags = parse_imap_flags(&rest[..end]);
-            let uid = {
-                let mut found = None;
-                let parts: Vec<&str> = text.split_whitespace().collect();
-                for pair in parts.windows(2) {
-                    if pair[0].trim_start_matches('(').eq_ignore_ascii_case("UID") {
-                        found = pair[1]
-                            .trim_matches(|c: char| !c.is_ascii_digit())
-                            .parse::<u64>()
-                            .ok();
-                    }
-                }
-                found
+            let uid = fetch_uid(text)?;
+            // A malformed/duplicate MODSEQ item vouches for no
+            // modseq, but does not discard an otherwise exact
+            // UID/FLAGS update (some servers send it bare).
+            let modseq = if upper.matches("MODSEQ").count() == 1 {
+                bracket_number(text, "MODSEQ")
+            } else {
+                None
             };
-            let modseq = bracket_number(text, "MODSEQ");
             Some(MailboxEvent::FlagsChanged {
                 seq,
                 uid,
@@ -3695,24 +5367,33 @@ fn parse_modified_uids(tagged: &str) -> Vec<u64> {
 /// casing can never widen or narrow the decision by accident
 /// beyond an exact token match.
 fn use_non_synchronizing_literal(capabilities: &[String], len: usize) -> bool {
-    let has = |cap: &str| capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap));
+    let has = |cap: &str| crate::imap_rev2::capability_offered(capabilities, cap);
     has("LITERAL+") || (len <= LITERAL_MINUS_MAX && has("LITERAL-"))
 }
 
 /// `[APPENDUID <uidvalidity> <uid>]` from a tagged APPEND OK.
 fn parse_appenduid(text: &str) -> AppendResult {
     let upper = text.to_ascii_uppercase();
-    let Some(i) = upper.find("[APPENDUID") else {
+    let Some(i) = upper.find("[APPENDUID ") else {
         return AppendResult::default();
     };
-    let rest = &text[i + 10..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    let mut nums = rest[..end]
-        .split_whitespace()
-        .filter_map(|n| n.parse::<u64>().ok());
+    let rest = &text[i + 11..];
+    let Some(end) = rest.find(']') else {
+        return AppendResult::default();
+    };
+    let fields: Vec<&str> = rest[..end].split(' ').collect();
+    if fields.len() != 2 {
+        return AppendResult::default();
+    }
+    let (Some(validity), Some(uid)) = (
+        exact_nz_number(fields[0], u64::from(u32::MAX)),
+        exact_nz_number(fields[1], u64::from(u32::MAX)),
+    ) else {
+        return AppendResult::default();
+    };
     AppendResult {
-        uid_validity: nums.next(),
-        uid: nums.next(),
+        uid_validity: Some(validity),
+        uid: Some(uid),
     }
 }
 
@@ -3722,19 +5403,21 @@ fn parse_appenduid(text: &str) -> AppendResult {
 /// rather than a partial mapping a caller might trust.
 fn parse_copyuid(text: &str) -> MoveResult {
     let upper = text.to_ascii_uppercase();
-    let Some(i) = upper.find("[COPYUID") else {
+    let Some(i) = upper.find("[COPYUID ") else {
         return MoveResult::default();
     };
-    let rest = &text[i + 8..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    let mut parts = rest[..end].split_whitespace();
-    let (Some(validity), Some(source), Some(dest)) = (parts.next(), parts.next(), parts.next())
-    else {
+    let rest = &text[i + 9..];
+    let Some(end) = rest.find(']') else {
         return MoveResult::default();
     };
-    let Ok(validity) = validity.parse::<u64>() else {
+    let fields: Vec<&str> = rest[..end].split(' ').collect();
+    if fields.len() != 3 {
+        return MoveResult::default();
+    }
+    let Some(validity) = exact_nz_number(fields[0], u64::from(u32::MAX)) else {
         return MoveResult::default();
     };
+    let (source, dest) = (fields[1], fields[2]);
     if validate_uid_set(source).is_err()
         || validate_uid_set(dest).is_err()
         || source.contains('*')
@@ -3782,23 +5465,28 @@ pub fn format_imap_internal_date(unix: i64) -> String {
 pub fn parse_uid_set(set: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for part in set.split(',') {
-        let part = part.trim();
+        if out.len() >= 100_000 {
+            break;
+        }
         if let Some((a, b)) = part.split_once(':') {
-            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+            // Exact nz-number endpoints only: `0`, `01`, `+1`
+            // and space-padded members expand to nothing.
+            // A `*` endpoint stays unexpanded (see above).
+            if let (Some(a), Some(b)) = (exact_nz_number(a, u64::MAX), exact_nz_number(b, u64::MAX))
+            {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 // Expand up to the cap, never past it and never
                 // silently drop the whole range: callers treat
                 // the result as a resync hint, and a truncated
                 // prefix is more honest than an empty set.
+                // Offset iteration keeps u64::MAX itself in
+                // the set instead of saturating it away.
                 let room = 100_000usize.saturating_sub(out.len()) as u64;
                 let take = (hi - lo).saturating_add(1).min(room);
-                out.extend(lo..lo.saturating_add(take));
+                out.extend((0..take).map(|offset| lo + offset));
             }
-        } else if let Ok(n) = part.parse::<u64>() {
+        } else if let Some(n) = exact_nz_number(part, u64::MAX) {
             out.push(n);
-        }
-        if out.len() > 100_000 {
-            break;
         }
     }
     out
@@ -3821,16 +5509,112 @@ pub struct EventApplyReport {
     pub needs_resync: bool,
 }
 
-/// Local UID from a sync label (`imap:<validity>:<uid>` for
-/// Inbox, `imap:<folder>:<validity>:<uid>` elsewhere).
-fn label_uid(labels: &[String]) -> Option<u64> {
-    labels.iter().find_map(|l| {
-        l.strip_prefix("imap:")?
-            .rsplit(':')
-            .next()?
-            .parse::<u64>()
-            .ok()
-    })
+/// Apply one server flag record to a local message, honouring
+/// CONDSTORE modseq order (RFC 7162): a record whose modseq is
+/// older than the one already stored is a stale, duplicated or
+/// out-of-order delivery and must not roll flags (or the stored
+/// modseq, which drives `UNCHANGEDSINCE` conflict detection)
+/// backwards. An equal modseq with different flags is likewise
+/// inconsistent -- a real flag change bumps the modseq -- so the
+/// first record wins. A record without a modseq carries no
+/// ordering information (plain FETCH snapshot) and applies as
+/// before, keeping any stored modseq. Returns true when the
+/// visible flags changed.
+fn apply_server_flags(msg: &mut Message, flags: Flags, modseq: Option<u64>) -> bool {
+    if let (Some(incoming), Some(stored)) = (modseq, msg.modseq) {
+        if incoming <= stored {
+            return false;
+        }
+    }
+    let changed = msg.flags != flags;
+    msg.flags = flags;
+    if modseq.is_some() {
+        msg.modseq = modseq;
+    }
+    changed
+}
+
+/// UID a sync label claims for the folder `folder_id`, or `None`
+/// when the label names a different (or unidentifiable) remote
+/// folder. A bare UID is only unique inside one mailbox under
+/// one UIDVALIDITY: a message filed locally into Trash still
+/// carries its `imap:` Inbox label, and a VANISHED/flag event
+/// for Trash UID 42 must never delete or reflag the Inbox
+/// message that happens to share UID 42. The label folder is
+/// accepted when it matches the local folder's name/kind (or
+/// INBOX), or a synced remote folder that maps to this local
+/// folder; a label validity contradicting the synced validity
+/// for that folder is rejected too. Anything else is ambiguous
+/// and the caller asks for a re-sync instead of acting.
+fn event_label_uid(
+    store: &MailStore,
+    account_id: &str,
+    folder_id: &str,
+    labels: &[String],
+) -> Option<u64> {
+    let folder = store.folder(folder_id)?;
+    for label in labels {
+        let Some((label_folder, label_validity, uid)) = parse_imap_label_identity(label) else {
+            continue;
+        };
+        let name_matches = label_folder.eq_ignore_ascii_case(&folder.name)
+            || (folder.kind == FolderKind::Inbox && label_folder.eq_ignore_ascii_case("INBOX"))
+            || (folder.kind != FolderKind::Custom
+                && label_folder.eq_ignore_ascii_case(folder.kind.label()));
+        // Synced remote folders mapping to this local folder
+        // (system kinds by conventional name, custom by name),
+        // e.g. `[Gmail]/Trash` for the local Trash folder.
+        let synced = store.folder_sync.iter().find(|f| {
+            f.account_id == account_id && f.remote_folder.eq_ignore_ascii_case(&label_folder)
+        });
+        // A synced remote name maps to this local folder when
+        // its final component names the same system kind
+        // (`[Gmail]/Trash`, `Deleted Items` -> Trash) or, for
+        // custom folders, the same name. Any other synced
+        // folder is a different mailbox, however similar.
+        let synced_matches = synced.is_some_and(|f| {
+            if folder.kind == FolderKind::Custom {
+                return f.remote_folder.eq_ignore_ascii_case(&folder.name);
+            }
+            let leaf = f
+                .remote_folder
+                .rsplit(['/', '.'])
+                .next()
+                .unwrap_or(&f.remote_folder)
+                .to_ascii_lowercase();
+            let inferred = match leaf.as_str() {
+                "inbox" => Some(FolderKind::Inbox),
+                "sent" | "sent items" | "sent mail" => Some(FolderKind::Sent),
+                "drafts" => Some(FolderKind::Drafts),
+                "trash" | "deleted items" | "deleted" | "bin" => Some(FolderKind::Trash),
+                "spam" | "junk" | "junk e-mail" => Some(FolderKind::Spam),
+                "archive" | "all mail" => Some(FolderKind::Archive),
+                _ => None,
+            };
+            inferred == Some(folder.kind)
+        });
+        if !name_matches && !synced_matches {
+            continue;
+        }
+        if let (Some(expected), Some(actual)) =
+            (synced.and_then(|f| f.uid_validity), label_validity)
+        {
+            if expected != actual {
+                continue;
+            }
+        }
+        return Some(uid);
+    }
+    None
+}
+
+/// True when any label is an `imap:` identity at all (used to
+/// tell "event for mail we hold under another folder/validity"
+/// apart from purely local mail).
+fn has_imap_label(labels: &[String]) -> bool {
+    labels
+        .iter()
+        .any(|l| parse_imap_label_identity(l).is_some())
 }
 
 /// Apply IDLE/command events for one folder to the local store:
@@ -3860,18 +5644,27 @@ pub fn apply_mailbox_events(
                 modseq,
                 ..
             } => {
+                // Resolve identities first (immutable store),
+                // then apply: only labels naming this folder
+                // under its synced validity may match.
+                let ids: Vec<String> = store
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.account_id == account_id
+                            && m.folder_id == folder_id
+                            && event_label_uid(store, account_id, folder_id, &m.labels)
+                                == Some(*uid)
+                    })
+                    .map(|m| m.id.clone())
+                    .collect();
                 let mut matched = false;
-                for msg in store.messages.iter_mut() {
-                    if msg.account_id == account_id
-                        && msg.folder_id == folder_id
-                        && label_uid(&msg.labels) == Some(*uid)
-                    {
-                        msg.flags = *flags;
-                        if modseq.is_some() {
-                            msg.modseq = *modseq;
-                        }
-                        matched = true;
-                    }
+                for msg in store.messages.iter_mut().filter(|m| ids.contains(&m.id)) {
+                    // Stale/duplicate records (modseq not newer)
+                    // still count as matched -- the message is
+                    // known -- but change nothing.
+                    apply_server_flags(msg, *flags, *modseq);
+                    matched = true;
                 }
                 if matched {
                     report.flags_updated += 1;
@@ -3886,12 +5679,30 @@ pub fn apply_mailbox_events(
             }
             MailboxEvent::Vanished { uid_set, .. } => {
                 let uids = parse_uid_set(uid_set);
-                let before = store.messages.len();
-                store.messages.retain(|m| {
-                    !(m.account_id == account_id
+                let gone: Vec<String> = store
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.account_id == account_id
+                            && m.folder_id == folder_id
+                            && event_label_uid(store, account_id, folder_id, &m.labels)
+                                .is_some_and(|u| uids.contains(&u))
+                    })
+                    .map(|m| m.id.clone())
+                    .collect();
+                // A held message whose label names another
+                // folder/validity but shares a vanished UID is
+                // ambiguous, never deleted on UID alone.
+                if store.messages.iter().any(|m| {
+                    m.account_id == account_id
                         && m.folder_id == folder_id
-                        && label_uid(&m.labels).is_some_and(|u| uids.contains(&u)))
-                });
+                        && has_imap_label(&m.labels)
+                        && event_label_uid(store, account_id, folder_id, &m.labels).is_none()
+                }) {
+                    report.needs_resync = true;
+                }
+                let before = store.messages.len();
+                store.messages.retain(|m| !gone.contains(&m.id));
                 report.removed += before - store.messages.len();
             }
         }
@@ -3941,7 +5752,10 @@ pub struct OutgoingMessage {
 }
 
 fn encode_header_text(value: &str) -> String {
-    if value.is_ascii() && !value.contains("=?") {
+    // A single ASCII token too long to fold (>70) is encoded
+    // too: left raw it would force a header line past the
+    // RFC 5322 998-octet limit.
+    if value.is_ascii() && !value.contains("=?") && value.split(' ').all(|w| w.len() <= 70) {
         value.to_string()
     } else {
         // RFC 2047 encoded-words are at most 75 chars; chunk the
@@ -3993,9 +5807,18 @@ fn fold_header(line: &str) -> String {
 }
 
 fn valid_message_id(value: &str) -> Option<String> {
-    let inner = value.trim().trim_start_matches('<').trim_end_matches('>');
+    // Exactly one optional angle pair: `<<a@x>>` or
+    // `a@x> <b@x` is not an id we may re-emit as `<...>`
+    // another reader would parse as a different id. The cap
+    // leaves room for `Message-ID: <>` within 998 octets.
+    let value = value.trim();
+    let inner = match (value.strip_prefix('<'), value.strip_suffix('>')) {
+        (Some(_), Some(_)) if value.len() >= 2 => &value[1..value.len() - 1],
+        (None, None) => value,
+        _ => return None,
+    };
     if inner.is_empty()
-        || inner.len() > 998
+        || inner.len() > 985
         || inner
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
@@ -4003,27 +5826,6 @@ fn valid_message_id(value: &str) -> Option<String> {
         None
     } else {
         Some(inner.to_string())
-    }
-}
-
-/// RFC 2231 parameter value for a possibly non-ASCII filename:
-/// ASCII stays a quoted string, non-ASCII becomes
-/// `filename*=utf-8''percent-encoded` (never raw UTF-8 in a
-/// parameter, which strict parsers mangle).
-fn filename_param(name: &str, filename: &str) -> String {
-    if filename.is_ascii() {
-        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("{name}=\"{escaped}\"")
-    } else {
-        let mut encoded = String::new();
-        for b in filename.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                encoded.push(b as char);
-            } else {
-                encoded.push_str(&format!("%{b:02X}"));
-            }
-        }
-        format!("{name}*=utf-8''{encoded}")
     }
 }
 
@@ -4059,7 +5861,19 @@ fn format_address_header(addr: &Address) -> MailResult<String> {
             // A purely ASCII address keeps the encoded-word
             // form, so existing messages are byte-identical.
             let display = if addr.email.is_ascii() {
-                encode_header_text(name)
+                // ASCII specials must be quoted or the comma in
+                // `Doe, John <...>` splits the address list for
+                // every other reader. Encoded-word lookalikes
+                // and unfoldable tokens still encode instead.
+                if name.is_ascii()
+                    && !name.contains("=?")
+                    && name.split(' ').all(|w| w.len() <= 70)
+                    && name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c))
+                {
+                    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    encode_header_text(name)
+                }
             } else if name.chars().any(|c| "\"(),:;<>@[\\]".contains(c)) {
                 format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
@@ -4234,6 +6048,21 @@ impl OutgoingMessage {
             "mime-version",
             "autocrypt",
             "autocrypt-gossip",
+            // Trace/auth headers a draft must not spoof: they
+            // are added by relays/receivers, never the author.
+            "received",
+            "return-path",
+            "authentication-results",
+            "dkim-signature",
+            "arc-seal",
+            "arc-message-signature",
+            "arc-authentication-results",
+            "resent-from",
+            "resent-to",
+            "resent-cc",
+            "resent-date",
+            "resent-message-id",
+            "resent-sender",
         ];
         for (name, value) in &self.extra_headers {
             let lower = name.to_ascii_lowercase();
@@ -4249,7 +6078,14 @@ impl OutgoingMessage {
             if value.chars().count() > 998 {
                 return invalid("extra header value too long");
             }
-            out.push_str(&fold_header(&format!("{name}: {}", value.trim())));
+            // Non-ASCII / encoded-word-lookalike values encode
+            // like a subject: raw UTF-8 here is only legal
+            // under SMTPUTF8, and a literal `=?...?=` would be
+            // reinterpreted by the receiver.
+            out.push_str(&fold_header(&format!(
+                "{name}: {}",
+                encode_header_text(value.trim())
+            )));
             out.push_str("\r\n");
         }
         // Leap-16 Autocrypt: our own key header, folded
@@ -4272,7 +6108,15 @@ impl OutgoingMessage {
                         col += rest.len();
                         break;
                     }
-                    let take = room.max(1);
+                    // Never slice mid-char: the addr part may
+                    // carry UTF-8 (SMTPUTF8) at a fold point.
+                    let mut take = room.max(1).min(rest.len());
+                    while take > 0 && !rest.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    if take == 0 {
+                        take = rest.chars().next().map_or(0, |c| c.len_utf8());
+                    }
                     out.push_str(&rest[..take]);
                     out.push_str("\r\n ");
                     col = 1;
@@ -4332,15 +6176,32 @@ impl OutgoingMessage {
             out.push_str(&body.replace('\n', "\r\n"));
         } else if self.attachments.is_empty() {
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n");
-            out.push_str("\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                // Over-long lines / trailing WSP / controls:
+                // quoted-printable keeps every line legal and
+                // the bytes exact (and pure ASCII, so no
+                // 8BITMIME dependence).
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n");
+                out.push_str("\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
         } else {
             // Deterministic boundary that cannot occur in the
-            // base64 payloads; the body is checked too.
-            let boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
-            if body.contains(&boundary) {
-                return invalid("message body collides with the MIME boundary");
+            // base64 payloads. It is predictable, so a body
+            // quoting it (forwarding our own mail) lengthens
+            // it until the body/filenames cannot spoof a
+            // delimiter, instead of refusing to send.
+            let mut boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
+            while body.contains(&boundary)
+                || self
+                    .attachments
+                    .iter()
+                    .any(|a| a.filename.contains(&boundary))
+            {
+                boundary.push_str("-x");
             }
             out.push_str(&format!(
                 "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n"
@@ -4348,8 +6209,13 @@ impl OutgoingMessage {
             out.push_str("\r\n");
             out.push_str(&format!("--{boundary}\r\n"));
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
             if !out.ends_with("\r\n") {
                 out.push_str("\r\n");
             }
@@ -4372,13 +6238,13 @@ impl OutgoingMessage {
                 out.push_str(&fold_header(&format!(
                     "Content-Type: {}; {}",
                     att.content_type,
-                    filename_param("name", &filename)
+                    mime_filename_param("name", &filename)
                 )));
                 out.push_str("\r\n");
                 out.push_str("Content-Transfer-Encoding: base64\r\n");
                 out.push_str(&fold_header(&format!(
                     "Content-Disposition: attachment; {}",
-                    filename_param("filename", &filename)
+                    mime_filename_param("filename", &filename)
                 )));
                 out.push_str("\r\n\r\n");
                 let encoded = base64_encode(&att.data);
@@ -4502,13 +6368,162 @@ impl DsnRet {
     }
 }
 
-/// Per-send DSN (RFC 3461) options. The default requests
-/// nothing, which keeps plain `send` byte-identical to
-/// before. Any field set requires the server to advertise
-/// `DSN`; otherwise the send is refused with
-/// [`MailError::Unsupported`] before `MAIL FROM` — delivery
-/// notifications the caller asked for are never silently
-/// dropped.
+/// RFC 4865 `FUTURERELEASE`: hold the message at the
+/// submission server before delivery. Exactly one form per
+/// send (the enum makes `HOLDFOR` + `HOLDUNTIL` together
+/// unrepresentable, as the RFC requires).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FutureRelease {
+    /// `HOLDFOR=<seconds>` from submission.
+    HoldFor(u64),
+    /// `HOLDUNTIL=<date-time>`: RFC 3339 UTC form only
+    /// (`YYYY-MM-DDTHH:MM:SSZ`), validated as a real
+    /// calendar date/time before anything is sent.
+    HoldUntil(String),
+}
+
+impl FutureRelease {
+    /// Wire form of the `MAIL FROM` parameter.
+    pub fn as_param(&self) -> String {
+        match self {
+            FutureRelease::HoldFor(seconds) => format!("HOLDFOR={seconds}"),
+            FutureRelease::HoldUntil(when) => format!("HOLDUNTIL={when}"),
+        }
+    }
+    fn validate(&self) -> MailResult<()> {
+        match self {
+            FutureRelease::HoldFor(seconds) => {
+                if *seconds == 0 || *seconds > MAX_HOLD_SECONDS {
+                    return invalid(format!(
+                        "FUTURERELEASE HOLDFOR must be 1..={MAX_HOLD_SECONDS} seconds"
+                    ));
+                }
+            }
+            FutureRelease::HoldUntil(when) => {
+                if !is_valid_hold_until(when) {
+                    return invalid(format!(
+                        "FUTURERELEASE HOLDUNTIL {when:?} is not a valid UTC date-time (YYYY-MM-DDTHH:MM:SSZ)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local cap on a requested hold: ten years. The server's
+/// advertised `FUTURERELEASE <max>` (when parseable) is the
+/// tighter, governing limit at send time.
+pub const MAX_HOLD_SECONDS: u64 = 10 * 365 * 24 * 3600;
+
+/// Strict RFC 3339 UTC date-time check for `HOLDUNTIL`:
+/// fixed width, real calendar date (leap years honoured),
+/// no offsets, no fractional seconds, no injection surface.
+pub fn is_valid_hold_until(when: &str) -> bool {
+    let b = when.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return false;
+    }
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let part = &when[from..from + len];
+        if part.bytes().all(|c| c.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        num(0, 4),
+        num(5, 2),
+        num(8, 2),
+        num(11, 2),
+        num(14, 2),
+        num(17, 2),
+    ) else {
+        return false;
+    };
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    day >= 1 && day <= days
+}
+
+/// RFC 2852 `DELIVERBY` mode: what happens when the
+/// deadline passes undelivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliverByMode {
+    /// `R`: return the message to the sender.
+    Return,
+    /// `N`: notify the sender, keep trying.
+    Notify,
+}
+
+/// RFC 2852 `BY=` `MAIL FROM` parameter: deliver within
+/// `seconds` of submission (negative means the deadline is
+/// already that far in the past, per the RFC's relative
+/// form), then `mode`; `trace` adds `;T` (trace each relay
+/// that handles it past the deadline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliverBy {
+    pub seconds: i64,
+    pub mode: DeliverByMode,
+    pub trace: bool,
+}
+
+/// Local cap on `|BY=|` seconds: one year either way.
+pub const MAX_DELIVER_BY_SECONDS: i64 = 365 * 24 * 3600;
+
+impl DeliverBy {
+    /// Wire form of the `MAIL FROM` parameter value.
+    pub fn as_param(&self) -> String {
+        let mode = match self.mode {
+            DeliverByMode::Return => "R",
+            DeliverByMode::Notify => "N",
+        };
+        if self.trace {
+            format!("{};{mode};T", self.seconds)
+        } else {
+            format!("{};{mode}", self.seconds)
+        }
+    }
+    fn validate(&self) -> MailResult<()> {
+        if self.seconds.abs() > MAX_DELIVER_BY_SECONDS {
+            return invalid(format!(
+                "DELIVERBY BY seconds must be within +/-{MAX_DELIVER_BY_SECONDS}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-send submission options: DSN (RFC 3461),
+/// REQUIRETLS (RFC 8689), FUTURERELEASE (RFC 4865),
+/// DELIVERBY (RFC 2852) and MT-PRIORITY (RFC 6710). The
+/// default requests nothing, which keeps plain `send`
+/// byte-identical to before. Any field set requires the
+/// server to advertise the matching extension; otherwise
+/// the send is refused with [`MailError::Unsupported`]
+/// before `MAIL FROM` — options the caller asked for are
+/// never silently dropped or downgraded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmtpSendOptions {
     /// `NOTIFY=` applied to every `RCPT TO`.
@@ -4523,16 +6538,232 @@ pub struct SmtpSendOptions {
     /// on every `RCPT TO`: `rfc822;` for ASCII recipients,
     /// `utf-8;` (RFC 6533) for UTF-8 ones.
     pub dsn_orcpt: bool,
+    /// RFC 8689 `REQUIRETLS` on `MAIL FROM`: every relay
+    /// must use TLS or the message must not be delivered.
+    /// Refused locally on a plaintext connection and when
+    /// the server does not advertise `REQUIRETLS`.
+    pub require_tls: bool,
+    /// RFC 4865 hold (`HOLDFOR=`/`HOLDUNTIL=`) on
+    /// `MAIL FROM`; refused when `FUTURERELEASE` is not
+    /// advertised or the hold exceeds the advertised max.
+    pub future_release: Option<FutureRelease>,
+    /// RFC 2852 `BY=` on `MAIL FROM`; refused when
+    /// `DELIVERBY` is not advertised, or (return mode)
+    /// below the server's advertised minimum.
+    pub deliver_by: Option<DeliverBy>,
+    /// RFC 6710 `MT-PRIORITY=` on `MAIL FROM`, -9 (lowest)
+    /// to 9 (highest), 0 normal. Envelope only; the
+    /// matching message header is the caller's raw text.
+    pub mt_priority: Option<i8>,
 }
 
 impl SmtpSendOptions {
+    pub fn is_default(&self) -> bool {
+        *self == SmtpSendOptions::default()
+    }
+    /// Human-readable list of requested options, for compose
+    /// notes, queue status and refusal messages.
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(notify) = &self.dsn_notify {
+            parts.push(format!(
+                "DSN notify {}",
+                notify.as_param().to_ascii_lowercase()
+            ));
+        }
+        if let Some(ret) = &self.dsn_ret {
+            parts.push(format!(
+                "DSN return {}",
+                ret.as_param().to_ascii_lowercase()
+            ));
+        }
+        if self.dsn_envid.is_some() {
+            parts.push("DSN envelope id".into());
+        }
+        if self.dsn_orcpt {
+            parts.push("DSN original-recipient".into());
+        }
+        if self.require_tls {
+            parts.push("require TLS".into());
+        }
+        if let Some(hold) = &self.future_release {
+            parts.push(match hold {
+                FutureRelease::HoldFor(secs) => format!("hold {secs}s"),
+                FutureRelease::HoldUntil(when) => format!("hold until {when}"),
+            });
+        }
+        if let Some(by) = &self.deliver_by {
+            parts.push(format!(
+                "deliver within {}s ({})",
+                by.seconds,
+                match by.mode {
+                    DeliverByMode::Return => "return",
+                    DeliverByMode::Notify => "notify",
+                }
+            ));
+        }
+        if let Some(priority) = self.mt_priority {
+            parts.push(format!("priority {priority}"));
+        }
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+    /// Strict bounded persistence form (`v1;key=value;...`),
+    /// stored on drafts and queued messages. The default
+    /// serializes to `v1` alone; callers store `None` for it.
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("v1");
+        if let Some(notify) = &self.dsn_notify {
+            out.push_str(";notify=");
+            out.push_str(&notify.as_param().to_ascii_lowercase());
+        }
+        if let Some(ret) = &self.dsn_ret {
+            out.push_str(";ret=");
+            out.push_str(&ret.as_param().to_ascii_lowercase());
+        }
+        if let Some(envid) = &self.dsn_envid {
+            // xtext, with the token separator also encoded.
+            out.push_str(";envid=");
+            out.push_str(&xtext_encode(envid).replace(';', "+3B"));
+        }
+        if self.dsn_orcpt {
+            out.push_str(";orcpt=1");
+        }
+        if self.require_tls {
+            out.push_str(";requiretls=1");
+        }
+        if let Some(hold) = &self.future_release {
+            match hold {
+                FutureRelease::HoldFor(secs) => out.push_str(&format!(";holdfor={secs}")),
+                FutureRelease::HoldUntil(when) => out.push_str(&format!(";holduntil={when}")),
+            }
+        }
+        if let Some(by) = &self.deliver_by {
+            out.push_str(&format!(
+                ";by={},{}{}",
+                by.seconds,
+                match by.mode {
+                    DeliverByMode::Return => "r",
+                    DeliverByMode::Notify => "n",
+                },
+                if by.trace { ",t" } else { "" }
+            ));
+        }
+        if let Some(priority) = self.mt_priority {
+            out.push_str(&format!(";priority={priority}"));
+        }
+        out
+    }
+    /// Parse the persistence form. Unknown/duplicate tokens,
+    /// out-of-range values and trailing garbage are refused
+    /// by name; nothing is clamped or dropped silently.
+    pub fn parse(text: &str) -> MailResult<SmtpSendOptions> {
+        if text.len() > 512 {
+            return invalid("stored send options are too long");
+        }
+        let mut tokens = text.split(';');
+        if tokens.next() != Some("v1") {
+            return invalid("stored send options have an unknown version");
+        }
+        let mut options = SmtpSendOptions::default();
+        let mut seen: Vec<&str> = Vec::new();
+        for token in tokens {
+            let Some((key, value)) = token.split_once('=') else {
+                return invalid(format!("stored send option {token:?} is malformed"));
+            };
+            if seen.contains(&key) {
+                return invalid(format!("stored send option {key:?} is duplicated"));
+            }
+            seen.push(key);
+            match key {
+                "notify" => {
+                    let mut notify = DsnNotify::default();
+                    for part in value.split(',') {
+                        match part {
+                            "success" => notify.success = true,
+                            "failure" => notify.failure = true,
+                            "delay" => notify.delay = true,
+                            "never" => notify.never = true,
+                            _ => {
+                                return invalid(format!(
+                                    "stored DSN notify value {part:?} is unknown"
+                                ))
+                            }
+                        }
+                    }
+                    options.dsn_notify = Some(notify);
+                }
+                "ret" => {
+                    options.dsn_ret = Some(match value {
+                        "full" => DsnRet::Full,
+                        "hdrs" => DsnRet::Headers,
+                        _ => return invalid(format!("stored DSN ret value {value:?} is unknown")),
+                    });
+                }
+                "envid" => options.dsn_envid = Some(xtext_decode(value)?),
+                "orcpt" if value == "1" => options.dsn_orcpt = true,
+                "requiretls" if value == "1" => options.require_tls = true,
+                "holdfor" => {
+                    let secs: u64 = value.parse().map_err(|_| {
+                        MailError::InvalidInput("stored holdfor is not a number".into())
+                    })?;
+                    options.future_release = Some(FutureRelease::HoldFor(secs));
+                }
+                "holduntil" => {
+                    options.future_release = Some(FutureRelease::HoldUntil(value.to_string()));
+                }
+                "by" => {
+                    let mut parts = value.split(',');
+                    let seconds: i64 =
+                        parts.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
+                            MailError::InvalidInput("stored deliver-by is malformed".into())
+                        })?;
+                    let mode = match parts.next() {
+                        Some("r") => DeliverByMode::Return,
+                        Some("n") => DeliverByMode::Notify,
+                        _ => return invalid("stored deliver-by mode is unknown"),
+                    };
+                    let trace = match parts.next() {
+                        None => false,
+                        Some("t") => true,
+                        _ => return invalid("stored deliver-by trace flag is unknown"),
+                    };
+                    if parts.next().is_some() {
+                        return invalid("stored deliver-by has extra fields");
+                    }
+                    options.deliver_by = Some(DeliverBy {
+                        seconds,
+                        mode,
+                        trace,
+                    });
+                }
+                "priority" => {
+                    options.mt_priority = Some(value.parse().map_err(|_| {
+                        MailError::InvalidInput("stored priority is not a number".into())
+                    })?);
+                }
+                _ => return invalid(format!("stored send option {key:?} is unknown")),
+            }
+        }
+        if options.future_release.is_some()
+            && seen.contains(&"holdfor")
+            && seen.contains(&"holduntil")
+        {
+            return invalid("stored send options carry both hold forms");
+        }
+        options.validate()?;
+        Ok(options)
+    }
     pub fn wants_dsn(&self) -> bool {
         self.dsn_notify.is_some()
             || self.dsn_ret.is_some()
             || self.dsn_envid.is_some()
             || self.dsn_orcpt
     }
-    fn validate(&self) -> MailResult<()> {
+    pub fn validate(&self) -> MailResult<()> {
         if let Some(notify) = &self.dsn_notify {
             notify.validate()?;
         }
@@ -4543,6 +6774,17 @@ impl SmtpSendOptions {
             }
             if xtext_encode(envid).len() > 100 {
                 return invalid("DSN ENVID exceeds 100 characters once xtext-encoded");
+            }
+        }
+        if let Some(hold) = &self.future_release {
+            hold.validate()?;
+        }
+        if let Some(by) = &self.deliver_by {
+            by.validate()?;
+        }
+        if let Some(priority) = self.mt_priority {
+            if !(-9..=9).contains(&priority) {
+                return invalid("MT-PRIORITY must be between -9 and 9");
             }
         }
         Ok(())
@@ -4565,14 +6807,45 @@ pub fn xtext_encode(value: &str) -> String {
     out
 }
 
+/// Strict inverse of [`xtext_encode`]: `+XX` hex escapes,
+/// printable ASCII otherwise; anything else is refused.
+pub fn xtext_decode(value: &str) -> MailResult<String> {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                let hex = value
+                    .get(i + 1..i + 3)
+                    .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| MailError::InvalidInput("bad xtext escape".into()))?;
+                out.push(u8::from_str_radix(hex, 16).expect("hex checked"));
+                i += 3;
+            }
+            b if (0x21..=0x7e).contains(&b) && b != b'=' => {
+                out.push(b);
+                i += 1;
+            }
+            _ => return invalid("bad xtext character"),
+        }
+    }
+    String::from_utf8(out).map_err(|_| MailError::InvalidInput("xtext is not valid UTF-8".into()))
+}
+
 /// Envelope-address validation for SMTP submission,
 /// UTF-8 aware (RFC 6531): the local-part may carry UTF-8
 /// atext and the domain may be U-labels. Deliberately
 /// stricter than the UI's `is_valid_email` on ASCII shape
 /// (dot rules, label rules, length caps) because this value
 /// goes on the wire inside `MAIL FROM:`/`RCPT TO:`.
-/// Quoted-string local-parts are not supported.
+/// Quoted-string local parts and domain literals are
+/// accepted via the shared `mailbox` parser (RFC 5321
+/// `Mailbox`); the UTF-8 dot-atom path below is unchanged.
 pub fn is_valid_smtp_address(address: &str) -> bool {
+    if crate::mailbox::is_valid_mailbox(address) {
+        return true;
+    }
     if address.is_empty()
         || address.len() > 254
         || address.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -4639,6 +6912,15 @@ pub struct SmtpReceipt {
     /// The `SMTPUTF8` MAIL parameter (RFC 6531) was sent
     /// because the envelope or headers carry UTF-8.
     pub smtputf8_used: bool,
+    /// The RFC 8689 `REQUIRETLS` MAIL parameter was sent.
+    pub requiretls_requested: bool,
+    /// RFC 4865 hold parameter actually sent
+    /// (`HOLDFOR=...` / `HOLDUNTIL=...`), when requested.
+    pub future_release_param: Option<String>,
+    /// RFC 2852 `BY=` value actually sent, when requested.
+    pub deliver_by_param: Option<String>,
+    /// RFC 6710 `MT-PRIORITY=` value actually sent.
+    pub mt_priority: Option<i8>,
 }
 
 /// Parse an RFC 3463 enhanced status code (`2.0.0`, `5.7.26`)
@@ -4647,17 +6929,29 @@ pub struct SmtpReceipt {
 /// reply code's class so a queue id like `2.0.0abc` or a
 /// version string is not mistaken for one.
 pub fn parse_enhanced_code(reply_code: u16, text: &str) -> Option<String> {
-    let first = text.split_whitespace().next()?;
+    // SP is the only separator and each part is exact digits
+    // with no sign and no leading zero: `+2.0.0`, `02.0.0`
+    // and a NBSP-glued queue id are not enhanced codes.
+    let first = text.split(' ').next()?;
     let mut parts = first.split('.');
-    let class: u16 = parts.next()?.parse().ok()?;
-    let subject: u16 = parts.next()?.parse().ok()?;
-    let detail: u16 = parts.next()?.parse().ok()?;
+    let mut nums = [0u16; 3];
+    for slot in &mut nums {
+        let part = parts.next()?;
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    let [class, subject, detail] = nums;
     if parts.next().is_some()
         || !(2..=5).contains(&class)
         || class != reply_code / 100
         || subject > 999
         || detail > 999
-        || first.len() > 11
     {
         return None;
     }
@@ -4755,6 +7049,58 @@ impl<T: Transport> SmtpClient<T> {
     /// RFC 6531 SMTPUTF8 advertised in the last EHLO reply.
     pub fn supports_smtputf8(&self) -> bool {
         self.has_ext("SMTPUTF8")
+    }
+    /// RFC 8689 REQUIRETLS advertised in the last EHLO.
+    pub fn supports_requiretls(&self) -> bool {
+        self.has_ext("REQUIRETLS")
+    }
+    /// RFC 4865 FUTURERELEASE advertised in the last EHLO.
+    pub fn supports_future_release(&self) -> bool {
+        self.has_ext("FUTURERELEASE")
+    }
+    /// Advertised `FUTURERELEASE <max-seconds>` hold limit.
+    /// `None` when not advertised or the parameter is not a
+    /// plain bounded integer (hostile/garbled EHLO values
+    /// are never guessed at; the extension gate still
+    /// applies, the numeric cap just cannot be enforced
+    /// locally and the server decides).
+    pub fn future_release_max_seconds(&self) -> Option<u64> {
+        self.ext_param_u64("FUTURERELEASE")
+    }
+    /// RFC 2852 DELIVERBY advertised in the last EHLO.
+    pub fn supports_deliverby(&self) -> bool {
+        self.has_ext("DELIVERBY")
+    }
+    /// Advertised `DELIVERBY [<min-seconds>]`: the smallest
+    /// return-mode `BY=` the server accepts. `None` when
+    /// not advertised, advertised without the optional
+    /// parameter, or the parameter is not a plain bounded
+    /// integer.
+    pub fn deliverby_min_seconds(&self) -> Option<u64> {
+        self.ext_param_u64("DELIVERBY")
+    }
+    /// RFC 6710 MT-PRIORITY advertised in the last EHLO.
+    pub fn supports_mt_priority(&self) -> bool {
+        self.has_ext("MT-PRIORITY")
+    }
+    /// First parameter of an EHLO extension as a bounded
+    /// unsigned integer (at most 10 digits, so no overflow
+    /// games from a hostile server).
+    fn ext_param_u64(&self, name: &str) -> Option<u64> {
+        self.extensions.iter().find_map(|e| {
+            let mut parts = e.split_whitespace();
+            if parts.next() == Some(name) {
+                parts.next().and_then(|n| {
+                    if !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()) {
+                        n.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        })
     }
     /// RFC 1870 SIZE limit in bytes. `None` when SIZE is not
     /// advertised or advertised as `SIZE 0` (no fixed limit).
@@ -4875,6 +7221,10 @@ impl<T: Transport> SmtpClient<T> {
             "SIZE",
             "ENHANCEDSTATUSCODES",
             "BINARYMIME",
+            "REQUIRETLS",
+            "FUTURERELEASE",
+            "DELIVERBY",
+            "MT-PRIORITY",
         ];
         self.extensions = reply
             .lines
@@ -5353,6 +7703,56 @@ impl<T: Transport> SmtpClient<T> {
                 "message envelope or headers carry UTF-8 but the server does not advertise SMTPUTF8".into(),
             ));
         }
+        if options.require_tls {
+            if !self.supports_requiretls() {
+                return Err(MailError::Unsupported(
+                    "server does not advertise REQUIRETLS (RFC 8689); refusing to send without the TLS-required guarantee".into(),
+                ));
+            }
+            if !self.is_encrypted() {
+                return Err(MailError::Unsupported(
+                    "REQUIRETLS requires a TLS connection to the submission server; this connection is plaintext".into(),
+                ));
+            }
+        }
+        if let Some(hold) = &options.future_release {
+            if !self.supports_future_release() {
+                return Err(MailError::Unsupported(
+                    "server does not advertise FUTURERELEASE (RFC 4865); refusing to send without the requested hold".into(),
+                ));
+            }
+            if let (FutureRelease::HoldFor(seconds), Some(max)) =
+                (hold, self.future_release_max_seconds())
+            {
+                if *seconds > max {
+                    return Err(MailError::Unsupported(format!(
+                        "FUTURERELEASE HOLDFOR {seconds}s exceeds the server's advertised maximum of {max}s"
+                    )));
+                }
+            }
+        }
+        if let Some(by) = &options.deliver_by {
+            if !self.supports_deliverby() {
+                return Err(MailError::Unsupported(
+                    "server does not advertise DELIVERBY (RFC 2852); refusing to send without the requested deadline".into(),
+                ));
+            }
+            if by.mode == DeliverByMode::Return {
+                if let Some(min) = self.deliverby_min_seconds() {
+                    if by.seconds < min as i64 {
+                        return Err(MailError::Unsupported(format!(
+                            "DELIVERBY BY={}s return mode is below the server's advertised minimum of {min}s",
+                            by.seconds
+                        )));
+                    }
+                }
+            }
+        }
+        if options.mt_priority.is_some() && !self.supports_mt_priority() {
+            return Err(MailError::Unsupported(
+                "server does not advertise MT-PRIORITY (RFC 6710); refusing to silently drop the requested priority".into(),
+            ));
+        }
         // CRLF-normalize once; both transports send this form.
         // DATA additionally dot-stuffs, BDAT sends it verbatim
         // under exact byte counts.
@@ -5392,6 +7792,22 @@ impl<T: Transport> SmtpClient<T> {
         }
         if smtputf8_used {
             mail_cmd.push_str(" SMTPUTF8");
+        }
+        // Submission-extension MAIL parameters; the gates
+        // above established each was advertised (and, for
+        // REQUIRETLS, that this connection is encrypted).
+        if options.require_tls {
+            mail_cmd.push_str(" REQUIRETLS");
+        }
+        if let Some(hold) = &options.future_release {
+            mail_cmd.push(' ');
+            mail_cmd.push_str(&hold.as_param());
+        }
+        if let Some(by) = &options.deliver_by {
+            mail_cmd.push_str(&format!(" BY={}", by.as_param()));
+        }
+        if let Some(priority) = options.mt_priority {
+            mail_cmd.push_str(&format!(" MT-PRIORITY={priority}"));
         }
         let rcpt_cmd = |rcpt: &str| -> String {
             let mut cmd = format!("RCPT TO:<{rcpt}>");
@@ -5475,6 +7891,10 @@ impl<T: Transport> SmtpClient<T> {
             pipelined_envelope: pipelined,
             dsn_requested: options.wants_dsn(),
             smtputf8_used,
+            requiretls_requested: options.require_tls,
+            future_release_param: options.future_release.as_ref().map(|hold| hold.as_param()),
+            deliver_by_param: options.deliver_by.as_ref().map(|by| by.as_param()),
+            mt_priority: options.mt_priority,
         })
     }
 
@@ -5600,6 +8020,33 @@ fn ehlo_domain_for(email: &str) -> String {
         .to_string()
 }
 
+/// Insert the RFC 6710 `MT-PRIORITY` header at the end of
+/// the header block, unless one is already present (the
+/// caller's explicit header wins; envelope still carries
+/// the requested value). Raw messages here use LF endings
+/// from `build_raw`; CRLF input is preserved.
+pub fn with_mt_priority_header(raw: &str, priority: i8) -> String {
+    let (head, rest) = match raw.find("\r\n\r\n") {
+        Some(i) => (&raw[..i], &raw[i..]),
+        None => match raw.find("\n\n") {
+            Some(i) => (&raw[..i], &raw[i..]),
+            None => return raw.to_string(),
+        },
+    };
+    let has_header = head
+        .lines()
+        .any(|line| line.to_ascii_lowercase().starts_with("mt-priority:"));
+    if has_header {
+        return raw.to_string();
+    }
+    let eol = if rest.starts_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    format!("{head}{eol}MT-PRIORITY: {priority}{rest}")
+}
+
 // ---------------------------------------------------------------- offline queue
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5663,6 +8110,13 @@ pub struct QueuedMessage {
     /// server draft instead of importing a duplicate.
     /// `None` for SMTP entries and never-imported mail.
     pub jmap_email_id: Option<String>,
+    /// Submission options requested at compose time (DSN,
+    /// REQUIRETLS, FUTURERELEASE, DELIVERBY, MT-PRIORITY).
+    /// Persisted with the entry and sent exactly as queued;
+    /// a server that does not advertise a requested
+    /// extension refuses the send by name and the entry
+    /// stays queued. Default = plain submission.
+    pub send_options: SmtpSendOptions,
 }
 
 impl QueuedMessage {
@@ -5673,19 +8127,49 @@ impl QueuedMessage {
         msg: &OutgoingMessage,
         now_unix: i64,
     ) -> MailResult<QueuedMessage> {
+        Self::new_with_options(
+            id,
+            account_id,
+            draft_id,
+            msg,
+            now_unix,
+            SmtpSendOptions::default(),
+        )
+    }
+
+    /// Queue with compose-time submission options. Options
+    /// are validated here so a bad request fails at queue
+    /// time, not after the undo window. A requested
+    /// MT-PRIORITY also adds the RFC 6710 message header
+    /// (unless the raw message already carries one), so
+    /// envelope and header agree.
+    pub fn new_with_options(
+        id: &str,
+        account_id: &str,
+        draft_id: &str,
+        msg: &OutgoingMessage,
+        now_unix: i64,
+        send_options: SmtpSendOptions,
+    ) -> MailResult<QueuedMessage> {
+        send_options.validate()?;
+        let mut raw_message = msg.build_raw()?;
+        if let Some(priority) = send_options.mt_priority {
+            raw_message = with_mt_priority_header(&raw_message, priority);
+        }
         Ok(QueuedMessage {
             id: id.to_string(),
             account_id: account_id.to_string(),
             draft_id: draft_id.to_string(),
             envelope_from: msg.from.email.clone(),
             recipients: msg.recipients(),
-            raw_message: msg.build_raw()?,
+            raw_message,
             queued_unix: now_unix,
             attempts: 0,
             next_attempt_unix: now_unix,
             state: QueueState::Queued,
             last_error: None,
             jmap_email_id: None,
+            send_options,
         })
     }
 
@@ -5719,6 +8203,7 @@ impl QueuedMessage {
         if self.raw_message.contains('\0') {
             return invalid("queued raw message contains NUL bytes");
         }
+        self.send_options.validate()?;
         Ok(())
     }
 
@@ -5835,6 +8320,13 @@ pub struct SyncReport {
     /// Folders whose UIDVALIDITY changed since the last sync
     /// (labels stripped, messages re-matched by Message-ID).
     pub validity_changed_folders: usize,
+    /// Previously synced remote folders absent from this
+    /// cycle's LIST (deleted/renamed on the server, or a
+    /// partial/hostile listing). Local folders, messages and
+    /// sync state are kept -- a listing alone never deletes
+    /// local mail -- and the names are reported so the
+    /// disappearance is visible instead of silent.
+    pub vanished_folders: Vec<String>,
     /// Folders resynchronised with QRESYNC (RFC 7162) instead
     /// of CONDSTORE/plain SELECT on this cycle.
     pub qresync_folders: usize,
@@ -6028,6 +8520,18 @@ fn sync_with_client_auth_view<T: Transport>(
     let result = (|| -> MailResult<()> {
         auth.authenticate_imap(client, &config.username)?;
         let mut remote_folders = client.list_folders()?;
+        // Duplicate LIST entries (hostile or buggy server) must
+        // not sync one mailbox twice in a cycle.
+        let mut seen_names: Vec<String> = Vec::new();
+        remote_folders.retain(|f| {
+            let key = f.name.to_ascii_lowercase();
+            if seen_names.contains(&key) {
+                false
+            } else {
+                seen_names.push(key);
+                true
+            }
+        });
         report.folders_seen = remote_folders.len();
         for remote in &remote_folders {
             let exists = store
@@ -6077,6 +8581,23 @@ fn sync_with_client_auth_view<T: Transport>(
         }
         // Inbox first so a partial failure still lands new mail.
         remote_folders.sort_by_key(|f| if f.kind == FolderKind::Inbox { 0 } else { 1 });
+        // Vanishing mailboxes: a previously synced folder the
+        // server no longer lists. Keep every local copy and
+        // the sync state (a partial/hostile LIST must not wipe
+        // mail); report the names. Pending operations naming
+        // such a folder keep failing honestly as pending, and
+        // a later LIST that lists it again resumes sync.
+        report.vanished_folders = store
+            .folder_sync
+            .iter()
+            .filter(|f| f.account_id == account_id)
+            .filter(|f| {
+                !remote_folders
+                    .iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(&f.remote_folder))
+            })
+            .map(|f| f.remote_folder.clone())
+            .collect();
         // Push pending local moves/trash before importing, so
         // the server copy leaves its old folder first and the
         // import below cannot resurrect it there as a
@@ -6767,9 +9288,13 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                             if let Some(entry) = chunk.iter().find(|e| e.uid == *uid) {
                                 if let Some(msg) = store.message_mut(&entry.change.message_id) {
                                     if modified.contains(uid) {
-                                        msg.flags = *flags;
-                                    }
-                                    if new_modseq.is_some() {
+                                        // Adopt server state, but
+                                        // never roll modseq/flags
+                                        // back on a stale record.
+                                        apply_server_flags(msg, *flags, *new_modseq);
+                                    } else if new_modseq
+                                        .is_some_and(|new| msg.modseq.is_none_or(|old| new > old))
+                                    {
                                         msg.modseq = *new_modseq;
                                     }
                                 }
@@ -7050,12 +9575,25 @@ fn sync_one_folder<T: Transport>(
     // UIDVALIDITY changed since the labels were written (or a
     // legacy store has labels from another validity): strip the
     // stale labels so UIDs are never trusted across validities.
+    // This covers copies filed into other local folders too
+    // (a pending offline move): leaving their stale label in
+    // place would make the move push fail on validity mismatch
+    // forever and the import guard block the server copy
+    // forever. Stripped copies are re-matched by Message-ID in
+    // the import below and re-labelled under the new validity,
+    // so the pending move can then proceed against the new
+    // UID. Their per-message modseq belongs to the old validity
+    // epoch and is cleared with the label.
+    let validity_changed = matches!(
+        (prior.as_ref().and_then(|f| f.uid_validity), info.uid_validity),
+        (Some(before), Some(now)) if before != now
+    );
+    let mut stripped_ids: Vec<String> = Vec::new();
     if !validity.is_empty() {
-        let mut stripped = false;
         for msg in store
             .messages
             .iter_mut()
-            .filter(|m| m.account_id == account_id && m.folder_id == local_id)
+            .filter(|m| m.account_id == account_id)
         {
             let before = msg.labels.len();
             msg.labels
@@ -7063,9 +9601,12 @@ fn sync_one_folder<T: Transport>(
                     Some((label_validity, _)) => label_validity == validity,
                     None => true,
                 });
-            stripped |= msg.labels.len() != before;
+            if msg.labels.len() != before {
+                msg.modseq = None;
+                stripped_ids.push(msg.id.clone());
+            }
         }
-        if stripped {
+        if validity_changed || !stripped_ids.is_empty() {
             report.validity_changed_folders += 1;
         }
     }
@@ -7082,6 +9623,9 @@ fn sync_one_folder<T: Transport>(
         }
     }
     let mut uids = client.search(&ImapSearch::default())?;
+    // UID 0 is never a real message (RFC 3501 nz-number); a
+    // hostile/buggy SEARCH must not create a label for it.
+    uids.retain(|uid| *uid > 0);
     uids.sort_unstable();
     uids.dedup();
     let server_uids: std::collections::HashSet<u64> = uids.iter().copied().collect();
@@ -7089,17 +9633,33 @@ fn sync_one_folder<T: Transport>(
     let window: Vec<u64> = uids[take_from..].to_vec();
 
     // Known local copies by UID (labels for this folder only).
-    let mut known: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-    for (pos, msg) in store.messages.iter().enumerate() {
-        if msg.account_id != account_id || msg.folder_id != local_id {
-            continue;
-        }
-        for label in &msg.labels {
-            if let Some((_, uid)) = parse_imap_label(label, remote) {
-                known.insert(uid, pos);
+    // Duplicate local copies of one UID (duplicate delivery,
+    // a restored backup) are all tracked: expunge/flag
+    // reconciliation that only saw one copy would leave the
+    // other resurrecting deleted mail forever.
+    fn build_known(
+        store: &MailStore,
+        account_id: &str,
+        local_id: &str,
+        remote: &RemoteFolder,
+    ) -> std::collections::HashMap<u64, Vec<usize>> {
+        let mut known: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (pos, msg) in store.messages.iter().enumerate() {
+            if msg.account_id != account_id || msg.folder_id != local_id {
+                continue;
+            }
+            for label in &msg.labels {
+                if let Some((_, uid)) = parse_imap_label(label, remote) {
+                    if uid > 0 {
+                        known.entry(uid).or_default().push(pos);
+                    }
+                }
             }
         }
+        known
     }
+    let mut known = build_known(store, account_id, local_id, remote);
 
     // QRESYNC VANISHED (EARLIER): remove those local copies by
     // stable UID now; the SEARCH reconciliation below then
@@ -7111,34 +9671,25 @@ fn sync_one_folder<T: Transport>(
                 .vanished_earlier
                 .iter()
                 .filter_map(|uid| known.get(uid))
+                .flatten()
                 .map(|pos| store.messages[*pos].id.clone())
                 .collect();
             if !gone.is_empty() {
                 let before = store.messages.len();
                 store.messages.retain(|m| !gone.contains(&m.id));
                 report.removed += before - store.messages.len();
-                known.clear();
-                for (pos, msg) in store.messages.iter().enumerate() {
-                    if msg.account_id != account_id || msg.folder_id != local_id {
-                        continue;
-                    }
-                    for label in &msg.labels {
-                        if let Some((_, uid)) = parse_imap_label(label, remote) {
-                            known.insert(uid, pos);
-                        }
-                    }
-                }
+                known = build_known(store, account_id, local_id, remote);
             }
         }
         // QRESYNC flag FETCH records are the flag refresh for
         // this cycle (see the skip below).
         for (uid, flags, modseq) in &selected.flag_changes {
-            if let Some(pos) = known.get(uid) {
-                if modseq.is_some() {
-                    store.messages[*pos].modseq = *modseq;
+            if let Some(positions) = known.get(uid) {
+                let mut changed = false;
+                for pos in positions {
+                    changed |= apply_server_flags(&mut store.messages[*pos], *flags, *modseq);
                 }
-                if store.messages[*pos].flags != *flags {
-                    store.messages[*pos].flags = *flags;
+                if changed {
                     report.flags_refreshed += 1;
                 }
             }
@@ -7151,24 +9702,14 @@ fn sync_one_folder<T: Transport>(
     let vanished: std::collections::HashSet<String> = known
         .iter()
         .filter(|(uid, _)| !server_uids.contains(uid))
-        .map(|(_, pos)| store.messages[*pos].id.clone())
+        .flat_map(|(_, positions)| positions.iter())
+        .map(|pos| store.messages[*pos].id.clone())
         .collect();
     if !vanished.is_empty() {
         let before = store.messages.len();
         store.messages.retain(|m| !vanished.contains(&m.id));
         report.removed += before - store.messages.len();
-        // Rebuild the index map after removal.
-        known.clear();
-        for (pos, msg) in store.messages.iter().enumerate() {
-            if msg.account_id != account_id || msg.folder_id != local_id {
-                continue;
-            }
-            for label in &msg.labels {
-                if let Some((_, uid)) = parse_imap_label(label, remote) {
-                    known.insert(uid, pos);
-                }
-            }
-        }
+        known = build_known(store, account_id, local_id, remote);
     }
 
     let existing_window: Vec<u64> = window
@@ -7195,12 +9736,16 @@ fn sync_one_folder<T: Transport>(
                 match client.fetch_changed_since(&uid_set, modseq) {
                     Ok(changed) => {
                         for (uid, flags, modseq) in changed {
-                            if let Some(pos) = known.get(&uid) {
-                                if modseq.is_some() {
-                                    store.messages[*pos].modseq = modseq;
+                            if let Some(positions) = known.get(&uid) {
+                                let mut any = false;
+                                for pos in positions {
+                                    any |= apply_server_flags(
+                                        &mut store.messages[*pos],
+                                        flags,
+                                        modseq,
+                                    );
                                 }
-                                if store.messages[*pos].flags != flags {
-                                    store.messages[*pos].flags = flags;
+                                if any {
                                     report.flags_refreshed += 1;
                                 }
                             }
@@ -7215,6 +9760,17 @@ fn sync_one_folder<T: Transport>(
             _ => false,
         };
         if !condstore_done {
+            // UID reuse inside one validity (hostile/buggy
+            // server reassigning a UID to a different message):
+            // the header Message-ID no longer matches the local
+            // copy, so that copy is gone from the server in
+            // every sense that matters. Remove it and let the
+            // import below fetch the message now holding the
+            // UID, instead of showing the old body forever.
+            // (The CONDSTORE/QRESYNC paths carry no Message-ID,
+            // so reuse there is only caught on a header cycle;
+            // see GAPS.md.)
+            let mut reused: Vec<u64> = Vec::new();
             for chunk in existing_window.chunks(50) {
                 let uid_set = chunk
                     .iter()
@@ -7224,18 +9780,47 @@ fn sync_one_folder<T: Transport>(
                 if let Ok(headers) = client.fetch_headers(&uid_set) {
                     for header in headers {
                         if let Some(uid) = header.uid {
-                            if let Some(pos) = known.get(&uid) {
-                                if header.modseq.is_some() {
-                                    store.messages[*pos].modseq = header.modseq;
+                            if let Some(positions) = known.get(&uid) {
+                                let mismatch =
+                                    header.parsed.message_id.as_deref().is_some_and(|mid| {
+                                        positions.iter().all(|pos| {
+                                            store.messages[*pos]
+                                                .message_id_header
+                                                .as_deref()
+                                                .is_some_and(|held| held != mid)
+                                        })
+                                    });
+                                if mismatch {
+                                    reused.push(uid);
+                                    continue;
                                 }
-                                if store.messages[*pos].flags != header.flags {
-                                    store.messages[*pos].flags = header.flags;
+                                let mut any = false;
+                                for pos in positions {
+                                    any |= apply_server_flags(
+                                        &mut store.messages[*pos],
+                                        header.flags,
+                                        header.modseq,
+                                    );
+                                }
+                                if any {
                                     report.flags_refreshed += 1;
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !reused.is_empty() {
+                let gone: std::collections::HashSet<String> = reused
+                    .iter()
+                    .filter_map(|uid| known.get(uid))
+                    .flatten()
+                    .map(|pos| store.messages[*pos].id.clone())
+                    .collect();
+                let before = store.messages.len();
+                store.messages.retain(|m| !gone.contains(&m.id));
+                report.removed += before - store.messages.len();
+                known = build_known(store, account_id, local_id, remote);
             }
         }
     }
@@ -7279,9 +9864,27 @@ fn sync_one_folder<T: Transport>(
                 if !store.messages[pos].labels.contains(&label) {
                     store.messages[pos].labels.push(label);
                 }
-                store.messages[pos].flags = flags;
-                if message.modseq.is_some() {
-                    store.messages[pos].modseq = message.modseq;
+                apply_server_flags(&mut store.messages[pos], flags, message.modseq);
+                report.already_present += 1;
+                continue;
+            }
+            // Cross-folder re-match after a UIDVALIDITY change:
+            // the copy was filed locally (pending offline move)
+            // and its stale label was stripped above. Attach
+            // the new-validity label to that filed copy instead
+            // of importing a duplicate here; the move push next
+            // cycle then acts on the new UID. Only copies
+            // stripped this cycle qualify, so a legitimately
+            // separate copy of the same Message-ID in another
+            // folder is never stolen.
+            if let Some(pos) = store.messages.iter().position(|m| {
+                m.account_id == account_id
+                    && m.folder_id != local_id
+                    && stripped_ids.contains(&m.id)
+                    && m.message_id_header.as_deref() == Some(mid.as_str())
+            }) {
+                if !store.messages[pos].labels.contains(&label) {
+                    store.messages[pos].labels.push(label);
                 }
                 report.already_present += 1;
                 continue;
@@ -7326,13 +9929,28 @@ fn sync_one_folder<T: Transport>(
             .or(prior.as_ref().and_then(|p| p.uid_validity)),
         // [NOMODSEQ] clears any stale stored modseq: keeping it
         // would send a meaningless CHANGEDSINCE/QRESYNC token
-        // next cycle. A plain SELECT that reported nothing
-        // keeps the prior value.
+        // next cycle. A UIDVALIDITY change starts a new modseq
+        // epoch: the prior value must not be carried into it
+        // (QRESYNC with the new validity and an old-epoch
+        // modseq could skip real changes), so only a value the
+        // server reported this cycle is stored. Within one
+        // validity the stored value never regresses: a lower
+        // HIGHESTMODSEQ is stale/hostile, and keeping the
+        // higher value only ever asks for fewer changes than
+        // the server already confirmed. A plain SELECT that
+        // reported nothing keeps the prior value.
         highest_modseq: if info.nomodseq {
             None
-        } else {
+        } else if validity_changed {
             info.highest_modseq
-                .or(prior.as_ref().and_then(|p| p.highest_modseq))
+        } else {
+            match (
+                info.highest_modseq,
+                prior.as_ref().and_then(|p| p.highest_modseq),
+            ) {
+                (Some(now), Some(before)) => Some(now.max(before)),
+                (now, before) => now.or(before),
+            }
         },
         last_uid: uids.last().copied().unwrap_or(0),
     };
@@ -7738,7 +10356,12 @@ pub fn send_queued_with_client<T: Transport>(
         .map(|q| (q.id.clone(), q.draft_id.clone()))
         .collect();
     let report = drain_queue(&mut store.outbox_queue, account_id, now_unix, |entry| {
-        client.send(&entry.envelope_from, &entry.recipients, &entry.raw_message)
+        client.send_with_options(
+            &entry.envelope_from,
+            &entry.recipients,
+            &entry.raw_message,
+            &entry.send_options,
+        )
     });
     if let Some(sent_id) = store
         .system_folder(account_id, FolderKind::Sent)
@@ -8502,6 +11125,10 @@ mod tests {
                 pipelined_envelope: false,
                 dsn_requested: false,
                 smtputf8_used: false,
+                requiretls_requested: false,
+                future_release_param: None,
+                deliver_by_param: None,
+                mt_priority: None,
             })
         });
         assert_eq!(report.sent_ids, vec!["q1"]);
@@ -9690,6 +12317,484 @@ mod tests {
     }
 
     #[test]
+    fn imap_access_extensions_wire() {
+        // BINARY/CATENATE/MULTIAPPEND/APPENDLIMIT/UNSELECT/
+        // SAVEDATE/PREVIEW/OBJECTID/STATUS=SIZE over a mock
+        // server, plus local refusal when unadvertised.
+        let caps = "IMAP4rev1 UIDPLUS BINARY CATENATE MULTIAPPEND APPENDLIMIT=100000 \
+                    UNSELECT SAVEDATE PREVIEW OBJECTID STATUS=SIZE";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] mock ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY {caps}] logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 2 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, "* OK [UIDNEXT 60] next\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID FETCH") && upper.contains("BINARY") {
+                    send(w, "* 2 FETCH (UID 9 BINARY.SIZE[2] 5 BINARY[2]<0> {5}\r\n");
+                    w.write_all(&[0, 1, 2, 255, 10]).unwrap();
+                    send(w, ")\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains("UID FETCH") {
+                    send(
+                        w,
+                        "* 2 FETCH (UID 9 SAVEDATE \"15-Dec-2026 10:00:00 +0000\" \
+                         PREVIEW (FUZZY \"Hello\") EMAILID (M9) THREADID (T9))\r\n",
+                    );
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" STATUS ") {
+                    send(
+                        w,
+                        "* STATUS \"INBOX\" (MESSAGES 2 RECENT 0 UNSEEN 1 UIDNEXT 60 \
+                         UIDVALIDITY 777 SIZE 4096 MAILBOXID (F1-abc))\r\n",
+                    );
+                    send(w, &format!("{tag} OK status done\r\n"));
+                } else if upper.contains(" APPEND") {
+                    // Consume every synchronizing literal in the
+                    // command, recording bodies and remainders.
+                    let mut current = line.clone();
+                    let mut bodies = 0;
+                    loop {
+                        let Some(open) = current.rfind('{') else {
+                            break;
+                        };
+                        if !current.ends_with('}') {
+                            break;
+                        }
+                        let inner = &current[open + 1..current.len() - 1];
+                        let n: usize = inner.trim_end_matches('+').parse().unwrap();
+                        if !inner.ends_with('+') {
+                            send(w, "+ ready for literal\r\n");
+                        }
+                        let mut body = vec![0u8; n];
+                        r.read_exact(&mut body).unwrap();
+                        bodies += 1;
+                        t.lock().unwrap().push(format!(
+                            "ACCESS-BODY:{bodies}:{}",
+                            String::from_utf8_lossy(&body)
+                        ));
+                        current = recv(r, t);
+                    }
+                    if upper.contains("CATENATE") {
+                        send(w, &format!("{tag} OK [APPENDUID 777 52] catenated\r\n"));
+                    } else if bodies > 1 {
+                        send(w, &format!("{tag} OK [APPENDUID 777 50:51] multi\r\n"));
+                    } else {
+                        send(w, &format!("{tag} OK [APPENDUID 777 49] appended\r\n"));
+                    }
+                } else if upper.contains(" UNSELECT") {
+                    send(w, &format!("{tag} OK unselected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(client.supports_binary() && client.supports_catenate());
+        assert_eq!(client.append_limit().limit, Some(100_000));
+        client.select("INBOX").unwrap();
+
+        let section = client.fetch_binary_section(9, "2", 1024).unwrap().unwrap();
+        assert_eq!(section.data, Some(vec![0, 1, 2, 255, 10]));
+        assert_eq!(section.binary_size, Some(5));
+
+        let meta = client
+            .fetch_message_meta("9", true, Some((Some(100), true)), true)
+            .unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].preview.as_deref(), Some("Hello"));
+        assert!(meta[0].preview_fuzzy);
+        assert_eq!(meta[0].email_id.as_deref(), Some("M9"));
+        assert!(meta[0].save_date_unix.is_some());
+
+        let status = client.status_extended("INBOX").unwrap();
+        assert_eq!(status.size_bytes, Some(4096));
+        assert_eq!(status.mailbox_id.as_deref(), Some("F1-abc"));
+
+        let raw: &[u8] = b"Subject: bin\r\n\r\n\x00\xff\r\n";
+        let appended = client
+            .append_binary("INBOX", &Flags::default(), None, raw)
+            .unwrap();
+        assert_eq!(appended.uid, Some(49));
+
+        let catenated = client
+            .append_catenate(
+                "INBOX",
+                &Flags::default(),
+                None,
+                &[
+                    crate::imap_access::CatenatePart::Text(b"Subject: fwd\r\n\r\n".to_vec()),
+                    crate::imap_access::CatenatePart::Url(
+                        "imap://mail.example.org/INBOX;UID=9".into(),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(catenated.uid, Some(52));
+
+        let multi = client
+            .append_multi(
+                "INBOX",
+                &[
+                    (
+                        Flags::default(),
+                        None,
+                        b"Subject: one\r\n\r\na\r\n".to_vec(),
+                    ),
+                    (
+                        Flags::default(),
+                        None,
+                        b"Subject: two\r\n\r\nb\r\n".to_vec(),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(multi.uids, vec![50, 51]);
+        assert_eq!(multi.uid_validity, Some(777));
+
+        // APPENDLIMIT pre-flight: refused locally, nothing sent.
+        let big = vec![b'x'; 100_001];
+        let err = client
+            .append_binary("INBOX", &Flags::default(), None, &big)
+            .unwrap_err();
+        assert!(err.to_string().contains("APPENDLIMIT"), "{err}");
+
+        client.unselect().unwrap();
+        assert!(client.selected_folder().is_none());
+        assert!(matches!(client.unselect(), Err(MailError::InvalidInput(_))));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        let appends: Vec<&String> = sent.iter().filter(|l| l.contains(" APPEND ")).collect();
+        assert_eq!(appends.len(), 3, "{sent:?}");
+        assert!(appends[0].contains(" BINARY ~{"), "{}", appends[0]);
+        assert!(appends[1].contains("CATENATE (TEXT {"), "{}", appends[1]);
+        assert!(
+            sent.iter()
+                .any(|l| l.contains("URL \"imap://mail.example.org/INBOX;UID=9\"")),
+            "{sent:?}"
+        );
+        assert!(sent.iter().any(|l| l.contains("UNSELECT")), "{sent:?}");
+        assert!(
+            sent.iter().any(|l| l.contains("PREVIEW (100 FUZZY)")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|l| l.contains("SIZE MAILBOXID")),
+            "{sent:?}"
+        );
+
+        // Unadvertised: refused locally, only LOGIN crosses.
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1] mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY IMAP4rev1] logged in\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(matches!(
+            client.fetch_binary_section(9, "2", 1024),
+            Err(MailError::Unsupported(_))
+        ));
+        assert!(matches!(
+            client.status_extended("INBOX"),
+            Err(MailError::Unsupported(_))
+        ));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        // LOGIN + one CAPABILITY refresh + LOGOUT; no FETCH,
+        // STATUS or APPEND for the unadvertised extensions.
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(
+            !sent
+                .iter()
+                .any(|l| l.contains("FETCH") || l.contains("STATUS") || l.contains("APPEND")),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn imap_urlauth_wire_gen_urlfetch_resetkey_catenate() {
+        // RFC 4467 GENURLAUTH/URLFETCH/RESETKEY over a mock
+        // server, CATENATE minting, mismatched-ticket refusal,
+        // and local refusal when URLAUTH is unadvertised.
+        let caps = "IMAP4rev1 URLAUTH CATENATE";
+        let token = "91354a473744909de610943775f92038";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] mock ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY {caps}] logged in\r\n"));
+                } else if upper.contains(" GENURLAUTH") {
+                    // Mint by appending :internal:<token> to each
+                    // quoted rump; UID 99 gets a mismatched ticket
+                    // (different UID) to prove refusal.
+                    let mut minted = Vec::new();
+                    let mut rest = line.as_str();
+                    while let Some(open) = rest.find('"') {
+                        let (rump, remainder) = parse_quoted(&rest[open..]).unwrap();
+                        let rump = if rump.contains("UID=99") {
+                            rump.replace("UID=99", "UID=100")
+                        } else {
+                            rump
+                        };
+                        minted.push(format!("\"{rump}:internal:{token}\""));
+                        rest = remainder;
+                    }
+                    send(w, &format!("* GENURLAUTH {}\r\n", minted.join(" ")));
+                    send(w, &format!("{tag} OK GENURLAUTH completed\r\n"));
+                } else if upper.contains(" URLFETCH") {
+                    // Echo the first URL with a literal, NIL the rest.
+                    let open = line.find('"').unwrap();
+                    let (url, remainder) = parse_quoted(&line[open..]).unwrap();
+                    let mut reply = format!("* URLFETCH \"{url}\" {{4}}\r\npart");
+                    let mut rest = remainder;
+                    while let Some(open) = rest.find('"') {
+                        let (url, remainder) = parse_quoted(&rest[open..]).unwrap();
+                        reply.push_str(&format!(" \"{url}\" NIL"));
+                        rest = remainder;
+                    }
+                    reply.push_str("\r\n");
+                    send(w, &reply);
+                    send(w, &format!("{tag} OK URLFETCH completed\r\n"));
+                } else if upper.contains(" RESETKEY") {
+                    if upper.contains("INBOX") {
+                        send(w, &format!("{tag} OK [URLMECH INTERNAL] key reset\r\n"));
+                    } else {
+                        send(w, &format!("{tag} OK all keys removed\r\n"));
+                    }
+                } else if upper.contains(" APPEND") {
+                    let mut current = line.clone();
+                    loop {
+                        let Some(open) = current.rfind('{') else {
+                            break;
+                        };
+                        if !current.ends_with('}') {
+                            break;
+                        }
+                        let inner = &current[open + 1..current.len() - 1];
+                        let n: usize = inner.trim_end_matches('+').parse().unwrap();
+                        if !inner.ends_with('+') {
+                            send(w, "+ ready for literal\r\n");
+                        }
+                        let mut body = vec![0u8; n];
+                        r.read_exact(&mut body).unwrap();
+                        current = recv(r, t);
+                    }
+                    send(w, &format!("{tag} OK [APPENDUID 777 61] catenated\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("joe@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(client.supports_urlauth());
+        let now = 1_700_000_000i64;
+
+        // Batch mint, order preserved.
+        let minted = client
+            .gen_urlauth(
+                &[
+                    (
+                        "imap://joe@example.com/INBOX/;UID=20/;SECTION=1.2;URLAUTH=submit+fred",
+                        "INTERNAL",
+                    ),
+                    (
+                        "imap://joe@example.com/INBOX/;UID=21;URLAUTH=authuser",
+                        "internal",
+                    ),
+                ],
+                now,
+            )
+            .unwrap();
+        assert_eq!(minted.len(), 2);
+        assert!(minted.iter().all(|u| u.is_authorized()));
+        assert_eq!(minted[0].uid, Some(20));
+
+        // Mismatched ticket (server minted UID=100 for UID=99)
+        // is refused, token not echoed.
+        let err = client
+            .gen_urlauth_one(
+                "imap://joe@example.com/INBOX/;UID=99;URLAUTH=authuser",
+                "INTERNAL",
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Protocol(_)), "{err}");
+        assert!(!err.to_string().contains(token));
+
+        // Local validation: no owner / no access / already full.
+        for bad in [
+            "imap://example.com/INBOX/;UID=20;URLAUTH=authuser",
+            "imap://joe@example.com/INBOX/;UID=20",
+        ] {
+            assert!(matches!(
+                client.gen_urlauth_one(bad, "INTERNAL", now),
+                Err(MailError::InvalidInput(_))
+            ));
+        }
+
+        // URLFETCH: data for the first, NIL for the second.
+        let urls: Vec<String> = minted.iter().map(|u| u.to_url()).collect();
+        let results = client
+            .urlfetch(&[urls[0].as_str(), urls[1].as_str()], now)
+            .unwrap();
+        assert_eq!(results[0].data.as_deref(), Some(b"part".as_slice()));
+        assert_eq!(results[1].data, None);
+
+        // CATENATE minting: plain URL part gains owner+access,
+        // is minted, then redeemed in the APPEND.
+        let appended = client
+            .append_catenate_authorized(
+                "INBOX",
+                &Flags::default(),
+                None,
+                &[
+                    crate::imap_access::CatenatePart::Text(b"Subject: fwd\r\n\r\n".to_vec()),
+                    crate::imap_access::CatenatePart::Url(
+                        "imap://example.com/INBOX;UID=20/;SECTION=2".into(),
+                    ),
+                ],
+                "joe",
+                &crate::imap_urlauth::UrlAuthAccess::User("joe".into()),
+                None,
+                now,
+            )
+            .unwrap();
+        assert_eq!(appended.uid, Some(61));
+
+        // RESETKEY both forms.
+        let mechs = client.resetkey(Some("INBOX"), &[]).unwrap();
+        assert_eq!(mechs.len(), 1);
+        assert_eq!(mechs[0].name, "INTERNAL");
+        assert!(client.resetkey(None, &[]).unwrap().is_empty());
+        assert!(matches!(
+            client.resetkey(None, &["INTERNAL"]),
+            Err(MailError::InvalidInput(_))
+        ));
+
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(
+            sent.iter().any(|l| l.contains(
+                "GENURLAUTH \"imap://joe@example.com/INBOX/;UID=20/;SECTION=1.2;URLAUTH=submit+fred\" INTERNAL"
+            )),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|l| l.contains(&format!(
+                "URL \"imap://joe@example.com/INBOX/;UID=20/;SECTION=2;URLAUTH=user+joe:internal:{token}\""
+            ))),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|l| l.contains("RESETKEY \"INBOX\"")),
+            "{sent:?}"
+        );
+
+        // Unadvertised: refused locally, nothing but LOGIN/LOGOUT.
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1] mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY IMAP4rev1] logged in\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("joe@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(matches!(
+            client.gen_urlauth_one(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now,
+            ),
+            Err(MailError::Unsupported(_))
+        ));
+        assert!(matches!(
+            client.resetkey(Some("INBOX"), &[]),
+            Err(MailError::Unsupported(_))
+        ));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(
+            !sent
+                .iter()
+                .any(|l| l.contains("GENURLAUTH") || l.contains("RESETKEY")),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
     fn expunge_uid_expunge_and_noop_event_collection() {
         let (port, _transcript, server) = mock_server(push_handler());
         let mut client = push_client(port);
@@ -10407,13 +13512,22 @@ mod tests {
                     }
                     send(w, &format!("{tag} OK fetch done\r\n"));
                 } else if upper.contains("UID FETCH") && upper.contains("HEADER.FIELDS") {
-                    // Batched header fetch: report flags per UID.
+                    // Batched header fetch: report flags per UID,
+                    // with the Message-ID that UID was imported
+                    // under (a real server does not change it).
                     for uid in &snapshot.uids {
                         let flags = if snapshot.seen_uid == Some(*uid) {
                             "(\\Seen)"
                         } else {
                             "()"
                         };
+                        let header = format!(
+                            "From: Maya Chen <maya@example.com>\r\n\
+                             To: demo@crabby.local\r\n\
+                             Subject: Message {uid}\r\n\
+                             Date: Tue, 15 Dec 2026 10:00:00 +0000\r\n\
+                             Message-ID: <msg-{uid}@example.com>\r\n"
+                        );
                         send(
                             w,
                             &format!(
@@ -10421,10 +13535,10 @@ mod tests {
                                  BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID \
                                  IN-REPLY-TO REFERENCES)] {{{}}}\r\n",
                                 FULL_MSG.len(),
-                                HEADER_BLOCK.len()
+                                header.len()
                             ),
                         );
-                        send(w, HEADER_BLOCK);
+                        send(w, &header);
                         send(w, ")\r\n");
                     }
                     send(w, &format!("{tag} OK fetch done\r\n"));
@@ -10728,6 +13842,329 @@ mod tests {
         assert!(msgs
             .iter()
             .all(|m| !m.labels.iter().any(|l| l.starts_with("imap:777:"))));
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mailbox_events_never_act_on_another_folders_uid_or_stale_modseq() {
+        let mut store = crate::demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&account, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let trash = store
+            .system_folder(&account, FolderKind::Trash)
+            .unwrap()
+            .id
+            .clone();
+        // Filed locally into Trash, still carrying its Inbox
+        // sync label (pending offline move), UID 42.
+        let filed_id = {
+            let msg = store
+                .messages
+                .iter_mut()
+                .find(|m| m.folder_id == inbox)
+                .unwrap();
+            msg.folder_id = trash.clone();
+            msg.labels = vec!["imap:777:42".into()];
+            msg.modseq = Some(901);
+            msg.flags = Flags {
+                read: true,
+                ..Flags::default()
+            };
+            msg.id.clone()
+        };
+        // Trash events for UID 42 (a different mailbox's UID 42)
+        // must neither reflag nor delete the filed copy.
+        let report = apply_mailbox_events(
+            &mut store,
+            &account,
+            &trash,
+            &[
+                MailboxEvent::FlagsChanged {
+                    seq: 1,
+                    uid: Some(42),
+                    flags: Flags::default(),
+                    modseq: Some(999),
+                },
+                MailboxEvent::Vanished {
+                    uid_set: "42".into(),
+                    earlier: false,
+                },
+            ],
+        );
+        assert_eq!(report.flags_updated, 0);
+        assert_eq!(report.removed, 0);
+        assert!(report.needs_resync, "ambiguous identity asks for resync");
+        let kept = store.message(&filed_id).unwrap();
+        assert!(kept.flags.read, "flags untouched by another folder");
+        assert_eq!(kept.modseq, Some(901));
+
+        // In its own folder, a stale (lower modseq) and an
+        // equal-modseq conflicting record are both ignored; a
+        // newer record applies.
+        store.message_mut(&filed_id).unwrap().folder_id = inbox.clone();
+        for (modseq, read) in [(900, false), (901, false)] {
+            apply_mailbox_events(
+                &mut store,
+                &account,
+                &inbox,
+                &[MailboxEvent::FlagsChanged {
+                    seq: 1,
+                    uid: Some(42),
+                    flags: Flags {
+                        read,
+                        flagged: true,
+                        ..Flags::default()
+                    },
+                    modseq: Some(modseq),
+                }],
+            );
+            let kept = store.message(&filed_id).unwrap();
+            assert!(kept.flags.read && !kept.flags.flagged, "modseq {modseq}");
+            assert_eq!(kept.modseq, Some(901));
+        }
+        apply_mailbox_events(
+            &mut store,
+            &account,
+            &inbox,
+            &[MailboxEvent::FlagsChanged {
+                seq: 1,
+                uid: Some(42),
+                flags: Flags {
+                    flagged: true,
+                    ..Flags::default()
+                },
+                modseq: Some(902),
+            }],
+        );
+        let kept = store.message(&filed_id).unwrap();
+        assert!(!kept.flags.read && kept.flags.flagged);
+        assert_eq!(kept.modseq, Some(902));
+    }
+
+    #[test]
+    fn uidvalidity_change_unblocks_pending_move_without_duplicate() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // Offline: file Message 1 into Trash (pending move).
+        let trash = store
+            .system_folder(&acc, FolderKind::Trash)
+            .unwrap()
+            .id
+            .clone();
+        let filed_id = store
+            .messages
+            .iter()
+            .find(|m| m.subject == "Message 1")
+            .unwrap()
+            .id
+            .clone();
+        store.message_mut(&filed_id).unwrap().folder_id = trash.clone();
+        // Server rebuilds the mailbox: new validity, new (lower)
+        // modseq epoch, same messages/UIDs.
+        {
+            let mut s = state.lock().unwrap();
+            s.uid_validity = 888;
+            s.modseq = 5;
+        }
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.validity_changed_folders, 1);
+        assert_eq!(report.imported, 0, "filed copy re-matched, no duplicate");
+        assert_eq!(report.removed, 0);
+        assert_eq!(store.messages.len(), 2);
+        let filed = store.message(&filed_id).unwrap();
+        assert_eq!(filed.folder_id, trash, "still filed where the user put it");
+        assert!(
+            filed.labels.iter().any(|l| l == "imap:888:1"),
+            "re-labelled under the new validity: {:?}",
+            filed.labels
+        );
+        assert_eq!(filed.modseq, None, "old-epoch modseq cleared");
+        // New modseq epoch stored as reported, not maxed with
+        // the old epoch's higher value.
+        assert_eq!(store.folder_sync[0].highest_modseq, Some(5));
+        assert_eq!(store.folder_sync[0].uid_validity, Some(888));
+        // The pending move now names the new identity, so the
+        // next push can proceed instead of failing forever.
+        let remote = vec![
+            RemoteFolder {
+                name: "INBOX".into(),
+                delimiter: None,
+                attributes: Vec::new(),
+                kind: FolderKind::Inbox,
+                status: None,
+            },
+            RemoteFolder {
+                name: "Trash".into(),
+                delimiter: None,
+                attributes: Vec::new(),
+                kind: FolderKind::Trash,
+                status: None,
+            },
+        ];
+        let pending = pending_moves(&store, &acc, &remote);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].source_uid_validity, Some(888));
+        assert_eq!(pending[0].source_uid, 1);
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_local_copies_all_reconcile_on_expunge() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // Duplicate delivery / restored backup: a second local
+        // copy of UID 1 under a different local id.
+        let mut dup = store
+            .messages
+            .iter()
+            .find(|m| m.subject == "Message 1")
+            .unwrap()
+            .clone();
+        dup.id = "duplicate-copy".into();
+        store.messages.push(dup);
+        assert_eq!(store.messages.len(), 3);
+        // Another client expunges UID 1; HIGHESTMODSEQ also
+        // regresses (stale/hostile) and must not be stored.
+        {
+            let mut s = state.lock().unwrap();
+            s.uids = vec![2];
+            s.modseq = 3;
+        }
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.removed, 2, "both copies of UID 1 reconciled");
+        assert_eq!(store.messages.len(), 1);
+        assert_eq!(store.messages[0].subject, "Message 2");
+        assert_eq!(
+            store.folder_sync[0].highest_modseq,
+            Some(10),
+            "modseq never regresses within one validity"
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn vanished_mailbox_is_reported_and_local_mail_kept() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state));
+        let (mut store, acc) = incremental_store();
+        // Previously synced Projects folder with local mail;
+        // the mock LIST no longer lists it.
+        let projects = store.add_custom_folder(&acc, "Projects", None).unwrap();
+        store.folder_sync.push(crate::FolderSyncState {
+            account_id: acc.clone(),
+            remote_folder: "Projects".into(),
+            uid_validity: Some(555),
+            highest_modseq: Some(9),
+            last_uid: 7,
+        });
+        let mut kept = crate::parse_mime_message(
+            "From: Maya <maya@example.com>\r\nSubject: Kept\r\n\r\nbody\r\n",
+        )
+        .into_message(&acc, &projects, 1_700_000_000);
+        kept.labels = vec!["imap:projects:555:7".into()];
+        let kept_id = store.add_message(kept);
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.vanished_folders, vec!["Projects".to_string()]);
+        assert!(store.message(&kept_id).is_some(), "local mail kept");
+        assert!(
+            store
+                .folder_sync
+                .iter()
+                .any(|f| f.remote_folder == "Projects"),
+            "sync state kept for a later re-listing"
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn uid_reuse_inside_validity_replaces_local_copy_on_header_cycle() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // The server reassigned UID 1 to a different message:
+        // from the client's view the held copy's Message-ID no
+        // longer matches the header now reported for UID 1.
+        // Clear the stored modseq so this cycle takes the
+        // batched-header path that can see Message-IDs.
+        let old_id = store
+            .messages
+            .iter()
+            .find(|m| m.subject == "Message 1")
+            .unwrap()
+            .id
+            .clone();
+        store.message_mut(&old_id).unwrap().message_id_header = Some("replaced@example.com".into());
+        store.folder_sync[0].highest_modseq = None;
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.removed, 1, "reused UID's old copy removed");
+        assert_eq!(report.imported, 1, "message now holding UID 1 imported");
+        assert!(store.message(&old_id).is_none());
+        assert!(store
+            .messages
+            .iter()
+            .any(|m| m.message_id_header.as_deref() == Some("msg-1@example.com")));
+        assert_eq!(store.messages.len(), 2);
         client.logout().unwrap();
         server.join().unwrap();
     }
@@ -11486,6 +14923,7 @@ mod tests {
             dsn_ret: Some(DsnRet::Headers),
             dsn_envid: Some("order 42+ü".into()),
             dsn_orcpt: true,
+            ..Default::default()
         };
         let receipt = client
             .send_with_options(
@@ -11664,6 +15102,10 @@ mod tests {
             "maya@example.com",
             "dörte@sörensen.example.com",
             "first.last+tag@sub.example.co.uk",
+            "\"maya\"@example.com",
+            "\"a b\"@example.com",
+            "maya@[127.0.0.1]",
+            "maya@[IPv6:2001:db8::1]",
         ] {
             assert!(is_valid_smtp_address(ok), "{ok}");
         }
@@ -11677,8 +15119,6 @@ mod tests {
             "maya@example",
             "ma ya@example.com",
             "maya@exam ple.com",
-            "\"maya\"@example.com",
-            "maya@[127.0.0.1]",
         ] {
             assert!(!is_valid_smtp_address(bad), "{bad}");
         }
@@ -11699,6 +15139,473 @@ mod tests {
             &rcpts,
             "Subject: hi\r\n\r\nbody\r\n"
         ));
+    }
+
+    #[test]
+    fn send_options_serialize_parse_round_trip_and_hostile() {
+        let full = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify {
+                success: true,
+                delay: true,
+                ..Default::default()
+            }),
+            dsn_ret: Some(DsnRet::Full),
+            dsn_envid: Some("order 42;eu+west".into()),
+            dsn_orcpt: true,
+            require_tls: true,
+            future_release: Some(FutureRelease::HoldUntil("2030-01-01T00:00:00Z".into())),
+            deliver_by: Some(DeliverBy {
+                seconds: -60,
+                mode: DeliverByMode::Notify,
+                trace: true,
+            }),
+            mt_priority: Some(-9),
+        };
+        let text = full.serialize();
+        assert_eq!(SmtpSendOptions::parse(&text).unwrap(), full);
+        assert_eq!(
+            SmtpSendOptions::parse("v1").unwrap(),
+            SmtpSendOptions::default()
+        );
+        // Hostile / corrupt records are refused by name,
+        // never clamped or partially applied.
+        for bad in [
+            "",
+            "v2;requiretls=1",
+            "v1;bogus=1",
+            "v1;requiretls=1;requiretls=1",
+            "v1;requiretls=yes",
+            "v1;priority=99",
+            "v1;priority=high",
+            "v1;notify=success,never",
+            "v1;notify=maybe",
+            "v1;ret=everything",
+            "v1;envid=a+2",
+            "v1;envid=a b",
+            "v1;holdfor=-5",
+            "v1;holdfor=60;holduntil=2030-01-01T00:00:00Z",
+            "v1;holduntil=2030-13-01T00:00:00Z",
+            "v1;by=60,x",
+            "v1;by=999999999,r",
+            "v1;by=60,r,t,extra",
+            "v1;",
+            "v1;requiretls",
+        ] {
+            assert!(SmtpSendOptions::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(SmtpSendOptions::parse(&format!("v1;envid={}", "a".repeat(600))).is_err());
+        // Mutation sweep: no truncation of a valid record
+        // panics, and any that still parses re-serializes
+        // to a record that parses to the same value.
+        for cut in 0..text.len() {
+            if let Ok(parsed) = SmtpSendOptions::parse(&text[..cut]) {
+                assert_eq!(SmtpSendOptions::parse(&parsed.serialize()).unwrap(), parsed);
+            }
+        }
+    }
+
+    #[test]
+    fn queued_message_carries_options_and_priority_header() {
+        let options = SmtpSendOptions {
+            require_tls: true,
+            mt_priority: Some(5),
+            ..Default::default()
+        };
+        let queued =
+            QueuedMessage::new_with_options("q1", "acc", "d1", &outgoing(), 1000, options.clone())
+                .unwrap();
+        assert_eq!(queued.send_options, options);
+        assert!(
+            queued.raw_message.contains("MT-PRIORITY: 5"),
+            "{}",
+            queued.raw_message
+        );
+        assert!(queued.validate().is_ok());
+        // An explicit caller header wins; no duplicate added.
+        let raw = "Subject: x\nMT-PRIORITY: -3\n\nbody\n";
+        assert_eq!(with_mt_priority_header(raw, 5), raw);
+        // Invalid options fail at queue time.
+        let bad = SmtpSendOptions {
+            mt_priority: Some(42),
+            ..Default::default()
+        };
+        assert!(
+            QueuedMessage::new_with_options("q2", "acc", "d2", &outgoing(), 1000, bad).is_err()
+        );
+    }
+
+    // ---------------- SMTP submission extensions ----------------
+
+    /// Minimal SMTP mock advertising caller-chosen EHLO
+    /// extension lines (after the greeting line), accepting
+    /// every envelope. Sequential replies work with the
+    /// pipelined client too (TCP buffers the group).
+    fn smtp_submit_ext_handler(
+        extensions: &'static str,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "220 mock.example.com ESMTP ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    send(
+                        w,
+                        &format!("250-mock.example.com greets you\r\n{extensions}"),
+                    );
+                } else if upper.starts_with("MAIL FROM")
+                    || upper.starts_with("RCPT TO")
+                    || upper == "RSET"
+                {
+                    send(w, "250 2.0.0 ok\r\n");
+                } else if upper == "DATA" {
+                    send(w, "354 end with <CR><LF>.<CR><LF>\r\n");
+                    loop {
+                        let data_line = recv(r, t);
+                        if data_line == "." {
+                            break;
+                        }
+                    }
+                    send(w, "250 2.0.0 queued as EXT1\r\n");
+                } else if upper == "QUIT" {
+                    send(w, "221 2.0.0 bye\r\n");
+                    return;
+                } else {
+                    send(w, "502 command not implemented\r\n");
+                }
+            }
+        }
+    }
+
+    const SUBMIT_EXT_EHLO: &str = "250-PIPELINING\r\n250-REQUIRETLS\r\n\
+        250-FUTURERELEASE 86400\r\n250-DELIVERBY 60\r\n250 MT-PRIORITY\r\n";
+
+    #[test]
+    fn smtp_submit_extensions_params_and_receipt() {
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler(SUBMIT_EXT_EHLO));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(client.supports_requiretls());
+        assert!(client.supports_future_release());
+        assert_eq!(client.future_release_max_seconds(), Some(86_400));
+        assert!(client.supports_deliverby());
+        assert_eq!(client.deliverby_min_seconds(), Some(60));
+        assert!(client.supports_mt_priority());
+        let options = SmtpSendOptions {
+            require_tls: true,
+            future_release: Some(FutureRelease::HoldFor(3600)),
+            deliver_by: Some(DeliverBy {
+                seconds: 7200,
+                mode: DeliverByMode::Return,
+                trace: true,
+            }),
+            mt_priority: Some(5),
+            ..Default::default()
+        };
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &options,
+            )
+            .unwrap();
+        assert!(receipt.requiretls_requested);
+        assert_eq!(
+            receipt.future_release_param.as_deref(),
+            Some("HOLDFOR=3600")
+        );
+        assert_eq!(receipt.deliver_by_param.as_deref(), Some("7200;R;T"));
+        assert_eq!(receipt.mt_priority, Some(5));
+        // Second send: HOLDUNTIL form, notify mode with a
+        // negative (already-past) deadline, lowest priority.
+        let options = SmtpSendOptions {
+            future_release: Some(FutureRelease::HoldUntil("2028-02-29T15:04:05Z".into())),
+            deliver_by: Some(DeliverBy {
+                seconds: -30,
+                mode: DeliverByMode::Notify,
+                trace: false,
+            }),
+            mt_priority: Some(-9),
+            ..Default::default()
+        };
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &options,
+            )
+            .unwrap();
+        assert!(!receipt.requiretls_requested);
+        assert_eq!(
+            receipt.future_release_param.as_deref(),
+            Some("HOLDUNTIL=2028-02-29T15:04:05Z")
+        );
+        assert_eq!(receipt.deliver_by_param.as_deref(), Some("-30;N"));
+        assert_eq!(receipt.mt_priority, Some(-9));
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        let mail_lines: Vec<&str> = sent
+            .lines()
+            .filter(|l| l.starts_with("MAIL FROM"))
+            .collect();
+        assert_eq!(mail_lines.len(), 2, "{sent}");
+        for param in ["REQUIRETLS", "HOLDFOR=3600", "BY=7200;R;T", "MT-PRIORITY=5"] {
+            assert!(
+                mail_lines[0].contains(param),
+                "{} missing {param}",
+                mail_lines[0]
+            );
+        }
+        for param in [
+            "HOLDUNTIL=2028-02-29T15:04:05Z",
+            "BY=-30;N",
+            "MT-PRIORITY=-9",
+        ] {
+            assert!(
+                mail_lines[1].contains(param),
+                "{} missing {param}",
+                mail_lines[1]
+            );
+        }
+        assert!(!mail_lines[1].contains("REQUIRETLS"), "{}", mail_lines[1]);
+    }
+
+    #[test]
+    fn smtp_submit_extensions_refused_before_mail() {
+        // No extensions advertised: every option refused by
+        // name before MAIL FROM, session stays in sync.
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler("250 PIPELINING\r\n"));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(!client.supports_requiretls());
+        assert_eq!(client.future_release_max_seconds(), None);
+        assert_eq!(client.deliverby_min_seconds(), None);
+        let cases: Vec<(SmtpSendOptions, &str)> = vec![
+            (
+                SmtpSendOptions {
+                    require_tls: true,
+                    ..Default::default()
+                },
+                "REQUIRETLS",
+            ),
+            (
+                SmtpSendOptions {
+                    future_release: Some(FutureRelease::HoldFor(60)),
+                    ..Default::default()
+                },
+                "FUTURERELEASE",
+            ),
+            (
+                SmtpSendOptions {
+                    deliver_by: Some(DeliverBy {
+                        seconds: 3600,
+                        mode: DeliverByMode::Notify,
+                        trace: false,
+                    }),
+                    ..Default::default()
+                },
+                "DELIVERBY",
+            ),
+            (
+                SmtpSendOptions {
+                    mt_priority: Some(1),
+                    ..Default::default()
+                },
+                "MT-PRIORITY",
+            ),
+        ];
+        for (options, name) in &cases {
+            let err = client
+                .send_with_options(
+                    "demo@crabby.local",
+                    &["maya@example.com".into()],
+                    "Subject: hi\r\n\r\nbody\r\n",
+                    options,
+                )
+                .unwrap_err();
+            assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+            assert!(err.to_string().contains(name), "{err}");
+        }
+        // Plain send still succeeds after the refusals.
+        client
+            .send(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("MAIL FROM").count(), 1, "{sent}");
+
+        // Advertised but over the limits / plaintext:
+        // HOLDFOR past the advertised max, return-mode BY
+        // below the advertised minimum, and REQUIRETLS on a
+        // plaintext connection all refuse before MAIL FROM.
+        // Notify-mode BY below the minimum is allowed (the
+        // minimum governs return mode).
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler(SUBMIT_EXT_EHLO));
+        let mut client = SmtpClient::new(connect_mock(port, false), "crabby.local").unwrap();
+        for (options, needle) in [
+            (
+                SmtpSendOptions {
+                    require_tls: true,
+                    ..Default::default()
+                },
+                "plaintext",
+            ),
+            (
+                SmtpSendOptions {
+                    future_release: Some(FutureRelease::HoldFor(86_401)),
+                    ..Default::default()
+                },
+                "86400",
+            ),
+            (
+                SmtpSendOptions {
+                    deliver_by: Some(DeliverBy {
+                        seconds: 59,
+                        mode: DeliverByMode::Return,
+                        trace: false,
+                    }),
+                    ..Default::default()
+                },
+                "60",
+            ),
+        ] {
+            let err = client
+                .send_with_options(
+                    "demo@crabby.local",
+                    &["maya@example.com".into()],
+                    "Subject: hi\r\n\r\nbody\r\n",
+                    &options,
+                )
+                .unwrap_err();
+            assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+            assert!(err.to_string().contains(needle), "{err}");
+        }
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &SmtpSendOptions {
+                    deliver_by: Some(DeliverBy {
+                        seconds: 59,
+                        mode: DeliverByMode::Notify,
+                        trace: false,
+                    }),
+                    future_release: Some(FutureRelease::HoldFor(86_400)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.deliver_by_param.as_deref(), Some("59;N"));
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert_eq!(sent.matches("MAIL FROM").count(), 1, "{sent}");
+        assert!(sent.contains("HOLDFOR=86400"), "{sent}");
+    }
+
+    #[test]
+    fn smtp_submit_extension_validation_and_hostile_ehlo() {
+        // Intrinsic validation, before any server contact.
+        for options in [
+            SmtpSendOptions {
+                future_release: Some(FutureRelease::HoldFor(0)),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                future_release: Some(FutureRelease::HoldFor(MAX_HOLD_SECONDS + 1)),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                deliver_by: Some(DeliverBy {
+                    seconds: MAX_DELIVER_BY_SECONDS + 1,
+                    mode: DeliverByMode::Return,
+                    trace: false,
+                }),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                mt_priority: Some(10),
+                ..Default::default()
+            },
+            SmtpSendOptions {
+                mt_priority: Some(-10),
+                ..Default::default()
+            },
+        ] {
+            assert!(options.validate().is_err(), "{options:?}");
+        }
+        // HOLDUNTIL: real dates only, UTC Z form only.
+        for ok in ["2028-02-29T00:00:00Z", "2026-12-22T23:59:60Z"] {
+            assert!(is_valid_hold_until(ok), "{ok}");
+        }
+        for bad in [
+            "2027-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-22T24:00:00Z",
+            "2026-12-22 10:00:00Z",
+            "2026-12-22T10:00:00+01:00",
+            "2026-12-22T10:00:00z",
+            "2026-12-22T10:00:00Z\r\nRCPT TO:<x@y.example.com>",
+            "",
+        ] {
+            assert!(!is_valid_hold_until(bad), "{bad:?}");
+        }
+        assert_eq!(FutureRelease::HoldFor(60).as_param(), "HOLDFOR=60");
+        assert_eq!(
+            DeliverBy {
+                seconds: 0,
+                mode: DeliverByMode::Return,
+                trace: false,
+            }
+            .as_param(),
+            "0;R"
+        );
+
+        // Hostile/garbled EHLO parameters: extension still
+        // counts as advertised, numeric limit is unknown
+        // (never guessed), send proceeds and server decides.
+        let (port, transcript, server) = mock_server(smtp_submit_ext_handler(
+            "250-FUTURERELEASE 99999999999999999999\r\n250-DELIVERBY soon\r\n250 MT-PRIORITY\r\n",
+        ));
+        let mut client = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        assert!(client.supports_future_release());
+        assert_eq!(client.future_release_max_seconds(), None);
+        assert!(client.supports_deliverby());
+        assert_eq!(client.deliverby_min_seconds(), None);
+        let receipt = client
+            .send_with_options(
+                "demo@crabby.local",
+                &["maya@example.com".into()],
+                "Subject: hi\r\n\r\nbody\r\n",
+                &SmtpSendOptions {
+                    future_release: Some(FutureRelease::HoldFor(999_999)),
+                    deliver_by: Some(DeliverBy {
+                        seconds: 5,
+                        mode: DeliverByMode::Return,
+                        trace: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            receipt.future_release_param.as_deref(),
+            Some("HOLDFOR=999999")
+        );
+        client.quit();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("BY=5;R"), "{sent}");
     }
 
     #[test]
@@ -12917,6 +16824,7 @@ mod tests {
                         uid_next: Some(18),
                         uid_validity: Some(777),
                         highest_modseq: Some(45),
+                        deleted: None,
                     })
                 );
                 let sent_folder = &folders[1];
@@ -13068,6 +16976,7 @@ mod tests {
                 uid_next: Some(18),
                 uid_validity: Some(777),
                 highest_modseq: None,
+                deleted: None,
             })
         );
         let archive = store.system_folder(&acc, FolderKind::Archive).unwrap();
@@ -13198,6 +17107,7 @@ mod tests {
             state: QueueState::Queued,
             last_error: None,
             jmap_email_id: None,
+            send_options: Default::default(),
         }];
         let report = drain_queue(&mut queue, "acc", 100, |_| {
             panic!("corrupt entry must never reach the sender")
@@ -13331,5 +17241,1037 @@ mod tests {
         assert!(client.get_quota_root("INBOX").is_err());
         let _ = client.logout();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn esearch_esort_thread_searchres_over_mock_server() {
+        use crate::imap_esearch::{EsearchReturn, SortCriterion, SortKey, ThreadAlgorithm};
+        let caps = "IMAP4rev1 ESEARCH ESORT SORT THREAD=REFERENCES SEARCHRES MOVE";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 3 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID SORT RETURN") {
+                    send(w, "* ESEARCH UID COUNT 2 ALL 9,4\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SORT") {
+                    send(w, "* SORT 9 4\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID THREAD") {
+                    send(w, "* THREAD (4)(9)\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH RETURN") {
+                    send(w, "* ESEARCH UID MIN 4 MAX 9 COUNT 2\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID STORE $") {
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID COPY $") {
+                    send(w, &format!("{tag} OK [COPYUID 888 4,9 1,2] copied\r\n"));
+                } else if upper.contains("UID MOVE $") {
+                    send(w, "* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK [COPYUID 888 4,9 3,4] moved\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_esearch() && client.supports_esort());
+        assert!(client.supports_sort() && client.supports_searchres());
+        assert!(client.supports_thread(ThreadAlgorithm::References));
+        assert!(!client.supports_thread(ThreadAlgorithm::OrderedSubject));
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let criteria = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        let result = client
+            .esearch(
+                &criteria,
+                EsearchReturn {
+                    min: true,
+                    max: true,
+                    count: true,
+                    save: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (result.min, result.max, result.count),
+            (Some(4), Some(9), Some(2))
+        );
+        let keys = [SortCriterion::reversed(SortKey::Date)];
+        assert_eq!(
+            client.sort_search(&criteria, &keys, "UTF-8").unwrap(),
+            vec![9, 4]
+        );
+        let sorted = client
+            .esort_search(&criteria, &keys, "UTF-8", EsearchReturn::all_only())
+            .unwrap();
+        assert_eq!(
+            sorted.expand_all(10).unwrap(),
+            vec![9, 4],
+            "sort order kept"
+        );
+        let roots = client
+            .thread_search(&criteria, ThreadAlgorithm::References, "UTF-8")
+            .unwrap();
+        assert_eq!(roots.len(), 2);
+        // ORDEREDSUBJECT not advertised: refused locally, no wire.
+        let before = transcript.lock().unwrap().len();
+        assert!(client
+            .thread_search(&criteria, ThreadAlgorithm::OrderedSubject, "UTF-8")
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let flagged = Flags {
+            flagged: true,
+            ..Default::default()
+        };
+        client
+            .store_saved_flags(&flagged, &Flags::default())
+            .unwrap();
+        let copied = client.copy_saved("Archive").unwrap();
+        assert!(!copied.used_move);
+        let moved = client.move_saved("Archive").unwrap();
+        assert!(moved.used_move && moved.source_removed);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(
+            sent.contains("UID SEARCH RETURN (MIN MAX COUNT SAVE) UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SORT (REVERSE DATE) UTF-8 UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SORT RETURN (ALL) (REVERSE DATE) UTF-8 UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID THREAD REFERENCES UTF-8 UNSEEN"),
+            "{sent}"
+        );
+        assert!(sent.contains("UID STORE $ +FLAGS (\\Flagged)"), "{sent}");
+        assert!(sent.contains("UID COPY $ \"Archive\""), "{sent}");
+        assert!(sent.contains("UID MOVE $ \"Archive\""), "{sent}");
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multisearch_over_mock_server() {
+        use crate::imap_esearch::EsearchReturn;
+        use crate::imap_multisearch::{MultiSearchRequest, MultiSearchSource};
+        let caps = "IMAP4rev1 ESEARCH MULTISEARCH SEARCHRES";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 3 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("ESEARCH IN (PERSONAL)") {
+                    // No matches anywhere: tagged OK only.
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("ESEARCH IN") {
+                    send(
+                        w,
+                        &format!(
+                            "* ESEARCH (TAG \"{tag}\" MAILBOX \"INBOX\" UIDVALIDITY 777) UID ALL 4,9\r\n"
+                        ),
+                    );
+                    send(
+                        w,
+                        &format!(
+                            "* ESEARCH (TAG \"{tag}\" MAILBOX \"Archive\" UIDVALIDITY 42) UID ALL 12\r\n"
+                        ),
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_multisearch());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        let criteria = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        // No selected folder yet: named sources still work,
+        // and the selected mailbox is not disturbed.
+        let request = MultiSearchRequest::mailboxes(["INBOX", "Archive"]).unwrap();
+        let results = client.multisearch(&request, &criteria, None).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].mailbox, "INBOX");
+        assert_eq!(results[0].uidvalidity, 777);
+        assert_eq!(results[0].result.expand_all(10).unwrap(), vec![4, 9]);
+        assert_eq!(results[1].match_count(), Some(1));
+        // Empty overall result is an empty vec, not an error.
+        let empty = client
+            .multisearch(
+                &MultiSearchRequest::personal(),
+                &criteria,
+                Some(EsearchReturn::count_only()),
+            )
+            .unwrap();
+        assert!(empty.is_empty());
+        // SAVE with a non-selected source: refused locally.
+        let before = transcript.lock().unwrap().len();
+        let save = EsearchReturn {
+            save: true,
+            ..Default::default()
+        };
+        assert!(client.multisearch(&request, &criteria, Some(save)).is_err());
+        // selected source without a selected folder: refused.
+        let selected = MultiSearchRequest::new(vec![MultiSearchSource::Selected]).unwrap();
+        assert!(client.multisearch(&selected, &criteria, None).is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        // After SELECT, sole-selected SAVE is legal.
+        client.select("INBOX").unwrap();
+        let results = client
+            .multisearch(&selected, &criteria, Some(save))
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(
+            sent.contains("ESEARCH IN (mailboxes \"INBOX\" \"Archive\") UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("ESEARCH IN (personal) RETURN (COUNT) UNSEEN"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("ESEARCH IN (selected) RETURN (SAVE) UNSEEN"),
+            "{sent}"
+        );
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multisearch_unadvertised_refused_locally() {
+        use crate::imap_multisearch::MultiSearchRequest;
+        let caps = "IMAP4rev1 ESEARCH";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_multisearch());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        let before = transcript.lock().unwrap().len();
+        let criteria = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        assert!(client
+            .multisearch(&MultiSearchRequest::personal(), &criteria, None)
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn partial_and_fuzzy_over_mock_server() {
+        use crate::imap_esearch::{EsearchReturn, PartialRange, SortCriterion, SortKey};
+        let caps = "IMAP4rev1 ESEARCH ESORT SORT PARTIAL SEARCH=FUZZY";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 5 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID SORT RETURN") {
+                    send(w, "* ESEARCH UID PARTIAL (1:2 9,4) RELEVANCY (99 42)\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH RETURN") {
+                    send(
+                        w,
+                        "* ESEARCH UID COUNT 5 PARTIAL (-1:-2 4,9) RELEVANCY (42 99)\r\n",
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH") {
+                    send(w, "* SEARCH 9 4\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID FETCH") {
+                    send(w, "* 4 FETCH (UID 4 FLAGS (\\Seen))\r\n");
+                    send(w, "* 5 FETCH (UID 9 FLAGS ())\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_partial() && client.supports_fuzzy());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let fuzzy = ImapSearch {
+            subject_contains: Some("helo".into()),
+            fuzzy: true,
+            ..Default::default()
+        };
+        // Paged fuzzy ESEARCH: newest page plus scores.
+        let page = client
+            .esearch(
+                &fuzzy,
+                EsearchReturn {
+                    count: true,
+                    partial: Some(PartialRange::last_page(2).unwrap()),
+                    relevancy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page.count, Some(5));
+        assert_eq!(
+            page.partial.as_ref().unwrap().expand(2).unwrap(),
+            vec![4, 9]
+        );
+        assert_eq!(page.relevancy, Some(vec![42, 99]));
+        assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+        // Top-2 by relevancy via ESORT PARTIAL (RFC 6203 ex. C3).
+        let top = client
+            .esort_search(
+                &fuzzy,
+                &[SortCriterion::new(SortKey::Relevancy)],
+                "UTF-8",
+                EsearchReturn {
+                    partial: Some(PartialRange::first_page(2).unwrap()),
+                    relevancy: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            top.partial.as_ref().unwrap().expand(2).unwrap(),
+            vec![9, 4],
+            "relevancy order kept"
+        );
+        assert_eq!(client.search(&fuzzy).unwrap(), vec![9, 4]);
+        // Paged FETCH of an unknown-size set.
+        let headers = client
+            .fetch_headers_partial("1:*", PartialRange::last_page(2).unwrap(), None)
+            .unwrap();
+        assert_eq!(
+            headers.iter().map(|m| m.uid).collect::<Vec<_>>(),
+            vec![Some(4), Some(9)]
+        );
+        // Local refusals send nothing: RELEVANCY return/sort
+        // without FUZZY, bare FUZZY, CHANGEDSINCE without
+        // CONDSTORE active.
+        let plain = ImapSearch {
+            unseen_only: true,
+            ..Default::default()
+        };
+        let before = transcript.lock().unwrap().len();
+        assert!(client
+            .esearch(
+                &plain,
+                EsearchReturn {
+                    relevancy: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(client
+            .sort_search(&plain, &[SortCriterion::new(SortKey::Relevancy)], "UTF-8")
+            .is_err());
+        assert!(client
+            .search(&ImapSearch {
+                fuzzy: true,
+                ..Default::default()
+            })
+            .is_err());
+        assert!(client
+            .fetch_headers_partial("1:*", PartialRange::last_page(2).unwrap(), Some(10))
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(
+            sent.contains(
+                "UID SEARCH RETURN (COUNT PARTIAL -1:-2 RELEVANCY) FUZZY (SUBJECT \"helo\")"
+            ),
+            "{sent}"
+        );
+        assert!(
+            sent.contains(
+                "UID SORT RETURN (PARTIAL 1:2 RELEVANCY) (RELEVANCY) UTF-8 FUZZY (SUBJECT \"helo\")"
+            ),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SEARCH FUZZY (SUBJECT \"helo\")"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID FETCH 1:* (UID FLAGS INTERNALDATE")
+                && sent.contains(") (PARTIAL -1:-2)"),
+            "{sent}"
+        );
+        let _ = client.logout();
+        server.join().unwrap();
+
+        // Unadvertised: PARTIAL/FUZZY refused locally, no wire.
+        let caps = "IMAP4rev1 ESEARCH SORT";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_partial() && !client.supports_fuzzy());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let before = transcript.lock().unwrap().len();
+        assert!(client.search(&fuzzy).is_err());
+        assert!(client
+            .esearch(
+                &plain,
+                EsearchReturn::partial_only(PartialRange::first_page(10).unwrap())
+            )
+            .is_err());
+        assert!(client
+            .fetch_headers_partial("1:*", PartialRange::first_page(10).unwrap(), None)
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn gmail_within_id_over_mock_server() {
+        let caps = "IMAP4rev1 ID WITHIN X-GM-EXT-1";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 2 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" ID (") || upper.contains(" ID NIL") {
+                    send(
+                        w,
+                        "* ID (\"name\" \"GImap\" \"vendor\" \"Google, Inc.\" \"remote-host\" NIL)\r\n",
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID FETCH") && upper.contains("X-GM-MSGID") {
+                    send(
+                        w,
+                        "* 1 FETCH (UID 41 X-GM-MSGID 1278455344230334865 \
+                         X-GM-THRID 1266894439832287888 \
+                         X-GM-LABELS (\\Inbox Important \"Muy Importante\"))\r\n",
+                    );
+                    send(
+                        w,
+                        "* 2 FETCH (UID 42 X-GM-MSGID 1278455344230334866 \
+                         X-GM-THRID 1266894439832287888 X-GM-LABELS ())\r\n",
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID STORE") && upper.contains("X-GM-LABELS") {
+                    if !upper.contains(".SILENT") {
+                        send(w, "* 1 FETCH (UID 41 X-GM-LABELS (\\Inbox Work))\r\n");
+                    }
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH") {
+                    send(w, "* SEARCH 41 42\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_gmail_ext() && client.supports_within());
+        assert!(client.supports_imap_id());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        let server_id = client
+            .identify(&crate::imap_gmail::crabby_id_fields())
+            .unwrap();
+        assert_eq!(
+            server_id[0],
+            ("name".to_string(), Some("GImap".to_string()))
+        );
+        assert_eq!(server_id[2], ("remote-host".to_string(), None));
+        client.select("INBOX").unwrap();
+        let meta = client.fetch_gmail_meta("41:42").unwrap();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0].msgid, Some(1278455344230334865));
+        assert_eq!(meta[0].thrid, meta[1].thrid);
+        assert_eq!(
+            meta[0]
+                .labels
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|l| l.name())
+                .collect::<Vec<_>>(),
+            vec!["\\Inbox", "Important", "Muy Importante"]
+        );
+        assert_eq!(meta[1].labels, Some(vec![]));
+        let stored = client
+            .store_gmail_labels("41", FlagStoreMode::Add, &["Work".to_string()], false)
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        let silent = client
+            .store_gmail_labels("41", FlagStoreMode::Remove, &["Work".to_string()], true)
+            .unwrap();
+        assert!(silent.is_empty());
+        // Empty add is refused locally, nothing sent.
+        let before = transcript.lock().unwrap().len();
+        assert!(client
+            .store_gmail_labels("41", FlagStoreMode::Add, &[], false)
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let raw = ImapSearch {
+            gmail_raw: Some("has:attachment in:unread".to_string()),
+            younger_secs: Some(86_400),
+            ..Default::default()
+        };
+        assert_eq!(client.search(&raw).unwrap(), vec![41, 42]);
+        let by_thread = ImapSearch {
+            gmail_thrid: Some(1266894439832287888),
+            gmail_label: Some("Muy Importante".to_string()),
+            older_secs: Some(3600),
+            ..Default::default()
+        };
+        assert_eq!(client.search(&by_thread).unwrap(), vec![41, 42]);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("ID (\"name\" \"CrabbyFiles Mail\""), "{sent}");
+        assert!(
+            sent.contains("UID FETCH 41:42 (UID X-GM-MSGID X-GM-THRID X-GM-LABELS)"),
+            "{sent}"
+        );
+        assert!(sent.contains("UID STORE 41 +X-GM-LABELS (Work)"), "{sent}");
+        assert!(
+            sent.contains("UID STORE 41 -X-GM-LABELS.SILENT (Work)"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SEARCH YOUNGER 86400 X-GM-RAW \"has:attachment in:unread\""),
+            "{sent}"
+        );
+        assert!(
+            sent.contains(
+                "UID SEARCH OLDER 3600 X-GM-THRID 1266894439832287888 \
+                 X-GM-LABELS \"Muy Importante\""
+            ),
+            "{sent}"
+        );
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn gmail_within_id_refused_without_capability() {
+        // No X-GM-EXT-1 / WITHIN / ID advertised: every entry
+        // point refuses locally and sends nothing.
+        let caps = "IMAP4rev1 IDLE";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_gmail_ext() && !client.supports_within());
+        assert!(!client.supports_imap_id());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let before = transcript.lock().unwrap().len();
+        assert!(client.fetch_gmail_meta("41").is_err());
+        assert!(client
+            .store_gmail_labels("41", FlagStoreMode::Add, &["Work".to_string()], false)
+            .is_err());
+        assert!(client.identify(&[]).is_err());
+        assert!(client
+            .search(&ImapSearch {
+                gmail_raw: Some("in:unread".to_string()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(client
+            .search(&ImapSearch {
+                older_secs: Some(3600),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn imap4rev2_enable_replace_and_limits_mock() {
+        // Rev2 server that omits folded-in tokens by name:
+        // implied caps must still gate open, ENABLE IMAP4rev2
+        // runs post-login, STATUS asks DELETED not RECENT, and
+        // UID REPLACE captures the untagged APPENDUID form.
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2] ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    send(w, "* ENABLED IMAP4rev2\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" STATUS") {
+                    send(w, "* STATUS \"Drafts\" (MESSAGES 1 UNSEEN 0 DELETED 0 UIDNEXT 43 UIDVALIDITY 55)\r\n");
+                    send(w, &format!("{tag} OK status done\r\n"));
+                } else if upper.contains("UID REPLACE") {
+                    // LITERAL- is rev2-implied: small literal is
+                    // non-synchronizing ({n+}), body follows at once.
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|x| x.trim_end_matches(['}', '+']).parse().ok())
+                        .unwrap_or(0);
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    assert!(String::from_utf8_lossy(&buf).contains("Edited draft"));
+                    send(w, "* OK [APPENDUID 55 42] Replacement Message ready\r\n");
+                    send(w, "* 2 EXISTS\r\n* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK Replace completed\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        // Folded-in extensions count before ENABLE too.
+        assert!(client.supports_uidplus());
+        assert!(client.supports_move());
+        assert!(client.supports_unselect());
+        assert!(client.supports_replace());
+        assert_eq!(client.message_limits().save_limit, Some(2));
+        client
+            .login("demo@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(client.imap4rev2_enabled(), "ENABLE IMAP4rev2 post-login");
+        assert!(client.utf8_accept_enabled());
+        assert!(client
+            .session_profile()
+            .summary()
+            .starts_with("IMAP4rev2 session"));
+        client.select("Drafts").unwrap();
+        let status = client.status("Drafts").unwrap();
+        assert_eq!(status.deleted, Some(0));
+        assert_eq!(status.recent, None);
+        let flags = Flags {
+            draft: true,
+            ..Flags::default()
+        };
+        let result = client
+            .replace_message(
+                41,
+                true,
+                "Drafts",
+                &flags,
+                None,
+                b"Subject: Edited draft\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        assert_eq!(result.uid, Some(42));
+        assert_eq!(result.uid_validity, Some(55));
+        assert_eq!(result.expunged_seq, Some(1));
+        // SAVELIMIT=2 refuses a 3-message MULTIAPPEND locally:
+        // nothing is sent for it (checked via transcript below).
+        let msgs: Vec<(Flags, Option<i64>, Vec<u8>)> = (0..3)
+            .map(|_| (Flags::default(), None, b"Subject: x\r\n\r\ny\r\n".to_vec()))
+            .collect();
+        let err = client.append_multi("Drafts", &msgs).unwrap_err();
+        assert!(format!("{err}").contains("SAVELIMIT"), "{err}");
+        let _ = client.logout();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("ENABLE IMAP4REV2"), "{sent}");
+        assert!(
+            sent.contains("STATUS \"Drafts\" (MESSAGES UNSEEN DELETED"),
+            "{sent}"
+        );
+        assert!(!sent.contains("RECENT"), "{sent}");
+        assert!(sent.contains("UID REPLACE 41 \"Drafts\""), "{sent}");
+        assert!(!sent.contains("APPEND"), "{sent}");
+    }
+
+    #[test]
+    fn replace_refused_without_advertisement_or_selection() {
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 UIDPLUS] ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 UIDPLUS\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        // No selection yet: refused before anything is sent.
+        assert!(client
+            .replace_message(
+                41,
+                true,
+                "Drafts",
+                &Flags::default(),
+                None,
+                b"Subject: x\r\n\r\ny\r\n"
+            )
+            .is_err());
+        client.select("Drafts").unwrap();
+        // Selected but REPLACE not advertised: refused locally.
+        let err = client
+            .replace_message(
+                41,
+                true,
+                "Drafts",
+                &Flags::default(),
+                None,
+                b"Subject: x\r\n\r\ny\r\n",
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+        let _ = client.logout();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("REPLACE"), "{sent}");
+    }
+}
+
+#[cfg(test)]
+mod chief0025_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_untagged_event_exact_grammar() {
+        assert_eq!(parse_untagged_event("* BYEXYZ going away"), None);
+        assert_eq!(parse_untagged_event("* VANISHED(EARLIER) 41"), None);
+        assert_eq!(parse_untagged_event("* 0 EXPUNGE"), None);
+        assert_eq!(parse_untagged_event("* 1 EXISTS trailing"), None);
+        assert_eq!(parse_untagged_event("* 01 EXISTS"), None);
+        assert_eq!(parse_untagged_event("* +1 EXISTS"), None);
+        assert_eq!(
+            parse_untagged_event("* 0 EXISTS"),
+            Some(MailboxEvent::Exists { count: 0 })
+        );
+        // UID values are exact nz-numbers: no trim-repair of
+        // glued junk, no leading zero, no duplicate last-wins.
+        for bad in [
+            "* 2 FETCH (UID 42abc FLAGS (\\Seen))",
+            "* 2 FETCH (UID abc42 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 042 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 0 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 42 UID 43 FLAGS (\\Seen))",
+        ] {
+            assert_eq!(parse_untagged_event(bad), None, "{bad}");
+        }
+        // Malformed MODSEQ vouches for no modseq; the exact
+        // UID/FLAGS update still applies.
+        for bare in [
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (0))",
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (07))",
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ 7)",
+        ] {
+            match parse_untagged_event(bare) {
+                Some(MailboxEvent::FlagsChanged { uid, modseq, .. }) => {
+                    assert_eq!(uid, Some(42), "{bare}");
+                    assert_eq!(modseq, None, "{bare}");
+                }
+                other => panic!("expected FlagsChanged for {bare}, got {other:?}"),
+            }
+        }
+        match parse_untagged_event("* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (7))") {
+            Some(MailboxEvent::FlagsChanged {
+                uid, modseq, flags, ..
+            }) => {
+                assert_eq!(uid, Some(42));
+                assert_eq!(modseq, Some(7));
+                assert!(flags.read);
+            }
+            other => panic!("expected FlagsChanged, got {other:?}"),
+        }
+        // NBSP is not an IMAP flag separator.
+        assert!(!parse_imap_flags("\\Seen\u{a0}\\Flagged").read);
+    }
+
+    #[test]
+    fn chief0025_uid_set_exact_and_max() {
+        assert_eq!(parse_uid_set("0"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("01"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("+1"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set(" 1"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("1, 2"), vec![1]);
+        assert_eq!(parse_uid_set("0:2"), Vec::<u64>::new());
+        assert_eq!(
+            parse_uid_set("18446744073709551615:18446744073709551615"),
+            vec![u64::MAX]
+        );
+        assert_eq!(parse_uid_set("41:43,45"), vec![41, 42, 43, 45]);
+        assert!(parse_uid_set("1:999999999").len() <= 100_000);
+    }
+
+    #[test]
+    fn chief0025_response_codes_exact() {
+        // Lookalike code names, zero/oversized nz-numbers, extra
+        // fields and a missing closing bracket vouch for nothing.
+        for bad in [
+            "tag OK [APPENDUIDX 10 42] done",
+            "tag OK [APPENDUID 0 42] done",
+            "tag OK [APPENDUID 10 0] done",
+            "tag OK [APPENDUID 10 42 43] done",
+            "tag OK [APPENDUID 10 42 done",
+            "tag OK [APPENDUID 4294967296 42] done",
+        ] {
+            assert_eq!(parse_appenduid(bad), AppendResult::default(), "{bad}");
+        }
+        assert_eq!(
+            parse_appenduid("tag OK [APPENDUID 10 42] done"),
+            AppendResult {
+                uid_validity: Some(10),
+                uid: Some(42)
+            }
+        );
+        for bad in [
+            "tag OK [COPYUIDX 10 1 2] done",
+            "tag OK [COPYUID 0 1 2] done",
+            "tag OK [COPYUID 10 1 2 3] done",
+            "tag OK [COPYUID 10 1 2 done",
+        ] {
+            assert_eq!(parse_copyuid(bad), MoveResult::default(), "{bad}");
+        }
+        assert_eq!(
+            parse_copyuid("tag OK [COPYUID 10 1 2] done").dest_uids,
+            vec![2]
+        );
+        // Bracket numbers need a real key boundary and an exact
+        // value terminator; a later stray number is not the value.
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITYX 10] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY abc 10] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 10abc] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 0] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 10] x", "UIDVALIDITY"),
+            Some(10)
+        );
+        assert_eq!(
+            bracket_number("* 2 FETCH (RFC822.SIZE 0)", "RFC822.SIZE"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn chief0025_enhanced_code_exact() {
+        assert_eq!(parse_enhanced_code(250, "+2.0.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "02.0.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "2.00.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "2.0.0\u{a0}queued"), None);
+        assert_eq!(
+            parse_enhanced_code(250, "2.0.0 queued").as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            parse_enhanced_code(550, "5.7.26").as_deref(),
+            Some("5.7.26")
+        );
     }
 }
