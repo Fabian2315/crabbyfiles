@@ -145,7 +145,12 @@ impl FlowField {
 
     /// Statistics over the whole field.
     pub fn stats(&self) -> FlowStats {
-        let n = self.u.len().min(self.v.len());
+        // Forged truncated vectors are not whole-field
+        // statistics (proof17).
+        let n = match checked_pixels(self.width, self.height) {
+            Some(n) if self.u.len() == n && self.v.len() == n => n,
+            _ => 0,
+        };
         if n == 0 {
             return FlowStats {
                 mean_u: 0.0,
@@ -226,8 +231,8 @@ fn luma(canvas: &Canvas) -> Vec<f32> {
         .collect()
 }
 
-/// Central-difference gradients of a luma field (edge
-/// replicated), plus the temporal derivative `b - a`.
+/// Central-difference gradients of a luma field
+/// (one-sided at borders), plus temporal derivative.
 fn gradients(a: &[f32], b: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let n = w * h;
     let (mut ix, mut iy, mut it) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
@@ -241,8 +246,24 @@ fn gradients(a: &[f32], b: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>, V
             // Average the two frames' spatial gradients: the
             // brightness-constancy equation is centred between
             // frames, which halves the bias on larger motion.
-            ix[i] = 0.25 * ((a[xr] - a[xl]) + (b[xr] - b[xl]));
-            iy[i] = 0.25 * ((a[yd] - a[yu]) + (b[yd] - b[yu]));
+            // One-sided at borders: edge replication inside
+            // a central difference halves the derivative.
+            let sx = if w <= 1 {
+                0.0
+            } else if x == 0 || x + 1 >= w {
+                0.5
+            } else {
+                0.25
+            };
+            let sy = if h <= 1 {
+                0.0
+            } else if y == 0 || y + 1 >= h {
+                0.5
+            } else {
+                0.25
+            };
+            ix[i] = sx * ((a[xr] - a[xl]) + (b[xr] - b[xl]));
+            iy[i] = sy * ((a[yd] - a[yu]) + (b[yd] - b[yu]));
             it[i] = b[i] - a[i];
         }
     }
@@ -274,12 +295,12 @@ fn box_sum(sat: &[f64], w: usize, h: usize, x: usize, y: usize, r: usize) -> f64
 /// Dense Lucas–Kanade flow from `a` to `b`.
 ///
 /// `window_radius` is the structure-tensor summation radius
-/// (clamped to [`MAX_FLOW_WINDOW`]); larger windows handle
+/// (at most [`MAX_FLOW_WINDOW`]); larger windows handle
 /// larger motion but blur boundaries. `lambda` regularises
 /// the 2x2 solve (Tikhonov); pass a small positive value
 /// such as `1e-3`. Non-finite `lambda` is refused.
 pub fn lucas_kanade(a: &Canvas, b: &Canvas, window_radius: u32, lambda: f32) -> Option<FlowField> {
-    if !lambda.is_finite() || lambda < 0.0 {
+    if !lambda.is_finite() || lambda < 0.0 || window_radius > MAX_FLOW_WINDOW {
         return None;
     }
     let (w, h, n) = pair(a, b)?;
@@ -295,7 +316,7 @@ pub fn lucas_kanade(a: &Canvas, b: &Canvas, window_radius: u32, lambda: f32) -> 
     .into_iter()
     .collect();
     let sats: Vec<Vec<f64>> = products.iter().map(|p| integral(p, w, h)).collect();
-    let r = window_radius.min(MAX_FLOW_WINDOW) as usize;
+    let r = window_radius as usize;
     let lam = lambda as f64;
     let (mut u, mut v) = (vec![0.0f32; n], vec![0.0f32; n]);
     for y in 0..h {
@@ -327,14 +348,14 @@ pub fn lucas_kanade(a: &Canvas, b: &Canvas, window_radius: u32, lambda: f32) -> 
 ///
 /// `alpha` weights smoothness against the brightness
 /// constraint (typical `0.01..=1.0` for luma in `0..=1`);
-/// `iterations` is clamped to [`MAX_FLOW_ITERATIONS`] and
+/// `iterations` is at most [`MAX_FLOW_ITERATIONS`] and
 /// the total work is capped. Non-finite `alpha` is refused.
 pub fn horn_schunck(a: &Canvas, b: &Canvas, alpha: f32, iterations: u32) -> Option<FlowField> {
-    if !alpha.is_finite() || alpha <= 0.0 {
+    if !alpha.is_finite() || alpha <= 0.0 || iterations == 0 || iterations > MAX_FLOW_ITERATIONS {
         return None;
     }
     let (w, h, n) = pair(a, b)?;
-    let iters = iterations.clamp(1, MAX_FLOW_ITERATIONS) as usize;
+    let iters = iterations as usize;
     if n.checked_mul(iters).map_or(true, |work| work > 268_435_456) {
         return None;
     }
@@ -342,7 +363,9 @@ pub fn horn_schunck(a: &Canvas, b: &Canvas, alpha: f32, iterations: u32) -> Opti
     let (ix, iy, it) = gradients(&la, &lb, w, h);
     let (mut u, mut v) = (vec![0.0f32; n], vec![0.0f32; n]);
     let (mut ub, mut vb) = (vec![0.0f32; n], vec![0.0f32; n]);
-    let alpha2 = alpha * alpha;
+    // f64: alpha*alpha over/underflows f32 for extreme
+    // finite alpha, laundering NaN updates to zero flow.
+    let alpha2 = alpha as f64 * alpha as f64;
     for _ in 0..iters {
         // Four-neighbour average of the current estimate.
         for y in 0..h {
@@ -357,10 +380,11 @@ pub fn horn_schunck(a: &Canvas, b: &Canvas, alpha: f32, iterations: u32) -> Opti
             }
         }
         for i in 0..n {
-            let denom = alpha2 + ix[i] * ix[i] + iy[i] * iy[i];
-            let p = (ix[i] * ub[i] + iy[i] * vb[i] + it[i]) / denom;
-            u[i] = sanitize(ub[i] - ix[i] * p);
-            v[i] = sanitize(vb[i] - iy[i] * p);
+            let denom = alpha2 + (ix[i] as f64).powi(2) + (iy[i] as f64).powi(2);
+            let p =
+                (ix[i] as f64 * ub[i] as f64 + iy[i] as f64 * vb[i] as f64 + it[i] as f64) / denom;
+            u[i] = sanitize((ub[i] as f64 - ix[i] as f64 * p) as f32);
+            v[i] = sanitize((vb[i] as f64 - iy[i] as f64 * p) as f32);
         }
     }
     Some(FlowField {
@@ -372,7 +396,7 @@ pub fn horn_schunck(a: &Canvas, b: &Canvas, alpha: f32, iterations: u32) -> Opti
 }
 
 /// Exhaustive block matching from `a` to `b`: the frame is
-/// tiled into `block`-sided squares (clamped) and each is
+/// tiled into `block`-sided squares and each is
 /// matched within `search_radius` pixels in `b` by mean
 /// absolute luma difference. Ties prefer the smallest
 /// displacement, so static regions report `(0, 0)`.
@@ -382,9 +406,12 @@ pub fn block_matching(
     block: u32,
     search_radius: u32,
 ) -> Option<Vec<MotionVector>> {
+    if block == 0 || block > MAX_BLOCK_SIDE || search_radius > MAX_SEARCH_RADIUS {
+        return None;
+    }
     let (w, h, _) = pair(a, b)?;
-    let block = block.clamp(1, MAX_BLOCK_SIDE) as usize;
-    let radius = search_radius.min(MAX_SEARCH_RADIUS) as i32;
+    let block = block as usize;
+    let radius = search_radius as i32;
     let blocks_x = w.div_ceil(block);
     let blocks_y = h.div_ceil(block);
     let candidates = (2 * radius as usize + 1).checked_pow(2)?;
@@ -405,20 +432,26 @@ pub fn block_matching(
             let mut best = (f32::INFINITY, i32::MAX, 0i32, 0i32);
             for dy in -radius..=radius {
                 for dx in -radius..=radius {
+                    // Candidates whose block rect leaves the
+                    // frame are skipped, not scored with a
+                    // fabricated out-of-frame penalty that a
+                    // half-missing block can still win with
+                    // (proof17). (0, 0) is always in frame.
+                    if (x0 as i32 + dx) < 0
+                        || (y0 as i32 + dy) < 0
+                        || (x0 + bw) as i32 + dx > w as i32
+                        || (y0 + bh) as i32 + dy > h as i32
+                    {
+                        continue;
+                    }
                     let mut sad = 0.0f32;
                     for yy in 0..bh {
                         for xx in 0..bw {
                             let sx = (x0 + xx) as i32 + dx;
                             let sy = (y0 + yy) as i32 + dy;
-                            let other = if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
-                                // Out-of-frame samples cost the
-                                // maximum, discouraging matches
-                                // that leave the frame.
-                                1.0
-                            } else {
-                                (la[(y0 + yy) * w + x0 + xx] - lb[sy as usize * w + sx as usize])
-                                    .abs()
-                            };
+                            let other = (la[(y0 + yy) * w + x0 + xx]
+                                - lb[sy as usize * w + sx as usize])
+                                .abs();
                             sad += other;
                         }
                     }
@@ -442,8 +475,7 @@ pub fn block_matching(
     Some(out)
 }
 
-/// Box-blur a flow field (`radius` clamped, `passes`
-/// clamped) — the cheap way to tame Lucas–Kanade noise
+/// Box-blur a flow field — the cheap way to tame Lucas–Kanade noise
 /// before warping with it.
 pub fn smooth_flow(flow: &FlowField, radius: u32, passes: u32) -> Option<FlowField> {
     let (w, h) = (flow.width as usize, flow.height as usize);
@@ -451,7 +483,10 @@ pub fn smooth_flow(flow: &FlowField, radius: u32, passes: u32) -> Option<FlowFie
     if flow.u.len() != n || flow.v.len() != n {
         return None;
     }
-    let r = radius.min(MAX_FLOW_WINDOW) as usize;
+    if radius > MAX_FLOW_WINDOW || passes == 0 || passes > 16 {
+        return None;
+    }
+    let r = radius as usize;
     let mut cur = FlowField {
         width: flow.width,
         height: flow.height,
@@ -461,7 +496,7 @@ pub fn smooth_flow(flow: &FlowField, radius: u32, passes: u32) -> Option<FlowFie
     if r == 0 {
         return Some(cur);
     }
-    for _ in 0..passes.clamp(1, 16) {
+    for _ in 0..passes {
         let sat_u = integral(&cur.u, w, h);
         let sat_v = integral(&cur.v, w, h);
         let (mut u, mut v) = (vec![0.0f32; n], vec![0.0f32; n]);
@@ -480,8 +515,20 @@ pub fn smooth_flow(flow: &FlowField, radius: u32, passes: u32) -> Option<FlowFie
     Some(cur)
 }
 
-fn sample_canvas(canvas: &Canvas, x: f32, y: f32) -> [f32; 4] {
+/// Bilinear sample; `None` outside the pixel-centre hull
+/// extended by half a pixel. Edge-clamping invented
+/// opaque content arbitrarily far out of frame (proof17).
+fn sample_canvas(canvas: &Canvas, x: f32, y: f32) -> Option<[f32; 4]> {
     let (w, h) = (canvas.width, canvas.height);
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < -0.5
+        || y < -0.5
+        || x > (w - 1) as f32 + 0.5
+        || y > (h - 1) as f32 + 0.5
+    {
+        return None;
+    }
     let x = x.clamp(0.0, (w - 1) as f32);
     let y = y.clamp(0.0, (h - 1) as f32);
     let (x0, y0) = (x.floor() as u32, y.floor() as u32);
@@ -509,7 +556,7 @@ fn sample_canvas(canvas: &Canvas, x: f32, y: f32) -> [f32; 4] {
             + c[k] * (1.0 - fx) * fy
             + d[k] * fx * fy;
     }
-    out
+    Some(out)
 }
 
 /// Pack premultiplied `[a, r, g, b]` (0..=255 scale) back to
@@ -532,9 +579,10 @@ fn pack(ch: [f32; 4]) -> u32 {
 /// Resample `canvas` along `flow`: output pixel `(x, y)`
 /// samples the source at `(x - scale*u, y - scale*v)`, so a
 /// field estimated `a -> b` with `scale = 1` reconstructs
-/// approximately `b` from `a`. Bilinear, edge-clamped.
+/// approximately `b` from `a`. Bilinear; sources out of
+/// frame yield transparent, not smeared edge pixels.
 pub fn warp_by_flow(canvas: &Canvas, flow: &FlowField, scale: f32) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) || !scale.is_finite() {
+    if !is_consistent_canvas(canvas) || !(-8.0..=8.0).contains(&scale) {
         return None;
     }
     if canvas.width != flow.width || canvas.height != flow.height {
@@ -546,13 +594,12 @@ pub fn warp_by_flow(canvas: &Canvas, flow: &FlowField, scale: f32) -> Option<Can
     if flow.u.len() != n || flow.v.len() != n {
         return None;
     }
-    let scale = scale.clamp(-8.0, 8.0);
     let mut out = Canvas::new(canvas.width, canvas.height, 0);
     for y in 0..canvas.height {
         for x in 0..canvas.width {
             let (u, v) = flow.at(x, y);
             let ch = sample_canvas(canvas, x as f32 - scale * u, y as f32 - scale * v);
-            out.pixels[y as usize * canvas.width as usize + x as usize] = pack(ch);
+            out.pixels[y as usize * canvas.width as usize + x as usize] = ch.map_or(0, pack);
         }
     }
     Some(out)
@@ -561,11 +608,11 @@ pub fn warp_by_flow(canvas: &Canvas, flow: &FlowField, scale: f32) -> Option<Can
 /// Synthesise the frame at fraction `t` between `a` and
 /// `b`, given the `a -> b` flow: each output pixel blends
 /// `a` sampled backward along the flow with `b` sampled
-/// forward, weighted by `t`. `t` is clamped to `0..=1`;
+/// forward, weighted by `t` in `0..=1`;
 /// `t = 0` returns `a`, `t = 1` returns `b` (both up to
 /// resampling at the identity).
 pub fn interpolate_frames(a: &Canvas, b: &Canvas, flow_ab: &FlowField, t: f32) -> Option<Canvas> {
-    if !t.is_finite() {
+    if !(0.0..=1.0).contains(&t) {
         return None;
     }
     let (_, _, n) = pair(a, b)?;
@@ -575,18 +622,26 @@ pub fn interpolate_frames(a: &Canvas, b: &Canvas, flow_ab: &FlowField, t: f32) -
     if flow_ab.u.len() != n || flow_ab.v.len() != n {
         return None;
     }
-    let t = t.clamp(0.0, 1.0);
     let mut out = Canvas::new(a.width, a.height, 0);
     for y in 0..a.height {
         for x in 0..a.width {
             let (u, v) = flow_ab.at(x, y);
             let ca = sample_canvas(a, x as f32 - t * u, y as f32 - t * v);
             let cb = sample_canvas(b, x as f32 + (1.0 - t) * u, y as f32 + (1.0 - t) * v);
-            let mut ch = [0.0f32; 4];
-            for k in 0..4 {
-                ch[k] = ca[k] * (1.0 - t) + cb[k] * t;
-            }
-            out.pixels[y as usize * a.width as usize + x as usize] = pack(ch);
+            // Renormalise over in-frame sources; both out
+            // of frame is transparent, not edge smear.
+            let wa = if ca.is_some() { 1.0 - t } else { 0.0 };
+            let wb = if cb.is_some() { t } else { 0.0 };
+            out.pixels[y as usize * a.width as usize + x as usize] = if wa + wb > 0.0 {
+                let mut ch = [0.0f32; 4];
+                for k in 0..4 {
+                    ch[k] =
+                        (ca.map_or(0.0, |c| c[k]) * wa + cb.map_or(0.0, |c| c[k]) * wb) / (wa + wb);
+                }
+                pack(ch)
+            } else {
+                0
+            };
         }
     }
     Some(out)
@@ -655,9 +710,17 @@ pub fn forward_backward_error(forward: &FlowField, backward: &FlowField) -> Opti
     for y in 0..forward.height {
         for x in 0..forward.width {
             let (u, v) = forward.at(x, y);
-            let (bu, bv) = backward.sample(x as f32 + u, y as f32 + v);
+            let (dx, dy) = (x as f32 + u, y as f32 + v);
+            let (bu, bv) = backward.sample(dx, dy);
+            // Out-of-frame destinations add their overshoot:
+            // clamping the backward sample to the edge let
+            // an exiting vector report zero error / no
+            // occlusion. The error is not capped either —
+            // a cap made thresholds above it never occlude.
+            let ox = (-dx).max(dx - (forward.width - 1) as f32).max(0.0);
+            let oy = (-dy).max(dy - (forward.height - 1) as f32).max(0.0);
             out[y as usize * forward.width as usize + x as usize] =
-                (u + bu).hypot(v + bv).min(MAX_FLOW_MAGNITUDE);
+                (u + bu).hypot(v + bv) + ox.hypot(oy);
         }
     }
     Some(out)
@@ -686,14 +749,26 @@ fn derivative(field: &[f32], w: usize, h: usize, along_x: bool) -> Vec<f32> {
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
+            // One-sided at borders (edge replication in a
+            // central difference halves boundary values).
             out[i] = if along_x {
-                let l = if x == 0 { i } else { i - 1 };
-                let r = if x + 1 >= w { i } else { i + 1 };
-                0.5 * (sanitize(field[r]) - sanitize(field[l]))
+                if w <= 1 {
+                    0.0
+                } else if x == 0 {
+                    sanitize(field[i + 1]) - sanitize(field[i])
+                } else if x + 1 >= w {
+                    sanitize(field[i]) - sanitize(field[i - 1])
+                } else {
+                    0.5 * (sanitize(field[i + 1]) - sanitize(field[i - 1]))
+                }
+            } else if h <= 1 {
+                0.0
+            } else if y == 0 {
+                sanitize(field[i + w]) - sanitize(field[i])
+            } else if y + 1 >= h {
+                sanitize(field[i]) - sanitize(field[i - w])
             } else {
-                let up = if y == 0 { i } else { i - w };
-                let dn = if y + 1 >= h { i } else { i + w };
-                0.5 * (sanitize(field[dn]) - sanitize(field[up]))
+                0.5 * (sanitize(field[i + w]) - sanitize(field[i - w]))
             };
         }
     }

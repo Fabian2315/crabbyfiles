@@ -29,6 +29,9 @@ pub const MAX_BOOLEAN_PIXELS: u64 = 16_777_216;
 /// Edge tests one boolean mask may run
 /// (pixels x flattened points of both paths).
 pub const MAX_BOOLEAN_WORK: u64 = 16_777_216;
+/// Stamp pixel visits one [`stroke_path`] may run
+/// (segments x stamps per segment x stamp bbox area).
+pub const MAX_STROKE_WORK: u64 = 268_435_456;
 
 fn finite_pt(p: (f32, f32)) -> bool {
     p.0.is_finite() && p.1.is_finite() && p.0.abs() <= MAX_PATH_COORD && p.1.abs() <= MAX_PATH_COORD
@@ -750,29 +753,65 @@ pub fn fill_path(canvas: &mut Canvas, path: &VectorPath, color: u32, rule: FillR
 }
 
 /// Stroke a path's flattened polyline with round joins
-/// (canvas line segments). Returns segments drawn.
+/// (canvas line segments). Returns segments drawn (those
+/// intersecting the canvas). Non-finite/out-of-range
+/// width, alpha-0 colour, and work past
+/// [`MAX_STROKE_WORK`] refuse whole: 0, canvas unmutated
+/// (proof17; width was silently sanitised, off-canvas
+/// segments counted as drawn, and the segment x stamp x
+/// bbox product was uncharged).
 pub fn stroke_path(canvas: &mut Canvas, path: &VectorPath, width: f32, color: u32) -> usize {
     if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
+        return 0;
+    }
+    if !width.is_finite() || width <= 0.0 || width > 512.0 || color >> 24 == 0 {
         return 0;
     }
     let pts = path.flatten(24);
     if pts.len() < 2 {
         return 0;
     }
-    let width = if width.is_nan() {
-        1.0
-    } else {
-        width.clamp(0.5, 512.0)
-    };
-    let mut drawn = 0;
-    for pair in pts.windows(2) {
-        canvas.line_shape(pair[0].0, pair[0].1, pair[1].0, pair[1].1, width, color);
-        drawn += 1;
-    }
+    let mut segments: Vec<((f32, f32), (f32, f32))> =
+        pts.windows(2).map(|pair| (pair[0], pair[1])).collect();
     if path.closed {
-        let last = pts[pts.len() - 1];
-        canvas.line_shape(last.0, last.1, pts[0].0, pts[0].1, width, color);
+        segments.push((pts[pts.len() - 1], pts[0]));
+    }
+    let radius = (width / 2.0).max(0.5) as f64;
+    let (cw, ch) = (canvas.width as f64, canvas.height as f64);
+    // Charge stamps x clipped stamp-bbox area per segment
+    // before mutating (Canvas::stroke steps at
+    // max(0.35*radius, 0.6) along the clipped segment).
+    let stamp_w = (2.0 * radius + 3.0).ceil().min(cw);
+    let stamp_h = (2.0 * radius + 3.0).ceil().min(ch);
+    let stamp_area = stamp_w * stamp_h;
+    let step = (radius * 0.35).max(0.6);
+    let max_clipped =
+        ((cw + 2.0 * radius + 2.0).powi(2) + (ch + 2.0 * radius + 2.0).powi(2)).sqrt();
+    let mut work = 0f64;
+    let mut drawn = 0usize;
+    for &((ax, ay), (bx, by)) in &segments {
+        let (ax, ay, bx, by) = (ax as f64, ay as f64, bx as f64, by as f64);
+        // Segment bbox grown by the radius vs the canvas.
+        if ax.min(bx) - radius > cw
+            || ax.max(bx) + radius < 0.0
+            || ay.min(by) - radius > ch
+            || ay.max(by) + radius < 0.0
+        {
+            continue;
+        }
         drawn += 1;
+        let len = (bx - ax).hypot(by - ay).min(max_clipped);
+        let stamps = (len / step).ceil() + 1.0;
+        work += stamps * stamp_area;
+        if work > MAX_STROKE_WORK as f64 {
+            return 0;
+        }
+    }
+    if drawn == 0 {
+        return 0;
+    }
+    for &((ax, ay), (bx, by)) in &segments {
+        canvas.line_shape(ax, ay, bx, by, width, color);
     }
     drawn
 }
