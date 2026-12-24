@@ -261,6 +261,9 @@ pub fn ranked_search(
     now_unix: i64,
     limit: usize,
 ) -> Result<Vec<RankedHit>, String> {
+    if limit == 0 {
+        return Err("ranked-search limit must be at least 1".into());
+    }
     if query.len() > MAX_RANKED_QUERY_BYTES {
         return Err("ranked-search query too large".into());
     }
@@ -561,16 +564,20 @@ pub fn plan_retention(
         }
         let age = now_unix.saturating_sub(entry.created_unix);
         if entry.is_sensitive() {
-            if let Some(limit) = rules.sensitive_max_age_secs {
+            if let Some(limit) = rules.sensitive_max_age_secs.filter(|l| *l >= 0) {
                 if age > limit {
                     push(&mut plan, &mut planned, entry, "sensitive-expired");
                 }
             }
             continue;
         }
-        if let Some(limit) = rules.max_age_secs {
+        // A negative age limit is an invalid rule, not
+        // "expire everything"; a zero exemption threshold
+        // is likewise invalid, not "exempt everything".
+        if let Some(limit) = rules.max_age_secs.filter(|l| *l >= 0) {
             let exempt = rules
                 .frequent_copy_exemption
+                .filter(|threshold| *threshold > 0)
                 .is_some_and(|threshold| entry.copy_count >= threshold);
             if age > limit && !exempt {
                 push(&mut plan, &mut planned, entry, "age-expired");

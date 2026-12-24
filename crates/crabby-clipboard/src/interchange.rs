@@ -665,6 +665,9 @@ pub fn parse_uri_list(payload: &str) -> Result<UriList, String> {
 /// sensitive-looking items are refused whole, so the
 /// payload always round-trips through `parse_uri_list`.
 pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
+    if items.is_empty() {
+        return Err("refused: no uri-list items".into());
+    }
     if items.len() > MAX_URIS {
         return Err(format!("{} items; the limit is {MAX_URIS}", items.len()));
     }
@@ -718,6 +721,22 @@ pub fn build_uri_list(items: &[&str]) -> Result<String, String> {
             if item.contains(' ') {
                 return Err("refused: URL item contains an unescaped space".into());
             }
+            // Only schemes the parser round-trips, with a
+            // host/address actually present: `https://`
+            // and `foo://…` are not packaged payloads.
+            let valid_url = if let Some(rest) = item.strip_prefix("mailto:") {
+                rest.contains('@')
+            } else {
+                ["https://", "http://", "file://"].iter().any(|scheme| {
+                    item.strip_prefix(scheme).is_some_and(|rest| {
+                        !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+                            || item.starts_with("file:///")
+                    })
+                })
+            };
+            if !valid_url {
+                return Err("refused: URL item has no host or unsupported scheme".into());
+            }
         } else if !item.starts_with('/') {
             return Err("refused: local path item is not absolute".into());
         }
@@ -765,6 +784,9 @@ pub fn parse_gnome_copied_files(payload: &str) -> Result<GnomeCopiedFiles, Strin
     };
     let rest: Vec<&str> = lines.collect();
     let uris = parse_uri_list(&rest.join("\n"))?;
+    if uris.uris.is_empty() {
+        return Err("gnome copied-files payload has no files".into());
+    }
     Ok(GnomeCopiedFiles { action, uris })
 }
 

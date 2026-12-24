@@ -662,15 +662,16 @@ mod tests {
             utc_offset_secs: i64::MAX,
             ..SchedulePolicy::default()
         };
-        let scheduled = schedule_entry(
+        // Proof17: an out-of-range UTC offset is refused
+        // by validated() instead of silently clamped, so
+        // the hostile policy errors rather than scheduling
+        // under a different offset than requested.
+        assert!(schedule_entry(
             &policy,
             &entry(1, "hello note", 1_700_000_000),
             1_700_000_000,
         )
-        .unwrap();
-        if let Some(prunable) = scheduled.prunable_unix {
-            assert!(prunable > 1_700_000_000, "prunable at {prunable}");
-        }
+        .is_err());
         let degenerate = SchedulePolicy {
             quiet: Some((600, 600)),
             ..SchedulePolicy::default()

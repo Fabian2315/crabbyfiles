@@ -372,15 +372,28 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     let mut seen_end = false;
     let mut properties = 0usize;
     let mut seen_singletons: Vec<&str> = Vec::new();
+    let mut contact_overflow_warned = false;
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
+            if seen_end {
+                // A second card in one payload must not
+                // vanish silently; only the first is kept.
+                card.warnings
+                    .push("additional vCard in payload ignored".into());
+            }
             seen_begin = true;
             continue;
         }
         if upper == "END:VCARD" {
+            if seen_end {
+                continue;
+            }
             seen_end = true;
-            break;
+            continue;
+        }
+        if seen_end {
+            continue;
         }
         if !seen_begin {
             continue;
@@ -440,6 +453,10 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
                 }
                 if card.emails.len() < MAX_CARD_CONTACT_POINTS {
                     card.emails.push(email);
+                } else if !contact_overflow_warned {
+                    contact_overflow_warned = true;
+                    card.warnings
+                        .push("contact points past the cap dropped".into());
                 }
             }
             "TEL" => {
@@ -451,11 +468,23 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
                     .to_string();
                 if card.phones.len() < MAX_CARD_CONTACT_POINTS {
                     card.phones.push(phone);
+                } else if !contact_overflow_warned {
+                    contact_overflow_warned = true;
+                    card.warnings
+                        .push("contact points past the cap dropped".into());
                 }
             }
             "URL" => {
+                let url = prop.value.trim().to_string();
+                if !crate::markdown::is_safe_destination(&url) {
+                    card.warnings.push("URL with unsafe shape".into());
+                }
                 if card.urls.len() < MAX_CARD_CONTACT_POINTS {
-                    card.urls.push(prop.value.trim().to_string());
+                    card.urls.push(url);
+                } else if !contact_overflow_warned {
+                    contact_overflow_warned = true;
+                    card.warnings
+                        .push("contact points past the cap dropped".into());
                 }
             }
             "NOTE" => keep_repeat(&mut card.note, prop.text(), "\n"),
@@ -813,6 +842,9 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
                     if !valid_byday_item(&item) {
                         return Err("RRULE BYDAY item malformed".into());
                     }
+                    if by_day.contains(&item) {
+                        return Err("RRULE BYDAY item repeated".into());
+                    }
                     by_day.push(item);
                 }
             }
@@ -916,6 +948,7 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     let mut closed_calendar = false;
     let mut properties = 0usize;
     let mut seen_dtstamp = false;
+    let mut calendar_version: Option<String> = None;
     let mut seen_singletons: Vec<&'static str> = Vec::new();
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
@@ -929,7 +962,13 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                 break;
             }
             "BEGIN:VEVENT" => {
-                if in_calendar && !closed_event {
+                if in_calendar && closed_event {
+                    // Only the first VEVENT is modelled; a
+                    // second must not vanish silently.
+                    event
+                        .warnings
+                        .push("additional VEVENT in payload ignored".into());
+                } else if in_calendar && !closed_event {
                     in_event = true;
                     seen_event = true;
                 }
@@ -945,6 +984,11 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             _ => {}
         }
         if !in_event {
+            if in_calendar && !closed_calendar {
+                if let Some(version) = upper.strip_prefix("VERSION:") {
+                    calendar_version = Some(version.trim().to_string());
+                }
+            }
             continue;
         }
         properties += 1;
@@ -984,7 +1028,15 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             "SUMMARY" => event.summary = prop.text(),
             "LOCATION" => event.location = prop.text(),
             "DESCRIPTION" => event.description = prop.text(),
-            "STATUS" => event.status = prop.value.trim().to_ascii_uppercase(),
+            "STATUS" => {
+                event.status = prop.value.trim().to_ascii_uppercase();
+                if !matches!(
+                    event.status.as_str(),
+                    "CONFIRMED" | "TENTATIVE" | "CANCELLED"
+                ) {
+                    event.warnings.push("unknown event STATUS".into());
+                }
+            }
             "DTSTART" => event.start = Some(parse_card_datetime(&prop.value)?),
             "DTEND" => event.end = Some(parse_card_datetime(&prop.value)?),
             "RRULE" => event.recurrence = Some(parse_rrule(&prop.value)?),
@@ -1010,6 +1062,13 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     }
     if !seen_dtstamp {
         event.warnings.push("event has no DTSTAMP".into());
+    }
+    match calendar_version.as_deref() {
+        None => event.warnings.push("calendar has no VERSION".into()),
+        Some("2.0") => {}
+        Some(other) => event
+            .warnings
+            .push(format!("unknown iCalendar version {other:?}")),
     }
     Ok(event)
 }

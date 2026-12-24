@@ -110,11 +110,15 @@ pub fn shingle_hash(tokens: &[String]) -> u64 {
 }
 
 /// The distinct shingle hashes of `text` at `width`
-/// (clamped to 1..=8). Texts with fewer tokens than the
-/// width fall back to unigrams; empty/tokenless texts
-/// yield an empty set.
+/// (valid range 1..=8; an invalid width yields an empty
+/// set rather than a silently clamped one, matching
+/// `DedupeIndex::build`). Texts with fewer tokens than
+/// the width fall back to unigrams; empty/tokenless
+/// texts yield an empty set.
 pub fn shingle_set(text: &str, width: usize) -> HashSet<u64> {
-    let width = width.clamp(1, 8);
+    if !(1..=8).contains(&width) {
+        return HashSet::new();
+    }
     let tokens = tokenize(text);
     let mut set = HashSet::new();
     if tokens.is_empty() {

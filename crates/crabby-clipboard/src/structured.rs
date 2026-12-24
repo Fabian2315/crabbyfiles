@@ -306,7 +306,11 @@ pub fn parse_table(text: &str) -> Result<(Table, Delimiter), String> {
 /// round-trip untouched. Mirrors the exchange export
 /// guard; the structured table export was missing it.
 pub(crate) fn formula_guard(field: &str) -> String {
-    let trimmed = field.trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}']);
+    // Spreadsheet importers also trim Unicode spaces and
+    // line breaks before deciding a cell is a formula.
+    let trimmed = field.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}')
+    });
     let plain_number = {
         let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
         !body.is_empty()
@@ -322,7 +326,15 @@ pub(crate) fn formula_guard(field: &str) -> String {
         && trimmed.chars().next().is_some_and(|c| {
             matches!(
                 c,
-                '=' | '+' | '-' | '@' | '|' | '\u{ff1d}' | '\u{ff0b}' | '\u{ff0d}' | '\u{ff20}'
+                '=' | '+'
+                    | '-'
+                    | '@'
+                    | '|'
+                    | '\u{ff1d}'
+                    | '\u{ff0b}'
+                    | '\u{ff0d}'
+                    | '\u{ff20}'
+                    | '\u{ff5c}'
             )
         });
     // Also guard an already-guarded cell so a second export
@@ -1230,6 +1242,15 @@ pub fn parse_ini(text: &str) -> Result<Vec<(String, String, String)>, String> {
             return Err(format!("line {}: invalid key {key:?}", lineno + 1));
         }
         let mut value = value.trim().to_string();
+        // A value that opens a quote must close it:
+        // `key="unterminated` is malformed, not a literal.
+        if (value.starts_with('"') || value.starts_with('\''))
+            && !(value.len() >= 2
+                && ((value.starts_with('"') && value.ends_with('"'))
+                    || (value.starts_with('\'') && value.ends_with('\''))))
+        {
+            return Err(format!("line {}: unterminated quoted value", lineno + 1));
+        }
         if value.len() >= 2
             && ((value.starts_with('"') && value.ends_with('"'))
                 || (value.starts_with('\'') && value.ends_with('\'')))
@@ -1243,6 +1264,11 @@ pub fn parse_ini(text: &str) -> Result<Vec<(String, String, String)>, String> {
         if out.len() > MAX_TABLE_ROWS {
             return Err(format!("INI input exceeds {MAX_TABLE_ROWS} entries"));
         }
+    }
+    if out.is_empty() {
+        // Empty/comment-only input is not a config that
+        // parsed clean; it is no config at all.
+        return Err("INI input has no entries".into());
     }
     Ok(out)
 }
