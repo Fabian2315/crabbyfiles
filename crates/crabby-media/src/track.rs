@@ -35296,4 +35296,273 @@ mod proof223b_tests {
             "PNG eXIf fax/HalftoneHints cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof280_heif_icc_chad_identity_at_d50() {
+        // A stated chad maps the media white point
+        // onto the D50 PCS white (proof238), so when
+        // the stated white point is D50 itself the
+        // adaptation is from D50 to D50: the identity
+        // (within the s15Fixed16 rounding the mapping
+        // check already allows), whatever adaptation
+        // model states it. A non-identity matrix that
+        // merely fixes the D50 vector shears other
+        // colours and states no such adaptation. A
+        // non-D50 white keeps its stated adaptation
+        // (the model is not pinned), and a chad with
+        // no stated white point (device link) states
+        // its source white nowhere here, so it stays
+        // as stated.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let sf32 = |values: [i32; 9]| {
+            let mut e = b"sf32".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in values {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        let white_tags = |wtpt: Vec<u8>, chad: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"wtpt");
+            tags.push((b"wtpt", wtpt));
+            tags.push((b"chad", chad));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // Shears fixing the D50 vector exactly, each
+        // with determinant one: row X gains Z and
+        // loses Y, row Y gains Z and loses X, row Z
+        // gains X and loses Y, in D50 proportions.
+        let shear_x = sf32([0x1_0000, 0xD32D, -0x1_0000, 0, 0x1_0000, 0, 0, 0, 0x1_0000]);
+        let shear_y = sf32([0x1_0000, 0, 0, 0xD32D, 0x1_0000, -0xF6D6, 0, 0, 0x1_0000]);
+        let shear_z = sf32([0x1_0000, 0, 0, 0, 0x1_0000, 0, 0x1_0000, -0xF6D6, 0x1_0000]);
+        for (profile, label) in [
+            (
+                white_tags(p234_d50(), p237_sf32_identity()),
+                "pin: chad identity at D50 white",
+            ),
+            (
+                white_tags(
+                    p234_d50(),
+                    sf32([0x1_0000 + 128, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000]),
+                ),
+                "pin: chad near identity at D50 white",
+            ),
+            (
+                white_tags(
+                    p234_xyz(0xF351, 0x1_0000, 0x1_16CC),
+                    sf32([66515, 0, 0, 0, 65536, 0, 0, 0, 49637]),
+                ),
+                "pin: chad maps D65 white to D50",
+            ),
+            (
+                white_tags(
+                    p234_xyz(0xF6D6 + 128, 0x1_0000, 0xD32D),
+                    p237_sf32_identity(),
+                ),
+                "pin: chad identity at near-D50 white",
+            ),
+            (
+                p236_profile(
+                    b"link",
+                    b"RGB ",
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                        (b"pseq", p236_pseq()),
+                        (b"chad", shear_x.clone()),
+                    ],
+                ),
+                "pin: link shear chad without wtpt, source unpinned",
+            ),
+        ] {
+            add(&profile, true, label);
+        }
+        for (profile, label) in [
+            (white_tags(p234_d50(), shear_x), "chad shear X at D50 white"),
+            (white_tags(p234_d50(), shear_y), "chad shear Y at D50 white"),
+            (white_tags(p234_d50(), shear_z), "chad shear Z at D50 white"),
+        ] {
+            add(&profile, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC chad identity-at-D50 cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof280_png_exif_fax_count_agreement() {
+        // The fax line tags state one reception
+        // (proof279): BadFaxLines the bad lines,
+        // ConsecutiveBadFaxLines the consecutive bad
+        // lines among them, and CleanFaxData whether
+        // there were bad lines at all (0 none, 1
+        // regenerated, 2 uncorrected). Stated together
+        // they do not contradict each other: a
+        // consecutive run is among the bad lines (and
+        // is zero exactly when they are), and the
+        // clean-data state agrees with a stated count
+        // being zero or not. Any one alone states as
+        // before; none requires another.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        // (BadFaxLines, CleanFaxData,
+        // ConsecutiveBadFaxLines), each stated or not.
+        let fax = |bad: Option<u32>, clean: Option<u16>, consec: Option<u32>| {
+            let mut entries = Vec::new();
+            if let Some(v) = bad {
+                entries.push(entry(0x0146, 4, 1, v.to_le_bytes()));
+            }
+            if let Some(v) = clean {
+                entries.push(entry(0x0147, 3, 1, sh(v)));
+            }
+            if let Some(v) = consec {
+                entries.push(entry(0x0148, 4, 1, v.to_le_bytes()));
+            }
+            rgb(exif(&entries))
+        };
+        for (png, label) in [
+            (fax(Some(0), Some(0), Some(0)), "pin: fax no bad lines"),
+            (
+                fax(Some(5), Some(1), Some(3)),
+                "pin: fax regenerated, run among bad lines",
+            ),
+            (
+                fax(Some(1), Some(2), Some(1)),
+                "pin: fax uncorrected, run is the bad line",
+            ),
+            (
+                fax(Some(5), None, Some(5)),
+                "pin: fax run is every bad line",
+            ),
+            (fax(Some(5), Some(2), None), "pin: fax bad and uncorrected"),
+            (fax(None, Some(0), Some(0)), "pin: fax clean and no run"),
+            (fax(None, Some(1), Some(2)), "pin: fax regenerated run"),
+            (fax(Some(0), None, None), "pin: BadFaxLines zero alone"),
+            (fax(None, Some(1), None), "pin: CleanFaxData alone"),
+            (
+                fax(None, None, Some(3)),
+                "pin: ConsecutiveBadFaxLines alone",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (fax(Some(2), None, Some(3)), "fax run past the bad lines"),
+            (
+                fax(Some(5), None, Some(0)),
+                "fax bad lines but no consecutive run",
+            ),
+            (
+                fax(Some(0), None, Some(1)),
+                "fax no bad lines but a consecutive run",
+            ),
+            (
+                fax(Some(5), Some(0), None),
+                "fax clean data beside bad lines",
+            ),
+            (
+                fax(Some(0), Some(1), None),
+                "fax regenerated beside no bad lines",
+            ),
+            (
+                fax(Some(0), Some(2), None),
+                "fax uncorrected beside no bad lines",
+            ),
+            (
+                fax(None, Some(0), Some(1)),
+                "fax clean data beside a consecutive run",
+            ),
+            (
+                fax(None, Some(1), Some(0)),
+                "fax regenerated beside no consecutive run",
+            ),
+            (
+                fax(None, Some(2), Some(0)),
+                "fax uncorrected beside no consecutive run",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf fax count-agreement cases wrong: {bad:?}"
+        );
+    }
 }
