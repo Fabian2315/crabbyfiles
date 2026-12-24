@@ -76,21 +76,22 @@ pub struct EwmhSnapshot {
 impl EwmhSnapshot {
     /// One-line honest summary for status bars / CLI headers.
     pub fn summary(&self) -> String {
+        // Display and WM name are client-controlled text:
+        // sanitise before they reach a terminal/status line.
+        let display = crate::shell::sanitize_display_text(&self.display, 64);
         if !self.supported {
-            return format!(
-                "X11 {}: no EWMH window manager answered (model only)",
-                self.display
-            );
+            return format!("X11 {display}: no EWMH window manager answered (model only)");
         }
         format!(
             "X11 {}: {} window(s), {} desktop(s), current {}, WM {}",
-            self.display,
+            display,
             self.windows.len(),
             self.desktop_count,
             self.current_desktop
+                .filter(|d| *d < self.desktop_count)
                 .map(|d| (d + 1).to_string())
                 .unwrap_or_else(|| "?".into()),
-            self.wm_name.as_deref().unwrap_or("unknown"),
+            crate::shell::sanitize_display_text(self.wm_name.as_deref().unwrap_or("unknown"), 64),
         )
     }
 }
@@ -100,10 +101,14 @@ impl EwmhSnapshot {
 /// `_NET_CLIENT_LIST` WINDOW[] -> ids, zeroes dropped,
 /// duplicates removed keeping first (stacking) occurrence.
 pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
+    // Hash-set dedupe: the property is WM/client-controlled
+    // and can hold ~10^5 ids; a linear `contains` scan per
+    // id was quadratic on hostile data.
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<u64> = Vec::new();
     for v in values {
         let id = u64::from(*v);
-        if id != 0 && !out.contains(&id) {
+        if id != 0 && seen.insert(id) {
             out.push(id);
         }
     }
@@ -115,52 +120,124 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
 pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
     match value {
         0xFFFF_FFFF => Some(None),
-        v if (v as usize) < count.max(1) => Some(Some(v as usize)),
+        // A zero count fabricates no desktop (proof149).
+        v if count > 0 && (v as usize) < count => Some(Some(v as usize)),
         _ => None,
+    }
+}
+
+/// Resolve a window's desktop for display: sticky only for
+/// the real sticky value (or an absent property, `None`
+/// input); an out-of-range desktop is corrupt and must not
+/// be conflated with sticky (visible on every desktop) —
+/// it lands on the current desktop instead.
+pub fn desktop_or_current(
+    value: Option<u32>,
+    count: usize,
+    current: Option<usize>,
+) -> Option<usize> {
+    match value {
+        None => None,
+        Some(v) => match desktop_of(v, count) {
+            Some(d) => d,
+            None if count == 0 => None,
+            None => Some(current.unwrap_or(0).min(count - 1)),
+        },
     }
 }
 
 /// `_NET_DESKTOP_NAMES`: NUL-separated UTF-8, trailing NUL
 /// optional. Invalid UTF-8 is lossy, never a panic.
+fn clean_prop_text(part: &[u8], max_chars: usize) -> String {
+    // Hostile WM/app strings: strip control + format/bidi/tag
+    // characters and cap length before they reach the model.
+    String::from_utf8_lossy(part)
+        .chars()
+        // Canonical extended set (proof105): the narrower list
+        // missed Hangul/Khmer fillers, Mongolian separators,
+        // deprecated formats, braille blank and shorthand/
+        // musical format controls in desktop/WM_CLASS names.
+        .filter(|c| !c.is_control() && !crate::rules::is_format_char(*c))
+        .take(max_chars)
+        .collect()
+}
+
 pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
-    let mut names: Vec<String> = bytes
-        .split(|b| *b == 0)
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect();
-    while names.last().is_some_and(|n| n.is_empty()) {
-        names.pop();
+    // Bounded scan/count/length, and an interior empty name
+    // ends the list: names after a hole would shift desktops.
+    // Count cap is the model's workspace cap; per-name cap
+    // and format-char stripping are clean_prop_text's.
+    let mut names: Vec<String> = Vec::new();
+    let capped: Vec<u8> = bytes.iter().take(64 * 65).copied().collect();
+    for part in capped.split(|b| *b == 0) {
+        if part.is_empty() || names.len() >= crate::model::MAX_WORKSPACES {
+            break;
+        }
+        names.push(clean_prop_text(part, 64));
+    }
+    // A name that cleans to empty (all format chars) is a
+    // hole too: drop it and everything after it would have
+    // shifted, so truncate at the first empty cleaned name.
+    if let Some(pos) = names.iter().position(|n| n.is_empty()) {
+        names.truncate(pos);
     }
     names
 }
 
 /// `WM_CLASS`: "instance\0class\0". Returns (instance, class).
 pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
-    let mut parts = bytes.split(|b| *b == 0);
-    let instance = parts
-        .next()
-        .map(|p| String::from_utf8_lossy(p).into_owned())
-        .unwrap_or_default();
-    let class = parts
-        .next()
-        .map(|p| String::from_utf8_lossy(p).into_owned())
-        .unwrap_or_default();
-    (instance, class)
+    // Exactly instance\0class\0 (trailing NUL optional in
+    // practice, a third segment is not WM_CLASS shape).
+    let parts: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    let shape_ok = parts.len() == 2 || (parts.len() == 3 && parts[2].is_empty());
+    if !shape_ok {
+        return (String::new(), String::new());
+    }
+    (
+        clean_prop_text(parts[0], 128),
+        clean_prop_text(parts[1], 128),
+    )
 }
 
 /// `_NET_WORKAREA`: (x, y, width, height) cardinal quads.
 /// A trailing partial quad is dropped, not guessed.
 pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
-    values
-        .chunks_exact(4)
-        .map(|q| Geo::new(q[0] as i32, q[1] as i32, q[2] as i32, q[3] as i32))
-        .collect()
+    // Positional data: an invalid quad refuses the whole
+    // property. Dropping it shifted every later desktop's
+    // workarea into the previous desktop's slot.
+    // A trailing partial quad is dropped (it shifts
+    // nothing); an invalid complete quad refuses all.
+    let mut out = Vec::new();
+    for q in values.chunks_exact(4) {
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            i32::try_from(q[0]),
+            i32::try_from(q[1]),
+            i32::try_from(q[2]),
+            i32::try_from(q[3]),
+        ) else {
+            return Vec::new();
+        };
+        if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 {
+            return Vec::new();
+        }
+        out.push(Geo::new(x, y, w, h));
+    }
+    out
 }
 
 /// Decode a format-32 property payload as cardinals. Xlib
 /// returns format-32 data as `c_ulong` array regardless of
 /// the wire size, so callers pass already-widened values.
 pub fn cardinals(values: &[u64]) -> Vec<u32> {
-    values.iter().map(|v| *v as u32).collect()
+    // Never truncate, and never compact: a value above u32
+    // would alias another id, and dropping it shifts every
+    // later positional value into the wrong slot. The whole
+    // property refuses.
+    values
+        .iter()
+        .map(|v| u32::try_from(*v).ok())
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 // ---------- model sync ----------
@@ -179,6 +256,23 @@ pub fn cardinals(values: &[u64]) -> Vec<u32> {
 /// Floating: we did not tile these windows, the host WM did
 /// whatever it did, and the model must not claim otherwise.
 pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
+    // No EWMH WM answered: the snapshot establishes nothing,
+    // so it must not import windows or grow workspaces
+    // (proof13). The model stays exactly as it was.
+    if !snap.supported {
+        return;
+    }
+    // Duplicate or zero window ids are ambiguous identity
+    // evidence (proof16): refuse the whole sync rather
+    // than letting the last copy win and take focus.
+    {
+        let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for w in &snap.windows {
+            if w.id == 0 || !ids.insert(w.id) {
+                return;
+            }
+        }
+    }
     let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
     while wm.workspaces.len() < want {
         let n = wm.workspaces.len() + 1;
@@ -211,18 +305,38 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     let _ = wm.switch_workspace(monitor, current_id);
 
     let live: Vec<u64> = snap.windows.iter().map(|w| w.id).collect();
+    let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     let stale: Vec<u64> = wm
         .windows
         .iter()
         .map(|w| w.id)
-        .filter(|id| !live.contains(id))
+        .filter(|id| !live_set.contains(id))
         .collect();
     for id in stale {
         let _ = wm.close_window(id);
     }
     for win in &snap.windows {
-        let ws_index = win.desktop.unwrap_or(current).min(want - 1);
+        // Out-of-range desktop is corrupt: land on current,
+        // never clamp to the last workspace (proof18).
+        let ws_index = match win.desktop {
+            Some(d) if d < want => d,
+            _ => current,
+        };
         let ws_id = wm.workspaces[ws_index].id;
+        // A record upsert would refuse whole must not retain
+        // the stale existing window as synced/focused
+        // (proof20): quarantine it like an absent window.
+        let state_flags = [win.minimized, win.maximized, win.fullscreen]
+            .iter()
+            .filter(|f| **f)
+            .count();
+        if state_flags > 1
+            || wm.workspaces.iter().any(|w| w.id == win.id)
+            || wm.monitors.iter().any(|m| m.id == win.id)
+        {
+            let _ = wm.close_window(win.id);
+            continue;
+        }
         wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
             title: if win.title.is_empty() {
@@ -242,8 +356,17 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             always_on_top: win.always_on_top,
         });
     }
+    // Windows refused by upsert (contradictory flags, id
+    // collisions) must leave no dangling z/mru/focus
+    // entries (proof18): stacking/focus use only windows
+    // that actually landed in the model.
+    let live: Vec<u64> = live
+        .into_iter()
+        .filter(|id| wm.window(*id).is_some())
+        .collect();
+    let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     // Stacking: snapshot order is bottom-to-top.
-    wm.z_order.retain(|id| live.contains(id));
+    wm.z_order.retain(|id| live_set.contains(id));
     for id in &live {
         if !wm.z_order.contains(id) {
             wm.z_order.push(*id);
@@ -253,19 +376,30 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
         .sort_by_key(|id| live.iter().position(|l| l == id).unwrap_or(usize::MAX));
     // MRU: active first, then reverse stacking.
     let mut mru: Vec<u64> = Vec::new();
-    if let Some(active) = snap.active_window.filter(|a| live.contains(a)) {
+    let mut mru_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    if let Some(active) = snap.active_window.filter(|a| live_set.contains(a)) {
+        mru_set.insert(active);
         mru.push(active);
     }
     for id in live.iter().rev() {
-        if !mru.contains(id) {
+        if !mru_set.contains(id) {
+            mru_set.insert(*id);
             mru.push(*id);
         }
     }
     wm.mru = mru;
-    match snap.active_window.filter(|a| live.contains(a)) {
+    // Focus only a visible, non-minimized active window
+    // (proof22): diagnose flags focused-minimized, and a
+    // hidden-desktop active window is not foreground here.
+    let focusable_active = snap.active_window.filter(|a| {
+        live_set.contains(a)
+            && wm.window(*a).is_some_and(|w| {
+                w.state != crate::model::WindowState::Minimized
+                    && (w.sticky || w.workspace == current_id)
+            })
+    });
+    match focusable_active {
         Some(active) => {
-            // Focus without un-minimizing a window the WM says
-            // is minimized: set the fields directly.
             wm.focused = Some(active);
             if let Some(w) = wm.window_mut(active) {
                 w.urgent = false;
@@ -275,16 +409,19 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             // No active window published: keep a live focus
             // if we have one, else fall back to the most
             // recent non-minimized window (never dangling).
-            if wm.focused.is_none_or(|f| !live.contains(&f)) {
-                wm.focused = wm
-                    .mru
-                    .iter()
-                    .copied()
-                    .find(|id| {
-                        wm.window(*id)
-                            .is_some_and(|w| w.state != crate::model::WindowState::Minimized)
+            if wm.focused.is_none_or(|f| {
+                !live_set.contains(&f)
+                    || wm.window(f).is_some_and(|w| {
+                        w.state == crate::model::WindowState::Minimized
+                            || (!w.sticky && w.workspace != current_id)
                     })
-                    .or_else(|| wm.mru.first().copied());
+            }) {
+                wm.focused = wm.mru.iter().copied().find(|id| {
+                    wm.window(*id).is_some_and(|w| {
+                        w.state != crate::model::WindowState::Minimized
+                            && (w.sticky || w.workspace == current_id)
+                    })
+                });
             }
         }
     }
@@ -505,12 +642,17 @@ mod linux {
         }
 
         fn cardinals_prop(&self, win: Xid, name: &str) -> Option<Vec<u32>> {
-            let (_, _, values) = self.prop(win, self.atom(name))?;
-            Some(cardinals(&values))
+            // Format must be exactly 32: a format-8/16 reply
+            // decoded as cardinals invents ids/desktops.
+            let (format, _, values) = self.prop(win, self.atom(name))?;
+            (format == 32).then(|| cardinals(&values))
         }
 
         fn text_prop(&self, win: Xid, name: &str) -> Option<String> {
-            let (_, bytes, _) = self.prop(win, self.atom(name))?;
+            let (format, bytes, _) = self.prop(win, self.atom(name))?;
+            if format != 8 {
+                return None;
+            }
             let s = String::from_utf8_lossy(&bytes)
                 .trim_end_matches('\0')
                 .to_string();
@@ -648,11 +790,12 @@ mod linux {
                     }
                 })
                 .unwrap_or_default();
-            let desktop = conn
-                .cardinals_prop(win, "_NET_WM_DESKTOP")
-                .and_then(|v| v.first().copied())
-                .and_then(|v| desktop_of(v, desktop_count))
-                .unwrap_or(None);
+            let desktop = desktop_or_current(
+                conn.cardinals_prop(win, "_NET_WM_DESKTOP")
+                    .and_then(|v| v.first().copied()),
+                desktop_count,
+                current_desktop,
+            );
             let pid = conn
                 .cardinals_prop(win, "_NET_WM_PID")
                 .and_then(|v| v.first().copied())
@@ -703,6 +846,23 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_summary_sanitizes_and_never_overflows() {
+        let mut s = snap();
+        s.wm_name = Some("x\nFAKE\u{202e}\u{1b}[2J".into());
+        s.display = ":99\nforged".into();
+        let out = s.summary();
+        assert!(
+            !out.contains('\n') && !out.contains('\u{202e}') && !out.contains('\u{1b}'),
+            "{out:?}"
+        );
+        s.current_desktop = Some(usize::MAX);
+        assert!(
+            s.summary().contains("current ?")
+                || s.summary().contains("current 18446744073709551616")
+        );
+    }
     use super::*;
 
     fn snap() -> EwmhSnapshot {
@@ -815,7 +975,10 @@ mod tests {
         next.active_window = None;
         sync_into(&mut wm, &next);
         assert_eq!(wm.windows.len(), 2);
-        assert!(wm.focused.is_some_and(|f| wm.window(f).is_some()));
+        // Survivors are hidden-desktop and minimized-sticky:
+        // focus repairs to none, never to an invisible or
+        // minimized window (proof22).
+        assert_eq!(wm.focused, None);
     }
 
     #[test]
@@ -838,5 +1001,383 @@ mod tests {
         let snap = list_windows(Some(&display)).expect("open test display");
         assert_eq!(snap.display, display);
         assert!(snap.desktop_count >= 1);
+    }
+    #[test]
+    fn proof62_cardinals_workareas_names_fail_closed() {
+        // >u32 must not truncate into a different window id.
+        assert!(cardinals(&[0x1_0000_0001, 7]).is_empty());
+        // Workarea dims/origins beyond i32 must not wrap negative.
+        assert!(parse_workareas(&[0, 0, 0xFFFF_FFFF, 100]).is_empty());
+        assert!(parse_workareas(&[0x8000_0000, 0, 100, 100]).is_empty());
+        assert!(parse_workareas(&[0, 0, 0, 100]).is_empty());
+        // Format/bidi chars stripped; oversized name lists capped.
+        assert_eq!(
+            parse_desktop_names("A\u{202e}B\0".as_bytes()),
+            vec!["AB".to_string()]
+        );
+        assert!(parse_desktop_names(&vec![b'a'; 100_000])
+            .iter()
+            .all(|n| n.chars().count() <= 64));
+        // Format chars stripped from a well-shaped pair; a
+        // third segment is not WM_CLASS shape and refuses whole.
+        assert_eq!(
+            parse_wm_class("a\u{200b}b\0C\u{feff}d\0".as_bytes()),
+            ("ab".into(), "Cd".into())
+        );
+        assert_eq!(
+            parse_wm_class("a\u{200b}b\0C\u{feff}d\0extra\0".as_bytes()),
+            (String::new(), String::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn invalid_desktop_is_not_sticky() {
+        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 4, Some(1)), None);
+        assert_eq!(desktop_or_current(None, 4, Some(1)), None);
+        assert_eq!(desktop_or_current(Some(2), 4, Some(1)), Some(2));
+        // Out of range: current desktop, never sticky.
+        assert_eq!(desktop_or_current(Some(7), 4, Some(1)), Some(1));
+        assert_eq!(desktop_or_current(Some(7), 4, None), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_cardinals_no_truncation_alias() {
+        assert_eq!(cardinals(&[1, 0xFFFF_FFFF]), vec![1, 0xFFFF_FFFF]);
+        // A value above u32 must not wrap into another window id.
+        assert_eq!(cardinals(&[0x1_0000_0001]), Vec::<u32>::new());
+        assert!(
+            cardinals(&[7, 0x1_0000_0000, 9]).is_empty(),
+            "positional shift"
+        );
+    }
+    #[test]
+    fn proof10_workareas_and_names_bounded() {
+        // Width/height that wrap negative as i32 are not a workarea.
+        assert!(parse_workareas(&[0, 0, 0xFFFF_FFFF, 1040]).is_empty());
+        assert!(parse_workareas(&[0x8000_0000, 0, 1920, 1040]).is_empty());
+        assert_eq!(parse_workareas(&[0, 0, 1920, 1040]).len(), 1);
+        // Interior empty desktop names and unbounded floods.
+        assert_eq!(
+            parse_desktop_names(b"Code\0\0Web\0"),
+            vec!["Code".to_string()]
+        );
+        let flood = vec![b'x'; 100_000];
+        let names = parse_desktop_names(&flood);
+        assert!(names.iter().all(|n| n.len() <= 256), "unbounded name kept");
+        // WM_CLASS with a third segment is not instance/class.
+        assert_eq!(
+            parse_wm_class(b"a\0B\0evil\0"),
+            (String::new(), String::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_positional_properties_never_shift() {
+        assert!(
+            cardinals(&[4_294_967_296, 2]).is_empty(),
+            "invalid cardinal shifted later values"
+        );
+        assert_eq!(cardinals(&[7, 9]), vec![7, 9]);
+        assert!(
+            parse_workareas(&[0, 0, 0, 1040, 1920, 0, 1920, 1040]).is_empty(),
+            "invalid quad shifted desktop 1 into slot 0"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_unsupported_snapshot_never_syncs() {
+        let mut wm = Wm::new();
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: false,
+            wm_name: None,
+            active_window: Some(0x200),
+            current_desktop: Some(3),
+            desktop_count: 4,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 0x200,
+                title: "Forged".into(),
+                app: "Firefox".into(),
+                desktop: Some(99),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        };
+        sync_into(&mut wm, &snap);
+        assert!(
+            wm.windows.is_empty(),
+            "unsupported snapshot imported windows"
+        );
+        assert_eq!(
+            wm.workspaces.len(),
+            1,
+            "unsupported snapshot grew workspaces"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_sync_duplicate_window_ids_refused_whole() {
+        let mut wm = Wm::default();
+        let before_windows = wm.windows.len();
+        let before_workspaces = wm.workspaces.len();
+        let win = |title: &str| EwmhWindow {
+            id: 0x100,
+            title: title.into(),
+            app: "App".into(),
+            desktop: Some(0),
+            pid: None,
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: vec![],
+        };
+        let snap = EwmhSnapshot {
+            display: ":99".into(),
+            supported: true,
+            wm_name: Some("Openbox".into()),
+            active_window: Some(0x100),
+            current_desktop: Some(0),
+            desktop_count: 3,
+            desktop_names: vec!["Code".into()],
+            workareas: vec![],
+            windows: vec![win("First"), win("Second")],
+        };
+        sync_into(&mut wm, &snap);
+        assert_eq!(
+            wm.windows.len(),
+            before_windows,
+            "duplicate-id sync mutated model"
+        );
+        assert_eq!(
+            wm.workspaces.len(),
+            before_workspaces,
+            "duplicate-id sync grew workspaces"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    fn win(id: u64, desktop: Option<usize>) -> EwmhWindow {
+        EwmhWindow {
+            id,
+            title: format!("w{id}"),
+            app: "app".into(),
+            desktop,
+            pid: None,
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: Vec::new(),
+        }
+    }
+
+    fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(0),
+            desktop_count: 2,
+            desktop_names: vec!["one".into(), "two".into()],
+            workareas: Vec::new(),
+            windows,
+        }
+    }
+
+    #[test]
+    fn proof18_sync_refused_window_leaves_no_dangling_focus_mru_z() {
+        let mut bad = win(101, Some(0));
+        bad.minimized = true;
+        bad.maximized = true;
+        bad.fullscreen = true;
+        let mut s = snap(vec![bad, win(102, Some(0))]);
+        s.active_window = Some(101);
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        assert!(wm.window(101).is_none(), "contradictory window imported");
+        assert_ne!(wm.focused, Some(101), "dangling focus on refused window");
+        assert!(!wm.mru.contains(&101), "dangling mru: {:?}", wm.mru);
+        assert!(!wm.z_order.contains(&101), "dangling z: {:?}", wm.z_order);
+    }
+
+    #[test]
+    fn proof18_sync_out_of_range_desktop_lands_on_current_not_last() {
+        let s = snap(vec![win(101, Some(99))]);
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        let w = wm.window(101).expect("window imported");
+        assert_eq!(
+            w.workspace, wm.workspaces[0].id,
+            "out-of-range desktop clamped to last workspace"
+        );
+    }
+
+    #[test]
+    fn proof18_desktop_names_control_only_name_does_not_shift() {
+        let names = parse_desktop_names(b"one\0\x01\x02\0three\0");
+        assert_eq!(names, vec!["one".to_string()], "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_sync_refused_existing_window_not_retained_focused() {
+        fn win(id: u64) -> EwmhWindow {
+            EwmhWindow {
+                id,
+                title: format!("w{id}"),
+                app: "app".into(),
+                desktop: Some(0),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: true,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: Vec::new(),
+            }
+        }
+        fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+            EwmhSnapshot {
+                display: ":0".into(),
+                supported: true,
+                wm_name: None,
+                active_window: Some(0x200),
+                current_desktop: Some(0),
+                desktop_count: 1,
+                desktop_names: vec!["one".into()],
+                workareas: Vec::new(),
+                windows,
+            }
+        }
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &snap(vec![win(0x200)]));
+        assert_eq!(wm.focused, Some(0x200));
+        let mut bad = win(0x200);
+        bad.minimized = true;
+        bad.title = "New".into();
+        sync_into(&mut wm, &snap(vec![bad]));
+        assert!(
+            wm.window(0x200).is_none(),
+            "refused record retained stale window"
+        );
+        assert_ne!(wm.focused, Some(0x200));
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_sync_minimized_active_window_not_focused() {
+        let mut wm = crate::model::demo_wm();
+        let snap = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(42),
+            current_desktop: Some(0),
+            desktop_count: 1,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 42,
+                title: "t".into(),
+                app: "App".into(),
+                desktop: Some(0),
+                pid: None,
+                rect: Some(Geo::new(0, 0, 800, 600)),
+                minimized: true,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        };
+        sync_into(&mut wm, &snap);
+        assert_ne!(wm.focused, Some(42), "focused minimized window");
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_clean_prop_text_canonical_set() {
+        // Narrower list missed Hangul/Khmer fillers, Mongolian
+        // separators, deprecated formats, braille blank and
+        // shorthand/musical format controls.
+        let raw =
+            "Wo\u{115f}rk\u{17b4}\u{180b}\u{206a}\u{2800}\u{3164}\u{ffa0}\u{1bca0}\u{1d173}\0";
+        assert_eq!(
+            parse_desktop_names(raw.as_bytes()),
+            vec!["Work".to_string()]
+        );
+        let (inst, class) = parse_wm_class("fi\u{180f}re\0Fire\u{1bca1}fox\0".as_bytes());
+        assert_eq!((inst.as_str(), class.as_str()), ("fire", "Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_desktop_count_zero_fabricates_nothing() {
+        // Pins: sticky and in-range desktops with a real count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 4), Some(None));
+        assert_eq!(desktop_of(0, 4), Some(Some(0)));
+        // A zero desktop count is corrupt/absent, not a
+        // one-desktop session: desktop 0 must not be minted,
+        // and the current-desktop fallback must not invent it.
+        assert_eq!(desktop_of(0, 0), None);
+        assert_eq!(desktop_or_current(Some(0), 0, None), None);
+        assert_eq!(desktop_or_current(Some(7), 0, Some(0)), None);
+        // Sticky stays sticky even with no count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 0), Some(None));
+        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 0, None), None);
     }
 }

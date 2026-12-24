@@ -779,6 +779,15 @@ pub fn parse_candidate_list(bytes: &[u8]) -> Option<Candidates> {
     if count > MAX_CANDIDATES {
         return None;
     }
+    // Selection/page indices must name real candidates; clamping a
+    // lying header would highlight a choice the IME never made.
+    if count == 0 {
+        if selection != 0 || page_start != 0 {
+            return None;
+        }
+    } else if selection >= count || page_start >= count {
+        return None;
+    }
     // The declared size bounds the whole structure: it must cover
     // the header + offset table and fit inside the buffer we were
     // handed (a lying size previously let offsets point into the
@@ -791,7 +800,7 @@ pub fn parse_candidate_list(bytes: &[u8]) -> Option<Candidates> {
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
         let offset = dword(bytes, 6 + i)? as usize;
-        if offset < table_end || offset >= size {
+        if offset < table_end || offset >= size || offset % 2 != 0 {
             return None;
         }
         let mut units = Vec::new();
@@ -807,7 +816,18 @@ pub fn parse_candidate_list(bytes: &[u8]) -> Option<Candidates> {
                 return None;
             }
         }
-        items.push(String::from_utf16_lossy(&units));
+        // Strict identity: lone surrogates are not lossily
+        // rewritten, and empty/control/format candidates are not
+        // choices a user can pick.
+        let text = String::from_utf16(&units).ok()?;
+        if text.is_empty()
+            || text
+                .chars()
+                .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+        {
+            return None;
+        }
+        items.push(text);
     }
     Some(
         Candidates {
@@ -825,17 +845,33 @@ pub fn parse_candidate_list(bytes: &[u8]) -> Option<Candidates> {
 /// `ATTR_TARGET_CONVERTED`=1 / `ATTR_TARGET_NOTCONVERTED`=3) inside
 /// the composition string, for the highlighted underline.
 pub fn imm_target_clause(comp: &str, attrs: &[u8]) -> Option<(usize, usize)> {
-    // One attribute byte per UTF-16 code unit of the composition.
+    // One attribute byte per UTF-16 code unit of the composition,
+    // exactly: a short/long attr array describes a different
+    // string than the one being highlighted.
+    if attrs.len() != comp.encode_utf16().count() {
+        return None;
+    }
     let mut unit_index = 0usize;
     let mut start: Option<usize> = None;
     let mut end = 0usize;
+    let mut closed = false;
     for (byte, ch) in comp.char_indices() {
-        let attr = attrs.get(unit_index).copied().unwrap_or(0);
-        if attr == 1 || attr == 3 {
+        // Both units of a surrogate pair must agree on target-ness.
+        let target = |u: usize| matches!(attrs[u], 1 | 3);
+        let is_target = target(unit_index);
+        if ch.len_utf16() == 2 && target(unit_index + 1) != is_target {
+            return None;
+        }
+        if is_target {
+            if closed {
+                return None; // non-contiguous clauses, do not merge
+            }
             if start.is_none() {
                 start = Some(byte);
             }
             end = byte + ch.len_utf8();
+        } else if start.is_some() {
+            closed = true;
         }
         unit_index += ch.len_utf16();
     }
@@ -851,23 +887,37 @@ pub fn imm_target_clause(comp: &str, attrs: &[u8]) -> Option<(usize, usize)> {
 /// `96 * scale` (120 at 125%, 144 at 150%); it is the de-facto X11
 /// fractional-scale signal. Returns the scale factor.
 pub fn parse_xft_dpi(resources: &str) -> Option<f32> {
-    for line in resources.lines() {
-        let line = line.trim();
+    // Exact ASCII grammar (proof149): split on LF only so a
+    // CR stays in the value and fails canonical parsing, no
+    // Unicode trim-repair of padded spellings, and only
+    // space/tab may surround the colon.
+    for line in resources.split('\n') {
         let Some(rest) = line.strip_prefix("Xft.dpi") else {
             continue;
         };
-        let rest = rest.trim_start();
+        let rest = rest.trim_start_matches([' ', '\t']);
         let Some(value) = rest.strip_prefix(':') else {
-            continue;
+            continue; // a different resource (Xft.dpix etc.)
         };
-        if let Ok(dpi) = value.trim().parse::<f32>() {
-            // Finite and physically plausible only: `1e999` parses
-            // to +inf and previously returned an infinite scale.
-            let scale = dpi / 96.0;
-            if dpi.is_finite() && (0.25..=8.0).contains(&scale) {
-                return Some(scale);
-            }
+        // First Xft.dpi declaration wins: an appended duplicate
+        // must not override it, and a bogus first value is not
+        // rescued by a later one. Canonical decimal only
+        // (no sign, no exponent).
+        let value = value.trim_matches([' ', '\t']);
+        let canonical = !value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && value.matches('.').count() <= 1
+            && value.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            // No trailing-dot ("96.") or leading-zero ("096")
+            // second spellings; "96.0" stays valid.
+            && !value.ends_with('.')
+            && !(value.len() > 1 && value.starts_with('0') && !value.starts_with("0."));
+        if !canonical {
+            return None;
         }
+        let dpi: f32 = value.parse().ok()?;
+        let scale = dpi / 96.0;
+        return (dpi.is_finite() && (0.25..=8.0).contains(&scale)).then_some(scale);
     }
     None
 }
@@ -1144,6 +1194,110 @@ mod tests {
         // Truncations at every length never panic.
         for len in 0..buf.len() {
             let _ = parse_candidate_list(&buf[..len]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_xft_dpi_first_wins_and_canonical() {
+        // Appended duplicate must not override the first declaration,
+        // and a bogus first value is not rescued by a later one.
+        assert_eq!(parse_xft_dpi("Xft.dpi: 96\nXft.dpi: 192\n"), Some(1.0));
+        assert_eq!(parse_xft_dpi("Xft.dpi: bogus\nXft.dpi: 192\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: +96\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 9.6e1\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 120\n"), Some(1.25));
+    }
+}
+
+#[cfg(test)]
+mod proof52_tests {
+    use super::*;
+    fn candidate_buf(selection: u32, page_start: u32, units: &[u16]) -> Vec<u8> {
+        // One candidate at offset 28.
+        let size = 28 + (units.len() + 1) * 2;
+        let mut buf = vec![0u8; size];
+        let put = |buf: &mut [u8], idx: usize, v: u32| {
+            buf[idx * 4..idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut buf, 0, size as u32);
+        put(&mut buf, 2, 1);
+        put(&mut buf, 3, selection);
+        put(&mut buf, 4, page_start);
+        put(&mut buf, 6, 28);
+        for (i, u) in units.iter().enumerate() {
+            buf[28 + i * 2..30 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        buf
+    }
+    #[test]
+    fn proof52_candidate_list_strict_identity_and_indices() {
+        assert!(parse_candidate_list(&candidate_buf(0, 0, &[0x61])).is_some());
+        // Lone surrogate is lossily rewritten today; refuse instead.
+        assert!(parse_candidate_list(&candidate_buf(0, 0, &[0xD800])).is_none());
+        // Empty / control / format-char candidates are not choices.
+        assert!(parse_candidate_list(&candidate_buf(0, 0, &[])).is_none());
+        assert!(parse_candidate_list(&candidate_buf(0, 0, &[0x61, 0x0A])).is_none());
+        assert!(parse_candidate_list(&candidate_buf(0, 0, &[0x202E, 0x61])).is_none());
+        // Out-of-range selection/page are clamped into a false
+        // highlight today; refuse the lying header.
+        assert!(parse_candidate_list(&candidate_buf(1, 0, &[0x61])).is_none());
+        assert!(parse_candidate_list(&candidate_buf(0, 1, &[0x61])).is_none());
+        // Odd (unaligned) string offset.
+        let mut buf = candidate_buf(0, 0, &[0x61]);
+        buf[24..28].copy_from_slice(&29u32.to_le_bytes());
+        assert!(parse_candidate_list(&buf).is_none());
+    }
+    #[test]
+    fn proof52_imm_target_clause_exact_attrs() {
+        // Attribute count must match UTF-16 length exactly.
+        assert_eq!(imm_target_clause("abc", &[1, 1]), None);
+        assert_eq!(imm_target_clause("abc", &[1, 1, 0, 0]), None);
+        // Non-contiguous target clauses must not merge over the
+        // non-target middle.
+        assert_eq!(imm_target_clause("abc", &[1, 0, 1]), None);
+        // Surrogate pair: both units must agree.
+        assert_eq!(imm_target_clause("\u{1F600}a", &[1, 0, 0]), None);
+        assert_eq!(imm_target_clause("\u{1F600}a", &[1, 1, 0]), Some((0, 4)));
+        assert_eq!(imm_target_clause("abc", &[0, 1, 1]), Some((1, 3)));
+    }
+}
+
+#[cfg(test)]
+mod proof125_tests {
+    use super::*;
+    #[test]
+    fn proof125_xft_dpi_canonical_decimal() {
+        assert_eq!(parse_xft_dpi("Xft.dpi: 96.\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 096\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 96.0\n"), Some(1.0));
+        assert_eq!(parse_xft_dpi("Xft.dpi: 144\n"), Some(1.5));
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_xft_dpi_ascii_grammar_only() {
+        // Pins: ASCII space/tab around the colon and value.
+        assert_eq!(parse_xft_dpi("Xft.dpi:\t144\n"), Some(1.5));
+        assert_eq!(parse_xft_dpi("Xft.dpi : 144\n"), Some(1.5));
+        // Unicode padding / form-feed / CR are not X-resource
+        // whitespace; trim-repairing them mints a scale from a
+        // spelling xrdb never wrote.
+        for res in [
+            "\u{a0}Xft.dpi: 144\n",
+            "Xft.dpi:\u{a0}144\n",
+            "Xft.dpi: 144\u{a0}\n",
+            "Xft.dpi:\u{c}144\n",
+            "Xft.dpi: 144\r\n",
+            " Xft.dpi: 144\n",
+        ] {
+            assert_eq!(parse_xft_dpi(res), None, "{res:?} must be refused");
         }
     }
 }

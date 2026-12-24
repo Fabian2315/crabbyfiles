@@ -27,7 +27,7 @@
 
 use core::fmt::Write as _;
 
-use crabby_kernel_core::sched::{Scheduler, PRIORITY_IDLE};
+use crabby_kernel_core::sched::{Scheduler, TaskId, PRIORITY_IDLE};
 
 use super::{cpu, heap_hw, Serial};
 
@@ -125,7 +125,8 @@ fn switch_to(from: usize, to: usize) {
 }
 
 fn current_id() -> usize {
-    sched().current().expect("no current task")
+    // Shell arrays are per-slot; identity checks use TaskId.
+    sched().current().expect("no current task").slot()
 }
 
 /// Voluntarily yield to the next task per scheduler policy.
@@ -133,7 +134,7 @@ pub fn task_yield() {
     sync_ticks();
     let from = current_id();
     if let Some(next) = sched().yield_current() {
-        switch_to(from, next);
+        switch_to(from, next.slot());
     }
 }
 
@@ -142,7 +143,7 @@ pub fn task_sleep(ticks: u64) {
     sync_ticks();
     let from = current_id();
     if let Ok(Some(next)) = sched().sleep_current(ticks) {
-        switch_to(from, next);
+        switch_to(from, next.slot());
     }
 }
 
@@ -150,7 +151,7 @@ fn task_exit() -> ! {
     sync_ticks();
     let from = current_id();
     if let Ok(Some(next)) = sched().exit_current() {
-        switch_to(from, next);
+        switch_to(from, next.slot());
     }
     // Exited tasks are never rescheduled; reaching here is a bug.
     loop {
@@ -161,7 +162,7 @@ fn task_exit() -> ! {
 
 extern "C" fn task_trampoline() -> ! {
     let id = sched().current().expect("trampoline with no current");
-    let entry = unsafe { (*core::ptr::addr_of!(ENTRIES))[id] }.expect("task with no entry");
+    let entry = unsafe { (*core::ptr::addr_of!(ENTRIES))[id.slot()] }.expect("task with no entry");
     entry();
     task_exit()
 }
@@ -251,9 +252,9 @@ pub fn run_self_test(serial: &mut Serial) -> bool {
             return false;
         };
         unsafe {
-            (*core::ptr::addr_of_mut!(ENTRIES))[id] = Some(entry);
-            (*core::ptr::addr_of_mut!(STACKS))[id] = stack as usize;
-            (*core::ptr::addr_of_mut!(SAVED_RSP))[id] = init_stack(stack as usize);
+            (*core::ptr::addr_of_mut!(ENTRIES))[id.slot()] = Some(entry);
+            (*core::ptr::addr_of_mut!(STACKS))[id.slot()] = stack as usize;
+            (*core::ptr::addr_of_mut!(SAVED_RSP))[id.slot()] = init_stack(stack as usize);
         }
     }
     // Idle is the current (stage-2) context; the loop picks first.
@@ -276,7 +277,7 @@ pub fn run_self_test(serial: &mut Serial) -> bool {
         }
         let from = current_id();
         match sched().pick_next() {
-            Some(next) if next != idle => switch_to(from, next),
+            Some(next) if next != idle => switch_to(from, next.slot()),
             // Pause, not hlt: deadline must be rechecked even
             // if the timer stops delivering.
             _ => cpu::pause(),
@@ -292,7 +293,7 @@ pub fn run_self_test(serial: &mut Serial) -> bool {
             let _ = writeln!(serial, "sched: stack canary smashed for task {}", id);
             ok = false;
         }
-        if let Some(t) = sched().task(id) {
+        if let Some(t) = sched().task(TaskId::from_raw_parts(id, 1)) {
             let _ = writeln!(
                 serial,
                 "sched task {}: state={:?} runtime_ticks={} switches_in={} counter={}",

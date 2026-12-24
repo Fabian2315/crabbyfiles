@@ -78,6 +78,13 @@ fn invalid_input(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// Child identity is case-insensitive, matching the family
+/// model's child lookup and duplicate check: "Kid" and "kid"
+/// are the same child, never two usage totals.
+fn same_child(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 fn invalid_data(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
@@ -91,9 +98,9 @@ fn invalid_data(msg: String) -> io::Error {
 fn validate_child(child: &str) -> io::Result<()> {
     let ok = !child.is_empty()
         && child.len() <= settings_family::MAX_NAME_LEN
-        && child
-            .chars()
-            .all(|c| !c.is_control() && c != '=' && c != ':')
+        && child.chars().all(|c| {
+            !c.is_control() && !settings_family::is_format_spoof(c) && c != '=' && c != ':'
+        })
         && !child.starts_with(' ')
         && !child.ends_with(' ');
     if ok {
@@ -235,7 +242,7 @@ fn load_entries(roots: &BackendRoots) -> io::Result<Vec<Entry>> {
         let used_mins: u32 = mins.parse().map_err(|_| corrupt("used_mins overflows"))?;
         if entries
             .iter()
-            .any(|e: &Entry| e.child == child && e.date == date)
+            .any(|e: &Entry| same_child(&e.child, child) && e.date == date)
         {
             return Err(corrupt("duplicate child/date entry"));
         }
@@ -279,7 +286,7 @@ pub fn record_usage(
     entries.retain(|e| days - e.days < RETENTION_DAYS);
     let total = match entries
         .iter_mut()
-        .find(|e| e.child == child && e.date == date)
+        .find(|e| same_child(&e.child, child) && e.date == date)
     {
         Some(e) => {
             e.used_mins = e.used_mins.saturating_add(add_mins);
@@ -313,7 +320,7 @@ pub fn used_minutes(roots: &BackendRoots, child: &str, date: &str) -> io::Result
     let entries = load_entries(roots)?;
     Ok(entries
         .iter()
-        .find(|e| e.child == child && e.date == date)
+        .find(|e| same_child(&e.child, child) && e.date == date)
         .map(|e| e.used_mins)
         .unwrap_or(0))
 }
@@ -726,5 +733,63 @@ mod tests {
             family_decision_now(&r2, "Kid", 12, "not-a-date", None),
             FamilyDecision::ScreenTimeExhausted
         );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-familyusage-proof15-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    #[test]
+    fn proof15_case_variant_child_identity_not_split() {
+        // The family model treats child names case-insensitively
+        // (settings_family child lookup / duplicate check), so usage
+        // accounting must too: recording as "Kid" and reading as
+        // "kid" must not silently report a fresh zero day.
+        let r = roots("case-variant");
+        assert_eq!(record_usage(&r, "Kid", "2026-12-18", 30).unwrap(), 30);
+        assert_eq!(
+            used_minutes(&r, "kid", "2026-12-18").unwrap(),
+            30,
+            "case-variant lookup split the child's usage identity"
+        );
+        // A stored file holding both spellings for one date is a
+        // duplicate child/date pair, i.e. corrupt, never two totals.
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(usage_file(&r), "Kid\t2026-12-18\t30\nkid\t2026-12-18\t5\n").unwrap();
+        assert!(
+            used_minutes(&r, "Kid", "2026-12-18").is_err(),
+            "case-variant duplicate entries must be corrupt state"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_bidi_child_name_refused() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-proof22-family-{}", std::process::id()));
+        let roots = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        assert!(record_usage(&roots, "Kid\u{202e}", "2026-12-18", 15).is_err());
     }
 }

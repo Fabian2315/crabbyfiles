@@ -23,6 +23,8 @@ pub struct Theme {
     /// Resting control fill (buttons, fields, segmented tracks).
     pub control: Color,
     pub control_hover: Color,
+    /// Pressed control fill (deeper than hover, WinUI-style).
+    pub control_pressed: Color,
     pub surface_hover: Color,
     pub surface_selected: Color,
     pub border: Color,
@@ -31,7 +33,19 @@ pub struct Theme {
     /// Tertiary text: hints, placeholders, disabled labels.
     pub text_faint: Color,
     pub accent: Color,
+    pub accent_hover: Color,
+    pub accent_pressed: Color,
     pub accent_text: Color,
+    /// Keyboard focus ring colour (AA against resting surfaces).
+    pub focus_ring: Color,
+    /// Hairline separator between panes/sections (quieter than
+    /// `border`, which outlines controls).
+    pub divider: Color,
+    /// Disabled label ink (exempt from AA by design, still legible).
+    pub text_disabled: Color,
+    /// Elevation shadow colour for floating surfaces (dialogs,
+    /// menus); resting cards use `border`, not shadow.
+    pub shadow: Color,
     pub danger: Color,
     /// Text drawn on a `danger` fill (confirm-delete buttons).
     pub danger_text: Color,
@@ -70,6 +84,7 @@ impl Theme {
             content: hex(0xffffff),
             control: hex(0xfbfbfb),
             control_hover: hex(0xf0f0f0),
+            control_pressed: hex(0xe6e6e6),
             surface_hover: hex(0xeaeaea),
             surface_selected: hex(0xdbeafe),
             border: hex(0xe2e2e2),
@@ -77,7 +92,13 @@ impl Theme {
             text_muted: hex(0x545454),
             text_faint: hex(0x666666),
             accent: hex(0x0067c0),
+            accent_hover: hex(0x005a9e),
+            accent_pressed: hex(0x004e8a),
             accent_text: hex(0xffffff),
+            focus_ring: hex(0x0067c0),
+            divider: hex(0xe5e5e5),
+            text_disabled: hex(0x8a8a8a),
+            shadow: Color::BLACK.with_alpha(28),
             danger: hex(0xb91c1c),
             danger_text: hex(0xffffff),
             ..Self::metrics(ThemeKind::Light)
@@ -92,6 +113,7 @@ impl Theme {
             content: hex(0x272727),
             control: hex(0x2d2d2d),
             control_hover: hex(0x383838),
+            control_pressed: hex(0x2a2a2a),
             surface_hover: hex(0x333333),
             surface_selected: hex(0x1e3a5f),
             border: hex(0x3d3d3d),
@@ -99,7 +121,13 @@ impl Theme {
             text_muted: hex(0xc8c8c8),
             text_faint: hex(0xa8a8a8),
             accent: hex(0x4cc2ff),
+            accent_hover: hex(0x6ecbff),
+            accent_pressed: hex(0x38a8e8),
             accent_text: hex(0x003354),
+            focus_ring: hex(0x4cc2ff),
+            divider: hex(0x333333),
+            text_disabled: hex(0x7a7a7a),
+            shadow: Color::BLACK.with_alpha(90),
             danger: hex(0xfca5a5),
             danger_text: hex(0x450a0a),
             ..Self::metrics(ThemeKind::Dark)
@@ -114,6 +142,9 @@ impl Theme {
         t.content = Color::rgb(0x16, 0x2c, 0x47).with_alpha(205);
         t.control = Color::WHITE.with_alpha(28);
         t.control_hover = Color::WHITE.with_alpha(46);
+        t.control_pressed = Color::WHITE.with_alpha(20);
+        t.divider = Color::WHITE.with_alpha(32);
+        t.shadow = Color::BLACK.with_alpha(110);
         t.surface_hover = Color::WHITE.with_alpha(34);
         t.surface_selected = Color::rgb(0x4c, 0xc2, 0xff).with_alpha(52);
         t.border = Color::WHITE.with_alpha(64);
@@ -124,6 +155,9 @@ impl Theme {
         t.text_muted = hex(0xd4d4d4);
         t.text_faint = hex(0xbdbdbd);
         t.accent = hex(0x7dd3fc);
+        t.accent_hover = hex(0x9adcff);
+        t.accent_pressed = hex(0x5cc4f5);
+        t.focus_ring = hex(0x7dd3fc);
         t.danger = hex(0xfda4af);
         t.radius_sm = 8.0;
         t.radius_md = 12.0;
@@ -159,6 +193,7 @@ impl Theme {
             content: Color::TRANSPARENT,
             control: Color::TRANSPARENT,
             control_hover: Color::TRANSPARENT,
+            control_pressed: Color::TRANSPARENT,
             surface_hover: Color::TRANSPARENT,
             surface_selected: Color::TRANSPARENT,
             border: Color::TRANSPARENT,
@@ -166,7 +201,13 @@ impl Theme {
             text_muted: Color::TRANSPARENT,
             text_faint: Color::TRANSPARENT,
             accent: Color::TRANSPARENT,
+            accent_hover: Color::TRANSPARENT,
+            accent_pressed: Color::TRANSPARENT,
             accent_text: Color::TRANSPARENT,
+            focus_ring: Color::TRANSPARENT,
+            divider: Color::TRANSPARENT,
+            text_disabled: Color::TRANSPARENT,
+            shadow: Color::TRANSPARENT,
             danger: Color::TRANSPARENT,
             danger_text: Color::TRANSPARENT,
             spacing_xs: 4.0,
@@ -257,6 +298,17 @@ impl Theme {
             }
             tint_alpha -= 4;
         }
+        // State tokens follow the chosen accent: hover/pressed
+        // step away from the surface (darker on light, lighter
+        // on dark), focus ring is the accent itself.
+        let away = if self.is_dark() {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        self.accent_hover = accent.lerp(away, 0.10);
+        self.accent_pressed = accent.lerp(away, 0.20);
+        self.focus_ring = accent;
         self.accent_text =
             if Color::WHITE.contrast_ratio(accent) >= hex(0x1a2233).contrast_ratio(accent) {
                 Color::WHITE
@@ -562,6 +614,31 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn state_tokens_present_and_follow_accent() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let t = Theme::for_kind(kind);
+            for c in [
+                t.control_pressed,
+                t.accent_hover,
+                t.accent_pressed,
+                t.focus_ring,
+                t.divider,
+                t.text_disabled,
+                t.shadow,
+            ] {
+                assert!(c.a > 0, "{kind:?} token transparent");
+            }
+            assert_ne!(t.control_pressed, t.control_hover);
+            assert_ne!(t.accent_hover, t.accent_pressed);
+        }
+        let t = Theme::light().with_accent(Color::rgb(0xe1, 0x1d, 0x48));
+        assert_eq!(t.focus_ring, t.accent);
+        assert!(t.accent_pressed.luminance() < t.accent.luminance());
+        let d = Theme::dark().with_accent(Color::rgb(0xe1, 0x1d, 0x48));
+        assert!(d.accent_pressed.luminance() > d.accent.luminance());
+    }
+
     #[test]
     fn hostile_metrics_are_sanitized() {
         let t = Theme::dark().with_metrics(f32::NAN, f32::INFINITY, f32::NAN);

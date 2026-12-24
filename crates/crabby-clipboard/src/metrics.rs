@@ -316,6 +316,11 @@ fn count_sentences(text: &str, words: usize) -> usize {
 /// Entry-gated metrics: sensitive entries are refused so
 /// even shape statistics cannot leak.
 pub fn entry_metrics(entry: &Entry) -> Result<TextMetrics, String> {
+    // Length first: no sensitivity scan/oracle for an
+    // over-cap forged entry.
+    if entry.text.len() > MAX_METRICS_INPUT_BYTES {
+        return Err("metrics input too large".into());
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are not measured".into());
     }
@@ -327,6 +332,9 @@ pub fn entry_metrics(entry: &Entry) -> Result<TextMetrics, String> {
 /// `entry_top_words`). Ties break alphabetically for
 /// determinism. `limit` is capped at 100.
 pub fn top_words(text: &str, limit: usize) -> Result<Vec<(String, usize)>, String> {
+    if limit == 0 {
+        return Err("top-words limit must be at least 1".into());
+    }
     if text.len() > MAX_METRICS_INPUT_BYTES {
         return Err("metrics input too large".into());
     }
@@ -345,6 +353,9 @@ pub fn top_words(text: &str, limit: usize) -> Result<Vec<(String, usize)>, Strin
 
 /// Entry-gated top words (sensitive refused).
 pub fn entry_top_words(entry: &Entry, limit: usize) -> Result<Vec<(String, usize)>, String> {
+    if entry.text.len() > MAX_METRICS_INPUT_BYTES {
+        return Err("metrics input too large".into());
+    }
     if entry.is_sensitive() {
         return Err("refused: sensitive entries are not measured".into());
     }

@@ -201,14 +201,20 @@ pub struct QuotaRoot {
 /// parenthesis; quoted strings honour `\\` escapes. Bounded:
 /// values over [`MAX_QUOTA_NAME_BYTES`] are refused.
 fn parse_string_or_atom(s: &str) -> Option<(String, &str)> {
-    let s = s.trim_start();
+    // No leading-whitespace repair: callers consume exactly one
+    // SP separator, so padding here is a malformed line.
     if let Some(rest) = s.strip_prefix('"') {
         let mut out = String::new();
         let mut chars = rest.char_indices();
         while let Some((i, c)) = chars.next() {
             match c {
                 '\\' => {
+                    // IMAP quoted-specials are DQUOTE and backslash
+                    // only; "\t" is not an escape, it is junk.
                     let (_, next) = chars.next()?;
+                    if next != '"' && next != '\\' {
+                        return None;
+                    }
                     out.push(next);
                 }
                 '"' => {
@@ -217,7 +223,7 @@ fn parse_string_or_atom(s: &str) -> Option<(String, &str)> {
                     }
                     return Some((out, &rest[i + 1..]));
                 }
-                c if c.is_control() => return None,
+                c if c.is_control() || crate::is_invisible_format(c) => return None,
                 c => out.push(c),
             }
             if out.len() > MAX_QUOTA_NAME_BYTES {
@@ -227,13 +233,63 @@ fn parse_string_or_atom(s: &str) -> Option<(String, &str)> {
         None
     } else {
         let end = s
-            .find(|c: char| c == ' ' || c == '(' || c == ')' || c.is_control())
+            .find(|c: char| c == ' ' || c == '(' || c == ')')
             .unwrap_or(s.len());
         if end == 0 || end > MAX_QUOTA_NAME_BYTES {
             return None;
         }
-        Some((s[..end].to_string(), &s[end..]))
+        let atom = &s[..end];
+        // IMAP atom-specials plus controls, whitespace (NBSP
+        // included), and invisible format characters mint no atom.
+        if atom.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || crate::is_invisible_format(c)
+                || matches!(c, '(' | ')' | '{' | '%' | '*' | '"' | '\\' | ']')
+        }) {
+            return None;
+        }
+        Some((atom.to_string(), &s[end..]))
     }
+}
+
+/// Canonical unsigned decimal: digits only, no sign, no leading
+/// zero unless the value is exactly zero.
+fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_canonical_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Exact `* <KEYWORD> ` prefix: single SP separators, keyword a
+/// whole token, no leading padding.
+fn strip_untagged_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let prefix_len = 2 + keyword.len() + 1;
+    let head = line.get(..prefix_len)?;
+    // The keyword prefix is pure ASCII; a multibyte char
+    // inside it must refuse, never slice mid-char.
+    if !head.is_ascii()
+        || !head[..2].eq("* ")
+        || !head[2..2 + keyword.len()].eq_ignore_ascii_case(keyword)
+        || !head.ends_with(' ')
+    {
+        return None;
+    }
+    Some(&line[prefix_len..])
 }
 
 fn valid_resource_name(name: &str) -> bool {
@@ -249,32 +305,35 @@ fn valid_resource_name(name: &str) -> bool {
 /// malformed one: a garbled quota line is ignored, never
 /// half-trusted. Duplicate resources keep the last report.
 pub fn parse_quota_response(line: &str) -> Option<MailboxQuota> {
-    let rest = line.trim().strip_prefix('*')?.trim_start();
-    let rest = strip_keyword(rest, "QUOTA")?;
+    let rest = strip_untagged_keyword(line, "QUOTA")?;
     let (root, rest) = parse_string_or_atom(rest)?;
-    let rest = rest.trim_start().strip_prefix('(')?;
-    let inner = rest.strip_suffix(')')?;
-    let mut tokens = inner.split_whitespace();
+    let inner = rest.strip_prefix(" (")?.strip_suffix(')')?;
     let mut resources: Vec<QuotaResource> = Vec::new();
-    loop {
-        let Some(name) = tokens.next() else { break };
-        let usage: u64 = tokens.next()?.parse().ok()?;
-        let limit: u64 = tokens.next()?.parse().ok()?;
-        if !valid_resource_name(name) {
+    if !inner.is_empty() {
+        // Single-SP token grammar: tabs, NBSP, doubled or edge
+        // spaces are a malformed line, never repaired.
+        let tokens: Vec<&str> = inner.split(' ').collect();
+        if tokens.len() % 3 != 0 || tokens.iter().any(|t| t.is_empty()) {
             return None;
         }
-        let resource = QuotaResource {
-            name: name.to_ascii_uppercase(),
-            usage,
-            limit,
-        };
-        if let Some(existing) = resources.iter_mut().find(|r| r.name == resource.name) {
-            *existing = resource;
-        } else {
-            if resources.len() >= MAX_QUOTA_RESOURCES {
+        for triple in tokens.chunks_exact(3) {
+            let (name, usage, limit) = (triple[0], triple[1], triple[2]);
+            if !valid_resource_name(name) {
                 return None;
             }
-            resources.push(resource);
+            let resource = QuotaResource {
+                name: name.to_ascii_uppercase(),
+                usage: parse_canonical_u64(usage)?,
+                limit: parse_canonical_u64(limit)?,
+            };
+            if let Some(existing) = resources.iter_mut().find(|r| r.name == resource.name) {
+                *existing = resource;
+            } else {
+                if resources.len() >= MAX_QUOTA_RESOURCES {
+                    return None;
+                }
+                resources.push(resource);
+            }
         }
     }
     Some(MailboxQuota { root, resources })
@@ -284,15 +343,11 @@ pub fn parse_quota_response(line: &str) -> Option<MailboxQuota> {
 /// line. A mailbox with no quota roots is a valid answer
 /// (empty `roots`), distinct from a malformed line.
 pub fn parse_quotaroot_response(line: &str) -> Option<QuotaRoot> {
-    let rest = line.trim().strip_prefix('*')?.trim_start();
-    let rest = strip_keyword(rest, "QUOTAROOT")?;
+    let rest = strip_untagged_keyword(line, "QUOTAROOT")?;
     let (mailbox, mut rest) = parse_string_or_atom(rest)?;
     let mut roots = Vec::new();
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
-        }
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(' ')?;
         let (root, tail) = parse_string_or_atom(rest)?;
         if roots.len() >= MAX_QUOTA_ROOTS {
             return None;
@@ -303,21 +358,6 @@ pub fn parse_quotaroot_response(line: &str) -> Option<QuotaRoot> {
         rest = tail;
     }
     Some(QuotaRoot { mailbox, roots })
-}
-
-fn strip_keyword<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
-    let head = s.get(..keyword.len())?;
-    if !head.eq_ignore_ascii_case(keyword) {
-        return None;
-    }
-    let tail = &s[keyword.len()..];
-    // Keyword must be a whole token: `QUOTAROOT` must not parse
-    // as `QUOTA` + `ROOT...`, and vice versa.
-    if tail.is_empty() || tail.starts_with(' ') {
-        Some(tail)
-    } else {
-        None
-    }
 }
 
 /// Collect every quota line from a command's untagged
@@ -366,7 +406,10 @@ pub fn quota_resources_from_capabilities(capabilities: &[String]) -> Vec<String>
 pub fn capabilities_offer_quota(capabilities: &[String]) -> bool {
     capabilities.iter().any(|c| {
         let upper = c.to_ascii_uppercase();
-        upper == "QUOTA" || upper.starts_with("QUOTA=RES-")
+        upper == "QUOTA"
+            || upper
+                .strip_prefix("QUOTA=RES-")
+                .is_some_and(valid_resource_name)
     })
 }
 
@@ -528,68 +571,96 @@ impl QuotaBook {
     }
 
     pub fn deserialize(text: &str) -> QuotaBook {
+        // Exact writer format: the header is required, lines are
+        // LF-terminated with no blanks/CRs, numerics canonical,
+        // and any malformed line poisons its whole snapshot
+        // rather than stacking a partial one.
         let mut book = QuotaBook::default();
+        if !text.ends_with('\n') || text.contains('\r') {
+            return book;
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-quota\tv1") {
+            return book;
+        }
+        let field_ok = |value: &str| {
+            value.len() <= MAX_QUOTA_NAME_BYTES
+                && value.chars().all(|c| {
+                    !crate::is_invisible_format(c)
+                        && (!c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                })
+        };
         let mut current: Option<QuotaSnapshot> = None;
-        for line in text.lines().take(8192) {
+        let mut poisoned = false;
+        let mut seen: Vec<(String, String)> = Vec::new();
+        for line in lines.take(8192) {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
                 ["snap", account, mailbox, root, fetched] => {
                     if let Some(done) = current.take() {
-                        book.upsert(done);
+                        if !poisoned {
+                            book.upsert(done);
+                        }
                     }
-                    let (Some(account_id), Some(mailbox), Some(root)) = (
-                        unescape_field(account),
-                        unescape_field(mailbox),
-                        unescape_field(root),
-                    ) else {
-                        continue;
-                    };
-                    if account_id.len() > MAX_QUOTA_NAME_BYTES
-                        || mailbox.len() > MAX_QUOTA_NAME_BYTES
-                        || root.len() > MAX_QUOTA_NAME_BYTES
-                    {
-                        continue;
+                    poisoned = false;
+                    let parsed = (|| {
+                        let account_id = unescape_field(account)?;
+                        let mailbox = unescape_field(mailbox)?;
+                        let root = unescape_field(root)?;
+                        if !field_ok(&account_id) || !field_ok(&mailbox) || !field_ok(&root) {
+                            return None;
+                        }
+                        let fetched_at_unix = parse_canonical_i64(fetched)?;
+                        let key = (account_id.clone(), root.clone());
+                        if seen.contains(&key) {
+                            return None;
+                        }
+                        seen.push(key);
+                        Some(QuotaSnapshot {
+                            account_id,
+                            mailbox,
+                            quota: MailboxQuota {
+                                root,
+                                resources: Vec::new(),
+                            },
+                            fetched_at_unix,
+                        })
+                    })();
+                    match parsed {
+                        Some(snap) => current = Some(snap),
+                        None => poisoned = true,
                     }
-                    let Ok(fetched_at_unix) = fetched.parse::<i64>() else {
-                        continue;
-                    };
-                    current = Some(QuotaSnapshot {
-                        account_id,
-                        mailbox,
-                        quota: MailboxQuota {
-                            root,
-                            resources: Vec::new(),
-                        },
-                        fetched_at_unix,
-                    });
                 }
                 ["res", name, usage, limit] => {
-                    let Some(snap) = current.as_mut() else {
-                        continue;
-                    };
-                    let (Some(name), Ok(usage), Ok(limit)) = (
-                        unescape_field(name),
-                        usage.parse::<u64>(),
-                        limit.parse::<u64>(),
-                    ) else {
-                        continue;
-                    };
-                    if !valid_resource_name(&name)
-                        || snap.quota.resources.len() >= MAX_QUOTA_RESOURCES
-                    {
-                        continue;
+                    let ok = (|| {
+                        let snap = current.as_mut()?;
+                        let name = unescape_field(name)?;
+                        // Writer stores the upper-cased name verbatim.
+                        if !valid_resource_name(&name)
+                            || name != name.to_ascii_uppercase()
+                            || snap.quota.resources.iter().any(|r| r.name == name)
+                            || snap.quota.resources.len() >= MAX_QUOTA_RESOURCES
+                        {
+                            return None;
+                        }
+                        snap.quota.resources.push(QuotaResource {
+                            name,
+                            usage: parse_canonical_u64(usage)?,
+                            limit: parse_canonical_u64(limit)?,
+                        });
+                        Some(())
+                    })();
+                    if ok.is_none() {
+                        poisoned = true;
                     }
-                    snap.quota.resources.push(QuotaResource {
-                        name: name.to_ascii_uppercase(),
-                        usage,
-                        limit,
-                    });
                 }
-                _ => {}
+                _ => poisoned = true,
             }
         }
         if let Some(done) = current.take() {
-            book.upsert(done);
+            if !poisoned {
+                book.upsert(done);
+            }
         }
         book
     }
@@ -722,7 +793,7 @@ mod tests {
         book.upsert(QuotaSnapshot {
             account_id: "account-1".into(),
             mailbox: "INBOX".into(),
-            quota: parse_quota_response("* QUOTA \"#user/a\\tb\" (STORAGE 900 1000)").unwrap(),
+            quota: parse_quota_response("* QUOTA \"#user/a\\\\b\" (STORAGE 900 1000)").unwrap(),
             fetched_at_unix: 1_700_000_000,
         });
         let back = QuotaBook::deserialize(&book.serialize());
@@ -778,5 +849,46 @@ mod tests {
             let _ = parse_quota_response(s);
             let _ = parse_quotaroot_response(s);
         }
+    }
+
+    #[test]
+    fn proof133_canonical_quota_lines_and_book() {
+        for bad in [
+            " * QUOTA \"\" (STORAGE 10 512)",
+            "* QUOTA \"\" (STORAGE 10 512) ",
+            "*  QUOTA \"\" (STORAGE 10 512)",
+            "* QUOTA  \"\" (STORAGE 10 512)",
+            "* QUOTA \"\"  (STORAGE 10 512)",
+            "* QUOTA \"\" ( STORAGE 10 512)",
+            "* QUOTA \"\" (STORAGE 10 512 )",
+            "* QUOTA \"\" (STORAGE\t10 512)",
+            "* QUOTA \"\" (STORAGE\u{a0}10 512)",
+            "* QUOTA \"\" (STORAGE +10 512)",
+            "* QUOTA \"\" (STORAGE 010 512)",
+            "* QUOTA \"\" (STORAGE 10 0512)",
+            "* QUOTA \"#user/a\\tb\" (STORAGE 10 512)",
+            "* QUOTA \"#user/\u{202e}alice\" (STORAGE 10 512)",
+            "* QUOTA #user/\u{200b}alice (STORAGE 10 512)",
+            "* QUOTAROOT INBOX  \"#user/alice\"",
+            "* QUOTAROOT INBOX \"#user/alice\" ",
+        ] {
+            assert!(parse_quota_response(bad).is_none(), "{bad:?}");
+            assert!(parse_quotaroot_response(bad).is_none(), "{bad:?}");
+        }
+        // Canonical pins stay valid, including zero and an escaped
+        // backslash in a quoted root.
+        assert!(parse_quota_response("* QUOTA \"#user/a\\\\b\" (STORAGE 0 512)").is_some());
+        // The snapshot book is an exact writer format: header is
+        // required, numerics are canonical, and a duplicate
+        // resource poisons its snapshot instead of stacking.
+        let no_header = "snap\ta\tINBOX\troot\t1000\nres\tSTORAGE\t1\t2\n";
+        assert!(QuotaBook::deserialize(no_header).snapshots.is_empty());
+        let dup = "crabby-quota\tv1\nsnap\ta\tINBOX\troot\t1000\n\
+                   res\tSTORAGE\t1\t2\nres\tstorage\t3\t4\n";
+        assert!(QuotaBook::deserialize(dup).snapshots.is_empty());
+        let padded = "crabby-quota\tv1\nsnap\ta\tINBOX\troot\t01000\nres\tSTORAGE\t1\t2\n";
+        assert!(QuotaBook::deserialize(padded).snapshots.is_empty());
+        let good = "crabby-quota\tv1\nsnap\ta\tINBOX\troot\t1000\nres\tSTORAGE\t1\t2\n";
+        assert_eq!(QuotaBook::deserialize(good).snapshots.len(), 1);
     }
 }

@@ -1411,12 +1411,23 @@ pub fn parse_smart_health(text: &str) -> SmartStatus {
     for line in text.lines() {
         let l = line.to_ascii_lowercase();
         if l.contains("overall-health") || l.contains("smart health status") {
-            if l.contains("passed") || l.trim_end().ends_with("ok") {
-                return SmartStatus::Passed;
-            }
-            if l.contains("failed") || l.contains("failing") {
+            // Whole-word result tokens only, failure first: a
+            // substring scan read "FAILED! … has not passed" as
+            // Passed because "passed" was checked first.
+            let words: Vec<&str> = l
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| !w.is_empty())
+                .collect();
+            if words.iter().any(|w| matches!(*w, "failed" | "failing")) {
                 return SmartStatus::Failed;
             }
+            let negated = words
+                .windows(2)
+                .any(|w| matches!(w[0], "not" | "never") && matches!(w[1], "passed" | "ok"));
+            if !negated && words.iter().any(|w| matches!(*w, "passed" | "ok")) {
+                return SmartStatus::Passed;
+            }
+            return SmartStatus::Unknown;
         }
     }
     SmartStatus::Unknown
@@ -3050,5 +3061,16 @@ mod executor_tests {
         let v = parse_fsutil_diskfree(fs, "C:").unwrap();
         assert_eq!((v.total_bytes, v.available_bytes), (987_654, 123_456));
         assert_eq!(parse_fsutil_diskfree("nope", "C:"), None);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_smart_not_passed_is_not_passed() {
+        let text =
+            "SMART overall-health self-assessment test result: FAILED! Disk has not passed\n";
+        assert_eq!(parse_smart_health(text), SmartStatus::Failed);
     }
 }
