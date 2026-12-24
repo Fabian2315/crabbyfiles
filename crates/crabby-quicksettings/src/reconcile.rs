@@ -279,14 +279,27 @@ pub fn reconcile(
             },
             DriftKind::Brightness { actual, .. } => match policy {
                 ReconcilePolicy::AdoptActual => {
+                    // Only claim an update that changed the
+                    // model (proof22): adopting a dark panel
+                    // (0) clamps back to the floor, and
+                    // claiming updated every tick never
+                    // converges.
+                    let before = state.brightness;
                     state.set_persisted_slider(Slider::Brightness, *actual);
-                    outcome.model_updated = true;
+                    if state.brightness != before {
+                        outcome.model_updated = true;
+                    }
                 }
                 ReconcilePolicy::EnforceModel => {
-                    outcome.changes_to_confirm.push(Change::Slider(
-                        Slider::Brightness,
-                        state.slider(Slider::Brightness),
-                    ));
+                    // A below-floor model value is not a
+                    // confirmable change (proof22): the
+                    // backend refuses it.
+                    if state.brightness >= Slider::Brightness.floor() {
+                        outcome.changes_to_confirm.push(Change::Slider(
+                            Slider::Brightness,
+                            state.slider(Slider::Brightness),
+                        ));
+                    }
                 }
             },
             DriftKind::PowerProfile { actual, .. } => match policy {
@@ -603,5 +616,42 @@ mod proof17_tests {
                 change.describe()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_adopt_dark_panel_does_not_claim_update_forever() {
+        let mut state = QuickState::default();
+        state.brightness = 5;
+        let probe = Probe {
+            brightness_pct: Some(0),
+            ..Default::default()
+        };
+        let first = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        let second = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        assert!(
+            !first.model_updated && !second.model_updated,
+            "non-convergent adoption claimed update"
+        );
+    }
+    #[test]
+    fn proof22_enforce_below_floor_brightness_not_confirmable() {
+        let mut state = QuickState::default();
+        state.brightness = 0;
+        let probe = Probe {
+            brightness_pct: Some(70),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::EnforceModel);
+        assert!(
+            !out.changes_to_confirm
+                .iter()
+                .any(|c| matches!(c, Change::Slider(Slider::Brightness, 0))),
+            "{:?}",
+            out.changes_to_confirm
+        );
     }
 }

@@ -60,7 +60,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     // past the cap is not walked to find printable text.
     for c in text
         .chars()
-        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .take(max_chars.saturating_mul(32).saturating_add(1024))
     {
         // Canonical extended set (proof105): the narrower list
         // missed Mongolian separators, deprecated formats,
@@ -79,7 +79,14 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         }
         if pending_space {
             if chars >= max_chars {
-                break;
+                // More printable text past the cap: mark the
+                // truncation instead of looking complete
+                // (proof22).
+                if max_chars > 0 {
+                    out.pop();
+                    out.push('…');
+                }
+                return out;
             }
             out.push(' ');
             chars += 1;
@@ -1221,6 +1228,18 @@ mod proof21_tests {
             next_focus(&nodes, None, false).as_deref(),
             Some("workspace:0")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_sanitise_hostile_prefix_does_not_erase_text() {
+        let s = sanitize_display_text(&format!("{}Secret", "\u{200b}".repeat(400)), 80);
+        assert_eq!(s, "Secret");
+        let t = sanitize_display_text(&format!("{} y", "x".repeat(80)), 80);
+        assert!(t.ends_with('…'), "truncation unmarked: {t:?}");
     }
 }
 

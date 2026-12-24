@@ -729,14 +729,20 @@ impl QuickState {
         if self.dnd {
             parts.push("Do Not Disturb".to_string());
         }
-        parts.push(format!(
-            "Brightness {}%",
-            Slider::Brightness.clamp(self.brightness as i32)
-        ));
+        // Forged out-of-range percents are unknown, not
+        // clamped into plausible readings (proof22),
+        // matching the agent snapshot.
+        if (Slider::Brightness.floor()..=100).contains(&self.brightness) {
+            parts.push(format!("Brightness {}%", self.brightness));
+        } else {
+            parts.push("Brightness unknown".to_string());
+        }
         parts.push(if self.muted {
             "Muted".to_string()
+        } else if self.volume <= 100 {
+            format!("Volume {}%", self.volume)
         } else {
-            format!("Volume {}%", Slider::Volume.clamp(self.volume as i32))
+            "Volume unknown".to_string()
         });
         if let Some(b) = &self.battery {
             parts.push(b.label());
@@ -1009,10 +1015,20 @@ impl QuickState {
                     if self.airplane {
                         out.push(Change::Toggle(Toggle::Airplane, false));
                     }
-                    if !self.wifi && self.saved_radios.map(|(w, _)| !w).unwrap_or(true) {
+                    // Saved radios only restore via an
+                    // airplane-off transition (proof22):
+                    // with airplane already off, nothing
+                    // restores them, so plan the radio
+                    // changes explicitly.
+                    let saved = if self.airplane {
+                        self.saved_radios
+                    } else {
+                        None
+                    };
+                    if !self.wifi && saved.map(|(w, _)| !w).unwrap_or(true) {
                         out.push(Change::Toggle(Toggle::Wifi, true));
                     }
-                    if !self.bluetooth && self.saved_radios.map(|(_, b)| !b).unwrap_or(true) {
+                    if !self.bluetooth && saved.map(|(_, b)| !b).unwrap_or(true) {
                         out.push(Change::Toggle(Toggle::Bluetooth, true));
                     }
                 } else if !self.airplane && (self.wifi || self.bluetooth) {
@@ -1356,7 +1372,17 @@ impl QuickState {
                 id: format!("slider:{}", s.id()),
                 role: AccessRole::Slider,
                 label: s.label().into(),
-                value: format!("{} percent", self.slider(s)),
+                value: {
+                    let raw = match s {
+                        Slider::Brightness => self.brightness,
+                        Slider::Volume => self.volume,
+                    };
+                    if (s.floor()..=100).contains(&raw) {
+                        format!("{raw} percent")
+                    } else {
+                        "unknown".to_string()
+                    }
+                },
                 detail: if s == Slider::Volume && self.muted {
                     "Output is muted".into()
                 } else if s == Slider::Brightness {
@@ -1373,7 +1399,11 @@ impl QuickState {
             role: AccessRole::Switch,
             label: "Mute".into(),
             value: if self.muted { "on" } else { "off" }.into(),
-            detail: format!("Volume stays at {} percent", self.slider(Slider::Volume)),
+            detail: if self.volume <= 100 {
+                format!("Volume stays at {} percent", self.volume)
+            } else {
+                "Volume unknown".to_string()
+            },
             enabled: true,
             focusable: true,
         });
@@ -2003,5 +2033,57 @@ mod proof19_tests {
         };
         let label = battery.label();
         assert!(!label.contains("about"), "zero estimate: {label}");
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_summary_forged_sliders_unknown_not_clamped() {
+        let mut s = QuickState::default();
+        s.brightness = 255;
+        s.volume = 200;
+        s.muted = false;
+        let line = s.summary_line();
+        assert!(!line.contains("100%"), "clamped reading: {line}");
+        assert!(
+            line.to_lowercase().contains("unknown"),
+            "not unknown: {line}"
+        );
+        s.brightness = 0;
+        assert!(
+            !s.summary_line().contains("Brightness 5%"),
+            "floor repaired: {}",
+            s.summary_line()
+        );
+    }
+    #[test]
+    fn proof22_saved_radios_ignored_when_airplane_off() {
+        let mut s = QuickState::default();
+        s.wifi = false;
+        s.bluetooth = false;
+        s.airplane = false;
+        s.set_saved_radios(Some((true, true)));
+        let changes = s.group_master_changes(ToggleGroup::Radios, true);
+        assert!(
+            changes.contains(&Change::Toggle(Toggle::Wifi, true)),
+            "{changes:?}"
+        );
+        assert!(
+            changes.contains(&Change::Toggle(Toggle::Bluetooth, true)),
+            "{changes:?}"
+        );
+    }
+    #[test]
+    fn proof22_schedule_status_minute_does_not_wrap() {
+        // DaySchedule fields/minutes normalize by design
+        // (pinned spec); the status surface must not wrap
+        // a broken minute-of-day into a real time, matching
+        // the agent/reconcile refusal.
+        let mut s = QuickState::default();
+        s.night_schedule = Some(DaySchedule::new(19 * 60, 7 * 60));
+        assert_eq!(s.schedule_status(2640).night_light, None);
+        assert!(s.schedule_changes(2640).is_empty());
     }
 }

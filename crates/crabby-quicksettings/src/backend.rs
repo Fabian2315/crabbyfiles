@@ -2588,3 +2588,16 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_rfkill_unknown_type_blocks_verified_off() {
+        let text = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n1: mystery0: Banana\n\tSoft blocked: no\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
+            None
+        );
+    }
+}

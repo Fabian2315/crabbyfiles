@@ -329,6 +329,11 @@ impl TaskbarProgress {
             0.0
         };
         if !self.windows.contains_key(&window_id) && self.windows.len() >= MAX_TRACKED_WINDOWS {
+            // Dead reports must not crowd out live windows
+            // (proof22): expire stale entries first.
+            self.expire_stale(now_unix);
+        }
+        if !self.windows.contains_key(&window_id) && self.windows.len() >= MAX_TRACKED_WINDOWS {
             return Err(ReportError::CapacityFull);
         }
         let caption = caption.and_then(sanitize_caption);
@@ -701,5 +706,28 @@ mod proof5_tests {
             .unwrap();
         assert_eq!(m.expire_stale(1_700_000_000), 1);
         assert!(m.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_stale_reports_do_not_crowd_out_new_window() {
+        let mut m = TaskbarProgress::new();
+        for i in 0..MAX_TRACKED_WINDOWS as u64 {
+            m.report(i + 1, "files", ProgressState::Normal, 0.5, None, 0)
+                .unwrap();
+        }
+        assert!(m
+            .report(
+                9999,
+                "files",
+                ProgressState::Normal,
+                0.5,
+                None,
+                STALE_AFTER_SECS + 1
+            )
+            .is_ok());
     }
 }

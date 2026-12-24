@@ -258,10 +258,11 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // poisoning: if the prior row was accepted (in
         // sig_by_name/sig_by_uid), fall through so a differing
         // duplicate poisons both instead of first-wins.
-        // Canonical uid AND gid decimal spellings, mirroring
+        // Canonical uid/gid decimal spellings, mirroring
         // lock: sign/leading-zero/whitespace forms are not
-        // the identity other passwd readers resolve, and a
-        // non-canonical row claims no uid.
+        // the identity other passwd readers resolve. A
+        // non-canonical uid claims no uid; a canonical uid
+        // with a bad gid still claims it (proof22).
         let canonical_id = |v: &str| -> Option<u32> {
             if v.is_empty()
                 || v.len() > 10
@@ -272,10 +273,13 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             }
             v.parse::<u32>().ok().filter(|n| *n != u32::MAX)
         };
-        let canonical = match (canonical_id(f[2]), canonical_id(f[3])) {
-            (Some(uid), Some(_gid)) => Some(uid),
-            _ => None,
-        };
+        // The uid claim depends only on the uid spelling
+        // (proof22): NSS resolves this row for the uid
+        // whatever the gid spelling, so a bad gid filters
+        // the row out below but must not let a later twin
+        // steal the uid.
+        let canonical = canonical_id(f[2]);
+        let gid_canonical = canonical_id(f[3]).is_some();
         let name_shadowed = seen_names.contains(username) && !sig_by_name.contains_key(username);
         seen_names.insert(username.to_string());
         let uid_shadowed = match canonical {
@@ -298,6 +302,9 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         let Some(uid) = canonical else {
             continue;
         };
+        if !gid_canonical {
+            continue;
+        }
         // Locked (`!`/`!$6$...`) and passwordless (empty) rows
         // are not sign-in targets a greeter may offer as ready
         // (proof14); control/format/space in the field is not
@@ -1713,6 +1720,19 @@ mod proof20_tests {
         assert!(
             parse_desktop_session("x", text, SessionKind::Wayland, "/x").is_none(),
             "wrapper TryExec listed session"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_bad_gid_first_row_still_claims_uid() {
+        let users = parse_passwd("alice:x:1000:01000:Alice:/home/alice:/bin/bash\nbob:x:1000:1000:Bob:/home/bob:/bin/bash\n");
+        assert!(
+            users.iter().all(|u| u.username != "bob"),
+            "later twin stole uid: {users:?}"
         );
     }
 }

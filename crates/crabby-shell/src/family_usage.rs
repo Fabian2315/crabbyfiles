@@ -98,9 +98,9 @@ fn invalid_data(msg: String) -> io::Error {
 fn validate_child(child: &str) -> io::Result<()> {
     let ok = !child.is_empty()
         && child.len() <= settings_family::MAX_NAME_LEN
-        && child
-            .chars()
-            .all(|c| !c.is_control() && c != '=' && c != ':')
+        && child.chars().all(|c| {
+            !c.is_control() && !settings_family::is_format_spoof(c) && c != '=' && c != ':'
+        })
         && !child.starts_with(' ')
         && !child.ends_with(' ');
     if ok {
@@ -776,5 +776,20 @@ mod proof15_tests {
             used_minutes(&r, "Kid", "2026-12-18").is_err(),
             "case-variant duplicate entries must be corrupt state"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_bidi_child_name_refused() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-proof22-family-{}", std::process::id()));
+        let roots = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        assert!(record_usage(&roots, "Kid\u{202e}", "2026-12-18", 15).is_err());
     }
 }

@@ -69,7 +69,8 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
                     | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-                    | '\u{E0000}'..='\u{E007F}'
+                    | '\u{FFF0}'..='\u{FFF8}'
+                    | '\u{E0000}'..='\u{E00FF}'
                     | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
                     | '\u{3164}' | '\u{FFA0}'
                     // Invisible operators, deprecated format
@@ -1025,5 +1026,18 @@ mod proof21_tests {
                 .any(|d| d.code == "unsanitised-label" || d.code == "too-many-users"),
             "hostile label past the 512 cap diagnosed clean: {diags:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_tag_and_format_holes_are_not_clean_labels() {
+        for c in ['\u{e0000}', '\u{2065}', '\u{fff0}', '\u{e0080}'] {
+            let label = format!("a{c}b");
+            assert!(!is_clean_label(&label, 80), "U+{:04X} clean", c as u32);
+            assert_eq!(sanitize_display_text(&label, 80), "ab");
+        }
     }
 }

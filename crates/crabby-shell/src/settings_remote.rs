@@ -294,6 +294,11 @@ impl RemoteSettings {
     /// Non-fatal concerns worth surfacing next to the rows.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        // Invalid forged state never reports clean
+        // (proof22).
+        if self.validate().is_err() {
+            out.push("Remote settings are invalid and will not be applied".into());
+        }
         if self.desktop.enabled && !self.desktop.require_network_level_auth {
             out.push(
                 "Network Level Authentication is off; anyone who can reach the port \
@@ -713,5 +718,23 @@ mod proof20_tests {
             "enabled desktop emptied"
         );
         assert_eq!(s.allowed_users.len(), 2, "state mutated on refusal");
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_invalid_remote_state_warns_not_clean() {
+        let mut s = RemoteSettings::default();
+        s.desktop.enabled = true;
+        s.desktop.port = 0;
+        s.assistance.enabled = true;
+        s.assistance.require_password = false;
+        assert!(s.validate().is_err());
+        assert!(
+            !s.warnings().is_empty(),
+            "invalid state reported no concerns"
+        );
     }
 }

@@ -117,6 +117,11 @@ impl TaskbarLayer {
     /// presentation planner pins, so the frame is accepted
     /// instead of rejected as a scale mismatch.
     pub fn device_size(&self) -> Option<(u32, u32)> {
+        // Forged scale/closed state gets the same gate
+        // on_event enforces (proof22).
+        if self.closed || !self.scale.is_finite() || self.scale <= 0.0 || self.scale > 8.0 {
+            return None;
+        }
         let logical = self.logical?;
         let scale_120 = ((self.scale * 120.0).round() as u32).max(1);
         Some(expected_device_size(logical, scale_120))
@@ -348,5 +353,29 @@ mod proof14_tests {
             assert_eq!(layer.on_event(ev, 800.0, 56.0), TaskbarAction::Ignored);
         }
         assert_eq!((layer.logical, layer.scale), (Some((1920, 56)), 1.0));
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_device_size_refuses_forged_scale_and_closed() {
+        for (scale, closed) in [
+            (f32::NAN, false),
+            (f32::INFINITY, false),
+            (0.0, false),
+            (100.0, false),
+            (1.0, true),
+        ] {
+            let layer = TaskbarLayer {
+                id: 7,
+                requested_h: 56,
+                logical: Some((1920, 56)),
+                scale,
+                closed,
+            };
+            assert_eq!(layer.device_size(), None, "scale {scale} closed {closed}");
+        }
     }
 }

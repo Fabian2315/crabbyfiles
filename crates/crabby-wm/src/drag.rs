@@ -102,7 +102,9 @@ impl SizeConstraints {
         w = clamp_size(w, c.min_w, c.max_w);
         h = clamp_size(h, c.min_h, c.max_h);
         if c.aspect_milli > 0 {
-            let want_h = ((w as i64 * 1000) / c.aspect_milli as i64) as i32;
+            // Saturate, never wrap through i32 (proof22).
+            let want_h = ((w as i64 * 1000) / c.aspect_milli as i64)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             let clamped_h = clamp_size(want_h, c.min_h, c.max_h);
             if clamped_h == want_h.max(1) || want_h >= c.min_h {
                 h = clamped_h.max(1);
@@ -110,7 +112,8 @@ impl SizeConstraints {
                 // Height floor forces a wider window.
                 h = c.min_h;
                 w = clamp_size(
-                    ((h as i64 * c.aspect_milli as i64) / 1000) as i32,
+                    ((h as i64 * c.aspect_milli as i64) / 1000)
+                        .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                     c.min_w,
                     c.max_w,
                 );
@@ -1100,5 +1103,21 @@ mod proof7b_tests {
             &[Geo::new(0, 0, 1920, 1080)],
             32
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_aspect_height_saturates_not_wraps() {
+        let c = SizeConstraints {
+            aspect_milli: 100,
+            ..Default::default()
+        };
+        let (_, h) = c.apply(2_000_000_000, 10);
+        assert!(h > 1_000_000, "aspect height wrapped to {h}");
+        let (_, h2) = c.apply(500_000_000, 10);
+        assert_eq!(h2, i32::MAX);
     }
 }

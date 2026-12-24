@@ -139,7 +139,7 @@ impl std::error::Error for FamilyError {}
 /// child name carrying one renders as a different string
 /// than the one matched, so the restriction never fires
 /// (proof19).
-fn is_format_spoof(c: char) -> bool {
+pub(crate) fn is_format_spoof(c: char) -> bool {
     matches!(c,
         '\u{200b}'..='\u{200f}'
         | '\u{202a}'..='\u{202e}'

@@ -270,7 +270,11 @@ pub fn portal_handle_path(unique_name: &str, token: &str) -> String {
 fn unique_dest(dir: &Path, unix_secs: i64, offset_secs: i64, ext: &str) -> PathBuf {
     let name = crate::screenshot_filename(unix_secs, offset_secs);
     let stem = name.trim_end_matches(".png");
-    for n in 0..1000 {
+    // Never return an existing path (proof22): the old
+    // overflow fallback was returned unchecked and the
+    // copy overwrote it. Keep searching suffixes, then
+    // pid-qualified overflow names.
+    for n in 0..100_000 {
         let p = if n == 0 {
             dir.join(format!("{stem}.{ext}"))
         } else {
@@ -280,7 +284,16 @@ fn unique_dest(dir: &Path, unix_secs: i64, offset_secs: i64, ext: &str) -> PathB
             return p;
         }
     }
-    dir.join(format!("{stem}-overflow.{ext}"))
+    for n in 0..100_000 {
+        let p = dir.join(format!("{stem}-overflow-{}-{n}.{ext}", std::process::id()));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!(
+        "{stem}-overflow-{}-final.{ext}",
+        std::process::id()
+    ))
 }
 
 /// Parse a portal Request `Response` body `(response, results)`:
@@ -1152,5 +1165,31 @@ mod proof9_tests {
         assert!(file_uri_to_path("file:///tmp/ok.png").is_some());
         let h = portal_handle_path("", "");
         assert!(!h.ends_with("//") && !h.contains("//"), "{h}");
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_unique_dest_never_returns_existing_after_exhaustion() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof22-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = crate::screenshot_filename(0, 0);
+        let stem = name.trim_end_matches(".png").to_string();
+        for n in 0..1000 {
+            let f = if n == 0 {
+                format!("{stem}.png")
+            } else {
+                format!("{stem}-{n}.png")
+            };
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::fs::write(dir.join(format!("{stem}-overflow.png")), b"sentinel").unwrap();
+        let dest = unique_dest(&dir, 0, 0, "png");
+        assert!(!dest.exists(), "returned existing {dest:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

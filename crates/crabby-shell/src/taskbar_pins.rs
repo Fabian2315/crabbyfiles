@@ -32,10 +32,21 @@ pub const MAX_BADGE_APPS: usize = 256;
 pub const MAX_JUMP_LIST_APPS: usize = 256;
 const MAX_PERSIST_LINE_CHARS: usize = 2_048;
 
+fn is_spoof(c: char) -> bool {
+    // Bidi/format/tag spoof kit (proof22): a pin label
+    // carrying one renders as a different app.
+    matches!(c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{180b}'..='\u{180e}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{00ad}'
+        | '\u{feff}' | '\u{fff0}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e00ff}')
+}
+
 fn clean_id(id: &str) -> Option<String> {
     let id = id.trim();
     let ok = (1..=128).contains(&id.len())
-        && !id.chars().any(|c| c.is_control())
+        && !id.chars().any(|c| c.is_control() || is_spoof(c))
         && !id.contains(['\t', '\n', '\r']);
     ok.then(|| id.to_string())
 }
@@ -44,10 +55,13 @@ fn clean_label(label: &str, max: usize) -> Option<String> {
     let label = label.trim();
     // Tab is allowed: persistence escapes it (%09) and a
     // label that serializes must deserialize back. Other
-    // control characters are rejected.
+    // control characters and bidi/format spoof kit
+    // (proof22) are rejected.
     let ok = !label.is_empty()
         && label.chars().count() <= max
-        && !label.chars().any(|c| c.is_control() && c != '\t');
+        && !label
+            .chars()
+            .any(|c| (c.is_control() && c != '\t') || is_spoof(c));
     ok.then(|| label.to_string())
 }
 
@@ -243,8 +257,8 @@ impl PinStore {
         // Records are exact: `pin<TAB>id<TAB>label`, strict
         // escapes; foreign escapes drop the line, trailing
         // fields are ignored for forward compatibility.
-        // First occurrence fixes order; a duplicate
-        // only refreshes the label (pin() semantics).
+        // First occurrence fixes order and label
+        // (proof22 first-wins for the file format).
         for line in text
             .lines()
             .filter(|l| l.chars().count() <= MAX_PERSIST_LINE_CHARS)
@@ -255,7 +269,13 @@ impl PinStore {
                 continue;
             }
             if let (Some(id), Some(label)) = (unesc(parts[1]), unesc(parts[2])) {
-                let _ = store.pin(&id, &label, None);
+                // Persisted duplicates are first-wins
+                // (proof22): an appended copy must not flip
+                // the declared label (pin() refresh is the
+                // interactive path, not the file format).
+                if !store.is_pinned(&id) {
+                    let _ = store.pin(&id, &label, None);
+                }
             }
         }
         store
@@ -397,8 +417,10 @@ pub struct JumpList {
 fn clean_recent(item: &str) -> Option<String> {
     clean_id(item).or_else(|| {
         let t = item.trim();
-        (!t.is_empty() && t.chars().count() <= 512 && !t.chars().any(|c| c.is_control()))
-            .then(|| t.to_string())
+        (!t.is_empty()
+            && t.chars().count() <= 512
+            && !t.chars().any(|c| c.is_control() || is_spoof(c)))
+        .then(|| t.to_string())
     })
 }
 
@@ -1104,5 +1126,18 @@ mod proof20_tests {
             fn mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32;
         }
         unsafe { mkfifo(path, 0o644) }
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_pin_label_bidi_refused_and_duplicate_first_wins() {
+        let mut store = PinStore::new();
+        assert!(store.pin("app", "Files\u{202e}", None).is_err());
+        let loaded =
+            PinStore::deserialize("# Crabby taskbar pins v1\npin\tapp\tFiles\npin\tapp\tEvil\n");
+        assert_eq!(loaded.pins()[0].label, "Files");
     }
 }

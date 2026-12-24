@@ -469,6 +469,17 @@ mod env_offset_tests {
 }
 
 #[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_env_offset_negative_beyond_twelve_hours_refused() {
+        assert_eq!(parse_env_offset_secs("-50400"), None);
+        assert_eq!(parse_env_offset_secs("-43200"), Some(-720));
+        assert_eq!(parse_env_offset_secs("50400"), Some(840));
+    }
+}
+
+#[cfg(test)]
 mod proof39_tests {
     use super::*;
     #[test]

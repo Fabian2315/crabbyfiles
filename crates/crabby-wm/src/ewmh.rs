@@ -388,10 +388,18 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
         }
     }
     wm.mru = mru;
-    match snap.active_window.filter(|a| live_set.contains(a)) {
+    // Focus only a visible, non-minimized active window
+    // (proof22): diagnose flags focused-minimized, and a
+    // hidden-desktop active window is not foreground here.
+    let focusable_active = snap.active_window.filter(|a| {
+        live_set.contains(a)
+            && wm.window(*a).is_some_and(|w| {
+                w.state != crate::model::WindowState::Minimized
+                    && (w.sticky || w.workspace == current_id)
+            })
+    });
+    match focusable_active {
         Some(active) => {
-            // Focus without un-minimizing a window the WM says
-            // is minimized: set the fields directly.
             wm.focused = Some(active);
             if let Some(w) = wm.window_mut(active) {
                 w.urgent = false;
@@ -401,16 +409,19 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             // No active window published: keep a live focus
             // if we have one, else fall back to the most
             // recent non-minimized window (never dangling).
-            if wm.focused.is_none_or(|f| !live_set.contains(&f)) {
-                wm.focused = wm
-                    .mru
-                    .iter()
-                    .copied()
-                    .find(|id| {
-                        wm.window(*id)
-                            .is_some_and(|w| w.state != crate::model::WindowState::Minimized)
+            if wm.focused.is_none_or(|f| {
+                !live_set.contains(&f)
+                    || wm.window(f).is_some_and(|w| {
+                        w.state == crate::model::WindowState::Minimized
+                            || (!w.sticky && w.workspace != current_id)
                     })
-                    .or_else(|| wm.mru.first().copied());
+            }) {
+                wm.focused = wm.mru.iter().copied().find(|id| {
+                    wm.window(*id).is_some_and(|w| {
+                        w.state != crate::model::WindowState::Minimized
+                            && (w.sticky || w.workspace == current_id)
+                    })
+                });
             }
         }
     }
@@ -964,7 +975,10 @@ mod tests {
         next.active_window = None;
         sync_into(&mut wm, &next);
         assert_eq!(wm.windows.len(), 2);
-        assert!(wm.focused.is_some_and(|f| wm.window(f).is_some()));
+        // Survivors are hidden-desktop and minimized-sticky:
+        // focus repairs to none, never to an invisible or
+        // minimized window (proof22).
+        assert_eq!(wm.focused, None);
     }
 
     #[test]
@@ -1291,6 +1305,41 @@ mod proof20_tests {
             "refused record retained stale window"
         );
         assert_ne!(wm.focused, Some(0x200));
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_sync_minimized_active_window_not_focused() {
+        let mut wm = crate::model::demo_wm();
+        let snap = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(42),
+            current_desktop: Some(0),
+            desktop_count: 1,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 42,
+                title: "t".into(),
+                app: "App".into(),
+                desktop: Some(0),
+                pid: None,
+                rect: Some(Geo::new(0, 0, 800, 600)),
+                minimized: true,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
+        };
+        sync_into(&mut wm, &snap);
+        assert_ne!(wm.focused, Some(42), "focused minimized window");
     }
 }
 

@@ -172,6 +172,19 @@ fn is_login_shell(shell: &str) -> bool {
                     | "chroot"
                     | "capsh"
                     | "bwrap"
+                    | "busybox"
+                    | "toybox"
+                    | "timeout"
+                    | "setsid"
+                    | "nice"
+                    | "ionice"
+                    | "stdbuf"
+                    | "flock"
+                    | "xargs"
+                    | "find"
+                    | "nohup"
+                    | "taskset"
+                    | "chrt"
                     | "ld.so"
             )
             || component.starts_with("ld-linux")
@@ -251,22 +264,23 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // bypass proof15's first-row claim, since NSS still
         // resolves that first row; the row itself is never
         // listed. A duplicate-name row still claims its uid
-        // and vice versa. A non-canonical uid/gid claims no
-        // uid: it is not the identity other passwd readers
-        // resolve and must not shadow the canonical row.
+        // and vice versa. A non-canonical uid claims no uid:
+        // it is not the identity other passwd readers resolve
+        // and must not shadow the canonical row. A canonical
+        // uid with a non-canonical gid still claims the uid
+        // (proof22) but the row itself is filtered below.
         // A duplicate is only carried through validation
         // below so a differing duplicate can poison both
         // rows (main); it is never itself added.
         let mut head = line.split(':');
         let username = head.next().unwrap_or("");
         let _passwd = head.next();
-        let canonical = match (
-            head.next().and_then(parse_canonical_id),
-            head.next().and_then(parse_canonical_id),
-        ) {
-            (Some(uid), Some(_gid)) => Some(uid),
-            _ => None,
-        };
+        // Uid claim depends only on the uid spelling
+        // (proof22, mirroring crabby-login): a non-canonical
+        // gid filters the row but does not surrender the uid
+        // NSS resolves to this row.
+        let canonical = head.next().and_then(parse_canonical_id);
+        let gid_canonical = head.next().and_then(parse_canonical_id).is_some();
         let duplicate_name = !claimed_names.insert(username.to_string());
         let duplicate_uid = match canonical {
             Some(uid) => !claimed_uids.insert(uid),
@@ -305,6 +319,9 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         let Some(uid) = canonical else {
             continue;
         };
+        if !gid_canonical {
+            continue;
+        }
         let shell = f[6];
         // Locked (`!`/`*`) or passwordless (empty) password
         // field is not a login-ready account (proof14).
@@ -414,11 +431,14 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
         let overlong = line.chars().count() > 4096;
         let has_cr = line.contains('\r');
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4
-            || parse_canonical_id(f[2]) != Some(uid)
-            || parse_canonical_id(f[3]).is_none()
-        {
+        if f.len() < 4 || parse_canonical_id(f[2]) != Some(uid) {
             continue;
+        }
+        // First row for the uid claims it even with a
+        // non-canonical gid (proof22): it resolves to no
+        // login identity, never to a later twin.
+        if parse_canonical_id(f[3]).is_none() {
+            return None;
         }
         if !claimed {
             claimed = true;
@@ -1034,7 +1054,12 @@ pub fn network_status(
     // A default route via loopback is not connectivity
     // (proof21): lo's operstate is "unknown", which the check
     // below accepts, so it claimed Ethernet-online.
-    if iface == "lo" {
+    if iface == "lo"
+        || iface.starts_with("lo:")
+        || (iface.len() > 2
+            && iface.starts_with("lo")
+            && iface[2..].bytes().all(|b| b.is_ascii_digit()))
+    {
         return offline;
     }
     // Missing operstate (truncated listing, read failure) is
@@ -4033,5 +4058,18 @@ mod proof21_tests {
             NetworkKind::Offline,
             "loopback default route claimed online: {s:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_loopback_alias_default_route_is_offline() {
+        for iface in ["lo:0", "lo0"] {
+            let route = format!("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n{iface} 00000000 00000000 0001 0 0 100 00000000 0 0 0\n");
+            let s = network_status(&route, "", &[(iface.into(), "unknown".into())]);
+            assert_eq!(s.kind, NetworkKind::Offline, "{iface} claimed online");
+        }
     }
 }

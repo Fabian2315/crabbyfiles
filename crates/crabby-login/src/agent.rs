@@ -115,7 +115,12 @@ impl AgentApi {
 
     /// Audit entries dropped because the trail hit its bound.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        // Audit is a read like any other (proof22).
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     pub fn snapshot(
@@ -319,7 +324,11 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 
@@ -525,5 +534,17 @@ mod proof17_tests {
             snap.power_confirmation_pending,
             diag_pending
         );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_audit_reads_gated_by_can_read() {
+        let mut api = AgentApi::new(AgentPermissions { can_read: false });
+        let _ = api.attempt_login(1_000);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
     }
 }

@@ -63,7 +63,8 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
                     | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-                    | '\u{E0000}'..='\u{E007F}'
+                    | '\u{FFF0}'..='\u{FFF8}'
+                    | '\u{E0000}'..='\u{E00FF}'
                     | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
                     | '\u{3164}' | '\u{FFA0}'
                     // Invisible operators, deprecated format

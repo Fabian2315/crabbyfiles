@@ -934,8 +934,10 @@ impl RefreshState {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => false,
             (Some(_), None) => true,
-            // A last-refresh far in the future must not
-            // suppress re-reads until the clock catches up.
+            // Future-dated refresh (clock step/forged): age is
+            // unknowable, so it is due — never "live" until
+            // wall time catches up.
+            (Some(_), Some(last)) if last.saturating_sub(now_unix) > 300 => true,
             (Some(interval), Some(last)) => {
                 last > now_unix.saturating_add(300)
                     || now_unix.saturating_sub(last) >= i64::try_from(interval).unwrap_or(i64::MAX)
@@ -950,7 +952,7 @@ impl RefreshState {
         let interval = i64::try_from(self.interval_secs?).unwrap_or(i64::MAX);
         match self.last_refresh_unix {
             None => Some(0),
-            Some(last) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => Some(0),
+            Some(last) if last.saturating_sub(now_unix) > 300 => Some(0),
             Some(last) => Some(
                 last.saturating_add(interval)
                     .saturating_sub(now_unix)
@@ -965,7 +967,7 @@ impl RefreshState {
     /// honest labels.
     pub fn is_stale(&self, now_unix: i64) -> bool {
         match (self.interval_secs, self.last_refresh_unix) {
-            (Some(_), Some(last)) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => true,
+            (Some(_), Some(last)) if last.saturating_sub(now_unix) > 300 => true,
             (Some(interval), Some(last)) => {
                 last > now_unix.saturating_add(300)
                     || now_unix.saturating_sub(last)
@@ -982,7 +984,7 @@ impl RefreshState {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => "No provider connected".to_string(),
             (Some(_), None) => "Not read yet".to_string(),
-            (Some(_), Some(last)) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => {
+            (Some(_), Some(last)) if last.saturating_sub(now_unix) > 300 => {
                 "Stale (clock changed)".to_string()
             }
             (Some(_), Some(last)) => {
@@ -1180,7 +1182,9 @@ mod hardening_tests {
         assert!(weather.is_stale(3601));
         // Extreme timestamps saturate instead of overflowing.
         state.mark_refreshed(i64::MAX - 1);
-        assert_eq!(state.next_due_in(i64::MIN), Some(i64::MAX));
+        // Future-dated refresh is due now (proof22), even
+        // under a negative/hostile clock.
+        assert_eq!(state.next_due_in(i64::MIN), Some(0));
     }
     #[test]
     fn proof75_config_invisible_and_board_validate_coherence() {
@@ -1425,5 +1429,21 @@ mod proof20_tests {
         )
         .unwrap();
         assert!(b.validate().is_ok(), "configured board does not validate");
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_refresh_future_under_negative_clock_not_live() {
+        let r = RefreshState {
+            interval_secs: Some(5),
+            last_refresh_unix: Some(1000),
+        };
+        assert!(r.is_due(-100_000));
+        assert!(r.is_stale(-100_000));
+        assert_eq!(r.next_due_in(-100_000), Some(0));
+        assert_ne!(r.staleness_label(-100_000), "Live");
     }
 }

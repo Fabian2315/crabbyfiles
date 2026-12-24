@@ -445,9 +445,10 @@ impl PowerPlanSet {
     }
 
     pub fn set_active(&mut self, id: &str) -> Result<(), PowerPlanError> {
-        if self.plan(id).is_none() {
+        let Some(plan) = self.plan(id) else {
             return Err(PowerPlanError::UnknownPlan(id.into()));
-        }
+        };
+        plan.validate()?;
         self.active_id = id.to_string();
         Ok(())
     }
@@ -456,6 +457,9 @@ impl PowerPlanSet {
     /// active plan still exists in the set.
     pub fn effective_timeouts(&self, source: PowerSource) -> Option<EffectiveTimeouts> {
         let plan = self.active()?;
+        // A forged active plan's timeouts are not
+        // authoritative (proof22).
+        plan.validate().ok()?;
         Some(match source {
             PowerSource::Ac => EffectiveTimeouts {
                 display_mins: plan.display_timeout_ac_mins,
@@ -867,5 +871,17 @@ mod proof18_tests {
         // defaults must not silently replace the file.
         let text = "power.active=performance\npower.plan.mine=garbage\n";
         assert!(PowerPlanSet::from_text(text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_effective_timeouts_refuse_forged_active_plan() {
+        let mut set = PowerPlanSet::default();
+        set.plans[0].display_timeout_ac_mins = MAX_TIMEOUT_MINS + 1;
+        set.plans[0].sleep_timeout_ac_mins = 1;
+        assert_eq!(set.effective_timeouts(PowerSource::Ac), None);
     }
 }

@@ -412,9 +412,16 @@ impl CharmapSettings {
         // so the backend clipboard seam can consume it; raw
         // text could contain '=' or newlines a user picked.
         let copy: Vec<String> = self.copy_buffer.chars().map(codepoint_label).collect();
+        // A forged block must not inject lines (proof22):
+        // emit only a known block name.
+        let block = if block_named(&self.block).is_some() {
+            self.block.as_str()
+        } else {
+            "Basic Latin"
+        };
         format!(
             "charmap.block={}\ncharmap.favorites={}\ncharmap.recents={}\ncharmap.copy={}",
-            self.block,
+            block,
             favs.join(","),
             recents.join(","),
             copy.join(",")
@@ -725,5 +732,21 @@ mod proof20_tests {
         assert_eq!(s.favorites, vec!['A']);
         assert_eq!(s.copy_buffer, "C");
         assert_eq!(skipped, 3, "duplicates not counted");
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_forged_block_cannot_inject_lines() {
+        let s = CharmapSettings {
+            block: "Basic Latin\ncharmap.favorites=U+0041".into(),
+            favorites: vec!['B'],
+            ..Default::default()
+        };
+        let (back, skipped) = CharmapSettings::from_text_counted(&s.to_text()).unwrap();
+        assert_eq!(back.favorites, vec!['B']);
+        assert_eq!(skipped, 0);
     }
 }
