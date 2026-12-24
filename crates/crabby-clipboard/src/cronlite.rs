@@ -379,6 +379,16 @@ impl CronExpr {
         if dom_nearest_weekday.len() > 8 || dow_nth.len() > 8 {
             return Err("too many cron day specials".into());
         }
+        // Restricted means the set actually restricts:
+        // `*/1`, `1-31` and `0-6` select every day and
+        // must not flip the both-restricted OR rule.
+        let dom_restricted = dom_restricted
+            && !(dom_days[1..=31].iter().all(|&d| d)
+                && !dom_last
+                && !dom_last_weekday
+                && dom_nearest_weekday.is_empty());
+        let dow_restricted = dow_restricted
+            && !(dow_days.iter().all(|&d| d) && !dow_last.iter().any(|&d| d) && dow_nth.is_empty());
 
         let mut minute_set = [false; 60];
         for m in minutes {
@@ -635,10 +645,11 @@ impl CronExpr {
         if self.minutes.iter().all(|&m| m) && self.hours.iter().all(|&h| h) {
             out.push("fires every minute".into());
         }
-        if self.dom_days[29] && self.months[2] && !self.months[1] {
+        if self.dom_restricted && self.dom_days[29] && self.months[2] && !self.months[1] {
             out.push("includes February 29: fires only in leap years".into());
         }
-        if (self.dom_days[30] || self.dom_days[31])
+        if self.dom_restricted
+            && (self.dom_days[30] || self.dom_days[31])
             && [2usize, 4, 6, 9, 11].iter().any(|&m| self.months[m])
         {
             out.push("day 30/31 does not exist in every selected month".into());

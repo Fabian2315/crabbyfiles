@@ -48,8 +48,11 @@ use crate::time::{civil_from_unix, Civil};
 
 pub const MAX_TZIF_WRITE_TRANSITIONS: usize = 4_096;
 pub const MAX_TZIF_WRITE_TYPES: usize = 64;
-pub const MAX_TZIF_WRITE_LEAPS: usize = 256;
-pub const MAX_TZIF_ABBREV_CHARS: usize = 32;
+/// Capped at the parser's limit so a written file always
+/// parses back (proof round 2: 256 leaps / 32-char
+/// abbreviations wrote files `parse_tzif` refused).
+pub const MAX_TZIF_WRITE_LEAPS: usize = 128;
+pub const MAX_TZIF_ABBREV_CHARS: usize = 16;
 pub const MAX_OFFSET_SEGMENTS: usize = 4_096;
 pub const MAX_LEAP_FILE_CHARS: usize = 65_536;
 pub const MAX_LEAP_FILE_ENTRIES: usize = 512;
@@ -88,6 +91,64 @@ fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
 /// `Some(inf)` / `Some(NaN)`.
 fn finite_some(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
+}
+
+/// Power-of-two scale from the largest magnitude, so
+/// dividing by it is exact and scaled values lie in
+/// [0, 2). Subnormal-only inputs scale by the smallest
+/// subnormal, turning them into exact integers.
+fn pow2_scale14(max_abs: f64) -> f64 {
+    let exponent = (max_abs.to_bits() >> 52) & 0x7ff;
+    if exponent == 0 {
+        f64::from_bits(1)
+    } else {
+        f64::from_bits(exponent << 52)
+    }
+}
+
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition. Plain summation loses a small term
+/// added to a large running total even when a later
+/// cancellation would have exposed it — `(1e17 + 1) -
+/// 1e17` summed to 0, not 1 — while the compensated pair
+/// keeps the unit term in the compensation.
+fn compensated_add14((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// Mean that stays accurate at both ends of the range:
+/// dividing each value by the count first underflows
+/// subnormal inputs to 0, and summing first overflows
+/// huge inputs to inf. Scaling by a power of two is
+/// exact at either end. The scaled sum is compensated
+/// (see [`compensated_add14`]) so cancellation between
+/// large opposite terms does not erase small ones; the
+/// compensation is folded in only after dividing by the
+/// count, so it is not rounded away against a large sum
+/// that a later term would have cancelled.
+fn mean_scaled14(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let max_abs = values.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let scale = pow2_scale14(max_abs);
+    let (sum, compensation) = values
+        .iter()
+        .map(|v| v / scale)
+        .fold((0.0, 0.0), compensated_add14);
+    let count = values.len() as f64;
+    (sum / count + compensation / count) * scale
 }
 
 fn norm360(deg: f64) -> f64 {
@@ -330,18 +391,31 @@ pub fn tz_write_zone_from_parsed(zone: &TzifZone) -> TzWriteZone {
 
 fn format_posix_name(name: &str) -> String {
     // Bare names must be alphabetic and at least 3 chars;
-    // anything else is angle-quoted.
-    if name.len() >= 3 && name.chars().all(|c| c.is_ascii_alphabetic()) {
-        name.to_string()
+    // anything else is angle-quoted. A hand-built name with
+    // characters outside the POSIX name alphabet (spaces,
+    // `>`, controls) is reduced to that alphabet, and a
+    // name that reduces below 3 chars becomes `<UTC>`, so
+    // the output always parses back instead of emitting an
+    // unparseable string (proof round 2).
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '-')
+        .take(64)
+        .collect();
+    if cleaned.len() >= 3 && cleaned.chars().all(|c| c.is_ascii_alphabetic()) {
+        cleaned
+    } else if cleaned.chars().count() >= 3 {
+        format!("<{cleaned}>")
     } else {
-        format!("<{name}>")
+        "<UTC>".to_string()
     }
 }
 
 /// POSIX offsets are inverted: the text is what you add to
 /// local time to get UTC. Format `[-]hh[:mm[:ss]]`.
 fn format_posix_offset(offset_secs_east: i32) -> String {
-    let inverted = -offset_secs_east;
+    // Clamp before negating: `-i32::MIN` overflows.
+    let inverted = -offset_secs_east.clamp(-86_400, 86_400);
     let sign = if inverted < 0 { "-" } else { "" };
     let a = inverted.unsigned_abs();
     let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
@@ -355,22 +429,29 @@ fn format_posix_offset(offset_secs_east: i32) -> String {
 }
 
 fn format_posix_rule(rule: &PosixRule) -> String {
+    // Clamp hostile rule fields into the parseable ranges.
     let day = match rule.day {
-        PosixRuleDay::JulianNoLeap(n) => format!("J{n}"),
-        PosixRuleDay::ZeroBasedDay(n) => format!("{n}"),
+        PosixRuleDay::JulianNoLeap(n) => format!("J{}", n.clamp(1, 365)),
+        PosixRuleDay::ZeroBasedDay(n) => format!("{}", n.min(365)),
         PosixRuleDay::MonthWeekDay {
             month,
             week,
             weekday,
-        } => format!("M{month}.{week}.{weekday}"),
+        } => format!(
+            "M{}.{}.{}",
+            month.clamp(1, 12),
+            week.clamp(1, 5),
+            weekday.min(6)
+        ),
     };
-    if rule.secs_of_day == 2 * 3600 {
+    let secs_of_day = rule.secs_of_day.clamp(-167 * 3600, 167 * 3600);
+    if secs_of_day == 2 * 3600 {
         day
     } else {
         // Rule times are wall-clock, may be negative or
         // past 24h in the extended syntax.
-        let sign = if rule.secs_of_day < 0 { "-" } else { "" };
-        let a = rule.secs_of_day.unsigned_abs();
+        let sign = if secs_of_day < 0 { "-" } else { "" };
+        let a = secs_of_day.unsigned_abs();
         let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
         if s != 0 {
             format!("{day}/{sign}{h}:{m:02}:{s:02}")
@@ -394,7 +475,12 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
     );
     if let Some(dst) = &tz.dst {
         out.push_str(&format_posix_name(&dst.name));
-        if dst.offset_secs != tz.std_offset_secs + 3600 {
+        if dst.offset_secs.clamp(-86_400, 86_400)
+            != tz
+                .std_offset_secs
+                .clamp(-86_400, 86_400)
+                .saturating_add(3600)
+        {
             out.push_str(&format_posix_offset(dst.offset_secs));
         }
         out.push(',');
@@ -409,7 +495,7 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
 /// after `unix`, as `(instant, offset_secs_after, is_dst)`.
 /// `None` for fixed-offset zones or out-of-range input.
 pub fn posix_next_transition(tz: &PosixTz, unix: i64) -> Option<(i64, i32, bool)> {
-    if !bounded_unix(unix) {
+    if !bounded_unix(unix) || !tz.is_valid() {
         return None;
     }
     let dst = tz.dst.as_ref()?;
@@ -448,7 +534,8 @@ pub fn posix_offset_segments(
     from_unix: i64,
     to_unix: i64,
 ) -> Option<Vec<OffsetSegment14>> {
-    if !bounded_unix(from_unix) || !bounded_unix(to_unix) || to_unix <= from_unix {
+    if !bounded_unix(from_unix) || !bounded_unix(to_unix) || to_unix <= from_unix || !tz.is_valid()
+    {
         return None;
     }
     let mut cuts = vec![from_unix];
@@ -511,7 +598,7 @@ pub fn posix_resolve_local(
     secs_of_day: i64,
     policy: GapFoldPolicy,
 ) -> Option<LocalResolution14> {
-    if !(0..86_400).contains(&secs_of_day) {
+    if !(0..86_400).contains(&secs_of_day) || !date.is_valid() || !tz.is_valid() {
         return None;
     }
     let naive = date
@@ -557,19 +644,39 @@ pub fn posix_resolve_local(
             }),
         },
         _ => {
-            // Gap: the wall time never occurs. The gap size
-            // is the offset jump; find the transition whose
-            // local span covers `naive`.
-            let dst = tz.dst.as_ref()?;
-            let gap = i64::from(dst.offset_secs - tz.std_offset_secs);
-            if gap == 0 {
-                return None;
+            // Gap: the wall time never occurs. Find the
+            // transition whose local span covers `naive` and
+            // shift by the actual offset jump. Deriving the
+            // jump from `dst - std` assumed DST is ahead of
+            // standard; for negative-DST zones (Ireland:
+            // IST +01 standard, GMT 0 "DST") the gap is at
+            // the DST *end* and the old formula landed an
+            // hour wrong in both directions (proof round 2).
+            let mut found: Option<(i64, i32, i32)> = None;
+            for y in (date.year - 1)..=(date.year + 1) {
+                for (t, _) in crate::leap9::posix_transitions_for_year(tz, y) {
+                    let Some(before_unix) = t.checked_sub(1) else {
+                        continue;
+                    };
+                    let (Some((before, _, _)), Some((after, _, _))) =
+                        (posix_offset_at(tz, before_unix), posix_offset_at(tz, t))
+                    else {
+                        continue;
+                    };
+                    if after > before
+                        && naive >= t + i64::from(before)
+                        && naive < t + i64::from(after)
+                    {
+                        found = Some((t, before, after));
+                    }
+                }
             }
+            let (_, before, after) = found?;
+            let gap = i64::from(after - before);
             match policy {
                 GapFoldPolicy::Reject => None,
                 GapFoldPolicy::ShiftForwardEarlier => {
-                    let shifted = naive.checked_add(gap.abs())?;
-                    let unix = shifted.checked_sub(i64::from(dst.offset_secs))?;
+                    let unix = naive.checked_add(gap)?.checked_sub(i64::from(after))?;
                     let (offset, is_dst, _) = posix_offset_at(tz, unix)?;
                     Some(LocalResolution14 {
                         unix,
@@ -579,8 +686,7 @@ pub fn posix_resolve_local(
                     })
                 }
                 GapFoldPolicy::ShiftBackwardLater => {
-                    let shifted = naive.checked_sub(gap.abs())?;
-                    let unix = shifted.checked_sub(i64::from(tz.std_offset_secs))?;
+                    let unix = naive.checked_sub(gap)?.checked_sub(i64::from(before))?;
                     let (offset, is_dst, _) = posix_offset_at(tz, unix)?;
                     Some(LocalResolution14 {
                         unix,
@@ -724,10 +830,29 @@ pub const LEAP_SECOND_TABLE: &[LeapSecondEntry] = &[
 ];
 
 /// TAI−UTC in effect at `unix` from an explicit table.
-/// `None` before the table starts.
+/// `None` before the table starts, and `None` for a table
+/// that is not a leap-second table at all: the same entry
+/// rules the NTP file parser/formatter enforce (bounded
+/// instants, corrections within ±1,000, strictly
+/// increasing instants, correction stepping by exactly
+/// one second per entry). A hand-built out-of-order or
+/// wild-step table previously answered from whichever
+/// entry a reverse scan happened to hit first.
 pub fn tai_minus_utc_from(table: &[LeapSecondEntry], unix: i64) -> Option<i64> {
     if table.len() > MAX_LEAP_FILE_ENTRIES || !bounded_unix(unix) {
         return None;
+    }
+    let mut prev: Option<&LeapSecondEntry> = None;
+    for e in table {
+        if !bounded_unix(e.unix) || e.tai_minus_utc.unsigned_abs() > 1_000 {
+            return None;
+        }
+        if let Some(prev) = prev {
+            if e.unix <= prev.unix || (e.tai_minus_utc - prev.tai_minus_utc).unsigned_abs() != 1 {
+                return None;
+            }
+        }
+        prev = Some(e);
     }
     table
         .iter()
@@ -1843,29 +1968,43 @@ pub fn next_moon_quarter(unix: i64, quarter: MoonQuarter14) -> Option<i64> {
     if to_go < 0.01 {
         to_go += 360.0;
     }
-    // Mean rate ~12.19 deg/day; bracket generously.
+    // Mean rate ~12.19 deg/day. Step in <=4-day increments
+    // accumulating *unwrapped* elongation travel: a single
+    // normalized difference wraps past 360 when the quarter
+    // is almost a full cycle away (just after a new moon,
+    // the next new moon read as unreachable).
     let approx_days = to_go / 12.19;
-    let mut lo = unix as f64;
-    let mut hi = unix as f64 + (approx_days + 2.0) * 86_400.0;
-    let travelled = |at: f64| -> Option<f64> {
-        let s = moon_state14(at as i64)?;
-        Some(norm360(s.elongation_deg - start.elongation_deg))
-    };
-    if travelled(hi)? < to_go {
-        hi += 3.0 * 86_400.0;
-        if travelled(hi)? < to_go {
+    let horizon = unix as f64 + (approx_days + 5.0) * 86_400.0;
+    let mut seg_start = unix as f64;
+    let mut seg_elongation = start.elongation_deg;
+    let mut travelled_before = 0.0f64;
+    loop {
+        let seg_end = (seg_start + 4.0 * 86_400.0).min(horizon);
+        let end_state = moon_state14(seg_end as i64)?;
+        let seg_travel = norm360(end_state.elongation_deg - seg_elongation);
+        if travelled_before + seg_travel >= to_go {
+            // Bisect inside this segment, where travel from
+            // the segment start cannot wrap.
+            let need = to_go - travelled_before;
+            let (mut lo, mut hi) = (seg_start, seg_end);
+            for _ in 0..48 {
+                let mid = (lo + hi) / 2.0;
+                let s = moon_state14(mid as i64)?;
+                if norm360(s.elongation_deg - seg_elongation) < need {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(((lo + hi) / 2.0).round() as i64);
+        }
+        travelled_before += seg_travel;
+        seg_start = seg_end;
+        seg_elongation = end_state.elongation_deg;
+        if seg_start >= horizon {
             return None;
         }
     }
-    for _ in 0..48 {
-        let mid = (lo + hi) / 2.0;
-        if travelled(mid)? < to_go {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Some(((lo + hi) / 2.0).round() as i64)
 }
 
 /// All four quarters in `(from_unix, from_unix + days]`,
@@ -1977,7 +2116,13 @@ pub fn eclipse_season_centres(seed_unix: i64, count: usize) -> Option<Vec<i64>> 
     let mut out = Vec::with_capacity(count);
     for k in 0..count {
         let offset = (k as f64 * 173.310_038 * 86_400.0).round() as i64;
-        out.push(seed_unix.checked_add(offset)?);
+        let centre = seed_unix.checked_add(offset)?;
+        // Generated centres obey the same bound as the seed,
+        // like eclipse_series_members (proof 14).
+        if !bounded_unix(centre) {
+            return None;
+        }
+        out.push(centre);
     }
     Some(out)
 }
@@ -2186,10 +2331,13 @@ impl BusinessCalendar14 {
             && self.holidays.binary_search(&date).is_err()
     }
     /// `false` for every date when the calendar itself is
-    /// invalid (see `valid`); the `Option`-returning entry
-    /// points refuse such a calendar with `None`.
+    /// invalid (see `valid`), and for a forged `date`
+    /// (2023-02-29 built through the public fields, whose
+    /// weekday arithmetic would otherwise launder it into
+    /// a plausible answer); the `Option`-returning entry
+    /// points refuse either with `None`.
     pub fn is_business_day(&self, date: CivilDate) -> bool {
-        self.valid() && self.is_business_day_validated(date)
+        self.valid() && date.is_valid() && self.is_business_day_validated(date)
     }
     fn next_business_day_validated(&self, date: CivilDate) -> Option<CivilDate> {
         let mut d = date;
@@ -2215,22 +2363,23 @@ impl BusinessCalendar14 {
     /// search: a year of consecutive non-business days is
     /// refused rather than looped over).
     pub fn next_business_day(&self, date: CivilDate) -> Option<CivilDate> {
-        if !self.valid() {
+        if !self.valid() || !date.is_valid() {
             return None;
         }
         self.next_business_day_validated(date)
     }
     pub fn prev_business_day(&self, date: CivilDate) -> Option<CivilDate> {
-        if !self.valid() {
+        if !self.valid() || !date.is_valid() {
             return None;
         }
         self.prev_business_day_validated(date)
     }
     /// Shift by `n` business days (negative moves back;
     /// zero returns `date` unchanged even if not a
-    /// business day, the settlement convention).
+    /// business day, the settlement convention — but a
+    /// forged `date` is refused even for zero).
     pub fn add_business_days(&self, date: CivilDate, n: i64) -> Option<CivilDate> {
-        if !self.valid() || n.unsigned_abs() > MAX_SETTLE_DAYS as u64 {
+        if !self.valid() || !date.is_valid() || n.unsigned_abs() > MAX_SETTLE_DAYS as u64 {
             return None;
         }
         let mut d = date;
@@ -2247,7 +2396,7 @@ impl BusinessCalendar14 {
     /// Business days in `(from, to]` (negative when
     /// `to < from`, counting `(to, from]`).
     pub fn business_days_between(&self, from: CivilDate, to: CivilDate) -> Option<i64> {
-        if !self.valid() {
+        if !self.valid() || !from.is_valid() || !to.is_valid() {
             return None;
         }
         let span = from.days_until(to);
@@ -2283,8 +2432,44 @@ impl BusinessCalendar14 {
         if !self.valid() || !other.valid() {
             return None;
         }
-        let mut holidays = self.holidays.clone();
-        holidays.extend(other.holidays.iter().copied());
+        // Merge the two sorted, deduplicated holiday lists
+        // into their union directly. Concatenating and
+        // letting `new` dedup refused two identical
+        // calendars at the holiday cap: the concatenated
+        // list is twice the cap before dedup, even though
+        // the union is exactly at it. The cap applies to
+        // the union, so refuse only when that exceeds it.
+        let mut holidays = Vec::with_capacity(self.holidays.len().max(other.holidays.len()));
+        let (mut i, mut j) = (0, 0);
+        while i < self.holidays.len() && j < other.holidays.len() {
+            let next = match self.holidays[i].cmp(&other.holidays[j]) {
+                std::cmp::Ordering::Less => {
+                    let date = self.holidays[i];
+                    i += 1;
+                    date
+                }
+                std::cmp::Ordering::Greater => {
+                    let date = other.holidays[j];
+                    j += 1;
+                    date
+                }
+                std::cmp::Ordering::Equal => {
+                    let date = self.holidays[i];
+                    i += 1;
+                    j += 1;
+                    date
+                }
+            };
+            holidays.push(next);
+            if holidays.len() > MAX_BUSINESS_HOLIDAYS {
+                return None;
+            }
+        }
+        holidays.extend_from_slice(&self.holidays[i..]);
+        holidays.extend_from_slice(&other.holidays[j..]);
+        if holidays.len() > MAX_BUSINESS_HOLIDAYS {
+            return None;
+        }
         BusinessCalendar14::new(self.weekend_mask | other.weekend_mask, holidays)
     }
 }
@@ -2313,7 +2498,10 @@ pub fn adjust_date(
     date: CivilDate,
     convention: DateAdjustment,
 ) -> Option<CivilDate> {
-    if !calendar.valid() {
+    // A forged date is refused under every convention,
+    // including Unadjusted: returning it unchanged would
+    // launder it into a settlement date downstream.
+    if !calendar.valid() || !date.is_valid() {
         return None;
     }
     if calendar.is_business_day_validated(date) || convention == DateAdjustment::Unadjusted {
@@ -2388,6 +2576,11 @@ pub enum DayCount {
 /// Year fraction between two dates under a convention.
 /// Negative when `to < from` (computed by symmetry).
 pub fn day_count_fraction(from: CivilDate, to: CivilDate, convention: DayCount) -> Option<f64> {
+    // A forged date must not launder through the epoch
+    // day-count fallback into a huge plausible fraction.
+    if !from.is_valid() || !to.is_valid() {
+        return None;
+    }
     if to < from {
         return day_count_fraction(to, from, convention).map(|f| -f);
     }
@@ -2407,8 +2600,16 @@ pub fn day_count_fraction(from: CivilDate, to: CivilDate, convention: DayCount) 
             let mut total = 0.0;
             let mut cursor = from;
             while cursor < to {
-                let year_end = CivilDate::new(cursor.year + 1, 1, 1)?;
-                let slice_end = year_end.min(to);
+                // The final slice ends at `to` itself; do
+                // not construct next year's 1 January for
+                // it, which does not exist when `to` is in
+                // year 9999 (the top of the supported
+                // range) and refused the whole fraction.
+                let slice_end = if cursor.year == to.year {
+                    to
+                } else {
+                    CivilDate::new(cursor.year + 1, 1, 1)?.min(to)
+                };
                 let days = cursor.days_until(slice_end) as f64;
                 total += days
                     / if gregorian_leap(cursor.year) {
@@ -2499,6 +2700,24 @@ pub fn cron_next_in_zone(
     cron_next_in_zone_budgeted(expr, tz, after_unix, policy, &mut budget)
 }
 
+/// The other instant with the same wall minute as
+/// `candidate` under the zone's other offset, if the zone
+/// has a DST rule with a different offset.
+fn other_occurrence(tz: &PosixTz, candidate: i64, offset: i32) -> Option<i64> {
+    let dst = tz.dst.as_ref()?;
+    let other_offset = if offset == dst.offset_secs {
+        tz.std_offset_secs
+    } else if offset == tz.std_offset_secs {
+        dst.offset_secs
+    } else {
+        return None;
+    };
+    if other_offset == offset {
+        return None;
+    }
+    candidate.checked_add(i64::from(offset - other_offset))
+}
+
 /// [`cron_next_in_zone`] drawing minute-steps from a shared
 /// `budget`, so a multi-fire call cannot multiply the
 /// per-fire search bound by the fire count. Exhausting the
@@ -2524,13 +2743,25 @@ fn cron_next_in_zone_budgeted(
     // First candidate: the next whole minute.
     let mut candidate = after_unix.div_euclid(60) * 60 + 60;
     let limit = candidate.checked_add(MAX_CRON_DST_SEARCH_MINUTES * 60)?;
-    let mut prev_wall_minute: Option<i64> = None;
+    // Seed the previous wall minute from the minute
+    // containing `after_unix` (at the offset in force at
+    // `after_unix`), not from the first candidate: a
+    // search starting seconds before a spring-forward
+    // transition has the gap in its very first step, and
+    // with no previous minute the skipped wall times were
+    // never detected, so a ShiftForwardFirst fire inside
+    // the gap was missed until the next day. Using the
+    // offset at `after_unix` (rather than at the floored
+    // minute) also keeps a gap that already ended before
+    // `after_unix` from being reported again.
+    let mut prev_wall_minute: Option<i64> =
+        wall(after_unix).map(|(_, offset, _)| candidate - 60 + i64::from(offset));
     while candidate <= limit {
         if *budget <= 0 {
             return None;
         }
         *budget -= 1;
-        let (civil, offset, is_dst) = wall(candidate)?;
+        let (civil, offset, _is_dst) = wall(candidate)?;
         let wall_minute = candidate + i64::from(offset);
         // Detect a forward jump of the wall clock (gap):
         // wall time advanced by more than the 60 s step.
@@ -2563,14 +2794,18 @@ fn cron_next_in_zone_budgeted(
                 CronDstPolicy::WallClock | CronDstPolicy::ShiftForwardFirst => {
                     // ShiftForwardFirst must not double-fire
                     // in a fold: if this wall minute already
-                    // occurred an hour ago (the other offset),
-                    // skip the second occurrence.
-                    if policy == CronDstPolicy::ShiftForwardFirst && !is_dst {
-                        if let Some(dst) = &tz.dst {
-                            let earlier = candidate - i64::from(dst.offset_secs - offset);
-                            if earlier > after_unix {
-                                if let Some((ec, _, ed)) = wall(earlier) {
-                                    if ed && expr.matches(&ec) {
+                    // occurred at the other offset, skip this
+                    // second occurrence. Chronology, not the
+                    // DST label, decides which is second
+                    // (negative-DST zones fold the other way).
+                    if policy == CronDstPolicy::ShiftForwardFirst {
+                        if let Some(other) = other_occurrence(tz, candidate, offset) {
+                            // Even when the search starts
+                            // after the first occurrence, the
+                            // second is not this policy's fire.
+                            if other < candidate {
+                                if let Some((oc, _, _)) = wall(other) {
+                                    if expr.matches(&oc) {
                                         candidate += 60;
                                         continue;
                                     }
@@ -2581,20 +2816,18 @@ fn cron_next_in_zone_budgeted(
                     return Some(candidate);
                 }
                 CronDstPolicy::SkipGapFirst | CronDstPolicy::SkipGapSecond => {
-                    // In a fold, decide by whether the same
-                    // wall minute occurs at the other offset.
-                    if let Some(dst) = &tz.dst {
-                        let delta = i64::from(dst.offset_secs - tz.std_offset_secs);
-                        if delta != 0 {
-                            let other = if is_dst {
-                                candidate + delta
-                            } else {
-                                candidate - delta
-                            };
-                            if let Some((oc, _, od)) = wall(other) {
-                                if od != is_dst && expr.matches(&oc) {
-                                    let want_dst = policy == CronDstPolicy::SkipGapFirst;
-                                    if is_dst != want_dst {
+                    // In a fold, "first"/"second" are the
+                    // chronological occurrences of the wall
+                    // minute, whichever offset is labelled
+                    // DST (Ireland-style negative DST inverts
+                    // the usual assumption).
+                    if let Some(other) = other_occurrence(tz, candidate, offset) {
+                        if other != candidate {
+                            if let Some((oc, _, _)) = wall(other) {
+                                if expr.matches(&oc) {
+                                    let is_first = other > candidate;
+                                    let want_first = policy == CronDstPolicy::SkipGapFirst;
+                                    if is_first != want_first {
                                         candidate += 60;
                                         continue;
                                     }
@@ -2716,16 +2949,13 @@ pub fn resample_series(
         let value = if values.is_empty() {
             None
         } else {
-            // Mean/median are computed in a form that stays
-            // finite for huge finite inputs (dividing before
-            // summing); Sum can genuinely overflow, and any
-            // non-finite aggregate refuses the whole call
-            // instead of surfacing as `Some(inf)`.
+            // Mean/median are computed scaled by a power of
+            // two, finite for huge inputs and non-zero for
+            // subnormal ones; Sum can genuinely overflow,
+            // and any non-finite aggregate refuses the whole
+            // call instead of surfacing as `Some(inf)`.
             let aggregated = match agg {
-                BucketAgg::Mean => {
-                    let n = values.len() as f64;
-                    values.iter().map(|v| v / n).sum::<f64>()
-                }
+                BucketAgg::Mean => mean_scaled14(values),
                 BucketAgg::Sum => values.iter().sum(),
                 BucketAgg::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
                 BucketAgg::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
@@ -2739,7 +2969,7 @@ pub fn resample_series(
                     if sorted.len() % 2 == 1 {
                         sorted[mid]
                     } else {
-                        sorted[mid - 1] / 2.0 + sorted[mid] / 2.0
+                        mean_scaled14(&[sorted[mid - 1], sorted[mid]])
                     }
                 }
             };
@@ -2807,10 +3037,7 @@ pub fn fill_gaps(buckets: &[TsBucket], strategy: GapFill) -> Option<Vec<Option<f
         GapFill::Mean => {
             let observed: Vec<f64> = out.iter().flatten().copied().collect();
             if !observed.is_empty() {
-                // Divide before summing so huge finite
-                // values average finitely.
-                let n = observed.len() as f64;
-                let mean = finite_some(observed.iter().map(|v| v / n).sum::<f64>())?;
+                let mean = finite_some(mean_scaled14(&observed))?;
                 for slot in out.iter_mut() {
                     if slot.is_none() {
                         *slot = Some(mean);
@@ -2895,8 +3122,8 @@ pub enum RollingStat {
     Range,
 }
 
-/// O(n) for every statistic — sliding sums for Mean/Sum,
-/// block prefix/suffix Welford/Chan aggregates for StdDev,
+/// O(n) for every statistic — block prefix/suffix sums
+/// for Mean/Sum, Welford/Chan aggregates for StdDev,
 /// monotonic deques for Min/Max — never O(n · window):
 /// with both `values.len()` and `window` capped at
 /// [`MAX_TS_POINTS`], the naive form is ~10^9 inner
@@ -2957,7 +3184,19 @@ pub fn rolling_stat(values: &[f64], window: usize, stat: RollingStat) -> Option<
             // no scaling — their sums cannot overflow.
             let exponent = (max_abs.to_bits() >> 52) & 0x7ff;
             let scale = if exponent == 0 {
-                1.0
+                if max_abs == 0.0 {
+                    1.0
+                } else {
+                    // Subnormal-only inputs: scale by the
+                    // largest power of two not exceeding the
+                    // maximum magnitude (a subnormal with a
+                    // single mantissa bit), so scaled values
+                    // are O(1) and StdDev squares do not
+                    // underflow to a false zero (proof 14).
+                    let mantissa = max_abs.to_bits() & ((1u64 << 52) - 1);
+                    let highest_bit = 63 - mantissa.leading_zeros() as u64;
+                    f64::from_bits(1u64 << highest_bit)
+                }
             } else {
                 f64::from_bits(exponent << 52)
             };
@@ -3043,14 +3282,51 @@ pub fn rolling_stat(values: &[f64], window: usize, stat: RollingStat) -> Option<
                     out.push(finite_some(var.sqrt() * scale)?);
                 }
             } else {
-                let mut sum: f64 = scaled[..window].iter().sum();
+                // Block prefix/suffix sums, as for StdDev: a
+                // sliding sum retains the cancellation
+                // history of everything that left the window
+                // ([1e16, 1, 1] window 2 reported the second
+                // mean as 0). Each window here is one prefix
+                // or a suffix+prefix of its own elements.
+                // The segment sums are compensated pairs
+                // (see `compensated_add14`): a plain prefix
+                // sum still loses a small term between two
+                // large cancelling ones inside the window
+                // ([1e17, 1, -1e17] meaned to 0, not 1/3).
+                let mut prefix = vec![(0.0f64, 0.0f64); n];
+                for i in 0..n {
+                    prefix[i] = if i % window == 0 {
+                        (scaled[i], 0.0)
+                    } else {
+                        compensated_add14(prefix[i - 1], scaled[i])
+                    };
+                }
+                let mut suffix = vec![(0.0f64, 0.0f64); n];
+                for i in (0..n).rev() {
+                    suffix[i] = if i + 1 == n || (i + 1) % window == 0 {
+                        (scaled[i], 0.0)
+                    } else {
+                        compensated_add14(suffix[i + 1], scaled[i])
+                    };
+                }
                 for i in 0..=(n - window) {
-                    if i > 0 {
-                        sum += scaled[i + window - 1] - scaled[i - 1];
-                    }
+                    let end = i + window - 1;
+                    let (sum, compensation) = if i % window == 0 {
+                        prefix[end]
+                    } else {
+                        // Combine the two segment pairs with
+                        // compensation throughout, folding the
+                        // segment compensations in last so a
+                        // cancellation between the segment
+                        // sums exposes them instead of
+                        // rounding them away first.
+                        [suffix[i].0, prefix[end].0, suffix[i].1, prefix[end].1]
+                            .into_iter()
+                            .fold((0.0, 0.0), compensated_add14)
+                    };
                     let v = match stat {
-                        RollingStat::Mean => (sum / w) * scale,
-                        _ => sum * scale,
+                        RollingStat::Mean => (sum / w + compensation / w) * scale,
+                        _ => (sum + compensation) * scale,
                     };
                     out.push(finite_some(v)?);
                 }
@@ -3114,6 +3390,19 @@ pub fn lttb_downsample(points: &[TsPoint], target: usize) -> Option<Vec<TsPoint>
         return Some(points.to_vec());
     }
     let n = points.len();
+    // Compare triangle areas in normalised coordinates:
+    // x as seconds from the first point, y scaled by the
+    // largest magnitude. Raw bucket averages overflowed to
+    // inf for values near f64::MAX, making every area inf
+    // and losing the spike (proof 14). Area ordering is
+    // invariant under this positive affine transform.
+    let x0 = points[0].unix;
+    let y_scale = points
+        .iter()
+        .map(|p| p.value.abs())
+        .fold(0.0f64, f64::max)
+        .max(f64::MIN_POSITIVE);
+    let norm = |p: &TsPoint| ((p.unix - x0) as f64, p.value / y_scale);
     let bucket_size = (n - 2) as f64 / (target - 2) as f64;
     let mut out = Vec::with_capacity(target);
     out.push(points[0]);
@@ -3124,8 +3413,9 @@ pub fn lttb_downsample(points: &[TsPoint], target: usize) -> Option<Vec<TsPoint>
         let next_end = (((i + 2) as f64 * bucket_size) as usize + 1).min(n);
         let (mut avg_x, mut avg_y) = (0.0f64, 0.0f64);
         for p in &points[next_start..next_end] {
-            avg_x += p.unix as f64;
-            avg_y += p.value;
+            let (x, y) = norm(p);
+            avg_x += x;
+            avg_y += y;
         }
         let next_len = (next_end - next_start).max(1) as f64;
         avg_x /= next_len;
@@ -3134,12 +3424,12 @@ pub fn lttb_downsample(points: &[TsPoint], target: usize) -> Option<Vec<TsPoint>
         // largest triangle with `a` and the next average.
         let cand_start = (i as f64 * bucket_size) as usize + 1;
         let cand_end = (((i + 1) as f64 * bucket_size) as usize + 1).min(n - 1);
-        let (ax, ay) = (points[a].unix as f64, points[a].value);
+        let (ax, ay) = norm(&points[a]);
         let mut best = cand_start;
         let mut best_area = -1.0f64;
         for (j, p) in points.iter().enumerate().take(cand_end).skip(cand_start) {
-            let area =
-                ((ax - avg_x) * (p.value - ay) - (ax - p.unix as f64) * (avg_y - ay)).abs() / 2.0;
+            let (px, py) = norm(p);
+            let area = ((ax - avg_x) * (py - ay) - (ax - px) * (avg_y - ay)).abs() / 2.0;
             if area > best_area {
                 best_area = area;
                 best = j;
@@ -3213,20 +3503,26 @@ pub fn series_summary14(points: &[TsPoint]) -> Option<SeriesSummary14> {
     if points.len() < 2 || !valid_series(points) {
         return None;
     }
-    // Divide before summing / weight by gap fraction, so
-    // huge finite values summarise finitely instead of
-    // overflowing an intermediate sum to `inf`.
-    let count = points.len() as f64;
-    let mean = finite_some(points.iter().map(|p| p.value / count).sum::<f64>())?;
+    // Power-of-two scaled means, so huge finite values
+    // summarise finitely and subnormal ones do not
+    // underflow to a false zero.
+    let values: Vec<f64> = points.iter().map(|p| p.value).collect();
+    let mean = finite_some(mean_scaled14(&values))?;
     let span = (points.last()?.unix - points.first()?.unix) as f64;
+    let max_abs = values.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let scale = if max_abs == 0.0 {
+        1.0
+    } else {
+        pow2_scale14(max_abs)
+    };
     let mut time_weighted_mean = 0.0;
     let mut gaps: Vec<i64> = Vec::with_capacity(points.len() - 1);
     for w in points.windows(2) {
         let gap = w[1].unix - w[0].unix;
         gaps.push(gap);
-        time_weighted_mean += w[0].value * (gap as f64 / span);
+        time_weighted_mean += (w[0].value / scale) * (gap as f64 / span);
     }
-    let time_weighted_mean = finite_some(time_weighted_mean)?;
+    let time_weighted_mean = finite_some(time_weighted_mean * scale)?;
     let mut sorted_gaps = gaps.clone();
     sorted_gaps.sort_unstable();
     let mid = sorted_gaps.len() / 2;

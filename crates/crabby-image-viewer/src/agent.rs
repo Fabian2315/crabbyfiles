@@ -44,7 +44,7 @@ use crate::analysis::{analyze, ImageAnalysis};
 use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
-use crate::gallery::{scan_gallery, Gallery};
+use crate::gallery::{is_image_path, scan_gallery_capped, Gallery};
 use crate::hostile::{audit_image, AuditReport};
 use crate::library::{PhotoEntry, PhotoLibrary};
 use crate::metadata::{
@@ -145,6 +145,10 @@ pub struct ExifReport {
     pub fields: Fields,
     /// True when a GPS field existed but was withheld.
     pub location_withheld: bool,
+    /// True when only a bounded prefix was examined: an
+    /// empty field list is then "not seen in the prefix",
+    /// not "no metadata / no GPS in the file".
+    pub prefix_truncated: bool,
 }
 
 /// Result of one `edit_image` call: the sidecar written (or
@@ -190,6 +194,8 @@ pub struct MetadataReport {
     pub format: &'static str,
     pub metadata: XmpMetadata,
     pub iptc: IptcMetadata,
+    /// True when only a bounded prefix was examined.
+    pub prefix_truncated: bool,
 }
 
 /// Result of `strip_metadata_copy`: the new file written and
@@ -226,8 +232,75 @@ pub struct AgentApi {
     audit: Vec<AuditEntry>,
 }
 
+/// File name for an agent-written copy (`<stem>-clean.<ext>` /
+/// `-tagged.`): byte-capped so the component fits the 255-byte
+/// filename limit. The old char cap let 62 four-byte chars
+/// through, and the extension was not capped at all, so the
+/// copy failed ENAMETOOLONG after a successful strip/embed.
+fn copy_file_name(stem: &str, suffix: &str, ext: &str) -> String {
+    // A hostile stem must not create the bidi/control
+    // filename rename_image refuses: strip the same set.
+    let sanitize = |text: &str| -> String {
+        text.chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '/' | '\\'
+                            | '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}'
+                            | '\u{200E}'
+                            | '\u{200F}'
+                            | '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    )
+            })
+            .collect()
+    };
+    let stem = sanitize(stem);
+    let ext = sanitize(ext);
+    let (stem, ext) = (stem.as_str(), ext.as_str());
+    let truncate_bytes = |text: &str, cap: usize| -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            if out.len() + c.len_utf8() > cap {
+                break;
+            }
+            out.push(c);
+        }
+        out
+    };
+    let ext = truncate_bytes(ext, 32);
+    let stem_cap = 255usize
+        .saturating_sub(suffix.len() + 1 + ext.len())
+        .min(180);
+    let stem = truncate_bytes(stem, stem_cap);
+    let stem = if stem.is_empty() { "image" } else { &stem };
+    format!("{stem}{suffix}.{ext}")
+}
+
+/// Forged transform scale reported as a usable value.
+fn sane_scale(scale: f32) -> f32 {
+    // Fit of a huge image is legitimately below the
+    // interactive MIN_SCALE floor; reporting the floor
+    // disagreed with the transform actually applied.
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(f32::MIN_POSITIVE, MAX_SCALE)
+    } else {
+        1.0
+    }
+}
+
 impl AgentApi {
-    pub fn new(gallery: Gallery, permissions: AgentPermissions) -> Self {
+    pub fn new(mut gallery: Gallery, permissions: AgentPermissions) -> Self {
+        // The facade caps what it holds, whatever the
+        // caller constructed.
+        gallery.paths.truncate(MAX_GALLERY);
+        if gallery.index >= gallery.paths.len() {
+            gallery.index = gallery.paths.len().saturating_sub(1);
+        }
         Self {
             gallery,
             transform: ViewTransform::default(),
@@ -264,6 +337,36 @@ impl AgentApi {
         });
     }
 
+    /// Gallery length the facade will act on: the public
+    /// vec can grow past the cap after `new`, and verbs
+    /// must not follow it there.
+    fn capped_total(&self) -> usize {
+        // Effective gallery (distinct, capped, selected
+        // preserved): raw forged length counted
+        // duplicates/empties navigation disowns.
+        self.gallery.effective_paths().len()
+    }
+
+    /// The one current index every verb/report agrees on:
+    /// Gallery::current/navigation wrap modulo, so a
+    /// forged index normalises the same way here (health
+    /// clamped to last, list marked nothing current, and
+    /// sensitive verbs errored on a phantom index).
+    fn current_index(&self) -> usize {
+        self.gallery.current_pos()
+    }
+
+    fn capped_paths(&self) -> Vec<std::path::PathBuf> {
+        self.gallery.effective_paths()
+    }
+
+    fn gallery_path(&self, index: usize) -> Option<std::path::PathBuf> {
+        if index >= MAX_GALLERY {
+            return None;
+        }
+        self.gallery.effective_paths().get(index).cloned()
+    }
+
     fn read_gate(&self) -> Result<(), String> {
         if self.permissions.can_read {
             Ok(())
@@ -272,10 +375,10 @@ impl AgentApi {
         }
     }
 
-    fn summary(&self, index: usize, path: &Path) -> ImageSummary {
+    fn summary(&self, index: usize, path: &Path, current: usize) -> ImageSummary {
         ImageSummary {
             index,
-            current: index == self.gallery.index && !self.gallery.is_empty(),
+            current: index == current && !self.gallery.is_empty(),
             name: path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -284,6 +387,13 @@ impl AgentApi {
             extension: path
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .or_else(|| {
+                    // A file literally named ".jpg".
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_prefix('.'))
+                        .map(|e| e.to_ascii_lowercase())
+                })
                 .unwrap_or_default(),
             size_bytes: std::fs::metadata(path)
                 .ok()
@@ -294,25 +404,25 @@ impl AgentApi {
 
     pub fn list_images(&self, limit: usize) -> Result<Vec<ImageSummary>, String> {
         self.read_gate()?;
+        let current = self.current_index();
         Ok(self
-            .gallery
-            .paths
+            .capped_paths()
             .iter()
             .take(limit.min(MAX_RESULTS))
             .enumerate()
-            .map(|(i, p)| self.summary(i, p))
+            .map(|(i, p)| self.summary(i, p, current))
             .collect())
     }
 
     /// Counts/flags-only health; needs `can_read`.
     pub fn health(&self) -> Result<HealthReport, String> {
         self.read_gate()?;
-        let total = self.gallery.len();
+        let total = self.capped_total();
         Ok(HealthReport {
             total,
-            index: self.gallery.index,
+            index: self.current_index(),
             has_current: self.gallery.current().is_some(),
-            scale: self.transform.scale,
+            scale: sane_scale(self.transform.scale),
             rotation_degrees: match self.transform.rotation {
                 Rotation::Deg0 => 0,
                 Rotation::Deg90 => 90,
@@ -327,7 +437,8 @@ impl AgentApi {
             can_read_location: self.permissions.can_read_location,
             can_control: self.permissions.can_control,
             require_confirmation: self.permissions.require_confirmation,
-            consistent: total == 0 || self.gallery.index < total,
+            consistent: self.gallery.paths.len() == total
+                && (total == 0 || self.gallery.index < total),
         })
     }
 
@@ -341,22 +452,24 @@ impl AgentApi {
         }
         // Token cap: each token is a substring scan over every
         // gallery path, so token count is the complexity knob.
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
+        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
         if tokens.len() > 16 {
             return Err("search query has too many tokens (16 max)".into());
         }
         let limit = limit.min(MAX_RESULTS);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
-        for (i, path) in self.gallery.paths.iter().enumerate() {
+        let current = self.current_index();
+        // Forged gallery growth past the cap is not scanned.
+        for (i, path) in self.capped_paths().iter().enumerate() {
             // Match on the path text only; summary() stats the
             // file, which only matched entries (<= MAX_RESULTS)
             // should pay for.
-            let haystack = path.display().to_string().to_ascii_lowercase();
+            let haystack = path.display().to_string().to_lowercase();
             if tokens.iter().all(|t| haystack.contains(t.as_str())) {
-                out.push(self.summary(i, path));
+                out.push(self.summary(i, path, current));
                 if out.len() >= limit {
                     break;
                 }
@@ -371,8 +484,10 @@ impl AgentApi {
         index: Option<usize>,
         now: i64,
     ) -> Result<(usize, std::path::PathBuf, String), String> {
-        let index = index.unwrap_or(self.gallery.index);
-        if !self.permissions.can_read_exif {
+        let index = index.unwrap_or_else(|| self.current_index());
+        // Grants nest: EXIF alone (no can_read) yielded
+        // name/format/fields/analysis/audit.
+        if !self.permissions.can_read || !self.permissions.can_read_exif {
             self.log(
                 now,
                 action,
@@ -382,7 +497,7 @@ impl AgentApi {
             );
             return Err("permission denied: content metadata needs the EXIF grant".into());
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 action,
@@ -417,11 +532,21 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let metadata = xmp_metadata(&prefix);
-        let iptc = iptc_metadata(&prefix);
+        let mut iptc = iptc_metadata(&prefix);
+        // City/country are location data: EXIF GPS sits behind
+        // can_read_location, and IPTC location in the same
+        // report must not walk around that grant.
+        if !self.permissions.can_read_location {
+            iptc.city = None;
+            iptc.country = None;
+        }
         self.log(
             now,
             "read_metadata",
@@ -438,6 +563,9 @@ impl AgentApi {
             format: format_name(&prefix),
             metadata,
             iptc,
+            prefix_truncated: std::fs::metadata(&path)
+                .map(|m| m.len() > prefix.len() as u64)
+                .unwrap_or(false),
         })
     }
 
@@ -460,7 +588,10 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let format = format_name(&data);
@@ -509,7 +640,10 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let report = audit_image(&data);
@@ -530,15 +664,18 @@ impl AgentApi {
     pub fn view_state(&self) -> Result<ViewState, String> {
         self.read_gate()?;
         Ok(ViewState {
-            index: self.gallery.index,
-            total: self.gallery.len(),
+            index: self.current_index(),
+            total: self.capped_total(),
+            // Name the capped index's photo: gallery.current()
+            // wraps over the uncapped forged vec and named
+            // a photo past the cap view_state disowns.
             current_name: self
-                .gallery
-                .current()
+                .capped_paths()
+                .get(self.current_index())
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            scale: self.transform.scale,
+            scale: sane_scale(self.transform.scale),
             rotation_degrees: match self.transform.rotation {
                 Rotation::Deg0 => 0,
                 Rotation::Deg90 => 90,
@@ -555,8 +692,8 @@ impl AgentApi {
     /// needs `can_read_location`. Audit detail carries the
     /// file name and field count, never values.
     pub fn read_exif(&mut self, index: Option<usize>, now: i64) -> Result<ExifReport, String> {
-        let index = index.unwrap_or(self.gallery.index);
-        if !self.permissions.can_read_exif {
+        let index = index.unwrap_or_else(|| self.current_index());
+        if !self.permissions.can_read || !self.permissions.can_read_exif {
             self.log(
                 now,
                 "read_exif",
@@ -566,7 +703,7 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read EXIF".into());
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "read_exif",
@@ -591,14 +728,21 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let mut fields = parse_exif_fields(&prefix);
-        let has_gps = fields.iter().any(|(label, _)| label == "GPS");
+        // Altitude is GPS-IFD data too: withholding only the
+        // "GPS" label leaked it past the location grant.
+        let has_gps = fields
+            .iter()
+            .any(|(label, _)| label == "GPS" || label == "Altitude");
         let location_withheld = has_gps && !self.permissions.can_read_location;
         if location_withheld {
-            fields.retain(|(label, _)| label != "GPS");
+            fields.retain(|(label, _)| label != "GPS" && label != "Altitude");
         }
         let report = ExifReport {
             name: name.clone(),
@@ -606,6 +750,9 @@ impl AgentApi {
             size_bytes: std::fs::metadata(&path).ok().map(|m| m.len()),
             fields,
             location_withheld,
+            prefix_truncated: std::fs::metadata(&path)
+                .map(|m| m.len() > prefix.len() as u64)
+                .unwrap_or(false),
         };
         self.log(
             now,
@@ -628,9 +775,25 @@ impl AgentApi {
         index: Option<usize>,
         now: i64,
     ) -> Result<Option<ColorInfo>, String> {
-        self.read_gate()?;
-        let index = index.unwrap_or(self.gallery.index);
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let index = index.unwrap_or_else(|| self.current_index());
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "read_color_profile",
+                format!("refused colour profile read of image {index}: no read permission"),
+                false,
+                "read-only",
+            );
+            return Err(e);
+        }
+        let Some(path) = self.gallery_path(index) else {
+            self.log(
+                now,
+                "read_color_profile",
+                format!("no image {index}"),
+                false,
+                "read-only",
+            );
             return Err(format!("no image with index {index}"));
         };
         let prefix = match safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file") {
@@ -643,7 +806,10 @@ impl AgentApi {
                     false,
                     "read-only",
                 );
-                return Err(format!("cannot read {}: {e}", path.display()));
+                return Err(format!(
+                    "cannot read {}: {e}",
+                    safeio::display_sanitized(&path)
+                ));
             }
         };
         let info = color_info(&prefix);
@@ -669,7 +835,7 @@ impl AgentApi {
         max_distance: Option<u32>,
         now: i64,
     ) -> Result<DuplicateScan, String> {
-        if !self.permissions.can_read_exif {
+        if !self.permissions.can_read || !self.permissions.can_read_exif {
             self.log(
                 now,
                 "find_duplicates",
@@ -680,7 +846,7 @@ impl AgentApi {
             return Err("permission denied: content metadata needs the EXIF grant".into());
         }
         let scan = scan_paths(
-            &self.gallery.paths,
+            &self.capped_paths(),
             max_distance.unwrap_or(DEFAULT_MAX_DISTANCE).min(20),
         );
         self.log(
@@ -704,6 +870,16 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: file verbs need the read grant".into());
+        }
         if !self.permissions.can_control {
             self.log(
                 now,
@@ -761,7 +937,7 @@ impl AgentApi {
             Err(e) => return Err(format!("library sidecar unreadable: {e}")),
         };
         let mut library = PhotoLibrary::new();
-        for path in &self.gallery.paths {
+        for path in &self.capped_paths() {
             library.insert(PhotoEntry::new(path.clone(), 0));
         }
         library
@@ -773,6 +949,79 @@ impl AgentApi {
             .filter(|e| e.favorite)
             .map(|e| e.path.clone())
             .collect())
+    }
+
+    /// Resolve a batch scope to paths, enforcing the scope's
+    /// EXIF gate. Shared by batch export and contact sheet:
+    /// the sheet used to ignore `settings.scope` entirely,
+    /// so a Favorites/Keepers sheet silently contained the
+    /// whole gallery and walked around the gate batch
+    /// export enforces. Returns (paths, scan-failure notes).
+    fn scoped_paths(
+        &mut self,
+        action: &str,
+        settings: &BatchSettings,
+        now: i64,
+    ) -> Result<(Vec<std::path::PathBuf>, Vec<String>), String> {
+        if settings.scope != BatchScope::All && !self.permissions.can_read_exif {
+            // Keepers runs the duplicate scan and Favorites
+            // reads curation: both are the content-metadata
+            // surface find_duplicates gates behind EXIF.
+            self.log(
+                now,
+                action,
+                "refused: keepers/favorites scope needs the EXIF grant".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: keepers/favorites scope needs the EXIF grant".into());
+        }
+        match settings.scope {
+            BatchScope::Favorites => match self.favorite_paths() {
+                Ok(paths) if !paths.is_empty() => Ok((paths, Vec::new())),
+                Ok(_) => {
+                    self.log(
+                        now,
+                        action,
+                        "refused: no favorite photos in the library sidecar".into(),
+                        false,
+                        "no state changed",
+                    );
+                    Err("no favorite photos (mark favorites in the GUI first)".into())
+                }
+                Err(e) => {
+                    self.log(
+                        now,
+                        action,
+                        format!("refused: {e}"),
+                        false,
+                        "no state changed",
+                    );
+                    Err(e)
+                }
+            },
+            BatchScope::Keepers => {
+                let scan = scan_paths(&self.capped_paths(), DEFAULT_MAX_DISTANCE);
+                // Incomplete scan (cap/budget/unreadable) must
+                // not silently claim keepers-only: unscanned
+                // photos are included, and the notes say so.
+                let failures = scan
+                    .failures
+                    .iter()
+                    .map(|f| format!("duplicate scan incomplete: {f}"))
+                    .collect();
+                let non = scan.non_keepers();
+                let paths = self
+                    .capped_paths()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !non.contains(i))
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                Ok((paths, failures))
+            }
+            BatchScope::All => Ok((self.capped_paths(), Vec::new())),
+        }
     }
 
     /// Batch-export the gallery (all photos, duplicate
@@ -791,35 +1040,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<BatchReport, String> {
         self.always_confirm_gate("batch_export", confirmed, now)?;
-        let favorite_paths = if settings.scope == BatchScope::Favorites {
-            match self.favorite_paths() {
-                Ok(paths) if !paths.is_empty() => Some(paths),
-                Ok(_) => {
-                    self.log(
-                        now,
-                        "batch_export",
-                        "refused: no favorite photos in the library sidecar".into(),
-                        false,
-                        "no state changed",
-                    );
-                    return Err(
-                        "batch export: no favorite photos (mark favorites in the GUI first)".into(),
-                    );
-                }
-                Err(e) => {
-                    self.log(
-                        now,
-                        "batch_export",
-                        format!("refused: {e}"),
-                        false,
-                        "no state changed",
-                    );
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
+        let (paths, scan_failures) = self.scoped_paths("batch_export", &settings, now)?;
         let dir = match self.export_dir() {
             Ok(dir) => dir,
             Err(e) => {
@@ -833,22 +1054,8 @@ impl AgentApi {
                 return Err(e);
             }
         };
-        let paths: Vec<std::path::PathBuf> = if let Some(favorites) = favorite_paths {
-            favorites
-        } else if settings.scope == BatchScope::Keepers {
-            let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
-            let non = scan.non_keepers();
-            self.gallery
-                .paths
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !non.contains(i))
-                .map(|(_, p)| p.clone())
-                .collect()
-        } else {
-            self.gallery.paths.clone()
-        };
-        let report = export_batch_paths(&paths, &dir, &settings.clamped());
+        let mut report = export_batch_paths(&paths, &dir, &settings.clamped());
+        report.failures.splice(0..0, scan_failures);
         self.log(
             now,
             "batch_export",
@@ -863,8 +1070,10 @@ impl AgentApi {
         Ok(report)
     }
 
-    /// Write a labelled contact sheet of the gallery (first
-    /// 120 photos) into `crabby-export/`. Always-confirm.
+    /// Write a labelled contact sheet of the scoped gallery
+    /// (first 120 photos in scope) into `crabby-export/`.
+    /// Always-confirm; Keepers/Favorites scope needs the
+    /// EXIF grant, exactly like batch export.
     pub fn contact_sheet(
         &mut self,
         settings: BatchSettings,
@@ -872,6 +1081,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<std::path::PathBuf, String> {
         self.always_confirm_gate("contact_sheet", confirmed, now)?;
+        let (paths, scan_failures) = self.scoped_paths("contact_sheet", &settings, now)?;
         let dir = match self.export_dir() {
             Ok(dir) => dir,
             Err(e) => {
@@ -886,14 +1096,16 @@ impl AgentApi {
             }
         };
         let mut entries = Vec::new();
-        for path in self.gallery.paths.iter().take(120) {
-            if let Ok(img) = load_for_export(path) {
-                entries.push((
+        let mut unreadable = 0usize;
+        for path in paths.iter().take(120) {
+            match load_for_export(path) {
+                Ok(img) => entries.push((
                     path.file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     img.thumbnail(320, 240),
-                ));
+                )),
+                Err(_) => unreadable += 1,
             }
         }
         let out = match write_contact_sheet(&entries, &dir, &settings.clamped()) {
@@ -913,15 +1125,26 @@ impl AgentApi {
             now,
             "contact_sheet",
             format!(
-                "contact sheet of {} photos written{}",
+                "contact sheet ({}) of {} photos written{}{}{}",
+                settings.scope.label(),
                 entries.len(),
-                if self.gallery.paths.len() > 120 {
-                    format!(" (first 120 of {})", self.gallery.paths.len())
+                if paths.len() > 120 {
+                    format!(" (first 120 of {})", paths.len())
                 } else {
                     String::new()
+                },
+                if unreadable > 0 {
+                    format!("; {unreadable} unreadable skipped")
+                } else {
+                    String::new()
+                },
+                if scan_failures.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", scan_failures.join("; "))
                 }
             ),
-            true,
+            unreadable == 0 && scan_failures.is_empty(),
             "delete the contact sheet to undo",
         );
         Ok(out)
@@ -939,9 +1162,21 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<StripOutcome, String> {
+        // Destroying metadata the agent may not even read
+        // needs the EXIF grant, not just read+control.
+        if !self.permissions.can_read_exif {
+            self.log(
+                now,
+                "strip_metadata_copy",
+                "refused: no EXIF permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: metadata verbs need the EXIF grant".into());
+        }
         self.always_confirm_gate("strip_metadata_copy", confirmed, now)?;
-        let index = index.unwrap_or(self.gallery.index);
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let index = index.unwrap_or_else(|| self.current_index());
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "strip_metadata_copy",
@@ -955,8 +1190,19 @@ impl AgentApi {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
-            .map_err(|e| format!("cannot read {name}: {e}"))?;
+        let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
+            Ok(data) => data,
+            Err(e) => {
+                self.log(
+                    now,
+                    "strip_metadata_copy",
+                    format!("read of {name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("cannot read {name}: {e}"));
+            }
+        };
         let (clean, report) = match strip_metadata(&data, strip_icc) {
             Ok(pair) => pair,
             Err(e) => {
@@ -970,18 +1216,46 @@ impl AgentApi {
                 return Err(e);
             }
         };
-        let dir = self.export_dir()?;
+        let dir = match self.export_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    now,
+                    "strip_metadata_copy",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let stem = path
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".into());
-        let ext = path
-            .extension()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "img".into());
-        let desired = dir.join(format!("{stem}-clean.{ext}"));
-        let written = crate::edit::write_export_new(&desired, &clean)
-            .map_err(|e| format!("write stripped copy: {e}"))?;
+        // Name by detected container, not filename: JPEG
+        // bytes in a .png produced a mislabelled "clean"
+        // copy downstream tools trust by extension.
+        let ext = match report.format {
+            "JPEG" => "jpg",
+            "PNG" => "png",
+            "WebP" => "webp",
+            _ => "img",
+        };
+        let desired = dir.join(copy_file_name(&stem, "-clean", ext));
+        let written = match crate::edit::write_export_new(&desired, &clean) {
+            Ok(written) => written,
+            Err(e) => {
+                self.log(
+                    now,
+                    "strip_metadata_copy",
+                    "write of stripped copy failed".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("write stripped copy: {e}"));
+            }
+        };
         self.log(
             now,
             "strip_metadata_copy",
@@ -1018,9 +1292,19 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<EmbedOutcome, String> {
+        if !self.permissions.can_read_exif {
+            self.log(
+                now,
+                "write_metadata_copy",
+                "refused: no EXIF permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: metadata verbs need the EXIF grant".into());
+        }
         self.always_confirm_gate("write_metadata_copy", confirmed, now)?;
-        let index = index.unwrap_or(self.gallery.index);
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let index = index.unwrap_or_else(|| self.current_index());
+        let Some(path) = self.gallery_path(index) else {
             self.log(
                 now,
                 "write_metadata_copy",
@@ -1034,8 +1318,19 @@ impl AgentApi {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
-            .map_err(|e| format!("cannot read {name}: {e}"))?;
+        let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
+            Ok(data) => data,
+            Err(e) => {
+                self.log(
+                    now,
+                    "write_metadata_copy",
+                    format!("read of {name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("cannot read {name}: {e}"));
+            }
+        };
         let (embedded, report) = match embed_xmp(&data, metadata) {
             Ok(pair) => pair,
             Err(e) => {
@@ -1049,18 +1344,43 @@ impl AgentApi {
                 return Err(e);
             }
         };
-        let dir = self.export_dir()?;
+        let dir = match self.export_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    now,
+                    "write_metadata_copy",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let stem = path
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".into());
-        let ext = path
-            .extension()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "img".into());
-        let desired = dir.join(format!("{stem}-tagged.{ext}"));
-        let written = crate::edit::write_export_new(&desired, &embedded)
-            .map_err(|e| format!("write tagged copy: {e}"))?;
+        let ext = match report.format {
+            "JPEG" => "jpg",
+            "PNG" => "png",
+            "WebP" => "webp",
+            _ => "img",
+        };
+        let desired = dir.join(copy_file_name(&stem, "-tagged", ext));
+        let written = match crate::edit::write_export_new(&desired, &embedded) {
+            Ok(written) => written,
+            Err(e) => {
+                self.log(
+                    now,
+                    "write_metadata_copy",
+                    "write of tagged copy failed".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("write tagged copy: {e}"));
+            }
+        };
         let field_count = metadata.fields().len();
         self.log(
             now,
@@ -1085,7 +1405,12 @@ impl AgentApi {
         } else {
             "permission denied: agent may not read".to_string()
         };
-        let exif_reason = if p.can_read_exif {
+        let exif_reason = if !p.can_read {
+            // Grants nest: EXIF without read is not
+            // "allowed except GPS".
+            "permission denied: content metadata needs the read grant and the EXIF grant"
+                .to_string()
+        } else if p.can_read_exif {
             if p.can_read_location {
                 "allowed including GPS; every EXIF read is audited".to_string()
             } else {
@@ -1126,7 +1451,7 @@ impl AgentApi {
             info(
                 "read_exif",
                 "Read EXIF fields (audited; GPS needs location grant)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
@@ -1154,21 +1479,21 @@ impl AgentApi {
             info(
                 "read_metadata",
                 "Read XMP title/keywords/rating (audited; needs EXIF grant)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
             info(
                 "analyze_image",
                 "Aggregate palette/sharpness/hash analysis (audited; needs EXIF grant, never pixels)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
             info(
                 "audit_image",
                 "Strict structural audit findings for one image (audited; needs EXIF grant, never pixels)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
@@ -1224,10 +1549,12 @@ impl AgentApi {
             info(
                 "open_gallery",
                 "Open a photo/folder as the gallery (scans the filesystem)",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1235,17 +1562,19 @@ impl AgentApi {
             info(
                 "find_duplicates",
                 "Scan gallery for exact/near-duplicate groups with keeper recommendation (audited; needs EXIF grant, never pixels, deletes nothing)",
-                p.can_read_exif,
+                p.can_read && p.can_read_exif,
                 false,
                 exif_reason.clone(),
             ),
             info(
                 "batch_export",
                 "Batch-export gallery photos (all, duplicate keepers, or favorites from .crabby-library) to a crabby-export subfolder; new files only, originals untouched",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1253,10 +1582,12 @@ impl AgentApi {
             info(
                 "contact_sheet",
                 "Write a labelled contact-sheet image of the gallery to a crabby-export subfolder; new file only",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1264,10 +1595,14 @@ impl AgentApi {
             info(
                 "strip_metadata_copy",
                 "Write a metadata-stripped copy (EXIF/XMP/IPTC removed) of one photo to crabby-export; new file only, original untouched",
-                p.can_control,
+                p.can_control && p.can_read && p.can_read_exif,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read && p.can_read_exif {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control && p.can_read {
+                    "permission denied: metadata verbs need the EXIF grant".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1275,10 +1610,14 @@ impl AgentApi {
             info(
                 "write_metadata_copy",
                 "Write a copy of one photo with XMP title/description/keywords/rating embedded to crabby-export; new file only, original untouched",
-                p.can_control,
+                p.can_control && p.can_read && p.can_read_exif,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read && p.can_read_exif {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control && p.can_read {
+                    "permission denied: metadata verbs need the EXIF grant".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1293,10 +1632,12 @@ impl AgentApi {
             info(
                 "rename_image",
                 "Rename an image file within its own directory (never overwrites)",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1304,10 +1645,12 @@ impl AgentApi {
             info(
                 "edit_image",
                 "Apply a non-destructive edit (crop/turns/flips/adjustments) via the .crabbyedit sidecar; original never modified",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1322,10 +1665,12 @@ impl AgentApi {
             info(
                 "restore_edit",
                 "Undo an agent edit by restoring the previous .crabbyedit sidecar text exactly",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1333,10 +1678,12 @@ impl AgentApi {
             info(
                 "copy_to_clipboard",
                 "Copy the image path text to the host clipboard history",
-                p.can_control,
+                p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1392,8 +1739,8 @@ impl AgentApi {
             self.reset_view();
         }
         let state = self.view_state().unwrap_or(ViewState {
-            index: self.gallery.index,
-            total: self.gallery.len(),
+            index: self.current_index(),
+            total: self.capped_total(),
             current_name: String::new(),
             scale: self.transform.scale,
             rotation_degrees: 0,
@@ -1432,7 +1779,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<bool, String> {
         self.gate("select_image", confirmed, now)?;
-        if index >= self.gallery.len() {
+        if index >= self.capped_total() {
             self.log(
                 now,
                 "select_image",
@@ -1450,7 +1797,14 @@ impl AgentApi {
     pub fn rotate_view(&mut self, confirmed: bool, now: i64) -> Result<u16, String> {
         self.gate("rotate_view", confirmed, now)?;
         self.transform.rotation = self.transform.rotation.turned();
-        let degrees = self.view_state().map(|s| s.rotation_degrees).unwrap_or(0);
+        // Report the rotation actually applied, not 0 when
+        // the read grant (which view_state needs) is absent.
+        let degrees = match self.transform.rotation {
+            Rotation::Deg0 => 0,
+            Rotation::Deg90 => 90,
+            Rotation::Deg180 => 180,
+            Rotation::Deg270 => 270,
+        };
         self.log(
             now,
             "rotate_view",
@@ -1524,15 +1878,15 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(usize, usize), String> {
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             self.log(
                 now,
                 "open_gallery",
-                "refused: read-only".into(),
+                "refused: needs read + control grants".into(),
                 false,
                 "no state changed",
             );
-            return Err("permission denied: agent has read-only access".into());
+            return Err("permission denied: open_gallery needs read + control grants".into());
         }
         if !confirmed {
             self.log(
@@ -1552,15 +1906,82 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("no such photo or folder: {}", target.display()));
+            return Err(format!(
+                "no such photo or folder: {}",
+                safeio::display_sanitized(target)
+            ));
         }
-        let (mut paths, index) = scan_gallery(target);
-        paths.truncate(MAX_GALLERY);
-        let index = if paths.is_empty() {
-            0
+        if target.is_file() && !is_image_path(target) {
+            // The GUI honours an explicit open of an unusual
+            // extension, but the agent facade must not turn
+            // an arbitrary regular file (a key, a sidecar)
+            // into a gallery its file verbs then rename/edit.
+            self.log(
+                now,
+                "open_gallery",
+                "refused: target is not an image file".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "not an image file: {}",
+                safeio::display_sanitized(target)
+            ));
+        }
+        // An unreadable folder (or unreadable parent of a
+        // file) scans as an empty/shrunk gallery; replacing
+        // the current gallery with that false success hid
+        // the error. Refuse and preserve instead.
+        let scan_dir = if target.is_dir() {
+            Some(target.to_path_buf())
+        } else if target.is_file() {
+            Some(
+                target
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from(".")),
+            )
         } else {
-            index.min(paths.len() - 1)
+            None
         };
+        if let Some(dir) = scan_dir {
+            if let Err(e) = std::fs::read_dir(&dir) {
+                self.log(
+                    now,
+                    "open_gallery",
+                    "refused: folder is not readable".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "cannot scan folder {}: {e}",
+                    safeio::display_sanitized(&dir)
+                ));
+            }
+        }
+        if !target.is_dir() && !target.is_file() {
+            // FIFO/device/socket: scan would yield an empty
+            // gallery and Ok((0,0)), replacing the previous
+            // gallery with a false success.
+            self.log(
+                now,
+                "open_gallery",
+                "refused: target is not a photo or folder".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "not a photo or folder: {}",
+                safeio::display_sanitized(target)
+            ));
+        }
+        // Capped scan preserves the explicitly opened file
+        // in the last slot; truncating the uncapped scan
+        // silently selected a different photo at index
+        // MAX_GALLERY-1.
+        let (paths, index, truncated) = scan_gallery_capped(target);
+        debug_assert!(paths.len() <= MAX_GALLERY);
         self.gallery = Gallery::new(paths, index);
         self.reset_view();
         self.slideshow = false;
@@ -1568,7 +1989,14 @@ impl AgentApi {
         self.log(
             now,
             "open_gallery",
-            format!("opened gallery of {total} images at index {index}"),
+            format!(
+                "opened gallery of {total} images at index {index}{}",
+                if truncated {
+                    " (folder truncated at gallery cap)"
+                } else {
+                    ""
+                }
+            ),
             true,
             "open the previous gallery to undo",
         );
@@ -1587,7 +2015,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             self.log(
                 now,
                 "rename_image",
@@ -1619,13 +2047,33 @@ impl AgentApi {
                     .into(),
             ));
         }
-        let Some(old) = self.gallery.paths.get(index).cloned() else {
+        let Some(old) = self.gallery_path(index) else {
             return Err(refuse(
                 self,
                 format!("no image {index}"),
                 format!("no image with index {index}"),
             ));
         };
+        // Rename must not become a sidecar-injection or
+        // format-relabelling vector: the source must be an
+        // image and the new name must keep its extension
+        // (so `victim.jpg.crabbyedit`, `.crabby-library`
+        // and `photo.png` for a JPEG all refuse).
+        let old_ext = old
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let new_ext = std::path::Path::new(new_name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        // A directory/FIFO named like a photo is not a
+        // photo: rename must not move it as one.
+        if !old.is_file() || !is_image_path(&old) || old_ext.is_none() || old_ext != new_ext {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: not an image rename"),
+                "rename must keep the image format extension".into(),
+            ));
+        }
         let new = old.with_file_name(new_name);
         if new == old {
             return Err(refuse(
@@ -1643,13 +2091,88 @@ impl AgentApi {
                 "target file already exists; rename never overwrites".into(),
             ));
         }
-        if let Err(e) = std::fs::rename(&old, &new) {
+        // The edit sidecar travels with the photo; a target
+        // sidecar already present refuses the rename rather
+        // than orphaning or overwriting either edit — and
+        // rather than adopting a pre-planted target sidecar
+        // when the photo itself has none.
+        let old_sidecar = Self::sidecar_path(&old);
+        let new_sidecar = Self::sidecar_path(&new);
+        let has_sidecar = std::fs::symlink_metadata(&old_sidecar).is_ok();
+        if std::fs::symlink_metadata(&new_sidecar).is_ok() {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: target edit sidecar exists"),
+                "target edit sidecar already exists; rename would orphan an edit".into(),
+            ));
+        }
+        // Library curation travels with the photo too: the
+        // edit sidecar moved, but .crabby-library records
+        // stayed under the old path, orphaning favorite/
+        // rating/tags/album membership. Preflight the
+        // sidecar (corrupt = refuse, preserved) and prepare
+        // the rewritten text before moving anything.
+        let library_sidecar = old
+            .parent()
+            .map(|d| d.join(".crabby-library"))
+            .unwrap_or_else(|| std::path::PathBuf::from(".crabby-library"));
+        let library_update: Option<String> = match safeio::read_text_bounded_nofollow(
+            &library_sidecar,
+            safeio::MAX_LIBRARY_SIDECAR_BYTES,
+            "library sidecar",
+        ) {
+            Ok(text) => {
+                if let Err(e) = PhotoLibrary::validate_sidecar_text(&text) {
+                    return Err(refuse(
+                        self,
+                        format!("refused rename of image {index}: library sidecar corrupt"),
+                        format!("library sidecar is corrupt/unsupported and was preserved: {e}"),
+                    ));
+                }
+                rewrite_library_paths(&text, &old, &new)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("refused rename of image {index}: library sidecar unreadable"),
+                    format!("library sidecar unreadable and was preserved: {e}"),
+                ));
+            }
+        };
+        if let Err(e) = rename_no_replace(&old, &new) {
             return Err(refuse(
                 self,
                 format!("rename of image {index} failed"),
                 format!("rename failed: {e}"),
             ));
         }
+        if has_sidecar {
+            if let Err(e) = rename_no_replace(&old_sidecar, &new_sidecar) {
+                // Roll the photo back so name and edit stay
+                // together; report either way.
+                let _ = rename_no_replace(&new, &old);
+                return Err(refuse(
+                    self,
+                    format!("rename of image {index} failed moving edit sidecar"),
+                    format!("rename edit sidecar failed: {e}"),
+                ));
+            }
+        }
+        if let Some(text) = &library_update {
+            if let Err(e) = safeio::write_sidecar_atomic(&library_sidecar, text) {
+                if has_sidecar {
+                    let _ = rename_no_replace(&new_sidecar, &old_sidecar);
+                }
+                let _ = rename_no_replace(&new, &old);
+                return Err(refuse(
+                    self,
+                    format!("rename of image {index} failed updating library sidecar"),
+                    format!("rename library sidecar failed: {e}"),
+                ));
+            }
+        }
+        self.gallery.normalize();
         self.gallery.paths[index] = new.clone();
         self.log(
             now,
@@ -1673,21 +2196,26 @@ impl AgentApi {
     }
 
     /// Current non-destructive edit stack for one image, parsed
-    /// from its sidecar (identity when absent or unparsable).
+    /// from its sidecar (identity when absent). A present but
+    /// corrupt/unreadable sidecar is an error, not the
+    /// identity edit: reporting "no edit" hid exactly the
+    /// corruption `edit_image` refuses to clobber.
     pub fn current_edit(&self, index: usize) -> Result<EditStack, String> {
         self.read_gate()?;
-        let Some(path) = self.gallery.paths.get(index) else {
+        let Some(path) = self.gallery_path(index) else {
             return Err(format!("no image with index {index}"));
         };
-        let sidecar = Self::sidecar_path(path);
-        Ok(safeio::read_text_bounded_nofollow(
+        let sidecar = Self::sidecar_path(&path);
+        match safeio::read_text_bounded_nofollow(
             &sidecar,
             safeio::MAX_EDIT_SIDECAR_BYTES,
             "edit sidecar",
-        )
-        .ok()
-        .and_then(|text| EditStack::from_sidecar(&text))
-        .unwrap_or_default())
+        ) {
+            Ok(text) => EditStack::from_sidecar(&text)
+                .ok_or_else(|| "existing edit sidecar is corrupt/unsupported".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(EditStack::default()),
+            Err(e) => Err(format!("edit sidecar unreadable: {e}")),
+        }
     }
 
     /// Apply a non-destructive edit: writes the clamped stack
@@ -1706,10 +2234,10 @@ impl AgentApi {
             api.log(now, "edit_image", detail, false, "no state changed");
             err
         };
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             return Err(refuse(
                 self,
-                format!("refused edit of image {index}: read-only"),
+                format!("refused edit of image {index}: needs read + control grants"),
                 "permission denied: agent has read-only access".into(),
             ));
         }
@@ -1737,6 +2265,9 @@ impl AgentApi {
             stack.adj.vignette,
             stack.adj.blacks,
             stack.adj.whites,
+            stack.adj.hue_degrees,
+            stack.adj.grayscale,
+            stack.adj.sepia,
         ]
         .iter()
         .all(|v| v.is_finite());
@@ -1747,13 +2278,24 @@ impl AgentApi {
                 "edit values must be finite numbers".into(),
             ));
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             return Err(refuse(
                 self,
                 format!("no image {index}"),
                 format!("no image with index {index}"),
             ));
         };
+        // No orphan sidecars: editing a missing (or
+        // non-image) gallery entry wrote `<path>.crabbyedit`
+        // for a photo that does not exist, and an identity
+        // edit on it reported success.
+        if !is_image_path(&path) || !path.is_file() {
+            return Err(refuse(
+                self,
+                format!("refused edit of image {index}: photo file missing"),
+                "photo file does not exist; refusing to write an orphan edit sidecar".into(),
+            ));
+        }
         let stack = stack.clamped();
         let sidecar = Self::sidecar_path(&path);
         // No-clobber: a present-but-corrupt/oversized/symlinked
@@ -1788,9 +2330,7 @@ impl AgentApi {
         // The GUI's filter rides in the same sidecar; an agent
         // stack edit must not silently drop it.
         let filter_line = previous_sidecar.as_ref().and_then(|text| {
-            text.lines()
-                .find(|l| l.starts_with("filter "))
-                .map(|l| l.to_string())
+            crate::edit::sidecar_filter_label(text).map(|label| format!("filter {label}"))
         });
         let applied_sidecar = if stack.is_identity() && filter_line.is_none() {
             match std::fs::remove_file(&sidecar) {
@@ -1800,7 +2340,10 @@ impl AgentApi {
                     return Err(refuse(
                         self,
                         format!("edit of image {index} failed"),
-                        format!("remove sidecar {}: {e}", sidecar.display()),
+                        format!(
+                            "remove sidecar {}: {e}",
+                            safeio::display_sanitized(&sidecar)
+                        ),
                     ))
                 }
             }
@@ -1814,7 +2357,7 @@ impl AgentApi {
                 return Err(refuse(
                     self,
                     format!("edit of image {index} failed"),
-                    format!("write sidecar {}: {e}", sidecar.display()),
+                    format!("write sidecar {}: {e}", safeio::display_sanitized(&sidecar)),
                 ));
             }
             Some(text)
@@ -1857,11 +2400,11 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<(), String> {
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             self.log(
                 now,
-                "edit_image",
-                format!("refused edit undo of image {index}: read-only"),
+                "restore_edit",
+                format!("refused edit undo of image {index}: needs read + control grants"),
                 false,
                 "no state changed",
             );
@@ -1870,7 +2413,7 @@ impl AgentApi {
         if !confirmed {
             self.log(
                 now,
-                "edit_image",
+                "restore_edit",
                 format!("refused edit undo of image {index}: confirmation required"),
                 false,
                 "no state changed",
@@ -1886,7 +2429,7 @@ impl AgentApi {
         {
             self.log(
                 now,
-                "edit_image",
+                "restore_edit",
                 format!("refused edit undo of image {index}: sidecar text over cap"),
                 false,
                 "no state changed",
@@ -1908,9 +2451,31 @@ impl AgentApi {
                 return Err("sidecar text is not a valid edit sidecar".into());
             }
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
+            self.log(
+                now,
+                "restore_edit",
+                format!("no image {index}"),
+                false,
+                "no state changed",
+            );
             return Err(format!("no image with index {index}"));
         };
+        // Same no-orphan guard as edit_image: undo for a
+        // missing (or non-image) gallery entry wrote a ghost
+        // sidecar, or deleted one, and reported success.
+        if !is_image_path(&path) || !path.is_file() {
+            self.log(
+                now,
+                "restore_edit",
+                format!("refused edit undo of image {index}: photo file missing"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "photo file does not exist; refusing to write an orphan edit sidecar".into(),
+            );
+        }
         let sidecar = Self::sidecar_path(&path);
         // Unreadable current sidecar is not "absent": refusing
         // here keeps an oversized/symlinked file from being
@@ -1936,7 +2501,7 @@ impl AgentApi {
         if current.as_deref() != expected {
             self.log(
                 now,
-                "edit_image",
+                "restore_edit",
                 format!("refused edit undo of image {index}: sidecar changed since"),
                 false,
                 "no state changed",
@@ -1945,18 +2510,35 @@ impl AgentApi {
                 "edit sidecar changed since the agent edit; refusing to overwrite it".into(),
             );
         }
-        match previous {
-            Some(text) => safeio::write_edit_sidecar_atomic(&sidecar, text)
-                .map_err(|e| format!("restore sidecar {}: {e}", sidecar.display()))?,
+        let restore_result = match previous {
+            Some(text) => safeio::write_edit_sidecar_atomic(&sidecar, text).map_err(|e| {
+                format!(
+                    "restore sidecar {}: {e}",
+                    safeio::display_sanitized(&sidecar)
+                )
+            }),
             None => match std::fs::remove_file(&sidecar) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("remove sidecar {}: {e}", sidecar.display())),
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!(
+                    "remove sidecar {}: {e}",
+                    safeio::display_sanitized(&sidecar)
+                )),
             },
+        };
+        if let Err(e) = restore_result {
+            self.log(
+                now,
+                "restore_edit",
+                format!("edit undo of image {index} failed"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
         }
         self.log(
             now,
-            "edit_image",
+            "restore_edit",
             format!("restored previous edit sidecar of image {index}"),
             true,
             "re-apply the edit to redo",
@@ -1979,10 +2561,10 @@ impl AgentApi {
             api.log(now, "copy_to_clipboard", detail, false, "no state changed");
             err
         };
-        if !self.permissions.can_control {
+        if !self.permissions.can_read || !self.permissions.can_control {
             return Err(refuse(
                 self,
-                format!("refused clipboard copy of image {index}: read-only"),
+                format!("refused clipboard copy of image {index}: needs read + control grants"),
                 "permission denied: agent has read-only access".into(),
             ));
         }
@@ -1993,7 +2575,7 @@ impl AgentApi {
                 "confirmation required for this action".into(),
             ));
         }
-        let Some(path) = self.gallery.paths.get(index).cloned() else {
+        let Some(path) = self.gallery_path(index) else {
             return Err(refuse(
                 self,
                 format!("no image {index}"),
@@ -2016,6 +2598,155 @@ impl AgentApi {
     }
 }
 
+/// Rewrite `.crabby-library` path fields naming `old`
+/// (photo records and album members, any normalized
+/// spelling) to `new`, preserving every other record
+/// verbatim. `None` when nothing names `old`.
+fn rewrite_library_paths(text: &str, old: &Path, new: &Path) -> Option<String> {
+    fn unesc_path(field: &str) -> Option<std::path::PathBuf> {
+        let mut bytes: Vec<u8> = Vec::with_capacity(field.len());
+        let mut chars = field.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('t') => bytes.push(b'\t'),
+                    Some('n') => bytes.push(b'\n'),
+                    Some('r') => bytes.push(b'\r'),
+                    Some('\\') => bytes.push(b'\\'),
+                    Some('x') => {
+                        let hi = chars.next().and_then(|c| c.to_digit(16))?;
+                        let lo = chars.next().and_then(|c| c.to_digit(16))?;
+                        bytes.push((hi * 16 + lo) as u8);
+                    }
+                    _ => return None,
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+                bytes,
+            )))
+        }
+        #[cfg(not(unix))]
+        {
+            String::from_utf8(bytes).ok().map(std::path::PathBuf::from)
+        }
+    }
+    fn esc_path(path: &Path) -> Option<String> {
+        // Mirror the library writer: control/bidi chars
+        // escape byte-wise, never ride raw into the
+        // sidecar (rename in a bidi folder wrote the raw
+        // form the loader now refuses).
+        if let Some(text) = path.to_str() {
+            let mut out = String::new();
+            for c in text.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\t' => out.push_str("\\t"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    c if c.is_control()
+                        || matches!(
+                            c,
+                            '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                                | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                                | '\u{FEFF}'
+                        ) =>
+                    {
+                        let mut buf = [0u8; 4];
+                        for &b in c.encode_utf8(&mut buf).as_bytes() {
+                            out.push_str(&format!("\\x{b:02x}"));
+                        }
+                    }
+                    c => out.push(c),
+                }
+            }
+            return Some(out);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut out = String::new();
+            for &b in path.as_os_str().as_bytes() {
+                match b {
+                    b'\\' => out.push_str("\\\\"),
+                    b'\t' => out.push_str("\\t"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    0x20..=0x7e => out.push(b as char),
+                    _ => out.push_str(&format!("\\x{b:02x}")),
+                }
+            }
+            Some(out)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+    let new_field = esc_path(new)?;
+    let old_norm = crate::library::normalized_path(old);
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        let path_fields: Vec<usize> = match fields.first().copied() {
+            Some("photo") if fields.len() >= 2 => vec![1],
+            Some("album") => (2..fields.len()).collect(),
+            _ => Vec::new(),
+        };
+        for i in path_fields {
+            if unesc_path(fields[i])
+                .is_some_and(|p| crate::library::normalized_path(&p) == old_norm)
+            {
+                fields[i] = &new_field;
+                changed = true;
+            }
+        }
+        out_lines.push(fields.join("\t"));
+    }
+    changed.then(|| out_lines.join("\n") + "\n")
+}
+
+/// Rename that never replaces an existing entry, even one
+/// created after the caller's existence check: hard-link +
+/// unlink for regular files (link fails if the target
+/// appeared), recreate for symlinks, plain rename only as
+/// a last resort for other types within the same folder.
+fn rename_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(old)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(old)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, new)?;
+        #[cfg(not(unix))]
+        std::fs::rename(old, new)?;
+        #[cfg(unix)]
+        std::fs::remove_file(old)?;
+        return Ok(());
+    }
+    if meta.is_file() {
+        std::fs::hard_link(old, new)?;
+        if let Err(e) = std::fs::remove_file(old) {
+            let _ = std::fs::remove_file(new);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(new).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target already exists",
+        ));
+    }
+    std::fs::rename(old, new)
+}
+
 /// Plain-basename check for rename: non-empty, no separators
 /// or Windows-illegal characters, not `.`/`..`, no trailing
 /// dot/space (Windows would strip them silently).
@@ -2026,7 +2757,26 @@ fn valid_basename(name: &str) -> bool {
         && name != ".."
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\'
+                        | ':'
+                        | '*'
+                        | '?'
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '|'
+                        // Bidi controls/marks spoof the
+                        // extension in every listing.
+                        | '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
         })
 }
 
@@ -2205,6 +2955,7 @@ mod tests {
         let original = crate::jpeg_encode::encode_jpeg(&crate::synthetic_photo(1, 16, 12), 90);
         std::fs::write(&photo, &original).unwrap();
         let perms = AgentPermissions {
+            can_read_exif: true,
             can_control: true,
             require_confirmation: false,
             ..Default::default()
@@ -2302,7 +3053,12 @@ mod tests {
             dir.join(".crabby-library"),
             format!(
                 "crabby-library 1\nphoto\t{}\t1\t5\n",
-                dir.join("a.png").display()
+                // Sidecar fields are backslash-escaped; a raw
+                // Windows path would read as invalid escapes.
+                dir.join("a.png")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
             ),
         )
         .unwrap();

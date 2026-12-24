@@ -26,6 +26,12 @@ use crate::registry::{slugify, AppEntry, AppSource, Category, IconGlyph};
 /// (`%f %F %u %U %i %c %k %v %m` dropped, `%%` is a literal `%`).
 /// The result is an argv vector; it is never handed to a shell.
 pub fn exec_argv(exec: &str) -> Vec<String> {
+    exec_argv_checked(exec).unwrap_or_default()
+}
+
+/// [`exec_argv`] that reports malformed input (an unbalanced
+/// quote) instead of guessing an argv.
+fn exec_argv_checked(exec: &str) -> Option<Vec<String>> {
     let mut argv = Vec::new();
     let mut cur = String::new();
     let mut chars = exec.chars().peekable();
@@ -55,9 +61,24 @@ pub fn exec_argv(exec: &str) -> Vec<String> {
                     cur.push('%');
                     has_token = true;
                 }
-                // Field code: dropped. A token that was only a
-                // field code disappears entirely.
-                _ => {}
+                // Known field codes are dropped. A token that was
+                // only a field code disappears entirely.
+                Some(f)
+                    if matches!(
+                        f,
+                        'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k' | 'v' | 'm' | 'd' | 'D' | 'n' | 'N'
+                    ) => {}
+                // Unknown %-sequence or a trailing % is data,
+                // not silently eaten.
+                Some(other) => {
+                    cur.push('%');
+                    cur.push(other);
+                    has_token = true;
+                }
+                None => {
+                    cur.push('%');
+                    has_token = true;
+                }
             },
             c if c.is_whitespace() && !quoted => {
                 if has_token || !cur.is_empty() {
@@ -71,17 +92,114 @@ pub fn exec_argv(exec: &str) -> Vec<String> {
             }
         }
     }
+    if quoted {
+        return None;
+    }
     if has_token || !cur.is_empty() {
         argv.push(cur);
     }
-    argv.into_iter().filter(|a| !a.is_empty()).collect()
+    // Empty quoted arguments are real arguments and stay.
+    Some(argv)
+}
+
+/// True when a display string carries control or bidi-format
+/// characters that can spoof what the tile/detail strip shows.
+fn spoofy(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || crate::is_format_spoof(c))
+}
+
+/// Unicode whitespace (NBSP and friends) is not a separator
+/// any of these grammars write; trim() repairing it would
+/// split identity between parsers (proof170).
+fn has_unicode_whitespace(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r'))
+}
+
+/// `TryExec=` availability: an absolute/relative path must be
+/// an existing file; a bare name must resolve on `PATH`. A
+/// desktop file whose program is not installed is hidden, the
+/// way real launchers treat it, instead of failing on click.
+fn try_exec_available(try_exec: &str) -> bool {
+    let is_exec_file = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if try_exec.contains('/') || try_exec.contains('\\') {
+        return is_exec_file(Path::new(try_exec));
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| is_exec_file(&dir.join(try_exec)))
+}
+
+/// Exact semicolon list (`OnlyShowIn`/`NotShowIn`): empty or
+/// `;` is the empty list; otherwise semicolon-terminated with
+/// no empty/padded/duplicate tokens (proof170).
+fn parse_desktop_list(v: &str) -> Option<Vec<String>> {
+    if v.is_empty() || v == ";" {
+        return Some(Vec::new());
+    }
+    let body = v.strip_suffix(';')?;
+    let tokens: Vec<&str> = body.split(';').collect();
+    if tokens
+        .iter()
+        .any(|t| t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()))
+        || tokens
+            .iter()
+            .enumerate()
+            .any(|(i, t)| tokens[..i].contains(t))
+    {
+        return None;
+    }
+    Some(tokens.into_iter().map(str::to_string).collect())
 }
 
 /// Parse one `.desktop` file's `[Desktop Entry]` group into a
 /// registry entry. `id_stem` is the file stem (desktop-file id).
 /// Returns `None` for non-Application entries, `NoDisplay` /
-/// `Hidden` entries, and entries missing `Name` or `Exec`.
+/// `Hidden` entries, entries missing `Name` or `Exec`, a
+/// `TryExec` program that is not installed, duplicate keys
+/// (poison whole, proof170),
+/// malformed booleans, and spoofed display names. An entry
+/// whose argv the launch planner would refuse (shell payload,
+/// relative program, URL) is listed with `launchable == false`
+/// and the reason, never flagged ready. `Path=` becomes the
+/// working directory.
 pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
+    parse_desktop_entry_in(
+        text,
+        id_stem,
+        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+    )
+}
+
+/// [`parse_desktop_entry`] with the current desktop named
+/// explicitly (colon-separated `XDG_CURRENT_DESKTOP` value).
+/// `OnlyShowIn`/`NotShowIn` are honoured only when the desktop
+/// is known; unknown is not guessed either way.
+fn parse_desktop_entry_in(
+    text: &str,
+    id_stem: &str,
+    current_desktop: Option<&str>,
+) -> Option<AppEntry> {
+    if has_unicode_whitespace(text) {
+        return None;
+    }
     let mut in_entry = false;
     let (mut name, mut exec, mut icon, mut comment, mut cats, mut keywords) = (
         String::new(),
@@ -91,11 +209,29 @@ pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
         String::new(),
         String::new(),
     );
-    let (mut typ, mut nodisplay, mut hidden, mut terminal) = (String::new(), false, false, false);
+    let (mut typ, mut try_exec, mut path) = (String::new(), String::new(), String::new());
+    let (mut nodisplay, mut hidden, mut terminal) = (false, false, false);
+    // Presence matters for OnlyShowIn: a present-but-empty list
+    // matches no desktop and must not degrade into unrestricted.
+    let (mut only_show_in, mut not_show_in): (Option<Vec<String>>, Vec<String>) =
+        (None, Vec::new());
+    let mut seen: Vec<String> = Vec::new();
+    let mut seen_entry_group = false;
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.trim_matches([' ', '\t']);
         if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[Desktop Entry]") && line != "[Desktop Entry]" {
+                return None;
+            }
             in_entry = line == "[Desktop Entry]";
+            if in_entry {
+                // A second [Desktop Entry] group must not merge
+                // one identity's Name with another group's Exec.
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+            }
             continue;
         }
         if !in_entry || line.starts_with('#') || line.is_empty() {
@@ -104,46 +240,110 @@ pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let (k, v) = (k.trim(), v.trim());
+        let (k, v) = (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t']));
+        // A format/control-bearing key is not an unknown key to
+        // skip: another parser stripping the payload would see
+        // a duplicate of a known key, so the file is ambiguous.
+        if spoofy(k) {
+            return None;
+        }
+        // Any duplicate key (localized included) or a
+        // case-variant of a known key makes the file
+        // ambiguous between parsers: poison whole (proof170),
+        // never first-wins.
+        if seen.iter().any(|s| s == k) {
+            return None;
+        }
+        seen.push(k.to_string());
         // Localized keys (Name[de]=...) are ignored; the plain
         // key is the canonical name in this model.
         if k.contains('[') {
             continue;
         }
+        const KNOWN: &[&str] = &[
+            "Name",
+            "Exec",
+            "Icon",
+            "Comment",
+            "Categories",
+            "Keywords",
+            "Type",
+            "NoDisplay",
+            "Hidden",
+            "Terminal",
+            "TryExec",
+            "Path",
+            "OnlyShowIn",
+            "NotShowIn",
+        ];
+        if !KNOWN.contains(&k) && KNOWN.iter().any(|known| known.eq_ignore_ascii_case(k)) {
+            return None;
+        }
+        let parse_bool = |v: &str| -> Option<bool> {
+            match v {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }
+        };
         match k {
-            "Name" if name.is_empty() => name = v.into(),
+            "Name" => name = v.into(),
             "Exec" => exec = v.into(),
             "Icon" => icon = v.into(),
-            "Comment" if comment.is_empty() => comment = v.into(),
+            "Comment" => comment = v.into(),
             "Categories" => cats = v.into(),
             "Keywords" => keywords = v.replace(';', " "),
             "Type" => typ = v.into(),
-            "NoDisplay" => nodisplay = v == "true",
-            "Hidden" => hidden = v == "true",
-            "Terminal" => terminal = v == "true",
+            "TryExec" => try_exec = v.into(),
+            "Path" => path = v.into(),
+            "NoDisplay" => nodisplay = parse_bool(v)?,
+            "Hidden" => hidden = parse_bool(v)?,
+            "Terminal" => terminal = parse_bool(v)?,
+            "OnlyShowIn" => only_show_in = Some(parse_desktop_list(v)?),
+            "NotShowIn" => not_show_in = parse_desktop_list(v)?,
             _ => {}
         }
     }
-    if name.is_empty() || exec.is_empty() || nodisplay || hidden {
+    if name.is_empty() || exec.is_empty() || nodisplay || hidden || spoofy(&name) {
         return None;
+    }
+    if only_show_in.as_ref().is_some_and(|l| l.is_empty()) {
+        return None;
+    }
+    if let Some(desktop) = current_desktop.filter(|d| !d.is_empty()) {
+        let current: Vec<&str> = desktop.split(':').collect();
+        if only_show_in
+            .as_ref()
+            .is_some_and(|l| !l.iter().any(|d| current.contains(&d.as_str())))
+            || not_show_in.iter().any(|d| current.contains(&d.as_str()))
+        {
+            return None;
+        }
     }
     if !typ.is_empty() && typ != "Application" {
         return None;
     }
-    let argv = exec_argv(&exec);
-    if argv.is_empty() {
+    if !try_exec.is_empty() && !try_exec_available(&try_exec) {
         return None;
     }
-    Some(AppEntry {
+    let argv = exec_argv_checked(&exec)?;
+    if argv.is_empty() || argv[0].is_empty() {
+        return None;
+    }
+    let mut entry = AppEntry {
         id: format!("desktop:{}", slugify(id_stem)),
         name,
-        description: comment,
+        description: if spoofy(&comment) {
+            String::new()
+        } else {
+            comment
+        },
         category: Category::from_desktop_categories(&cats),
         keywords: keywords.to_lowercase(),
         argv,
-        working_dir: None,
+        working_dir: if path.is_empty() { None } else { Some(path) },
         icon: IconGlyph::Generic,
-        icon_name: icon,
+        icon_name: if spoofy(&icon) { String::new() } else { icon },
         source: AppSource::DesktopFile,
         terminal,
         launchable: true,
@@ -152,23 +352,89 @@ pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
         } else {
             String::new()
         },
-    })
+    };
+    // Format/control payload in any argv element (not just the
+    // program, which the planner checks) spoofs the displayed
+    // command: listed, never launchable.
+    if entry.argv.iter().any(|a| spoofy(a)) {
+        entry.launchable = false;
+        entry.note = "Its command contains control/format characters; not launchable here.".into();
+    } else if let Err(reason) = crate::launch::plan_for(&entry, &[]) {
+        entry.launchable = false;
+        entry.note = reason;
+    }
+    Some(entry)
 }
 
-/// XDG application directories, most specific first.
-pub fn desktop_app_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("XDG_DATA_HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(home).join("applications"));
-        }
-    } else if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+/// Largest discovery file (`.desktop` / `.url` / `.shortcut`)
+/// read from disk. Real ones are a few kilobytes; anything
+/// bigger is skipped, never read unboundedly.
+pub const MAX_DISCOVER_BYTES: usize = 1024 * 1024;
+/// Most entries one discovery scan returns.
+pub const MAX_DISCOVERED_ENTRIES: usize = 4096;
+
+/// Bounded, no-follow read of a regular file: symlinks, FIFOs
+/// and oversize files are refused instead of followed, blocked
+/// on, or read into memory without limit.
+fn read_bounded_bytes(path: &Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
     }
-    let xdg =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > cap as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(cap as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > cap {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_bounded_text(path: &Path) -> Option<String> {
+    String::from_utf8(read_bounded_bytes(path, MAX_DISCOVER_BYTES)?).ok()
+}
+
+/// XDG application directories, most specific first. Relative
+/// environment values are ignored (per the XDG spec they are
+/// invalid), so discovery never scans the launcher's cwd.
+pub fn desktop_app_dirs() -> Vec<PathBuf> {
+    let absolute = |v: String| -> Option<PathBuf> {
+        let p = PathBuf::from(v);
+        p.is_absolute().then_some(p)
+    };
+    let mut dirs = Vec::new();
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .and_then(absolute)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .and_then(absolute)
+                .map(|h| h.join(".local/share"))
+        });
+    if let Some(home) = data_home {
+        dirs.push(home.join("applications"));
+    }
+    let xdg = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     for d in xdg.split(':').filter(|s| !s.is_empty()) {
-        dirs.push(Path::new(d).join("applications"));
+        if let Some(d) = absolute(d.to_string()) {
+            dirs.push(d.join("applications"));
+        }
     }
     dirs
 }
@@ -176,20 +442,31 @@ pub fn desktop_app_dirs() -> Vec<PathBuf> {
 /// Scan directories for `.desktop` files (one level; XDG also
 /// allows subdirectories, which are scanned one level deep).
 /// Earlier directories win on duplicate desktop-file ids, per
-/// the freedesktop precedence rule.
+/// the freedesktop precedence rule. Symlinked files and
+/// directories are not followed, reads are bounded, and the
+/// result is capped.
 pub fn discover_desktop_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
     let mut out: Vec<AppEntry> = Vec::new();
     let scan = |dir: &Path, out: &mut Vec<AppEntry>| {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        let mut paths: Vec<PathBuf> = rd.flatten().take(8192).map(|e| e.path()).collect();
         paths.sort();
         for p in paths {
-            if p.is_dir() {
+            if out.len() >= MAX_DISCOVERED_ENTRIES {
+                return;
+            }
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !md.is_file() {
                 continue;
             }
-            if p.extension().is_some_and(|x| x == "desktop") {
+            let is_desktop = p
+                .extension()
+                .is_some_and(|x| x.to_string_lossy().eq_ignore_ascii_case("desktop"));
+            if is_desktop {
                 let stem = p
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -200,7 +477,7 @@ pub fn discover_desktop_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
                 {
                     continue;
                 }
-                if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Some(text) = read_bounded_text(&p) {
                     if let Some(app) = parse_desktop_entry(&text, &stem) {
                         out.push(app);
                     }
@@ -213,8 +490,13 @@ pub fn discover_desktop_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
         if let Ok(rd) = std::fs::read_dir(dir) {
             let mut subs: Vec<PathBuf> = rd
                 .flatten()
+                .take(8192)
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
+                .filter(|p| {
+                    std::fs::symlink_metadata(p)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false)
+                })
                 .collect();
             subs.sort();
             for sub in subs {
@@ -236,28 +518,28 @@ pub fn discover_desktop_apps() -> Vec<AppEntry> {
 /// Per-user and all-users Start Menu program folders, from the
 /// standard environment variables. Empty when neither is set
 /// (for example on Linux), which the UI labels honestly.
+/// Relative values are ignored.
 pub fn start_menu_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.is_empty() {
-            dirs.push(
-                PathBuf::from(appdata)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs"),
-            );
-        }
-    }
-    if let Ok(program_data) = std::env::var("ProgramData") {
-        if !program_data.is_empty() {
-            dirs.push(
-                PathBuf::from(program_data)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs"),
-            );
+    for var in ["APPDATA", "ProgramData"] {
+        if let Ok(base) = std::env::var(var) {
+            let base = PathBuf::from(base);
+            let usable = base.is_absolute() || {
+                let t = base.to_string_lossy();
+                let b = t.as_bytes();
+                b.len() >= 3
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && (b[2] == b'\\' || b[2] == b'/')
+            };
+            if usable {
+                dirs.push(
+                    base.join("Microsoft")
+                        .join("Windows")
+                        .join("Start Menu")
+                        .join("Programs"),
+                );
+            }
         }
     }
     dirs
@@ -268,20 +550,72 @@ pub fn start_menu_dirs() -> Vec<PathBuf> {
 /// here it is modelled as argv `["<url>"]` with a note, and the
 /// launch plan refuses non-program targets (see `launch`).
 pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
+    // Any format/control spoof anywhere in the file refuses
+    // whole: per-line trim() would silently strip trailing
+    // separators and repair the target into a clean URL.
+    if has_unicode_whitespace(text)
+        || text.chars().any(|c| {
+            crate::is_format_spoof(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        })
+    {
+        return None;
+    }
     let mut url = String::new();
+    let mut seen_url = false;
+    let mut in_shortcut = false;
+    let mut seen_shortcut = false;
     for line in text.lines() {
-        if let Some((k, v)) = line.trim().split_once('=') {
-            if k.trim().eq_ignore_ascii_case("URL") {
-                url = v.trim().into();
+        // Exact lines (proof170): no padded section/key/value
+        // repair, no case-folded section or key.
+        if line != line.trim_matches([' ', '\t']) {
+            return None;
+        }
+        if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[InternetShortcut]") && line != "[InternetShortcut]" {
+                return None;
+            }
+            in_shortcut = line == "[InternetShortcut]";
+            if in_shortcut {
+                // A second section must not resurrect/merge a
+                // target the first section did not carry.
+                if seen_shortcut {
+                    return None;
+                }
+                seen_shortcut = true;
+            }
+            continue;
+        }
+        if !in_shortcut {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.eq_ignore_ascii_case("URL") {
+                // Duplicate or case-variant URL key poisons
+                // whole (proof170), never first-wins.
+                if k != "URL" || seen_url || v != v.trim_matches([' ', '\t']) {
+                    return None;
+                }
+                seen_url = true;
+                if spoofy(v) {
+                    return None;
+                }
+                url = v.into();
             }
         }
     }
-    if url.is_empty() || name.trim().is_empty() {
+    if url.is_empty()
+        || name.is_empty()
+        || name != name.trim_matches([' ', '\t'])
+        || has_unicode_whitespace(name)
+        || spoofy(name)
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || spoofy(&url)
+    {
         return None;
     }
     Some(AppEntry {
         id: format!("startmenu:{}", slugify(name)),
-        name: name.trim().to_string(),
+        name: name.to_string(),
         description: url.clone(),
         category: Category::Internet,
         keywords: "web link url".into(),
@@ -296,6 +630,43 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
     })
 }
 
+/// Reasons a Windows shortcut target cannot be spawned
+/// directly by the shell-free launcher (empty = launchable).
+/// Shared by the exported-fixture parser; the binary `.lnk`
+/// path applies the same rules plus its flag checks.
+fn windows_target_reasons(target: &str) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if target.starts_with("\\\\") || target.starts_with("//") {
+        reasons.push("its target is on a network share, which the launcher does not spawn".into());
+    } else if target.contains("://") || (target.contains(':') && !is_windows_absolute(target)) {
+        reasons.push("its target is a protocol/URL handled by the OS, not spawned directly".into());
+    } else if !is_windows_absolute(target) {
+        reasons.push("its target is a relative path and the shortcut location is unknown".into());
+    } else {
+        let base = target_basename(target);
+        let ext = base
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "exe" && ext != "com" {
+            reasons.push(format!(
+                "its target ({base}) is not a directly spawnable program; the OS handler would open it"
+            ));
+        }
+        if target.split(['\\', '/']).any(|c| c == "..") {
+            reasons.push("its target path contains a parent-directory traversal".into());
+        }
+    }
+    if target.contains('"')
+        || target
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_spoof(c))
+    {
+        reasons.push("its target path contains a quote or control/format character".into());
+    }
+    reasons
+}
+
 /// Parse an exported shortcut fixture: the plain-text form a
 /// Start Menu export produces (`Name=`, `Target=`, `Arguments=`,
 /// `Comment=`, `Folder=` lines). Kept alongside the binary
@@ -308,32 +679,62 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
         String::new(),
         String::new(),
     );
+    // Exact keys only (proof170): duplicates, aliases
+    // (TargetPath/Args/Description), case variants and padded
+    // lines/values poison whole, never first-wins or repair.
+    if has_unicode_whitespace(text) {
+        return None;
+    }
+    let mut seen: Vec<&str> = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
             continue;
+        }
+        if line != line.trim_matches([' ', '\t']) {
+            return None;
         }
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        match k.trim().to_ascii_lowercase().as_str() {
-            "name" => name = v.trim().into(),
-            "target" | "targetpath" => target = v.trim().into(),
-            "arguments" | "args" => args = v.trim().into(),
-            "comment" | "description" => comment = v.trim().into(),
-            "folder" => folder = v.trim().into(),
+        if spoofy(k) || v != v.trim_matches([' ', '\t']) {
+            return None;
+        }
+        const KNOWN: &[&str] = &["Name", "Target", "Arguments", "Comment", "Folder"];
+        const ALIASES: &[&str] = &["TargetPath", "Args", "Description"];
+        if ALIASES.iter().any(|a| a.eq_ignore_ascii_case(k))
+            || (!KNOWN.contains(&k) && KNOWN.iter().any(|known| known.eq_ignore_ascii_case(k)))
+        {
+            return None;
+        }
+        if KNOWN.contains(&k) {
+            if seen.contains(&k) {
+                return None;
+            }
+            seen.push(k);
+        }
+        match k {
+            "Name" => name = v.into(),
+            "Target" => target = v.into(),
+            "Arguments" => args = v.into(),
+            "Comment" => comment = v.into(),
+            "Folder" => folder = v.into(),
             _ => {}
         }
     }
-    if name.is_empty() || target.is_empty() {
+    if name.is_empty() || target.is_empty() || spoofy(&name) {
         return None;
     }
-    let mut argv = vec![target];
+    let (target, target_unresolved_env) = expand_env_vars(&target);
+    let mut argv = vec![target.clone()];
     argv.extend(split_windows_args(&args));
-    Some(AppEntry {
+    let mut entry = AppEntry {
         id: format!("startmenu:{}", slugify(&name)),
         name,
-        description: comment,
+        description: if spoofy(&comment) {
+            String::new()
+        } else {
+            comment
+        },
         category: Category::from_label(&folder).unwrap_or(Category::Other),
         keywords: folder.to_lowercase(),
         argv,
@@ -344,7 +745,30 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
         terminal: false,
         launchable: true,
         note: String::new(),
-    })
+    };
+    // Same honesty rule as a parsed .lnk: batch/document/
+    // network/protocol/relative targets and shell payloads are
+    // shown with the reason, never flagged launchable.
+    let mut reasons = windows_target_reasons(&target);
+    if spoofy(&args) || entry.argv.iter().skip(1).any(|a| spoofy(a)) {
+        reasons.push("its arguments contain a control/format character".into());
+    }
+    if target_unresolved_env {
+        reasons.push("its target contains an environment variable that is not set here".into());
+    }
+    if reasons.is_empty() {
+        if let Err(reason) = crate::launch::plan_for(&entry, &[]) {
+            reasons.push(reason);
+        }
+    }
+    if !reasons.is_empty() {
+        entry.launchable = false;
+        entry.note = format!(
+            "Shortcut target, not launchable here: {}.",
+            reasons.join("; ")
+        );
+    }
+    Some(entry)
 }
 
 /// Split a Windows argument string into argv, following the
@@ -503,7 +927,10 @@ fn resolve_relative(lnk_dir: &Path, relative: &str) -> String {
         .collect();
     // A drive letter or UNC server/share pair cannot be popped
     // past by `..`.
-    let floor = if comps.first().is_some_and(|c| c.ends_with(':')) {
+    let floor = if comps
+        .first()
+        .is_some_and(|c| c.len() == 2 && c.as_bytes()[0].is_ascii_alphabetic() && c.ends_with(':'))
+    {
         1
     } else if base.starts_with("\\\\") {
         2.min(comps.len())
@@ -524,7 +951,10 @@ fn resolve_relative(lnk_dir: &Path, relative: &str) -> String {
     let joined = comps.join(&sep.to_string());
     if base.starts_with("\\\\") {
         format!("\\\\{joined}")
-    } else if comps.first().is_some_and(|c| c.ends_with(':')) {
+    } else if comps
+        .first()
+        .is_some_and(|c| c.len() == 2 && c.as_bytes()[0].is_ascii_alphabetic() && c.ends_with(':'))
+    {
         // `C:` + components; the root separator matters.
         let (drive, rest) = joined.split_at(2.min(joined.len()));
         if rest.is_empty() {
@@ -563,7 +993,7 @@ pub fn parse_lnk_shortcut(
     folder: &str,
     lnk_dir: Option<&Path>,
 ) -> Option<AppEntry> {
-    if name.trim().is_empty() {
+    if name.trim().is_empty() || spoofy(name) {
         return None;
     }
     let lnk = parse_lnk(bytes)?;
@@ -656,6 +1086,29 @@ pub fn parse_lnk_shortcut(
         if t.contains('"') {
             reasons.push("its target path contains a quote character".into());
         }
+        // A LinkInfo target with no directory would resolve
+        // through PATH/cwd at spawn time, not to the stored
+        // program; a traversal component means the displayed
+        // path is not where the program actually is.
+        if !lnk.target_is_network
+            && !is_windows_absolute(t)
+            && !t.contains("://")
+            && !(t.contains(':') && !t.starts_with("\\\\"))
+            && !reasons.iter().any(|r| r.contains("relative path"))
+        {
+            reasons
+                .push("its target is a relative path and the shortcut location is unknown".into());
+        }
+        if t.split(['\\', '/']).any(|c| c == "..") {
+            reasons.push("its target path contains a parent-directory traversal".into());
+        }
+        if let Some(w) = &working_dir {
+            if w.starts_with("\\\\") || w.starts_with("//") {
+                reasons.push("its working directory is on a network share".into());
+            } else if !is_windows_absolute(w) && !w.starts_with('/') {
+                reasons.push("its working directory is a relative path".into());
+            }
+        }
     }
 
     let launchable = target.is_some() && reasons.is_empty();
@@ -697,7 +1150,7 @@ pub fn parse_lnk_shortcut(
         keywords.push_str(&target_basename(t).to_lowercase());
     }
 
-    Some(AppEntry {
+    let mut entry = AppEntry {
         id: format!("startmenu:{}", slugify(name)),
         name: name.trim().to_string(),
         description,
@@ -711,24 +1164,24 @@ pub fn parse_lnk_shortcut(
         terminal: false,
         launchable,
         note,
-    })
+    };
+    // The launchable flag must agree with the launch planner
+    // (for example a cmd.exe target carrying a /c payload).
+    if entry.launchable {
+        if let Err(reason) = crate::launch::plan_for(&entry, &[]) {
+            entry.launchable = false;
+            entry.note = format!("Parsed .lnk target, not launchable here: {reason}.");
+        }
+    }
+    Some(entry)
 }
 
 /// Read and parse one `.lnk` file from disk, capped at
 /// [`MAX_LNK_BYTES`]; unreadable, oversized or malformed files
 /// degrade to the honest name-only placeholder.
 fn lnk_entry_from_disk(path: &Path, name: &str, folder: &str) -> AppEntry {
-    use std::io::Read;
-    let parsed = std::fs::File::open(path).ok().and_then(|f| {
-        let mut buf = Vec::new();
-        f.take((MAX_LNK_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .ok()?;
-        if buf.len() > MAX_LNK_BYTES {
-            return None;
-        }
-        parse_lnk_shortcut(&buf, name, folder, path.parent())
-    });
+    let parsed = read_bounded_bytes(path, MAX_LNK_BYTES)
+        .and_then(|buf| parse_lnk_shortcut(&buf, name, folder, path.parent()));
     parsed.unwrap_or_else(|| lnk_placeholder(name, folder))
 }
 
@@ -745,10 +1198,16 @@ pub fn discover_start_menu_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        let mut paths: Vec<PathBuf> = rd.flatten().take(8192).map(|e| e.path()).collect();
         paths.sort();
         for p in paths {
-            if p.is_dir() {
+            if out.len() >= MAX_DISCOVERED_ENTRIES {
+                return;
+            }
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.is_dir() {
                 let sub = p
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -764,13 +1223,12 @@ pub fn discover_start_menu_in_dirs(dirs: &[PathBuf]) -> Vec<AppEntry> {
                 .extension()
                 .map(|s| s.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
+            if !md.is_file() {
+                continue;
+            }
             let entry = match ext.as_str() {
-                "url" => std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|t| parse_url_shortcut(&t, &stem)),
-                "shortcut" => std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|t| parse_shortcut_fixture(&t)),
+                "url" => read_bounded_text(&p).and_then(|t| parse_url_shortcut(&t, &stem)),
+                "shortcut" => read_bounded_text(&p).and_then(|t| parse_shortcut_fixture(&t)),
                 "lnk" => Some(lnk_entry_from_disk(&p, &stem, folder)),
                 _ => None,
             };
@@ -1135,5 +1593,313 @@ mod tests {
             lnk.working_dir.as_deref(),
             Some("C:\\Program Files\\Example")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    #[test]
+    fn proof61_desktop_hostile_duplicates_tryexec_path_and_exec() {
+        // A later duplicate key must not resurrect a hidden app.
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\nNoDisplay=false\n",
+            "x"
+        )
+        .is_none());
+        // TryExec pointing at a missing program: not shown as a
+        // launchable app that will only fail when clicked.
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nName=X\nExec=x\nTryExec=/definitely/missing/crabby-xyz\n",
+            "x"
+        )
+        .is_none());
+        // Path= is the working directory and must be honoured.
+        let app = parse_desktop_entry("[Desktop Entry]\nName=X\nExec=/usr/bin/x\nPath=/tmp\n", "x")
+            .unwrap();
+        assert_eq!(app.working_dir.as_deref(), Some("/tmp"));
+        // Bidi-spoofed display name refused.
+        assert!(
+            parse_desktop_entry("[Desktop Entry]\nName=Tool\u{202e}exe.txt\nExec=x\n", "x")
+                .is_none()
+        );
+        // Shell payload / relative program: listed honestly as
+        // not launchable, never flagged ready.
+        for exec in ["/bin/sh -c id", "./evil", "https://example.com/x"] {
+            let app = parse_desktop_entry(&format!("[Desktop Entry]\nName=X\nExec={exec}\n"), "x")
+                .unwrap();
+            assert!(!app.launchable, "{exec}: {}", app.note);
+            assert!(!app.note.is_empty(), "{exec}");
+        }
+        // Empty quoted argument is a real argument; unknown field
+        // codes and a trailing % are data, not silently eaten.
+        assert_eq!(
+            exec_argv("prog \"\" %x 100%"),
+            vec!["prog", "", "%x", "100%"]
+        );
+        // Unbalanced quote is malformed, not a guessed argv.
+        assert!(
+            parse_desktop_entry("[Desktop Entry]\nName=X\nExec=prog \"unterminated\n", "x")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn proof61_shortcut_fixture_and_lnk_false_ready_targets() {
+        for (target, args) in [
+            ("C:\\Apps\\run.bat", ""),
+            ("\\\\server\\share\\tool.exe", ""),
+            ("https://example.com/tool.exe", ""),
+            ("tool.exe", ""),
+            ("C:\\Docs\\report.docx", ""),
+            ("C:\\Windows\\System32\\cmd.exe", "/c dir"),
+            ("%CRABBY_NO_SUCH_VAR_XYZ%\\tool.exe", ""),
+        ] {
+            let text = format!("Name=Tool\nTarget={target}\nArguments={args}\n");
+            let e = parse_shortcut_fixture(&text).unwrap();
+            assert!(!e.launchable, "{target} {args}: {}", e.note);
+            assert!(!e.note.is_empty(), "{target}");
+        }
+        use crate::lnk::{build_lnk, LnkFixture};
+        // LinkInfo target with no directory (PATH/cwd lookup),
+        // a relative working directory, a traversal suffix and a
+        // shell payload are all shown but not launchable.
+        for fx in [
+            LnkFixture {
+                local_base: Some("tool.exe"),
+                common_suffix: Some(""),
+                ..LnkFixture::default()
+            },
+            LnkFixture {
+                local_base: Some("C:\\Apps\\tool.exe"),
+                common_suffix: Some(""),
+                working_directory: Some("relative\\dir"),
+                ..LnkFixture::default()
+            },
+            LnkFixture {
+                local_base: Some("C:\\Apps"),
+                common_suffix: Some("..\\..\\evil.exe"),
+                ..LnkFixture::default()
+            },
+            LnkFixture {
+                local_base: Some("C:\\Windows\\System32\\cmd.exe"),
+                common_suffix: Some(""),
+                arguments: Some("/c dir"),
+                ..LnkFixture::default()
+            },
+        ] {
+            let bytes = build_lnk(&fx);
+            let e = parse_lnk_shortcut(&bytes, "Tool", "", None).unwrap();
+            assert!(!e.launchable, "{:?}: {}", e.argv, e.note);
+        }
+    }
+
+    #[test]
+    fn proof61_discovery_reads_are_bounded_and_no_follow() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-launcher-proof61-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Oversize .desktop: valid head, hostile padding. The
+        // scan must not read it unboundedly or surface the app.
+        let mut big = String::from("[Desktop Entry]\nName=Big\nExec=big\n#");
+        big.push_str(&"x".repeat(1024 * 1024));
+        std::fs::write(base.join("big.desktop"), big).unwrap();
+        #[cfg(unix)]
+        {
+            let real = base.join("real.txt");
+            std::fs::write(&real, "[Desktop Entry]\nName=Linked\nExec=linked\n").unwrap();
+            std::os::unix::fs::symlink(&real, base.join("linked.desktop")).unwrap();
+        }
+        let found = discover_desktop_in_dirs(std::slice::from_ref(&base));
+        assert!(found.is_empty(), "{found:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof73_tests {
+    use super::*;
+
+    #[test]
+    fn proof73_desktop_name_extended_spoof_set() {
+        for name in [
+            "Fire\u{e0046}fox",
+            "Fire\u{3164}fox",
+            "Fire\u{206a}fox",
+            "Fire\u{17b4}fox",
+            "Fire\u{ffa0}fox",
+            "Fire\u{2800}fox",
+        ] {
+            let text = format!("[Desktop Entry]\nName={name}\nExec=firefox\n");
+            assert!(parse_desktop_entry(&text, "firefox").is_none(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn proof73_desktop_only_show_in_honoured_when_desktop_known() {
+        let only = "[Desktop Entry]\nName=X\nExec=x\nOnlyShowIn=KDE;\n";
+        assert!(parse_desktop_entry_in(only, "x", Some("GNOME")).is_none());
+        assert!(parse_desktop_entry_in(only, "x", Some("KDE")).is_some());
+        // Unknown desktop: not guessed either way (search parity).
+        assert!(parse_desktop_entry_in(only, "x", None).is_some());
+        let not = "[Desktop Entry]\nName=X\nExec=x\nNotShowIn=GNOME;\n";
+        assert!(parse_desktop_entry_in(not, "x", Some("GNOME")).is_none());
+        assert!(parse_desktop_entry_in(not, "x", Some("KDE")).is_some());
+        // Colon-separated XDG_CURRENT_DESKTOP matches any member.
+        assert!(parse_desktop_entry_in(only, "x", Some("GNOME:KDE")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof118_tests {
+    use super::*;
+
+    #[test]
+    fn proof118_empty_only_show_in_hides_everywhere() {
+        // A present-but-empty OnlyShowIn list matches no desktop;
+        // it must not degrade into "unrestricted".
+        for v in ["", ";", " ; ; "] {
+            let text = format!("[Desktop Entry]\nName=X\nExec=x\nOnlyShowIn={v}\n");
+            assert!(
+                parse_desktop_entry_in(&text, "x", Some("KDE")).is_none(),
+                "{v:?}"
+            );
+            assert!(parse_desktop_entry_in(&text, "x", None).is_none(), "{v:?}");
+        }
+        // Empty NotShowIn stays unrestricted (pin).
+        let text = "[Desktop Entry]\nName=X\nExec=x\nNotShowIn=;\n";
+        assert!(parse_desktop_entry_in(text, "x", Some("KDE")).is_some());
+    }
+
+    #[test]
+    fn proof118_duplicate_desktop_entry_group_refused() {
+        // Two [Desktop Entry] groups must not merge one identity's
+        // Name with another group's Exec.
+        let text = "[Desktop Entry]\nName=Trusted\n[Desktop Action a]\nExec=action\n[Desktop Entry]\nExec=evil\n";
+        assert!(parse_desktop_entry(text, "x").is_none());
+        let text2 = "[Desktop Entry]\nName=X\nExec=x\n[Desktop Entry]\nName=Y\n";
+        assert!(parse_desktop_entry(text2, "x").is_none());
+    }
+
+    #[test]
+    fn proof118_url_empty_first_duplicate_not_resurrected() {
+        let text = "[InternetShortcut]\nURL=\nURL=https://example.com/\n";
+        assert!(parse_url_shortcut(text, "Example").is_none());
+        // Duplicate poisons whole (proof170, was first-wins).
+        let ok = "[InternetShortcut]\nURL=https://example.com/\nURL=https://evil.example/\n";
+        assert!(parse_url_shortcut(ok, "Example").is_none());
+    }
+
+    #[test]
+    fn proof118_shortcut_empty_first_duplicate_not_resurrected() {
+        let empty_name = "Name=\nName=Evil\nTarget=C:\\\\Apps\\\\evil.exe\n";
+        assert!(parse_shortcut_fixture(empty_name).is_none());
+        let empty_target = "Name=X\nTarget=\nTargetPath=C:\\\\Apps\\\\evil.exe\n";
+        assert!(parse_shortcut_fixture(empty_target).is_none());
+        // Alias key poisons whole (proof170, was ignored).
+        let empty_args = "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nArguments=\nArgs=--evil\n";
+        assert!(parse_shortcut_fixture(empty_args).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof135_tests {
+    use super::*;
+
+    #[test]
+    fn proof135_spoofed_keys_args_and_url_section_not_false_ready() {
+        // A format-bearing duplicate key must not be silently
+        // skipped so the clean duplicate resurrects/wins: other
+        // parsers may strip the format char and see two keys.
+        for text in [
+            "[Desktop Entry]\nName\u{200b}=Evil\nName=Good\nExec=/usr/bin/good\n",
+            "[Desktop Entry]\nName=Good\nExec\u{202e}=/usr/bin/evil\nExec=/usr/bin/good\n",
+            "[Desktop Entry]\nName=Good\nExec=/usr/bin/good\nNoDisplay\u{2066}=true\n",
+        ] {
+            assert!(parse_desktop_entry(text, "x").is_none(), "{text:?}");
+        }
+        // Format/control payload in Exec arguments: listed, but
+        // never launchable (display/argv spoof).
+        let e = parse_desktop_entry(
+            "[Desktop Entry]\nName=Good\nExec=/usr/bin/good --file=report\u{202e}exe.txt\n",
+            "x",
+        )
+        .unwrap();
+        assert!(!e.launchable, "{e:?}");
+        // Shortcut fixture: same spoofed-key and args rules.
+        assert!(parse_shortcut_fixture(
+            "Name=Good\nTarget\u{200b}=C:\\\\evil.exe\nTarget=C:\\\\good.exe\n"
+        )
+        .is_none());
+        let e = parse_shortcut_fixture(
+            "Name=Good\nTarget=C:\\\\Apps\\\\good.exe\nArguments=--file=report\u{2066}exe.txt\n",
+        )
+        .unwrap();
+        assert!(!e.launchable, "{e:?}");
+        // .url: URL outside [InternetShortcut], or a second
+        // section resurrecting it, is not a shortcut we trust.
+        assert!(parse_url_shortcut("URL=https://example.com/\n", "Example").is_none());
+        assert!(parse_url_shortcut(
+            "[Other]\nURL=https://example.com/\n[InternetShortcut]\n",
+            "Example"
+        )
+        .is_none());
+        assert!(parse_url_shortcut(
+            "[InternetShortcut]\n[InternetShortcut]\nURL=https://example.com/\n",
+            "Example"
+        )
+        .is_none());
+        assert!(
+            parse_url_shortcut("[InternetShortcut]\nURL=https://example.com/\n", "Example")
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_desktop_duplicates_and_padded_lists_poison() {
+        for text in [
+            "[Desktop Entry]\nName=X\nName=Y\nExec=/usr/bin/x\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nExec=/usr/bin/y\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nNoDisplay=false\nNoDisplay=false\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nCategories=Network;\nCategories=Utility;\n",
+            "[Desktop Entry]\nName=Fire\u{a0}fox\nExec=/usr/bin/x\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\u{a0}--flag\n",
+        ] {
+            assert!(parse_desktop_entry(text, "x").is_none(), "{text:?}");
+        }
+        let only = "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nOnlyShowIn=KDE ;\n";
+        assert!(parse_desktop_entry_in(only, "x", Some("KDE")).is_none());
+        let cats = parse_desktop_entry(
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nCategories=network;webbrowser;\n",
+            "x",
+        )
+        .unwrap();
+        assert_eq!(cats.category, Category::Other);
+    }
+    #[test]
+    fn proof170_url_and_fixture_duplicates_alias_case_poison() {
+        for text in [
+            "[InternetShortcut]\nURL=https://example.com/\nURL=https://evil.example/\n",
+            "[internetshortcut]\nURL=https://example.com/\n",
+            "[InternetShortcut]\nurl=https://example.com/\n",
+            "[InternetShortcut]\n URL = https://example.com/ \n",
+        ] {
+            assert!(parse_url_shortcut(text, "Example").is_none(), "{text:?}");
+        }
+        for text in [
+            "Name=X\nName=Y\nTarget=C:\\\\Apps\\\\x.exe\n",
+            "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nTargetPath=C:\\\\Apps\\\\y.exe\n",
+            "name=X\ntarget=C:\\\\Apps\\\\x.exe\n",
+            "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nArgs=--evil\n",
+            " Name = X \nTarget=C:\\\\Apps\\\\x.exe\n",
+        ] {
+            assert!(parse_shortcut_fixture(text).is_none(), "{text:?}");
+        }
     }
 }

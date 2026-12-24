@@ -15,7 +15,7 @@
     "linux",
     "macos"
   ],
-  "platform_status": "not-yet-standalone-released",
+  "platform_status": "released-prerelease-unsigned",
   "version": "0.2.0",
   "package_id": "crabby-viewer",
   "honest_limits": [
@@ -24,10 +24,10 @@
     "AVIF/HEIC are not decoded (no AV1/HEVC decoder); opening one is a named refusal, and the gallery never lists them.",
     "ICC mAB/mBA and non-RGB profiles are reported by name and left unconverted.",
     "Chrome i18n covers toolbar/panel/status/empty/error/compare labels (en/fr/de/es, 55 keys); long status prose with embedded counts is English.",
-    "XMP is read from JPEG/PNG/WebP (uncompressed PNG iTXt only); compressed iTXt and TIFF XMP are not read.",
+    "XMP is read from JPEG APP1, PNG iTXt (compressed or not), WebP, and TIFF/BigTIFF tag 700.",
     "PFM float values are clamped to 0..=1 for display; no HDR tone mapping.",
     "Duplicate detection is perceptual-hash based (estimates; heavy crops/rotations will not group) and never deletes anything; batch export/contact sheets write new files only."
   ],
   "long_description_status": "hand-written",
-  "long_description": "Crabby Viewer opens photos fast and keeps them honest: gallery and albums over your folders, zoom/pan/rotate, EXIF and ICC colour management (matrix/TRC and A2B0 LUT profiles converted to sRGB), animated GIF/WebP/APNG, multi-page TIFF, QOI/TGA/SVG/ICO/PAM/PFM/farbfeld, XMP title/keywords/rating, palette/sharpness analysis, A/B compare, non-destructive edits (incl. blacks/whites) with sidecar undo, duplicate detection with keeper recommendations, batch export and contact sheets, slideshow, recents, remembered preferences, and Light/Dark/Glass themes. Pure Rust on the Crabby engine, no frameworks, no webview, no telemetry."
+  "long_description": "Crabby Viewer opens photos fast and keeps them honest: gallery and albums over your folders, zoom/pan/rotate, EXIF and ICC colour management (matrix/TRC and A2B0 LUT profiles converted to sRGB), animated GIF/WebP/APNG, multi-page TIFF, QOI/TGA/SVG/ICO/PAM/PFM/farbfeld/PCX, XMP title/keywords/rating, palette/sharpness analysis, A/B compare, non-destructive edits (incl. blacks/whites) with sidecar undo, duplicate detection with keeper recommendations, batch export and contact sheets, slideshow, recents, remembered preferences, and Light/Dark/Glass themes. Pure Rust on the Crabby engine, no frameworks, no webview, no telemetry."
 }

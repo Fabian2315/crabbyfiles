@@ -127,6 +127,11 @@ impl StickyKeys {
         }
         // Five Shift presses within 2s toggles the feature.
         if mods.shift && !mods.ctrl && !mods.alt && !mods.meta && shortcut_enabled {
+            // Clock regression: stale future timestamps must not
+            // count toward the five-press toggle forever.
+            if self.shift_presses.back().is_some_and(|t| now_ms < *t) {
+                self.shift_presses.clear();
+            }
             self.shift_presses.push_back(now_ms);
             while self
                 .shift_presses
@@ -166,7 +171,7 @@ impl StickyKeys {
         let double = lock_on_double
             && self
                 .last_press
-                .is_some_and(|(m, t)| m == mods && now_ms.saturating_sub(t) <= 600);
+                .is_some_and(|(m, t)| m == mods && now_ms >= t && now_ms - t <= 600);
         self.last_press = Some((mods, now_ms));
         if double {
             self.locked = self.locked.union(mods);
@@ -242,10 +247,18 @@ impl FilterKeys {
         }
         if bounce_ms > 0 {
             if let Some((_, released)) = self.last_release.iter().find(|(l, _)| l == label) {
-                if now_ms.saturating_sub(*released) < bounce_ms as u64 {
+                // Clock regression counts as inside the bounce
+                // window, not as a long-expired release.
+                if now_ms < *released || now_ms - *released < bounce_ms as u64 {
                     return KeyDecision::Suppress;
                 }
             }
+        }
+        if self.held.len() >= 32 {
+            // Refuse the new press rather than evicting a
+            // physically held key (whose slow registration /
+            // repeat would silently vanish).
+            return KeyDecision::Suppress;
         }
         let delivered = slow_ms == 0;
         self.held.push(HeldKey {
@@ -254,9 +267,6 @@ impl FilterKeys {
             delivered,
             next_repeat_at: None,
         });
-        if self.held.len() > 32 {
-            self.held.remove(0);
-        }
         if delivered {
             KeyDecision::Deliver
         } else {
@@ -421,6 +431,9 @@ impl MouseKeys {
             self.last_dir = Some(dir);
             self.held_since = Some(now_ms);
         }
+        if self.held_since.is_some_and(|since| now_ms < since) {
+            self.held_since = Some(now_ms);
+        }
         let since = *self.held_since.get_or_insert(now_ms);
         let held = now_ms.saturating_sub(since) as f32;
         let ramp = if accel_ms == 0 {
@@ -476,6 +489,9 @@ impl DwellClick {
             return (0.0, false);
         }
         let tol = tolerance_px.clamp(1, 64) as f32;
+        if self.anchor.is_some_and(|(_, _, since)| now_ms < since) {
+            self.reset();
+        }
         match self.anchor {
             Some((ax, ay, since)) if (x - ax).abs() <= tol && (y - ay).abs() <= tol => {
                 let elapsed = now_ms.saturating_sub(since);
@@ -511,6 +527,11 @@ pub struct PointerRuntime {
     last_click: Option<(u64, f32, f32, MouseButtonKind)>,
     buttons_down: (bool, bool),
     middle_emulated: bool,
+    /// Mapped button recorded at press time per physical
+    /// button (left, right, middle): the release must pair
+    /// with the press even if primary-swap/emulation settings
+    /// change mid-press, or the shell sees a stuck button.
+    mapped_down: [Option<MouseButtonKind>; 3],
 }
 
 impl PointerRuntime {
@@ -575,39 +596,67 @@ impl PointerRuntime {
         pressed: bool,
         input: &InputSettings,
     ) -> Option<MouseButtonKind> {
-        let swapped = match (input.pointer.primary_button, button) {
-            (PrimaryButton::Right, MouseButtonKind::Left) => MouseButtonKind::Right,
-            (PrimaryButton::Right, MouseButtonKind::Right) => MouseButtonKind::Left,
-            (_, b) => b,
+        let idx = match button {
+            MouseButtonKind::Left => 0,
+            MouseButtonKind::Right => 1,
+            MouseButtonKind::Middle => 2,
         };
-        if input.pointer.middle_click_emulation {
-            match (swapped, pressed) {
-                (MouseButtonKind::Left, true) => {
-                    self.buttons_down.0 = true;
-                    if self.buttons_down.1 {
-                        self.middle_emulated = true;
-                        return Some(MouseButtonKind::Middle);
-                    }
-                }
-                (MouseButtonKind::Right, true) => {
-                    self.buttons_down.1 = true;
-                    if self.buttons_down.0 {
-                        self.middle_emulated = true;
-                        return Some(MouseButtonKind::Middle);
-                    }
-                }
-                (MouseButtonKind::Left, false) => self.buttons_down.0 = false,
-                (MouseButtonKind::Right, false) => self.buttons_down.1 = false,
-                _ => {}
+        if !pressed {
+            // Release pairs with the recorded press, whatever
+            // the settings say now. A release with no press is
+            // spurious and delivers nothing.
+            let mapped = self.mapped_down[idx].take()?;
+            match button {
+                MouseButtonKind::Left => self.buttons_down.0 = false,
+                MouseButtonKind::Right => self.buttons_down.1 = false,
+                MouseButtonKind::Middle => {}
             }
-            if self.middle_emulated && !pressed {
+            if self.middle_emulated
+                && matches!(button, MouseButtonKind::Left | MouseButtonKind::Right)
+            {
                 if !self.buttons_down.0 && !self.buttons_down.1 {
                     self.middle_emulated = false;
                 }
                 return None;
             }
+            return Some(mapped);
         }
-        Some(swapped)
+        if self.mapped_down[idx].is_some() {
+            return None; // duplicate press without release
+        }
+        let swapped = match (input.pointer.primary_button, button) {
+            (PrimaryButton::Right, MouseButtonKind::Left) => MouseButtonKind::Right,
+            (PrimaryButton::Right, MouseButtonKind::Right) => MouseButtonKind::Left,
+            (_, b) => b,
+        };
+        let mut effective = swapped;
+        if input.pointer.middle_click_emulation {
+            match swapped {
+                MouseButtonKind::Left => {
+                    self.buttons_down.0 = true;
+                    if self.buttons_down.1 {
+                        self.middle_emulated = true;
+                        effective = MouseButtonKind::Middle;
+                    }
+                }
+                MouseButtonKind::Right => {
+                    self.buttons_down.1 = true;
+                    if self.buttons_down.0 {
+                        self.middle_emulated = true;
+                        effective = MouseButtonKind::Middle;
+                    }
+                }
+                MouseButtonKind::Middle => {}
+            }
+        } else {
+            match swapped {
+                MouseButtonKind::Left => self.buttons_down.0 = true,
+                MouseButtonKind::Right => self.buttons_down.1 = true,
+                MouseButtonKind::Middle => {}
+            }
+        }
+        self.mapped_down[idx] = Some(effective);
+        Some(effective)
     }
 
     pub fn is_double_click(
@@ -621,9 +670,13 @@ impl PointerRuntime {
         if !x.is_finite() || !y.is_finite() {
             return false;
         }
+        let (x, y) = (
+            x.clamp(-100_000.0, 100_000.0),
+            y.clamp(-100_000.0, 100_000.0),
+        );
         let double = match self.last_click {
-            Some((at, lx, ly, lb)) if lb == button => {
-                let dist = ((x - lx).powi(2) + (y - ly).powi(2)).sqrt();
+            Some((at, lx, ly, lb)) if lb == button && now_ms >= at => {
+                let dist = ((x - lx) as f64).hypot((y - ly) as f64) as f32;
                 input
                     .pointer
                     .is_double_click(now_ms.saturating_sub(at).min(u32::MAX as u64) as u32, dist)
@@ -867,8 +920,23 @@ impl Announcer {
             return None;
         }
         if self.queue.len() >= MAX_ANNOUNCEMENTS {
-            self.queue.pop_front();
-            self.dropped = self.dropped.saturating_add(1);
+            // Priority-aware eviction: a flood of Low chatter
+            // must not evict a queued High announcement, and a
+            // Low arrival into a full higher-priority queue is
+            // the one dropped.
+            let lowest = self.queue.iter().map(|(_, p, _)| *p).min();
+            match lowest {
+                Some(low) if priority > low => {
+                    if let Some(pos) = self.queue.iter().position(|(_, p, _)| *p == low) {
+                        self.queue.remove(pos);
+                    }
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+                _ => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    return None;
+                }
+            }
         }
         self.queue.push_back((cleaned.clone(), priority, now_ms));
         Some(cleaned)
@@ -887,19 +955,26 @@ impl Announcer {
 }
 
 pub fn sanitize_announcement(text: &str, filter_profanity: bool) -> String {
+    // Format/zero-width characters are dropped (not spaced):
+    // "d\u{200b}amn" must read as the word it displays as.
+    // Real controls become spaces.
     let mut out: String = text
         .chars()
         .take(MAX_ANNOUNCE_CHARS * 2)
-        .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-            {
-                ' '
+        .filter_map(|c| {
+            if matches!(
+                c,
+                '\u{061c}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}'
+                    | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{feff}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}' | '\u{fffc}'
+            ) {
+                None
+            } else if c.is_control() {
+                Some(' ')
             } else {
-                c
+                Some(c)
             }
         })
         .collect();
@@ -911,25 +986,54 @@ pub fn sanitize_announcement(text: &str, filter_profanity: bool) -> String {
         // so offsets into a lowercased copy must never be used
         // to slice the original.
         const WORDS: [&str; 6] = ["damn", "hell", "shit", "fuck", "bitch", "bastard"];
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut segment = String::new();
-        let flush = |segment: &mut String, rebuilt: &mut String| {
-            if WORDS.iter().any(|w| segment.eq_ignore_ascii_case(w)) {
-                rebuilt.push_str(&"*".repeat(segment.chars().count()));
-            } else {
-                rebuilt.push_str(segment);
-            }
-            segment.clear();
+        // Skeleton of a token: fullwidth/homoglyph/leet folded,
+        // internal punctuation dropped, so "f.u.c.k", "sh!t",
+        // "d4mn" and fullwidth forms match the word they
+        // render as. Whole-token only: "hello"/"damnation"
+        // stay untouched.
+        let skeleton = |token: &str| -> String {
+            token
+                .chars()
+                .filter_map(|c| {
+                    let c = match c {
+                        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                        'а' | 'А' => 'a',
+                        'е' | 'Е' => 'e',
+                        'о' | 'О' => 'o',
+                        'р' | 'Р' => 'p',
+                        'с' | 'С' => 'c',
+                        'у' | 'У' => 'y',
+                        'х' | 'Х' => 'x',
+                        'і' | 'І' => 'i',
+                        'ѕ' | 'Ѕ' => 's',
+                        _ => c,
+                    };
+                    let c = c.to_ascii_lowercase();
+                    match c {
+                        '0' => Some('o'),
+                        '1' | '!' | '|' => Some('i'),
+                        '3' => Some('e'),
+                        '4' | '@' => Some('a'),
+                        '5' | '$' => Some('s'),
+                        '7' => Some('t'),
+                        '8' => Some('b'),
+                        c if c.is_ascii_alphabetic() => Some(c),
+                        _ => None,
+                    }
+                })
+                .collect()
         };
-        for c in out.chars() {
-            if c.is_alphanumeric() {
-                segment.push(c);
+        let mut rebuilt = String::with_capacity(out.len());
+        for (i, token) in out.split(' ').enumerate() {
+            if i > 0 {
+                rebuilt.push(' ');
+            }
+            if WORDS.contains(&skeleton(token).as_str()) {
+                rebuilt.push_str(&"*".repeat(token.chars().count()));
             } else {
-                flush(&mut segment, &mut rebuilt);
-                rebuilt.push(c);
+                rebuilt.push_str(token);
             }
         }
-        flush(&mut segment, &mut rebuilt);
         out = rebuilt;
     }
     out.chars().take(MAX_ANNOUNCE_CHARS).collect()
@@ -990,11 +1094,32 @@ pub fn parse_voice_command(
             transcript.chars().take(80).collect(),
         )));
     }
-    let mut text = transcript.trim().to_lowercase();
+    // Normalise recogniser noise: zero-width/format dropped,
+    // hyphens/underscores and repeated whitespace collapsed,
+    // so "lock-screen", "shut  down" and "lock\u{200b} screen"
+    // parse as the command they sound like.
+    let mut text: String = transcript
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{feff}'
+            )
+        })
+        .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+        .collect::<String>()
+        .to_lowercase();
+    text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     text = text
         .trim_matches(|c: char| c.is_ascii_punctuation() && c != '\'')
         .to_string();
-    if vc.require_wake_phrase && !vc.wake_phrase.trim().is_empty() {
+    if vc.require_wake_phrase && vc.wake_phrase.trim().is_empty() {
+        // Required but unconfigured wake phrase fails closed:
+        // it must not silently mean "no wake phrase needed".
+        return Ok(None);
+    }
+    if vc.require_wake_phrase {
         let wake = vc.wake_phrase.trim().to_lowercase();
         match text.strip_prefix(&wake) {
             // The wake phrase must end at a word boundary:
@@ -1025,7 +1150,7 @@ pub fn parse_voice_command(
         "scroll up" => VoiceIntent::ScrollUp,
         "click" | "select" => VoiceIntent::Click,
         "lock" | "lock screen" | "lock the screen" => VoiceIntent::Lock,
-        "shut down" | "shutdown" | "power off" => VoiceIntent::Shutdown,
+        "shut down" | "shutdown" | "power off" | "poweroff" => VoiceIntent::Shutdown,
         "restart" | "reboot" => VoiceIntent::Restart,
         other => VoiceIntent::Unknown(other.chars().take(80).collect()),
     };
@@ -1116,6 +1241,17 @@ impl OnScreenKeyboard {
     pub fn press(&mut self, key: OskKey) -> Option<OskAction> {
         match key {
             OskKey::Char(c) => {
+                // The OSK inserts text, never control/format
+                // payload smuggled through a forged key.
+                if c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{feff}'
+                    )
+                {
+                    return None;
+                }
                 self.shift = false;
                 Some(OskAction::Insert(c.to_string()))
             }
@@ -1123,8 +1259,16 @@ impl OnScreenKeyboard {
                 self.shift = false;
                 Some(OskAction::Insert(" ".into()))
             }
-            OskKey::Backspace => Some(OskAction::Backspace),
-            OskKey::Enter => Some(OskAction::Enter),
+            // One-shot shift is consumed by editing actions too:
+            // Shift, Backspace, q must not yield Q.
+            OskKey::Backspace => {
+                self.shift = false;
+                Some(OskAction::Backspace)
+            }
+            OskKey::Enter => {
+                self.shift = false;
+                Some(OskAction::Enter)
+            }
             OskKey::Shift => {
                 self.shift = !self.shift;
                 None
@@ -1179,6 +1323,29 @@ impl A11yRuntime {
             self.dwell.reset();
             self.dwell_progress = 0.0;
         }
+        if !a11y.mobility.filter_keys.enabled {
+            self.filter = FilterKeys::default();
+        }
+        if !a11y.mobility.mouse_keys.enabled {
+            self.mouse_keys = MouseKeys::default();
+        }
+        if !a11y.mobility.on_screen_keyboard {
+            self.osk = OnScreenKeyboard::default();
+        }
+    }
+
+    /// Drop all transient input state (focus loss, lock
+    /// screen, session switch): a latched modifier, held-key
+    /// repeat, dwell anchor or drag lock must not survive
+    /// into the next surface.
+    pub fn clear_transient(&mut self) {
+        self.sticky.clear();
+        self.filter = FilterKeys::default();
+        self.mouse_keys = MouseKeys::default();
+        self.dwell.reset();
+        self.dwell_progress = 0.0;
+        self.pointer = PointerRuntime::default();
+        self.last_mods = Mods::default();
     }
 
     /// Observe modifiers on any event; newly-pressed modifiers
@@ -1428,7 +1595,7 @@ mod tests {
         assert!(ann
             .announce("Panel opened", AnnouncePriority::Normal, 8100, &a11y)
             .is_none());
-        assert_eq!(sanitize_announcement("a\u{202e}b\n c", false), "a b c");
+        assert_eq!(sanitize_announcement("a\u{202e}b\n c", false), "ab c");
     }
 
     #[test]
@@ -1764,5 +1931,164 @@ mod proof_tests {
             let active = sticky.active();
             assert!(active == sticky.consume().union(sticky.is_locked()) || true);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+
+    #[test]
+    fn clock_regression_does_not_lock_or_toggle() {
+        let mut s = StickyKeys {
+            enabled: true,
+            ..Default::default()
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        s.modifier_pressed(ctrl, 10_000, true, true);
+        // Backwards clock: not a double press.
+        assert_eq!(
+            s.modifier_pressed(ctrl, 9_900, true, true).unwrap(),
+            "Ctrl latched"
+        );
+        assert_eq!(s.is_locked(), Mods::default());
+        // Bounce window also survives regression.
+        let mut f = FilterKeys::default();
+        assert_eq!(f.press("a", 1000, 0, 0), KeyDecision::Deliver);
+        f.release("a", 1100);
+        assert_eq!(f.press("a", 1050, 0, 200), KeyDecision::Suppress);
+        // Dwell re-anchors instead of firing on regression.
+        let mut dwell = DwellClick::default();
+        dwell.update(10.0, 10.0, 5000, 1000, 8);
+        assert_eq!(dwell.update(10.0, 10.0, 4000, 1000, 8), (0.0, false));
+    }
+
+    #[test]
+    fn filter_keys_full_refuses_new_instead_of_evicting_held() {
+        let mut f = FilterKeys::default();
+        for i in 0..32 {
+            assert_eq!(f.press(&format!("k{i}"), 0, 300, 0), KeyDecision::Pending);
+        }
+        assert_eq!(f.press("overflow", 0, 300, 0), KeyDecision::Suppress);
+        // All held keys still register.
+        assert_eq!(f.tick(300, 300, 0, 0).len(), 32);
+    }
+
+    #[test]
+    fn button_release_pairs_with_press_across_settings_change() {
+        let mut input = InputSettings::default();
+        input.pointer.primary_button = PrimaryButton::Right;
+        let mut p = PointerRuntime::default();
+        assert_eq!(
+            p.map_button(MouseButtonKind::Left, true, &input),
+            Some(MouseButtonKind::Right)
+        );
+        // Swap turned off mid-press: release still pairs.
+        input.pointer.primary_button = PrimaryButton::Left;
+        assert_eq!(
+            p.map_button(MouseButtonKind::Left, false, &input),
+            Some(MouseButtonKind::Right)
+        );
+        // Spurious release / duplicate press deliver nothing.
+        assert_eq!(p.map_button(MouseButtonKind::Left, false, &input), None);
+        assert_eq!(
+            p.map_button(MouseButtonKind::Left, true, &input),
+            Some(MouseButtonKind::Left)
+        );
+        assert_eq!(p.map_button(MouseButtonKind::Left, true, &input), None);
+        assert_eq!(
+            p.map_button(MouseButtonKind::Left, false, &input),
+            Some(MouseButtonKind::Left)
+        );
+        // Double-click clock regression is not a double click.
+        assert!(!p.is_double_click(1000, 10.0, 10.0, MouseButtonKind::Left, &input));
+        assert!(!p.is_double_click(900, 10.0, 10.0, MouseButtonKind::Left, &input));
+    }
+
+    #[test]
+    fn announcer_high_priority_survives_low_flood() {
+        let mut a11y = AccessibilitySettings::default();
+        a11y.vision.narrator.enabled = true;
+        a11y.vision.narrator.verbosity = NarratorVerbosity::High;
+        let mut ann = Announcer::default();
+        ann.announce("Important", AnnouncePriority::High, 0, &a11y);
+        for i in 0..40 {
+            ann.announce(&format!("chatter {i}"), AnnouncePriority::Low, i, &a11y);
+        }
+        assert!(ann.history().iter().any(|t| t == "Important"));
+        assert!(ann.history().len() <= 32);
+        assert!(ann.dropped > 0);
+    }
+
+    #[test]
+    fn profanity_obfuscation_filtered_whole_token_only() {
+        for input in [
+            "d\u{200b}amn",
+            "d4mn",
+            "f.u.c.k",
+            "sh!t",
+            "ｄａｍｎ",
+            "dаmn", // Cyrillic а
+        ] {
+            let out = sanitize_announcement(input, true);
+            assert!(
+                out.chars().all(|c| c == '*'),
+                "{input:?} -> {out:?} must be filtered"
+            );
+        }
+        assert_eq!(
+            sanitize_announcement("hello damnation", true),
+            "hello damnation"
+        );
+    }
+
+    #[test]
+    fn voice_wake_unconfigured_fails_closed_and_normalises() {
+        let mut a11y = AccessibilitySettings::default();
+        a11y.mobility.voice_control.enabled = true;
+        a11y.mobility.voice_control.require_wake_phrase = true;
+        a11y.mobility.voice_control.wake_phrase = "  ".into();
+        assert_eq!(parse_voice_command("open search", &a11y).unwrap(), None);
+        a11y.mobility.voice_control.wake_phrase = "hey crabby".into();
+        assert_eq!(
+            parse_voice_command("Hey Crabby, lock-screen", &a11y).unwrap_err(),
+            "voice command \"lock screen\" refused: destructive voice commands are off"
+        );
+        assert_eq!(
+            parse_voice_command("hey crabby  open   search", &a11y).unwrap(),
+            Some(VoiceIntent::OpenSearch)
+        );
+    }
+
+    #[test]
+    fn osk_refuses_format_payload_and_shift_consumed_by_edit() {
+        let mut osk = OnScreenKeyboard::default();
+        assert_eq!(osk.press(OskKey::Char('\u{202e}')), None);
+        assert_eq!(osk.press(OskKey::Char('\0')), None);
+        osk.press(OskKey::Shift);
+        assert_eq!(osk.press(OskKey::Backspace), Some(OskAction::Backspace));
+        assert!(!osk.shift);
+    }
+
+    #[test]
+    fn clear_transient_drops_latched_state() {
+        let mut rt = A11yRuntime::default();
+        rt.sticky.enabled = true;
+        rt.sticky.modifier_pressed(
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            0,
+            true,
+            true,
+        );
+        rt.mouse_keys.drag_locked = true;
+        rt.clear_transient();
+        assert_eq!(rt.sticky.active(), Mods::default());
+        assert!(!rt.mouse_keys.drag_locked);
     }
 }

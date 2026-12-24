@@ -427,6 +427,12 @@ impl Parser<'_> {
         }
         let text = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|_| self.err("bad \\u escape"))?;
+        // Exactly four hex digits: from_str_radix alone
+        // accepts a leading '+', so "\u+123" would decode
+        // as U+0123 in a file other parsers reject.
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.err("bad \\u escape"));
+        }
         let v = u32::from_str_radix(text, 16).map_err(|_| self.err("bad \\u escape"))?;
         self.pos += 4;
         Ok(v)
@@ -553,5 +559,19 @@ mod proof5_tests {
         );
         // Dropping a 10k-deep value recurses; leak it instead.
         std::mem::forget(v);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_unicode_escape_requires_four_hex_digits() {
+        // from_str_radix accepts a leading '+': "\u+123"
+        // is not JSON and must not decode to U+0123.
+        for bad in [r#"["\u+123"]"#, r#"["\u-123"]"#, r#"["\u12 4"]"#] {
+            assert!(Json::parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(Json::parse(r#"["\u0123"]"#).is_ok());
     }
 }

@@ -22,7 +22,26 @@ With no `--store`, seeded demo notes are shown (labelled
 "DEMO DATA") and nothing is saved. With `--store PATH`, notes
 persist to that local file (atomic unique-temp create_new 0600
 write, fsync, rename; bounded 128 MiB load) and autosave on
-change.
+change. UI preferences — theme, sort order, open inspector
+panel, sidebar view, chrome locale, the selected note, the
+window size and the note-list scroll offset — persist in a
+`<store>.prefs` sidecar with the same atomic 0600 write;
+explicit `--theme`/`CRABBY_NOTES_THEME`,
+`--locale`/`CRABBY_NOTES_LOCALE` and
+`--window WxH`/`CRABBY_NOTES_WINDOW` win over it, a saved
+notebook/tag/note that no longer exists falls back to All
+Notes / first listed, a saved scroll offset resolves against
+the live list (never past its end, selected note kept
+visible), unknown lines from a newer build are preserved
+verbatim, and a corrupt sidecar is reported and left
+untouched (preferences are session-only that run). Saved
+window sizes are strict canonical `WxH` within 720x480 to
+8192x8192 — anything else is corruption, never silently
+clamped; resize/scroll-only changes save after a 700ms
+debounce (flushed on close/Ctrl+S) so a drag does not rewrite
+the sidecar every tick. Window position is not persisted:
+the platform window config has no position API. The search
+query is never persisted.
 
 ## Window
 
@@ -51,8 +70,10 @@ not an image or emoji.
   pinned always first, current order shown in the list header),
   new note from a template (meeting, daily journal, project,
   reading — ordinary markdown notes with a template tag), move
-  the selected note to Unfiled or a notebook, rename/delete
-  the busiest tags store-wide (delete is two-click; renaming
+  the selected note to Unfiled or any notebook (four targets
+  per page, Previous/Next paging), rename/delete
+  tags store-wide (busiest first, three per page with paging;
+  delete is two-click; renaming
   onto an existing tag merges), delete the viewed notebook
   (two-click; its notes become Unfiled, never deleted), and a
   library-health line (live notes, words, broken links,
@@ -61,13 +82,32 @@ not an image or emoji.
   Reminders sidebar view lists pending reminders soonest-due
   first with overdue/due-soon counts; cards show the due time
   (red when overdue). The Remind chip (Ctrl+R) opens the
-  inspector: presets (in 1 hour / tomorrow / next week),
-  snooze 1 day, mark done/not done, clear, and every pending
+  inspector: presets (in 1 hour / tomorrow / next week), a
+  graphical date picker (Monday-first month grid with
+  adjacent-month days, prev/next month and year, Today jump,
+  hour/minute steppers; picking writes the same
+  `YYYY-MM-DD HH:MM` UTC value the typed custom-time field
+  below it consumes, so typed entry still works and there is
+  one source of truth), snooze 1 day, mark done/not done,
+  clear, and every pending
   reminder click-to-open. Due times are labelled UTC (the app
   has no timezone database; presets are relative to now).
-  Reminders are in-app only — there is no background daemon,
-  so nothing alerts while Notes is closed; overdue reminders
-  wait in the view/badge on next launch. Done reminders stay
+  While Notes is closed, the headless reminder daemon
+  delivers due reminders into the shared Crabby Notifications
+  store: `crabby-notes --store PATH --reminders-daemon`
+  (polls, single instance per store) or `--reminders-once`
+  for cron/systemd timers (`--dry-run` reports only). Each
+  occurrence fires once via a strict `<store>.reminder-ledger`
+  sidecar (delivery failure retries next tick; a notification
+  suppressed by per-app permission/DND/digest rules is
+  recorded, not retried); occurrences overdue past
+  `--catch-up-days` (default 7) are recorded skipped-stale
+  instead of delivered; title-only by default
+  (`--include-excerpt` / `--generic-title` adjust). The
+  daemon never edits the notes store or marks reminders done,
+  and nothing installs/supervises it — without it running,
+  overdue reminders wait in the view/badge on next launch.
+  Done reminders stay
   on the note (visible, reopenable) but leave the view;
   duplicating a note does not copy its reminder.
 - History / Links / Library chips (Ctrl+H/L/E) open inspector
@@ -123,10 +163,19 @@ not an image or emoji.
   `demo_store` (every note labelled demo).
 - `markdown` — subset parser to structured `Block`/`Span`
   (ATX + setext headings, paragraphs, bullet/ordered/checkbox
-  lists, fenced code, quotes, rules, GFM tables with alignment,
-  standalone images; bold/italic/code/strike/links/inline
+  lists, run-length-aware fenced code and code spans, quotes,
+  rules, GFM tables with alignment, standalone images;
+  bold/italic/code/strike/links/reference links/inline
   images/autolinks/escapes inline), plain-text/excerpt/
-  word-count, checkbox toggling in source. Tables and image
+  word-count, checkbox toggling in source, and the canonical
+  `blocks_to_markdown` serializer (parse -> serialize -> parse
+  is stable; serialize is idempotent). Raw HTML stays inert
+  literal text and link/image destinations outside
+  http/https/mailto/tel/`note:`/relative (incl. entity- or
+  control-character-obfuscated `javascript:`/`data:`) are
+  neutralised to plain label text. Front matter is stripped
+  at import (`persist`), not by the block parser, which
+  preserves a leading `---` block as content. Tables and image
   cards render in the editor.
 - `attachments` — SHA-256 integrity verify/backfill, dedupe
   groups, body-reference scanning, orphan + missing-reference
@@ -293,8 +342,12 @@ a network service or MCP endpoint.
 
 ## Not yet (honest stubs)
 
-- Reminders do not fire while the app is closed (no daemon /
-  OS notification integration). Custom instants: since Chunk
+- Reminders fire while the app is closed only while the
+  headless daemon (or a scheduled `--reminders-once`) runs;
+  delivery is into the Crabby Notifications center, not an
+  OS-native toast, and no systemd unit / LaunchAgent / Windows
+  service is installed or supervised yet. Custom instants:
+  since Chunk
   3 (2026-12-18) the Remind panel accepts a typed
   `YYYY-MM-DD HH:MM` UTC time (strict real-calendar parsing)
   beside the presets + snooze; arbitrary instants also via
@@ -311,11 +364,9 @@ a network service or MCP endpoint.
   so repeats do not follow local DST.
 - No network sync protocol (folder transport only, folder not
   encrypted by the app; see `SYNC_DESIGN.md`).
-- Organize move buttons cover Unfiled + the first three
-  notebooks; further notebooks are reachable via the agent
-  `move_note` verb (the panel says so when truncated).
-- Sort order and panel state are session state, not persisted
-  preferences.
+- Preferences persist only beside a real `--store` (demo mode
+  saves nothing). Window size and list scroll persist;
+  window position does not (no platform position API yet).
 - Folder sync refuses libraries past the sync-state cap
   (100,000 notes) or manifest cap (200,000 records incl.
   tombstones) rather than writing unloadable state; the store

@@ -97,7 +97,7 @@ mod audit_round_tests {
         assert_eq!(gdt_tss_descriptor(0x1000, 50), [0, 0]);
         assert!(DescriptorTablePointer::checked(0, 56, 8).is_none());
         assert!(DescriptorTablePointer::checked(0x1000, 55, 8).is_none());
-        assert!(DescriptorTablePointer::checked(0x1000, 56, 8).is_some());
+        assert!(DescriptorTablePointer::checked(0x10_0000, 56, 8).is_some());
     }
 
     #[test]

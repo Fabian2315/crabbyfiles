@@ -107,7 +107,12 @@ impl A11ySurface {
         settings: AccessibilitySettings,
         system: SystemPreferences,
     ) -> crate::a11y_settings::SettingsChange {
-        let change = self.settings.diff(&settings);
+        // Resolved diff: a host-side flip (OS high contrast /
+        // reduce-motion / text scale) with unchanged Crabby
+        // settings is still a change the surface must render.
+        let change = self
+            .settings
+            .diff_resolved(&self.system, &settings, &system);
         self.settings = settings.clamped();
         self.system = system;
         self.input_aids.settings_changed(&self.settings);
@@ -343,7 +348,9 @@ impl A11ySurface {
     /// corner radius.
     pub fn focus_ring(&self, control_radius: f32) -> Option<FocusRing> {
         let bounds = self.registry.focused_bounds()?;
-        let indicator = self.settings.focus_indicator;
+        // Effective indicator: high contrast forces the ring
+        // always-visible and >=2px (see a11y_settings).
+        let indicator = self.settings.effective_focus_indicator(&self.system);
         if !indicator.always_visible && !self.registry.ring_visible() {
             return None;
         }
