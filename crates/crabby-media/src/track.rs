@@ -1304,7 +1304,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// FreeOffsets with matching FreeByteCounts naming
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
-/// Predictor states 1..=3, SampleFormat states an
+/// Predictor states 1..=3, TransferRange states
+/// three SHORT black/white pairs (black below
+/// white), SampleFormat states an
 /// assigned format per sample (a floating-point
 /// sample stating 16 or 32 bits), Min/MaxSampleValue
 /// SHORT and SMin/SMaxSampleValue DOUBLE bounds per
@@ -1561,6 +1563,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0153
                     | 0x0154
                     | 0x0155
+                    | 0x0156
                     | 0x0201
                     | 0x0202
                     | 0x0211
@@ -1924,6 +1927,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         smax_values = (ty == 12).then(|| doubles.clone());
                     }
                     ty == 12 && doubles.iter().all(|v| !v.is_nan())
+                }
+                // TransferRange: six SHORTs, the
+                // black/white pair expanding the
+                // TransferFunction range for each of
+                // the three colour components, each
+                // black below its white.
+                0x0156 => {
+                    let v = shorts(value);
+                    ty == 3 && n == 6 && v.chunks_exact(2).all(|pair| pair[0] < pair[1])
                 }
                 0x0201 => {
                     jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
@@ -4043,7 +4055,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// least one 16/24/32-byte record of name/value
 /// offset+size pairs, display pairs unstated or
 /// whole, every stated string past the record
-/// table inside the element), `ps2i` a
+/// table inside the element; name/value strings
+/// are UTF-16BE on a four-byte boundary, each
+/// name unique), `ps2i` a
 /// `sig` element stating a rendering intent
 /// (`perc`/`relc`/`sat `/`absc`), `clro` a
 /// permutation of every channel, and
@@ -4984,10 +4998,15 @@ fn icc_tag_element_exact(
             // the larger sizes, display name/value)
             // offset+size pairs. A name/value string
             // is stated whole past the record table
-            // inside the element; a display string is
-            // either unstated (offset and size zero)
-            // or stated likewise. The strings'
-            // encoding stays unpinned.
+            // inside the element, on a four-byte
+            // boundary, as UTF-16BE text (even size,
+            // well-formed surrogate pairs, no NUL or
+            // control unit but a newline, as in mluc
+            // strings), and each name is unique; a
+            // display string is either unstated
+            // (offset and size zero) or stated whole
+            // likewise (its mluc form stays
+            // unpinned).
             if kind != b"dict" || element.len() < 16 {
                 return false;
             }
@@ -5002,19 +5021,60 @@ fn icc_tag_element_exact(
             else {
                 return false;
             };
-            (0..count).all(|i| {
-                let at = 16 + i * record_size;
-                (0..record_size / 8).all(|pair| {
-                    let offset = u32_at(at + 8 * pair) as usize;
-                    let size = u32_at(at + 8 * pair + 4) as usize;
-                    (pair >= 2 && offset == 0 && size == 0)
-                        || (size > 0
-                            && offset >= table_end
-                            && offset
-                                .checked_add(size)
-                                .is_some_and(|end| end <= element.len()))
+            let utf16_exact = |string: &[u8]| {
+                if string.len() % 2 != 0 {
+                    return false;
+                }
+                let mut units = string
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]));
+                while let Some(unit) = units.next() {
+                    match unit {
+                        0xD800..=0xDBFF => {
+                            if !matches!(units.next(), Some(0xDC00..=0xDFFF)) {
+                                return false;
+                            }
+                        }
+                        0xDC00..=0xDFFF => return false,
+                        0 | 0x7F => return false,
+                        unit if unit < 0x20 && unit != 0x0A => return false,
+                        _ => {}
+                    }
+                }
+                true
+            };
+            let names: Vec<&[u8]> = (0..count)
+                .filter_map(|i| {
+                    let at = 16 + i * record_size;
+                    let offset = u32_at(at) as usize;
+                    let size = u32_at(at + 4) as usize;
+                    offset
+                        .checked_add(size)
+                        .filter(|end| *end <= element.len())
+                        .map(|end| &element[offset..end])
                 })
-            })
+                .collect();
+            names.len() == count
+                && names
+                    .iter()
+                    .enumerate()
+                    .all(|(i, name)| !names[i + 1..].contains(name))
+                && (0..count).all(|i| {
+                    let at = 16 + i * record_size;
+                    (0..record_size / 8).all(|pair| {
+                        let offset = u32_at(at + 8 * pair) as usize;
+                        let size = u32_at(at + 8 * pair + 4) as usize;
+                        (pair >= 2 && offset == 0 && size == 0)
+                            || (size > 0
+                                && offset >= table_end
+                                && offset.checked_add(size).is_some_and(|end| {
+                                    end <= element.len()
+                                        && (pair >= 2
+                                            || (offset % 4 == 0
+                                                && utf16_exact(&element[offset..end])))
+                                }))
+                    })
+                })
         }
         b"ps2i" => {
             // PostScript rendering intent: a sig
@@ -29617,6 +29677,347 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf sample min/max cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof261_heif_icc_meta_string_encoding() {
+        // meta name/value strings are UTF-16BE, not
+        // NUL-terminated: each stated string has an
+        // even size, well-formed surrogate pairs, and
+        // no NUL or control unit (a newline aside, as
+        // in mluc strings), lies on a four-byte
+        // boundary past the record table, and each
+        // record name is unique. The display pairs'
+        // mluc form stays unpinned (proof260).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"meta");
+            tags.push((b"meta", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // 16-byte records; raw name/value byte strings
+        // laid out past the table, each on a four-byte
+        // boundary with zero padding between.
+        let dict = |records: &[(&[u8], &[u8])]| {
+            let mut e = b"dict".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(records.len() as u32).to_be_bytes());
+            e.extend_from_slice(&16u32.to_be_bytes());
+            let mut at = 16 + 16 * records.len();
+            let mut tail = Vec::new();
+            for (name, value) in records {
+                for string in [name, value] {
+                    while at % 4 != 0 {
+                        tail.push(0);
+                        at += 1;
+                    }
+                    e.extend_from_slice(&(at as u32).to_be_bytes());
+                    e.extend_from_slice(&(string.len() as u32).to_be_bytes());
+                    tail.extend_from_slice(string);
+                    at += string.len();
+                }
+            }
+            e.extend_from_slice(&tail);
+            e
+        };
+        let utf16 = |text: &str| {
+            let mut d = Vec::new();
+            for unit in text.encode_utf16() {
+                d.extend_from_slice(&unit.to_be_bytes());
+            }
+            d
+        };
+        for (records, label) in [
+            (
+                vec![(utf16("key"), utf16("value"))],
+                "pin: meta UTF-16BE name/value",
+            ),
+            (
+                vec![(utf16("café"), utf16("✓"))],
+                "pin: meta non-ASCII name/value",
+            ),
+            (
+                vec![(utf16("note"), utf16("𝄞"))],
+                "pin: meta surrogate-pair value",
+            ),
+            (
+                vec![(utf16("note"), utf16("one\ntwo"))],
+                "pin: meta newline in value",
+            ),
+            (
+                vec![(utf16("one"), utf16("1")), (utf16("two"), utf16("2"))],
+                "pin: meta two distinct names",
+            ),
+        ] {
+            let refs: Vec<(&[u8], &[u8])> = records
+                .iter()
+                .map(|(name, value)| (name.as_slice(), value.as_slice()))
+                .collect();
+            add(&extra(dict(&refs)), true, label);
+        }
+        let unit = |units: &[u16]| {
+            let mut d = Vec::new();
+            for u in units {
+                d.extend_from_slice(&u.to_be_bytes());
+            }
+            d
+        };
+        for (records, label) in [
+            (vec![(b"abc".to_vec(), utf16("v"))], "meta name odd size"),
+            (vec![(utf16("k"), b"abc".to_vec())], "meta value odd size"),
+            (
+                vec![(unit(&[0, b'a' as u16]), utf16("v"))],
+                "meta name NUL unit",
+            ),
+            (
+                vec![(utf16("k"), unit(&[b'v' as u16, 0]))],
+                "meta value NUL unit",
+            ),
+            (vec![(unit(&[1]), utf16("v"))], "meta name control unit"),
+            (vec![(utf16("k"), unit(&[0x1F]))], "meta value control unit"),
+            (vec![(unit(&[0x7F]), utf16("v"))], "meta name DEL unit"),
+            (
+                vec![(unit(&[0xD800]), utf16("v"))],
+                "meta name lone high surrogate",
+            ),
+            (
+                vec![(utf16("k"), unit(&[0xDC00]))],
+                "meta value lone low surrogate",
+            ),
+            (
+                vec![(unit(&[0xD800, b'a' as u16]), utf16("v"))],
+                "meta name high surrogate then BMP",
+            ),
+            (
+                vec![(utf16("same"), utf16("1")), (utf16("same"), utf16("2"))],
+                "meta duplicate names",
+            ),
+        ] {
+            let refs: Vec<(&[u8], &[u8])> = records
+                .iter()
+                .map(|(name, value)| (name.as_slice(), value.as_slice()))
+                .collect();
+            add(&extra(dict(&refs)), false, label);
+        }
+        // Strings off a four-byte boundary: the name
+        // at 34, then the value at 42, in a 46-byte
+        // element whose table ends at 32.
+        let mut misaligned = b"dict".to_vec();
+        misaligned.extend_from_slice(&[0; 4]);
+        misaligned.extend_from_slice(&1u32.to_be_bytes());
+        misaligned.extend_from_slice(&16u32.to_be_bytes());
+        misaligned.extend_from_slice(&34u32.to_be_bytes());
+        misaligned.extend_from_slice(&4u32.to_be_bytes());
+        misaligned.extend_from_slice(&42u32.to_be_bytes());
+        misaligned.extend_from_slice(&4u32.to_be_bytes());
+        misaligned.extend_from_slice(&[0, 0]);
+        misaligned.extend_from_slice(&utf16("ke"));
+        misaligned.extend_from_slice(&[0, 0, 0, 0]);
+        misaligned.extend_from_slice(&utf16("va"));
+        add(&extra(misaligned), false, "meta strings misaligned");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC meta encoding cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof261_png_exif_transfer_range() {
+        // TransferRange (0x0156) is a main-IFD SHORT
+        // stating six values: the black/white pair
+        // expanding the TransferFunction range for
+        // each of the three colour components, each
+        // black below its white. No 255 cap is
+        // stated: the pairs are SHORTs.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let unit = match *ty {
+                    1 => 1,
+                    3 => 2,
+                    _ => 4,
+                };
+                let count = value.len() as u32 / unit;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            rgb(exif(ifd(&built, 0), &extra))
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        let range = |values: &[u16]| sh(0x0156, values);
+        for (entries, label) in [
+            (
+                vec![range(&[0, 255, 0, 255, 0, 255])],
+                "pin: TransferRange full range",
+            ),
+            (
+                vec![range(&[16, 235, 16, 240, 16, 240])],
+                "pin: TransferRange narrow range",
+            ),
+            (
+                vec![range(&[0, 65535, 0, 65535, 0, 65535])],
+                "pin: TransferRange SHORT bounds",
+            ),
+            (
+                vec![
+                    sh(0x0106, &[2]),
+                    sh(0x0115, &[3]),
+                    range(&[0, 255, 0, 255, 0, 255]),
+                ],
+                "pin: TransferRange RGB SPP3",
+            ),
+        ] {
+            add(&main_entries(&entries), true, label);
+        }
+        for (entries, label) in [
+            (vec![range(&[0, 255])], "TransferRange count two"),
+            (vec![range(&[0, 255, 0, 255])], "TransferRange count four"),
+            (
+                vec![range(&[0, 255, 0, 255, 0])],
+                "TransferRange count five",
+            ),
+            (
+                vec![range(&[0, 255, 0, 255, 0, 255, 0])],
+                "TransferRange count seven",
+            ),
+            (
+                vec![range(&[0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255])],
+                "TransferRange count twelve",
+            ),
+            (
+                vec![range(&[255, 255, 0, 255, 0, 255])],
+                "TransferRange first pair equal",
+            ),
+            (
+                vec![range(&[0, 255, 240, 16, 0, 255])],
+                "TransferRange second pair inverted",
+            ),
+            (
+                vec![range(&[0, 255, 0, 255, 255, 0])],
+                "TransferRange third pair inverted",
+            ),
+            (vec![range(&[0, 0, 0, 0, 0, 0])], "TransferRange all zero"),
+        ] {
+            add(&main_entries(&entries), false, label);
+        }
+        // LONG and BYTE forms state no SHORT pairs.
+        let mut longs = Vec::new();
+        for v in [0u32, 255, 0, 255, 0, 255] {
+            longs.extend_from_slice(&v.to_le_bytes());
+        }
+        add(
+            &main_entries(&[(0x0156, 4, longs)]),
+            false,
+            "TransferRange LONG form",
+        );
+        add(
+            &main_entries(&[(0x0156, 1, vec![0, 255, 0, 255, 0, 255])]),
+            false,
+            "TransferRange BYTE form",
+        );
+        // In the Exif IFD it states no main-IFD tag.
+        let mut field = [0u8; 4];
+        field[..2].copy_from_slice(&0u16.to_le_bytes());
+        let sub = ifd(&[entry(0x0156, 3, 1, field)], 0);
+        add(
+            &rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &sub)),
+            false,
+            "TransferRange in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf TransferRange cases wrong: {bad:?}"
         );
     }
 }
