@@ -2343,3 +2343,19 @@ mod tests {
         assert_eq!(reading.error, None);
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_reserved_and_spoof_identities_refused() {
+        for bad in ["None", "NONE", " none", "none ", "app\u{202e}", "\u{a0}app", "app\u{200b}"] {
+            assert!(render_foreground_app(Some(bad), 1, 0).is_err(), "{bad:?}");
+            assert!(validate_foreground_app_alias(bad, "chrome").is_err(), "{bad:?}");
+            assert!(validate_foreground_app_alias("producer", bad).is_err(), "{bad:?}");
+        }
+        assert!(render_foreground_app(Some("Reader: Kids"), 1, 0).is_ok());
+        let seam = "crabby-foreground-app 1\napp\tNone\nwriter-pid\t1\nupdated-epoch-secs\t0\n";
+        assert!(parse_foreground_app(seam).is_err());
+    }
+}

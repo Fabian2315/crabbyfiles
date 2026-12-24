@@ -3110,3 +3110,28 @@ mod tests {
         assert_eq!(loaded.entries[0].at_unix, 9);
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_journal_canonical_epochs_and_no_dry_run_code() {
+        let loaded = ApplyJournal::from_text(
+            "007\ta\tapplied\n-0\tb\tapplied\n-5\tc\tapplied\n5\td\tdry-run\n6\te\tapplied\n");
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].step_id, "e");
+        let forged = ApplyJournal { entries: vec![
+            JournalEntry { at_unix: -1, step_id: "a".into(), code: "applied" },
+            JournalEntry { at_unix: 5, step_id: "b".into(), code: "dry-run" },
+            JournalEntry { at_unix: 6, step_id: "c".into(), code: "applied" },
+        ]};
+        assert_eq!(forged.to_text(), "6\tc\tapplied\n");
+        // Recording at a negative epoch writes no history.
+        let report = BatchReport { dry_run: false, steps: vec![StepReport {
+            id: "a", label: "A".into(),
+            outcome: StepOutcome::Applied { via: "x", verified: true } }] };
+        let mut journal = ApplyJournal::default();
+        journal.record(&report, -5);
+        assert!(journal.entries.is_empty());
+    }
+}

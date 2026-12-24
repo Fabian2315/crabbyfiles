@@ -1002,3 +1002,30 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_export_canonical_and_empty_methods_stay_empty() {
+        let mut p = LockPolicy::default();
+        p.configured_methods.clear();
+        p.idle_timeout_secs = 999_999;
+        p.max_attempts = 0;
+        p.base_lockout_secs = 0;
+        p.dynamic_lock = true;
+        p.dynamic_lock_rssi_dbm = 0;
+        p.dynamic_lock_grace_secs = 99_999;
+        let back = LockPolicy::from_text(&p.to_text());
+        assert!(back.configured_methods.is_empty(), "removed method must not resurrect");
+        assert_eq!(back.idle_timeout_secs, MAX_IDLE_TIMEOUT_SECS);
+        assert_eq!(back.max_attempts, 1);
+        assert_eq!(back.base_lockout_secs, 1);
+        assert_eq!(back.dynamic_lock_rssi_dbm, -30);
+        assert_eq!(back.dynamic_lock_grace_secs, 3600);
+        let mut q = LockPolicy::default();
+        q.idle_timeout_secs = -5;
+        assert_eq!(LockPolicy::from_text(&q.to_text()).idle_timeout_secs, 0);
+        assert_eq!(LockPolicy::from_text(&LockPolicy::default().to_text()), LockPolicy::default());
+    }
+}

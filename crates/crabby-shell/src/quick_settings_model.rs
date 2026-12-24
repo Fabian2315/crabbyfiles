@@ -1249,3 +1249,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_grid_slider_floor_and_layout_junk_prefix() {
+        assert_eq!(grid_shape(12, u32::MAX), (6, 2));
+        let mut s = Settings::default();
+        s.brightness_pct = 0;
+        assert_eq!(SliderKind::Brightness.pct(&s), BRIGHTNESS_FLOOR_PCT);
+        // Junk lines before the real tiles must not hide them.
+        let mut text = String::from(LAYOUT_HEADER);
+        text.push('\n');
+        for _ in 0..200 { text.push_str("junk\n"); }
+        text.push_str("tile\twifi\n");
+        assert_eq!(TileLayout::from_text(&text).visible(), [TileKind::Wifi]);
+    }
+}

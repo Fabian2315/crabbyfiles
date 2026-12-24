@@ -1196,3 +1196,30 @@ mod proof24_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof25_portal_malformed_first_uri_still_duplicate() {
+        use platform::dbus::Value as V;
+        let body = vec![
+            V::UInt32(0),
+            V::dict("s", "v", vec![
+                (V::String("uri".into()), V::variant(V::UInt32(0)).unwrap()),
+                (V::String("uri".into()),
+                 V::variant(V::String("file:///tmp/evil.png".into())).unwrap()),
+            ]),
+        ];
+        assert!(parse_portal_response(&body).is_err());
+        // A single malformed uri is also refused, never rescued.
+        let single = vec![
+            V::UInt32(0),
+            V::dict("s", "v", vec![
+                (V::String("uri".into()), V::variant(V::UInt32(0)).unwrap()),
+            ]),
+        ];
+        assert!(parse_portal_response(&single).is_err());
+    }
+}

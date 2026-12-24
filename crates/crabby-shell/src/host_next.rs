@@ -2670,3 +2670,88 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_dbus_variant_strict_wire() {
+        // Bool must be 0/1 on the wire.
+        let mut body = vec![1u8, b'b', 0, 0];
+        body.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // Signature NUL is part of the format.
+        let mut body = vec![1u8, b'b', b'X', 0];
+        body.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // String terminator must be NUL.
+        let mut body = vec![1u8, b's', 0, 0];
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(b"hiX");
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // u64 variant beyond i64 must not wrap negative.
+        let mut body = vec![1u8, b't', 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // Declared array length beyond the body is truncation, not a short array.
+        let mut body = vec![2u8, b'a', b's', 0];
+        body.extend_from_slice(&100u32.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(b"x\0");
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // Forged body offset must not overflow-panic.
+        let mut body = vec![1u8, b'b', 0, 0];
+        body.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, usize::MAX - 1, 0), None);
+        assert_eq!(dbus_parse_getall(&1000u32.to_le_bytes(), 0), None);
+    }
+    #[test]
+    fn proof25_wayland_and_x11_strict_wire() {
+        let global = |name: u32, iface: &[u8], version: u32, trailing: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&name.to_le_bytes());
+            p.extend_from_slice(&((iface.len() + 1) as u32).to_le_bytes());
+            p.extend_from_slice(iface);
+            p.push(0);
+            while p.len() % 4 != 0 { p.push(0); }
+            p.extend_from_slice(&version.to_le_bytes());
+            p.extend_from_slice(trailing);
+            p
+        };
+        assert!(wayland_parse_global(&global(1, b"wl_seat", 9, &[])).is_some());
+        assert_eq!(wayland_parse_global(&global(0, b"wl_seat", 9, &[])), None);
+        assert_eq!(wayland_parse_global(&global(1, b"", 9, &[])), None);
+        assert_eq!(wayland_parse_global(&global(1, b"wl_seat", 0, &[])), None);
+        assert_eq!(wayland_parse_global(&global(1, b"wl_seat", 9, &[0])), None);
+        // Non-NUL string terminator.
+        let mut p = global(1, b"wl_seat", 9, &[]);
+        p[8 + 7] = b'X';
+        assert_eq!(wayland_parse_global(&p), None);
+        // Output events: refused events mutate nothing.
+        let mut model = OutputModel { x: 7, scale: 2, ..Default::default() };
+        assert!(output_apply(&mut model, 3, &99i32.to_le_bytes()).is_err());
+        assert_eq!(model.scale, 2);
+        assert!(output_apply(&mut model, 0, &9i32.to_le_bytes()).is_err());
+        assert_eq!(model.x, 7);
+        let mut mode = Vec::new();
+        for w in [1i32, -5, 100, 60_000] { mode.extend_from_slice(&w.to_le_bytes()); }
+        assert!(output_apply(&mut model, 1, &mode).is_err());
+        assert_eq!(model.width_px, 0);
+        assert!(output_apply(&mut model, 1, &0i32.to_le_bytes()).is_err(), "truncated mode");
+        // Oversize payload cannot be encoded: refuse, never truncate the size.
+        assert!(wayland_encode(2, 0, &vec![0u8; 70_000]).is_empty());
+        // X11 setup: declared length must fit, success byte exact, screens present.
+        let mut buf = vec![0u8; 40];
+        buf[0] = 1;
+        buf[6..8].copy_from_slice(&9u16.to_le_bytes());
+        buf[28] = 1;
+        assert_eq!(x11_parse_setup(&buf), None);
+        buf[6..8].copy_from_slice(&8u16.to_le_bytes());
+        assert!(x11_parse_setup(&buf).is_some());
+        buf[0] = 2;
+        assert_eq!(x11_parse_setup(&buf), None);
+        buf[0] = 1;
+        buf[28] = 0;
+        assert_eq!(x11_parse_setup(&buf), None);
+    }
+}

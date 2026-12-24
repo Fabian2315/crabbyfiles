@@ -713,3 +713,22 @@ mod proof22_tests {
         assert_eq!(t.get("ui.theme"), None);
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_export_invalid_first_entry_does_not_claim_key() {
+        let tree = ConfigTree { entries: vec![
+            ("ui.theme".into(), ConfigValue::Str("a\nb".into())),
+            ("ui.theme".into(), ConfigValue::Str("dark".into())),
+        ]};
+        assert_eq!(tree.export(), "ui.theme=str:dark");
+        // First valid copy still wins over a later valid twin.
+        let tree2 = ConfigTree { entries: vec![
+            ("ui.theme".into(), ConfigValue::Str("dark".into())),
+            ("ui.theme".into(), ConfigValue::Str("light".into())),
+        ]};
+        assert_eq!(tree2.export(), "ui.theme=str:dark");
+    }
+}

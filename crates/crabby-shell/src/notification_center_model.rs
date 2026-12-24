@@ -941,3 +941,27 @@ mod proof17_tests {
         assert_eq!(queue.queued_len(), 0, "blank toast queued");
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    fn notif(id: u64, app: &str) -> Notification {
+        Notification::new(id, app, "title", "body", Urgency::Normal, 0)
+    }
+    #[test]
+    fn proof25_toast_duplicate_id_never_two_banners() {
+        let mut q = ToastQueue::new();
+        assert_eq!(q.offer(&notif(1, "mail"), 100), ToastDecision::Show);
+        assert_eq!(q.offer(&notif(1, "chat"), 200), ToastDecision::Dropped);
+        assert_eq!(q.visible().len(), 1);
+        assert_eq!(q.visible()[0].app, "mail");
+        // Coalescing onto an id already queued is a duplicate too.
+        let mut q2 = ToastQueue::new();
+        for (id, app) in [(1, "a"), (2, "b"), (3, "c"), (4, "d")] {
+            q2.offer(&notif(id, app), 100);
+        }
+        assert_eq!(q2.offer(&notif(5, "e"), 100), ToastDecision::Queued);
+        assert_eq!(q2.offer(&notif(5, "a"), 110), ToastDecision::Dropped);
+        assert_eq!(q2.queued_len(), 1);
+    }
+}

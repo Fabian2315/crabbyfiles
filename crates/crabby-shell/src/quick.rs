@@ -177,3 +177,22 @@ mod tests {
         assert_eq!(bluetooth_commands(false)[1][0], "rfkill");
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_tiles_airplane_bluetooth_and_forged_volume() {
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.bluetooth_enabled = true;
+        s.volume_pct = 250;
+        s.muted = false;
+        let t = tiles(&s, 0);
+        let bt = t.iter().find(|x| x.tile == Tile::Bluetooth).unwrap();
+        assert!(!bt.on);
+        assert_eq!(bt.detail, "Off (airplane mode)");
+        let mute = t.iter().find(|x| x.tile == Tile::Muted).unwrap();
+        assert_eq!(mute.detail, "Volume 100%");
+    }
+}

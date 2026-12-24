@@ -919,3 +919,61 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    fn icon(id: &str) -> TrayIcon {
+        TrayIcon { id: id.into(), app_id: format!("app-{id}"), label: id.into(),
+            tooltip: String::new(), state: TrayState::Passive, badge: 0 }
+    }
+    #[test]
+    fn proof25_tray_prefs_comma_id_and_padded_twin() {
+        let mut t = TrayStore::new();
+        for id in ["a,b", "a", "b"] { t.register(icon(id)).unwrap(); }
+        let text = t.prefs_to_text();
+        let mut back = TrayStore::new();
+        for id in ["a,b", "a", "b"] { back.register(icon(id)).unwrap(); }
+        back.load_prefs_text(&text);
+        let (_, over) = back.layout(10);
+        assert_eq!(over.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["a,b", "a", "b"], "comma id must round-trip in order");
+        assert_eq!(back.prefs_to_text(), text);
+        // Padded twin is the same icon: first pref wins.
+        let mut t2 = TrayStore::new();
+        t2.register(icon("a")).unwrap();
+        t2.load_prefs_text("crabby-tray-prefs\t1\npref\t a \thide\npref\ta\tshow\n");
+        assert_eq!(t2.visibility("a"), TrayVisibility::Hide);
+        // A malformed first pref does not block a valid later one.
+        let mut t3 = TrayStore::new();
+        t3.register(icon("a")).unwrap();
+        t3.load_prefs_text("crabby-tray-prefs\t1\npref\ta\tbogus\npref\ta\thide\n");
+        assert_eq!(t3.visibility("a"), TrayVisibility::Hide);
+    }
+    #[test]
+    fn proof25_dnd_header_first_manual_and_agenda_filter() {
+        assert!(!DndSchedule::from_text("manual\t1\n").manual_on, "headerless is not a schedule");
+        assert!(!DndSchedule::from_text("crabby-dnd\t999\nmanual\t1\n").manual_on);
+        assert!(DndSchedule::from_text("crabby-dnd\t1\nmanual\t1\nmanual\t0\n").manual_on);
+        assert!(DndSchedule::from_text("crabby-dnd\t1\nmanual\tgarbage\nmanual\t1\n").manual_on);
+        let dup = DndSchedule::from_text(
+            "crabby-dnd\t1\nmanual\t0\nrule\tSleep\t127\t1320\t420\t1\nrule\tSleep\t127\t1320\t420\t1\n");
+        assert_eq!(dup.rules.len(), 1, "duplicate rules collapse");
+        // Forged rule fields export canonicalised, never verbatim.
+        let forged = DndSchedule { manual_on: false, rules: vec![DndRule {
+            name: "Sleep".into(), days_mask: 0xFF, start_minute: 2000, end_minute: 420, enabled: true }] };
+        assert!(forged.to_text().contains("rule\tSleep\t127\t1439\t420\t1"), "{}", forged.to_text());
+        // Agenda: cap after filtering; inverted events are not events.
+        let ev = |id: &str, start: i64, end: i64| AgendaEvent {
+            id: id.into(), title: id.into(), start_unix: start, end_unix: end,
+            all_day: false, calendar: "c".into() };
+        let mut events: Vec<AgendaEvent> = (0..MAX_AGENDA_EVENTS)
+            .map(|i| ev(&format!("out{i}"), 10_000, 10_100)).collect();
+        events.push(ev("real", 10, 20));
+        events.push(ev("inverted", 150, 50));
+        let day = agenda_for_day(&events, 0, 200);
+        assert_eq!(day.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["real"]);
+        let next = next_event(&[ev("inverted", 150, 50), ev("later", 200, 300)], 0);
+        assert_eq!(next.map(|e| e.id), Some("later".to_string()));
+    }
+}

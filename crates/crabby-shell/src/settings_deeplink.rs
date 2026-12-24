@@ -695,3 +695,17 @@ mod proof21_tests {
         assert!(!uri.contains('\n'), "forged row injected a line: {uri:?}");
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_case_variant_known_row_refused() {
+        assert!(parse_settings_deeplink("settings://sound/Notifications.DND").is_err());
+        assert!(parse_settings_deeplink("crabby-settings://sound/ext.notifications.DND").is_err());
+        assert!(parse_settings_deeplink("settings://notifications/Notifications.DND").is_err());
+        // Exact spellings still parse.
+        assert!(parse_settings_deeplink("settings://sound/notifications.dnd").is_ok()
+            || parse_settings_deeplink("settings://notifications/notifications.dnd").is_ok());
+    }
+}

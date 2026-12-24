@@ -2857,3 +2857,31 @@ mod tests {
         assert!(RollbackSnapshot::deserialize(&text).is_err());
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_value_codec_canonical_and_bounded() {
+        for bad in ["i+7", "i007", "i-0", "f+1.5", "f.5", "f1.", "f1", "s%0a", "s\ta"] {
+            assert_eq!(decode_value(bad), None, "{bad:?}");
+        }
+        assert_eq!(decode_value("i-7"), Some(ConfigValue::Integer(-7)));
+        assert_eq!(decode_value("f1.5"), Some(ConfigValue::Float(1.5)));
+        // Deeply nested forged value: encode refuses instead of recursing.
+        let mut deep = ConfigValue::Integer(1);
+        for _ in 0..64 { deep = ConfigValue::Array(vec![deep]); }
+        assert_eq!(encode_value(&deep), None);
+        let shallow = ConfigValue::Array(vec![ConfigValue::Array(vec![ConfigValue::Integer(1)])]);
+        assert!(encode_value(&shallow).is_some());
+        // Checksum spelling is canonical lower-case, no trailing padding.
+        let text = with_checksum("body\n".to_string());
+        let upper = text.to_uppercase().replace("BODY", "body").replace("CHECKSUM", "checksum");
+        assert!(strip_checksum(&upper).is_err(), "{upper:?}");
+        assert!(strip_checksum(&format!("{} \n", text.trim_end())).is_err());
+        // Profile names: bidi / NBSP spoofing refused.
+        assert!(validate_profile_name("a\u{202e}b").is_err());
+        assert!(validate_profile_name("a\u{a0}b").is_err());
+        assert!(validate_profile_name("Work").is_ok());
+    }
+}

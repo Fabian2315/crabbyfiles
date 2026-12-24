@@ -957,3 +957,28 @@ mod proof23_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_enable_requires_valid_profile_and_first_valid_scalar() {
+        let profile = SpeechProfile {
+            name: "Sam".into(), language_tag: "EN".into(),
+            microphone_name: Some("Mic".into()),
+            calibration: CalibrationState::Calibrated,
+            training_sessions_completed: 0, training_progress_pct: 0 };
+        assert!(profile.validate().is_err());
+        assert!(!profile.has_calibrated_microphone(), "invalid profile is not ready");
+        let mut s = SpeechSettings::default();
+        s.profiles.push(profile);
+        s.active_profile = Some("Sam".into());
+        assert!(s.set_enabled(true).is_err());
+        assert!(!s.enabled);
+        // First VALID scalar wins; garbage must not block it.
+        let (parsed, skipped) = SpeechSettings::from_text(
+            "speech.push_to_talk=banana\nspeech.push_to_talk=false\n").unwrap();
+        assert!(!parsed.push_to_talk);
+        assert_eq!(skipped, 1);
+    }
+}

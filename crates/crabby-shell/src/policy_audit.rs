@@ -885,3 +885,33 @@ mod tests {
         assert!(!audit_file(&r2).exists());
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof25-audit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        BackendRoots { state_dir: base.join("applets"), config_home: base.join("config") }
+    }
+    #[test]
+    fn proof25_audit_log_canonical_lines_only() {
+        for (tag, text) in [
+            ("zeros", "007\tagent\tagent.access\tdenied\t-\n"),
+            ("crlf", "7\tagent\tagent.access\tdenied\t-\r\n"),
+            ("noeol", "7\tagent\tagent.access\tdenied\t-"),
+            ("blank", "7\tagent\tagent.access\tdenied\t-\n\n"),
+        ] {
+            let r = roots(tag);
+            std::fs::create_dir_all(&r.state_dir).unwrap();
+            std::fs::write(audit_file(&r), text).unwrap();
+            assert!(read_decisions(&r).is_err(), "{tag}");
+            let _ = std::fs::remove_dir_all(r.state_dir.parent().unwrap());
+        }
+        let r = roots("nbsp");
+        assert!(record_decision(&r, 7, "agent.access", &PolicyGate::Denied, "\u{a0}agent").is_err());
+        assert!(record_decision(&r, 7, "agent.access", &PolicyGate::Denied, "agent\u{a0}x").is_err());
+        assert!(!audit_file(&r).exists());
+    }
+}

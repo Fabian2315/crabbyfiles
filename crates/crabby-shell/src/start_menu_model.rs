@@ -1220,3 +1220,29 @@ mod proof21_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_header_required_first_valid_and_group_dedupe() {
+        assert!(StartPins::from_text("pin\ta\tA\n").pins.is_empty(), "headerless is foreign");
+        assert!(StartPins::from_text("crabby-start-pins\t999\npin\ta\tA\n").pins.is_empty());
+        let s = StartPins::from_text(
+            "crabby-start-pins\t1\nlayout\tgarbage\nlayout\tmore-pins\npin\ta\tA\n");
+        assert_eq!(s.layout, StartLayout::MorePins);
+        assert!(s.is_pinned("a"));
+        let r = Recommended::from_text("show\t1\t1\n");
+        assert!(!r.show_recent_apps && !r.show_recent_documents, "headerless recommended ignored");
+        let r2 = Recommended::from_text(
+            "crabby-start-recommended\t1\nshow\tx\ty\nshow\t1\t0\n");
+        assert!(r2.show_recent_apps && !r2.show_recent_documents);
+        // Same canonical id under different labels is one app.
+        let groups = group_all_apps(vec![
+            AllApp { app_id: " x ".into(), label: "Apple".into() },
+            AllApp { app_id: "y".into(), label: "Banana".into() },
+            AllApp { app_id: "x".into(), label: "Cherry".into() }]);
+        let ids: Vec<&str> = groups.iter().flat_map(|(_, v)| v.iter().map(|a| a.app_id.as_str())).collect();
+        assert_eq!(ids, ["x", "y"], "{groups:?}");
+    }
+}

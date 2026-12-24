@@ -750,3 +750,23 @@ mod proof22_tests {
         assert_eq!(skipped, 0);
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_forged_block_range_is_bounded() {
+        let forged = UnicodeBlock { name: "x", start: 0, end: u32::MAX };
+        // Valid scalar values only: 0x110000 - 0x800 surrogates.
+        assert_eq!(block_page_count(&forged), (0x11_0000 - 0x800) / PAGE_SIZE);
+        assert!(block_page(&forged, 100_000).is_empty());
+        let last = block_page(&forged, block_page_count(&forged) - 1);
+        assert_eq!(last.last(), Some(&'\u{10ffff}'));
+        let inverted = UnicodeBlock { name: "x", start: 10, end: 5 };
+        assert_eq!(block_page_count(&inverted), 0);
+        assert!(block_page(&inverted, 0).is_empty());
+        let beyond = UnicodeBlock { name: "x", start: 0x11_0000, end: 0x11_0100 };
+        assert_eq!(block_page_count(&beyond), 0);
+        assert!(block_page(&beyond, 0).is_empty());
+    }
+}

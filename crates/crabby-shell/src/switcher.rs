@@ -2161,3 +2161,39 @@ mod tests {
         assert!(s.selected_tile().unwrap().minimized);
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_prefs_first_valid_canonical_and_forged_overlay() {
+        let p = SwitcherPrefs::from_text("scope=workspace\nscope=app\n");
+        assert_eq!(p.scope, SwitcherScope::CurrentWorkspace);
+        let p = SwitcherPrefs::from_text("scope=bogus\nscope=app\nquick_switch_ms=0250\nthumbnail_width_px=+300\n");
+        assert_eq!(p.scope, SwitcherScope::App);
+        assert_eq!(p.quick_switch_ms, QUICK_SWITCH_MS);
+        assert_eq!(p.thumbnail_width_px, 220);
+        // Forged prefs export canonicalised.
+        let mut forged = SwitcherPrefs::default();
+        forged.quick_switch_ms = 99_999;
+        forged.thumbnail_width_px = 0;
+        let text = forged.to_text();
+        assert!(text.contains("quick_switch_ms=2000"), "{text}");
+        assert!(text.contains("thumbnail_width_px=96"), "{text}");
+        // Forged overlay clamps like the parser does.
+        let alt = AltTabPrefs { thumbnail_width_px: 0, delay_ms: 99_999, ..Default::default() };
+        let mut prefs = SwitcherPrefs::default();
+        alt.apply_to(&mut prefs);
+        assert_eq!(prefs.thumbnail_width_px, 96);
+        assert_eq!(prefs.quick_switch_ms, 1000);
+        // Non-canonical stepper text falls back, never parses loose.
+        let alt = AltTabPrefs::from_overrides(|k| {
+            if k.ends_with("thumbnail_width_px") { Some("+300 px") } else { None }
+        });
+        assert_eq!(alt.thumbnail_width_px, 220);
+        // a11y label at forged extremes does not overflow.
+        let tile = SwitcherTile { window_id: 1, title: "T".into(), app: "A".into(),
+            workspace: None, minimized: false, urgent: false, group_ids: vec![] };
+        assert!(tile.a11y_label(usize::MAX, usize::MAX).contains("of"));
+    }
+}

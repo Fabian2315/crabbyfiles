@@ -744,3 +744,32 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_export_no_injection_from_forged_fields() {
+        let mut s = PhoneModemSettings::default();
+        s.locations.push(DialingLocation {
+            name: "Evil".into(),
+            country_code: "44\nphone.modem.evil=/dev/x:56000:1".into(),
+            area_code: "20".into(), outside_line_prefix: None,
+            long_distance_prefix: "0".into(), tone_dialing: true,
+            call_waiting_disable_code: None });
+        // Case-twin duplicate of the default location.
+        let mut twin = s.locations[0].clone();
+        twin.name = twin.name.to_uppercase();
+        s.locations.push(twin);
+        s.modems.push(ModemDevice { name: "m".into(), port: "/dev/x".into(),
+            max_speed_bps: 56_000, driver_version: "1\rphone.modem.evil2=/dev/y:1:1".into() });
+        let text = s.to_text();
+        assert!(!text.contains("phone.modem.evil"), "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        let (back, skipped) = PhoneModemSettings::from_text(&text).unwrap();
+        assert_eq!(skipped, 0, "{text}");
+        assert_eq!(back.locations.len(), 1);
+        assert!(back.modems.is_empty());
+        assert!(back.validate().is_ok());
+    }
+}
