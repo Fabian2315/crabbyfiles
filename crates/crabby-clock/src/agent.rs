@@ -576,12 +576,52 @@ impl AgentApi {
     /// clamped nonsense (proof 21).
     /// Stopwatch counterpart: forged laps refuse instead
     /// of reading Ok(None), which is indistinguishable
-    /// from "no laps yet" (proof 21).
+    /// from "no laps yet" (proof 21). The banked/start
+    /// fields are gated too (proof 22): a stopped
+    /// stopwatch whose laps run ahead of its banked
+    /// elapsed, a bank past the persistable cap, or a
+    /// start past the persistable range is state every
+    /// save refuses, yet lap reads answered over it.
+    /// These verbs take no `now`, so a merely-future start
+    /// or a running elapsed past the cap cannot be gated
+    /// here without a signature change.
     fn stopwatch_readable(&self) -> Result<(), String> {
-        if self.stopwatch.laps_consistent() {
+        let sw = &self.stopwatch;
+        let banked_ok = (0..=crate::persist::MAX_STOPWATCH_MS).contains(&sw.accumulated_ms());
+        let start_ok = sw
+            .started_at_ms()
+            .is_none_or(|t| (0..=crate::persist::MAX_UNIX_MS).contains(&t));
+        let laps_within_bank = sw.is_running()
+            || sw
+                .laps
+                .last()
+                .is_none_or(|l| l.total_ms <= sw.accumulated_ms());
+        if sw.laps_consistent() && banked_ok && start_ok && laps_within_bank {
             Ok(())
         } else {
-            Err("stopwatch laps are inconsistent; refusing to read".into())
+            Err("stopwatch is in a state the store would refuse; refusing to read".into())
+        }
+    }
+
+    /// Now-free focus gate for `health`, which takes no
+    /// instant: config/counters, no Finished state, and
+    /// state/end agreement. The phase-credit floor needs
+    /// a `now` health does not have (proof 22).
+    fn focus_readable_now_free(&self) -> Result<(), String> {
+        let f = &self.focus;
+        let state_ok = match (f.state, f.ends_at_ms()) {
+            (TimerState::Running, Some(end)) => (0..=crate::persist::MAX_UNIX_MS).contains(&end),
+            (TimerState::Running, None) => false,
+            (TimerState::Finished, _) => false,
+            (_, None) => true,
+            (_, Some(_)) => false,
+        };
+        let paused_ok = f.state != TimerState::Paused
+            || (0..=f.phase_duration_ms()).contains(&f.remaining_ms(0));
+        if f.config_and_counters_valid() && state_ok && paused_ok {
+            Ok(())
+        } else {
+            Err("focus session is in a state the store would refuse".into())
         }
     }
 
@@ -598,6 +638,11 @@ impl AgentApi {
         self.read_gate()?;
         self.alarms_readable(None)?;
         self.timers_readable(None)?;
+        // Health gated alarms/timers only: a forged focus
+        // or stopwatch still read as a healthy posture
+        // summary over unsavable state (proof 22).
+        self.focus_readable_now_free()?;
+        self.stopwatch_readable()?;
         Ok(HealthInfo {
             alarms: self.alarms.len(),
             enabled_alarms: self.alarms.iter().filter(|a| a.enabled).count(),

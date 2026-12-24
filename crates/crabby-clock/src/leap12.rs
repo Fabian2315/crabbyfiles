@@ -1334,6 +1334,15 @@ impl RecurrenceSet {
             && self.exdates.len() <= MAX_RRULE2_OCCURRENCES
             && self.rules.iter().all(|(r, _)| r.is_valid())
             && self.exrules.iter().all(|(r, _)| r.is_valid())
+            // Rdates/exdates are emitted verbatim: an
+            // unrepresentable instant (i64::MAX) expanded
+            // as a real occurrence (proof 22). Bounds are
+            // the civil range, years 0000..=9999.
+            && self
+                .rdates
+                .iter()
+                .chain(self.exdates.iter())
+                .all(|t| (-62_167_219_200..=253_402_300_799).contains(t))
     }
 }
 
@@ -2612,7 +2621,17 @@ pub struct MergedTransition {
 /// UTC+15:00 in summer). Mirrors the participant/planner
 /// validation elsewhere in the crate.
 fn planning_city_valid(city: &WorldCity) -> bool {
+    // A catalogue name with a forged standard offset
+    // (London at UTC+13) planned as fact here while the
+    // dst/planner paths refused it (proof 22); names and
+    // countries must be clean display text too.
     !city.name.is_empty()
+        && city.name.trim() == city.name
+        && !city.name.chars().any(|c| c.is_control())
+        && !city.country.is_empty()
+        && city.country.trim() == city.country
+        && !city.country.chars().any(|c| c.is_control())
+        && !crate::dst::catalogue_offset_mismatch(city)
         && city.name.len() <= 128
         && city.country.len() <= 128
         && city.aliases.len() <= 512

@@ -61,6 +61,54 @@ fn finite_in(v: f64, lo: f64, hi: f64) -> bool {
     v.is_finite() && v >= lo && v <= hi
 }
 
+/// Bidi/zero-width format characters that must not ride
+/// in a display name (same set the store sanitiser
+/// strips; proof 22 name sweep).
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{115f}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2065}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// A display name as a caller would write it: non-empty,
+/// unpadded, bounded, no control/format characters.
+/// Empty/padded/forged names read as fact through the
+/// fairness and protocol verbs (proof 22).
+fn clean_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= MAX_ANNOUNCE_CHARS
+        && !name.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
 /// Proleptic Gregorian leap year (astronomical numbering).
 pub fn gregorian_is_leap(year: i64) -> bool {
     year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
@@ -150,6 +198,31 @@ pub fn cutover_for(jurisdiction: &str) -> Option<&'static CalendarCutover> {
 }
 
 impl CalendarCutover {
+    /// Whether this is a cutover a calendar reform could
+    /// have made: a clean jurisdiction name, a last Julian
+    /// date valid in the Julian calendar, a first
+    /// Gregorian date valid in the Gregorian calendar, and
+    /// a skipped gap of 1..=31 nominal days (real cutovers
+    /// skip 10-13; a reversed, same-day, invalid-dated or
+    /// year-long gap is forged, proof 22).
+    fn is_valid(&self) -> bool {
+        let julian_ok = month_length(
+            julian_is_leap(self.last_julian.year),
+            self.last_julian.month,
+        )
+        .is_some_and(|len| self.last_julian.day >= 1 && self.last_julian.day <= len);
+        let gregorian_ok = CivilDate::new(
+            self.first_gregorian.year,
+            self.first_gregorian.month,
+            self.first_gregorian.day,
+        )
+        .is_some();
+        clean_name(self.jurisdiction)
+            && julian_ok
+            && gregorian_ok
+            && (1..=31).contains(&self.skipped_days())
+    }
+
     /// Civil dates skipped at the cutover (10 in 1582, 11 in
     /// Britain in 1752, 13 in Russia/Greece).
     pub fn skipped_days(&self) -> i64 {
@@ -178,6 +251,9 @@ pub enum CutoverSide {
 /// (e.g. Julian 1700-02-29 is real in Britain but the same
 /// nominal date is skipped in Denmark).
 pub fn cutover_side(cutover: &CalendarCutover, date: CivilDate) -> Option<CutoverSide> {
+    if !cutover.is_valid() {
+        return None;
+    }
     let julian_valid = month_length(julian_is_leap(date.year), date.month)
         .is_some_and(|len| date.day >= 1 && date.day <= len);
     let gregorian_valid = CivilDate::new(date.year, date.month, date.day).is_some();
@@ -293,6 +369,13 @@ pub fn historical_to_gregorian(cutover: &CalendarCutover, date: CivilDate) -> Op
 /// (1-January-start) date.
 pub fn english_dual_year_label(date: CivilDate) -> Option<String> {
     if !(1..=1752).contains(&date.year) {
+        return None;
+    }
+    // The nominal date must exist in the Julian calendar
+    // England used then (1700-02-29 is real; 1700-02-30
+    // and day 99 dual-dated as fact, proof 22).
+    let month_len = month_length(julian_is_leap(date.year), date.month)?;
+    if date.day == 0 || date.day > month_len {
         return None;
     }
     let in_window = date.month < 3 || (date.month == 3 && date.day <= 24);
@@ -625,6 +708,13 @@ impl RomanDate {
     /// "pridie Idus Martias", "ante diem IV Nonas
     /// Ianuarias".
     pub fn label(&self) -> Option<String> {
+        // The Roman date must exist in some year: ante
+        // diem XIX before February Nones labelled a date
+        // no year has (proof 22). Common and leap years
+        // both count (Kalends-of-March counts differ).
+        if date_from_roman(2023, *self).is_none() && date_from_roman(2024, *self).is_none() {
+            return None;
+        }
         let idx = self.marker_month.checked_sub(1)? as usize;
         let ablative = ROMAN_MONTH_ABLATIVE.get(idx)?;
         let accusative = ROMAN_MONTH_ACCUSATIVE.get(idx)?;
@@ -757,7 +847,7 @@ impl FairnessParticipant {
             && self.work_start_min < self.work_end_min
             && self.work_end_min <= 1440
             && (1..=10).contains(&self.weight)
-            && self.name.chars().count() <= MAX_ANNOUNCE_CHARS
+            && clean_name(&self.name)
     }
 }
 
@@ -844,6 +934,15 @@ pub struct SlotScore {
     pub breakdowns: Vec<PainBreakdown>,
 }
 
+/// Participants are keyed by name in every report; two
+/// under one name alias each other (proof 22).
+fn participants_distinct(participants: &[FairnessParticipant]) -> bool {
+    participants
+        .iter()
+        .enumerate()
+        .all(|(i, p)| !participants[..i].iter().any(|q| q.name == p.name))
+}
+
 /// Score every candidate; `None` on invalid or oversized
 /// inputs.
 pub fn score_slots(
@@ -852,6 +951,7 @@ pub fn score_slots(
 ) -> Option<Vec<SlotScore>> {
     if participants.is_empty()
         || participants.len() > MAX_FAIRNESS_PARTICIPANTS
+        || !participants_distinct(participants)
         || candidates.is_empty()
         || candidates.len() > MAX_FAIRNESS_CANDIDATES
     {
@@ -1026,6 +1126,7 @@ pub fn plan_rotation(
 pub fn core_overlap_minutes(participants: &[FairnessParticipant], utc_weekday: u32) -> Option<u32> {
     if participants.is_empty()
         || participants.len() > MAX_FAIRNESS_PARTICIPANTS
+        || !participants_distinct(participants)
         || utc_weekday > 6
         || participants.iter().any(|p| !p.valid())
     {
@@ -1059,6 +1160,7 @@ pub fn handoff_windows(
 ) -> Option<Vec<Option<(u32, u32)>>> {
     if participants.is_empty()
         || participants.len() > MAX_FAIRNESS_PARTICIPANTS
+        || !participants_distinct(participants)
         || utc_weekday > 6
         || participants.iter().any(|p| !p.valid())
     {
@@ -1115,7 +1217,16 @@ pub struct ConflictEvent {
 
 impl ConflictEvent {
     fn valid(&self) -> bool {
-        self.end > self.start
+        // Ids follow the shared clock id space (zero and
+        // u64::MAX are never real), and costs are bounded
+        // so a plan total cannot saturate into a
+        // plausible-looking number (proof 22).
+        self.id != 0
+            && self.id != u64::MAX
+            && self.move_cost_per_min <= 1_000_000_000
+            && self.shorten_cost_per_min <= 1_000_000_000
+            && self.drop_cost <= 1_000_000_000_000
+            && self.end > self.start
             && self.earliest_start <= self.start
             && self.latest_end >= self.end
             && self.min_duration_secs > 0
@@ -1737,7 +1848,9 @@ pub fn focus_protocol(name: &str) -> Option<&'static FocusProtocol> {
 
 impl FocusProtocol {
     fn valid(&self) -> bool {
-        (5..=240).contains(&self.focus_min)
+        clean_name(self.name)
+            && (self.note.is_empty() || clean_name(self.note))
+            && (5..=240).contains(&self.focus_min)
             && (1..=120).contains(&self.short_break_min)
             && self.long_break_min >= self.short_break_min
             && self.long_break_min <= 240
@@ -1946,12 +2059,20 @@ pub fn adaptive_focus_minutes(protocol: &FocusProtocol, history: &[FocusOutcome]
     let mut completed = 0f64;
     let mut interruptions = 0f64;
     for h in history {
-        if h.planned_min == 0 || h.planned_min > 480 || h.completed_min > 960 {
+        // Completed past planned and interruptions past
+        // the stated bound are forged outcomes, refused
+        // rather than silently clamped into the ratio
+        // (proof 22).
+        if h.planned_min == 0
+            || h.planned_min > 480
+            || h.completed_min > h.planned_min
+            || h.interruptions > 100
+        {
             return None;
         }
         planned += h.planned_min as f64;
-        completed += h.completed_min.min(h.planned_min) as f64;
-        interruptions += h.interruptions.min(100) as f64;
+        completed += h.completed_min as f64;
+        interruptions += h.interruptions as f64;
     }
     let ratio = completed / planned;
     let per_block_interruptions = interruptions / history.len() as f64;
@@ -2549,9 +2670,7 @@ pub fn coalesce_announcements(
 ) -> Option<Vec<PendingAnnouncement>> {
     if pending.len() > MAX_ANNOUNCEMENT_BATCH
         || !(0..=3600).contains(&window_secs)
-        || pending
-            .iter()
-            .any(|p| p.text.chars().count() > MAX_ANNOUNCE_CHARS)
+        || pending.iter().any(|p| !clean_name(&p.text))
     {
         return None;
     }
@@ -2627,11 +2746,25 @@ pub fn temporal_hours(sunrise_min: f64, sunset_min: f64) -> Option<TemporalHours
 
 impl TemporalHours {
     fn is_valid(&self) -> bool {
-        finite_in(self.sunrise_min, 0.0, 1440.0)
-            && finite_in(self.sunset_min, 0.0, 2880.0)
-            && finite_in(self.day_hour_min, f64::MIN_POSITIVE, 1440.0)
-            && finite_in(self.night_hour_min, f64::MIN_POSITIVE, 1440.0)
-            && (self.day_hour_min * 12.0 + self.night_hour_min * 12.0 - 1440.0).abs() <= 1e-6
+        if !finite_in(self.sunrise_min, 0.0, 1440.0)
+            || !finite_in(self.sunset_min, 0.0, 2880.0)
+            || !finite_in(self.day_hour_min, f64::MIN_POSITIVE, 1440.0)
+            || !finite_in(self.night_hour_min, f64::MIN_POSITIVE, 1440.0)
+        {
+            return false;
+        }
+        // Hour lengths must be the ones sunrise/sunset
+        // imply, as temporal_hours derives them: a
+        // 60-minute day with 60-minute day hours read
+        // mid-afternoon as daytime (proof 22).
+        let day_len = if self.sunset_min > self.sunrise_min {
+            self.sunset_min - self.sunrise_min
+        } else {
+            self.sunset_min + 1440.0 - self.sunrise_min
+        };
+        (30.0..=1410.0).contains(&day_len)
+            && (self.day_hour_min * 12.0 - day_len).abs() <= 1e-6
+            && (self.night_hour_min * 12.0 - (1440.0 - day_len)).abs() <= 1e-6
     }
 
     /// Which temporal hour a minute of day falls in:

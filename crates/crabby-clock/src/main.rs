@@ -654,10 +654,20 @@ impl App {
             match self.alarms.iter_mut().find(|a| a.id == rid) {
                 Some(a) => {
                     a.snooze(now_unix, minutes);
-                    self.status = format!(
-                        "Snoozed {} for {minutes} minutes.",
-                        sanitize_display(&a.label, "Alarm")
-                    );
+                    // The model refuses a disabled/invalid
+                    // alarm; claiming the snooze anyway was
+                    // a false-ready status (proof 22).
+                    self.status = if a.snooze_until_unix.is_some() {
+                        format!(
+                            "Snoozed {} for {minutes} minutes.",
+                            sanitize_display(&a.label, "Alarm")
+                        )
+                    } else {
+                        format!(
+                            "{} could not be snoozed (disabled or invalid).",
+                            sanitize_display(&a.label, "Alarm")
+                        )
+                    };
                 }
                 None => self.status = "That alarm no longer exists.".into(),
             }
@@ -1123,6 +1133,13 @@ impl App {
                         format_duration_ms(lap.lap_ms, true)
                     );
                     self.persist();
+                } else {
+                    // The model refused (inconsistent laps,
+                    // elapsed past the cap, or no time since
+                    // the last lap): say so instead of
+                    // silently doing nothing (proof 22).
+                    self.status =
+                        "Lap not recorded: stopwatch state is inconsistent; reset it first.".into();
                 }
             }
             "sw-reset" => {
@@ -1160,10 +1177,20 @@ impl App {
                                 t.cycles_total
                             );
                         }
-                        Some(t) => {
+                        Some(t) if t.state == TimerState::Finished => {
                             t.reset();
                             self.status = format!(
                                 "Dismissed finished timer {}.",
+                                sanitize_display(&t.label, "Timer")
+                            );
+                        }
+                        Some(t) => {
+                            // A stale banner over a timer that
+                            // is not finished must not reset
+                            // it or claim a finished dismissal
+                            // (proof 22).
+                            self.status = format!(
+                                "{} is not finished; banner cleared.",
                                 sanitize_display(&t.label, "Timer")
                             );
                         }
@@ -1181,7 +1208,14 @@ impl App {
                 } else {
                     self.focus_finished = None;
                     self.focus.start(now_ms);
-                    self.status = format!("{} started.", self.focus.phase.label());
+                    // start() no-ops over a forged config;
+                    // only claim a start that happened
+                    // (proof 22).
+                    self.status = if self.focus.state == TimerState::Running {
+                        format!("{} started.", self.focus.phase.label())
+                    } else {
+                        "Focus could not start: session state is invalid.".into()
+                    };
                 }
                 self.persist();
             }
@@ -1392,19 +1426,35 @@ impl App {
         };
         match action {
             "toggle" => {
+                let was = t.state;
                 match t.state {
                     TimerState::Running => t.pause(now_ms),
                     _ => t.start(now_ms),
                 }
-                self.status = format!(
-                    "{} {}.",
-                    sanitize_display(&t.label, "Timer"),
-                    match t.state {
-                        TimerState::Running => "running",
-                        TimerState::Paused => "paused",
-                        _ => "started",
-                    }
-                );
+                let now_state = t.state;
+                // Restarting/pausing clears a stale finished
+                // banner for this timer (proof 22).
+                if self.finished_timer == Some(tid) && now_state != TimerState::Finished {
+                    self.finished_timer = None;
+                }
+                self.status = if now_state == was && was != TimerState::Running {
+                    // start() no-oped over a forged duration:
+                    // do not claim it started (proof 22).
+                    format!(
+                        "{} could not start: timer state is invalid.",
+                        sanitize_display(&t.label, "Timer")
+                    )
+                } else {
+                    format!(
+                        "{} {}.",
+                        sanitize_display(&t.label, "Timer"),
+                        match now_state {
+                            TimerState::Running => "running",
+                            TimerState::Paused => "paused",
+                            _ => "started",
+                        }
+                    )
+                };
             }
             "extend" => {
                 if t.state == TimerState::Finished {
@@ -1474,6 +1524,16 @@ impl App {
                             sanitize_display(&a.label, "Alarm"),
                             if a.enabled { "enabled" } else { "disabled" }
                         );
+                        // Disabling the ringing alarm strands
+                        // the queue unless the next queued
+                        // alarm is promoted, as delete,
+                        // snooze and dismiss already do
+                        // (proof 22).
+                        if self.ringing.is_none() {
+                            if let Some(next) = self.promote_ringing() {
+                                self.status = format!("{} Next ringing: {next}.", self.status);
+                            }
+                        }
                     }
                     None => {
                         self.status = "That alarm no longer exists.".into();
@@ -5377,5 +5437,130 @@ mod gui_wiring_tests {
         let app = demo();
         assert_eq!(app.focus.today_totals(app.local_day()), (2, 50 * 60_000));
         assert!(app.timers.iter().any(|t| t.cycles_total == 4));
+    }
+    // ---- proof22 main.rs forged store-state wiring seeds:
+    // ---- each reproduced failing before its fix.
+
+    #[test]
+    fn proof22_disabling_ringing_alarm_promotes_queue() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        let ids: Vec<u64> = app.alarms.iter().map(|a| a.id).collect();
+        app.ringing = Some(ids[0]);
+        app.ringing_queue = vec![ids[1]];
+        app.activate(&format!("alarm-toggle:{}", ids[0]));
+        assert_eq!(
+            app.ringing,
+            Some(ids[1]),
+            "queued alarm must ring when the ringing one is disabled"
+        );
+        assert!(app.ringing_queue.is_empty());
+    }
+
+    #[test]
+    fn proof22_sw_lap_refusal_is_honest() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        // Forged laps: the model refuses to append, and the
+        // GUI must say so instead of staying silent.
+        app.stopwatch = Stopwatch::restore(
+            60_000,
+            Some(app.time.now_ms()),
+            vec![crabby_clock::model::Lap {
+                index: 7,
+                lap_ms: 60_000,
+                total_ms: 60_000,
+            }],
+        );
+        app.status = "before".into();
+        app.activate("sw-lap");
+        assert_ne!(app.status, "before", "lap refusal must be reported");
+        assert!(app.status.contains("not recorded"), "{}", app.status);
+    }
+
+    #[test]
+    fn proof22_finished_banner_clears_on_restart_and_dismiss_guards() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        let tea = app.timers.iter().find(|t| t.label == "Tea").unwrap().id;
+        let now = app.time.now_ms();
+        {
+            let t = app.timers.iter_mut().find(|t| t.id == tea).unwrap();
+            t.start(now - 999_999);
+        }
+        app.tick();
+        assert_eq!(app.finished_timer, Some(tea));
+        // Restarting the finished timer clears the banner.
+        app.activate(&format!("timer-toggle:{tea}"));
+        assert_eq!(app.finished_timer, None, "stale finished banner");
+        // Dismiss over a non-finished timer must not reset
+        // it or claim a finished dismissal.
+        let pasta = app.timers.iter().find(|t| t.label == "Pasta").unwrap().id;
+        app.finished_timer = Some(pasta);
+        app.activate("timer-dismiss");
+        let t = app.timers.iter().find(|t| t.id == pasta).unwrap();
+        assert_eq!(t.state, TimerState::Idle);
+        assert!(
+            !app.status.contains("Dismissed finished timer"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn proof22_toggle_and_snooze_claims_are_honest() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        // Forged focus config: start() no-ops, so the GUI
+        // must not claim it started.
+        app.focus.focus_minutes = 999;
+        app.focus.state = TimerState::Idle;
+        app.activate("focus-toggle");
+        assert!(!app.status.contains("started"), "{}", app.status);
+        // Forged idle timer duration: start() no-ops.
+        let tea = app.timers.iter().find(|t| t.label == "Tea").unwrap().id;
+        {
+            let t = app.timers.iter_mut().find(|t| t.id == tea).unwrap();
+            t.duration_ms = 0;
+            t.state = TimerState::Idle;
+        }
+        app.activate(&format!("timer-toggle:{tea}"));
+        assert!(
+            !app.status.contains("started") && !app.status.contains("running"),
+            "{}",
+            app.status
+        );
+        // Snoozing a disabled ringing alarm is refused by
+        // the model; the GUI must not claim it snoozed.
+        let wake = app.alarms[0].id;
+        app.alarms[0].enabled = false;
+        app.ringing = Some(wake);
+        app.activate("alarm-snooze:5");
+        assert!(!app.status.contains("Snoozed"), "{}", app.status);
+        assert!(app.alarms[0].snooze_until_unix.is_none());
     }
 }

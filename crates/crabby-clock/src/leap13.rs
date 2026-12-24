@@ -624,22 +624,26 @@ pub enum ClockNoise {
 }
 
 pub fn classify_allan_slope(points: &[AllanPoint]) -> ClockNoise {
-    if points.len() < 2 {
+    if points.len() < 2 || points.len() > 1024 {
         return ClockNoise::Indeterminate;
+    }
+    // Every point must be a real curve point, not just
+    // the endpoints: a forged middle (NaN, non-monotonic
+    // tau, non-positive deviation) classified from the
+    // endpoints alone (proof 22).
+    let mut prev_tau = 0.0f64;
+    for point in points {
+        if !finite(point.tau_secs)
+            || !finite(point.deviation)
+            || point.tau_secs <= prev_tau
+            || point.deviation <= 0.0
+        {
+            return ClockNoise::Indeterminate;
+        }
+        prev_tau = point.tau_secs;
     }
     let first = points[0];
     let last = points[points.len() - 1];
-    if !(finite(first.tau_secs)
-        && finite(last.tau_secs)
-        && finite(first.deviation)
-        && finite(last.deviation)
-        && first.tau_secs > 0.0
-        && last.tau_secs > first.tau_secs
-        && first.deviation > 0.0
-        && last.deviation > 0.0)
-    {
-        return ClockNoise::Indeterminate;
-    }
     // ln(a) - ln(b) cancels catastrophically when a and b
     // are near-equal but huge/tiny: ln(1e308) and
     // ln(1.0000000000000002e308) round to the same f64, so
@@ -1027,6 +1031,15 @@ pub fn simulate_alarms(
         || policy.coalesce_window_secs > 86_400
         || policy.miss_grace_secs < 0
         || policy.miss_grace_secs > 7 * 86_400
+    {
+        return None;
+    }
+    // Duplicate ids make timeline entries
+    // indistinguishable (proof 22).
+    if alarms
+        .iter()
+        .enumerate()
+        .any(|(i, a)| alarms[..i].iter().any(|b| b.id == a.id))
     {
         return None;
     }
@@ -2434,15 +2447,38 @@ pub struct FrenchRepublicanDate {
 }
 
 impl FrenchRepublicanDate {
+    /// Whether the fields form a date the calendar has
+    /// (same bounds as the Gregorian conversion).
+    fn is_valid(self) -> bool {
+        if !(1..=10_000).contains(&self.year) {
+            return false;
+        }
+        match self.month {
+            1..=12 => (1..=30).contains(&self.day),
+            13 => {
+                let max = if french_republican_leap(self.year) {
+                    6
+                } else {
+                    5
+                };
+                (1..=max).contains(&self.day)
+            }
+            _ => false,
+        }
+    }
+
     pub fn month_name(self) -> Option<&'static str> {
+        if !self.is_valid() {
+            return None;
+        }
         FRENCH_REPUBLICAN_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
     }
     /// Day within its décade, 1..=10 (complementary days
-    /// return their own day number).
+    /// return their own day number). 0 for a forged date.
     pub fn decade_day(self) -> u32 {
-        if self.day == 0 {
+        if !self.is_valid() || self.day == 0 {
             // Forged through the public fields; 0 is
             // outside the 1..=10 range, so it reads as
             // invalid instead of underflowing.
@@ -2565,8 +2601,16 @@ pub struct DiscordianDate {
 
 impl DiscordianDate {
     pub fn season_name(self) -> Option<&'static str> {
+        // Contradictory forged fields (St. Tib's flag with
+        // a season/day, or an impossible day) refuse
+        // instead of naming a season (proof 22).
         if self.is_st_tibs_day {
+            if self.season != 0 || self.day != 0 {
+                return None;
+            }
             Some("St. Tib's Day")
+        } else if !(1..=73).contains(&self.day) {
+            None
         } else {
             DISCORDIAN_SEASONS
                 .get(self.season.checked_sub(1)? as usize)
@@ -2667,6 +2711,21 @@ pub struct SakaDate {
 
 impl SakaDate {
     pub fn month_name(self) -> Option<&'static str> {
+        // A forged day/year must not name a month as if
+        // the date existed (proof 22); same bounds as
+        // the Gregorian conversion.
+        if !(1..=12).contains(&self.month) || self.day == 0 {
+            return None;
+        }
+        let gy = self.year.checked_add(78)?;
+        if !(-9999..=9999).contains(&gy) {
+            return None;
+        }
+        let len = SAKA_LENGTHS[(self.month - 1) as usize]
+            + u32::from(self.month == 1 && is_leap_year(gy));
+        if self.day > len {
+            return None;
+        }
         SAKA_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
@@ -2764,6 +2823,17 @@ pub struct BengaliDate {
 
 impl BengaliDate {
     pub fn month_name(self) -> Option<&'static str> {
+        if !(1..=12).contains(&self.month) || self.day == 0 {
+            return None;
+        }
+        let gy = self.year.checked_add(594)?;
+        if !(-9999..=9999).contains(&gy) {
+            return None;
+        }
+        let lengths = bengali_lengths(is_leap_year(gy));
+        if self.day > lengths[(self.month - 1) as usize] {
+            return None;
+        }
         BENGALI_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
@@ -3046,10 +3116,21 @@ pub struct Holiday {
     pub shifted: bool,
 }
 
+/// Longest day a month can have in some year (Feb 29
+/// allowed, Feb 30 / Apr 31 structurally impossible).
+fn max_month_day(month: u32) -> u32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    }
+}
+
 fn valid_rule(rule: &HolidayRule) -> bool {
     match *rule {
         HolidayRule::Fixed { month, day, .. } => {
-            (1..=12).contains(&month) && (1..=31).contains(&day)
+            (1..=12).contains(&month) && day >= 1 && day <= max_month_day(month)
         }
         // Weekday must be validated here: an unchecked
         // `u32::MAX` weekday overflowed the delta
@@ -3063,7 +3144,7 @@ fn valid_rule(rule: &HolidayRule) -> bool {
             month,
             day,
             weekday,
-        } => (1..=12).contains(&month) && (1..=31).contains(&day) && weekday <= 6,
+        } => (1..=12).contains(&month) && day >= 1 && day <= max_month_day(month) && weekday <= 6,
         HolidayRule::NthWeekday { month, weekday, n } => {
             (1..=12).contains(&month) && weekday <= 6 && (1..=5).contains(&n)
         }
@@ -3098,8 +3179,18 @@ fn apply_observed(date: CivilDate, shift: ObservedShift) -> CivilDate {
 /// fall in the neighbouring year (1 January on a Saturday
 /// is observed 31 December); the holiday still belongs to
 /// the requested year's list.
+/// A holiday definition a calendar could carry: clean
+/// name plus a structurally possible rule (proof 22).
+fn valid_def(def: &HolidayDef) -> bool {
+    !def.name.is_empty()
+        && def.name.trim() == def.name
+        && def.name.chars().count() <= 256
+        && !def.name.chars().any(|c| c.is_control())
+        && valid_rule(&def.rule)
+}
+
 pub fn resolve_holiday(def: HolidayDef, year: i64) -> Option<Holiday> {
-    if !valid_rule(&def.rule) || !(-9999..=9999).contains(&year) {
+    if !valid_def(&def) || !(-9999..=9999).contains(&year) {
         return None;
     }
     let (actual, observed) = match def.rule {
