@@ -199,13 +199,26 @@ fn resolve_lexical(p: &Path) -> PathBuf {
 /// `.env ` and `.ssh ` are the credential names there,
 /// and invisible-format characters do not launder them.
 fn sensitive_name(name: &str) -> bool {
+    // Backup/temp suffixes do not launder a credential
+    // name: `.npmrc.bak` carries the same secrets.
+    let lower_name = name.to_ascii_lowercase();
+    for suffix in [
+        ".bak", ".old", ".orig", ".save", ".swp", ".tmp", ".temp", ".backup", "~",
+    ] {
+        if lower_name.ends_with(suffix) && name.len() > suffix.len() {
+            if sensitive_name(&name[..name.len() - suffix.len()]) {
+                return true;
+            }
+        }
+    }
     // Unicode spaces (NBSP and friends) around a component
     // and fullwidth dots are the trailing-dot/space
     // disguise in another alphabet; normalize first.
     let unicode_space = |c: char| {
         matches!(
             c,
-            '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
         )
     };
     let mut normalized = String::with_capacity(name.len());
@@ -216,7 +229,7 @@ fn sensitive_name(name: &str) -> bool {
         }
         at_component_start = c == '/';
         normalized.push(match c {
-            '\u{ff0e}' => '.',
+            '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => '.',
             '\u{ff1a}' => ':',
             '\u{ff3f}' => '_',
             '\u{ff0d}' => '-',
@@ -268,11 +281,28 @@ fn sensitive_name(name: &str) -> bool {
         ".msmtprc",
         "accesstokens.json",
         "gcloud",
+        ".authinfo",
+        "local state",
+        "secret.yaml",
+        "secret.yml",
+        "access_token.json",
+        "api_key.txt",
+        "cert9.db",
+        "cookies.sqlite",
+        "msal_token_cache.json",
+        "clouds.yaml",
+        "gradle.properties",
+        ".yarnrc",
+        "my.cnf",
+        ".htdigest",
+        "wg0.conf",
     ];
     let folded_lower = folded.to_ascii_lowercase();
     if EXTRA_SENSITIVE.contains(&folded_lower.as_str())
         || folded_lower.ends_with(".har")
         || folded_lower.ends_with(".kdb")
+        || folded_lower.ends_with(".keyring")
+        || (folded_lower.starts_with("ssh_host_") && folded_lower.ends_with("_key"))
     {
         return true;
     }
@@ -309,8 +339,22 @@ fn sensitive_component(rel: &Path) -> Option<String> {
     let normalized = text
         .replace(['\u{ff0f}', '\u{ff3c}'], "/")
         .replace('\\', "/");
-    normalized
-        .split('/')
+    let components: Vec<&str> = normalized.split('/').collect();
+    // Credential files whose bare name is generic are
+    // judged by their parent directory (gh hosts.yml,
+    // docker config.json, wireguard *.conf).
+    for pair in components.windows(2) {
+        let parent = pair[0].to_ascii_lowercase();
+        let leaf = pair[1].to_ascii_lowercase();
+        if (parent == "gh" && leaf == "hosts.yml")
+            || (parent == "docker" && leaf == "config.json")
+            || (parent == "wireguard" && leaf.ends_with(".conf"))
+        {
+            return Some(pair[1].to_string());
+        }
+    }
+    components
+        .into_iter()
         .find(|name| sensitive_name(name))
         .map(|name| name.to_string())
 }
@@ -833,13 +877,14 @@ impl AgentApi {
                 && self.doc.entry_method_readable(e)
                 && e.size <= MAX_AGENT_ENTRY_BYTES
                 && e.encryption == crate::Encryption::No
-                && !(e.split && self.doc.volume_count <= 1)
+                && !e.split
                 && sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_none()
         };
         let any_readable = self.doc.entries.iter().any(entry_readable);
         let any_previewable = self.doc.entries.iter().any(|e| {
             entry_readable(e)
                 || (e.is_dir
+                    && !e.split
                     && !e.is_refused_kind()
                     && !e.dir_carries_payload()
                     && sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_none())
