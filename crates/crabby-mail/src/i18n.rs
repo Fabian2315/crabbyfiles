@@ -1236,7 +1236,7 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     (
         "duplicates_hint",
         "Review each group and choose the copy to keep. Nothing moves until you confirm; duplicates go to Trash, never permanent deletion.",
-        "Revisa cada grupo y elige la copia a conservar. Nada se mueve sin confirmar.",
+        "Revisa cada grupo y elige la copia a conservar. Nada se mueve sin confirmar; los duplicados van a la papelera, nunca se eliminan de forma permanente.",
         "Examinez chaque groupe et choisissez la copie à garder. Rien ne bouge sans confirmation.",
         "Jede Gruppe prüfen und die zu behaltende Kopie wählen. Nichts bewegt sich ohne Bestätigung.",
     ),
@@ -1250,7 +1250,7 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     (
         "duplicates_apply",
         "Move to Trash",
-        "Mover a Papelera",
+        "Mover a la papelera",
         "Mettre à la corbeille",
         "In Papierkorb",
     ),
