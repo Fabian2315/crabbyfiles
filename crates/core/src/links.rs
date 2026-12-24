@@ -1203,7 +1203,10 @@ fn percent_encode_url_path(text: &str) -> String {
 /// `path_input`), but the authority must match exactly: a
 /// `localhost` prefix (`localhost.evil.example`,
 /// `localhost@evil.example`, `localhost:8080`) is a remote
-/// host, not a local path. Raw whitespace, query, and fragment
+/// host, not a local path, and neither is a decoded path opening
+/// with two separators (`file:////host/share`,
+/// `file:///%5C%5Chost%5Cshare`): that is a UNC form, however it
+/// was spelled. Raw whitespace, query, and fragment
 /// characters are refused; encoded `%3F`/`%23` stay filename
 /// data.
 pub fn path_from_file_url(url: &str) -> LinkResult<PathBuf> {
@@ -1254,6 +1257,19 @@ pub fn path_from_file_url(url: &str) -> LinkResult<PathBuf> {
     if text.chars().any(|c| c.is_control()) {
         return Err(LinkError::Refused(format!(
             "file URL decodes to control characters: {url}"
+        )));
+    }
+    // A decoded path opening with two separators (`//host/share`,
+    // `/\host\share`, or the percent-encoded spellings) is a UNC
+    // remote-host form on Windows and implementation-defined on
+    // POSIX. It must not slip past the non-local-host refusal
+    // above just because the URL authority was empty/localhost:
+    // refuse rather than guess which reader's meaning wins. A
+    // backslash deeper in the path stays filename data.
+    let tb = text.as_bytes();
+    if tb.len() >= 2 && tb[0] == b'/' && matches!(tb[1], b'/' | b'\\') {
+        return Err(LinkError::Refused(format!(
+            "file URL path is a UNC/remote form, not a local path: {url}"
         )));
     }
     // /C:foo and /C|foo are drive-relative on Windows but a
@@ -2559,6 +2575,32 @@ mod tests {
         assert_eq!(
             path_from_file_url("file:///tmp/a%3Fb%23c").unwrap(),
             PathBuf::from("/tmp/a?b#c")
+        );
+    }
+
+    #[test]
+    fn seeded_file_url_double_separator_is_not_a_local_path() {
+        // A decoded path starting with two separators is a UNC
+        // (remote-host) form on Windows and implementation-defined
+        // on POSIX, so it must not slip past the non-local-host
+        // refusal just because the URL authority was empty or
+        // `localhost`. Raw, percent-encoded, and mixed `/` + `\`
+        // spellings all name the same remote share.
+        for url in [
+            "file:////evil.example/share/x",
+            "file://localhost//evil.example/share/x",
+            "file:///%5C%5Cevil.example%5Cshare%5Cx",
+            "file:///%5cevil.example%5cshare",
+            "file:///\\evil.example\\share\\x",
+        ] {
+            assert!(path_from_file_url(url).is_err(), "accepted: {url}");
+        }
+        // A single leading separator stays a plain local path, and
+        // an encoded backslash inside a component stays filename
+        // data on POSIX.
+        assert_eq!(
+            path_from_file_url("file:///tmp/a%5Cb").unwrap(),
+            PathBuf::from("/tmp/a\\b")
         );
     }
 
