@@ -43,7 +43,12 @@ pub(crate) enum Leap30Dialog {
 
 pub(crate) fn list_btn_rect(app: &App, l: &Layout) -> Rect {
     let delivery = delivery_btn_rect(app, l);
-    Rect::new(delivery.right() + 8.0, delivery.y(), delivery.width(), 30.0)
+    Rect::new(
+        delivery.right() + 8.0,
+        delivery.y(),
+        delivery.width(),
+        delivery.height(),
+    )
 }
 
 pub(crate) fn crypto_btn_rect(app: &App, l: &Layout) -> Rect {
@@ -52,7 +57,7 @@ pub(crate) fn crypto_btn_rect(app: &App, l: &Layout) -> Rect {
         duplicates.right() + 8.0,
         duplicates.y(),
         duplicates.width(),
-        30.0,
+        duplicates.height(),
     )
 }
 
@@ -75,11 +80,18 @@ pub(crate) fn draw_leap30_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(app.t(key), 10.0, btn.width() - 6.0),
             btn.center().x,
-            btn.y() + 13.0,
+            btn.center().y - 2.0,
             10.0,
             NAVY_TEXT,
         );
-        text.draw_center(p, note, btn.center().x, btn.y() + 25.0, 10.5, NAVY_MUTED);
+        text.draw_center(
+            p,
+            note,
+            btn.center().x,
+            btn.center().y + 10.0,
+            10.5,
+            NAVY_MUTED,
+        );
     }
 }
 
