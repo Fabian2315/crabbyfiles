@@ -1943,8 +1943,11 @@ mod proof82_tests {
                 "{bad}"
             );
         }
-        assert_eq!(parse_readback(&Change::Slider(Slider::Volume,45),"pactl",
-            "Volume: front-left: 29491 /  45% / -20.81 dB,   front-right: 29491 /  45% / -20.81 dB\n        balance 0.00\n"),Some(true));
+        // Coherent shape verifies once mute evidence is in
+        // hand (proof24: volume-only pactl output alone is
+        // unverifiable, so public parse_readback is None).
+        assert_eq!(parse_readback_inner(&Change::Slider(Slider::Volume,45),"pactl",
+            "Volume: front-left: 29491 /  45% / -20.81 dB,   front-right: 29491 /  45% / -20.81 dB\n        balance 0.00\n",true),Some(true));
         // rfkill: entries are header + soft/hard in order; stray
         // or reordered lines and non-canonical yes/no never verify.
         let wifi_off = Change::Toggle(Toggle::Wifi, false);
@@ -2119,11 +2122,13 @@ mod proof124_tests {
         ] {
             assert_eq!(parse_readback(&vol, "pactl", bad), None, "{bad:?}");
         }
+        // Coherent shape + mute evidence (proof24) verifies.
         assert_eq!(
-            parse_readback(
+            parse_readback_inner(
                 &vol,
                 "pactl",
-                "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -1.00\n"
+                "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -1.00\n",
+                true
             ),
             Some(true)
         );
@@ -2194,11 +2199,13 @@ mod proof156_tests {
             ),
             None
         );
+        // Coherent shape + mute evidence (proof24) verifies.
         assert_eq!(
-            parse_readback(
+            parse_readback_inner(
                 &vol,
                 "pactl",
-                "Volume: front-left: 65536 / 100% / 0.00 dB\n"
+                "Volume: front-left: 65536 / 100% / 0.00 dB\n",
+                true
             ),
             Some(true)
         );
