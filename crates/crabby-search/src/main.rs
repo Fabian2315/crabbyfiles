@@ -6,7 +6,22 @@
 //!   crabby-search [--theme light|dark|glass] [--demo]
 //!                 [--query TEXT] [--select N] [--store PATH]
 //!                 [--scan-root PATH] [--clipboard-store PATH]
+//!                 [--saved-searches PATH]
+//!                 [--no-clipboard-store] [--no-saved-searches]
 //!                 [--index-maintain] [--index-state PATH]
+//!   Saved searches: --saved-list / --saved-add NAME QUERY /
+//!   --saved-remove NAME / --saved-run NAME run headlessly
+//!   against the resolved saved-searches store (canonical
+//!   default, --saved-searches PATH, or
+//!   CRABBY_SEARCH_SAVED_SEARCHES) and exit. Clipboard
+//!   likewise defaults to its canonical store
+//!   (CRABBY_CLIPBOARD_STORE honoured); --no-clipboard-store
+//!   / --no-saved-searches opt out. Demo/render never touch
+//!   the real stores. In the overlay,
+//!   Enter on a saved search applies its query (recording
+//!   the run), Ctrl+S saves the current query under a name
+//!   typed in the search field, Delete removes the selected
+//!   saved search after a confirm press.
 //!   --index-maintain runs one index-maintenance pass over
 //!   the scan roots (executor + planner), prints the plan,
 //!   per-root results and the armed next run, then exits.
@@ -17,7 +32,11 @@
 //!
 //! Keyboard-first: type to search, Up/Down select, Enter
 //! executes, Tab cycles category, Ctrl+1..9 quick-executes,
-//! Ctrl+Z undoes, Esc clears then closes. Honest labels:
+//! Ctrl+S saves the current query as a saved search,
+//! Ctrl+Z undoes, Esc clears then closes. Query-understanding
+//! chips (`overlay_chips`) show scope/terms/operators with
+//! facet counts, diagnostics with clickable fixes, and
+//! zero-result recovery rewrites (click or Alt+1..8). Honest labels:
 //! catalog/demo providers say so on every result; Enter acts:
 //! calculator/clipboard copy, theme, clear-recents in-overlay,
 //! and launch/open/settings/system actions via the validated
@@ -32,9 +51,14 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_search::index_executor::{manifest_path_for, HostTick, IndexHost, ManagedRoot};
 use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy, RootKind};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
+use crabby_search::overlay_chips::{
+    build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,
+};
 use crabby_search::{
-    demo_history, demo_providers, encode_png_argb, live_providers_indexed_with_clipboard,
-    live_providers_with_clipboard, AgentApi, AgentPermissions, HostPlan,
+    demo_history, demo_providers_with_saved, encode_png_argb,
+    live_providers_indexed_with_clipboard_and_saved, live_providers_with_clipboard_and_saved,
+    resolve_clipboard_store_path, resolve_saved_searches_path, AgentApi, AgentPermissions,
+    HostPlan, SavedSearches,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -42,7 +66,7 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330;
-const CHIPS: [Option<Category>; 7] = [
+const CHIPS: [Option<Category>; 8] = [
     None,
     Some(Category::App),
     Some(Category::File),
@@ -50,6 +74,7 @@ const CHIPS: [Option<Category>; 7] = [
     Some(Category::Action),
     Some(Category::Calculator),
     Some(Category::Clipboard),
+    Some(Category::SavedSearch),
 ];
 
 struct App {
@@ -65,6 +90,12 @@ struct App {
     selected: usize,
     scroll: usize,
     pending_confirm: Option<String>,
+    /// Name-entry mode for Ctrl+S: `Some(name being typed)`
+    /// while the search field edits the saved-search name
+    /// instead of the query (the query is kept aside).
+    save_name: Option<String>,
+    /// Saved-search name awaiting a second Delete press.
+    pending_delete: Option<String>,
     pending_copy: Option<String>,
     can_undo: bool,
     store_path: Option<PathBuf>,
@@ -72,6 +103,24 @@ struct App {
     /// Index maintenance host (watcher + armed timer), live
     /// mode with a scan root / index only; demo never ticks.
     index_host: Option<IndexHost>,
+    /// Query-understanding chips + facet labels, cached per
+    /// (query, filter, visible result count) so a redraw does
+    /// not re-diagnose or re-harvest suggestion titles. A
+    /// provider change that keeps all three identical (rare:
+    /// clipboard refresh under an unchanged query) refreshes
+    /// on the next keystroke.
+    chip_cache: Option<ChipCache>,
+    /// Actionable chips from the last drawn frame, in
+    /// Alt+1.. order, for click/shortcut resolution.
+    chip_actions: Vec<ChipAction>,
+}
+
+struct ChipCache {
+    query: String,
+    filter: Option<Category>,
+    result_count: usize,
+    chips: OverlayChips,
+    facets: Vec<(Option<Category>, String, bool)>,
 }
 
 impl App {
@@ -82,6 +131,7 @@ impl App {
         index_cache: Option<Option<PathBuf>>,
         store_path: Option<PathBuf>,
         clipboard_store: Option<PathBuf>,
+        saved: SavedSearches,
         query: String,
         select: usize,
     ) -> Self {
@@ -91,31 +141,49 @@ impl App {
             crabby_search::now_unix()
         };
         let providers = if demo {
-            demo_providers(now)
+            demo_providers_with_saved(now, saved.clone())
         } else if let Some(cache) = index_cache {
-            match live_providers_indexed_with_clipboard(
+            match live_providers_indexed_with_clipboard_and_saved(
                 now,
                 scan_root.clone(),
                 cache,
                 clipboard_store.clone(),
+                saved.clone(),
             ) {
                 Ok(providers) => providers,
                 Err(e) => {
                     eprintln!(
                         "crabby-search: file index failed ({e}); falling back to bounded scan"
                     );
-                    live_providers_with_clipboard(now, scan_root, clipboard_store.clone())
+                    live_providers_with_clipboard_and_saved(
+                        now,
+                        scan_root,
+                        clipboard_store.clone(),
+                        saved.clone(),
+                    )
                 }
             }
         } else {
-            live_providers_with_clipboard(now, scan_root, clipboard_store.clone())
+            live_providers_with_clipboard_and_saved(
+                now,
+                scan_root,
+                clipboard_store.clone(),
+                saved.clone(),
+            )
         };
         let mut engine = Engine::new(providers);
         if demo {
             engine.history = demo_history(now);
         } else if let Some(path) = &store_path {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                engine.history = History::deserialize(&text);
+            // Bounded lossy read: a hostile/runaway store file
+            // must not be slurped whole at startup.
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if std::fs::File::open(path)
+                .and_then(|f| f.take(4 * 1024 * 1024).read_to_end(&mut bytes))
+                .is_ok()
+            {
+                engine.history = History::deserialize(&String::from_utf8_lossy(&bytes));
             }
         }
         let perms = AgentPermissions {
@@ -126,11 +194,11 @@ impl App {
             require_confirmation: true,
         };
         let status = if demo {
-            "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
+            "Demo data: fixture files, clipboard and saved searches, seeded recents. Catalogs and calculator are real. Ctrl+S saves the current query (demo: memory only).".into()
         } else if clipboard_store.is_some() {
             "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         } else {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard is off (opted out, or no per-user data directory); pass --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         };
         Self {
             kind,
@@ -139,17 +207,21 @@ impl App {
             status,
             demo,
             frozen_now: demo.then_some(DEMO_NOW_UNIX),
-            api: AgentApi::new(engine, perms),
+            api: AgentApi::new(engine, perms).with_saved_searches(saved),
             query,
             filter: None,
             selected: select,
             scroll: 0,
             pending_confirm: None,
+            save_name: None,
+            pending_delete: None,
             pending_copy: None,
             can_undo: false,
             store_path,
             close_requested: false,
             index_host: None,
+            chip_cache: None,
+            chip_actions: Vec::new(),
         }
     }
 
@@ -161,6 +233,79 @@ impl App {
         self.api
             .engine
             .search(&self.query, self.filter, 60, self.now())
+    }
+
+    /// Query-understanding chips + facet labels for the
+    /// current query state (see `overlay_chips`). Facets are
+    /// counted over the unfiltered top-60 so a category
+    /// filter does not zero the other chips; counts are
+    /// lower bounds (`60+`) when that list is capped.
+    fn chips(
+        &mut self,
+        results: &[ScoredItem],
+    ) -> (OverlayChips, Vec<(Option<Category>, String, bool)>) {
+        if let Some(cache) = &self.chip_cache {
+            if cache.query == self.query
+                && cache.filter == self.filter
+                && cache.result_count == results.len()
+            {
+                return (cache.chips.clone(), cache.facets.clone());
+            }
+        }
+        let unfiltered;
+        let facet_base: &[ScoredItem] = if self.filter.is_none() {
+            results
+        } else {
+            unfiltered = self.api.engine.search(&self.query, None, 60, self.now());
+            &unfiltered
+        };
+        let facets = facet_chip_labels(facet_base, facet_base.len() >= 60);
+        let titles: Vec<String> = if results.is_empty() && !self.query.trim().is_empty() {
+            // Non-clipboard, non-sensitive titles only: clipboard
+            // text must never leak into a suggestion chip.
+            let scope = crabby_search::parse_query(&self.query).scope;
+            self.api.engine.suggestion_titles(scope)
+        } else {
+            Vec::new()
+        };
+        let title_refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let chips = build_overlay_chips(
+            &self.query,
+            results.len(),
+            facet_base.len(),
+            self.filter,
+            &title_refs,
+        );
+        self.chip_cache = Some(ChipCache {
+            query: self.query.clone(),
+            filter: self.filter,
+            result_count: results.len(),
+            chips: chips.clone(),
+            facets: facets.clone(),
+        });
+        (chips, facets)
+    }
+
+    /// Apply actionable chip `index` (Alt+index+1 / click).
+    /// Chips only rewrite the query or clear the filter;
+    /// they never execute a result.
+    fn apply_chip(&mut self, index: usize) {
+        let Some(action) = self.chip_actions.get(index).cloned() else {
+            return;
+        };
+        match action {
+            ChipAction::ApplyQuery(query) => {
+                self.status = format!("Query updated: {query}");
+                self.set_query(query);
+            }
+            ChipAction::ClearFilter => {
+                self.filter = None;
+                self.selected = 0;
+                self.scroll = 0;
+                self.pending_confirm = None;
+                self.status = "Showing all categories.".into();
+            }
+        }
     }
 
     fn persist(&mut self) {
@@ -186,10 +331,20 @@ impl App {
             return;
         }
         self.pending_confirm = None;
+        self.pending_delete = None;
         match self.api.execute(&id, destructive, self.now()) {
             Ok(exec) => {
                 if let Some(text) = exec.copy_text {
                     self.pending_copy = Some(text);
+                }
+                if let Some(query) = &exec.apply_query {
+                    // Applying a saved search replaces the
+                    // query (and clears a Saved-only filter,
+                    // which would scope the applied query to
+                    // saved searches themselves).
+                    let query = query.clone();
+                    self.filter = None;
+                    self.set_query(query);
                 }
                 if let Some(theme) = &exec.theme {
                     if let Some(k) = chrome::theme_from_str(theme) {
@@ -228,13 +383,94 @@ impl App {
         }
     }
 
+    /// Ctrl+S: enter name-entry mode for saving the current
+    /// query. The field edits the name; the query is kept
+    /// aside untouched until Enter saves or Esc cancels.
+    fn begin_save_search(&mut self) {
+        if self.save_name.is_some() {
+            return;
+        }
+        if self.query.trim().is_empty() {
+            self.status =
+                "Nothing to save: type a query first, then Ctrl+S names it as a saved search."
+                    .into();
+            return;
+        }
+        // Prefill with the query (capped at the store name
+        // limit) so Enter alone saves; edit to rename.
+        let suggested: String = self.query.trim().chars().take(80).collect();
+        self.save_name = Some(suggested);
+        self.pending_confirm = None;
+        self.pending_delete = None;
+        self.status = format!(
+            "Save search {:?} as: type a name, Enter saves, Esc cancels.",
+            self.query.trim()
+        );
+    }
+
+    fn confirm_save_search(&mut self) {
+        let Some(name) = self.save_name.clone() else {
+            return;
+        };
+        match self
+            .api
+            .save_saved_search(&name, &self.query.clone(), true, self.now())
+        {
+            Ok(msg) => {
+                self.save_name = None;
+                self.can_undo = true;
+                self.status = format!("{msg} Browse them with the Saved chip or saved: prefix.");
+            }
+            // Stay in name-entry mode so the name can be fixed.
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn cancel_save_search(&mut self) {
+        if self.save_name.take().is_some() {
+            self.status = "Save cancelled; query unchanged.".into();
+        }
+    }
+
+    /// Delete key on a saved-search row: first press arms,
+    /// second press deletes through the agent facade
+    /// (confirmation + audit + undo), Esc disarms.
+    fn delete_selected_saved(&mut self) {
+        let results = self.results();
+        let Some(scored) = results.get(self.selected) else {
+            return;
+        };
+        let crabby_search::model::ItemAction::ApplySavedSearch(name) = scored.item.action.clone()
+        else {
+            self.status = "Delete removes a selected saved search; this row is not one.".into();
+            return;
+        };
+        if self.pending_delete.as_deref() != Some(name.as_str()) {
+            self.pending_delete = Some(name.clone());
+            self.status = format!(
+                "Delete saved search {name:?}? Press Delete again to confirm, Esc to cancel."
+            );
+            return;
+        }
+        self.pending_delete = None;
+        match self.api.delete_saved_search(&name, true, self.now()) {
+            Ok(msg) => {
+                self.can_undo = true;
+                self.status = format!("{msg} Ctrl+Z restores it.");
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     fn move_selection(&mut self, delta: i32) {
         let len = self.results().len();
         if len == 0 {
             return;
         }
-        self.selected = (self.selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        self.selected = (self.selected.min(len - 1) as i64 + i64::from(delta))
+            .clamp(0, len as i64 - 1) as usize;
         self.pending_confirm = None;
+        self.pending_delete = None;
     }
 
     fn set_query(&mut self, query: String) {
@@ -242,6 +478,7 @@ impl App {
         self.selected = 0;
         self.scroll = 0;
         self.pending_confirm = None;
+        self.pending_delete = None;
     }
 
     fn click(&mut self, pt: Point) {
@@ -264,6 +501,12 @@ impl App {
                 self.filter = CHIPS.get(i).copied().flatten();
                 self.selected = 0;
                 self.scroll = 0;
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("qchip:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.apply_chip(i);
             }
             return;
         }
@@ -371,6 +614,19 @@ fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
                 color,
             );
         }
+        Category::SavedSearch => {
+            // Bookmark ribbon.
+            p.polygon(
+                &[
+                    Point::new(x - 6.0, y - 10.0),
+                    Point::new(x + 6.0, y - 10.0),
+                    Point::new(x + 6.0, y + 10.0),
+                    Point::new(x, y + 4.0),
+                    Point::new(x - 6.0, y + 10.0),
+                ],
+                color,
+            );
+        }
     }
 }
 
@@ -471,9 +727,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     p.border(field, 14.0, 1.8, CRAB);
     search_icon(&mut p, Point::new(x + 34.0, y + 31.0), CRAB);
-    let placeholder = app.query.is_empty();
-    let shown = if placeholder {
-        "Search apps, files, settings, actions…  try  terminal,  file:report,  >theme,  128*46"
+    // Name-entry mode (Ctrl+S) edits the saved-search name
+    // in the same field; the query stays aside and the
+    // status line says what Enter/Esc do.
+    let save_label;
+    let placeholder = app.query.is_empty() && app.save_name.is_none();
+    let shown: &str = if let Some(name) = &app.save_name {
+        save_label = if name.is_empty() {
+            "Name this saved search…".to_string()
+        } else {
+            format!("Save as: {name}")
+        };
+        &save_label
+    } else if placeholder {
+        "Search apps, files, settings, actions…  try  terminal,  file:report,  saved:,  128*46"
     } else {
         &app.query
     };
@@ -492,8 +759,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if placeholder { pal.faint } else { pal.ink },
     );
     if !placeholder {
-        // Caret after the query.
-        let qw = text.width(&app.query, 21.0).min(width - 120.0 - badge_w);
+        // Caret after the query (or the name being typed).
+        let qw = text.width(shown, 21.0).min(width - 120.0 - badge_w);
         p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), CRAB);
     }
     let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
@@ -528,11 +795,31 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     y += 26.0;
 
-    // Category chips.
+    // Results first: category facet counts and the
+    // query-understanding chips describe this exact list.
+    let results = app.results();
+    if app.selected >= results.len() {
+        app.selected = results.len().saturating_sub(1);
+    }
+    let (chips, facets) = app.chips(&results);
+    app.chip_actions = chips.actions();
+
+    // Category chips, with facet counts for a non-empty query
+    // (zero-count categories render disabled but stay
+    // clickable for scope browsing). Empty query keeps plain
+    // labels: recents counts would misdescribe the catalog.
     let mut cx = x;
     for (i, chip) in CHIPS.iter().enumerate() {
-        let label = chip.map(|c| c.label()).unwrap_or("All");
-        let cw = text.width(label, 13.0) + 30.0;
+        let (label, enabled) = if app.query.trim().is_empty() {
+            (chip.map(|c| c.label()).unwrap_or("All").to_string(), true)
+        } else {
+            facets
+                .iter()
+                .find(|(cat, _, _)| cat == chip)
+                .map(|(_, label, enabled)| (label.clone(), *enabled))
+                .unwrap_or_else(|| (chip.map(|c| c.label()).unwrap_or("All").to_string(), true))
+        };
+        let cw = text.width(&label, 13.0) + 30.0;
         let r = Rect::new(cx, y, cw, 32.0);
         let active = app.filter == *chip;
         if active {
@@ -549,11 +836,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         text.draw_center(
             &mut p,
-            label,
+            &label,
             cx + cw / 2.0,
             y + 21.0,
             13.0,
-            if active { Color::WHITE } else { pal.muted },
+            if active {
+                Color::WHITE
+            } else if enabled {
+                pal.muted
+            } else {
+                pal.disabled_ink
+            },
             active,
         );
         app.hits.push(r, format!("chip:{i}"));
@@ -570,14 +863,60 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     y += 46.0;
 
-    let results = app.results();
-    if app.selected >= results.len() {
-        app.selected = results.len().saturating_sub(1);
+    // Query-understanding row: how the query was parsed, plus
+    // diagnostics and clickable fixes. Recovery chips live in
+    // the empty-state panel (draw_list) and continue the
+    // Alt+numbering after any fix chips here.
+    let mut action_index = 0usize;
+    if !chips.explanation.is_empty() || !chips.diagnostics.is_empty() {
+        let row_chips: Vec<&OverlayChip> = chips
+            .explanation
+            .iter()
+            .chain(chips.diagnostics.iter())
+            .collect();
+        y += draw_query_chips(
+            app,
+            text,
+            &mut p,
+            &row_chips,
+            x,
+            y,
+            width,
+            &pal,
+            &mut action_index,
+        );
+        if let Some(headline) = &chips.headline {
+            // On zero results the empty-state panel carries
+            // the headline; do not repeat it here.
+            if !chips.diagnostics.is_empty() && !results.is_empty() {
+                text.draw(
+                    &mut p,
+                    &text.fit(headline, 12.5, width),
+                    x + 2.0,
+                    y + 14.0,
+                    12.5,
+                    pal.muted,
+                );
+                y += 24.0;
+            }
+        }
     }
+
     let list_w = (width * 0.545).min(660.0);
     let main_h = h - chrome::status_h() - y - 16.0;
     draw_list(
-        app, text, &mut p, &results, x, y, list_w, main_h, &pal, glass,
+        app,
+        text,
+        &mut p,
+        &results,
+        &chips,
+        action_index,
+        x,
+        y,
+        list_w,
+        main_h,
+        &pal,
+        glass,
     );
     draw_preview(
         app,
@@ -598,10 +937,96 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w,
         h,
         &app.status.clone(),
-        "Up/Down select  ·  Enter run  ·  Ctrl+1-9 quick  ·  Esc clear/close",
+        "Up/Down select  ·  Enter run  ·  Ctrl+S save search  ·  Ctrl+1-9 quick  ·  Alt+1-8 fix/try  ·  Esc clear/close",
         app.kind,
         &pal,
     );
+}
+
+/// Chip colours by tone: (fill, border, ink). Actionable
+/// chips (fix/relaxation/suggestion) get the accent outline
+/// so they read as buttons; errors/warnings carry their
+/// severity colour; the rest stay quiet chrome.
+fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
+    match tone {
+        ChipTone::Scope => (CRAB.with_alpha(36), CRAB.with_alpha(140), pal.accent_ink),
+        ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
+        ChipTone::Exclusion => (
+            pal.danger.with_alpha(28),
+            pal.danger.with_alpha(120),
+            pal.danger,
+        ),
+        ChipTone::Operator => (pal.warn.with_alpha(28), pal.warn.with_alpha(120), pal.warn),
+        ChipTone::Conversion => (pal.good.with_alpha(28), pal.good.with_alpha(120), pal.good),
+        ChipTone::Error => (pal.danger.with_alpha(36), pal.danger, pal.danger),
+        ChipTone::Warning => (pal.warn.with_alpha(36), pal.warn, pal.warn),
+        ChipTone::Info => (pal.info.with_alpha(28), pal.info.with_alpha(120), pal.info),
+        ChipTone::Fix | ChipTone::Relaxation | ChipTone::Suggestion => {
+            (pal.accent_soft, pal.accent, pal.accent_ink)
+        }
+    }
+}
+
+/// Draw query-understanding chips left-to-right, wrapping to
+/// further rows inside `width`. Actionable chips are
+/// numbered in display order (`Alt+1` first, continuing
+/// across calls via `action_index`), labelled with that
+/// number, and registered as `qchip:{index}` hits. Returns
+/// the height consumed (0 for no chips).
+#[allow(clippy::too_many_arguments)]
+fn draw_query_chips(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    chips: &[&OverlayChip],
+    x: f32,
+    y: f32,
+    width: f32,
+    pal: &Pal,
+    action_index: &mut usize,
+) -> f32 {
+    if chips.is_empty() {
+        return 0.0;
+    }
+    let chip_h = 26.0;
+    let row_gap = 8.0;
+    let mut cx = x;
+    let mut cy = y;
+    for chip in chips {
+        let label = if chip.action.is_some() {
+            *action_index += 1;
+            format!("Alt+{}  {}", action_index, chip.label)
+        } else {
+            chip.label.clone()
+        };
+        let label = text.fit(&label, 12.5, width - 28.0);
+        let cw = text.width(&label, 12.5) + 24.0;
+        if cx > x && cx + cw > x + width {
+            cx = x;
+            cy += chip_h + row_gap;
+        }
+        let r = Rect::new(cx, cy, cw, chip_h);
+        let (fill, border, ink) = chip_colors(chip.tone, pal);
+        p.rounded_rect(r, chip_h / 2.0, fill);
+        p.border(r, chip_h / 2.0, 1.0, border);
+        if chip.action.is_some() && r.contains(app.hover) {
+            p.border(r, chip_h / 2.0, 1.8, pal.focus);
+        }
+        text.draw_center(
+            p,
+            &label,
+            cx + cw / 2.0,
+            cy + 17.5,
+            12.5,
+            ink,
+            chip.action.is_some(),
+        );
+        if chip.action.is_some() {
+            app.hits.push(r, format!("qchip:{}", *action_index - 1));
+        }
+        cx += cw + 8.0;
+    }
+    cy - y + chip_h + 10.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,6 +1035,8 @@ fn draw_list(
     text: &Text,
     p: &mut Painter,
     results: &[ScoredItem],
+    chips: &OverlayChips,
+    mut action_index: usize,
     x: f32,
     y: f32,
     w: f32,
@@ -641,21 +1068,43 @@ fn draw_list(
     if results.is_empty() {
         let panel = Rect::new(x, y + 28.0, w, h - 28.0);
         chrome::card(p, panel, pal, glass);
-        let lines = text.wrap(
-            "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries need --clipboard-store PATH (or demo mode); sensitive entries are always hidden.",
-            14.0,
-            w - 44.0,
-            6,
-        );
-        for (i, line) in lines.iter().enumerate() {
-            text.draw(
+        // Why nothing matched (diagnostic/recovery headline),
+        // then clickable widening rewrites, then the generic
+        // hint. A clean zero-result query still gets recovery
+        // chips; only a query with neither keeps the old text.
+        let mut cy = y + 62.0;
+        if let Some(headline) = &chips.headline {
+            for line in text.wrap(headline, 14.5, w - 44.0, 3) {
+                text.draw_bold(p, &line, x + 22.0, cy, 14.5, pal.ink);
+                cy += 22.0;
+            }
+            cy += 6.0;
+        }
+        if !chips.recovery.is_empty() {
+            let recovery: Vec<&OverlayChip> = chips.recovery.iter().collect();
+            cy += draw_query_chips(
+                app,
+                text,
                 p,
-                line,
+                &recovery,
                 x + 22.0,
-                y + 62.0 + i as f32 * 21.0,
-                14.0,
-                pal.muted,
-            );
+                cy - 14.0,
+                w - 44.0,
+                pal,
+                &mut action_index,
+            ) + 8.0;
+        }
+        let hint = if chips.headline.is_some() || !chips.recovery.is_empty() {
+            "Click a suggestion or press its Alt+number to apply it. Prefixes scope results: file: clip: app: set: act: saved:, > for actions, = for calculator. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
+        } else {
+            "Nothing matches. Try fewer letters, a category prefix like file: or saved:, > for actions, or a calculation like 128*46. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
+        };
+        for line in text.wrap(hint, 14.0, w - 44.0, 6) {
+            if cy > y + h - 24.0 {
+                break;
+            }
+            text.draw(p, &line, x + 22.0, cy, 14.0, pal.muted);
+            cy += 21.0;
         }
         return;
     }
@@ -1189,13 +1638,19 @@ fn default_index_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CRABBY_SEARCH_INDEX_STATE") {
         return PathBuf::from(dir);
     }
+    // Relative env dirs are invalid (XDG spec): never anchor
+    // state under a cwd-planted relative path.
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("crabby-search");
+        let p = PathBuf::from(&xdg);
+        if p.is_absolute() {
+            return p.join("crabby-search");
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/crabby-search")
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if home.is_absolute() {
+        return home.join(".local/share/crabby-search");
+    }
+    std::env::temp_dir().join("crabby-search-state")
 }
 
 /// Battery discharging, from /sys where present. Unknown
@@ -1233,11 +1688,24 @@ struct Args {
     select: usize,
     store: Option<PathBuf>,
     clipboard_store: Option<PathBuf>,
+    no_clipboard_store: bool,
+    saved_searches: Option<PathBuf>,
+    no_saved_searches: bool,
+    saved_op: Option<SavedOp>,
     scan_root: Option<PathBuf>,
     index: bool,
     index_cache: Option<PathBuf>,
     index_maintain: bool,
     index_state: Option<PathBuf>,
+}
+
+/// Headless saved-search operation (runs against the
+/// resolved saved-searches store, prints, exits; no window).
+enum SavedOp {
+    List,
+    Add { name: String, query: String },
+    Remove { name: String },
+    Run { name: String },
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1250,6 +1718,10 @@ fn parse_args() -> Result<Args, String> {
         select: 0,
         store: None,
         clipboard_store: None,
+        no_clipboard_store: false,
+        saved_searches: None,
+        no_saved_searches: false,
+        saved_op: None,
         scan_root: None,
         index: false,
         index_cache: None,
@@ -1290,7 +1762,42 @@ fn parse_args() -> Result<Args, String> {
             "--clipboard-store" => {
                 a.clipboard_store = Some(PathBuf::from(value(&mut it, "--clipboard-store")?))
             }
+            "--no-clipboard-store" => a.no_clipboard_store = true,
+            "--no-saved-searches" => a.no_saved_searches = true,
             "--scan-root" => a.scan_root = Some(PathBuf::from(value(&mut it, "--scan-root")?)),
+            "--saved-searches" => {
+                a.saved_searches = Some(PathBuf::from(value(&mut it, "--saved-searches")?))
+            }
+            "--saved-list" => {
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                a.saved_op = Some(SavedOp::List);
+            }
+            "--saved-add" => {
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                let name = value(&mut it, "--saved-add")?;
+                let query = it
+                    .next()
+                    .ok_or_else(|| "--saved-add needs NAME and QUERY".to_string())?;
+                a.saved_op = Some(SavedOp::Add { name, query });
+            }
+            "--saved-remove" => {
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                let name = value(&mut it, "--saved-remove")?;
+                a.saved_op = Some(SavedOp::Remove { name });
+            }
+            "--saved-run" => {
+                if a.saved_op.is_some() {
+                    return Err("only one --saved-* operation at a time".into());
+                }
+                let name = value(&mut it, "--saved-run")?;
+                a.saved_op = Some(SavedOp::Run { name });
+            }
             "--index" => a.index = true,
             "--index-cache" => {
                 a.index_cache = Some(PathBuf::from(value(&mut it, "--index-cache")?))
@@ -1302,6 +1809,15 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if a.no_clipboard_store && a.clipboard_store.is_some() {
+        return Err("--no-clipboard-store cannot combine with --clipboard-store".into());
+    }
+    if a.no_saved_searches && a.saved_searches.is_some() {
+        return Err("--no-saved-searches cannot combine with --saved-searches".into());
+    }
+    if a.no_saved_searches && a.saved_op.is_some() {
+        return Err("--no-saved-searches cannot combine with --saved-* operations".into());
+    }
     Ok(a)
 }
 
@@ -1311,7 +1827,10 @@ Crabby Search — Spotlight-like unified search overlay
 Usage: crabby-search [--theme light|dark|glass] [--demo]
                      [--query TEXT] [--select N]
                      [--store PATH] [--scan-root PATH]
-                     [--clipboard-store PATH]
+                     [--clipboard-store PATH | --no-clipboard-store]
+                     [--saved-searches PATH | --no-saved-searches]
+                     [--saved-list | --saved-add NAME QUERY |
+                      --saved-remove NAME | --saved-run NAME]
                      [--index | --index-cache PATH]
                      [--index-maintain] [--index-state PATH]
                      [--render out.png]
@@ -1325,10 +1844,38 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --store <path>   Persist recents/frequents history here
   --clipboard-store <path>
                    Read Crabby Clipboard history from this store
-                   file (loaded once at startup, read-only;
-                   sensitive entries are hidden). Without it,
-                   clipboard shows no entries: Crabby Clipboard
-                   has no default store path
+                   file (read-only, refreshes when the store
+                   changes; sensitive entries are hidden).
+                   Default: the canonical clipboard store
+                   ($XDG_DATA_HOME/crabby/clipboard-history.crabby
+                   on Linux, ~/Library/Application Support/
+                   Crabby/ on macOS, %APPDATA%\\Crabby\\ on
+                   Windows), or $CRABBY_CLIPBOARD_STORE.
+  --no-clipboard-store
+                   Show no clipboard entries
+  --saved-searches <path>
+                   Store saved searches in this file (created
+                   on first save, refreshes when it changes;
+                   a foreign file is never overwritten).
+                   Default: the canonical saved-searches store
+                   (saved-searches.crabby beside the clipboard
+                   store above), or
+                   $CRABBY_SEARCH_SAVED_SEARCHES.
+                   In the overlay: Enter on a saved search
+                   applies its query and records the run,
+                   Ctrl+S saves the current query under a
+                   typed name, Delete removes the selected
+                   saved search after a confirm press
+  --no-saved-searches
+                   Show/store no saved searches
+  --saved-list     Print saved searches and exit
+  --saved-add <name> <query>
+                   Save or replace a named search and exit
+  --saved-remove <name>
+                   Delete a saved search and exit
+  --saved-run <name>
+                   Print the saved query, record the run,
+                   and exit
   --scan-root <p>  Live-scan this folder instead of home folders
   --index          Use the CrabbyFiles file index (operator +
                    content search: ext: size: modified: path:
@@ -1345,9 +1892,17 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --help           This text
 
 Type to search. Prefixes scope results: app: file: set: act:
-clip:, > for actions, = for calculator (bare math works too).
-Up/Down select, Enter runs, Tab cycles category, Ctrl+1-9
-quick-runs, Ctrl+Z undoes, Esc clears then closes.
+clip: saved:, > for actions, = for calculator (bare math
+works too). Up/Down select, Enter runs, Tab cycles
+category, Ctrl+1-9 quick-runs, Ctrl+S saves the current
+query as a saved search, Delete removes a selected saved
+search (confirm press), Ctrl+Z undoes, Esc clears then
+closes. The row
+under the category chips shows how the query was understood
+(scope, terms, phrases, exclusions, operators) with facet
+counts on the category chips; a broken operator or an empty
+result list offers fix/widening chips - click one or press
+its Alt+1..8 number to apply the rewritten query.
 
 Honest limits: apps/settings/system actions are catalogs
 whose Enter runs a validated host plan (spawn/open; a missing
@@ -1358,9 +1913,78 @@ default, or the persistent index with --index/--index-cache
 the overlay loop with a native watcher (polling fallback) and an armed
 next-run timer (--index-maintain for a one-shot pass);
 clipboard
-entries come from --clipboard-store, loaded once at startup
-(restart to refresh), with sensitive entries always hidden.
+entries come from the resolved clipboard store (canonical
+default unless opted out) and refresh when the store
+changes, with sensitive entries always hidden; saved
+searches come from the resolved saved-searches store and
+refresh the same way (demo fixture labelled, foreign files
+never overwritten, applying one only rewrites the query;
+with no usable per-user data directory both stay off and
+say so).
 ";
+
+/// Run one headless saved-search operation. Exit codes:
+/// 0 done, 1 refused/not found, 2 usage (handled by caller).
+fn run_saved_op(op: &SavedOp, path: &PathBuf) -> i32 {
+    let saved = SavedSearches::from_path(path.clone(), crabby_search::now_unix());
+    match op {
+        SavedOp::List => {
+            let entries = saved.list();
+            if entries.is_empty() {
+                println!("no saved searches ({})", saved.note());
+            }
+            for entry in entries {
+                println!(
+                    "{}\t{}\truns={}\tlast_run={}",
+                    entry.name, entry.query, entry.run_count, entry.last_run_unix
+                );
+            }
+            0
+        }
+        SavedOp::Add { name, query } => match saved.save(name, query, crabby_search::now_unix()) {
+            Ok((entry, replaced)) => {
+                println!(
+                    "saved search {:?} {} ({} total)",
+                    entry.name,
+                    if replaced { "updated" } else { "stored" },
+                    saved.len()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-search: {e}");
+                1
+            }
+        },
+        SavedOp::Remove { name } => match saved.delete(name) {
+            Ok(true) => {
+                println!("saved search {name:?} deleted ({} remain)", saved.len());
+                0
+            }
+            Ok(false) => {
+                eprintln!("crabby-search: no saved search named {name:?}");
+                1
+            }
+            Err(e) => {
+                eprintln!("crabby-search: {e}");
+                1
+            }
+        },
+        SavedOp::Run { name } => match saved.apply(name, crabby_search::now_unix()) {
+            Ok(applied) => {
+                if let Some(warning) = &applied.warning {
+                    eprintln!("crabby-search: {warning}");
+                }
+                println!("{}", applied.query);
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-search: {e}");
+                1
+            }
+        },
+    }
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -1394,10 +2018,12 @@ fn main() {
         args.query.clone()
     };
     let store = if demo { None } else { args.store.clone() };
+    // Demo/render never touch the real stores; a live launch
+    // resolves the canonical defaults unless opted out.
     let clipboard_store = if demo {
         None
     } else {
-        args.clipboard_store.clone()
+        resolve_clipboard_store_path(args.clipboard_store.clone(), args.no_clipboard_store)
     };
     let index_cache = if demo {
         None
@@ -1408,6 +2034,26 @@ fn main() {
     } else {
         None
     };
+    if let Some(op) = &args.saved_op {
+        // Headless saved-search ops never open a window and
+        // never mix with demo/render/index maintenance.
+        if args.demo || render.is_some() || args.index_maintain {
+            eprintln!(
+                "crabby-search: --saved-* operations cannot combine with --demo, --render or --index-maintain"
+            );
+            std::process::exit(2);
+        }
+        let Some(path) =
+            resolve_saved_searches_path(args.saved_searches.clone(), args.no_saved_searches)
+        else {
+            eprintln!(
+                "crabby-search: no saved-searches store (no per-user data directory; \
+                 pass --saved-searches PATH or set CRABBY_SEARCH_SAVED_SEARCHES)"
+            );
+            std::process::exit(2);
+        };
+        std::process::exit(run_saved_op(op, &path));
+    }
     if args.index_maintain {
         let state_dir = args
             .index_state
@@ -1439,6 +2085,15 @@ fn main() {
         }
         return;
     }
+    let saved = if demo {
+        SavedSearches::demo(DEMO_NOW_UNIX)
+    } else if let Some(path) =
+        resolve_saved_searches_path(args.saved_searches.clone(), args.no_saved_searches)
+    {
+        SavedSearches::from_path(path, crabby_search::now_unix())
+    } else {
+        SavedSearches::not_wired(crabby_search::now_unix())
+    };
     let mut app = App::new(
         kind,
         demo,
@@ -1446,6 +2101,7 @@ fn main() {
         index_cache,
         store,
         clipboard_store,
+        saved,
         query,
         args.select,
     );
@@ -1513,24 +2169,40 @@ fn main() {
                 dirty = true;
             }
             Some(Event::PasteText(s)) => {
-                let mut q = app.query.clone();
-                for c in s.chars() {
-                    if !c.is_control() && q.len() < 120 {
-                        q.push(c);
+                if let Some(name) = &mut app.save_name {
+                    for c in s.chars() {
+                        if !c.is_control() && name.chars().count() < 80 {
+                            name.push(c);
+                        }
                     }
+                } else {
+                    let mut q = app.query.clone();
+                    for c in s.chars() {
+                        if !c.is_control() && q.len() < 120 {
+                            q.push(c);
+                        }
+                    }
+                    app.set_query(q);
                 }
-                app.set_query(q);
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                let mut q = app.query.clone();
-                for c in s.chars() {
-                    if !c.is_control() && q.len() < 120 {
-                        q.push(c);
+                if let Some(name) = &mut app.save_name {
+                    for c in s.chars() {
+                        if !c.is_control() && name.chars().count() < 80 {
+                            name.push(c);
+                        }
                     }
-                }
-                if q != app.query {
-                    app.set_query(q);
+                } else {
+                    let mut q = app.query.clone();
+                    for c in s.chars() {
+                        if !c.is_control() && q.len() < 120 {
+                            q.push(c);
+                        }
+                    }
+                    if q != app.query {
+                        app.set_query(q);
+                    }
                 }
                 dirty = true;
             }
@@ -1540,7 +2212,29 @@ fn main() {
                 modifiers,
             }) => {
                 let primary = modifiers.primary();
+                // Name-entry mode owns the field: Enter saves,
+                // Esc cancels, Backspace edits the name; other
+                // keys do not move selection or execute.
+                let key = if app.save_name.is_some() {
+                    match key {
+                        PKey::Enter => app.confirm_save_search(),
+                        PKey::Escape => app.cancel_save_search(),
+                        PKey::Backspace => {
+                            if let Some(name) = &mut app.save_name {
+                                name.pop();
+                            }
+                        }
+                        _ => {}
+                    }
+                    PKey::Unknown(0)
+                } else {
+                    key
+                };
                 match key {
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
+                        app.begin_save_search()
+                    }
+                    PKey::Delete => app.delete_selected_saved(),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => app.undo(),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'k') => {
                         app.set_query(String::new())
@@ -1549,6 +2243,11 @@ fn main() {
                         app.selected = c as usize - '1' as usize;
                         app.execute_selected();
                     }
+                    // Alt+1..8 applies a fix/recovery chip
+                    // (query rewrite or clear filter only).
+                    PKey::Char(c) if modifiers.alt && ('1'..='8').contains(&c) => {
+                        app.apply_chip(c as usize - '1' as usize);
+                    }
                     PKey::Backspace => {
                         let mut q = app.query.clone();
                         q.pop();
@@ -1556,8 +2255,9 @@ fn main() {
                     }
                     PKey::Enter => app.execute_selected(),
                     PKey::Escape => {
-                        if app.pending_confirm.is_some() {
+                        if app.pending_confirm.is_some() || app.pending_delete.is_some() {
                             app.pending_confirm = None;
+                            app.pending_delete = None;
                             app.status = "Cancelled.".into();
                         } else if !app.query.is_empty() || app.filter.is_some() {
                             app.filter = None;

@@ -27,9 +27,12 @@
 //!   Reinhard and ACES-fitted operators on linearised sRGB,
 //!   for HDR-ish float work baked back to 8-bit.
 //!
-//! Hostile-input rules: control points capped and sanitised
-//! (finite, clamped, sorted, de-duplicated), gains clamped,
-//! pixel counts capped, no panics.
+//! Hostile-input rules (proof21): parameters outside their
+//! documented ranges are refused, never clamped, sanitised,
+//! sorted, de-duplicated or defaulted into a different
+//! request. A refused [`ToneCurve`] is the empty-points
+//! sentinel (`eval` reads NaN, `bake_lut` all zero); pixel
+//! counts are capped and nothing panics.
 
 use crate::canvas::Canvas;
 use crate::imaging::is_consistent_canvas;
@@ -38,15 +41,12 @@ use crate::imaging::is_consistent_canvas;
 pub const MAX_CURVE_POINTS: usize = 64;
 /// Most pixels one tone pass processes.
 pub const MAX_TONE_PIXELS: usize = 16_777_216;
-/// White-balance gains are clamped to this range.
+/// Largest white-balance gain magnitude honoured (gains
+/// live in `1/MAX_WB_GAIN..=MAX_WB_GAIN`).
 pub const MAX_WB_GAIN: f32 = 4.0;
 
 fn clamp01(v: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
+    v.clamp(0.0, 1.0)
 }
 
 fn channels(px: u32) -> [u8; 3] {
@@ -58,6 +58,9 @@ fn channels(px: u32) -> [u8; 3] {
 }
 
 fn pack(alpha: u32, rgb: [u8; 3]) -> u32 {
+    if alpha >> 24 == 0 {
+        return 0;
+    }
     (alpha & 0xff00_0000) | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32
 }
 
@@ -66,11 +69,14 @@ fn canvas_ok(canvas: &Canvas) -> bool {
 }
 
 /// A monotone-cubic tone curve through control points in the
-/// unit square. Points are sanitised on construction: finite,
-/// clamped to `0.0..=1.0`, sorted by x, near-duplicate x
-/// merged, and endpoints anchored (a curve with no point at
+/// unit square. Construction refuses (empty-points sentinel,
+/// proof21) points that are non-finite, outside the unit
+/// square, unsorted, nearer than `1e-4` in x, fewer than two,
+/// or more than [`MAX_CURVE_POINTS`]: sorting/clamping/
+/// de-duplicating them would silently build a different
+/// curve than the caller described. A curve with no point at
 /// x=0 or x=1 extends flat from its nearest point — see
-/// [`ToneCurve::eval`]).
+/// [`ToneCurve::eval`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToneCurve {
     points: Vec<(f32, f32)>,
@@ -79,21 +85,37 @@ pub struct ToneCurve {
 }
 
 impl ToneCurve {
-    /// Build from control points. An empty/hostile list
-    /// degrades to the identity curve rather than failing:
-    /// a curve editor should never lose the image.
+    /// Build from control points; a hostile list reads as
+    /// the refused (empty-points) curve rather than a
+    /// repaired or identity curve.
     pub fn new(raw: &[(f32, f32)]) -> Self {
-        let mut points: Vec<(f32, f32)> = raw
-            .iter()
-            .take(MAX_CURVE_POINTS)
-            .filter(|(x, y)| x.is_finite() && y.is_finite())
-            .map(|(x, y)| (clamp01(*x), clamp01(*y)))
-            .collect();
-        points.sort_by(|a, b| a.0.total_cmp(&b.0));
-        points.dedup_by(|b, a| (b.0 - a.0).abs() < 1e-4);
-        if points.len() < 2 {
-            points = vec![(0.0, 0.0), (1.0, 1.0)];
+        if raw.len() < 2
+            || raw.len() > MAX_CURVE_POINTS
+            || raw
+                .iter()
+                .any(|(x, y)| !(0.0..=1.0).contains(x) || !(0.0..=1.0).contains(y))
+            || raw.windows(2).any(|w| w[1].0 - w[0].0 < 1e-4)
+        {
+            return Self::refused();
         }
+        Self::from_valid_points(raw.to_vec())
+    }
+
+    /// The refusal sentinel: no points, `eval` reads NaN.
+    fn refused() -> Self {
+        Self {
+            points: Vec::new(),
+            tangents: Vec::new(),
+        }
+    }
+
+    fn is_refused(&self) -> bool {
+        self.points.len() < 2 || self.tangents.len() != self.points.len()
+    }
+
+    /// Build from points already known sorted, in range and
+    /// x-separated (presets and `inverse`).
+    fn from_valid_points(points: Vec<(f32, f32)>) -> Self {
         // Fritsch–Carlson: start from secant slopes, then limit
         // tangents so each segment stays monotone.
         let n = points.len();
@@ -141,12 +163,12 @@ impl ToneCurve {
 
     /// Contrast S-curve; `strength` in `-1.0..=1.0` (positive
     /// deepens shadows/highlights, negative flattens).
+    /// Outside that range the curve is refused (proof21).
     pub fn s_curve(strength: f32) -> Self {
-        let s = if strength.is_finite() {
-            strength.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
+        if !(-1.0..=1.0).contains(&strength) {
+            return Self::refused();
+        }
+        let s = strength;
         let lift = 0.25 * s;
         Self::new(&[
             (0.0, 0.0),
@@ -159,19 +181,18 @@ impl ToneCurve {
 
     /// Lift/gamma/gain as a curve: `out = clamp(lift +
     /// (gain - lift) * x^(1/gamma))` sampled at 17 points.
-    /// Parameters are clamped to sane photographic ranges.
+    /// `lift` in `0.0..=1.0` (scaled to a 0.5 black lift),
+    /// `gamma` in `0.2..=5.0`, `gain` in `0.5..=2.0`;
+    /// outside those ranges the curve is refused (proof21).
+    /// The output clamp is the documented formula itself.
     pub fn lift_gamma_gain(lift: f32, gamma: f32, gain: f32) -> Self {
-        let lift = clamp01(lift) * 0.5;
-        let gamma = if gamma.is_finite() {
-            gamma.clamp(0.2, 5.0)
-        } else {
-            1.0
-        };
-        let gain = if gain.is_finite() {
-            gain.clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
+        if !(0.0..=1.0).contains(&lift)
+            || !(0.2..=5.0).contains(&gamma)
+            || !(0.5..=2.0).contains(&gain)
+        {
+            return Self::refused();
+        }
+        let lift = lift * 0.5;
         let points: Vec<(f32, f32)> = (0..=16)
             .map(|i| {
                 let x = i as f32 / 16.0;
@@ -181,15 +202,18 @@ impl ToneCurve {
         Self::new(&points)
     }
 
-    /// The sanitised control points.
+    /// The control points (empty for a refused curve).
     pub fn points(&self) -> &[(f32, f32)] {
         &self.points
     }
 
-    /// Evaluate at `x` (clamped to the unit interval; flat
-    /// extension beyond the end points).
+    /// Evaluate at `x` in the unit interval (flat extension
+    /// beyond the end points). Outside the interval, or on
+    /// a refused curve, reads NaN (proof21).
     pub fn eval(&self, x: f32) -> f32 {
-        let x = clamp01(x);
+        if self.is_refused() || !(0.0..=1.0).contains(&x) {
+            return f32::NAN;
+        }
         let pts = &self.points;
         if x <= pts[0].0 {
             return pts[0].1;
@@ -214,9 +238,13 @@ impl ToneCurve {
         clamp01(h00 * y0 + h10 * h * self.tangents[i] + h01 * y1 + h11 * h * self.tangents[i + 1])
     }
 
-    /// Bake to a 256-entry byte LUT.
+    /// Bake to a 256-entry byte LUT (all zero for a
+    /// refused curve).
     pub fn bake_lut(&self) -> [u8; 256] {
         let mut lut = [0u8; 256];
+        if self.is_refused() {
+            return lut;
+        }
         for (i, slot) in lut.iter_mut().enumerate() {
             *slot = (self.eval(i as f32 / 255.0) * 255.0).round() as u8;
         }
@@ -227,14 +255,37 @@ impl ToneCurve {
     /// Exact only where the curve is strictly increasing;
     /// flat segments invert to their left edge.
     pub fn inverse(&self) -> Self {
-        let swapped: Vec<(f32, f32)> = self.points.iter().map(|(x, y)| (*y, *x)).collect();
-        Self::new(&swapped)
+        if self.is_refused() {
+            return Self::refused();
+        }
+        // Swap x/y, keeping the left edge of flat segments
+        // (near-duplicate swapped x). A non-monotone curve
+        // has no inverse function: refuse rather than sort
+        // the swapped points into a different curve.
+        let mut swapped: Vec<(f32, f32)> = Vec::new();
+        for (x, y) in &self.points {
+            match swapped.last() {
+                Some(last) if y - last.0 < 1e-4 => {
+                    if *y < last.0 {
+                        return Self::refused();
+                    }
+                }
+                _ => swapped.push((*y, *x)),
+            }
+        }
+        if swapped.len() < 2 {
+            return Self::refused();
+        }
+        Self::from_valid_points(swapped)
     }
 
     /// True when the curve never decreases (within epsilon)
     /// over a dense sampling — guaranteed when the control
     /// points are non-decreasing, by construction.
     pub fn is_monotone(&self) -> bool {
+        if self.is_refused() {
+            return false;
+        }
         let mut prev = self.eval(0.0);
         for i in 1..=256 {
             let y = self.eval(i as f32 / 256.0);
@@ -292,18 +343,35 @@ impl ChannelCurves {
     /// Apply to a canvas in place; returns changed-pixel
     /// count, or `None` for an inconsistent/oversized canvas.
     pub fn apply_canvas(&self, canvas: &mut Canvas) -> Option<usize> {
-        if !canvas_ok(canvas) {
+        if !canvas_ok(canvas)
+            || self.master.is_refused()
+            || self.red.is_refused()
+            || self.green.is_refused()
+            || self.blue.is_refused()
+        {
             return None;
         }
         let luts = self.bake_luts();
-        Some(apply_channel_luts(canvas, &luts))
+        apply_channel_luts(canvas, &luts)
     }
 }
 
 /// Apply per-channel byte LUTs to a canvas in place.
-pub fn apply_channel_luts(canvas: &mut Canvas, luts: &[[u8; 256]; 3]) -> usize {
+/// `None` (unmutated) for inconsistent/oversized canvases,
+/// like every other tone pass.
+pub fn apply_channel_luts(canvas: &mut Canvas, luts: &[[u8; 256]; 3]) -> Option<usize> {
+    if !canvas_ok(canvas) {
+        return None;
+    }
     let mut changed = 0usize;
     for px in &mut canvas.pixels {
+        if *px >> 24 == 0 {
+            if *px != 0 {
+                *px = 0;
+                changed += 1;
+            }
+            continue;
+        }
         let [r, g, b] = channels(*px);
         let next = pack(
             *px,
@@ -318,7 +386,7 @@ pub fn apply_channel_luts(canvas: &mut Canvas, luts: &[[u8; 256]; 3]) -> usize {
             *px = next;
         }
     }
-    changed
+    Some(changed)
 }
 
 fn channel_histograms(canvas: &Canvas) -> [[u64; 256]; 3] {
@@ -382,7 +450,7 @@ pub fn histogram_match_luts(source: &Canvas, reference: &Canvas) -> Option<[[u8;
 /// histograms in place; returns changed-pixel count.
 pub fn match_histogram(canvas: &mut Canvas, reference: &Canvas) -> Option<usize> {
     let luts = histogram_match_luts(canvas, reference)?;
-    Some(apply_channel_luts(canvas, &luts))
+    apply_channel_luts(canvas, &luts)
 }
 
 /// Illuminant estimation strategy for white balance.
@@ -394,15 +462,17 @@ pub enum WhiteBalanceMethod {
     /// per channel, robust to a few hot pixels).
     WhitePatch,
     /// Minkowski-norm generalisation: `p = 1` is grey-world,
-    /// large `p` approaches white-patch. Clamped to `1..=12`.
+    /// large `p` approaches white-patch. `p` in `1..=12`,
+    /// else refused (proof21).
     ShadesOfGrey(f32),
 }
 
 /// Estimate per-channel white-balance gains for `canvas`
 /// (green-normalised: the green gain is 1.0, the photographic
-/// convention). Gains are clamped to `1/MAX_WB_GAIN..=
-/// MAX_WB_GAIN`. `None` when there is nothing opaque to
-/// measure.
+/// convention). `None` when there is nothing opaque to
+/// measure, `p` is out of range, or neutralising the cast
+/// would need a gain outside `1/MAX_WB_GAIN..=MAX_WB_GAIN`
+/// (a clamped gain would not neutralise it, proof21).
 pub fn estimate_white_balance(canvas: &Canvas, method: WhiteBalanceMethod) -> Option<[f32; 3]> {
     if !canvas_ok(canvas) {
         return None;
@@ -453,11 +523,10 @@ pub fn estimate_white_balance(canvas: &Canvas, method: WhiteBalanceMethod) -> Op
             est
         }
         WhiteBalanceMethod::ShadesOfGrey(p) => {
-            let p = if p.is_finite() {
-                p.clamp(1.0, 12.0)
-            } else {
-                6.0
-            } as f64;
+            if !(1.0..=12.0).contains(&p) {
+                return None;
+            }
+            let p = p as f64;
             let mut sums = [0f64; 3];
             let mut count = 0u64;
             for px in &canvas.pixels {
@@ -486,23 +555,26 @@ pub fn estimate_white_balance(canvas: &Canvas, method: WhiteBalanceMethod) -> Op
     let green = illuminant[1];
     let mut gains = [1.0f32; 3];
     for ch in 0..3 {
-        gains[ch] = ((green / illuminant[ch]) as f32).clamp(1.0 / MAX_WB_GAIN, MAX_WB_GAIN);
+        let gain = (green / illuminant[ch]) as f32;
+        if !(1.0 / MAX_WB_GAIN..=MAX_WB_GAIN).contains(&gain) {
+            return None;
+        }
+        gains[ch] = gain;
     }
     Some(gains)
 }
 
-/// Apply channel gains (clamped, alpha preserved) in place.
+/// Apply channel gains (each in `1/MAX_WB_GAIN..=
+/// MAX_WB_GAIN`, alpha preserved) in place. Out-of-range
+/// gains refuse unmutated (proof21).
 pub fn apply_gains(canvas: &mut Canvas, gains: [f32; 3]) -> Option<usize> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas)
+        || gains
+            .iter()
+            .any(|g| !(1.0 / MAX_WB_GAIN..=MAX_WB_GAIN).contains(g))
+    {
         return None;
     }
-    let gains = gains.map(|g| {
-        if g.is_finite() {
-            g.clamp(1.0 / MAX_WB_GAIN, MAX_WB_GAIN)
-        } else {
-            1.0
-        }
-    });
     let mut changed = 0usize;
     for px in &mut canvas.pixels {
         let c = channels(*px);
@@ -525,7 +597,7 @@ pub fn apply_gains(canvas: &mut Canvas, gains: [f32; 3]) -> Option<usize> {
 /// changed-pixel count, `None` on hostile geometry or an
 /// all-transparent canvas.
 pub fn transfer_color(canvas: &mut Canvas, reference: &Canvas, strength: f32) -> Option<usize> {
-    if !canvas_ok(canvas) || !canvas_ok(reference) {
+    if !canvas_ok(canvas) || !canvas_ok(reference) || !(0.0..=1.0).contains(&strength) {
         return None;
     }
     let stats = |c: &Canvas| -> Option<([f64; 3], [f64; 3])> {
@@ -568,17 +640,28 @@ pub fn transfer_color(canvas: &mut Canvas, reference: &Canvas, strength: f32) ->
     };
     let (src_mean, src_std) = stats(canvas)?;
     let (dst_mean, dst_std) = stats(reference)?;
-    let strength = clamp01(strength) as f64;
+    let strength = strength as f64;
     let mut changed = 0usize;
     for px in &mut canvas.pixels {
         if *px >> 24 == 0 {
+            // Canonicalise like the sibling passes: alpha-0
+            // stored RGB must not survive a successful pass
+            // (proof24).
+            if *px != 0 {
+                changed += 1;
+                *px = 0;
+            }
             continue;
         }
         let c = channels(*px);
         let mut out = [0u8; 3];
         for ch in 0..3 {
+            // Exact std ratio (proof21): clamping it to
+            // 0.1..=10 reported a transfer whose statistics
+            // did not match the reference. A flat source
+            // maps to the reference mean at any scale.
             let scale = if src_std[ch] > 1e-6 {
-                (dst_std[ch] / src_std[ch]).clamp(0.1, 10.0)
+                dst_std[ch] / src_std[ch]
             } else {
                 1.0
             };
@@ -623,35 +706,39 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
-/// Tone-map one normalised linear RGB triple.
+/// Tone-map one linear RGB triple (finite, non-negative;
+/// HDR values above 1 are the point of the operators).
+/// Exposure stops in `-8..=8`. Anything else reads
+/// `[NaN; 3]` (proof21) instead of a clamped/defaulted
+/// mapping. The operators are evaluated in f64 so huge
+/// finite inputs saturate honestly instead of overflowing
+/// `x * x` or being pre-clamped to an arbitrary ceiling.
 pub fn tone_map_rgb(linear: [f32; 3], operator: ToneMapOperator) -> [f32; 3] {
     let stops = match operator {
-        ToneMapOperator::Exposure(s) | ToneMapOperator::Reinhard(s) | ToneMapOperator::Aces(s) => {
-            if s.is_finite() {
-                s.clamp(-8.0, 8.0)
-            } else {
-                0.0
-            }
-        }
+        ToneMapOperator::Exposure(s) | ToneMapOperator::Reinhard(s) | ToneMapOperator::Aces(s) => s,
     };
-    let exposure = 2.0f32.powf(stops);
+    if !(-8.0..=8.0).contains(&stops) || linear.iter().any(|c| !c.is_finite() || *c < 0.0) {
+        return [f32::NAN; 3];
+    }
+    let exposure = 2.0f64.powf(stops as f64);
     linear.map(|c| {
-        let x = (if c.is_finite() { c.max(0.0) } else { 0.0 }) * exposure;
-        match operator {
+        let x = c as f64 * exposure;
+        let mapped = match operator {
             ToneMapOperator::Exposure(_) => x.clamp(0.0, 1.0),
             ToneMapOperator::Reinhard(_) => x / (1.0 + x),
             ToneMapOperator::Aces(_) => {
                 // Stephen Hill's fitted ACES approximation.
                 ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
             }
-        }
+        };
+        mapped as f32
     })
 }
 
 /// Tone-map a canvas in place (sRGB -> linear -> operator ->
 /// sRGB). Alpha preserved.
 pub fn tone_map_canvas(canvas: &mut Canvas, operator: ToneMapOperator) -> Option<usize> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || tone_map_rgb([0.0; 3], operator)[0].is_nan() {
         return None;
     }
     let mut changed = 0usize;
@@ -688,11 +775,12 @@ mod tests {
     }
 
     #[test]
-    fn hostile_points_degrade_to_identity() {
+    fn hostile_points_are_refused() {
+        // Proof21: no identity/sorted/dedup repair.
         let curve = ToneCurve::new(&[(f32::NAN, 0.5), (f32::INFINITY, 1.0)]);
-        assert!((curve.eval(0.37) - 0.37).abs() < 1e-6);
+        assert!(curve.points().is_empty() && curve.eval(0.37).is_nan());
         let dup = ToneCurve::new(&[(0.5, 0.2), (0.5, 0.8), (0.0, 0.0), (1.0, 1.0)]);
-        assert!(dup.is_monotone());
+        assert!(dup.points().is_empty() && !dup.is_monotone());
         assert_eq!(ToneCurve::identity().bake_lut()[128], 128);
     }
 
@@ -748,7 +836,6 @@ mod tests {
         for method in [
             WhiteBalanceMethod::WhitePatch,
             WhiteBalanceMethod::ShadesOfGrey(6.0),
-            WhiteBalanceMethod::ShadesOfGrey(f32::NAN),
         ] {
             let g = estimate_white_balance(&canvas, method).unwrap();
             assert!(g.iter().all(|v| v.is_finite() && *v > 0.0));
@@ -782,7 +869,7 @@ mod tests {
         // Reinhard maps 1.0 -> 0.5, huge values -> ~1.
         assert!((tone_map_rgb([1.0; 3], ToneMapOperator::Reinhard(0.0))[0] - 0.5).abs() < 1e-6);
         assert!(tone_map_rgb([1.0e6; 3], ToneMapOperator::Reinhard(0.0))[0] > 0.999);
-        assert!(tone_map_rgb([f32::NAN; 3], ToneMapOperator::Aces(0.0))[0].is_finite());
+        assert!(tone_map_rgb([f32::NAN; 3], ToneMapOperator::Aces(0.0))[0].is_nan());
         let mut canvas = Canvas::new(2, 2, 0xff80_8080);
         tone_map_canvas(&mut canvas, ToneMapOperator::Exposure(1.0)).unwrap();
         assert!(channels(canvas.pixels[0])[0] > 0x80);

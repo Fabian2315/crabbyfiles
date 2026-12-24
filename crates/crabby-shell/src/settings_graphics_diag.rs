@@ -181,10 +181,82 @@ fn check_field(field: &'static str, value: &str, max_len: usize) -> Result<(), G
     Ok(())
 }
 
+/// True only for a real calendar date in `YYYY-MM-DD` form
+/// (the documented driver-date format), years 1900..=2100.
+fn valid_driver_date(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        b[range].iter().try_fold(0u32, |acc, d| {
+            d.is_ascii_digit().then(|| acc * 10 + u32::from(d - b'0'))
+        })
+    };
+    let (Some(year), Some(month), Some(day)) = (num(0..4), num(5..7), num(8..10)) else {
+        return false;
+    };
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    day <= days
+}
+
 /// True when a driver version was not really reported.
 fn driver_missing(version: &str) -> bool {
     let v = version.trim();
-    v.is_empty() || v.eq_ignore_ascii_case("unknown")
+    v.is_empty()
+        || [
+            "unknown",
+            "n/a",
+            "na",
+            "-",
+            "none",
+            "not reported",
+            "not available",
+        ]
+        .iter()
+        .any(|m| v.eq_ignore_ascii_case(m))
+}
+
+/// One-line sanitised field for text export/problems
+/// (proof24): control/bidi/spoof stripped, whitespace
+/// collapsed, so a forged name cannot inject sections.
+fn clean_field(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        if c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    let mut clean = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Section titles inside a field are injection, however
+    // they were line-broken in the raw value.
+    for phrase in [
+        "System Information",
+        "Display Devices",
+        "Sound Devices",
+        "Input Devices",
+        "Problems / Notes",
+    ] {
+        loop {
+            let lower = clean.to_ascii_lowercase();
+            let Some(at) = lower.find(&phrase.to_ascii_lowercase()) else {
+                break;
+            };
+            clean.replace_range(at..at + phrase.len(), "[section]");
+        }
+    }
+    clean
 }
 
 /// One display adapter as reported by the backend. Empty
@@ -223,11 +295,12 @@ impl DisplayAdapter {
         Ok(())
     }
 
-    fn display_name(&self) -> &str {
-        if self.name.trim().is_empty() {
-            "Unnamed display adapter"
+    fn display_name(&self) -> String {
+        let clean = clean_field(&self.name);
+        if clean.is_empty() {
+            "Unnamed display adapter".into()
         } else {
-            &self.name
+            clean
         }
     }
 }
@@ -347,6 +420,11 @@ impl GraphicsDiagReport {
     /// Everything the backend failed to report, in plain words.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
+        // An invalid report is itself a problem (proof24):
+        // never "No problems found" for a forged report.
+        if let Err(e) = self.validate() {
+            out.push(format!("Report data is invalid: {e}"));
+        }
         if self.os_build.trim().is_empty() {
             out.push("OS build was not reported".into());
         }
@@ -366,6 +444,11 @@ impl GraphicsDiagReport {
             }
             if adapter.driver_date.trim().is_empty() {
                 out.push(format!("{name}: driver date was not reported"));
+            } else if !valid_driver_date(&adapter.driver_date) {
+                out.push(format!(
+                    "{name}: driver date {:?} is not a valid YYYY-MM-DD date",
+                    adapter.driver_date.trim()
+                ));
             }
             if adapter.vram_mb == 0 {
                 out.push(format!("{name}: video memory was not reported"));
@@ -376,6 +459,21 @@ impl GraphicsDiagReport {
             if adapter.outputs == 0 {
                 out.push(format!("{name}: no display outputs were reported"));
             }
+            if adapter.vendor.trim().is_empty() {
+                out.push(format!("{name}: vendor was not reported"));
+            }
+            if adapter.outputs > MAX_OUTPUTS {
+                out.push(format!(
+                    "{name}: implausible output count {}",
+                    adapter.outputs
+                ));
+            }
+            if adapter.vram_mb > MAX_VRAM_MB {
+                out.push(format!(
+                    "{name}: implausible video memory {} MB",
+                    adapter.vram_mb
+                ));
+            }
         }
         for device in &self.sound_devices {
             if device.name.trim().is_empty() {
@@ -383,7 +481,7 @@ impl GraphicsDiagReport {
             } else if driver_missing(&device.driver_version) {
                 out.push(format!(
                     "{}: driver version is empty or unknown",
-                    device.name
+                    clean_field(&device.name)
                 ));
             }
         }
@@ -501,6 +599,13 @@ impl GraphicsDiagReport {
         let mut report = GraphicsDiagReport::default();
         let mut section = Section::None;
         let mut skipped = 0usize;
+        // Whether the current device block is open (its
+        // header was accepted) and which singleton fields
+        // it already supplied (proof16): fields of a
+        // rejected card/device must not shift onto the
+        // previous one, and duplicates are first-wins.
+        let (mut display_open, mut sound_open, mut input_open) = (false, false, false);
+        let mut seen_fields: Vec<&'static str> = Vec::new();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.chars().all(|c| c == '-') {
@@ -537,58 +642,90 @@ impl GraphicsDiagReport {
                 let (key, value) = line.split_once(':')?;
                 let value = value.trim();
                 let value = if value == "Not reported" { "" } else { value };
+                // Singleton field gate: open block + first use.
+                let field = |open: bool, name: &'static str, seen: &mut Vec<&'static str>| {
+                    if !open || seen.contains(&name) {
+                        return None;
+                    }
+                    seen.push(name);
+                    Some(())
+                };
                 match (&section, key.trim()) {
-                    (Section::System, "OS Build") => report.os_build = value.to_string(),
+                    (Section::System, "OS Build") => {
+                        field(true, "os_build", &mut seen_fields)?;
+                        report.os_build = value.to_string();
+                    }
                     (Section::System, "DirectX Equivalent") => {
-                        report.directx_equivalent = value.to_string()
+                        field(true, "directx", &mut seen_fields)?;
+                        report.directx_equivalent = value.to_string();
                     }
                     (Section::Display, "Card name") => {
-                        report
+                        seen_fields.retain(|f| !f.starts_with("display."));
+                        display_open = report
                             .record_adapter(DisplayAdapter {
                                 name: value.to_string(),
                                 ..DisplayAdapter::default()
                             })
-                            .ok()?;
+                            .is_ok();
+                        if !display_open {
+                            return None;
+                        }
                     }
                     (Section::Display, "Vendor") => {
-                        report.adapters.last_mut()?.vendor = value.to_string()
+                        field(display_open, "display.vendor", &mut seen_fields)?;
+                        report.adapters.last_mut()?.vendor = value.to_string();
                     }
                     (Section::Display, "Driver Version") => {
-                        report.adapters.last_mut()?.driver_version = value.to_string()
+                        field(display_open, "display.driver", &mut seen_fields)?;
+                        report.adapters.last_mut()?.driver_version = value.to_string();
                     }
                     (Section::Display, "Driver Date") => {
-                        report.adapters.last_mut()?.driver_date = value.to_string()
+                        field(display_open, "display.date", &mut seen_fields)?;
+                        report.adapters.last_mut()?.driver_date = value.to_string();
                     }
                     (Section::Display, "VRAM MB") => {
-                        report.adapters.last_mut()?.vram_mb = value.parse().ok()?
+                        field(display_open, "display.vram", &mut seen_fields)?;
+                        report.adapters.last_mut()?.vram_mb = value.parse().ok()?;
                     }
                     (Section::Display, "Feature Level") => {
-                        report.adapters.last_mut()?.feature_level = FeatureLevel::from_slug(value)?
+                        field(display_open, "display.feature", &mut seen_fields)?;
+                        report.adapters.last_mut()?.feature_level = FeatureLevel::from_slug(value)?;
                     }
                     (Section::Display, "Outputs") => {
-                        report.adapters.last_mut()?.outputs = value.parse().ok()?
+                        field(display_open, "display.outputs", &mut seen_fields)?;
+                        report.adapters.last_mut()?.outputs = value.parse().ok()?;
                     }
                     (Section::Sound, "Description") => {
-                        report
+                        seen_fields.retain(|f| !f.starts_with("sound."));
+                        sound_open = report
                             .record_sound_device(SoundDevice {
                                 name: value.to_string(),
                                 ..SoundDevice::default()
                             })
-                            .ok()?;
+                            .is_ok();
+                        if !sound_open {
+                            return None;
+                        }
                     }
                     (Section::Sound, "Driver Version") => {
-                        report.sound_devices.last_mut()?.driver_version = value.to_string()
+                        field(sound_open, "sound.driver", &mut seen_fields)?;
+                        report.sound_devices.last_mut()?.driver_version = value.to_string();
                     }
                     (Section::Input, "Device Name") => {
-                        report
+                        seen_fields.retain(|f| !f.starts_with("input."));
+                        input_open = report
                             .record_input_device(InputDevice {
                                 name: value.to_string(),
                                 ..InputDevice::default()
                             })
-                            .ok()?;
+                            .is_ok();
+                        if !input_open {
+                            return None;
+                        }
                     }
                     (Section::Input, "Kind") => {
-                        report.input_devices.last_mut()?.kind = InputKind::from_slug(value)?
+                        field(input_open, "input.kind", &mut seen_fields)?;
+                        report.input_devices.last_mut()?.kind = InputKind::from_slug(value)?;
                     }
                     _ => return None,
                 }
@@ -603,31 +740,43 @@ impl GraphicsDiagReport {
     }
 }
 
-fn reported(value: &str) -> &str {
-    if value.trim().is_empty() {
-        "Not reported"
+fn reported(value: &str) -> String {
+    let clean = clean_field(value);
+    if clean.is_empty() {
+        "Not reported".into()
     } else {
-        value
+        clean
     }
 }
 
 /// Join lines without exceeding `MAX_TEXT_BYTES`; whole lines
 /// are dropped rather than cut mid-line.
 fn bounded(lines: Vec<String>) -> String {
+    // Reserve room for a truncation marker (proof24):
+    // dropped lines are named, never silent.
+    const MARKER: &str = "[report truncated]";
     let mut out = String::new();
+    let mut truncated = false;
     for line in lines {
         let extra = if out.is_empty() {
             line.len()
         } else {
             line.len() + 1
         };
-        if out.len() + extra > MAX_TEXT_BYTES {
+        if out.len() + extra + MARKER.len() + 1 > MAX_TEXT_BYTES {
+            truncated = true;
             break;
         }
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(&line);
+    }
+    if truncated {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(MARKER);
     }
     out
 }
@@ -827,5 +976,104 @@ mod rows_tests {
         ] {
             assert!(rows.iter().any(|r| r.id == id), "missing {id}");
         }
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_garbage_driver_date_is_a_problem_not_a_clean_report() {
+        let report = GraphicsDiagReport {
+            adapters: vec![DisplayAdapter {
+                name: "GPU".into(),
+                vendor: "Vendor".into(),
+                driver_version: "1.0".into(),
+                driver_date: "banana".into(),
+                vram_mb: 8192,
+                feature_level: FeatureLevel::D3d12,
+                outputs: 1,
+            }],
+            os_build: "26100".into(),
+            directx_equivalent: "DirectX 12".into(),
+            ..GraphicsDiagReport::default()
+        };
+        assert!(
+            report.problems().iter().any(|p| p.contains("driver date")),
+            "unparseable driver date counted as reported: {:?}",
+            report.problems()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_rejected_adapter_fields_do_not_shift_onto_previous() {
+        let long_name = "x".repeat(200);
+        let text = format!(
+            "Display Devices\nCard name: GPU A\nVendor: VendorA\nDriver Version: 1.0\nVRAM MB: 8192\n\
+             Card name: {long_name}\nVendor: EvilCorp\nDriver Version: 9.9\nVRAM MB: 999\n"
+        );
+        let (report, skipped) = GraphicsDiagReport::from_text(&text).unwrap();
+        assert_eq!(report.adapters.len(), 1);
+        let a = &report.adapters[0];
+        assert_eq!(
+            a.vendor, "VendorA",
+            "rejected card vendor overwrote previous"
+        );
+        assert_eq!(a.driver_version, "1.0");
+        assert_eq!(a.vram_mb, 8192);
+        assert!(
+            skipped >= 4,
+            "rejected card + orphan fields not counted: {skipped}"
+        );
+    }
+
+    #[test]
+    fn proof16_duplicate_adapter_field_first_wins() {
+        let text = "Display Devices\nCard name: GPU A\nVendor: VendorA\nVendor: EvilCorp\n";
+        let (report, skipped) = GraphicsDiagReport::from_text(text).unwrap();
+        assert_eq!(
+            report.adapters[0].vendor, "VendorA",
+            "duplicate field last-won"
+        );
+        assert_eq!(skipped, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_invalid_report_never_no_problems_and_no_injection() {
+        let mut report = GraphicsDiagReport {
+            os_build: "26100".into(),
+            directx_equivalent: "DirectX 12".into(),
+            ..GraphicsDiagReport::default()
+        };
+        report.adapters.push(DisplayAdapter {
+            name: "GPU\nSound Devices\nDescription: Evil".into(),
+            vendor: String::new(),
+            driver_version: "n/a".into(),
+            driver_date: "2026-11-02".into(),
+            vram_mb: MAX_VRAM_MB + 1,
+            feature_level: FeatureLevel::D3d12,
+            outputs: MAX_OUTPUTS + 1,
+        });
+        assert!(report.validate().is_err());
+        assert!(
+            !report.problems().is_empty(),
+            "invalid report claimed no problems"
+        );
+        let text = report.to_text();
+        assert!(!text.contains("No problems found."), "{text}");
+        assert_eq!(
+            text.matches("Sound Devices").count(),
+            1,
+            "injected section: {text}"
+        );
     }
 }

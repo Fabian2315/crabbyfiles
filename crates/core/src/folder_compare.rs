@@ -24,10 +24,44 @@
 //! - Scanning and applying are bounded (entry cap, depth cap)
 //!   and cancellable; hitting a bound sets `truncated` instead
 //!   of silently claiming a complete result.
-//! - Case-insensitive name collisions inside one tree (two names
-//!   that are the same on Windows/macOS default volumes) are
-//!   reported, because syncing them to such a volume would lose
-//!   one of the files.
+//! - Name collisions inside one tree, or across the two trees,
+//!   are reported under both equivalences that real volumes
+//!   merge: Windows case equivalence (case fold + trailing
+//!   dot/space trim) and canonical/normalization equivalence
+//!   (NFC vs NFD and friends, the APFS/HFS+ rule). Syncing such
+//!   a pair to a volume that merges it would lose one of the
+//!   files, so sync planning conflicts every colliding path
+//!   instead of copying or deleting it. The two equivalences
+//!   are checked separately, never merged into one key: they
+//!   are not transitive together (`cafe\u{301}.` collides with
+//!   NFC `caf\u{e9}` on Windows, NFC collides with NFD on APFS,
+//!   yet `cafe\u{301}.` and NFD coexist on both).
+//! - Rename/move candidates: an only-left and an only-right
+//!   regular file with equal size and equal SHA-256 are paired
+//!   in `renames` (hashing one-sided files only when an opposite
+//!   one-sided file shares their size, so the extra reads stay
+//!   bounded by plausible matches). Pairing is deterministic;
+//!   buckets with more than one candidate on either side are
+//!   flagged `ambiguous` instead of pretending the pairing is
+//!   known. Zero-byte files are never paired (every empty file
+//!   matches every other), a rename-plus-edit is not detected,
+//!   and `FolderHashMode::Never` reports no renames at all:
+//!   size+mtime is not proof of identity. Sync planning is
+//!   unchanged (copy+delete stays correct, just not minimal).
+//! - Non-UTF-8 names (legacy-encoded volumes) are compared
+//!   byte-exactly, not skipped: relative paths percent-escape
+//!   each invalid byte as `%NN` (and a literal `%` as `%25`, so
+//!   the encoding is injective and a real file named like an
+//!   escape stays distinct). Hashing and sync-apply decode the
+//!   escapes back to the exact OS name; crafted escapes that
+//!   decode to a separator, NUL, or `..` are refused, so a plan
+//!   still cannot escape its root. On non-Unix hosts a name
+//!   with unpaired surrogates has no byte form to escape and
+//!   keeps the old partial-scan treatment.
+//! - Any scan failure (unreadable folder, vanished entry) marks
+//!   the report `truncated`: an unseen subtree must never read
+//!   as identical, and mirror deletes are refused from a scan
+//!   that may have missed the very file it would delete.
 //!
 //! Honest limits: content identity is SHA-256 when hashing is
 //! enabled, otherwise size+mtime (the classic quick check, which
@@ -45,7 +79,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::namecheck::windows_equivalence_key;
+use crate::dup_detect::escape_display_text;
+use crate::namecheck::{normalization_equivalence_key, windows_equivalence_key};
 use crate::sha256::Sha256;
 
 /// Default cap on entries scanned per side.
@@ -195,6 +230,64 @@ pub struct FolderCompareFailure {
     pub message: String,
 }
 
+/// A probable rename/move: same content, different relative
+/// path on each side. Advisory only; see module docs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderRenameCandidate {
+    pub left_rel: String,
+    pub right_rel: String,
+    pub size: u64,
+    pub sha256_hex: String,
+    /// More than one same-content candidate existed on a side,
+    /// so this pairing is a deterministic guess, not a fact.
+    pub ambiguous: bool,
+    /// Paths differ only by case-equivalence (e.g. `Case.txt`
+    /// vs `case.txt`): also a case collision; sync planning
+    /// conflicts it rather than copying/deleting.
+    pub case_only: bool,
+    /// Paths differ only by canonical/normalization
+    /// equivalence (e.g. NFC `caf\u{e9}.txt` vs NFD
+    /// `cafe\u{301}.txt`) and not by Windows case equivalence:
+    /// also a normalization collision; sync planning conflicts
+    /// it rather than copying/deleting, because on APFS/HFS+
+    /// the copy-then-delete pair destroys the surviving file.
+    pub normalization_only: bool,
+}
+
+/// Which volume rule merges two distinct relative paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderNameCollisionKind {
+    /// Windows case equivalence: Unicode case fold after
+    /// trailing dot/space trim (`Case.txt` vs `case.txt`,
+    /// `notes.` vs `notes`).
+    Case,
+    /// Canonical/normalization equivalence: decomposed,
+    /// combining-class ordered, case-folded (NFC vs NFD).
+    /// Trailing dots/spaces stay distinct, as on APFS.
+    Normalization,
+}
+
+impl FolderNameCollisionKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FolderNameCollisionKind::Case => "case",
+            FolderNameCollisionKind::Normalization => "normalization",
+        }
+    }
+}
+
+/// One group of distinct relative paths that a real volume
+/// would merge into a single name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderNameCollision {
+    pub kind: FolderNameCollisionKind,
+    /// `"left"`, `"right"`, or `"both"` (the group only forms
+    /// across the two trees).
+    pub side: &'static str,
+    /// The colliding relative paths, sorted.
+    pub paths: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct FolderCompareReport {
     pub left_root: PathBuf,
@@ -206,9 +299,29 @@ pub struct FolderCompareReport {
     /// A bound (entries/depth) cut the scan short.
     pub truncated: bool,
     pub cancelled: bool,
-    /// Groups of relative paths inside one tree that collide on
-    /// case-insensitive volumes, as (side, paths).
+    /// Groups of relative paths that collide on
+    /// case-insensitive volumes, as (side, paths). Kept as the
+    /// case-only view of `name_collisions` for existing
+    /// consumers.
     pub case_collisions: Vec<(&'static str, Vec<String>)>,
+    /// Groups of relative paths that collide under canonical/
+    /// normalization equivalence (NFC vs NFD), as (side,
+    /// paths): the normalization-only view of
+    /// `name_collisions`.
+    pub normalization_collisions: Vec<(&'static str, Vec<String>)>,
+    /// Every name-collision group under either equivalence,
+    /// typed. A path may appear in one group of each kind
+    /// (the equivalences are not transitive together, so the
+    /// groups are never merged).
+    pub name_collisions: Vec<FolderNameCollision>,
+    /// Probable renames/moves between one-sided files.
+    pub renames: Vec<FolderRenameCandidate>,
+    /// Entries whose relative path carries a percent-escaped
+    /// non-UTF-8 name component (chief1511). Such entries are
+    /// compared and synced byte-exactly; the count lets UIs and
+    /// agents name the encoding instead of showing `%NN` text
+    /// unexplained.
+    pub non_utf8_entries: usize,
 }
 
 impl FolderCompareReport {
@@ -258,6 +371,143 @@ fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> io::Result<String>
     Ok(crate::sha256::to_hex(&hasher.finalize()))
 }
 
+/// Percent-escape one entry name for a relative compare path
+/// (chief1511). Valid UTF-8 is preserved with a literal `%`
+/// escaped as `%25`; each byte that is not part of a valid
+/// UTF-8 sequence becomes `%NN` (uppercase hex). The encoding
+/// is injective over byte names: `bad-\xff.txt` and
+/// `bad-\xfe.txt` stay distinct, and a real file literally
+/// named `bad-%FF.txt` encodes as `bad-%25FF.txt`, distinct
+/// from both. Returns `None` only where the OS name has no
+/// byte form to escape (non-Unix unpaired surrogates).
+pub fn encode_compare_name(name: &std::ffi::OsStr) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(encode_name_bytes(name.as_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_str().map(|text| text.replace('%', "%25"))
+    }
+}
+
+#[cfg(unix)]
+fn encode_name_bytes(bytes: &[u8]) -> String {
+    fn push_valid(out: &mut String, text: &str) {
+        for ch in text.chars() {
+            if ch == '%' {
+                out.push_str("%25");
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                push_valid(&mut out, text);
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                // `valid` is a char boundary by construction.
+                push_valid(&mut out, std::str::from_utf8(&rest[..valid]).unwrap_or(""));
+                let invalid_len = e.error_len().unwrap_or(rest.len() - valid);
+                for byte in &rest[valid..valid + invalid_len] {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+                rest = &rest[valid + invalid_len..];
+            }
+        }
+    }
+}
+
+/// True when a relative compare path carries a percent-escaped
+/// non-UTF-8 component (an escape of a byte >= 0x80; invalid
+/// UTF-8 bytes are never ASCII, and a literal `%` is `%25`).
+pub fn compare_rel_has_non_utf8(rel: &str) -> bool {
+    rel.split('/').any(|part| {
+        let bytes = part.as_bytes();
+        bytes.windows(3).any(|w| {
+            w[0] == b'%'
+                && matches!(w[1], b'8' | b'9' | b'A'..=b'F' | b'a'..=b'f')
+                && w[2].is_ascii_hexdigit()
+        })
+    })
+}
+
+/// Decode a relative compare path back to the exact relative
+/// OS path (chief1511), or `None` when it is unsafe: empty,
+/// absolute, `.`/`..` (literal or escape-decoded), a decoded
+/// separator or NUL, a literal backslash/colon (Windows
+/// separator/drive syntax), or — on non-Unix hosts — a decoded
+/// name that is not valid UTF-8 or carries a separator. A bare
+/// `%` not followed by two hex digits stays literal, so
+/// pre-encoding plans naming a literal `%` file still resolve.
+pub fn decode_compare_rel(rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for part in rel.split('/') {
+        out.push(decode_compare_component(part)?);
+    }
+    Some(out)
+}
+
+fn decode_compare_component(part: &str) -> Option<std::ffi::OsString> {
+    if part.is_empty() || part == "." || part == ".." {
+        return None;
+    }
+    // Literal Windows separators / drive syntax stay refused
+    // exactly as before encoding existed; an escaped `%5C` /
+    // `%3A` is judged on its decoded byte below.
+    if part.contains('\\') || part.contains(':') {
+        return None;
+    }
+    let bytes = part.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if decoded.is_empty()
+        || decoded == b"."
+        || decoded == b".."
+        || decoded.contains(&b'/')
+        || decoded.contains(&0)
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(decoded))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = String::from_utf8(decoded).ok()?;
+        if text.contains('\\') || text.contains(':') {
+            return None;
+        }
+        Some(std::ffi::OsString::from(text))
+    }
+}
+
 struct ScanSide {
     map: BTreeMap<String, FolderSideInfo>,
     failures: Vec<FolderCompareFailure>,
@@ -296,6 +546,29 @@ fn scan_side(
         truncated: false,
         cancelled: false,
     };
+    if opts.max_depth == 0 {
+        // Depth zero scans nothing; honest truncation when the
+        // root holds anything visible (or cannot be read).
+        out.truncated = match fs::read_dir(root) {
+            Ok(mut read) => read.any(|entry| match entry {
+                Ok(entry) => {
+                    opts.include_hidden || !entry.file_name().to_string_lossy().starts_with('.')
+                }
+                Err(_) => true,
+            }),
+            Err(e) => {
+                record_failure(
+                    &mut out.failures,
+                    &mut out.total_failures,
+                    side,
+                    "",
+                    e.to_string(),
+                );
+                true
+            }
+        };
+        return out;
+    }
     // Iterative DFS: (abs dir, rel prefix, depth of children).
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 1)];
     while let Some((dir, prefix, depth)) = stack.pop() {
@@ -306,6 +579,9 @@ fn scan_side(
         let read = match fs::read_dir(&dir) {
             Ok(r) => r,
             Err(e) => {
+                // Unseen subtree: partial scan (chief2341), so
+                // identical claims and mirror deletes are off.
+                out.truncated = true;
                 record_failure(
                     &mut out.failures,
                     &mut out.total_failures,
@@ -326,6 +602,7 @@ fn scan_side(
             let child = match child {
                 Ok(c) => c,
                 Err(e) => {
+                    out.truncated = true;
                     record_failure(
                         &mut out.failures,
                         &mut out.total_failures,
@@ -336,7 +613,24 @@ fn scan_side(
                     continue;
                 }
             };
-            let name = child.file_name().to_string_lossy().into_owned();
+            // A non-UTF-8 name is percent-escaped byte-exactly
+            // (chief1511), never lossy-merged with a distinct
+            // name and never skipped: it compares, hashes, and
+            // syncs like any other entry. Only a name with no
+            // byte form to escape (non-Unix unpaired
+            // surrogates) keeps the partial-scan treatment, so
+            // mirror deletes stay refused for what was unseen.
+            let Some(name) = encode_compare_name(&child.file_name()) else {
+                out.truncated = true;
+                record_failure(
+                    &mut out.failures,
+                    &mut out.total_failures,
+                    side,
+                    &prefix,
+                    "name cannot be represented byte-exactly on this platform; entry skipped and scan marked partial".into(),
+                );
+                continue;
+            };
             if !opts.include_hidden && name.starts_with('.') {
                 continue;
             }
@@ -353,6 +647,7 @@ fn scan_side(
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
+                    out.truncated = true;
                     record_failure(
                         &mut out.failures,
                         &mut out.total_failures,
@@ -365,8 +660,14 @@ fn scan_side(
             };
             let ft = meta.file_type();
             let (kind, size, link_target) = if ft.is_symlink() {
+                // Non-UTF-8 targets render via Debug escaping so
+                // two distinct targets never compare identical
+                // through lossy decoding (chief1641).
                 let target = fs::read_link(&path)
-                    .map(|t| t.to_string_lossy().into_owned())
+                    .map(|t| match t.to_str() {
+                        Some(text) => text.to_string(),
+                        None => format!("{t:?}"),
+                    })
                     .ok();
                 (FolderCompareKind::Symlink, 0, target)
             } else if ft.is_dir() {
@@ -388,7 +689,23 @@ fn scan_side(
             );
             if kind == FolderCompareKind::Directory {
                 if depth >= opts.max_depth {
-                    out.truncated = true;
+                    // Truncated only when something is actually
+                    // omitted: an empty (or hidden-only, when
+                    // hidden are excluded) folder at the bound
+                    // omits nothing (chief1641).
+                    let omits = match fs::read_dir(&path) {
+                        Ok(mut read) => read.any(|entry| match entry {
+                            Ok(entry) => {
+                                opts.include_hidden
+                                    || !entry.file_name().to_string_lossy().starts_with('.')
+                            }
+                            Err(_) => true,
+                        }),
+                        Err(_) => true,
+                    };
+                    if omits {
+                        out.truncated = true;
+                    }
                 } else {
                     stack.push((path, rel, depth + 1));
                 }
@@ -398,27 +715,105 @@ fn scan_side(
     out
 }
 
-fn case_collisions(
+/// Equivalence key for one relative path under one volume
+/// rule (per component, so a colliding parent folder makes
+/// same-named children collide too).
+fn rel_equivalence_key(rel: &str, kind: FolderNameCollisionKind) -> String {
+    let key = match kind {
+        FolderNameCollisionKind::Case => windows_equivalence_key,
+        FolderNameCollisionKind::Normalization => normalization_equivalence_key,
+    };
+    rel.split('/').map(key).collect::<Vec<_>>().join("/")
+}
+
+/// Groups of distinct relative paths in one tree that collide
+/// under `kind`.
+fn name_collisions_in(
     side: &'static str,
     map: &BTreeMap<String, FolderSideInfo>,
-) -> Vec<(&'static str, Vec<String>)> {
-    // Group by equivalence key of the whole relative path; two
-    // distinct rels with one key collide on case-insensitive
-    // volumes.
+    kind: FolderNameCollisionKind,
+) -> Vec<FolderNameCollision> {
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for rel in map.keys() {
-        let key = rel
-            .split('/')
-            .map(windows_equivalence_key)
-            .collect::<Vec<_>>()
-            .join("/");
-        groups.entry(key).or_default().push(rel.clone());
+        groups
+            .entry(rel_equivalence_key(rel, kind))
+            .or_default()
+            .push(rel.clone());
     }
     groups
         .into_values()
         .filter(|v| v.len() > 1)
-        .map(|v| (side, v))
+        .map(|mut paths| {
+            paths.sort();
+            FolderNameCollision { kind, side, paths }
+        })
         .collect()
+}
+
+/// Distinct relative paths across BOTH trees that collide
+/// under `kind`: left `Case.txt` (or NFC `caf\u{e9}.txt`) vs
+/// right `case.txt` (or NFD) is neither OnlyLeft/OnlyRight-safe
+/// nor visible to the within-tree check, yet copy-then-delete
+/// on a volume that merges the pair destroys the surviving
+/// file.
+fn cross_name_collisions(
+    l: &BTreeMap<String, FolderSideInfo>,
+    r: &BTreeMap<String, FolderSideInfo>,
+    kind: FolderNameCollisionKind,
+) -> Vec<FolderNameCollision> {
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in l.keys().chain(r.keys()) {
+        let group = groups.entry(rel_equivalence_key(rel, kind)).or_default();
+        if !group.contains(rel) {
+            group.push(rel.clone());
+        }
+    }
+    groups
+        .into_values()
+        .filter(|v| v.len() > 1)
+        .map(|mut paths| {
+            paths.sort();
+            FolderNameCollision {
+                kind,
+                side: "both",
+                paths,
+            }
+        })
+        .collect()
+}
+
+/// Every collision group under both equivalences: within-left,
+/// within-right, then cross-tree groups whose path set is not
+/// already covered by a within-tree group of the same kind.
+fn all_name_collisions(
+    l: &BTreeMap<String, FolderSideInfo>,
+    r: &BTreeMap<String, FolderSideInfo>,
+) -> Vec<FolderNameCollision> {
+    let mut out = Vec::new();
+    for kind in [
+        FolderNameCollisionKind::Case,
+        FolderNameCollisionKind::Normalization,
+    ] {
+        let mut groups = name_collisions_in("left", l, kind);
+        groups.extend(name_collisions_in("right", r, kind));
+        for group in cross_name_collisions(l, r, kind) {
+            if !groups.iter().any(|existing| existing.paths == group.paths) {
+                groups.push(group);
+            }
+        }
+        out.extend(groups);
+    }
+    out
+}
+
+/// Which side is newer, in i128 so extreme mtimes/tolerances
+/// cannot overflow (chief1641).
+fn newer_side(left: Option<i64>, right: Option<i64>, tol: i128) -> Option<bool> {
+    match (left, right) {
+        (Some(x), Some(y)) if x as i128 - y as i128 > tol => Some(true),
+        (Some(x), Some(y)) if y as i128 - x as i128 > tol => Some(false),
+        _ => None,
+    }
 }
 
 /// Compare two directory trees. Roots must exist and be
@@ -446,32 +841,70 @@ pub fn compare_folders(
     // digest to decide identity (one-sided files are already
     // classified). `Always` also hashes those, for manifests/UI.
     let need_hash = |l: &FolderSideInfo, r: &FolderSideInfo| -> bool {
-        if l.kind != FolderCompareKind::File || r.kind != FolderCompareKind::File {
-            return false;
-        }
         match opts.hash {
             FolderHashMode::Never => false,
-            FolderHashMode::Always => true,
-            FolderHashMode::WhenSizeMatches => l.size == r.size,
+            // Always means every regular file, including the
+            // file side of a type conflict (chief1641).
+            FolderHashMode::Always => {
+                l.kind == FolderCompareKind::File || r.kind == FolderCompareKind::File
+            }
+            FolderHashMode::WhenSizeMatches => {
+                l.kind == FolderCompareKind::File
+                    && r.kind == FolderCompareKind::File
+                    && l.size == r.size
+            }
         }
     };
     let mut failures = std::mem::take(&mut l.failures);
     failures.extend(std::mem::take(&mut r.failures));
     let mut total_failures = l.total_failures + r.total_failures;
     let mut cancelled = l.cancelled || r.cancelled;
+    // Pairs where hashing was attempted but a digest is missing
+    // afterwards: identity is unproven, never Identical
+    // (chief1641).
+    let mut hash_unproven: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if !cancelled && opts.hash != FolderHashMode::Never {
-        let rels: Vec<String> = l
+        // Always hashes one-sided files on both sides, not just
+        // the left (chief1641: the right-only branch was
+        // missing, so manifests were asymmetric).
+        // One-sided files hash when Always, or when an opposite
+        // one-sided file shares their (nonzero) size: the
+        // rename-candidate tier, bounded by plausible matches.
+        let one_sided_sizes =
+            |mine: &BTreeMap<String, FolderSideInfo>, theirs: &BTreeMap<String, FolderSideInfo>| {
+                mine.iter()
+                    .filter(|(rel, info)| {
+                        info.kind == FolderCompareKind::File
+                            && info.size > 0
+                            && !theirs.contains_key(*rel)
+                    })
+                    .map(|(_, info)| info.size)
+                    .collect::<std::collections::BTreeSet<u64>>()
+            };
+        let left_only_sizes = one_sided_sizes(&l.map, &r.map);
+        let right_only_sizes = one_sided_sizes(&r.map, &l.map);
+        let mut rels: Vec<String> = l
             .map
             .keys()
+            .chain(r.map.keys())
             .filter(|rel| match (l.map.get(*rel), r.map.get(*rel)) {
                 (Some(a), Some(b)) => need_hash(a, b),
                 (Some(a), None) => {
-                    opts.hash == FolderHashMode::Always && a.kind == FolderCompareKind::File
+                    a.kind == FolderCompareKind::File
+                        && (opts.hash == FolderHashMode::Always
+                            || right_only_sizes.contains(&a.size))
+                }
+                (None, Some(a)) => {
+                    a.kind == FolderCompareKind::File
+                        && (opts.hash == FolderHashMode::Always
+                            || left_only_sizes.contains(&a.size))
                 }
                 _ => false,
             })
             .cloned()
             .collect();
+        rels.sort();
+        rels.dedup();
         for rel in rels {
             if cancel.load(Ordering::SeqCst) {
                 cancelled = true;
@@ -482,7 +915,16 @@ pub fn compare_folders(
                 if !is_file {
                     continue;
                 }
-                match hash_file_cancellable(&root.join(&rel), cancel) {
+                let hash_path = join_rel(root, &rel);
+                match hash_path
+                    .as_deref()
+                    .map(|path| hash_file_cancellable(path, cancel))
+                    .unwrap_or_else(|| {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unsafe relative path; refused",
+                        ))
+                    }) {
                     Ok(hex) => {
                         if let Some(info) = map.get_mut(&rel) {
                             info.sha256_hex = Some(hex);
@@ -491,13 +933,16 @@ pub fn compare_folders(
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                         cancelled = true;
                     }
-                    Err(e) => record_failure(
-                        &mut failures,
-                        &mut total_failures,
-                        side,
-                        &rel,
-                        format!("hash failed: {e}"),
-                    ),
+                    Err(e) => {
+                        hash_unproven.insert(rel.clone());
+                        record_failure(
+                            &mut failures,
+                            &mut total_failures,
+                            side,
+                            &rel,
+                            format!("hash failed: {e}"),
+                        )
+                    }
                 }
             }
             if cancelled {
@@ -506,7 +951,7 @@ pub fn compare_folders(
         }
     }
 
-    let tol = opts.mtime_tolerance_secs as i64;
+    let tol = opts.mtime_tolerance_secs as i128;
     let mut entries = Vec::new();
     let mut summary = FolderCompareSummary::default();
     let mut all_rels: Vec<&String> = l.map.keys().chain(r.map.keys()).collect();
@@ -538,28 +983,36 @@ pub fn compare_folders(
                         format!("{} on left, {} on right", a.kind.label(), b.kind.label()),
                     )
                 } else if a.kind == FolderCompareKind::Symlink {
+                    // Link mtimes drive update/two-way planning
+                    // exactly like file mtimes (chief1641:
+                    // previously always None, so update mode
+                    // overwrote newer links and two-way always
+                    // conflicted).
+                    let newer = newer_side(a.mtime_secs, b.mtime_secs, tol);
                     if a.link_target == b.link_target {
                         (
                             FolderCompareStatus::Identical,
-                            None,
+                            newer,
                             "same link target".into(),
                         )
                     } else {
                         (
                             FolderCompareStatus::Different,
-                            None,
+                            newer,
                             "link target differs".into(),
                         )
                     }
                 } else if a.kind != FolderCompareKind::File {
                     (FolderCompareStatus::Identical, None, "same kind".into())
                 } else {
-                    let newer = match (a.mtime_secs, b.mtime_secs) {
-                        (Some(x), Some(y)) if x - y > tol => Some(true),
-                        (Some(x), Some(y)) if y - x > tol => Some(false),
-                        _ => None,
-                    };
-                    if let (Some(ha), Some(hb)) = (&a.sha256_hex, &b.sha256_hex) {
+                    let newer = newer_side(a.mtime_secs, b.mtime_secs, tol);
+                    if hash_unproven.contains(rel.as_str()) {
+                        (
+                            FolderCompareStatus::Different,
+                            newer,
+                            "hash unavailable; identity unproven".into(),
+                        )
+                    } else if let (Some(ha), Some(hb)) = (&a.sha256_hex, &b.sha256_hex) {
                         if ha == hb {
                             (
                                 FolderCompareStatus::Identical,
@@ -619,9 +1072,72 @@ pub fn compare_folders(
         });
     }
 
-    let mut collisions = case_collisions("left", &l.map);
-    collisions.extend(case_collisions("right", &r.map));
+    let name_collisions = all_name_collisions(&l.map, &r.map);
+    let view = |kind: FolderNameCollisionKind| {
+        name_collisions
+            .iter()
+            .filter(|g| g.kind == kind)
+            .map(|g| (g.side, g.paths.clone()))
+            .collect::<Vec<_>>()
+    };
+    let collisions = view(FolderNameCollisionKind::Case);
+    let normalization_collisions = view(FolderNameCollisionKind::Normalization);
 
+    // Rename/move pairing over one-sided hashed files.
+    // Entries are sorted, so bucket members are sorted and the
+    // i-th/i-th pairing is walk-order independent.
+    let mut buckets: BTreeMap<(u64, String), (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for e in &entries {
+        let (side_info, is_left) = match e.status {
+            FolderCompareStatus::OnlyLeft => (&e.left, true),
+            FolderCompareStatus::OnlyRight => (&e.right, false),
+            _ => continue,
+        };
+        if let Some(info) = side_info {
+            if info.kind == FolderCompareKind::File && info.size > 0 {
+                if let Some(hash) = &info.sha256_hex {
+                    let bucket = buckets.entry((info.size, hash.clone())).or_default();
+                    if is_left {
+                        bucket.0.push(e.rel.clone());
+                    } else {
+                        bucket.1.push(e.rel.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut renames = Vec::new();
+    for ((size, hash), (lefts, rights)) in buckets {
+        let ambiguous = lefts.len() > 1 || rights.len() > 1;
+        for (left_rel, right_rel) in lefts.into_iter().zip(rights) {
+            let case_only = left_rel != right_rel
+                && rel_equivalence_key(&left_rel, FolderNameCollisionKind::Case)
+                    == rel_equivalence_key(&right_rel, FolderNameCollisionKind::Case);
+            let normalization_only = left_rel != right_rel
+                && !case_only
+                && rel_equivalence_key(&left_rel, FolderNameCollisionKind::Normalization)
+                    == rel_equivalence_key(&right_rel, FolderNameCollisionKind::Normalization);
+            renames.push(FolderRenameCandidate {
+                left_rel,
+                right_rel,
+                size,
+                sha256_hex: hash.clone(),
+                ambiguous,
+                case_only,
+                normalization_only,
+            });
+        }
+    }
+    renames.sort_by(|a, b| {
+        a.left_rel
+            .cmp(&b.left_rel)
+            .then_with(|| a.right_rel.cmp(&b.right_rel))
+    });
+
+    let non_utf8_entries = entries
+        .iter()
+        .filter(|e| compare_rel_has_non_utf8(&e.rel))
+        .count();
     Ok(FolderCompareReport {
         left_root: left.to_path_buf(),
         right_root: right.to_path_buf(),
@@ -632,6 +1148,10 @@ pub fn compare_folders(
         truncated: l.truncated || r.truncated,
         cancelled,
         case_collisions: collisions,
+        normalization_collisions,
+        name_collisions,
+        renames,
+        non_utf8_entries,
     })
 }
 
@@ -776,7 +1296,54 @@ pub fn plan_folder_sync(report: &FolderCompareReport, mode: FolderSyncMode) -> F
         });
     };
 
+    // Relative paths that collide with a distinct spelling
+    // under either volume rule (Windows case equivalence or
+    // canonical/normalization equivalence), computed from the
+    // entries themselves (not trusting the report fields): no
+    // copy or delete is planned for them in any mode, because
+    // on a volume that merges the pair the actions destroy
+    // the surviving file. A human resolves the spelling
+    // first. The equivalences stay separate (not transitive
+    // together); a path can collide under both.
+    let colliding_under = |kind: FolderNameCollisionKind| {
+        let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for e in &report.entries {
+            groups
+                .entry(rel_equivalence_key(&e.rel, kind))
+                .or_default()
+                .push(e.rel.as_str());
+        }
+        groups
+            .values()
+            .filter(|group| group.len() > 1)
+            .flat_map(|group| group.iter().copied())
+            .collect::<std::collections::BTreeSet<&str>>()
+    };
+    let case_colliding = colliding_under(FolderNameCollisionKind::Case);
+    let normalization_colliding = colliding_under(FolderNameCollisionKind::Normalization);
+
     for e in &report.entries {
+        let case_hit = case_colliding.contains(e.rel.as_str());
+        let normalization_hit = normalization_colliding.contains(e.rel.as_str());
+        if e.status != FolderCompareStatus::Identical && (case_hit || normalization_hit) {
+            push(
+                &e.rel,
+                FolderSyncActionKind::Conflict,
+                e.left
+                    .as_ref()
+                    .or(e.right.as_ref())
+                    .map(|i| i.kind)
+                    .unwrap_or(FolderCompareKind::Other),
+                0,
+                match (case_hit, normalization_hit) {
+                    (true, true) => "name collides with a different spelling on case-insensitive and normalization-insensitive volumes; resolve the spelling first",
+                    (true, false) => "name collides with a different spelling on case-insensitive volumes; resolve the spelling first",
+                    _ => "name collides with a different spelling on normalization-insensitive volumes (macOS/APFS); resolve the spelling first",
+                },
+                &mut summary,
+            );
+            continue;
+        }
         let lkind = e.left.as_ref().map(|i| i.kind);
         let rkind = e.right.as_ref().map(|i| i.kind);
         let lbytes = e.left.as_ref().map(|i| i.size).unwrap_or(0);
@@ -1057,20 +1624,10 @@ impl FolderSyncApplyReport {
 /// Rejects absolute paths, `..`, empty components, and the root
 /// itself — a plan is data and must never escape its root.
 fn join_rel(root: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() {
-        return None;
-    }
-    let mut out = root.to_path_buf();
-    for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return None;
-        }
-        // Windows separators / drive syntax inside a component.
-        if part.contains('\\') || part.contains(':') {
-            return None;
-        }
-        out.push(part);
-    }
+    // Percent-escapes decode to the exact OS name (chief1511);
+    // `decode_compare_rel` refuses every unsafe shape, literal
+    // or escape-decoded, before anything is joined.
+    let out = root.join(decode_compare_rel(rel)?);
     // Belt and braces: the joined path must be strictly under root.
     if out == root {
         return None;
@@ -1083,6 +1640,36 @@ fn join_rel(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Refuse when any existing intermediate component of `path`
+/// below `root` is a symlink (chief1541). The scan never
+/// descends into symlinked directories, so a symlinked
+/// intermediate at apply time is a swap or a crafted plan, and
+/// following it would read/write/delete outside the root. The
+/// final component is exempt: deleting or replacing a link
+/// itself is a legitimate sync action.
+fn refuse_symlinked_intermediates(root: &Path, path: &Path) -> io::Result<()> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is outside its sync root; refusing",
+        ));
+    };
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = root.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "intermediate folder is a link; refusing to follow it outside the sync root",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn roots_overlap(left: &Path, right: &Path) -> bool {
     let l = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
     let r = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
@@ -1091,16 +1678,37 @@ fn roots_overlap(left: &Path, right: &Path) -> bool {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn copy_file_atomic(src: &Path, dst: &Path, verify: bool, cancel: &AtomicBool) -> io::Result<u64> {
+fn copy_file_atomic(
+    src_root: &Path,
+    src: &Path,
+    dst_root: &Path,
+    dst: &Path,
+    verify: bool,
+    cancel: &AtomicBool,
+) -> io::Result<u64> {
+    // A file action whose source became a link (or whose path
+    // now crosses one) must not copy outside content in
+    // (chief1541).
+    refuse_symlinked_intermediates(src_root, src)?;
+    match fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source is no longer a regular file; refusing to copy it",
+            ));
+        }
+        Err(e) => return Err(e),
+    }
     let parent = dst
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent folder"))?;
+    // Check before creating (create_dir_all would follow a
+    // symlinked ancestor and create folders outside), then
+    // again after, in case the chain changed under us.
+    refuse_symlinked_intermediates(dst_root, dst)?;
     fs::create_dir_all(parent)?;
-    // Never write through a symlinked parent that escapes: the
-    // parent chain under the root was created/checked by us, but
-    // a pre-existing symlinked dir inside the destination would
-    // redirect the write. Refuse if the immediate parent is a
-    // symlink.
+    refuse_symlinked_intermediates(dst_root, dst)?;
     if let Ok(meta) = fs::symlink_metadata(parent) {
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -1109,12 +1717,34 @@ fn copy_file_atomic(src: &Path, dst: &Path, verify: bool, cancel: &AtomicBool) -
             ));
         }
     }
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let tmp = parent.join(format!(".crabby-sync-{}-{}.tmp", std::process::id(), n));
+    // Exclusive-create the temp sibling (chief1541): a
+    // pre-planted symlink at the predictable temp name must
+    // never be truncated/written through.
+    let (tmp, tmp_file) = {
+        let mut attempt = None;
+        for _ in 0..100 {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let candidate = parent.join(format!(".crabby-sync-{}-{}.tmp", std::process::id(), n));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    attempt = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        attempt
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "no free sync temp name"))?
+    };
     let result = (|| -> io::Result<u64> {
         let mut input = fs::File::open(src)?;
         let src_meta = input.metadata()?;
-        let mut output = fs::File::create(&tmp)?;
+        let mut output = tmp_file;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total: u64 = 0;
@@ -1178,11 +1808,14 @@ fn remove_path(path: &Path) -> io::Result<()> {
     }
 }
 
-fn copy_link(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_link(src_root: &Path, src: &Path, dst_root: &Path, dst: &Path) -> io::Result<()> {
+    refuse_symlinked_intermediates(src_root, src)?;
     let target = fs::read_link(src)?;
+    refuse_symlinked_intermediates(dst_root, dst)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
+    refuse_symlinked_intermediates(dst_root, dst)?;
     if fs::symlink_metadata(dst).is_ok() {
         remove_path(dst)?;
     }
@@ -1257,6 +1890,18 @@ pub fn apply_folder_sync_plan(
             );
             continue;
         };
+        // Containment is judged even for a dry run, so its
+        // counts never promise an escaping action (chief1541).
+        if let Err(e) = refuse_symlinked_intermediates(dst_root, &dst) {
+            record_failure(
+                &mut report.failures,
+                &mut report.total_failures,
+                "apply",
+                &action.rel,
+                e.to_string(),
+            );
+            continue;
+        }
         if opts.dry_run {
             match action.kind {
                 FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => {
@@ -1289,11 +1934,15 @@ pub fn apply_folder_sync_plan(
                             }
                             _ => Ok(()),
                         };
-                        prep.and_then(|_| fs::create_dir_all(&dst)).map(|_| 0)
+                        prep.and_then(|_| refuse_symlinked_intermediates(dst_root, &dst))
+                            .and_then(|_| fs::create_dir_all(&dst))
+                            .map(|_| 0)
                     }
-                    FolderCompareKind::Symlink => copy_link(&src, &dst).map(|_| 0),
+                    FolderCompareKind::Symlink => {
+                        copy_link(src_root, &src, dst_root, &dst).map(|_| 0)
+                    }
                     FolderCompareKind::File => {
-                        copy_file_atomic(&src, &dst, opts.verify_copies, cancel)
+                        copy_file_atomic(src_root, &src, dst_root, &dst, opts.verify_copies, cancel)
                     }
                     FolderCompareKind::Other => Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -1367,8 +2016,8 @@ pub fn sync_folders(
 pub fn format_folder_compare_report(report: &FolderCompareReport, max_lines: usize) -> String {
     let mut out = format!(
         "Left:  {}\nRight: {}\n{}\n",
-        report.left_root.display(),
-        report.right_root.display(),
+        escape_display_text(&report.left_root.to_string_lossy()),
+        escape_display_text(&report.right_root.to_string_lossy()),
         report.summary_line()
     );
     let mut lines = 0usize;
@@ -1383,13 +2032,38 @@ pub fn format_folder_compare_report(report: &FolderCompareReport, max_lines: usi
         out.push_str(&format!(
             "{:<14} {} ({})\n",
             e.status.label(),
-            e.rel,
-            e.reason
+            escape_display_text(&e.rel),
+            escape_display_text(&e.reason)
         ));
         lines += 1;
     }
-    for (side, group) in &report.case_collisions {
-        out.push_str(&format!("case collision on {side}: {}\n", group.join(", ")));
+    if report.non_utf8_entries > 0 {
+        out.push_str(&format!(
+            "{} entr{} with non-UTF-8 names (percent-escaped, compared byte-exactly)\n",
+            report.non_utf8_entries,
+            if report.non_utf8_entries == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        ));
+    }
+    for rename in &report.renames {
+        out.push_str(&format!(
+            "probable rename{}: {} -> {} ({} bytes)\n",
+            if rename.ambiguous { " (ambiguous)" } else { "" },
+            escape_display_text(&rename.left_rel),
+            escape_display_text(&rename.right_rel),
+            rename.size
+        ));
+    }
+    for group in &report.name_collisions {
+        out.push_str(&format!(
+            "{} collision on {}: {}\n",
+            group.kind.label(),
+            escape_display_text(group.side),
+            escape_display_text(&group.paths.join(", "))
+        ));
     }
     out
 }
@@ -1872,7 +2546,10 @@ mod tests {
             .is_symlink());
     }
 
-    #[cfg(unix)]
+    // Case-variant siblings cannot coexist on
+    // case-insensitive APFS (the macOS default), so this
+    // fixture is not constructible there.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn case_collisions_reported() {
         let l = TempDir::new("kl");
@@ -1987,5 +2664,1655 @@ mod tests {
             &no_cancel()
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_report_sanitizes_format_spoof_paths() {
+        let report = FolderCompareReport {
+            left_root: PathBuf::from("/tmp/evil\u{13430}left"),
+            right_root: PathBuf::from("/tmp/right\u{fdd0}"),
+            entries: vec![],
+            summary: FolderCompareSummary::default(),
+            failures: vec![],
+            total_failures: 0,
+            truncated: false,
+            cancelled: false,
+            case_collisions: vec![("left", vec!["a\u{202e}txt".into(), "b\u{10ffff}".into()])],
+            normalization_collisions: vec![],
+            name_collisions: vec![FolderNameCollision {
+                kind: FolderNameCollisionKind::Case,
+                side: "left",
+                paths: vec!["a\u{202e}txt".into(), "b\u{10ffff}".into()],
+            }],
+            renames: vec![],
+            non_utf8_entries: 0,
+        };
+        let text = format_folder_compare_report(&report, 10);
+        for c in ['\u{13430}', '\u{fdd0}', '\u{202e}', '\u{10ffff}'] {
+            assert!(!text.contains(c), "{c:?} in {text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1541_tests {
+    use super::*;
+
+    fn base(tag: &str) -> PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-compare-1541-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plan(
+        left: &Path,
+        right: &Path,
+        kind: FolderSyncActionKind,
+        entry_kind: FolderCompareKind,
+        rel: &str,
+    ) -> FolderSyncPlan {
+        FolderSyncPlan {
+            mode: FolderSyncMode::MirrorLeftToRight,
+            left_root: left.to_path_buf(),
+            right_root: right.to_path_buf(),
+            actions: vec![FolderSyncAction {
+                rel: rel.to_string(),
+                kind,
+                entry_kind,
+                bytes: 0,
+                reason: "seeded".into(),
+            }],
+            summary: FolderSyncSummary::default(),
+            from_partial_scan: false,
+        }
+    }
+
+    fn apply(p: &FolderSyncPlan) -> FolderSyncApplyReport {
+        apply_folder_sync_plan(
+            p,
+            &FolderSyncApplyOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_delete_refuses_symlinked_parent_escape() {
+        let dir = base("delete-escape");
+        let (left, right, outside) = (dir.join("left"), dir.join("right"), dir.join("outside"));
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, right.join("link")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::DeleteRight,
+            FolderCompareKind::File,
+            "link/victim.txt",
+        ));
+        assert_eq!(report.deleted, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(outside.join("victim.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_copy_refuses_symlinked_ancestor_escape() {
+        let dir = base("copy-escape");
+        let (left, right, outside) = (dir.join("left"), dir.join("right"), dir.join("outside"));
+        fs::create_dir_all(left.join("link/sub")).unwrap();
+        fs::write(left.join("link/sub/file.txt"), b"data").unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, right.join("link")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::CopyLeftToRight,
+            FolderCompareKind::File,
+            "link/sub/file.txt",
+        ));
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(
+            !outside.join("sub/file.txt").exists(),
+            "copy must not write outside the destination root"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_copy_refuses_symlink_source_swap() {
+        let dir = base("src-swap");
+        let (left, right) = (dir.join("left"), dir.join("right"));
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink(&secret, left.join("file.txt")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::CopyLeftToRight,
+            FolderCompareKind::File,
+            "file.txt",
+        ));
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(!right.join("file.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_copy_link_refuses_symlinked_parent_escape() {
+        let dir = base("link-escape");
+        let (left, right, outside) = (dir.join("left"), dir.join("right"), dir.join("outside"));
+        fs::create_dir_all(left.join("link")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", left.join("link/evil")).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, right.join("link")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::CopyLeftToRight,
+            FolderCompareKind::Symlink,
+            "link/evil",
+        ));
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(!outside.join("evil").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Chief 1641 lane 1, seed issue #826: folder-compare against a
+/// naive in-test model over generated trees, plus the gaps the
+/// model exposed (cross-side case collisions, one-sided hashing,
+/// hash-failure honesty, symlink mtimes, depth-bound honesty,
+/// non-UTF-8 names). Symlink policy pinned: links inside a tree
+/// are compared by target text and never followed; a symlinked
+/// root is followed once because the caller picked it.
+#[cfg(test)]
+mod chief1641_model_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "crabby-compare1641-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*, seeded: deterministic, no wall clock.
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, pct: u64) -> bool {
+            self.below(100) < pct
+        }
+    }
+
+    #[derive(Clone, PartialEq, Debug)]
+    enum Node {
+        Dir,
+        File(Vec<u8>),
+    }
+
+    const CONTENTS: &[&[u8]] = &[
+        b"",
+        b"aaaa",
+        b"bbbb",
+        b"aa",
+        b"longer-content",
+        b"longer-contenX",
+        b"z",
+    ];
+    const FILES: &[&str] = &[
+        "a.txt",
+        "b.txt",
+        ".hidden",
+        "empty.bin",
+        "d1/x.bin",
+        "d1/y.bin",
+        "d1/sub/z.bin",
+        "d2/w.bin",
+    ];
+    const DIRS: &[&str] = &["d1", "d1/sub", "d2", "empty-a", "empty-b"];
+
+    /// Build one generated side; returns the naive model.
+    fn gen_side(rng: &mut Rng, root: &Path) -> BTreeMap<String, Node> {
+        let mut model: BTreeMap<String, Node> = BTreeMap::new();
+        let add_dir = |model: &mut BTreeMap<String, Node>, rel: &str| {
+            let mut prefix = String::new();
+            for part in rel.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                model.entry(prefix.clone()).or_insert(Node::Dir);
+            }
+        };
+        for dir in DIRS {
+            if rng.chance(45) {
+                add_dir(&mut model, dir);
+            }
+        }
+        for file in FILES {
+            if rng.chance(55) {
+                if let Some((parent, _)) = file.rsplit_once('/') {
+                    add_dir(&mut model, parent);
+                }
+                let content = CONTENTS[rng.below(CONTENTS.len() as u64) as usize];
+                model.insert(file.to_string(), Node::File(content.to_vec()));
+            }
+        }
+        // Case-only variant: at most one spelling per side (they
+        // cannot coexist on case-insensitive volumes), but the
+        // two sides may pick different spellings.
+        if rng.chance(60) {
+            let name = if rng.chance(50) {
+                "Case.txt"
+            } else {
+                "case.txt"
+            };
+            let content = CONTENTS[rng.below(CONTENTS.len() as u64) as usize];
+            model.insert(name.to_string(), Node::File(content.to_vec()));
+        }
+        // Type-conflict slot: file, folder (maybe with a child),
+        // or absent.
+        match rng.below(3) {
+            0 => {
+                model.insert(
+                    "conflict".to_string(),
+                    Node::File(CONTENTS[rng.below(CONTENTS.len() as u64) as usize].to_vec()),
+                );
+            }
+            1 => {
+                model.insert("conflict".to_string(), Node::Dir);
+                if rng.chance(50) {
+                    model.insert("conflict/inner.txt".to_string(), Node::File(b"in".to_vec()));
+                }
+            }
+            _ => {}
+        }
+        // Materialize, parents first (BTreeMap order), then pin
+        // every file mtime so Never mode is modelable exactly.
+        for (rel, node) in &model {
+            let path = root.join(rel);
+            match node {
+                Node::Dir => fs::create_dir_all(&path).unwrap(),
+                Node::File(bytes) => {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, bytes).unwrap();
+                    set_mtime_secs(&path, 1_600_000_000).unwrap();
+                }
+            }
+        }
+        model
+    }
+
+    fn naive_status(
+        left: Option<&Node>,
+        right: Option<&Node>,
+        hash: FolderHashMode,
+    ) -> FolderCompareStatus {
+        use FolderCompareStatus::*;
+        match (left, right) {
+            (Some(_), None) => OnlyLeft,
+            (None, Some(_)) => OnlyRight,
+            (Some(Node::Dir), Some(Node::Dir)) => Identical,
+            (Some(Node::File(a)), Some(Node::File(b))) => {
+                let same = match hash {
+                    FolderHashMode::Never => a.len() == b.len(),
+                    _ => a == b,
+                };
+                if same {
+                    Identical
+                } else {
+                    Different
+                }
+            }
+            (Some(_), Some(_)) => TypeConflict,
+            (None, None) => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn chief1641_generated_trees_match_naive_model() {
+        let mut rng = Rng(0x8260_1641_0001);
+        let mut case_crossings = 0usize;
+        for iter in 0..120 {
+            let l = TempDir::new("ml");
+            let r = TempDir::new("mr");
+            let lm = gen_side(&mut rng, l.path());
+            let rm = gen_side(&mut rng, r.path());
+            for hash in [
+                FolderHashMode::Always,
+                FolderHashMode::WhenSizeMatches,
+                FolderHashMode::Never,
+            ] {
+                let opts = FolderCompareOptions {
+                    hash,
+                    ..Default::default()
+                };
+                let report =
+                    compare_folders(l.path(), r.path(), &opts, &AtomicBool::new(false)).unwrap();
+                assert!(!report.truncated && !report.cancelled, "iter {iter}");
+                assert_eq!(
+                    report.total_failures, 0,
+                    "iter {iter}: {:?}",
+                    report.failures
+                );
+                // Entries: exactly the union of model rels, sorted.
+                let rels: BTreeSet<&String> = lm.keys().chain(rm.keys()).collect();
+                assert_eq!(report.entries.len(), rels.len(), "iter {iter} {hash:?}");
+                let got_rels: Vec<&str> = report.entries.iter().map(|e| e.rel.as_str()).collect();
+                let mut sorted = got_rels.clone();
+                sorted.sort_unstable();
+                assert_eq!(got_rels, sorted, "entries not sorted, iter {iter}");
+                let mut counts = [0usize; 5];
+                for entry in &report.entries {
+                    let want = naive_status(lm.get(&entry.rel), rm.get(&entry.rel), hash);
+                    assert_eq!(
+                        entry.status,
+                        want,
+                        "iter {iter} {hash:?} rel {} left {:?} right {:?}",
+                        entry.rel,
+                        lm.get(&entry.rel),
+                        rm.get(&entry.rel)
+                    );
+                    counts[match want {
+                        FolderCompareStatus::OnlyLeft => 0,
+                        FolderCompareStatus::OnlyRight => 1,
+                        FolderCompareStatus::Identical => 2,
+                        FolderCompareStatus::Different => 3,
+                        FolderCompareStatus::TypeConflict => 4,
+                    }] += 1;
+                    // Always hashes every regular file, one-sided
+                    // included, on BOTH sides (manifest honesty).
+                    if hash == FolderHashMode::Always {
+                        for side in [&entry.left, &entry.right] {
+                            if let Some(info) = side {
+                                if info.kind == FolderCompareKind::File {
+                                    assert!(
+                                        info.sha256_hex.is_some(),
+                                        "iter {iter} rel {} unhashed in Always mode",
+                                        entry.rel
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let s = &report.summary;
+                assert_eq!(
+                    [
+                        s.only_left,
+                        s.only_right,
+                        s.identical,
+                        s.different,
+                        s.type_conflicts
+                    ],
+                    counts,
+                    "iter {iter} {hash:?} summary"
+                );
+                let left_files = lm.values().filter(|n| matches!(n, Node::File(_))).count();
+                let right_files = rm.values().filter(|n| matches!(n, Node::File(_))).count();
+                assert_eq!((s.left_files, s.right_files), (left_files, right_files));
+                // Deterministic: a second scan is entry-identical.
+                let again =
+                    compare_folders(l.path(), r.path(), &opts, &AtomicBool::new(false)).unwrap();
+                assert_eq!(
+                    report.entries, again.entries,
+                    "iter {iter} nondeterministic"
+                );
+                assert_eq!(report.case_collisions, again.case_collisions);
+            }
+            // Cross-side case-only spellings are reported, and no
+            // sync mode plans a copy/delete for either spelling:
+            // on a case-insensitive volume copy-then-delete (or
+            // delete-then-copy) destroys the surviving file.
+            let lcase = lm.keys().find(|k| k.eq_ignore_ascii_case("case.txt"));
+            let rcase = rm.keys().find(|k| k.eq_ignore_ascii_case("case.txt"));
+            if let (Some(a), Some(b)) = (lcase, rcase) {
+                if a != b {
+                    case_crossings += 1;
+                    let report = compare_folders(
+                        l.path(),
+                        r.path(),
+                        &FolderCompareOptions::default(),
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+                    assert!(
+                        report.case_collisions.iter().any(|(_, group)| {
+                            group.iter().any(|g| g == a) && group.iter().any(|g| g == b)
+                        }),
+                        "iter {iter}: cross-side case collision {a} vs {b} not reported: {:?}",
+                        report.case_collisions
+                    );
+                    for mode in [
+                        FolderSyncMode::MirrorLeftToRight,
+                        FolderSyncMode::MirrorRightToLeft,
+                        FolderSyncMode::UpdateLeftToRight,
+                        FolderSyncMode::UpdateRightToLeft,
+                        FolderSyncMode::TwoWayNewest,
+                    ] {
+                        let plan = plan_folder_sync(&report, mode);
+                        for action in &plan.actions {
+                            if &action.rel == a || &action.rel == b {
+                                assert_eq!(
+                                    action.kind,
+                                    FolderSyncActionKind::Conflict,
+                                    "iter {iter} {mode:?} plans {:?} for case-colliding {}",
+                                    action.kind,
+                                    action.rel
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            case_crossings >= 5,
+            "generator must exercise cross-side case spellings, got {case_crossings}"
+        );
+    }
+
+    #[test]
+    fn chief1641_empty_dir_at_depth_bound_is_not_truncated() {
+        let l = TempDir::new("dl");
+        let r = TempDir::new("dr");
+        fs::create_dir_all(l.path().join("a/empty")).unwrap();
+        let opts = FolderCompareOptions {
+            max_depth: 2,
+            ..Default::default()
+        };
+        let report = compare_folders(l.path(), r.path(), &opts, &AtomicBool::new(false)).unwrap();
+        assert!(
+            !report.truncated,
+            "nothing was omitted, scan must not claim truncation"
+        );
+        // A real child below the bound still truncates honestly.
+        fs::write(l.path().join("a/empty/deep.txt"), b"x").unwrap();
+        let report = compare_folders(l.path(), r.path(), &opts, &AtomicBool::new(false)).unwrap();
+        assert!(report.truncated);
+        assert!(report.entries.iter().all(|e| !e.rel.contains("deep")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1641_symlink_mtime_drives_update_and_two_way() {
+        let l = TempDir::new("yl");
+        let r = TempDir::new("yr");
+        std::os::unix::fs::symlink("left-target", l.path().join("link")).unwrap();
+        // std has no lutimes; separate creation by >1s so the
+        // link mtimes (second granularity here) are decisive.
+        std::thread::sleep(Duration::from_millis(1_100));
+        std::os::unix::fs::symlink("right-target", r.path().join("link")).unwrap();
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions {
+                mtime_tolerance_secs: 0,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let entry = &report.entries[0];
+        assert_eq!(entry.status, FolderCompareStatus::Different);
+        let (lm, rm) = (
+            entry.left.as_ref().unwrap().mtime_secs,
+            entry.right.as_ref().unwrap().mtime_secs,
+        );
+        assert!(
+            rm > lm,
+            "fixture: right link must be newer ({lm:?} vs {rm:?})"
+        );
+        assert_eq!(
+            entry.left_newer,
+            Some(false),
+            "link difference must carry which side is newer"
+        );
+        // Update left-to-right must not overwrite the newer
+        // right link; two-way must copy right-to-left.
+        let update = plan_folder_sync(&report, FolderSyncMode::UpdateLeftToRight);
+        assert_eq!(update.actions[0].kind, FolderSyncActionKind::Skip);
+        let two_way = plan_folder_sync(&report, FolderSyncMode::TwoWayNewest);
+        assert_eq!(
+            two_way.actions[0].kind,
+            FolderSyncActionKind::CopyRightToLeft
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1641_hash_failure_never_reads_identical() {
+        use std::os::unix::fs::PermissionsExt;
+        let l = TempDir::new("hl");
+        let r = TempDir::new("hr");
+        let a = l.path().join("f.bin");
+        let b = r.path().join("f.bin");
+        fs::write(&a, b"aaaa").unwrap();
+        fs::write(&b, b"bbbb").unwrap();
+        set_mtime_secs(&a, 1_600_000_000).unwrap();
+        set_mtime_secs(&b, 1_600_000_000).unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&a).is_ok() {
+            // Running privileged: permission bits do not block
+            // reads, so this fixture cannot be constructed.
+            let _ = fs::set_permissions(&a, fs::Permissions::from_mode(0o644));
+            return;
+        }
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = fs::set_permissions(&a, fs::Permissions::from_mode(0o644));
+        assert!(report.total_failures >= 1, "{:?}", report.failures);
+        assert_eq!(
+            report.entries[0].status,
+            FolderCompareStatus::Different,
+            "unhashable same-size same-mtime file must not claim identical"
+        );
+        assert!(!report.summary.is_identical());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1511_non_utf8_names_compared_not_partial() {
+        // Supersedes chief1641's partial-scan contract: distinct
+        // byte names that lossy-decode alike now compare as
+        // distinct percent-escaped entries, scan complete.
+        use std::os::unix::ffi::OsStrExt;
+        let l = TempDir::new("nl");
+        let r = TempDir::new("nr");
+        for raw in [&b"bad-\xff.txt"[..], &b"bad-\xfe.txt"[..]] {
+            fs::write(l.path().join(std::ffi::OsStr::from_bytes(raw)), b"x").unwrap();
+        }
+        fs::write(l.path().join("good.txt"), b"g").unwrap();
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!report.truncated, "escaped names are fully seen");
+        assert_eq!(report.total_failures, 0, "{:?}", report.failures);
+        let rels: Vec<&str> = report.entries.iter().map(|e| e.rel.as_str()).collect();
+        assert_eq!(rels, ["bad-%FE.txt", "bad-%FF.txt", "good.txt"]);
+        assert_eq!(report.non_utf8_entries, 2);
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert!(!plan.from_partial_scan);
+        assert_eq!(plan.summary.copies, 3);
+    }
+}
+
+/// Chief 2341 lane 1 (#826 depth): hostile-tree honesty,
+/// rename/move detection, deterministic caps.
+#[cfg(test)]
+mod chief2341_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "crabby-compare2341-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+            p
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // Restore permissions so cleanup can descend.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fn fix(p: &Path) {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+                    if let Ok(read) = fs::read_dir(p) {
+                        for e in read.flatten() {
+                            if e.path().is_dir() && !e.path().is_symlink() {
+                                fix(&e.path());
+                            }
+                        }
+                    }
+                }
+                fix(&self.0);
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn compare(l: &Path, r: &Path, opts: &FolderCompareOptions) -> FolderCompareReport {
+        compare_folders(l, r, opts, &AtomicBool::new(false)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief2341_unreadable_subdir_is_partial_and_blocks_mirror_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let l = TempDir::new("ul");
+        let r = TempDir::new("ur");
+        l.write("sub/keep.txt", b"precious");
+        r.write("sub/keep.txt", b"precious");
+        fs::set_permissions(l.path().join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(l.path().join("sub")).is_ok() {
+            let _ = fs::set_permissions(l.path().join("sub"), fs::Permissions::from_mode(0o755));
+            return; // privileged runner: fixture cannot be built
+        }
+        let report = compare(l.path(), r.path(), &FolderCompareOptions::default());
+        let _ = fs::set_permissions(l.path().join("sub"), fs::Permissions::from_mode(0o755));
+        assert!(report.total_failures >= 1, "{:?}", report.failures);
+        assert!(
+            report.truncated,
+            "unseen subtree must mark the scan partial, not complete"
+        );
+        assert!(!report.summary.is_identical() || report.truncated);
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert!(
+            plan.from_partial_scan,
+            "mirror deletes must be refused: right sub/keep.txt may exist unseen on left"
+        );
+    }
+    #[test]
+    fn chief2341_rename_move_and_case_only_detected() {
+        let l = TempDir::new("rl");
+        let r = TempDir::new("rr");
+        l.write("old/name.txt", b"moved-content");
+        r.write("new/renamed.txt", b"moved-content");
+        l.write("Case.txt", b"case-content!");
+        r.write("case.txt", b"case-content!");
+        // Same size, different bytes: never a rename.
+        l.write("a.bin", b"aaaa");
+        r.write("b.bin", b"bbbb");
+        // Empty files never pair.
+        l.write("empty-l", b"");
+        r.write("empty-r", b"");
+        // Rename-plus-edit is not detected.
+        l.write("edit-l.txt", b"version one");
+        r.write("edit-r.txt", b"version two");
+        let report = compare(l.path(), r.path(), &FolderCompareOptions::default());
+        assert_eq!(report.renames.len(), 2, "{:?}", report.renames);
+        let moved = &report.renames[0];
+        assert_eq!(
+            (moved.left_rel.as_str(), moved.right_rel.as_str()),
+            ("Case.txt", "case.txt")
+        );
+        assert!(moved.case_only && !moved.ambiguous);
+        let plain = &report.renames[1];
+        assert_eq!(
+            (plain.left_rel.as_str(), plain.right_rel.as_str()),
+            ("old/name.txt", "new/renamed.txt")
+        );
+        assert!(!plain.case_only && !plain.ambiguous);
+        assert_eq!(plain.size, 13);
+        // Never mode: size+mtime is not identity proof.
+        let never = compare(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions {
+                hash: FolderHashMode::Never,
+                ..Default::default()
+            },
+        );
+        assert!(never.renames.is_empty());
+        // Deterministic across rescans.
+        let again = compare(l.path(), r.path(), &FolderCompareOptions::default());
+        assert_eq!(report.renames, again.renames);
+        let text = format_folder_compare_report(&report, 50);
+        assert!(
+            text.contains("probable rename: old/name.txt -> new/renamed.txt"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn chief2341_ambiguous_renames_flagged_and_paired_deterministically() {
+        let l = TempDir::new("al");
+        let r = TempDir::new("ar");
+        // Two identical copies left, one right: pairing is a guess.
+        l.write("x/dup.txt", b"same-bytes");
+        l.write("y/dup.txt", b"same-bytes");
+        r.write("z/dup.txt", b"same-bytes");
+        let report = compare(l.path(), r.path(), &FolderCompareOptions::default());
+        assert_eq!(report.renames.len(), 1, "{:?}", report.renames);
+        assert!(report.renames[0].ambiguous);
+        assert_eq!(report.renames[0].left_rel, "x/dup.txt");
+        assert_eq!(report.renames[0].right_rel, "z/dup.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief2341_symlink_cycle_never_followed() {
+        let l = TempDir::new("cl");
+        let r = TempDir::new("cr");
+        l.write("real/file.txt", b"data");
+        r.write("real/file.txt", b"data");
+        std::os::unix::fs::symlink("..", l.path().join("real/loop")).unwrap();
+        std::os::unix::fs::symlink("..", r.path().join("real/loop")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent-target-2341", l.path().join("dangling")).unwrap();
+        let report = compare(l.path(), r.path(), &FolderCompareOptions::default());
+        assert!(!report.truncated, "{:?}", report.failures);
+        // loop links compare by target; dangling is only-left.
+        let loop_entry = report
+            .entries
+            .iter()
+            .find(|e| e.rel == "real/loop")
+            .unwrap();
+        assert_eq!(loop_entry.status, FolderCompareStatus::Identical);
+        assert!(report.entries.iter().all(|e| !e.rel.contains("loop/")));
+        assert_eq!(report.summary.only_left, 1);
+    }
+
+    #[test]
+    fn chief2341_depth_zero_and_entry_cap_are_deterministic() {
+        let l = TempDir::new("dl2");
+        let r = TempDir::new("dr2");
+        for name in ["a.txt", "b.txt", "c.txt", "d/e.txt", "d/f.txt"] {
+            l.write(name, b"x");
+        }
+        let zero = compare(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions {
+                max_depth: 0,
+                ..Default::default()
+            },
+        );
+        assert!(zero.entries.is_empty() && zero.truncated);
+        let empty = TempDir::new("de");
+        let zero_empty = compare(
+            empty.path(),
+            r.path(),
+            &FolderCompareOptions {
+                max_depth: 0,
+                ..Default::default()
+            },
+        );
+        assert!(zero_empty.entries.is_empty() && !zero_empty.truncated);
+        // Cap keeps a deterministic prefix of the sorted walk.
+        let capped = compare(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions {
+                max_entries: 3,
+                ..Default::default()
+            },
+        );
+        assert!(capped.truncated);
+        let rels: Vec<&str> = capped.entries.iter().map(|e| e.rel.as_str()).collect();
+        let again = compare(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions {
+                max_entries: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(capped.entries, again.entries);
+        assert_eq!(rels.len(), 3, "{rels:?}");
+    }
+
+    #[test]
+    fn chief2341_generated_renames_match_naive_model() {
+        // Seeded: plant K renamed files plus noise; naive model
+        // pairs by exact content among one-sided files.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+        }
+        let mut rng = Rng(0x2341_0826);
+        for iter in 0..30 {
+            let l = TempDir::new("gl");
+            let r = TempDir::new("gr");
+            let mut want: Vec<(String, String)> = Vec::new();
+            for i in 0..6 {
+                let content = format!("content-{iter}-{i}-{}", rng.next() % 1000);
+                let left = format!("dir{i}/file{i}.bin");
+                if rng.next() % 3 != 0 {
+                    let right = format!("moved{i}/renamed{i}.bin");
+                    l.write(&left, content.as_bytes());
+                    r.write(&right, content.as_bytes());
+                    want.push((left, right));
+                } else {
+                    // Same path both sides: identical, no rename.
+                    l.write(&left, content.as_bytes());
+                    r.write(&left, content.as_bytes());
+                }
+                // One-sided noise with unique sizes.
+                l.write(&format!("noise-l{i}"), &vec![b'L'; 100 + i]);
+                r.write(&format!("noise-r{i}"), &vec![b'R'; 200 + i]);
+            }
+            want.sort();
+            let report = compare(l.path(), r.path(), &FolderCompareOptions::default());
+            let got: Vec<(String, String)> = report
+                .renames
+                .iter()
+                .map(|x| (x.left_rel.clone(), x.right_rel.clone()))
+                .collect();
+            assert_eq!(got, want, "iter {iter}");
+            assert!(report.renames.iter().all(|x| !x.ambiguous));
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief0941_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "crabby-compare0941-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+            p
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const NFC: &str = "caf\u{e9}.txt";
+    const NFD: &str = "cafe\u{301}.txt";
+
+    fn compare(l: &Path, r: &Path) -> FolderCompareReport {
+        compare_folders(
+            l,
+            r,
+            &FolderCompareOptions::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    fn all_modes() -> [FolderSyncMode; 5] {
+        [
+            FolderSyncMode::MirrorLeftToRight,
+            FolderSyncMode::MirrorRightToLeft,
+            FolderSyncMode::UpdateLeftToRight,
+            FolderSyncMode::UpdateRightToLeft,
+            FolderSyncMode::TwoWayNewest,
+        ]
+    }
+
+    // NFC/NFD siblings cannot coexist on APFS/HFS+, so the
+    // within-tree fixtures are not constructible there.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_within_tree_normalization_collision_reported_and_conflicted() {
+        let l = TempDir::new("wl");
+        let r = TempDir::new("wr");
+        l.write(NFC, b"nfc-content");
+        l.write(NFD, b"nfd-content!");
+        l.write("plain.txt", b"plain");
+        let report = compare(l.path(), r.path());
+        assert!(
+            report.case_collisions.is_empty(),
+            "{:?}",
+            report.case_collisions
+        );
+        assert_eq!(report.normalization_collisions.len(), 1);
+        assert_eq!(report.normalization_collisions[0].0, "left");
+        let mut paths = report.normalization_collisions[0].1.clone();
+        paths.sort();
+        let mut want = vec![NFC.to_string(), NFD.to_string()];
+        want.sort();
+        assert_eq!(paths, want);
+        assert_eq!(report.name_collisions.len(), 1);
+        assert_eq!(
+            report.name_collisions[0].kind,
+            FolderNameCollisionKind::Normalization
+        );
+        assert_eq!(report.name_collisions[0].kind.label(), "normalization");
+        let text = format_folder_compare_report(&report, 20);
+        assert!(text.contains("normalization collision on left"), "{text}");
+        // No mode copies or deletes either spelling; the plain
+        // file still syncs in copy directions.
+        for mode in all_modes() {
+            let plan = plan_folder_sync(&report, mode);
+            for rel in [NFC, NFD] {
+                let action = plan.actions.iter().find(|a| a.rel == rel).unwrap();
+                assert_eq!(
+                    action.kind,
+                    FolderSyncActionKind::Conflict,
+                    "{mode:?} {rel}"
+                );
+                assert!(
+                    action.reason.contains("normalization-insensitive"),
+                    "{}",
+                    action.reason
+                );
+            }
+            assert!(
+                plan.actions
+                    .iter()
+                    .all(|a| a.rel == "plain.txt" || a.kind == FolderSyncActionKind::Conflict),
+                "{mode:?} {:?}",
+                plan.actions
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_cross_tree_normalization_pair_is_rename_and_conflict() {
+        let l = TempDir::new("cl");
+        let r = TempDir::new("cr");
+        l.write(NFC, b"same-bytes-here");
+        r.write(NFD, b"same-bytes-here");
+        let report = compare(l.path(), r.path());
+        assert_eq!(report.normalization_collisions.len(), 1);
+        assert_eq!(report.normalization_collisions[0].0, "both");
+        assert!(report.case_collisions.is_empty());
+        assert_eq!(report.renames.len(), 1, "{:?}", report.renames);
+        assert!(report.renames[0].normalization_only);
+        assert!(!report.renames[0].case_only);
+        for mode in all_modes() {
+            let plan = plan_folder_sync(&report, mode);
+            assert_eq!(plan.summary.copies, 0, "{mode:?}");
+            assert_eq!(plan.summary.deletes, 0, "{mode:?}");
+            assert_eq!(plan.summary.conflicts, 2, "{mode:?}");
+        }
+        // Applying a mirror plan must not destroy either file.
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        let applied = apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(applied.copied, 0);
+        assert_eq!(applied.deleted, 0);
+        assert_eq!(applied.conflicts, 2);
+        assert_eq!(fs::read(l.path().join(NFC)).unwrap(), b"same-bytes-here");
+        assert_eq!(fs::read(r.path().join(NFD)).unwrap(), b"same-bytes-here");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_cross_tree_normalization_different_content_conflicts() {
+        let l = TempDir::new("dl");
+        let r = TempDir::new("dr");
+        l.write(NFC, b"left version");
+        r.write(NFD, b"right version, longer");
+        let report = compare(l.path(), r.path());
+        assert!(report.renames.is_empty());
+        assert_eq!(report.normalization_collisions.len(), 1);
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert_eq!(plan.summary.copies, 0);
+        assert_eq!(plan.summary.deletes, 0);
+        assert_eq!(plan.summary.conflicts, 2);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_nested_normalization_parent_collides_children_too() {
+        let l = TempDir::new("nl");
+        let r = TempDir::new("nr");
+        l.write(&format!("caf\u{e9}/inner.txt"), b"one");
+        l.write(&format!("cafe\u{301}/inner.txt"), b"two");
+        l.write(&format!("cafe\u{301}/only-nfd.txt"), b"three");
+        let report = compare(l.path(), r.path());
+        // The parent folders collide, and so do the same-named
+        // children under them; the NFD-only child has no twin
+        // and is not itself a collision.
+        assert_eq!(
+            report.normalization_collisions.len(),
+            2,
+            "{:?}",
+            report.normalization_collisions
+        );
+        assert!(report
+            .normalization_collisions
+            .iter()
+            .all(|(_, paths)| paths.iter().all(|p| !p.contains("only-nfd"))));
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        let copied: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == FolderSyncActionKind::CopyLeftToRight)
+            .map(|a| a.rel.as_str())
+            .collect();
+        assert_eq!(copied, vec!["cafe\u{301}/only-nfd.txt"]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_equivalences_are_not_merged_non_transitive_triple() {
+        // `cafe\u{301}.` style triple, in NFC spelling:
+        // "caf\u{e9}." case-collides with NFC "caf\u{e9}" (dot
+        // trim) and NFC normalization-collides with NFD, yet
+        // "caf\u{e9}." and NFD coexist on both volume kinds.
+        let l = TempDir::new("tl");
+        let r = TempDir::new("tr");
+        l.write("caf\u{e9}.", b"dot");
+        l.write("caf\u{e9}", b"nfc");
+        l.write("cafe\u{301}", b"nfd");
+        let report = compare(l.path(), r.path());
+        assert_eq!(
+            report.case_collisions.len(),
+            1,
+            "{:?}",
+            report.case_collisions
+        );
+        assert_eq!(
+            report.normalization_collisions.len(),
+            1,
+            "{:?}",
+            report.normalization_collisions
+        );
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        let reason = |rel: &str| {
+            plan.actions
+                .iter()
+                .find(|a| a.rel == rel)
+                .unwrap()
+                .reason
+                .clone()
+        };
+        assert!(
+            reason("caf\u{e9}.").contains("case-insensitive volumes;"),
+            "{}",
+            reason("caf\u{e9}.")
+        );
+        assert!(
+            reason("caf\u{e9}").contains("case-insensitive and normalization-insensitive"),
+            "{}",
+            reason("caf\u{e9}")
+        );
+        assert!(
+            reason("cafe\u{301}").contains("normalization-insensitive"),
+            "{}",
+            reason("cafe\u{301}")
+        );
+        assert_eq!(plan.summary.copies, 0);
+        assert_eq!(plan.summary.conflicts, 3);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_trailing_dot_is_case_only_and_compatibility_is_neither() {
+        let l = TempDir::new("el");
+        let r = TempDir::new("er");
+        l.write("notes.", b"dot");
+        l.write("notes", b"plain");
+        // Full-width forms are compatibility equivalents only:
+        // neither volume rule merges them with ASCII.
+        l.write("\u{ff46}\u{ff49}\u{ff4c}\u{ff45}.txt", b"wide");
+        l.write("file.txt", b"ascii");
+        let report = compare(l.path(), r.path());
+        assert_eq!(
+            report.case_collisions.len(),
+            1,
+            "{:?}",
+            report.case_collisions
+        );
+        assert!(
+            report.normalization_collisions.is_empty(),
+            "{:?}",
+            report.normalization_collisions
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_combining_order_and_hangul_jamo_collide() {
+        let l = TempDir::new("hl");
+        let r = TempDir::new("hr");
+        // Same canonical ordering after combining-class sort.
+        l.write("a\u{301}\u{327}.txt", b"one");
+        l.write("a\u{327}\u{301}.txt", b"two");
+        // Hangul syllable vs its jamo decomposition.
+        l.write("\u{ac00}.txt", b"three");
+        l.write("\u{1100}\u{1161}.txt", b"four");
+        let report = compare(l.path(), r.path());
+        assert_eq!(
+            report.normalization_collisions.len(),
+            2,
+            "{:?}",
+            report.normalization_collisions
+        );
+        assert!(
+            report.case_collisions.is_empty(),
+            "{:?}",
+            report.case_collisions
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_identical_spellings_both_sides_report_but_do_not_block() {
+        let l = TempDir::new("il");
+        let r = TempDir::new("ir");
+        for dir in [&l, &r] {
+            dir.write(NFC, b"nfc");
+            dir.write(NFD, b"nfd");
+        }
+        l.write("new.txt", b"new");
+        let report = compare(l.path(), r.path());
+        // Within each tree the pair collides (reported), but the
+        // entries themselves are identical, so planning only
+        // copies the genuinely new file.
+        assert_eq!(
+            report.normalization_collisions.len(),
+            2,
+            "{:?}",
+            report.normalization_collisions
+        );
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert_eq!(plan.summary.copies, 1);
+        assert_eq!(plan.summary.conflicts, 0);
+        assert_eq!(plan.actions[0].rel, "new.txt");
+    }
+
+    #[test]
+    fn chief0941_plan_conflicts_normalization_pair_from_hand_built_report() {
+        // Platform-independent: planning recomputes collisions
+        // from the entries, never trusting report fields.
+        let entry = |rel: &str, status: FolderCompareStatus| FolderCompareEntry {
+            rel: rel.to_string(),
+            status,
+            left: (status == FolderCompareStatus::OnlyLeft).then(|| FolderSideInfo {
+                kind: FolderCompareKind::File,
+                size: 3,
+                mtime_secs: Some(1),
+                sha256_hex: None,
+                link_target: None,
+            }),
+            right: (status == FolderCompareStatus::OnlyRight).then(|| FolderSideInfo {
+                kind: FolderCompareKind::File,
+                size: 3,
+                mtime_secs: Some(1),
+                sha256_hex: None,
+                link_target: None,
+            }),
+            left_newer: None,
+            reason: String::new(),
+        };
+        let report = FolderCompareReport {
+            left_root: PathBuf::from("/left"),
+            right_root: PathBuf::from("/right"),
+            entries: vec![
+                entry(NFC, FolderCompareStatus::OnlyLeft),
+                entry(NFD, FolderCompareStatus::OnlyRight),
+            ],
+            summary: FolderCompareSummary::default(),
+            failures: vec![],
+            total_failures: 0,
+            truncated: false,
+            cancelled: false,
+            case_collisions: vec![],
+            normalization_collisions: vec![],
+            name_collisions: vec![],
+            renames: vec![],
+            non_utf8_entries: 0,
+        };
+        for mode in all_modes() {
+            let plan = plan_folder_sync(&report, mode);
+            assert_eq!(plan.summary.copies, 0, "{mode:?}");
+            assert_eq!(plan.summary.deletes, 0, "{mode:?}");
+            assert_eq!(plan.summary.conflicts, 2, "{mode:?}");
+            assert!(plan
+                .actions
+                .iter()
+                .all(|a| a.reason.contains("normalization-insensitive")));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn chief0941_seeded_collision_groups_match_naive_model() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+        }
+        // Spellings chosen so several equivalence classes form
+        // under each rule, plus loners that collide under
+        // neither.
+        let spellings = [
+            "caf\u{e9}.txt",
+            "cafe\u{301}.txt",
+            "CAF\u{c9}.txt",
+            "CAFE\u{301}.txt",
+            "notes.",
+            "notes",
+            "NOTES",
+            "plain.txt",
+            "other.bin",
+            "\u{ac00}.txt",
+            "\u{1100}\u{1161}.txt",
+        ];
+        let mut rng = Rng(0x0941_2026);
+        for iter in 0..40 {
+            let l = TempDir::new("sl");
+            let r = TempDir::new("sr");
+            let mut left: Vec<&str> = Vec::new();
+            let mut right: Vec<&str> = Vec::new();
+            for (i, name) in spellings.iter().enumerate() {
+                match rng.next() % 4 {
+                    0 => {}
+                    1 => {
+                        l.write(name, format!("L{i}").as_bytes());
+                        left.push(name);
+                    }
+                    2 => {
+                        r.write(name, format!("R{i}").as_bytes());
+                        right.push(name);
+                    }
+                    _ => {
+                        l.write(name, format!("B{i}").as_bytes());
+                        r.write(name, format!("B{i}").as_bytes());
+                        left.push(name);
+                        right.push(name);
+                    }
+                }
+            }
+            // Naive model: equivalence classes per rule, within
+            // each side then cross-side groups not already seen.
+            let naive = |kind: FolderNameCollisionKind| {
+                let mut out: Vec<(&'static str, Vec<String>)> = Vec::new();
+                for (side, names) in [("left", &left), ("right", &right)] {
+                    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for name in names {
+                        groups
+                            .entry(rel_equivalence_key(name, kind))
+                            .or_default()
+                            .push(name.to_string());
+                    }
+                    for mut paths in groups.into_values().filter(|v| v.len() > 1) {
+                        paths.sort();
+                        out.push((side, paths));
+                    }
+                }
+                let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for name in left.iter().chain(right.iter()) {
+                    let group = groups.entry(rel_equivalence_key(name, kind)).or_default();
+                    if !group.contains(&name.to_string()) {
+                        group.push(name.to_string());
+                    }
+                }
+                for mut paths in groups.into_values().filter(|v| v.len() > 1) {
+                    paths.sort();
+                    if !out.iter().any(|(_, existing)| *existing == paths) {
+                        out.push(("both", paths));
+                    }
+                }
+                out.sort();
+                out
+            };
+            let report = compare(l.path(), r.path());
+            let mut got_case = report.case_collisions.clone();
+            got_case.sort();
+            assert_eq!(
+                got_case,
+                naive(FolderNameCollisionKind::Case),
+                "iter {iter}"
+            );
+            let mut got_norm = report.normalization_collisions.clone();
+            got_norm.sort();
+            assert_eq!(
+                got_norm,
+                naive(FolderNameCollisionKind::Normalization),
+                "iter {iter}"
+            );
+            assert_eq!(
+                report.name_collisions.len(),
+                report.case_collisions.len() + report.normalization_collisions.len(),
+                "iter {iter}"
+            );
+            // Planning safety: no copy/delete touches a path
+            // that collides under either rule with a different
+            // spelling present in the entries.
+            let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+            for action in &plan.actions {
+                if matches!(
+                    action.kind,
+                    FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::DeleteRight
+                ) {
+                    for kind in [
+                        FolderNameCollisionKind::Case,
+                        FolderNameCollisionKind::Normalization,
+                    ] {
+                        let key = rel_equivalence_key(&action.rel, kind);
+                        assert!(
+                            report
+                                .entries
+                                .iter()
+                                .all(|e| e.rel == action.rel
+                                    || rel_equivalence_key(&e.rel, kind) != key),
+                            "iter {iter}: {action:?} collides under {kind:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Chief 1511 lane 1: non-UTF-8 names compared/synced
+/// byte-exactly via percent-escaped relative paths.
+#[cfg(all(test, unix))]
+mod chief1511_tests {
+    use super::*;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "crabby-compare1511-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn write_raw(&self, raw_rel: &[u8], bytes: &[u8]) -> PathBuf {
+            let p = self.0.join(std::ffi::OsString::from_vec(raw_rel.to_vec()));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+            p
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn compare(l: &Path, r: &Path) -> FolderCompareReport {
+        compare_folders(
+            l,
+            r,
+            &FolderCompareOptions {
+                hash: FolderHashMode::Always,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn chief1511_encode_decode_round_trip_injective() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"plain.txt", "plain.txt"),
+            (b"100%.txt", "100%25.txt"),
+            (b"bad-\xff.txt", "bad-%FF.txt"),
+            (b"bad-%FF.txt", "bad-%25FF.txt"),
+            (b"caf\xc3\xa9.txt", "caf\u{e9}.txt"),
+            // Truncated multi-byte tail: each byte escaped.
+            (b"tail-\xe2\x82", "tail-%E2%82"),
+            // Invalid sequence then valid text resumes.
+            (b"a\xffb", "a%FFb"),
+            (b".\xffhidden", ".%FFhidden"),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (raw, encoded) in cases {
+            let got = encode_compare_name(std::ffi::OsStr::from_bytes(raw)).unwrap();
+            assert_eq!(&got, encoded, "{raw:?}");
+            assert!(seen.insert(got.clone()), "encoding not injective: {got}");
+            let decoded = decode_compare_rel(&got).unwrap();
+            assert_eq!(decoded.as_os_str().as_bytes(), *raw, "round trip {got}");
+        }
+        assert!(compare_rel_has_non_utf8("bad-%FF.txt"));
+        assert!(compare_rel_has_non_utf8("dir-%FE/x.txt"));
+        assert!(!compare_rel_has_non_utf8("bad-%25FF.txt"));
+        assert!(!compare_rel_has_non_utf8("100%25.txt"));
+        // Bare % from a pre-encoding plan stays literal.
+        assert_eq!(
+            decode_compare_rel("100%.txt")
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"100%.txt"
+        );
+    }
+
+    #[test]
+    fn chief1511_crafted_escapes_cannot_escape_root() {
+        for rel in [
+            "%2E%2E/evil",
+            "%2e%2e",
+            "a/%2Fetc",
+            "a%2Fb",
+            "a%00b",
+            "../evil",
+            "a/../b",
+            "/abs",
+            "a//b",
+            "a\\b",
+            "C:evil",
+            "",
+            ".",
+            "..",
+        ] {
+            assert!(decode_compare_rel(rel).is_none(), "{rel:?} must refuse");
+            assert!(join_rel(Path::new("/root"), rel).is_none(), "{rel:?}");
+        }
+        // Escaped backslash/colon are ordinary Unix name bytes.
+        assert_eq!(
+            decode_compare_rel("a%5Cb%3Ac")
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"a\\b:c"
+        );
+    }
+
+    #[test]
+    fn chief1511_identical_and_different_byte_names() {
+        let l = TempDir::new("il");
+        let r = TempDir::new("ir");
+        l.write_raw(b"same-\xff.bin", b"data");
+        r.write_raw(b"same-\xff.bin", b"data");
+        l.write_raw(b"diff-\xfe.bin", b"left!");
+        r.write_raw(b"diff-\xfe.bin", b"right");
+        // A literal escape-lookalike is a different file.
+        l.write_raw(b"same-%FF.bin", b"lookalike");
+        let report = compare(l.path(), r.path());
+        assert!(!report.truncated);
+        assert_eq!(report.non_utf8_entries, 2);
+        let by_rel: BTreeMap<&str, FolderCompareStatus> = report
+            .entries
+            .iter()
+            .map(|e| (e.rel.as_str(), e.status))
+            .collect();
+        assert_eq!(by_rel["same-%FF.bin"], FolderCompareStatus::Identical);
+        assert_eq!(by_rel["diff-%FE.bin"], FolderCompareStatus::Different);
+        assert_eq!(by_rel["same-%25FF.bin"], FolderCompareStatus::OnlyLeft);
+        // Hashing reached the byte-exact paths on both sides.
+        let same = report
+            .entries
+            .iter()
+            .find(|e| e.rel == "same-%FF.bin")
+            .unwrap();
+        assert!(same.left.as_ref().unwrap().sha256_hex.is_some());
+        assert!(same.right.as_ref().unwrap().sha256_hex.is_some());
+    }
+
+    #[test]
+    fn chief1511_non_utf8_directory_walk_and_mirror_sync() {
+        let l = TempDir::new("sl");
+        let r = TempDir::new("sr");
+        l.write_raw(b"dir-\xff/inner-\xfe.txt", b"inner");
+        l.write_raw(b"top-\x80.txt", b"top");
+        r.write_raw(b"extra-\x81.txt", b"extra");
+        let report = compare(l.path(), r.path());
+        assert!(!report.truncated, "{:?}", report.failures);
+        assert_eq!(report.non_utf8_entries, 4);
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert!(!plan.from_partial_scan);
+        let applied = apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions {
+                verify_copies: true,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(applied.is_complete(), "{applied:?}");
+        // Destination names are byte-exact, extra mirror-deleted.
+        assert_eq!(
+            fs::read(
+                r.path()
+                    .join(std::ffi::OsStr::from_bytes(b"dir-\xff/inner-\xfe.txt"))
+            )
+            .unwrap(),
+            b"inner"
+        );
+        assert_eq!(
+            fs::read(r.path().join(std::ffi::OsStr::from_bytes(b"top-\x80.txt"))).unwrap(),
+            b"top"
+        );
+        assert!(!r
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"extra-\x81.txt"))
+            .exists());
+        let after = compare(l.path(), r.path());
+        assert!(after.summary.is_identical(), "{}", after.summary_line());
+    }
+
+    #[test]
+    fn chief1511_hidden_non_utf8_and_rename_candidate() {
+        let l = TempDir::new("hl");
+        let r = TempDir::new("hr");
+        l.write_raw(b".\xffsecret", b"hidden");
+        l.write_raw(b"old-\xff.bin", b"renamed-content");
+        r.write_raw(b"new-\xfe.bin", b"renamed-content");
+        let opts = FolderCompareOptions {
+            hash: FolderHashMode::Always,
+            include_hidden: false,
+            ..Default::default()
+        };
+        let report = compare_folders(l.path(), r.path(), &opts, &AtomicBool::new(false)).unwrap();
+        assert!(
+            report.entries.iter().all(|e| !e.rel.starts_with('.')),
+            "hidden non-UTF-8 excluded: {:?}",
+            report.entries
+        );
+        assert_eq!(report.renames.len(), 1, "{:?}", report.renames);
+        assert_eq!(report.renames[0].left_rel, "old-%FF.bin");
+        assert_eq!(report.renames[0].right_rel, "new-%FE.bin");
+    }
+
+    #[test]
+    fn chief1511_case_collision_over_escaped_names_conflicts() {
+        let l = TempDir::new("cl");
+        let r = TempDir::new("cr");
+        l.write_raw(b"CAF\xff.txt", b"one");
+        r.write_raw(b"caf\xff.txt", b"two");
+        let report = compare(l.path(), r.path());
+        assert_eq!(
+            report.case_collisions.len(),
+            1,
+            "{:?}",
+            report.name_collisions
+        );
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert_eq!(plan.summary.copies, 0);
+        assert_eq!(plan.summary.deletes, 0);
+        assert_eq!(plan.summary.conflicts, 2);
     }
 }

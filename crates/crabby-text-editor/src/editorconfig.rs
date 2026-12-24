@@ -231,8 +231,13 @@ fn expand_braces(pattern: &str) -> Option<Vec<String>> {
                 } else {
                     (hi_n, lo_n)
                 };
-                if hi_n - lo_n > 256 {
-                    return None;
+                // Checked: an extreme span (i64::MIN..=i64::MAX)
+                // overflows hi-lo — panic in debug, and in
+                // release a wrapped negative that slipped past
+                // the cap into an unbounded collect.
+                match hi_n.checked_sub(lo_n) {
+                    Some(span) if span <= 256 => {}
+                    _ => return None,
                 }
                 // Zero-padding follows the wider endpoint.
                 let width = lo.len().max(hi.len());
@@ -371,12 +376,21 @@ fn token_matches(token: &Token, c: char) -> bool {
 
 /// Bounded DP wildcard match: O(tokens × chars), no
 /// backtracking blowup on hostile patterns.
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+fn wildcard_match(pattern: &str, text: &str, budget: &mut usize) -> bool {
     let tokens = tokenize(pattern);
     let chars: Vec<char> = text.chars().collect();
     if tokens.len() > MAX_GLOB_CHARS + 64 || chars.len() > 4096 {
         return false;
     }
+    // Charge DP cells to the caller's aggregate budget: the
+    // per-glob caps multiply (sections x brace expansions x
+    // path length) into billions of cells without one.
+    let cells = (tokens.len() + 1) * (chars.len() + 1);
+    if cells > *budget {
+        *budget = 0;
+        return false;
+    }
+    *budget -= cells;
     // dp[t][c] = tokens[..t] matches chars[..c]
     let (nt, nc) = (tokens.len(), chars.len());
     let mut dp = vec![false; (nt + 1) * (nc + 1)];
@@ -401,6 +415,12 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// target path relative to the config file's directory,
 /// `/`-separated)?
 pub fn glob_match(pattern: &str, rel_path: &str) -> bool {
+    // One glob: 128 expansions x variants, each DP bounded.
+    let mut budget = 2_000_000usize;
+    glob_match_budgeted(pattern, rel_path, &mut budget)
+}
+
+fn glob_match_budgeted(pattern: &str, rel_path: &str, budget: &mut usize) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() || pattern.chars().count() > MAX_GLOB_CHARS {
         return false;
@@ -410,7 +430,10 @@ pub fn glob_match(pattern: &str, rel_path: &str) -> bool {
     let Some(expansions) = expand_braces(pattern) else {
         return false;
     };
-    expansions.iter().any(|expanded| {
+    for expanded in &expansions {
+        if *budget == 0 {
+            return false;
+        }
         // `**/` and `/**/` also match zero directories, and a
         // trailing `/**` matches the directory itself.
         let mut variants = vec![expanded.clone()];
@@ -428,16 +451,20 @@ pub fn glob_match(pattern: &str, rel_path: &str) -> bool {
         // matching a basename `src` elsewhere just because its
         // stripped variant has no slash.
         let anchored = expanded.contains('/');
-        variants.iter().any(|variant| {
+        let matched = variants.iter().any(|variant| {
             if anchored {
                 let variant = variant.strip_prefix('/').unwrap_or(variant);
-                wildcard_match(variant, rel)
+                wildcard_match(variant, rel, budget)
             } else {
                 let base = rel.rsplit('/').next().unwrap_or(rel);
-                wildcard_match(variant, base)
+                wildcard_match(variant, base, budget)
             }
-        })
-    })
+        });
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 // --- Resolution ----------------------------------------------------
@@ -519,10 +546,32 @@ pub fn resolve_editorconfig(
     // Apply farthest first so nearer files/sections win.
     let mut properties: BTreeMap<String, String> = BTreeMap::new();
     let mut warnings: Vec<String> = Vec::new();
+    // Aggregate glob-work budget across every file/section/
+    // expansion, plus a cache so identical globs match once.
+    let mut glob_budget = 8_000_000usize;
+    let mut glob_cache: std::collections::HashMap<(String, String), bool> =
+        std::collections::HashMap::new();
+    let mut budget_warned = false;
     for (rel, config) in applicable.iter().rev() {
         warnings.extend(config.warnings.iter().cloned());
         for section in &config.sections {
-            if !glob_match(&section.glob, rel) {
+            let key = (section.glob.clone(), rel.clone());
+            let matched = match glob_cache.get(&key) {
+                Some(&m) => m,
+                None => {
+                    let m = glob_match_budgeted(&section.glob, rel, &mut glob_budget);
+                    if glob_budget == 0 && !budget_warned {
+                        budget_warned = true;
+                        warnings.push(
+                            "glob matching budget exhausted; remaining sections treated as non-matching"
+                                .to_string(),
+                        );
+                    }
+                    glob_cache.insert(key, m);
+                    m
+                }
+            };
+            if !matched {
                 continue;
             }
             for (key, value) in &section.properties {
@@ -585,19 +634,20 @@ pub fn resolve_editorconfig(
             parse_bool(v, "insert_final_newline", &mut settings.warnings);
     }
     if let Some(v) = props.get("max_line_length") {
-        settings.max_line_length = Some(if v == "off" {
-            None
+        settings.max_line_length = if v == "off" {
+            Some(None)
         } else {
             match v.parse::<usize>() {
-                Ok(n) if n >= 1 => Some(n),
+                Ok(n) if n >= 1 => Some(Some(n)),
                 _ => {
                     settings
                         .warnings
                         .push(format!("invalid max_line_length value {v:?} ignored"));
+                    // Ignored means unset, not `off`.
                     None
                 }
             }
-        });
+        };
     }
     Ok(settings)
 }
@@ -634,11 +684,47 @@ pub fn apply_editorconfig(text: &str, settings: &ResolvedSettings) -> String {
         .or(settings.tab_width)
         .unwrap_or(4)
         .clamp(1, 64);
-    let trailing_newline = text.ends_with('\n') || text.ends_with('\r');
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let mut line = line.to_string();
+    // Split into (content, original terminator) segments,
+    // recognising CRLF, LF and lone CR. `str::lines()` plus
+    // a "\n" join normalised every ending to LF and deleted
+    // a single-newline document outright, so apply with no
+    // mechanical settings was not the identity (proof24).
+    // Preserving each terminator makes no-settings apply
+    // exact, and settings that do not mention line endings
+    // no longer rewrite them as a side effect.
+    let mut segments: Vec<(&str, &str)> = Vec::new();
+    {
+        let bytes = text.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                    segments.push((&text[start..i], "\r\n"));
+                    i += 2;
+                    start = i;
+                }
+                b'\r' => {
+                    segments.push((&text[start..i], "\r"));
+                    i += 1;
+                    start = i;
+                }
+                b'\n' => {
+                    segments.push((&text[start..i], "\n"));
+                    i += 1;
+                    start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        if start < text.len() {
+            segments.push((&text[start..], ""));
+        }
+    }
+    let mut lines: Vec<(String, &str)> = segments
+        .into_iter()
+        .map(|(content, terminator)| {
+            let mut line = content.to_string();
             if let Some(style) = settings.indent_style {
                 let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
                 let (indent, rest) = line.split_at(indent_len);
@@ -660,22 +746,43 @@ pub fn apply_editorconfig(text: &str, settings: &ResolvedSettings) -> String {
             if settings.trim_trailing_whitespace == Some(true) {
                 line = line.trim_end_matches([' ', '\t']).to_string();
             }
-            line
+            (line, terminator)
         })
         .collect();
-    if settings.insert_final_newline == Some(false) {
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
+    match settings.insert_final_newline {
+        Some(false) => {
+            // Drop trailing empty lines, then the final
+            // terminator itself.
+            while lines.last().is_some_and(|(l, _)| l.is_empty()) {
+                lines.pop();
+            }
+            if let Some(last) = lines.last_mut() {
+                last.1 = "";
+            }
         }
+        Some(true) => {
+            // An already-terminated document (including the
+            // single-newline document "\n") is left alone;
+            // an unterminated one gains a terminator in the
+            // document's own style. Empty stays empty.
+            let style = lines
+                .iter()
+                .rev()
+                .map(|(_, t)| *t)
+                .find(|t| !t.is_empty())
+                .unwrap_or("\n");
+            if let Some(last) = lines.last_mut() {
+                if last.1.is_empty() {
+                    last.1 = style;
+                }
+            }
+        }
+        None => {}
     }
-    let mut out = lines.join("\n");
-    let want_final = match settings.insert_final_newline {
-        Some(true) => !out.is_empty(),
-        Some(false) => false,
-        None => trailing_newline && !out.is_empty(),
-    };
-    if want_final {
-        out.push('\n');
+    let mut out = String::with_capacity(text.len());
+    for (line, terminator) in &lines {
+        out.push_str(line);
+        out.push_str(terminator);
     }
     if let Some(eol) = settings.end_of_line {
         out = convert_line_endings(&out, eol).0;
@@ -823,5 +930,50 @@ mod tests {
         assert!(parse_editorconfig(&big).is_err());
         let many = "[*]\n".repeat(MAX_SECTIONS + 2);
         assert!(parse_editorconfig(&many).is_err());
+    }
+    #[test]
+    fn proof3_extreme_numeric_range_refused_not_overflow() {
+        // Span exceeds i64::MAX: hi-lo overflowed (panic in debug,
+        // wrap-to-negative then unbounded collect in release).
+        assert!(!glob_match(
+            "x{-9223372036854775808..9223372036854775807}",
+            "x0"
+        ));
+        assert!(!glob_match(
+            "x{9223372036854775807..-9223372036854775808}",
+            "x0"
+        ));
+        assert!(!glob_match("x{-9223372036854775808..0}", "x0"));
+        // Ordinary ranges still expand.
+        assert!(glob_match("x{-2..2}", "x-1"));
+        assert!(glob_match("x{01..03}", "x02"));
+    }
+
+    #[test]
+    fn proof10_resolve_aggregate_glob_budget_and_invalid_max_line_length() {
+        // Caps multiplied: 512 sections x 128 brace expansions
+        // x a 4090-char rel path ran billions of DP cells with
+        // no aggregate budget across sections/expansions.
+        let mut cfg = String::new();
+        for i in 0..512 {
+            cfg.push_str(&format!(
+                "[x{i}/{{a,b}}{{a,b}}{{a,b}}{{a,b}}{{a,b}}{{a,b}}{{a,b}}/*.rs]\nindent_size = 2\n"
+            ));
+        }
+        let target = format!("/r/{}/file.rs", "d".repeat(4080));
+        let start = std::time::Instant::now();
+        let settings = resolve_editorconfig(&[("/r", &cfg)], &target).unwrap();
+        assert!(settings.properties.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "resolve took {:?}",
+            start.elapsed()
+        );
+        // An invalid max_line_length was indistinguishable from
+        // `off` (Some(None)) despite the "ignored" warning.
+        let settings =
+            resolve_editorconfig(&[("/r", "[*.rs]\nmax_line_length = banana\n")], "/r/a.rs")
+                .unwrap();
+        assert_eq!(settings.max_line_length, None);
     }
 }

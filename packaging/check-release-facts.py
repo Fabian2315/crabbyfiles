@@ -79,6 +79,14 @@ Guards the counts that silently stale between releases:
   non-symlink files, and substring lookalikes (asset.zip.bak,
   "not unsigned") do not satisfy download pins.
 
+Round-26 depth: claims are read as rendered (HTML comments
+stripped), screenshots must be valid PNGs (signature/IHDR/
+IEND, not just *.png names), titled/angle/unquoted links
+resolve, [dependencies.<name>] table-form deps count, and
+source asserts inside strings/block comments do not count.
+--root DIR runs the same check against a fixture tree for
+packaging/test-checker-mutations.py.
+
 Read-only. Exit 1 with one line per drift.
 """
 import os
@@ -121,6 +129,15 @@ def read_text_bounded(path, errors="strict"):
     return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
 
 
+def read_md_bounded(path):
+    """Markdown as rendered: HTML comments are not visible
+    claims. A correct count parked in <!-- ... --> while the
+    visible text went stale (or vanished) used to satisfy
+    every claim pin that searched the raw file."""
+    return re.sub(r"<!--.*?-->", "",
+                  read_text_bounded(path), flags=re.S)
+
+
 def read_bytes_bounded(path):
     return _read_bounded(path, MAX_READ_BYTES)
 
@@ -134,7 +151,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def _assert_values(text, pattern):
     """Distinct values of a source assert, ignoring matches
     commented out on their line (a commented stale assert
-    before the real one used to win the first-match search)."""
+    before the real one used to win the first-match search),
+    inside /* */ block comments, or inside string literals
+    (an assert quoted in a string was laundered as the
+    source-truth count after the real assert was removed)."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r'r#".*?"#', '""', text, flags=re.S)
+    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
     values = set()
     for m in re.finditer(pattern, text):
         line_start = text.rfind("\n", 0, m.start()) + 1
@@ -201,6 +224,39 @@ MAX_SCREENSHOTS = 50000
 MAX_CRATES = 10000
 
 
+# 1x1 PNG for self-test fixtures (valid signature/IHDR/IEND).
+_MINIMAL_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108020000"
+    "00907753de0000000c49444154789c6360000000020001e221bc3300"
+    "00000049454e44ae426082")
+
+
+def _check_png(path):
+    """Signature + IHDR + IEND, head/tail only. An empty or
+    truncated .png counted as a screenshot and satisfied the
+    gallery index while rendering as a broken image."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        size = os.fstat(fd).st_size
+        head = os.read(fd, 33)
+        if size < 45 or len(head) < 33 \
+                or head[:8] != b"\x89PNG\r\n\x1a\n" \
+                or head[12:16] != b"IHDR" \
+                or int.from_bytes(head[16:20], "big") == 0 \
+                or int.from_bytes(head[20:24], "big") == 0:
+            raise OSError(
+                f"screenshots/{path.name} is not a valid PNG "
+                "(signature/IHDR)")
+        os.lseek(fd, -12, os.SEEK_END)
+        if os.read(fd, 12)[4:8] != b"IEND":
+            raise OSError(
+                f"screenshots/{path.name} is a truncated PNG "
+                "(no IEND)")
+    finally:
+        os.close(fd)
+
+
 def _screenshot_paths(root):
     """PNG paths under screenshots/, capped: an unbounded rglob
     over a planted tree of millions of entries hung the checker
@@ -214,6 +270,7 @@ def _screenshot_paths(root):
                 f"screenshots/{path.name} is not a regular file "
                 "(symlink/fifo/directory named *.png does not "
                 "count as a screenshot)")
+        _check_png(path)
         paths.append(path)
         if len(paths) > MAX_SCREENSHOTS:
             raise OSError(
@@ -302,20 +359,20 @@ def check(root):
         problems.append(
             "catalog size assert missing or contradictory in bus.rs")
     else:
-        readme = read_text_bounded((root / "README.md"))
-        claims = [_num(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
+        readme = read_md_bounded((root / "README.md"))
+        claims = [_num(n) for n in re.findall(r"\*\*([0-9,]+) typed actions\*\*", readme)]
         if not claims:
             problems.append("README makes no typed-actions claim")
         for n in claims:
             if n != size:
                 problems.append(f"README claims {n} typed actions, source catalog is {size}")
-    readme = read_text_bounded((root / "README.md"))
+    readme = read_md_bounded((root / "README.md"))
     shots = screenshot_count(root)
     claims = [_num(n) for n in re.findall(
         r"([0-9,]+) screenshots organized", readme)]
     problems.extend(_exactly_one(
         "README screenshots-organized", claims, shots, "screenshots"))
-    gallery = read_text_bounded((root / "screenshots/README.md"))
+    gallery = read_md_bounded((root / "screenshots/README.md"))
     problems.extend(gallery_header_problems(gallery, shots))
     problems.extend(gallery_first_paragraph_problems(gallery, shots))
     problems.extend(gallery_index_problems(root, gallery))
@@ -327,7 +384,7 @@ def check(root):
         if n != crates:
             problems.append(f"README claims {n} crates, crates/ has {crates}")
     rows = suite_rows(root)
-    draft = read_text_bounded((root / "docs/releases/v0.2.0-draft-notes.md"))
+    draft = read_md_bounded((root / "docs/releases/v0.2.0-draft-notes.md"))
     claims = re.findall(r"suite-apps\.tsv`, (\d+) rows", draft)
     if not claims:
         problems.append("draft notes make no suite-apps.tsv row claim")
@@ -449,7 +506,7 @@ def duplicate_adjacent_problems(root):
             problems.append(f"{rel} is missing")
             continue
         problems.extend(
-            _duplicate_adjacent(read_text_bounded(path), rel))
+            _duplicate_adjacent(read_md_bounded(path), rel))
     return problems
 
 
@@ -486,6 +543,23 @@ def _manifest_external_deps(text):
         m = re.match(r"\[([^\]]+)\]", line)
         if m:
             section = m.group(1)
+            # Table form [dependencies.evil] (or a target-cfg
+            # variant) is the same direct dependency; it was
+            # invisible to the [dependencies] entry scan, so
+            # the ARCHITECTURE direct count went stale-green.
+            table = re.fullmatch(
+                r"(?:target\..+\.)?dependencies\.([A-Za-z0-9_-]+)",
+                section)
+            if table:
+                body = []
+                j = i + 1
+                while j < len(lines) and \
+                        not re.match(r"\[", lines[j]):
+                    body.append(lines[j])
+                    j += 1
+                if not re.search(r"(?m)^\s*path\s*=",
+                                 "\n".join(body)):
+                    names.add(table.group(1))
             i += 1
             continue
         if section == "dependencies" or (
@@ -557,7 +631,7 @@ def architecture_claim_problems(root, size, crates):
     path = root / "docs/ARCHITECTURE.md"
     if not path.exists():
         return ["docs/ARCHITECTURE.md is missing"]
-    arch = read_text_bounded(path)
+    arch = read_md_bounded(path)
     problems = []
     if size is not None:
         for label, pattern in (
@@ -659,7 +733,7 @@ def readme_claim_problems(root, shots, crates):
     pages, core apps, every crate count (total vs workspace
     framing), and screenshot claims, which must be exact --
     a floor "1,900+ screenshots" hides drift by design."""
-    readme = read_text_bounded(root / "README.md")
+    readme = read_md_bounded(root / "README.md")
     problems = []
     counts = settings_page_counts(root)
     if counts is None:
@@ -746,17 +820,27 @@ def _section(text, heading):
     return sections[0] if sections else None
 
 
+# Published naming since v0.2.0 is crabby-suite-<ver>-<os>.zip
+# (plus per-app crabby-<slug>-<ver>-<os>.zip); the older
+# single-binary crabbyfiles-<os>.zip naming stays accepted.
+# macOS was not in v0.2.0, so an explicit absence statement
+# also satisfies the macos-arm64 pin (see below).
 _ASSETS = (
     ("windows-x64",
-     r"(?<![A-Za-z0-9_-])crabbyfiles(?:-([0-9.]+))?-windows-x64"
+     r"(?<![A-Za-z0-9_-])(?:crabbyfiles|crabby-suite)"
+     r"(?:-([0-9.]+))?-windows-x64"
      r"\.zip(?![A-Za-z0-9_.-])"),
     ("linux-x86_64",
-     r"(?<![A-Za-z0-9_-])crabbyfiles(?:-([0-9.]+))?-linux-x86_64"
+     r"(?<![A-Za-z0-9_-])(?:crabbyfiles|crabby-suite)"
+     r"(?:-([0-9.]+))?-linux-x86_64"
      r"\.zip(?![A-Za-z0-9_.-])"),
     ("macos-arm64",
-     r"(?<![A-Za-z0-9_-])crabbyfiles(?:-([0-9.]+))?-macos-arm64"
+     r"(?<![A-Za-z0-9_-])(?:crabbyfiles|crabby-suite)"
+     r"(?:-([0-9.]+))?-macos-arm64"
      r"\.zip(?![A-Za-z0-9_.-])"),
 )
+_MACOS_ABSENT_RE = re.compile(
+    r"macOS is not in v?[0-9]+\.[0-9]+\.[0-9]+", re.I)
 _VERIFY_RE = re.compile(r"\b(?:sha256sum|Get-FileHash|shasum)\b")
 _UNSIGNED_RE = re.compile(r"unsigned|not signed|no signed", re.I)
 _SUMS_RE = re.compile(
@@ -791,7 +875,9 @@ def _download_section_problems(label, section, version):
         problems.append(f"{label} has no unsigned warning")
     for asset, pattern in _ASSETS:
         versions = re.findall(pattern, section)
-        if not versions:
+        if not versions and not (
+                asset == "macos-arm64"
+                and _MACOS_ABSENT_RE.search(section)):
             problems.append(
                 f"{label} does not name the {asset} zip asset")
         for found in versions:
@@ -826,14 +912,14 @@ def download_problems(root):
     suite breakdown and current version truthfully."""
     problems = []
     version = app_version(root)
-    readme = read_text_bounded(root / "README.md")
+    readme = read_md_bounded(root / "README.md")
     problems.extend(_all_section_problems(
         "README Download", readme, "Download", version))
     guide_path = root / "docs/USER_GUIDE.md"
     if not guide_path.exists():
         problems.append("docs/USER_GUIDE.md is missing")
     else:
-        guide = read_text_bounded(guide_path)
+        guide = read_md_bounded(guide_path)
         problems.extend(_all_section_problems(
             "USER_GUIDE Install", guide, "Install", version))
         claims = re.findall(
@@ -848,7 +934,7 @@ def download_problems(root):
                     f"crates/app is {version}")
         if not _has_unsigned_warning(guide):
             problems.append("USER_GUIDE has no unsigned warning")
-    draft = read_text_bounded(
+    draft = read_md_bounded(
         root / "docs/releases/v0.2.0-draft-notes.md")
     problems.extend(_all_section_problems(
         "draft notes Downloads", draft, "Downloads", version))
@@ -856,7 +942,7 @@ def download_problems(root):
     if not packaging_path.exists():
         problems.append("docs/PACKAGING.md is missing")
         return problems
-    packaging = read_text_bounded(packaging_path)
+    packaging = read_md_bounded(packaging_path)
     if not _SUMS_RE.search(packaging) \
             or not _VERIFY_RE.search(packaging):
         problems.append(
@@ -902,7 +988,7 @@ def secondary_count_problems(root, size, shots, crates, rows):
     if not arch_path.exists():
         problems.append("docs/ARCHITECTURE.md is missing")
     else:
-        arch = read_text_bounded(arch_path)
+        arch = read_md_bounded(arch_path)
         for label, pattern, actual in (
             ("crate", r"\*\*([0-9,]+) crates\*\*", crates),
             ("catalog", r"\*\*([0-9,]+) typed actions\*\*", size),
@@ -926,7 +1012,7 @@ def secondary_count_problems(root, size, shots, crates, rows):
             shots, "screenshots"))
     draft_path = root / "docs/releases/v0.2.0-draft-notes.md"
     if draft_path.exists():
-        draft = read_text_bounded(draft_path)
+        draft = read_md_bounded(draft_path)
         problems.extend(_exactly_one(
             "draft notes re-measure screenshot",
             [_num(n) for n in re.findall(
@@ -987,15 +1073,16 @@ def version_problems(root, size, shots, crates, rows):
         return ["crates/app/Cargo.toml version not found"]
     # Every claim, not the first: a union-merge stacked stale
     # second claim used to pass behind the current first one.
-    readme = read_text_bounded((root / "README.md"))
-    claims = re.findall(r"Pre-release \*\*([0-9.]+)\*\*", readme)
+    readme = read_md_bounded((root / "README.md"))
+    claims = re.findall(r"Pre-release \*\*([0-9.]+)\*\*", readme) \
+        + re.findall(r"\*\*v([0-9.]+) pre-release\b", readme)
     if not claims:
         problems.append("README makes no pre-release version claim")
     for found in claims:
         if found != version:
             problems.append(
                 f"README pre-release {found}, crates/app is {version}")
-    changelog = read_text_bounded((root / "CHANGELOG.md"))
+    changelog = read_md_bounded((root / "CHANGELOG.md"))
     claims = re.findall(r"\(currently ([0-9.]+),", changelog)
     if not claims:
         problems.append("CHANGELOG header makes no current-version claim")
@@ -1003,7 +1090,7 @@ def version_problems(root, size, shots, crates, rows):
         if found != version:
             problems.append(
                 f"CHANGELOG currently {found}, crates/app is {version}")
-    checklist = read_text_bounded((root / "docs/RELEASE_CHECKLIST.md"))
+    checklist = read_md_bounded((root / "docs/RELEASE_CHECKLIST.md"))
     headings = list(re.finditer(
         r"^## v([0-9.]+) status snapshot.*$", checklist, re.M))
     if not headings:
@@ -1049,7 +1136,7 @@ def changelog_problems(root):
     import datetime
 
     problems = []
-    text = read_text_bounded((root / "CHANGELOG.md"))
+    text = read_md_bounded((root / "CHANGELOG.md"))
     headings = re.findall(r"^## \[([^\]]+)\](?: - (.+?))?\s*$", text, re.M)
     if not headings:
         return ["CHANGELOG has no ## [..] section headings"]
@@ -1148,7 +1235,7 @@ def doc_path_problems(root):
         if not doc.exists():
             problems.append(f"{rel} is missing")
             continue
-        text = read_text_bounded(doc)
+        text = read_md_bounded(doc)
         seen = set()
         for span in re.findall(r"`([^`]+)`", text):
             for token in span.replace("\\", "/").split():
@@ -1216,7 +1303,7 @@ def _strip_fences(text):
 def _heading_anchors(path):
     anchors = set()
     seen = {}
-    for line in _strip_fences(read_text_bounded(path)).splitlines():
+    for line in _strip_fences(read_md_bounded(path)).splitlines():
         m = re.match(r"#{1,6}\s+(.*)", line)
         if not m:
             continue
@@ -1253,8 +1340,13 @@ def relative_link_problems(root):
         if doc.is_symlink():
             problems.append(f"{rel} is a symlink, not a regular doc")
             continue
-        text = _strip_fences(read_text_bounded(doc))
-        targets = re.findall(r"\]\(([^)\s]+)\)", text)
+        text = _strip_fences(read_md_bounded(doc))
+        # Inline links with a title -- [x](docs/GONE.md "t")
+        # -- escaped the bare ](target) regex entirely, as
+        # did angle-bracket targets.
+        targets = re.findall(
+            r"\]\(\s*(<[^>\s]+>|[^\s)]+)"
+            r"(?:\s+[\"'][^\"']*[\"'])?\s*\)", text)
         # Reference-style definitions and HTML href/src are
         # links too; only inline ](target) used to be checked.
         targets += [
@@ -1263,6 +1355,9 @@ def relative_link_problems(root):
             if not label.startswith("^")]
         targets += re.findall(
             r"""<(?:a|img)\b[^>]*\b(?:href|src)=["']([^"']+)["']""",
+            text)
+        targets += re.findall(
+            r"""<(?:a|img)\b[^>]*\b(?:href|src)=([^\s>"']+)""",
             text)
         for target in targets:
             target = target.strip("<>")
@@ -1331,7 +1426,8 @@ def github_template_problems(root):
         problems.append(".github/pull_request_template.md is missing")
     for path in templates + ([pr_template] if pr_template.exists() else []):
         rel = path.relative_to(root)
-        text = read_text_bounded(path)
+        text = read_md_bounded(path) if path.suffix == ".md" \
+            else read_text_bounded(path)
         for owner in _REPO_URL_RE.findall(text):
             if owner.lower() != "crabbyfiles":
                 problems.append(
@@ -1384,7 +1480,7 @@ def github_url_problems(root):
         if not doc.exists():
             problems.append(f"{rel} is missing")
             continue
-        text = read_text_bounded(doc)
+        text = read_md_bounded(doc)
         for owner in _REPO_URL_RE.findall(text):
             if owner.lower() != "crabbyfiles":
                 problems.append(
@@ -1428,7 +1524,7 @@ def license_security_problems(root):
     holder = m.group(1).strip() if m else None
     if holder is None:
         problems.append("LICENSE has no Copyright (c) holder line")
-    readme = read_text_bounded((root / "README.md")) \
+    readme = read_md_bounded((root / "README.md")) \
         if (root / "README.md").exists() else ""
     if "License: MIT" not in readme:
         problems.append("README license badge does not claim MIT")
@@ -1439,7 +1535,7 @@ def license_security_problems(root):
         problems.append(
             f"README copyright holder disagrees with LICENSE ({holder})"
         )
-    contributing = read_text_bounded((root / "CONTRIBUTING.md")) \
+    contributing = read_md_bounded((root / "CONTRIBUTING.md")) \
         if (root / "CONTRIBUTING.md").exists() else ""
     if "MIT-licensed (see `LICENSE`)" not in contributing:
         problems.append("CONTRIBUTING does not claim MIT via LICENSE")
@@ -1460,7 +1556,7 @@ def license_security_problems(root):
     if not security_path.exists():
         problems.append("SECURITY.md is missing")
         return problems
-    security = read_text_bounded(security_path)
+    security = read_md_bounded(security_path)
     for needle, what in (
         ("private vulnerability reporting", "private reporting route"),
         ("**Scope:**", "scope section"),
@@ -1667,15 +1763,15 @@ def self_test():
         # and a stale TOC count each fail.
         shots_dir = root / "screenshots/apps/demo"
         shots_dir.mkdir(parents=True)
-        (shots_dir / "demo-light.png").write_bytes(b"")
-        (shots_dir / "demo-dark.png").write_bytes(b"")
+        (shots_dir / "demo-light.png").write_bytes(_MINIMAL_PNG)
+        (shots_dir / "demo-dark.png").write_bytes(_MINIMAL_PNG)
         gallery = (
             "- [apps/demo](#appsdemo) — 2 shots. Demo\n"
             '<img src="apps/demo/demo-light.png">\n'
             '<img src="apps/demo/demo-dark.png">\n'
         )
         assert gallery_index_problems(root, gallery) == []
-        (shots_dir / "demo-glass.png").write_bytes(b"")
+        (shots_dir / "demo-glass.png").write_bytes(_MINIMAL_PNG)
         problems = gallery_index_problems(
             root, gallery + '<img src="apps/demo/demo-light.png">\n'
             '<img src="apps/demo/demo-gone.png">\n')
@@ -1941,8 +2037,8 @@ def self_test():
         assert len(problems) == 6, problems
         shots_dir = hostile / "screenshots/apps/demo"
         shots_dir.mkdir(parents=True)
-        (shots_dir / "a.png").write_bytes(b"x")
-        (shots_dir / "b.PNG").write_bytes(b"x")
+        (shots_dir / "a.png").write_bytes(_MINIMAL_PNG)
+        (shots_dir / "b.PNG").write_bytes(_MINIMAL_PNG)
         gallery = (
             "- [apps/demo](#x) — 99 shots.\n"
             "- [apps/demo](#x) — 2 shots.\n"
@@ -1988,20 +2084,62 @@ def self_test():
                 pass
             else:
                 raise AssertionError("symlinked doc read accepted")
+        # Round-26 false-greens: empty PNG counted, titled
+        # link to a missing doc, [dependencies.evil] table
+        # form, assert quoted in a string, claim parked in
+        # an HTML comment.
+        (shots_dir / "empty.png").write_bytes(b"")
+        try:
+            screenshot_count(hostile)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("empty PNG counted")
+        (shots_dir / "empty.png").unlink()
+        for rel in _LINK_DOCS:
+            (hostile / rel).write_text("")
+        for doc in (hostile / "docs").rglob("*.md"):
+            doc.write_text("")
+        (hostile / "README.md").write_text(
+            '[x](docs/GONE.md "title") <a href=docs/GONE2.md>h</a>\n')
+        assert len(relative_link_problems(hostile)) == 2
+        assert _manifest_external_deps(
+            "[dependencies.evil]\nversion = \"1\"\n") == {"evil"}
+        assert _manifest_external_deps(
+            "[dependencies.local]\npath = \"../local\"\n") == set()
+        (bus / "bus.rs").write_text(
+            'let s = "assert_eq!(reg.descriptors().len(), 761)";\n')
+        assert catalog_size(hostile) is None
+        (hostile / "claim.md").write_text(
+            "<!-- **761 typed actions** -->\nvisible\n")
+        assert "761" not in read_md_bounded(hostile / "claim.md")
     return True
 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    # --root exists so packaging/test-checker-mutations.py can
+    # run seeded false-green mutations against a fixture
+    # tree, like every other packaging checker. Strict like
+    # the rest: repeated/empty/flag-shaped values refuse rc2.
+    root = ROOT
+    if args[:1] == ["--root"]:
+        if len(args) != 2 or not args[1] \
+                or args[1].startswith("-"):
+            print("usage: check-release-facts.py "
+                  "[--self-test | --root DIR]", file=sys.stderr)
+            sys.exit(2)
+        root = pathlib.Path(args[1])
+        args = []
     if args not in ([], ["--self-test"]):
-        print("usage: check-release-facts.py [--self-test]",
-              file=sys.stderr)
+        print("usage: check-release-facts.py "
+              "[--self-test | --root DIR]", file=sys.stderr)
         sys.exit(2)
     try:
         if args == ["--self-test"]:
             self_test()
             print("check-release-facts self-test: OK")
-        problems = check(ROOT)
+        problems = check(root)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"cannot read checked tree: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -2010,7 +2148,7 @@ if __name__ == "__main__":
     if problems:
         sys.exit(1)
     print(
-        f"release facts OK: catalog {catalog_size(ROOT)} typed actions, "
-        f"suite {suite_rows(ROOT)} rows, {screenshot_count(ROOT)} screenshots, "
-        f"{crate_count(ROOT)} crates, draft notes labelled unpublished"
+        f"release facts OK: catalog {catalog_size(root)} typed actions, "
+        f"suite {suite_rows(root)} rows, {screenshot_count(root)} screenshots, "
+        f"{crate_count(root)} crates, draft notes labelled unpublished"
     )

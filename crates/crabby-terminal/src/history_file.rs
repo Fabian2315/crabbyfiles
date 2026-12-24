@@ -57,6 +57,9 @@ pub const MAX_COMMAND_CHARS: usize = 16 * 1024;
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Timestamps outside 1970..=2100 are treated as absent.
 pub const MAX_TIMESTAMP: i64 = 4_102_444_800;
+/// Elapsed seconds past ~10 years are forged, not a
+/// command duration; serialise/merge treat them as absent.
+pub const MAX_ELAPSED_SECS: u64 = 315_576_000;
 
 /// Which shell wrote the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +106,10 @@ impl HistoryFormat {
 }
 
 /// One history entry. Command text is the user's own history;
-/// summaries never include it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// summaries never include it, and neither does `Debug`
+/// (proof 16: derived Debug carried secret-bearing
+/// commands and paths into any log).
+#[derive(Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub command: String,
     /// Unix seconds, when the format recorded one.
@@ -117,9 +122,21 @@ pub struct HistoryEntry {
     pub truncated: bool,
 }
 
+impl std::fmt::Debug for HistoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryEntry")
+            .field("command_chars", &self.command.chars().count())
+            .field("started_at", &self.started_at)
+            .field("elapsed_secs", &self.elapsed_secs)
+            .field("paths", &self.paths.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 /// Parse outcome: entries plus honest accounting of what was
 /// skipped or repaired.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HistoryReport {
     pub format: Option<HistoryFormat>,
     pub entries: Vec<HistoryEntry>,
@@ -135,6 +152,21 @@ pub struct HistoryReport {
     /// see `command_analytics::contains_secret_marker`.
     pub secret_bearing: usize,
     pub with_timestamps: usize,
+}
+
+impl std::fmt::Debug for HistoryReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryReport")
+            .field("format", &self.format)
+            .field("entries", &self.entries.len())
+            .field("malformed", &self.malformed)
+            .field("dropped_oldest", &self.dropped_oldest)
+            .field("lossy_entries", &self.lossy_entries)
+            .field("truncated_input", &self.truncated_input)
+            .field("secret_bearing", &self.secret_bearing)
+            .field("with_timestamps", &self.with_timestamps)
+            .finish()
+    }
 }
 
 /// Bounded entry collector: retains only the newest
@@ -254,23 +286,40 @@ pub fn detect_format(bytes: &[u8]) -> HistoryFormat {
     let mut extended = 0usize;
     let mut fish = 0usize;
     let mut bash_ts = 0usize;
+    let mut nonempty = 0usize;
+    let mut first: Option<HistoryFormat> = None;
     for line in text.lines().take(200) {
-        if parse_extended_header(line).is_some() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        nonempty += 1;
+        let shape = if parse_extended_header(line).is_some() {
             extended += 1;
+            Some(HistoryFormat::ZshExtended)
         } else if line.starts_with("- cmd:") {
             fish += 1;
+            Some(HistoryFormat::Fish)
         } else if bash_timestamp(line).is_some() {
             bash_ts += 1;
+            Some(HistoryFormat::Bash)
+        } else {
+            None
+        };
+        if first.is_none() {
+            first = Some(shape.unwrap_or(HistoryFormat::ZshPlain));
         }
     }
-    if fish > 0 && fish >= extended {
-        HistoryFormat::Fish
-    } else if extended > 0 {
-        HistoryFormat::ZshExtended
-    } else if bash_ts > 0 {
-        HistoryFormat::Bash
-    } else {
-        HistoryFormat::ZshPlain
+    // One marker-shaped line inside a plain history must not
+    // hijack the whole file: the marker format must open the
+    // file or dominate the sample (proof round 10).
+    match first {
+        Some(format @ (HistoryFormat::Fish | HistoryFormat::ZshExtended)) => format,
+        _ if fish >= 2 && fish * 3 >= nonempty => HistoryFormat::Fish,
+        _ if extended * 2 > nonempty && extended > 0 => HistoryFormat::ZshExtended,
+        _ if bash_ts > 0 && (first == Some(HistoryFormat::Bash) || bash_ts * 2 >= nonempty) => {
+            HistoryFormat::Bash
+        }
+        _ => HistoryFormat::ZshPlain,
     }
 }
 
@@ -538,6 +587,8 @@ fn fish_unescape(text: &str) -> String {
 fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
     let mut current: Option<(String, Option<i64>, Vec<String>)> = None;
     let mut in_paths = false;
+    let mut seen_when = false;
+    let mut seen_paths = false;
     let flush = |current: &mut Option<(String, Option<i64>, Vec<String>)>, sink: &mut EntrySink| {
         if let Some((command, when, paths)) = current.take() {
             sink.offer(&command, when, None, paths);
@@ -550,13 +601,27 @@ fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
             flush(&mut current, sink);
             current = Some((fish_unescape(cmd.trim_start()), None, Vec::new()));
             in_paths = false;
+            seen_when = false;
+            seen_paths = false;
         } else if let Some(when) = text.trim_start().strip_prefix("when:") {
-            if let Some((_, slot, _)) = current.as_mut() {
+            // A duplicate field is malformed and keeps the
+            // first value: a garbage duplicate must not erase
+            // a valid timestamp (proof round 10).
+            if current.is_none() || seen_when {
+                report.malformed = report.malformed.saturating_add(1);
+            } else if let Some((_, slot, _)) = current.as_mut() {
                 *slot = when.trim().parse::<i64>().ok().and_then(valid_timestamp);
+                seen_when = true;
             }
             in_paths = false;
         } else if text.trim_start() == "paths:" {
-            in_paths = true;
+            if current.is_none() || seen_paths {
+                report.malformed = report.malformed.saturating_add(1);
+                in_paths = false;
+            } else {
+                seen_paths = true;
+                in_paths = true;
+            }
         } else if in_paths {
             if let Some(path) = text.trim_start().strip_prefix("- ") {
                 if let Some((_, _, paths)) = current.as_mut() {
@@ -582,43 +647,66 @@ fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
 /// position — concretely, sort is stable by (timestamp or
 /// position). Bounded to [`MAX_ENTRIES`], newest kept.
 pub fn merge(reports: &[HistoryReport]) -> Vec<HistoryEntry> {
-    let mut all: Vec<(usize, HistoryEntry)> = Vec::new();
+    // Dedupe/sort over references and clone only the
+    // survivors (proof15): cloning every entry of every
+    // forged report before the MAX_ENTRIES cap made
+    // memory scale with the forged input. Forged
+    // timestamps outside the parser's valid range count
+    // as absent — they must not win dedupe, sort as
+    // real dates, or serialise as a `#<huge>` line that
+    // reparses as a command.
+    let valid_ts = |entry: &HistoryEntry| entry.started_at.and_then(valid_timestamp);
+    let mut newest: std::collections::BTreeMap<&str, (usize, &HistoryEntry)> =
+        std::collections::BTreeMap::new();
+    let mut pos = 0usize;
     for report in reports {
         for entry in &report.entries {
-            let pos = all.len();
-            all.push((pos, entry.clone()));
-        }
-    }
-    // Keep newest occurrence of each command text.
-    let mut newest: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for (pos, entry) in &all {
-        let key = entry.command.clone();
-        match newest.get(&key) {
-            Some(&existing) => {
-                let existing_ts = all[existing].1.started_at.unwrap_or(i64::MIN);
-                let this_ts = entry.started_at.unwrap_or(i64::MIN);
-                if this_ts >= existing_ts {
-                    newest.insert(key, *pos);
+            let replace = match newest.get(entry.command.as_str()) {
+                Some(&(_, existing)) => {
+                    valid_ts(entry).unwrap_or(i64::MIN) >= valid_ts(existing).unwrap_or(i64::MIN)
                 }
+                None => true,
+            };
+            if replace {
+                newest.insert(entry.command.as_str(), (pos, entry));
             }
-            None => {
-                newest.insert(key, *pos);
-            }
+            pos += 1;
         }
     }
-    let keep: std::collections::BTreeSet<usize> = newest.values().copied().collect();
-    let mut merged: Vec<(i64, usize, HistoryEntry)> = all
-        .into_iter()
-        .filter(|(pos, _)| keep.contains(pos))
-        .map(|(pos, entry)| (entry.started_at.unwrap_or(i64::MIN), pos, entry))
-        .collect();
-    merged.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut entries: Vec<HistoryEntry> = merged.into_iter().map(|(_, _, e)| e).collect();
-    if entries.len() > MAX_ENTRIES {
-        let drop = entries.len() - MAX_ENTRIES;
-        entries.drain(..drop);
+    let mut merged: Vec<(usize, &HistoryEntry)> = newest.into_values().collect();
+    // Timestamped first in chronological order;
+    // untimestamped after, relative order kept (the
+    // documented contract — they previously sorted
+    // first under an i64::MIN key and were evicted
+    // first past the cap).
+    merged.sort_by(|a, b| {
+        let key = |e: &HistoryEntry| match valid_ts(e) {
+            Some(ts) => (0, ts),
+            None => (1, 0),
+        };
+        key(a.1).cmp(&key(b.1)).then(a.0.cmp(&b.0))
+    });
+    if merged.len() > MAX_ENTRIES {
+        let drop = merged.len() - MAX_ENTRIES;
+        merged.drain(..drop);
     }
-    entries
+    merged
+        .into_iter()
+        .map(|(_, entry)| {
+            let mut entry = entry.clone();
+            entry.started_at = valid_ts(&entry);
+            // Survivor fields capped like the parser caps
+            // them: a forged mega-command/path list was
+            // cloned whole (proof16 supplement).
+            if entry.command.chars().take(MAX_COMMAND_CHARS + 1).count() > MAX_COMMAND_CHARS {
+                entry.command = entry.command.chars().take(MAX_COMMAND_CHARS).collect();
+                entry.truncated = true;
+            }
+            entry.paths.truncate(16);
+            entry.elapsed_secs = entry.elapsed_secs.filter(|e| *e <= MAX_ELAPSED_SECS);
+            entry
+        })
+        .collect()
 }
 
 /// What writing `entries` in `target` format would lose.
@@ -641,16 +729,74 @@ pub struct ExportPlan {
     pub estimated_bytes: u64,
 }
 
+/// Whether `serialise` can write this entry in `target`
+/// such that `parse` reads back the same command
+/// (proof 20). Marker-shaped commands (`#<ts>` in bash), a
+/// trailing continuation backslash or metafy-shaped char
+/// in zsh, and leading-whitespace commands/paths in fish
+/// reparsed as format metadata or a different command:
+/// they are skipped, never written in a form that lies.
+fn representable(entry: &HistoryEntry, target: HistoryFormat) -> bool {
+    let command = &entry.command;
+    if command.trim().is_empty() || command.ends_with(['\n', '\r']) {
+        return false;
+    }
+    // proof21: past the parser's command/line caps the entry
+    // reparsed truncated or not at all, while export_plan
+    // counted it representable.
+    if command.chars().take(MAX_COMMAND_CHARS + 1).count() > MAX_COMMAND_CHARS
+        || command.len() > MAX_LINE_BYTES.saturating_sub(64)
+    {
+        return false;
+    }
+    match target {
+        // proof21: bash plain has no multiline escaping in
+        // this parser; a two-line command reparsed as two
+        // entries. CR is stripped by the line reader.
+        HistoryFormat::Bash => {
+            !command.contains(['\n', '\r'])
+                && !command.lines().any(|line| bash_timestamp(line).is_some())
+        }
+        HistoryFormat::ZshPlain | HistoryFormat::ZshExtended => {
+            // proof21: a line ending in an odd number of
+            // backslashes before an embedded newline renders
+            // an even count, which the parser reads as not a
+            // continuation: the command split in two.
+            // Byte-based (proof23): zsh unmetafies raw
+            // byte 0x83, which also occurs inside UTF-8
+            // for U+00C3 etc., not only as U+0083.
+            !command.as_bytes().contains(&0x83)
+                && !command.contains('\r')
+                && command
+                    .split('\n')
+                    .all(|line| line.chars().rev().take_while(|c| *c == '\\').count() % 2 == 0)
+        }
+        HistoryFormat::Fish => {
+            !command.starts_with(char::is_whitespace)
+                && entry
+                    .paths
+                    .iter()
+                    .take(16)
+                    .all(|p| !p.is_empty() && p.trim() == p)
+        }
+    }
+}
+
 pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPlan {
-    let mut plan = ExportPlan {
-        entries: entries.len(),
-        ..Default::default()
-    };
+    let mut plan = ExportPlan::default();
     for entry in entries.iter().take(MAX_ENTRIES) {
-        if entry.started_at.is_some() && !target.has_timestamps() {
+        // The plan describes what serialise will write:
+        // capped at MAX_ENTRIES and excluding entries the
+        // target cannot represent (proof 20) — not the
+        // forged length.
+        if !representable(entry, target) {
+            continue;
+        }
+        plan.entries += 1;
+        if entry.started_at.and_then(valid_timestamp).is_some() && !target.has_timestamps() {
             plan.timestamps_lost += 1;
         }
-        if entry.elapsed_secs.is_some() && !target.has_elapsed() {
+        if entry.elapsed_secs.is_some_and(|e| e <= MAX_ELAPSED_SECS) && !target.has_elapsed() {
             plan.elapsed_lost += 1;
         }
         if !entry.paths.is_empty() && !target.has_paths() {
@@ -664,7 +810,9 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
         }
         let line = (entry.command.len() as u64)
             .saturating_add(24)
-            .saturating_add(entry.paths.iter().map(|p| p.len() as u64 + 4).sum::<u64>());
+            .saturating_add(entry.paths.iter().take(16).fold(0u64, |acc, p| {
+                acc.saturating_add((p.len().min(MAX_LINE_BYTES)) as u64 + 4)
+            }));
         plan.estimated_bytes = plan.estimated_bytes.saturating_add(line);
     }
     plan
@@ -676,43 +824,72 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
 pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
     let mut out = String::new();
     for entry in entries.iter().take(MAX_ENTRIES) {
+        if !representable(entry, target) {
+            continue;
+        }
+        // The byte cap binds before an entry is rendered
+        // or appended (proof15): one forged mega-entry
+        // previously serialised whole past the cap, and
+        // newline escaping doubled it before any check.
+        if entry.command.len() > MAX_HISTORY_BYTES {
+            break;
+        }
+        let mut rendered = String::new();
         match target {
             HistoryFormat::Bash => {
-                if let Some(ts) = entry.started_at {
-                    out.push_str(&format!("#{ts}\n"));
+                // Invalid timestamps count as absent, as in
+                // merge: a `#<huge>` line reparses as a
+                // command (proof16 supplement).
+                if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
+                    rendered.push_str(&format!("#{ts}\n"));
                 }
-                out.push_str(&entry.command);
-                out.push('\n');
+                rendered.push_str(&entry.command);
+                rendered.push('\n');
             }
             HistoryFormat::ZshPlain => {
-                out.push_str(&entry.command.replace('\n', "\\\n"));
-                out.push('\n');
+                rendered.push_str(&entry.command.replace('\n', "\\\n"));
+                rendered.push('\n');
             }
             HistoryFormat::ZshExtended => {
-                out.push_str(&format!(
+                rendered.push_str(&format!(
                     ": {}:{};{}\n",
-                    entry.started_at.unwrap_or(0),
-                    entry.elapsed_secs.unwrap_or(0),
+                    entry.started_at.and_then(valid_timestamp).unwrap_or(0),
+                    entry
+                        .elapsed_secs
+                        .filter(|e| *e <= MAX_ELAPSED_SECS)
+                        .unwrap_or(0),
                     entry.command.replace('\n', "\\\n")
                 ));
             }
             HistoryFormat::Fish => {
                 let escaped = entry.command.replace('\\', "\\\\").replace('\n', "\\n");
-                out.push_str(&format!("- cmd: {escaped}\n"));
-                if let Some(ts) = entry.started_at {
-                    out.push_str(&format!("  when: {ts}\n"));
+                rendered.push_str(&format!("- cmd: {escaped}\n"));
+                if let Some(ts) = entry.started_at.and_then(valid_timestamp) {
+                    rendered.push_str(&format!("  when: {ts}\n"));
                 }
                 if !entry.paths.is_empty() {
-                    out.push_str("  paths:\n");
-                    for path in &entry.paths {
-                        out.push_str(&format!("    - {}\n", path.replace('\\', "\\\\")));
+                    rendered.push_str("  paths:\n");
+                    for path in entry.paths.iter().take(16) {
+                        // The byte cap binds inside one
+                        // entry's path list too, checked
+                        // before escaping the path.
+                        if rendered.len().saturating_add(path.len()) > MAX_HISTORY_BYTES {
+                            break;
+                        }
+                        // Escape newlines too: a path
+                        // carrying one injected whole
+                        // `- cmd:` records into the
+                        // exported file (proof round 6).
+                        let escaped = path.replace('\\', "\\\\").replace('\n', "\\n");
+                        rendered.push_str(&format!("    - {escaped}\n"));
                     }
                 }
             }
         }
-        if out.len() > MAX_HISTORY_BYTES {
+        if out.len().saturating_add(rendered.len()) > MAX_HISTORY_BYTES {
             break;
         }
+        out.push_str(&rendered);
     }
     out
 }
@@ -720,13 +897,26 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
 /// Counts-only summary, safe for agent/audit surfaces: format
 /// and counts, never command text.
 pub fn summary(report: &HistoryReport) -> String {
+    // Subset counts are recomputed from the entries
+    // (bounded), not echoed: a forged report claimed
+    // more timestamped/secret-bearing entries than it
+    // holds (proof 16).
+    let entries = &report.entries[..report.entries.len().min(MAX_ENTRIES)];
+    let with_timestamps = entries
+        .iter()
+        .filter(|e| e.started_at.and_then(valid_timestamp).is_some())
+        .count();
+    let secret_bearing = entries
+        .iter()
+        .filter(|e| contains_secret_marker(&e.command))
+        .count();
     format!(
         "history file: {} format, {} entr(ies), {} with timestamps, \
          {} secret-bearing, {} malformed, {} lossy, {} dropped-oldest{}",
         report.format.map(|f| f.name()).unwrap_or("unknown"),
         report.entries.len(),
-        report.with_timestamps,
-        report.secret_bearing,
+        with_timestamps,
+        secret_bearing,
         report.malformed,
         report.lossy_entries,
         report.dropped_oldest,

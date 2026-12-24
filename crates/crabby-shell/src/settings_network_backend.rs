@@ -107,7 +107,11 @@ fn valid_passphrase(p: &str) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReadBack {
     pub argv: Vec<String>,
-    /// Substrings (case-insensitive) that must all appear.
+    /// Exact read-back lines (or `:`-field prefixes of a line,
+    /// e.g. `Hotspot` in `Hotspot:wlan0`) that must all appear.
+    /// Never substring-matched: `*:Home` must not verify against
+    /// a different in-use SSID such as `*:HomeNetEvil`. An empty
+    /// list verifies nothing and can never report verified.
     pub must_contain: Vec<String>,
     /// Substrings (case-insensitive) that must not appear.
     pub must_not_contain: Vec<String>,
@@ -235,6 +239,12 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
     }
     let mut last_reason = String::new();
     for (via, steps) in &plan.alternatives {
+        // A vacuous alternative ran no backend at all; it can
+        // never count as applied, verified or otherwise.
+        if steps.is_empty() || steps.iter().any(|step| step.is_empty()) {
+            last_reason = format!("{via} plan has no steps; nothing ran");
+            continue;
+        }
         let mut ok = true;
         for step in steps {
             match runner.run(step) {
@@ -270,13 +280,19 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
                 via,
                 verified: false,
             },
+            Some(rb) if rb.must_contain.is_empty() || rb.argv.is_empty() => {
+                NetOutcome::Unverified {
+                    via,
+                    detail: "read-back checks nothing (empty must_contain)".into(),
+                }
+            }
             Some(rb) => match runner.run(&rb.argv) {
                 Ok(out) if out.success => {
                     let hay = out.stdout.to_ascii_lowercase();
                     let missing: Vec<&str> = rb
                         .must_contain
                         .iter()
-                        .filter(|n| !hay.contains(&n.to_ascii_lowercase()))
+                        .filter(|n| !read_back_line_matches(&out.stdout, n))
                         .map(|s| s.as_str())
                         .collect();
                     let present: Vec<&str> = rb
@@ -317,6 +333,23 @@ pub fn execute_net_plan(runner: &dyn CommandRunner, plan: &NetPlan, confirmed: b
             last_reason
         },
     }
+}
+
+/// A must_contain needle matches only a whole read-back line,
+/// or a line whose next character after the needle is the `:`
+/// field separator (so `Hotspot` matches `Hotspot:wlan0` but
+/// `*:Home` does not match `*:HomeNetEvil`).
+fn read_back_line_matches(stdout: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    stdout.lines().any(|line| {
+        let line = line.trim_end();
+        line == needle
+            || line
+                .strip_prefix(needle)
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
 }
 
 fn first_line(s: &str) -> &str {
@@ -522,9 +555,9 @@ pub struct FirewallProbe {
 
 pub fn parse_ufw_status(text: &str) -> Option<bool> {
     let first = text.lines().next()?.trim().to_ascii_lowercase();
-    if first.starts_with("status: active") {
+    if first == "status: active" {
         Some(true)
-    } else if first.starts_with("status: inactive") {
+    } else if first == "status: inactive" {
         Some(false)
     } else {
         None
@@ -1094,5 +1127,113 @@ lo:loopback:lo:yes
         assert_eq!(probe.via, "ufw");
         let probe = probe_firewall(&MockRunner::new(), NetTools::default());
         assert_eq!(probe.enabled, None);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof15_vacuous_plan_must_not_report_applied_verified() {
+        // An alternative with no steps ran nothing, and a read-back
+        // with an empty must_contain checks nothing; together (or
+        // either alone) they must never yield Applied{verified:true}.
+        let read_back = ReadBack {
+            argv: vec!["nmcli".into(), "radio".into()],
+            must_contain: Vec::new(),
+            must_not_contain: Vec::new(),
+        };
+        let runner = MockRunner::new().on(&["nmcli", "radio"], CommandOutput::ok("anything"));
+        let empty_steps = NetPlan {
+            id: "proof15.vacuous",
+            label: "vacuous".into(),
+            alternatives: vec![("nmcli", Vec::new())],
+            read_back: Some(read_back.clone()),
+            unverifiable_reason: None,
+        };
+        let outcome = execute_net_plan(&runner, &empty_steps, true);
+        assert!(
+            !matches!(outcome, NetOutcome::Applied { verified: true, .. }),
+            "empty-steps alternative with empty must_contain verified: {outcome:?}"
+        );
+        // A real step plus an empty-must_contain read-back still
+        // verifies nothing about the change.
+        let runner = MockRunner::new()
+            .on(&["nmcli", "radio", "wifi", "on"], CommandOutput::ok(""))
+            .on(&["nmcli", "radio"], CommandOutput::ok("unrelated output"));
+        let empty_check = NetPlan {
+            id: "proof15.vacuous-check",
+            label: "vacuous check".into(),
+            alternatives: vec![(
+                "nmcli",
+                vec![vec![
+                    "nmcli".into(),
+                    "radio".into(),
+                    "wifi".into(),
+                    "on".into(),
+                ]],
+            )],
+            read_back: Some(read_back),
+            unverifiable_reason: None,
+        };
+        let outcome = execute_net_plan(&runner, &empty_check, true);
+        assert!(
+            !matches!(outcome, NetOutcome::Applied { verified: true, .. }),
+            "empty must_contain read-back verified: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn proof15_readback_substring_must_not_false_verify_ssid() {
+        // Connecting to SSID "Home" must not verify against a
+        // read-back whose in-use SSID is the different network
+        // "HomeNetEvil" merely because "*:Home" is a substring.
+        let tools = NetTools {
+            nmcli: true,
+            ..NetTools::default()
+        };
+        let plan = plan_wifi_connect(tools, "Home", None, false, None).unwrap();
+        let runner = MockRunner::new()
+            .on(
+                &["nmcli", "device", "wifi", "connect", "Home"],
+                CommandOutput::ok("activated"),
+            )
+            .on(
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "IN-USE,SSID",
+                    "device",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "no",
+                ],
+                CommandOutput::ok("*:HomeNetEvil\n :Home\n"),
+            );
+        let outcome = execute_net_plan(&runner, &plan, true);
+        assert!(
+            matches!(outcome, NetOutcome::Unverified { .. }),
+            "substring read-back false-verified a different SSID: {outcome:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_ufw_status_exact() {
+        assert_eq!(parse_ufw_status("Status: active\n"), Some(true));
+        assert_eq!(parse_ufw_status("Status: inactive\n"), Some(false));
+        assert_eq!(
+            parse_ufw_status("Status: activex\n"),
+            None,
+            "forged active claimed firewall on"
+        );
+        assert_eq!(parse_ufw_status("Status: inactive (something)\n"), None);
     }
 }

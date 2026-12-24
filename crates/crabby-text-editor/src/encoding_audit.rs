@@ -120,7 +120,16 @@ pub fn audit_utf8(bytes: &[u8]) -> Utf8Audit {
             }
         };
         if i + len > scan.len() {
-            record_invalid(&mut audit, i);
+            if audit.truncated {
+                // Sequence straddles the scan cap: truncated,
+                // not invalid — unless the continuation bytes
+                // already visible are wrong (proof14).
+                if scan[i + 1..].iter().any(|cb| !(0x80..=0xBF).contains(cb)) {
+                    record_invalid(&mut audit, i);
+                }
+            } else {
+                record_invalid(&mut audit, i);
+            }
             break;
         }
         let mut cp: u32 = u32::from(b) & (0x7F >> len);
@@ -153,7 +162,9 @@ pub fn audit_utf8(bytes: &[u8]) -> Utf8Audit {
         audit.multibyte_sequences += 1;
         i += len;
     }
-    audit.valid = audit.invalid_sequences == 0;
+    // A truncated scan never examined the tail, so it
+    // cannot claim validity (proof14).
+    audit.valid = audit.invalid_sequences == 0 && !audit.truncated;
     audit
 }
 
@@ -198,17 +209,23 @@ pub struct Utf16Plan {
 pub fn plan_utf16(bytes: &[u8], endian: Endian) -> Utf16Plan {
     let mut plan = Utf16Plan::default();
     let mut body = bytes;
+    let mut bom_len = 0usize;
     match (endian, detect_bom(bytes)) {
         (Endian::Little, Some(BomKind::Utf16Le)) | (Endian::Big, Some(BomKind::Utf16Be)) => {
-            body = &bytes[2..]
+            body = &bytes[2..];
+            bom_len = 2;
         }
         _ => {}
     }
+    // Oddness is a property of the whole body, not of the
+    // capped scan: capping first (to an even cap) erased a
+    // real odd trailing byte (proof24).
+    plan.odd_trailing_byte = body.len() % 2 == 1;
+    let full_body_len = body.len();
     if body.len() > MAX_AUDIT_BYTES {
         plan.truncated = true;
         body = &body[..MAX_AUDIT_BYTES];
     }
-    plan.odd_trailing_byte = body.len() % 2 == 1;
     let unit = |idx: usize| -> u16 {
         let pair = [body[idx * 2], body[idx * 2 + 1]];
         match endian {
@@ -229,16 +246,24 @@ pub fn plan_utf16(bytes: &[u8], endian: Endian) -> Utf16Plan {
                 plan.codepoints += 1;
                 plan.estimated_utf8_bytes += 4;
                 i += 2;
+            } else if plan.truncated && i + 1 == plan.units && full_body_len - body.len() >= 2 {
+                // High surrogate at the scan cap with a whole
+                // unseen unit after it: it may be half of a
+                // pair straddling the cap, so it is neither
+                // unpaired nor a codepoint the scan can claim
+                // (proof24). With only one byte past the cap
+                // no pair is possible and it counts unpaired.
+                i += 1;
             } else {
                 plan.unpaired_high += 1;
-                record_unpaired(&mut plan, i * 2);
+                record_unpaired(&mut plan, bom_len + i * 2);
                 plan.codepoints += 1;
                 plan.estimated_utf8_bytes += 3; // U+FFFD
                 i += 1;
             }
         } else if (0xDC00..0xE000).contains(&u) {
             plan.unpaired_low += 1;
-            record_unpaired(&mut plan, i * 2);
+            record_unpaired(&mut plan, bom_len + i * 2);
             plan.codepoints += 1;
             plan.estimated_utf8_bytes += 3;
             i += 1;
@@ -393,7 +418,8 @@ pub struct LineEndingPlan {
 
 impl LineEndingCensus {
     pub fn total_endings(&self) -> usize {
-        self.crlf + self.lf + self.cr
+        // Fields are pub; forged counts saturate, never wrap.
+        self.crlf.saturating_add(self.lf).saturating_add(self.cr)
     }
 
     /// What converting every ending to `target` would do,
@@ -406,13 +432,17 @@ impl LineEndingCensus {
             LineEnding::Cr => (1, self.cr),
             LineEnding::Lf | LineEnding::Mixed => (1, self.lf),
         };
-        let ending_bytes = self.crlf * 2 + self.lf + self.cr;
+        let ending_bytes = self
+            .crlf
+            .saturating_mul(2)
+            .saturating_add(self.lf)
+            .saturating_add(self.cr);
         let body_bytes = byte_len.saturating_sub(ending_bytes);
         LineEndingPlan {
             target,
             endings_to_change: self.total_endings().saturating_sub(same),
             bytes_before: byte_len,
-            bytes_after: body_bytes + self.total_endings() * target_len,
+            bytes_after: body_bytes.saturating_add(self.total_endings().saturating_mul(target_len)),
         }
     }
 }
@@ -516,8 +546,12 @@ pub fn audit_bytes(bytes: &[u8]) -> EncodingAudit {
         bytes
     };
     let bom = detect_bom(scan);
-    let utf8 = audit_utf8(scan);
-    let single_byte = audit_single_byte(scan);
+    // Hand the sub-audits the original bytes: they cap
+    // internally and mark themselves truncated. Passing the
+    // pre-capped scan made the UTF-8 audit claim `valid`
+    // for a tail it never examined (proof24).
+    let utf8 = audit_utf8(bytes);
+    let single_byte = audit_single_byte(bytes);
     let line_endings = census_line_endings(scan);
     let nul_bytes = scan.iter().filter(|&&b| b == 0).count();
     let control_bytes = scan
@@ -536,7 +570,10 @@ pub fn audit_bytes(bytes: &[u8]) -> EncodingAudit {
                 // BOM-less UTF-16/32 the decoder's heuristic
                 // owns; the audit only flags it.
                 LikelyEncoding::Binary
-            } else if utf8.valid {
+            } else if utf8.valid || (truncated && utf8.invalid_sequences == 0) {
+                // A truncated scan cannot claim validity, but
+                // a clean scanned head is still most likely
+                // UTF-8 rather than Windows-1252.
                 LikelyEncoding::Utf8
             } else if control_bytes * 10 > scan.len().max(1) {
                 LikelyEncoding::Binary
@@ -699,5 +736,46 @@ mod tests {
         assert!(text.leading_bom_char);
         assert_eq!(text.replacement_chars, 1);
         assert_eq!(text.non_ascii_chars, 3);
+    }
+    #[test]
+    fn proof4_forged_census_saturates() {
+        let census = LineEndingCensus {
+            crlf: usize::MAX / 2 + 1,
+            ..Default::default()
+        };
+        let plan = census.conversion_plan(0, LineEnding::Lf);
+        assert_eq!(plan.bytes_after, usize::MAX / 2 + 1);
+        assert_eq!(census.total_endings(), usize::MAX / 2 + 1);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_utf16_unpaired_offset_counts_bom() {
+        let plan = plan_utf16(&[0xFF, 0xFE, 0x00, 0xD8], Endian::Little);
+        assert_eq!(plan.unpaired_offsets, vec![2]);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_utf8_audit_truncated_never_valid() {
+        let mut b = vec![b'a'; MAX_AUDIT_BYTES];
+        b.push(0xff);
+        let audit = audit_utf8(&b);
+        assert!(audit.truncated);
+        assert!(!audit.valid, "unscanned tail claimed valid");
+        // A valid sequence straddling the cap is truncated,
+        // not invalid.
+        let mut b = vec![b'a'; MAX_AUDIT_BYTES - 1];
+        b.extend([0xC3, 0xA9]);
+        let audit = audit_utf8(&b);
+        assert!(audit.truncated);
+        assert_eq!(audit.invalid_sequences, 0);
+        assert!(!audit.valid);
     }
 }

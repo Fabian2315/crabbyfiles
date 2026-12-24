@@ -39,6 +39,9 @@ pub const MAX_POLYGON_POINTS: usize = 4096;
 /// Largest grow/shrink/feather radius, in pixels.
 pub const MAX_MASK_RADIUS: u32 = 64;
 
+/// Largest eyedropper sample-average radius, in pixels.
+pub const MAX_SAMPLE_RADIUS: u32 = 32;
+
 /// How a new mask combines with the current selection, the
 /// standard Shift/Alt selection-modifier semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +66,15 @@ pub struct SelectionMask {
 
 impl SelectionMask {
     fn blank(width: u32, height: u32, value: u8) -> Self {
-        let width = width.clamp(1, MAX_CANVAS_DIM);
-        let height = height.clamp(1, MAX_CANVAS_DIM);
+        // Invalid dimensions refuse as the 0x0 sentinel,
+        // like Canvas::new, instead of clamping to 1x1.
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+            return Self {
+                width: 0,
+                height: 0,
+                coverage: Vec::new(),
+            };
+        }
         Self {
             width,
             height,
@@ -73,7 +83,7 @@ impl SelectionMask {
     }
 
     /// Nothing selected on a `width` x `height` canvas
-    /// (dimensions clamp as in [`Canvas::new`]).
+    /// (invalid dimensions give the 0x0 refusal mask).
     pub fn empty(width: u32, height: u32) -> Self {
         Self::blank(width, height, 0)
     }
@@ -107,9 +117,18 @@ impl SelectionMask {
     /// pixel (including a hostile canvas whose buffer length
     /// disagrees with its dimensions).
     pub fn matches(&self, canvas: &Canvas) -> bool {
+        // Both buffers must actually hold width*height
+        // entries: a forged 8192x8192 pair with 1 entry
+        // each "matched" and extract_masked allocated a
+        // full canvas from it (proof round 7).
         self.width == canvas.width
             && self.height == canvas.height
-            && self.coverage.len() == canvas.pixels.len()
+            && self.width >= 1
+            && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
+            && self.coverage.len() as u64 == self.width as u64 * self.height as u64
+            && canvas.pixels.len() == self.coverage.len()
     }
 
     /// Coverage at a point; 0 outside the mask.
@@ -129,34 +148,58 @@ impl SelectionMask {
     }
 
     /// Number of pixels at least half selected.
+    /// Coverage inside the mask rectangle; a hand-built
+    /// buffer longer than `width * height` has its junk tail
+    /// ignored by every count/area/emptiness report.
+    fn bounded_coverage(&self) -> &[u8] {
+        let area = (self.width as u64).saturating_mul(self.height as u64);
+        let n = (self.coverage.len() as u64).min(area) as usize;
+        &self.coverage[..n]
+    }
+
     pub fn selected_count(&self) -> u64 {
-        self.coverage.iter().filter(|&&c| c >= 128).count() as u64
+        self.bounded_coverage()
+            .iter()
+            .filter(|&&c| c >= 128)
+            .count() as u64
     }
 
     /// Sum of coverage / 255: the effective selected area,
     /// counting feathered edges fractionally.
     pub fn effective_area(&self) -> f64 {
-        self.coverage.iter().map(|&c| c as f64).sum::<f64>() / 255.0
+        self.bounded_coverage()
+            .iter()
+            .map(|&c| c as f64)
+            .sum::<f64>()
+            / 255.0
     }
 
     pub fn is_empty(&self) -> bool {
-        self.coverage.iter().all(|&c| c == 0)
+        self.bounded_coverage().iter().all(|&c| c == 0)
     }
 
     /// Bounding box of pixels with any coverage, or `None`
     /// when nothing is selected. This is the rectangle a
     /// rectangular-selection consumer (crop, copy) can use.
     pub fn bounds(&self) -> Option<Selection> {
+        // Iterate the coverage actually present, deriving
+        // coordinates from the index: declared dimensions
+        // alone drove billions of iterations on a forged
+        // empty mask (and width as i32 goes negative past
+        // i32::MAX).
+        if self.width == 0 || self.width > MAX_CANVAS_DIM || self.height > MAX_CANVAS_DIM {
+            return None;
+        }
         let (mut x0, mut y0) = (i32::MAX, i32::MAX);
         let (mut x1, mut y1) = (i32::MIN, i32::MIN);
-        for y in 0..self.height as i32 {
-            for x in 0..self.width as i32 {
-                if self.coverage_at(x, y) > 0 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
+        for (i, &cov) in self.bounded_coverage().iter().enumerate() {
+            if cov > 0 {
+                let x = (i as u64 % self.width as u64) as i32;
+                let y = (i as u64 / self.width as u64) as i32;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
             }
         }
         if x1 < x0 {
@@ -218,6 +261,12 @@ impl SelectionMask {
     /// nothing rather than guessing.
     pub fn polygon(width: u32, height: u32, points: &[(f32, f32)]) -> Self {
         let mut mask = Self::empty(width, height);
+        if mask.width == 0 || mask.height == 0 {
+            // Invalid dimensions: the 0x0 refusal sentinel.
+            // Scanning would clamp against w-1/h-1 = -1 and
+            // panic (proof24).
+            return mask;
+        }
         if points.len() < 3
             || points.len() > MAX_POLYGON_POINTS
             || !points.iter().all(|(x, y)| x.is_finite() && y.is_finite())
@@ -261,8 +310,13 @@ impl SelectionMask {
             crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             for pair in crossings.chunks_exact(2) {
                 // Pixel centres strictly between the pair.
-                let start = ((pair[0] - 0.5).floor() as i32 + 1).max(x_lo);
-                let end = ((pair[1] - 0.5).ceil() as i32 - 1).min(x_hi);
+                // Clamp in f64 first: crossings can lie far
+                // outside i32 range for extreme vertices, and
+                // `as i32 + 1` overflowed there.
+                let start =
+                    ((pair[0] - 0.5).floor() + 1.0).clamp(x_lo as f64, x_hi as f64 + 1.0) as i32;
+                let end =
+                    ((pair[1] - 0.5).ceil() - 1.0).clamp(x_lo as f64 - 1.0, x_hi as f64) as i32;
                 for x in start..=end {
                     let idx = (y as u32 * mask.width + x as u32) as usize;
                     mask.coverage[idx] = 255;
@@ -288,7 +342,12 @@ impl SelectionMask {
         let Some(seed) = canvas.get(x, y) else {
             return mask;
         };
+        // Alpha-0 stored RGB is invisible: canonicalise both
+        // sides so transparent pixels match each other.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let seed = canon(seed);
         let close = |px: u32| -> bool {
+            let px = canon(px);
             [24u32, 16, 8, 0].iter().all(|shift| {
                 let a = ((px >> shift) & 0xff) as i32;
                 let b = ((seed >> shift) & 0xff) as i32;
@@ -323,11 +382,21 @@ impl SelectionMask {
     }
 
     /// Combine `other` into this mask. Returns false and
-    /// mutates nothing when the sizes differ.
+    /// mutates nothing when either mask is forged/invalid
+    /// or the sizes differ.
+    fn is_valid(&self) -> bool {
+        self.width >= 1
+            && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
+            && self.coverage.len() as u64 == self.width as u64 * self.height as u64
+    }
+
     pub fn combine(&mut self, other: &SelectionMask, op: CombineOp) -> bool {
-        if self.width != other.width
+        if !self.is_valid()
+            || !other.is_valid()
+            || self.width != other.width
             || self.height != other.height
-            || self.coverage.len() != other.coverage.len()
         {
             return false;
         }
@@ -349,11 +418,11 @@ impl SelectionMask {
     }
 
     /// Dilate by `radius` pixels (square structuring
-    /// element, radius capped at [`MAX_MASK_RADIUS`]):
+    /// element, radius at most [`MAX_MASK_RADIUS`]):
     /// every pixel within Chebyshev distance `radius` of a
     /// selected pixel takes the strongest nearby coverage.
-    /// Separable max-filter, so cost is O(pixels * radius),
-    /// not O(pixels * radius^2).
+    /// Separable sliding-window max-filter, O(pixels)
+    /// regardless of radius.
     pub fn grow(&mut self, radius: u32) {
         self.morph(radius, true);
     }
@@ -368,7 +437,10 @@ impl SelectionMask {
     }
 
     fn morph(&mut self, radius: u32, dilate: bool) {
-        let radius = radius.min(MAX_MASK_RADIUS) as i32;
+        if radius > MAX_MASK_RADIUS {
+            return;
+        }
+        let radius = radius as i32;
         if radius == 0 || self.coverage.is_empty() {
             return;
         }
@@ -376,49 +448,104 @@ impl SelectionMask {
         if w <= 0 || h <= 0 || self.coverage.len() as u64 != w as u64 * h as u64 {
             return;
         }
-        // Horizontal pass, then vertical (separable for a
-        // square structuring element).
+        // Separable sliding-window extremum (proof round
+        // 8): the naive per-pixel window scan was
+        // O(pixels * radius) -- an 8192x8192 mask at
+        // radius 64 ran ~17B neighbour visits. A monotonic
+        // deque makes each pass O(pixels). Outside the
+        // mask counts as 0, as before.
         let mut tmp = vec![0u8; self.coverage.len()];
-        for y in 0..h {
-            for x in 0..w {
-                let mut best = if dilate { 0u8 } else { 255u8 };
-                for dx in -radius..=radius {
-                    let sx = x + dx;
-                    let v = if sx < 0 || sx >= w {
-                        0
-                    } else {
-                        self.coverage[(y * w + sx) as usize]
-                    };
-                    best = if dilate { best.max(v) } else { best.min(v) };
-                }
-                tmp[(y * w + x) as usize] = best;
+        // Rows: line = y, i = x, index = y*w + x.
+        slide_rows(&self.coverage, &mut tmp, w, h, radius, dilate);
+        slide_cols(&tmp, &mut self.coverage, w, h, radius, dilate);
+        fn slide_rows(src: &[u8], dst: &mut [u8], w: i32, h: i32, radius: i32, dilate: bool) {
+            for y in 0..h {
+                let row = &src[(y * w) as usize..((y + 1) * w) as usize];
+                let out = &mut dst[(y * w) as usize..((y + 1) * w) as usize];
+                slide_line(row, out, radius, dilate);
             }
         }
-        for y in 0..h {
-            for x in 0..w {
-                let mut best = if dilate { 0u8 } else { 255u8 };
-                for dy in -radius..=radius {
-                    let sy = y + dy;
-                    let v = if sy < 0 || sy >= h {
-                        0
-                    } else {
-                        tmp[(sy * w + x) as usize]
-                    };
-                    best = if dilate { best.max(v) } else { best.min(v) };
+        fn slide_cols(src: &[u8], dst: &mut [u8], w: i32, h: i32, radius: i32, dilate: bool) {
+            use std::collections::VecDeque;
+            let value = |x: i32, y: i32| -> u8 {
+                if y < 0 || y >= h {
+                    0
+                } else {
+                    src[(y * w + x) as usize]
                 }
-                self.coverage[(y * w + x) as usize] = best;
+            };
+            let better = |a: u8, b: u8| if dilate { a >= b } else { a <= b };
+            for x in 0..w {
+                let mut deque: VecDeque<i32> = VecDeque::new();
+                for i in -radius..=radius {
+                    while deque
+                        .back()
+                        .is_some_and(|&b| better(value(x, i), value(x, b)))
+                    {
+                        deque.pop_back();
+                    }
+                    deque.push_back(i);
+                }
+                for y in 0..h {
+                    while deque.front().is_some_and(|&f| f < y - radius) {
+                        deque.pop_front();
+                    }
+                    dst[(y * w + x) as usize] = deque.front().map_or(0, |&f| value(x, f));
+                    let i = y + radius + 1;
+                    while deque
+                        .back()
+                        .is_some_and(|&b| better(value(x, i), value(x, b)))
+                    {
+                        deque.pop_back();
+                    }
+                    deque.push_back(i);
+                }
+            }
+        }
+        fn slide_line(src: &[u8], dst: &mut [u8], radius: i32, dilate: bool) {
+            use std::collections::VecDeque;
+            let len = src.len() as i32;
+            let value = |i: i32| -> u8 {
+                if i < 0 || i >= len {
+                    0
+                } else {
+                    src[i as usize]
+                }
+            };
+            let better = |a: u8, b: u8| if dilate { a >= b } else { a <= b };
+            let mut deque: VecDeque<i32> = VecDeque::new();
+            for i in -radius..=radius {
+                while deque.back().is_some_and(|&b| better(value(i), value(b))) {
+                    deque.pop_back();
+                }
+                deque.push_back(i);
+            }
+            for x in 0..len {
+                while deque.front().is_some_and(|&f| f < x - radius) {
+                    deque.pop_front();
+                }
+                dst[x as usize] = deque.front().map_or(0, |&f| value(f));
+                let i = x + radius + 1;
+                while deque.back().is_some_and(|&b| better(value(i), value(b))) {
+                    deque.pop_back();
+                }
+                deque.push_back(i);
             }
         }
     }
 
     /// Feather the edge: three separable box-blur passes of
-    /// the given radius (capped), approximating a Gaussian
+    /// the given radius (at most [`MAX_MASK_RADIUS`]),
+    /// approximating a Gaussian
     /// falloff. Total coverage is roughly preserved; a hard
     /// edge becomes a smooth ramp whose support extends up
     /// to `3 * radius` pixels either side of the edge.
     /// Radius 0 is a no-op.
     pub fn feather(&mut self, radius: u32) {
-        let radius = radius.min(MAX_MASK_RADIUS) as i32;
+        if radius > MAX_MASK_RADIUS {
+            return;
+        }
+        let radius = radius as i32;
         if radius == 0 || self.coverage.is_empty() {
             return;
         }
@@ -546,10 +673,20 @@ impl Canvas {
     /// replacement identical to a matched pixel still counts
     /// as matched only when it actually differs.
     pub fn replace_color_global(&mut self, target: u32, replacement: u32, tolerance: u8) -> usize {
+        if !self.is_consistent() {
+            // Forged geometry: iterating the raw buffer
+            // mutated pixels no canvas holds (proof24).
+            return 0;
+        }
+        // Alpha-0 stored RGB is invisible on both sides, and a
+        // transparent replacement writes canonical transparent.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let (target, replacement) = (canon(target), canon(replacement));
         let mut changed = 0;
         for px in &mut self.pixels {
+            let cur = canon(*px);
             let close = [24u32, 16, 8, 0].iter().all(|shift| {
-                let a = ((*px >> shift) & 0xff) as i32;
+                let a = ((cur >> shift) & 0xff) as i32;
                 let b = ((target >> shift) & 0xff) as i32;
                 (a - b).abs() <= tolerance as i32
             });
@@ -562,14 +699,25 @@ impl Canvas {
     }
 
     /// Average colour (premultiplied) of the square
-    /// neighbourhood of radius `radius` (capped at 32) around
+    /// neighbourhood of radius `radius` (at most
+    /// [`MAX_SAMPLE_RADIUS`]; past it, `None` rather than a
+    /// clamped neighbourhood, proof24) around
     /// a point — an eyedropper with a sample size, so picking
     /// from a noisy/photo area gives the local tone instead
     /// of one stray pixel. `None` when the point is outside
     /// the canvas or the neighbourhood is fully transparent.
     pub fn sample_average(&self, x: i32, y: i32, radius: u32) -> Option<u32> {
+        // Pub fields: a truncated pixel buffer made the
+        // neighbourhood index panic even though get(x, y)
+        // succeeded (proof round 7).
+        if !self.is_consistent() {
+            return None;
+        }
         self.get(x, y)?;
-        let radius = radius.min(32) as i32;
+        if radius > MAX_SAMPLE_RADIUS {
+            return None;
+        }
+        let radius = radius as i32;
         let (w, h) = (self.width as i32, self.height as i32);
         // [sum a, sum r*a, sum g*a, sum b*a, count]
         let mut sums = [0u64; 5];
@@ -588,6 +736,12 @@ impl Canvas {
             return None;
         }
         let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255) as u32;
+        if a == 0 {
+            // Averaged alpha rounded to zero: canonical
+            // transparent, never alpha-0 with stored RGB
+            // riding along as a colour (proof round 11).
+            return Some(0);
+        }
         let chan = |v: u64| (((v + sums[0] / 2) / sums[0]).min(255)) as u32;
         Some((a << 24) | (chan(sums[1]) << 16) | (chan(sums[2]) << 8) | chan(sums[3]))
     }

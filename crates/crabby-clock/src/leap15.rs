@@ -905,17 +905,21 @@ fn phase_noise_at(points: &[PhaseNoisePoint15], freq_hz: f64) -> f64 {
     if freq_hz <= points[0].offset_hz {
         return points[0].dbc_per_hz;
     }
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if freq_hz <= b.offset_hz {
-            // Log-ratio via ln_1p: log10 differences cancel
-            // for narrow spacing at large offsets.
-            let t = ((freq_hz - a.offset_hz) / a.offset_hz).ln_1p()
-                / ((b.offset_hz - a.offset_hz) / a.offset_hz).ln_1p();
-            return a.dbc_per_hz + t * (b.dbc_per_hz - a.dbc_per_hz);
-        }
+    // Binary search for the bracketing pair (offsets are
+    // strictly increasing, checked by the caller): the
+    // integrator samples this ~20,000 times over a table
+    // of up to 1,024 points, so a linear scan made the
+    // total work quadratic in the table size.
+    let idx = points.partition_point(|p| p.offset_hz < freq_hz);
+    if idx >= points.len() {
+        return points[points.len() - 1].dbc_per_hz;
     }
-    points[points.len() - 1].dbc_per_hz
+    let (a, b) = (points[idx - 1], points[idx]);
+    // Log-ratio via ln_1p: log10 differences cancel
+    // for narrow spacing at large offsets.
+    let t = ((freq_hz - a.offset_hz) / a.offset_hz).ln_1p()
+        / ((b.offset_hz - a.offset_hz) / a.offset_hz).ln_1p();
+    a.dbc_per_hz + t * (b.dbc_per_hz - a.dbc_per_hz)
 }
 
 /// Integrate phase noise between `from_hz` and `to_hz` and
@@ -966,9 +970,12 @@ pub fn phase_noise_jitter15(
         let f = u.exp();
         10f64.powf(phase_noise_at(points, f) / 10.0) * f
     };
-    // Bounded total work: at most ~2,000 segments overall,
-    // at least 20 per sub-band so each breakpoint region
-    // is actually sampled.
+    // Bounded total work: ~2,000 segments shared across
+    // sub-bands, but at least 20 per sub-band so each
+    // breakpoint region is actually sampled — with up to
+    // 1,023 sub-bands (the point cap) that floor, not the
+    // 2,000, is the real bound: ~20,000 segments, each an
+    // O(log points) interpolation.
     let sub_bands = edges.len() - 1;
     let segments = (2_000 / sub_bands.max(1)).clamp(20, 2_000) & !1;
     let mut power = 0.0;

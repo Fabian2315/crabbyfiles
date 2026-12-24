@@ -32,7 +32,7 @@
 //! seeds make every randomised step reproducible, no
 //! panics.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 
 /// Most pixels in a PatchMatch target or source.
@@ -44,8 +44,8 @@ pub const MAX_PATCH_ITERATIONS: u32 = 64;
 
 /// A nearest-neighbour field: for every target pixel, the
 /// centre of its best-matching patch in the source, and
-/// that patch distance (mean squared RGB difference,
-/// `0..=1`).
+/// that patch distance (mean squared premultiplied-RGBA
+/// difference, `0..=1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Nnf {
     pub target_width: u32,
@@ -58,29 +58,52 @@ pub struct Nnf {
 }
 
 impl Nnf {
-    /// Mean patch distance over the field.
+    /// Mean patch distance over the field. Forged
+    /// distances outside the producer range `0..=1` (or
+    /// non-finite) are excluded rather than laundered
+    /// into a NaN/inf/negative mean (proof17).
     pub fn mean_distance(&self) -> f32 {
-        if self.distances.is_empty() {
-            return 0.0;
+        let (mut sum, mut n) = (0.0f64, 0usize);
+        for &d in &self.distances {
+            if valid_distance(d) {
+                sum += d as f64;
+                n += 1;
+            }
         }
-        self.distances.iter().sum::<f32>() / self.distances.len() as f32
+        if n == 0 {
+            0.0
+        } else {
+            (sum / n as f64) as f32
+        }
     }
 
     /// Fraction of patches matched essentially exactly.
+    /// Invalid forged distances never count as exact.
     pub fn exact_fraction(&self) -> f32 {
         if self.distances.is_empty() {
             return 0.0;
         }
-        self.distances.iter().filter(|&&d| d < 1e-6).count() as f32 / self.distances.len() as f32
+        self.distances
+            .iter()
+            .filter(|&&d| valid_distance(d) && d < 1e-6)
+            .count() as f32
+            / self.distances.len() as f32
     }
 
-    /// Match for a target pixel, if in range.
+    /// Match for a target pixel, if in range and the
+    /// forged-field invariants hold (match inside the
+    /// source, distance in `0..=1`).
     pub fn at(&self, x: u32, y: u32) -> Option<((u32, u32), f32)> {
         if x >= self.target_width || y >= self.target_height {
             return None;
         }
         let i = y as usize * self.target_width as usize + x as usize;
-        Some((*self.matches.get(i)?, *self.distances.get(i)?))
+        let m = *self.matches.get(i)?;
+        let d = *self.distances.get(i)?;
+        if m.0 >= self.source_width || m.1 >= self.source_height || !valid_distance(d) {
+            return None;
+        }
+        Some((m, d))
     }
 }
 
@@ -111,22 +134,51 @@ impl Rng {
     }
 }
 
-fn rgb(canvas: &Canvas) -> Option<[Vec<f32>; 3]> {
+fn valid_distance(d: f32) -> bool {
+    d.is_finite() && (0.0..=1.0).contains(&d)
+}
+
+/// Premultiplied RGBA fields (alpha is a real channel:
+/// discarding it resurrects transparent pixels as opaque
+/// and makes opaque black distance-identical to
+/// transparent white — proof17).
+fn rgb(canvas: &Canvas) -> Option<[Vec<f32>; 4]> {
     if !is_consistent_canvas(canvas) || canvas.pixels.len() > MAX_PATCH_PIXELS {
         return None;
     }
     let n = canvas.pixels.len();
-    let mut out = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    let mut out = [
+        vec![0.0f32; n],
+        vec![0.0f32; n],
+        vec![0.0f32; n],
+        vec![0.0f32; n],
+    ];
     for (i, &px) in canvas.pixels.iter().enumerate() {
-        out[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
-        out[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
-        out[2][i] = (px & 0xff) as f32 / 255.0;
+        // Premultiplied: invisible stored RGB must not match,
+        // vote, or inpaint as if it were visible colour.
+        let a = ((px >> 24) & 0xff) as f32 / 255.0;
+        out[0][i] = ((px >> 16) & 0xff) as f32 / 255.0 * a;
+        out[1][i] = ((px >> 8) & 0xff) as f32 / 255.0 * a;
+        out[2][i] = (px & 0xff) as f32 / 255.0 * a;
+        out[3][i] = a;
     }
     Some(out)
 }
 
+/// Pack premultiplied RGBA (`0..=1`) to straight ARGB,
+/// canonicalising alpha 0 to `0`.
+fn pack_premultiplied(c: [f64; 4]) -> u32 {
+    let a = (c[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+    if a == 0 {
+        return 0;
+    }
+    let inv = 1.0 / c[3].max(1e-9);
+    let q = |v: f64| ((v * inv).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (a << 24) | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2])
+}
+
 /// Patch distance between the patch at `(ax, ay)` in `a`
-/// and `(bx, by)` in `b`: mean squared RGB difference over
+/// and `(bx, by)` in `b`: mean squared premultiplied-RGBA difference over
 /// the `(2r+1)^2` patch, edge-clamped sampling. `None` for
 /// inconsistent canvases or out-of-range centres.
 pub fn patch_distance(
@@ -139,6 +191,9 @@ pub fn patch_distance(
     radius: u32,
 ) -> Option<f32> {
     if ax >= a.width || ay >= a.height || bx >= b.width || by >= b.height {
+        return None;
+    }
+    if radius > MAX_PATCH_RADIUS {
         return None;
     }
     let ra = rgb(a)?;
@@ -154,19 +209,19 @@ pub fn patch_distance(
         b.height as usize,
         bx as i32,
         by as i32,
-        radius.min(MAX_PATCH_RADIUS) as i32,
+        radius as i32,
         f32::INFINITY,
     ))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn distance_fields(
-    a: &[Vec<f32>; 3],
+    a: &[Vec<f32>; 4],
     aw: usize,
     ah: usize,
     ax: i32,
     ay: i32,
-    b: &[Vec<f32>; 3],
+    b: &[Vec<f32>; 4],
     bw: usize,
     bh: usize,
     bx: i32,
@@ -175,7 +230,7 @@ fn distance_fields(
     cutoff: f32,
 ) -> f32 {
     let side = (2 * r + 1) as f32;
-    let norm = side * side * 3.0;
+    let norm = side * side * 4.0;
     let mut sum = 0.0f32;
     for dy in -r..=r {
         let ya = (ay + dy).clamp(0, ah as i32 - 1) as usize;
@@ -183,7 +238,7 @@ fn distance_fields(
         for dx in -r..=r {
             let xa = (ax + dx).clamp(0, aw as i32 - 1) as usize;
             let xb = (bx + dx).clamp(0, bw as i32 - 1) as usize;
-            for ch in 0..3 {
+            for ch in 0..4 {
                 let d = a[ch][ya * aw + xa] - b[ch][yb * bw + xb];
                 sum += d * d;
             }
@@ -206,12 +261,12 @@ pub fn nearest_patch(
     ty: u32,
     radius: u32,
 ) -> Option<(u32, u32, f32)> {
-    if tx >= target.width || ty >= target.height {
+    if tx >= target.width || ty >= target.height || radius > MAX_PATCH_RADIUS {
         return None;
     }
     let rs = rgb(source)?;
     let rt = rgb(target)?;
-    let r = radius.min(MAX_PATCH_RADIUS) as i32;
+    let r = radius as i32;
     let work = (source.width as usize)
         .checked_mul(source.height as usize)?
         .checked_mul((2 * r as usize + 1).pow(2))?;
@@ -254,12 +309,15 @@ pub fn patchmatch(
     iterations: u32,
     seed: u64,
 ) -> Option<Nnf> {
+    if radius > MAX_PATCH_RADIUS || iterations == 0 || iterations > MAX_PATCH_ITERATIONS {
+        return None;
+    }
     let rs = rgb(source)?;
     let rt = rgb(target)?;
     let (sw, sh) = (source.width as usize, source.height as usize);
     let (tw, th) = (target.width as usize, target.height as usize);
-    let r = radius.min(MAX_PATCH_RADIUS) as i32;
-    let iters = iterations.clamp(1, MAX_PATCH_ITERATIONS) as usize;
+    let r = radius as i32;
+    let iters = iterations as usize;
     // Work estimate: per iteration each pixel tries ~log
     // search candidates + 2 propagations, each a patch.
     let patch_area = (2 * r as usize + 1).pow(2);
@@ -364,7 +422,7 @@ pub fn patchmatch(
         target_height: target.height,
         source_width: source.width,
         source_height: source.height,
-        radius: radius.min(MAX_PATCH_RADIUS),
+        radius,
         matches,
         distances,
     })
@@ -377,6 +435,11 @@ pub fn patchmatch(
 pub fn reconstruct(source: &Canvas, nnf: &Nnf) -> Option<Canvas> {
     let rs = rgb(source)?;
     if source.width != nnf.source_width || source.height != nnf.source_height {
+        return None;
+    }
+    if nnf.target_width > MAX_CANVAS_DIM || nnf.target_height > MAX_CANVAS_DIM {
+        // Canvas::new would clamp the axis and the vote loop
+        // would index past the clamped buffer.
         return None;
     }
     let (tw, th) = (nnf.target_width as usize, nnf.target_height as usize);
@@ -397,9 +460,19 @@ pub fn reconstruct(source: &Canvas, nnf: &Nnf) -> Option<Canvas> {
     {
         return None;
     }
+    // Forged radius/distances refuse instead of clamping /
+    // being ignored (proof17).
+    if nnf.radius > MAX_PATCH_RADIUS || nnf.distances.iter().any(|&d| !valid_distance(d)) {
+        return None;
+    }
     let (sw, sh) = (source.width as usize, source.height as usize);
-    let r = nnf.radius.min(MAX_PATCH_RADIUS) as i32;
-    let mut acc = [vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]];
+    let r = nnf.radius as i32;
+    let mut acc = [
+        vec![0.0f64; n],
+        vec![0.0f64; n],
+        vec![0.0f64; n],
+        vec![0.0f64; n],
+    ];
     let mut count = vec![0.0f64; n];
     for y in 0..th as i32 {
         for x in 0..tw as i32 {
@@ -417,7 +490,7 @@ pub fn reconstruct(source: &Canvas, nnf: &Nnf) -> Option<Canvas> {
                     }
                     let ix = (sx as i32 + dx).clamp(0, sw as i32 - 1) as usize;
                     let oi = oy as usize * tw + ox as usize;
-                    for ch in 0..3 {
+                    for ch in 0..4 {
                         acc[ch][oi] += rs[ch][iy * sw + ix] as f64;
                     }
                     count[oi] += 1.0;
@@ -425,16 +498,18 @@ pub fn reconstruct(source: &Canvas, nnf: &Nnf) -> Option<Canvas> {
             }
         }
     }
-    let mut out = Canvas::new(nnf.target_width, nnf.target_height, 0xff00_0000);
+    let mut out = Canvas::new(nnf.target_width, nnf.target_height, 0);
     for i in 0..n {
-        let c = |ch: usize| -> u32 {
-            if count[i] > 0.0 {
-                ((acc[ch][i] / count[i]) * 255.0).round().clamp(0.0, 255.0) as u32
-            } else {
-                0
-            }
+        out.pixels[i] = if count[i] > 0.0 {
+            pack_premultiplied([
+                acc[0][i] / count[i],
+                acc[1][i] / count[i],
+                acc[2][i] / count[i],
+                acc[3][i] / count[i],
+            ])
+        } else {
+            0
         };
-        out.pixels[i] = 0xff00_0000 | (c(0) << 16) | (c(1) << 8) | c(2);
     }
     Some(out)
 }
@@ -452,23 +527,28 @@ pub fn synthesize_texture(
     rounds: u32,
     seed: u64,
 ) -> Option<Canvas> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+        // Refuse rather than silently synthesising a clamped
+        // (smaller) texture than requested.
         return None;
     }
     if (width as u64) * (height as u64) > MAX_PATCH_PIXELS as u64 {
+        return None;
+    }
+    if radius > MAX_PATCH_RADIUS || rounds == 0 || rounds > 32 {
         return None;
     }
     rgb(sample)?;
     let mut rng = Rng::new(seed);
     // Seed: tile random sample patches (with the vote step
     // smoothing the seams in later rounds).
-    let mut current = Canvas::new(width, height, 0xff00_0000);
+    let mut current = Canvas::new(width, height, 0);
     for px in current.pixels.iter_mut() {
         let sx = rng.below(sample.width);
         let sy = rng.below(sample.height);
-        *px = sample.pixels[(sy * sample.width + sx) as usize] | 0xff00_0000;
+        *px = sample.pixels[(sy * sample.width + sx) as usize];
     }
-    for round in 0..rounds.clamp(1, 32) {
+    for round in 0..rounds {
         let nnf = patchmatch(
             sample,
             &current,
@@ -503,7 +583,21 @@ pub fn exemplar_inpaint(canvas: &Canvas, hole: &[bool], patch_radius: u32) -> Op
     if hole_count == n {
         return None;
     }
-    let r = patch_radius.clamp(1, MAX_PATCH_RADIUS) as i32;
+    if patch_radius == 0 || patch_radius > MAX_PATCH_RADIUS {
+        return None;
+    }
+    // No visible source material: filling from fully
+    // transparent known pixels would fabricate opaque
+    // content from nothing (proof17).
+    if canvas
+        .pixels
+        .iter()
+        .zip(hole.iter())
+        .all(|(&px, &is_hole)| is_hole || px >> 24 == 0)
+    {
+        return None;
+    }
+    let r = patch_radius as i32;
     let patch_area = (2 * r as usize + 1).pow(2);
     // Each fill step searches all source centres and
     // compares a whole patch at each, and there can be up
@@ -619,7 +713,7 @@ pub fn exemplar_inpaint(canvas: &Canvas, hole: &[bool], patch_radius: u32) -> Op
                         if !known[idx(tx, ty)] {
                             continue;
                         }
-                        for ch in 0..3 {
+                        for ch in 0..4 {
                             let d = image[ch][idx(tx, ty)] - image[ch][idx(sx + dx, sy + dy)];
                             ssd += d * d;
                         }
@@ -646,7 +740,7 @@ pub fn exemplar_inpaint(canvas: &Canvas, hole: &[bool], patch_radius: u32) -> Op
                 let ti = idx(tx, ty);
                 if !known[ti] {
                     let si = idx(sx + dx, sy + dy);
-                    for ch in 0..3 {
+                    for ch in 0..4 {
                         image[ch][ti] = image[ch][si];
                     }
                     known[ti] = true;
@@ -656,10 +750,20 @@ pub fn exemplar_inpaint(canvas: &Canvas, hole: &[bool], patch_radius: u32) -> Op
             }
         }
     }
+    // Known pixels are never rewritten (rewriting them
+    // through premultiplied fields double-premultiplied
+    // semi-transparent pixels); hole pixels take the
+    // copied premultiplied RGBA including alpha.
     let mut out = canvas.clone();
     for i in 0..n {
-        let c = |ch: usize| -> u32 { (image[ch][i] * 255.0).round().clamp(0.0, 255.0) as u32 };
-        out.pixels[i] = (out.pixels[i] & 0xff00_0000) | (c(0) << 16) | (c(1) << 8) | c(2);
+        if hole[i] {
+            out.pixels[i] = pack_premultiplied([
+                image[0][i] as f64,
+                image[1][i] as f64,
+                image[2][i] as f64,
+                image[3][i] as f64,
+            ]);
+        }
     }
     Some(out)
 }
@@ -846,10 +950,10 @@ mod tests {
         let mut nnf = base.clone();
         nnf.distances.truncate(3);
         assert!(reconstruct(&source, &nnf).is_none());
-        // Forged radius is clamped, not a hang or panic.
+        // Forged radius refuses (proof17; was clamped).
         let mut nnf = base;
         nnf.radius = u32::MAX;
-        assert!(reconstruct(&source, &nnf).is_some());
+        assert!(reconstruct(&source, &nnf).is_none());
     }
 
     #[test]

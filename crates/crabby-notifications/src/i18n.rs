@@ -100,6 +100,14 @@ impl Locale {
                 "En concentración",
             ),
             "keep_history" => ("History", "Historique", "Verlauf", "Historial"),
+            "digest" => ("Digest", "Résumé", "Zusammenfassung", "Resumen"),
+            "sound" => ("Sound", "Son", "Ton", "Sonido"),
+            "show_digest_now" => (
+                "Show digest now",
+                "Afficher le résumé",
+                "Zusammenfassung zeigen",
+                "Mostrar resumen ahora",
+            ),
             _ => return key_static(key),
         };
         match self {

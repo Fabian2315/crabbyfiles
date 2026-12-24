@@ -11,32 +11,208 @@ pub enum Locale {
     Es,
 }
 
+/// Encoding/modifier suffix (`UTF-8`, `euro`): starts
+/// and ends alphanumeric, no consecutive separators;
+/// punctuation-only suffixes are junk.
+fn valid_locale_suffix(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !s.contains("--")
+        && !s.contains("__")
+        && !s.contains("-_")
+        && !s.contains("_-")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 impl Locale {
     pub fn parse(s: &str) -> Option<Self> {
-        match s
-            .trim()
-            .to_ascii_lowercase()
-            .split(['-', '_', '.'])
-            .next()
-            .unwrap_or("")
-        {
-            "en" => Some(Self::En),
-            "fr" => Some(Self::Fr),
-            "de" => Some(Self::De),
-            "es" => Some(Self::Es),
+        // POSIX names carry an `@modifier` suffix
+        // (fr_FR@euro) and C/POSIX mean English. The shape
+        // is exact: empty subtags/modifiers (`fr@`,
+        // `fr--FR`) are not locales a writer produced.
+        let s = s.trim();
+        // No locale name is anywhere near this long; the
+        // cap keeps junk input from allocating a subtag
+        // vec proportional to its size.
+        if s.len() > 256 {
+            return None;
+        }
+        let (base, modifier) = match s.split_once('@') {
+            Some((base, modifier)) => (base, Some(modifier)),
+            None => (s, None),
+        };
+        if let Some(m) = modifier {
+            if !valid_locale_suffix(m) {
+                return None;
+            }
+        }
+        let (base, encoding) = match base.split_once('.') {
+            Some((base, encoding)) => (base, Some(encoding)),
+            None => (base, None),
+        };
+        if let Some(e) = encoding {
+            if !valid_locale_suffix(e) {
+                return None;
+            }
+        }
+        let mut tokens = base.split(['-', '_']);
+        let lang = tokens.next().unwrap_or("").to_ascii_lowercase();
+        let subtags: Vec<&str> = tokens.collect();
+        // Subtags have shapes (BCP 47 / POSIX): script is
+        // 4 letters, region 2 letters or 3 digits, variant
+        // 5-8 alphanumerics or digit+3; "fr-1", "fr-a",
+        // "fr-abcdefghij" and unbounded subtag chains are
+        // junk no locale writer produced. POSIX also
+        // allows a trailing POSIX variant (en_US_POSIX).
+        // Sequence: optional script, optional region,
+        // then variants; repeated regions/scripts
+        // (fr-FR-FR) are junk.
+        // Reject over-long chains before the loop: it
+        // lowercased and linearly searched every distinct
+        // variant even after shape_ok was already false,
+        // quadratic on junk input.
+        if subtags.len() > 12 {
+            return None;
+        }
+        let mut stage = 0u8; // 0 script, 1 region, 2 variant
+        let mut seen_variants: Vec<String> = Vec::new();
+        let mut shape_ok = true;
+        let mut ext_singletons: Vec<String> = Vec::new();
+        let mut in_extension = false;
+        let mut ext_has_subtag = false;
+        for t in &subtags {
+            // BCP 47 extension / private-use singletons
+            // (fr-FR-u-ca-buddhist, de-DE-x-private): the
+            // singleton needs at least one following
+            // 2-8 alnum subtag; contents are ignored.
+            if t.len() == 1 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
+                if in_extension && !ext_has_subtag {
+                    shape_ok = false;
+                    break;
+                }
+                let folded = t.to_ascii_lowercase();
+                if ext_singletons.contains(&folded) {
+                    shape_ok = false;
+                    break;
+                }
+                ext_singletons.push(folded);
+                in_extension = true;
+                ext_has_subtag = false;
+                continue;
+            }
+            if in_extension {
+                if !(2..=8).contains(&t.len()) || !t.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    shape_ok = false;
+                    break;
+                }
+                ext_has_subtag = true;
+                continue;
+            }
+            let alpha = t.chars().all(|c| c.is_ascii_alphabetic());
+            let digit = t.chars().all(|c| c.is_ascii_digit());
+            let alnum = t.chars().all(|c| c.is_ascii_alphanumeric());
+            let kind = if t.len() == 4 && alpha && stage == 0 {
+                stage = 1;
+                0
+            } else if (t.len() == 2 && alpha || t.len() == 3 && digit) && stage <= 1 {
+                stage = 2;
+                1
+            } else if alnum
+                && ((5..=8).contains(&t.len()) && t.chars().any(|c| c.is_ascii_alphabetic())
+                    || t.len() == 4 && t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            {
+                stage = 2;
+                2
+            } else {
+                shape_ok = false;
+                break;
+            };
+            if kind == 2 {
+                let folded = t.to_ascii_lowercase();
+                if seen_variants.contains(&folded) {
+                    shape_ok = false;
+                    break;
+                }
+                seen_variants.push(folded);
+            }
+        }
+        if in_extension && !ext_has_subtag {
+            shape_ok = false;
+        }
+        if !shape_ok {
+            return None;
+        }
+        // The language token itself is exact (2-3 letters,
+        // ISO-639-1 or -2): "f"/"fr1" are not locales, and
+        // C/POSIX take no subtags. fra/deu/spa are French/
+        // German/Spanish, not an English fallthrough.
+        match lang.as_str() {
+            "en" | "eng" => Some(Self::En),
+            "c" | "posix" if subtags.is_empty() => Some(Self::En),
+            "fr" | "fra" | "fre" => Some(Self::Fr),
+            "de" | "deu" | "ger" => Some(Self::De),
+            "es" | "spa" => Some(Self::Es),
             _ => None,
         }
     }
     pub fn from_env() -> Self {
-        for key in ["CRABBY_VIEWER_LOCALE", "CRABBY_LOCALE", "LC_ALL", "LANG"] {
-            if let Ok(v) = std::env::var(key) {
-                if let Some(l) = Self::parse(&v) {
-                    return l;
-                }
+        let var = |key: &str| std::env::var_os(key);
+        locale_from_os_vars(
+            var("CRABBY_VIEWER_LOCALE").as_deref(),
+            var("CRABBY_LOCALE").as_deref(),
+            var("LC_ALL").as_deref(),
+            var("LC_MESSAGES").as_deref(),
+            var("LANG").as_deref(),
+        )
+    }
+}
+
+/// Locale precedence: explicit Crabby overrides, then
+/// LC_ALL, LC_MESSAGES, LANG (POSIX order). A non-empty
+/// value at a level is absolute: an unparseable explicit
+/// override or LC_ALL means English, never a silent
+/// fallthrough to a lower-precedence locale. Empty is unset.
+/// Env-layer precedence: a non-UTF8 value is present and
+/// unparseable (absolute, per the contract below), not
+/// "unset" — `env::var(..).ok()` mapped NotUnicode to
+/// None and silently fell through to a lower locale.
+pub(crate) fn locale_from_os_vars(
+    crabby_viewer: Option<&std::ffi::OsStr>,
+    crabby: Option<&std::ffi::OsStr>,
+    lc_all: Option<&std::ffi::OsStr>,
+    lc_messages: Option<&std::ffi::OsStr>,
+    lang: Option<&std::ffi::OsStr>,
+) -> Locale {
+    for value in [crabby_viewer, crabby, lc_all, lc_messages, lang] {
+        if let Some(v) = value.filter(|v| !v.is_empty()) {
+            match v.to_str() {
+                // Whitespace-only is unset, as in
+                // locale_from_vars.
+                Some(text) if text.trim().is_empty() => continue,
+                Some(text) => return Locale::parse(text).unwrap_or(Locale::En),
+                None => return Locale::En,
             }
         }
-        Self::En
     }
+    Locale::En
+}
+
+pub(crate) fn locale_from_vars(
+    crabby_viewer: Option<&str>,
+    crabby: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> Locale {
+    for value in [crabby_viewer, crabby, lc_all, lc_messages, lang] {
+        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+            return Locale::parse(v).unwrap_or(Locale::En);
+        }
+    }
+    Locale::En
 }
 
 pub struct Strings {
@@ -408,5 +584,20 @@ mod tests {
             }
         }
         assert_eq!(strings(Locale::Fr).gallery, "Galerie");
+    }
+
+    #[test]
+    fn non_utf8_env_value_is_absolute() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::ffi::OsStr::from_bytes(b"fr\xff");
+        let de = std::ffi::OsStr::from_bytes(b"de_DE");
+        assert_eq!(
+            locale_from_os_vars(None, None, Some(bad), None, Some(de)),
+            Locale::En
+        );
+        assert_eq!(
+            locale_from_os_vars(None, None, None, None, Some(de)),
+            Locale::De
+        );
     }
 }

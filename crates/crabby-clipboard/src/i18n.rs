@@ -232,10 +232,36 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
 }
 
 pub fn trf(locale: Locale, key: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(locale, key).to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    // Single pass over the template: a substituted value
+    // containing `{count}` must stay literal, not be
+    // re-substituted by a later argument (placeholder
+    // injection from caller-supplied previews/queries).
+    let template = tr(locale, key);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open + 1..];
+        match tail.find('}') {
+            Some(close) => {
+                let name = &tail[..close];
+                match args.iter().find(|(n, _)| *n == name) {
+                    Some((_, value)) => out.push_str(value),
+                    None => {
+                        out.push('{');
+                        out.push_str(name);
+                        out.push('}');
+                    }
+                }
+                rest = &tail[close + 1..];
+            }
+            None => {
+                out.push_str(&rest[open..]);
+                rest = "";
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 

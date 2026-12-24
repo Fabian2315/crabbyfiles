@@ -33,7 +33,10 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::model::{Board, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize};
+use crate::model::{
+    Board, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize, MAX_WIDGETS,
+    MAX_WIDGET_ID,
+};
 
 pub const FORMAT_TAG: &str = "crabby-widgets-board";
 pub const FORMAT_VERSION: u64 = 1;
@@ -73,18 +76,52 @@ pub fn default_store_path_from(
     // absolute by Unix rules and vice versa).
     let usable = |p: &PathBuf| {
         let text = p.to_string_lossy();
-        if text.is_empty() {
+        // Hostile env base (proof176): control/format payload,
+        // dot segments, doubled separators and root-only bases
+        // are not a config home to create directories under.
+        if text.is_empty()
+            || text.chars().any(|c| {
+                c.is_control()
+                    || (c as u32 & 0xffff) >= 0xfffe
+                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ffa0}')
+            })
+        {
             return false;
         }
+        let trimmed = text
+            .strip_suffix('/')
+            .or_else(|| text.strip_suffix('\\'))
+            .unwrap_or(&text);
         if os == "windows" {
-            let b = text.as_bytes();
-            (b.len() >= 3
+            if trimmed.starts_with("\\\\?\\") || trimmed.starts_with("\\\\.\\") {
+                return false; // device namespace, not a profile dir
+            }
+            let b = trimmed.as_bytes();
+            let drive = b.len() >= 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/');
+            let unc = trimmed.starts_with("\\\\");
+            if !drive && !unc {
+                return false;
+            }
+            let parts: Vec<&str> = trimmed
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .collect();
+            // Drive root alone (C:\\) or UNC server without a
+            // share names no profile directory.
+            parts.len() >= 2
+                && !parts.iter().any(|part| matches!(*part, "." | ".."))
+                && !trimmed.contains("//")
+                && !trimmed[2..].contains("\\\\")
         } else {
-            text.starts_with('/')
+            trimmed.starts_with('/')
+                && trimmed.len() > 1
+                && !trimmed.contains("//")
+                && !trimmed.split('/').any(|part| matches!(part, "." | ".."))
         }
     };
     let dir = match os {
@@ -121,6 +158,30 @@ fn escape_json_string(s: &str, out: &mut String) {
 }
 
 pub fn serialize_board(board: &Board) -> String {
+    // Canonicalise forged boards (proof24): the serializer
+    // must never emit a store its own loader rejects or
+    // silently changes. First id wins, out-of-range ids and
+    // over-cap widgets drop, configs sanitise, next_id is
+    // brought back into range ahead of every live id.
+    let mut seen: Vec<u64> = Vec::new();
+    let mut widgets: Vec<WidgetInstance> = Vec::new();
+    for w in &board.widgets {
+        if widgets.len() >= MAX_WIDGETS || w.id == 0 || w.id > MAX_WIDGET_ID || seen.contains(&w.id)
+        {
+            continue;
+        }
+        seen.push(w.id);
+        let mut w = w.clone();
+        w.config = w.config.sanitised_for_kind(w.kind);
+        widgets.push(w);
+    }
+    let max_id = widgets.iter().map(|w| w.id).max().unwrap_or(0);
+    let next_id = if board.next_id > max_id && board.next_id <= MAX_WIDGET_ID + 1 {
+        board.next_id
+    } else {
+        max_id + 1
+    };
+    let board = &Board { widgets, next_id };
     let mut out = String::new();
     out.push_str("{\n  \"format\": ");
     escape_json_string(FORMAT_TAG, &mut out);
@@ -172,7 +233,13 @@ pub fn serialize_board(board: &Board) -> String {
 enum Json {
     Null,
     Bool(bool),
-    Num(f64),
+    /// Integer-spelled numbers only (`1`, not `1.0`/`1e0`):
+    /// version/id fields must not accept float spellings
+    /// other JSON readers type differently (proof12).
+    Int(i64),
+    /// Value plus whether the token was a canonical integer
+    /// (no fraction/exponent/-0), as integer fields require.
+    Num(f64, bool),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -202,7 +269,10 @@ impl Json {
             // Only exactly-representable integers: a hostile
             // 9007199254740993 must not silently round to a
             // different id than the file claims.
-            Json::Num(n)
+            Json::Int(n) if *n >= 0 && *n as u64 <= crate::model::MAX_WIDGET_ID + 1 => {
+                Some(*n as u64)
+            }
+            Json::Num(n, true)
                 if *n >= 0.0
                     && n.fract() == 0.0
                     && *n <= (crate::model::MAX_WIDGET_ID + 1) as f64 =>
@@ -228,6 +298,14 @@ struct Parser<'a> {
 /// Nesting cap so a hostile/corrupt file cannot overflow the
 /// stack through `[[[[...`.
 const MAX_DEPTH: usize = 64;
+
+/// Keys per object cap. A board object has at most a handful
+/// of known keys (root 4, widget 4, config 7, to-do 2);
+/// unknown keys stay tolerated for forward compatibility,
+/// but an object flooded with hundreds of them is not a
+/// board. The cap also bounds the duplicate-key scan, which
+/// is quadratic in the key count.
+const MAX_OBJECT_KEYS: usize = 128;
 
 impl<'a> Parser<'a> {
     fn error(&self, what: &str) -> String {
@@ -361,6 +439,11 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| self.error("short unicode escape"))?;
+        // from_str_radix accepts a leading '+': `\u+041` is
+        // not a JSON escape. Hex digits only.
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.error("bad unicode escape"));
+        }
         let text = std::str::from_utf8(slice).map_err(|_| self.error("bad unicode escape"))?;
         let value = u32::from_str_radix(text, 16).map_err(|_| self.error("bad unicode escape"))?;
         self.pos += 4;
@@ -411,11 +494,17 @@ impl<'a> Parser<'a> {
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("bad number"))?;
+        if !text.contains(['.', 'e', 'E']) && text != "-0" {
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(Json::Int(value));
+            }
+        }
         let value: f64 = text.parse().map_err(|_| self.error("bad number"))?;
         if !value.is_finite() {
             return Err(self.error("number out of range"));
         }
-        Ok(Json::Num(value))
+        let canonical_int = !text.contains(['.', 'e', 'E']) && text != "-0";
+        Ok(Json::Num(value, canonical_int))
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, String> {
@@ -431,6 +520,9 @@ impl<'a> Parser<'a> {
                     return Ok(Json::Obj(pairs));
                 }
                 loop {
+                    if pairs.len() >= MAX_OBJECT_KEYS {
+                        return Err(self.error("too many keys in one object"));
+                    }
                     let key = self.string()?;
                     self.expect(b':')?;
                     let value = self.value(depth + 1)?;
@@ -539,27 +631,35 @@ fn config_from_json(json: Option<&Json>, kind: WidgetKind) -> Result<WidgetConfi
         None => {}
         Some(v) => {
             let todos = v.as_arr().ok_or("config field \"todos\" is not an array")?;
-            // Bounded collection before sanitising caps it, so a
-            // hostile file cannot make us build an unbounded vec
-            // (the store byte cap already bounds this, belt and
-            // braces for direct deserialize_board callers).
+            // Over-cap todos are corruption, not a cue to load a
+            // silently truncated board (proof176); the writer
+            // never emits more than MAX_TODOS.
+            if todos.len() > crate::model::MAX_TODOS {
+                return Err(format!(
+                    "config field \"todos\" has {} items, over the {} cap",
+                    todos.len(),
+                    crate::model::MAX_TODOS
+                ));
+            }
             let mut parsed = Vec::new();
-            for t in todos.iter().take(crate::model::MAX_TODOS * 4) {
+            for t in todos.iter() {
                 let text = t
                     .get("text")
                     .and_then(Json::as_str)
-                    .ok_or("to-do entry has no string text")?
-                    .to_string();
+                    .ok_or("to-do entry has no string text")?;
                 let done = match t.get("done") {
                     None => false,
                     Some(d) => d.as_bool().ok_or("to-do \"done\" is not a boolean")?,
                 };
-                parsed.push(TodoItem { text, done });
+                let text = crate::model::sanitised_todo_text(text);
+                if !text.is_empty() && parsed.len() < crate::model::MAX_TODOS {
+                    parsed.push(TodoItem { text, done });
+                }
             }
             cfg.todos = parsed;
         }
     }
-    Ok(cfg.sanitised())
+    Ok(cfg.sanitised_for_kind(kind))
 }
 
 pub fn deserialize_board(text: &str) -> Result<Board, String> {
@@ -612,8 +712,13 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
             .ok_or_else(|| format!("widget {i}: missing kind"))?;
         let kind = WidgetKind::from_id(kind_id)
             .ok_or_else(|| format!("widget {i}: unknown kind {kind_id:?}"))?;
-        let size = match w.get("size").and_then(Json::as_str) {
-            Some(s) => {
+        // Present-but-wrong-typed size refuses; only a
+        // missing size defaults.
+        let size = match w.get("size") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("widget {i}: size is not a string"))?;
                 WidgetSize::from_id(s).ok_or_else(|| format!("widget {i}: unknown size {s:?}"))?
             }
             None => kind.default_size(),
@@ -645,7 +750,35 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
     Ok(board)
 }
 
+/// Refuse when any existing ancestor component is a
+/// symlink: checking only the final component lets a
+/// planted `linkdir -> /victim` redirect save/load.
+fn refuse_symlinked_parent(path: &Path, what: &str) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = path.components().collect();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        if *comp == std::path::Component::ParentDir {
+            return Err(format!(
+                "refusing to {what} {}: parent-directory component",
+                path.display()
+            ));
+        }
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to {what} {}: parent {} is a symlink",
+                    path.display(),
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
+    refuse_symlinked_parent(path, what)?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
             "refusing to {what} {}: it is a symlink",
@@ -657,6 +790,34 @@ fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Unpredictable suffix for a save temp file: OS randomness
+/// where available, mixed with pid, a process counter and
+/// the clock (splitmix64) so retries and concurrent saves
+/// still diverge when `/dev/urandom` is unavailable. A
+/// predictable name would let a planted file at the guessed
+/// path be deleted by save cleanup.
+fn unpredictable_temp_suffix(counter: u64) -> u64 {
+    let mut seed = [0u8; 8];
+    #[cfg(unix)]
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map(|_| u64::from_le_bytes(seed))
+        .unwrap_or(0);
+    #[cfg(not(unix))]
+    let random = 0u64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = random
+        ^ nanos
+        ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ counter.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
@@ -684,17 +845,26 @@ pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
             }
         }
     }
-    // Unique temp name in the same directory: two boards (or
-    // a board and a stray .tmp) can never collide, and the
-    // rename stays on one filesystem.
+    // Unique, unpredictable temp name in the same directory:
+    // two boards can never collide, the rename stays on one
+    // filesystem, and a pre-planted file at a guessed temp
+    // name is neither written through nor deleted — on
+    // collision we retry under a fresh name, and cleanup
+    // only ever removes a temp file this call created.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| "widgets-board.json".into());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{n}", std::process::id()));
-    let write_tmp = |tmp: &Path| -> Result<(), String> {
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    let mut last_collision = String::new();
+    for _attempt in 0..100 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{file_name}.tmp-{}-{:016x}",
+            std::process::id(),
+            unpredictable_temp_suffix(n)
+        ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -702,16 +872,34 @@ pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts
-            .open(tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        f.write_all(serialize_board(board).as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Not our file: leave it exactly as found and
+                // try another name.
+                last_collision = format!("cannot write {}: {e}", tmp.display());
+                continue;
+            }
+            Err(e) => return Err(format!("cannot write {}: {e}", tmp.display())),
+        }
+    }
+    let Some((tmp, mut f)) = created else {
+        return Err(format!(
+            "cannot create a unique temp file beside {}: {last_collision}",
+            path.display()
+        ));
     };
-    if let Err(e) = write_tmp(&tmp) {
+    let write_result = f
+        .write_all(serialize_board(board).as_bytes())
+        .and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_result {
+        // Our own temp file: safe to clean up.
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -815,6 +1003,26 @@ pub fn load_board_or_recover(path: &Path, now_unix: i64) -> BoardLoad {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn proof8_board_store_refuses_symlinked_parent() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-widgets-link8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("victim.json"), "sentinel").unwrap();
+        std::os::unix::fs::symlink(&real, base.join("linkdir")).unwrap();
+        let board = Board::starter();
+        assert!(save_board(&board, &base.join("linkdir/victim.json")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(real.join("victim.json")).unwrap(),
+            "sentinel"
+        );
+        assert!(load_board(&base.join("linkdir/victim.json")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
     use super::*;
     use crate::model::Board;
 
@@ -1123,5 +1331,252 @@ mod tests {
         assert!(!path.exists(), "nothing written for an invalid board");
         assert!(save_board(&Board::starter(), Path::new("..")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof135_tests {
+    use super::*;
+
+    #[test]
+    fn proof135_board_integer_fields_canonical() {
+        // Integer fields as the writer emits them: no fraction,
+        // exponent or negative-zero forms that other JSON
+        // readers may round/reject differently.
+        for text in [
+            r#"{"format":"crabby-widgets-board","version":1.0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1e0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"next_id":2.0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1e1,"kind":"clock"}]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1.0,"kind":"clock"}]}"#,
+        ] {
+            assert!(deserialize_board(text).is_err(), "{text}");
+        }
+        // Canonical integers and a float in an unknown
+        // (forward-compat) field still load.
+        assert!(deserialize_board(
+            r#"{"format":"crabby-widgets-board","version":1,"next_id":2,"future":1.5,"widgets":[{"id":1,"kind":"clock"}]}"#
+        )
+        .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+
+    #[test]
+    fn proof176_todos_over_cap_and_hostile_store_base() {
+        // Writer caps todos at MAX_TODOS; a store claiming more
+        // must not silently load as a truncated different board.
+        let todos: Vec<String> = (0..crate::model::MAX_TODOS + 1)
+            .map(|i| format!(r#"{{"text":"t{i}","done":false}}"#))
+            .collect();
+        let text = format!(
+            r#"{{"format":"crabby-widgets-board","version":1,"widgets":[{{"id":1,"kind":"notes","config":{{"todos":[{}]}}}}]}}"#,
+            todos.join(",")
+        );
+        assert!(deserialize_board(&text).is_err(), "todos over cap");
+        // Hostile env bases: control/format chars, dot segments
+        // and root-only bases are not a config home.
+        let home = Some(PathBuf::from("/home/u"));
+        for bad in [
+            "/home/u/../etc",
+            "/home/./u",
+            "/",
+            "/home/u\n",
+            "/home/\u{202e}u",
+            "//home/u",
+        ] {
+            assert_eq!(
+                default_store_path_from(Some(PathBuf::from(bad)), home.clone(), None, "linux"),
+                Some(PathBuf::from("/home/u/.config/crabby/widgets-board.json")),
+                "xdg {bad:?} ignored, home fallback"
+            );
+            assert_eq!(
+                default_store_path_from(None, Some(PathBuf::from(bad)), None, "linux"),
+                None,
+                "home {bad:?}"
+            );
+        }
+        for bad in [r"C:\", r"\\?\C:\Users\u", r"C:\Users\..\u", "C:/Users/u\n"] {
+            assert_eq!(
+                default_store_path_from(None, None, Some(PathBuf::from(bad)), "windows"),
+                None,
+                "appdata {bad:?}"
+            );
+        }
+        assert!(default_store_path_from(
+            None,
+            None,
+            Some(PathBuf::from(r"C:\Users\u\AppData\Roaming")),
+            "windows"
+        )
+        .is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "crabby-widgets-proof5-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    #[test]
+    fn proof5_empty_board_next_id_out_of_range_refused() {
+        let board = Board {
+            widgets: Vec::new(),
+            next_id: crate::model::MAX_WIDGET_ID + 2,
+        };
+        assert!(board.validate().is_err());
+        let d = dir("nextid");
+        assert!(save_board(&board, &d.join("board.json")).is_err());
+        assert!(!d.join("board.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn proof5_oversized_config_not_saved_as_loader_would_change_it() {
+        let mut board = Board::starter();
+        board.widgets[0].config.title = "x".repeat(10_000);
+        board.widgets[0].config.note = "y".repeat(100_000);
+        assert!(
+            board.validate().is_err(),
+            "unsanitised config must not validate"
+        );
+        let d = dir("config");
+        assert!(save_board(&board, &d.join("board.json")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn proof5_preplanted_temp_file_is_not_deleted() {
+        let d = dir("temp");
+        let path = d.join("board.json");
+        // Predictable temp names for this process (the counter
+        // is process-global, so plant a range it must hit).
+        for n in 0..2000 {
+            std::fs::write(
+                d.join(format!(".board.json.tmp-{}-{n}", std::process::id())),
+                "keep me",
+            )
+            .unwrap();
+        }
+        save_board(&Board::starter(), &path).unwrap();
+        for n in 0..2000 {
+            let tmp = d.join(format!(".board.json.tmp-{}-{n}", std::process::id()));
+            assert_eq!(
+                std::fs::read_to_string(&tmp).unwrap(),
+                "keep me",
+                "save must not delete a temp file it did not create"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn proof5_object_key_flood_rejected_not_quadratic() {
+        let mut text = String::from(
+            "{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[],\"junk\":{",
+        );
+        for i in 0..600 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("\"k{i}\":0"));
+        }
+        text.push_str("}}");
+        assert!(
+            deserialize_board(&text).is_err(),
+            "600 unknown keys in one object must be refused by a cap"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_board_json_noncanonical_numbers_and_size_refused() {
+        for text in [
+            r#"{"format":"crabby-widgets-board","version":1.0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1e0,"kind":"clock"}]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1,"kind":"clock","size":123}]}"#,
+            "{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{\"id\":1,\"kind\":\"notes\",\"config\":{\"note\":\"\\u+041\"}}]}",
+        ] {
+            assert!(deserialize_board(text).is_err(), "accepted: {text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_spoof_todos_do_not_crowd_out_real_todo() {
+        // Landing union: main (proof176) refuses an over-cap
+        // todos list whole as corruption, which supersedes
+        // proof17's filter-before-cap for over-cap lists; the
+        // proof17 crowd-out guard now applies within the cap
+        // (23 spoof-only to-dos before a real one at the cap).
+        let spoof = "{\"text\":\"\\u200b\"}";
+        let mut todos: Vec<&str> = vec![spoof; 96];
+        todos.push("{\"text\":\"real\"}");
+        let over_cap = format!(
+            "{{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{{\"id\":1,\"kind\":\"notes\",\"config\":{{\"todos\":[{}]}}}}]}}",
+            todos.join(",")
+        );
+        assert!(
+            deserialize_board(&over_cap).is_err(),
+            "over-cap spoof todos must refuse whole, not truncate"
+        );
+        let mut todos: Vec<&str> = vec![spoof; crate::model::MAX_TODOS - 1];
+        todos.push("{\"text\":\"real\"}");
+        let text = format!(
+            "{{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{{\"id\":1,\"kind\":\"notes\",\"config\":{{\"todos\":[{}]}}}}]}}",
+            todos.join(",")
+        );
+        let board = deserialize_board(&text).expect("board");
+        let texts: Vec<&str> = board.widgets[0]
+            .config
+            .todos
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(texts, ["real"], "real to-do crowded out by spoof junk");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_serialize_board_canonicalises_forged_board() {
+        let mut board = Board::starter();
+        board.widgets[1].id = board.widgets[0].id;
+        board.next_id = u64::MAX;
+        board.widgets[0].config.title = "Hi\u{202e}\u{7f}there".into();
+        let text = serialize_board(&board);
+        let back = deserialize_board(&text).expect("serialized board rejected by own loader");
+        let mut ids: Vec<u64> = back.widgets.iter().map(|w| w.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            back.widgets.len(),
+            "duplicate ids survived serialize"
+        );
+        assert!(
+            back.widgets
+                .iter()
+                .all(|w| !w.config.title.contains('\u{202e}')),
+            "spoof title survived serialize"
+        );
+        assert!(back.next_id <= crate::model::MAX_WIDGET_ID + 1);
     }
 }

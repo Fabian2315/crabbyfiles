@@ -14,8 +14,14 @@
 //! A store written by a newer Clock (header version above
 //! the ones below) is refused outright, never treated as
 //! corruption: falling back to the older backup and then
-//! saving would overwrite the newer store. The load error
-//! leaves both files untouched and callers keep saving off.
+//! saving would overwrite the newer store. The same
+//! refusal covers a recognised kind token with a missing
+//! or unreadable version, a non-canonical or wrong-kind
+//! header, and a store file whose header cannot be
+//! verified at all (unreadable, or a header line past the
+//! byte cap) — only a missing file is no refusal. The
+//! load error leaves both files untouched and callers
+//! keep saving off.
 //!
 //! Recovery (Clipboard pattern): every save also writes the
 //! same serialised store to a last-good backup
@@ -35,7 +41,7 @@
 //! ```
 //! Labels may contain spaces but not newlines (sanitised on save).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -76,10 +82,15 @@ const UNKNOWN_HEADER_PREFIX: &str = "unrecognised crabby-clock";
 /// format family however a newer build (or a mangling copy)
 /// spelled it: BOM, any whitespace separator, any case, and
 /// version spellings like `v6`, `+6` or `6.0`. Returns
-/// `(is_store_kind, version)`; a version too large for u64
-/// saturates to `u64::MAX` (still a future version, not
-/// generic corruption to fall back from and then
-/// overwrite).
+/// `(is_store_kind, version)` for a recognised kind token;
+/// `version` is `None` when the version token is missing or
+/// carries no leading digits (`crabby-clock-store`,
+/// `... six`, `... -6`, `... .6`) — the caller must still
+/// refuse, since a recognised kind with an unreadable
+/// version is not generic corruption to fall back from and
+/// then overwrite. A version too large for u64 saturates to
+/// `u64::MAX` (still a future version). `None` overall only
+/// when the first token names neither kind.
 fn header_kind_version(header: &str) -> Option<(bool, Option<u64>)> {
     let header = header.trim().trim_start_matches('\u{feff}').trim();
     let mut parts = header.split_whitespace();
@@ -106,32 +117,34 @@ fn header_kind_version(header: &str) -> Option<(bool, Option<u64>)> {
     Some((is_store, Some(digits.parse::<u64>().unwrap_or(u64::MAX))))
 }
 
-/// Bounded header echo for refusal errors: a hostile
-/// header line must not mint a megabyte error string
-/// (proof 17).
-fn bounded_header(header: &str) -> String {
-    let mut out: String = header.chars().take(80).collect();
-    if header.chars().count() > 80 {
-        out.push_str("...");
+/// A header as quoted in a refusal error, bounded: a
+/// mangled header line can be megabytes of padding or junk,
+/// and the error must not embed all of it.
+fn header_for_error(header: &str) -> String {
+    const MAX_CHARS: usize = 128;
+    let mut shown: String = header.chars().take(MAX_CHARS).collect();
+    if header.chars().count() > MAX_CHARS {
+        shown.push('\u{2026}');
     }
-    out
+    shown
 }
 
 fn future_error(header: &str) -> String {
     format!(
         "{FUTURE_PREFIX} store version in header {:?}; \
          refusing to load or overwrite it with this older build",
-        bounded_header(header)
+        header_for_error(header)
     )
 }
 
 /// Refusal error for a header that names our format family
 /// but is not a header this build can load in this slot:
-/// a newer version, the wrong kind for the slot, or a
-/// non-canonical spelling of a known version. Such a file
-/// must never be treated as generic corruption: falling
-/// back to the older backup (or saving over it) would
-/// destroy a store this build merely cannot read.
+/// a newer version, the wrong kind for the slot, a
+/// non-canonical spelling of a known version, or a
+/// recognised kind whose version is missing/unreadable.
+/// Such a file must never be treated as generic corruption:
+/// falling back to the older backup (or saving over it)
+/// would destroy a store this build merely cannot read.
 /// `None` for an exact known header for the slot, and for
 /// headers that do not name our family at all.
 fn header_refusal(header: &str, allow_store: bool, allow_alarms: bool) -> Option<String> {
@@ -147,22 +160,83 @@ fn header_refusal(header: &str, allow_store: bool, allow_alarms: bool) -> Option
     }
     let (is_store, version) = header_kind_version(header)?;
     let known = if is_store { 5 } else { 1 };
-    if version.is_some_and(|v| v > known) {
+    if version.is_some_and(|version| version > known) {
         return Some(future_error(header));
     }
     Some(format!(
         "{UNKNOWN_HEADER_PREFIX} store header {:?}; \
          refusing to load or overwrite it with this build",
-        bounded_header(header)
+        header_for_error(header)
     ))
 }
 
-/// Peek at a file's first line (bounded, regular files
-/// only) for a header refusal, without reading the whole
-/// store: the size/UTF-8 gates in [`read_store_text`] fire
-/// before the header is parsed, and a newer store that
-/// outgrew this build's cap or encoding is still a newer
-/// store, not corruption to recover over.
+/// Refusal for a store file whose header cannot be
+/// verified at all (unreadable, or a header line too long
+/// to see whole within the store cap): fail closed, with
+/// the unrecognised-header prefix so callers classify it
+/// as a refusal, never as corruption to recover over.
+/// Path and failure kind only, never store contents.
+fn unverifiable_error(path: &Path, why: &str) -> String {
+    format!(
+        "{UNKNOWN_HEADER_PREFIX} store at {}: {why}; \
+         refusing to load or overwrite it with this build",
+        path.display()
+    )
+}
+
+/// Whether a header-line prefix that [`header_refusal`]
+/// did not refuse could still be one of ours once the
+/// unseen remainder of an over-cap line is known: nothing
+/// but whitespace/BOM so far (the kind may follow), a
+/// partial kind token at the cut, or an exact known header
+/// followed only by padding (junk may follow). A complete
+/// first token naming neither kind is generic corruption,
+/// however long the line runs.
+fn truncated_header_may_be_ours(header: &str) -> bool {
+    let header = header.trim().trim_start_matches('\u{feff}').trim();
+    if header.is_empty()
+        || matches!(
+            header,
+            HEADER | STORE_HEADER | STORE_HEADER_V3 | STORE_HEADER_V4 | STORE_HEADER_V5
+        )
+    {
+        return true;
+    }
+    header.len() <= "crabby-clock-alarms".len()
+        && !header.contains(char::is_whitespace)
+        && ["crabby-clock-store", "crabby-clock-alarms"]
+            .iter()
+            .any(|kind| {
+                kind.to_ascii_lowercase()
+                    .starts_with(&header.to_ascii_lowercase())
+            })
+}
+
+/// Peek at a file's first line for a header refusal,
+/// without reading the whole store: the size/UTF-8 gates
+/// in [`read_store_text`] fire before the header is
+/// parsed, and a newer store that outgrew this build's
+/// cap or encoding is still a newer store, not corruption
+/// to recover over.
+///
+/// The peek reads the whole first line, bounded by the
+/// store byte cap (plus slack to tell a line that merely
+/// fills the cap from one that runs past it): separator
+/// or padding mangling of any length within the cap is
+/// recognised, and a header line running past the cap
+/// still refuses whenever the seen prefix could be ours
+/// ([`truncated_header_may_be_ours`]). Work and memory
+/// stay cap-bounded, and a normal store's first line is
+/// short, so the common case reads a few dozen bytes.
+///
+/// A missing file is no refusal (the normal first save,
+/// or backup recovery). Any other I/O failure — an
+/// unreadable primary or backup — refuses: treating it as
+/// "no refusal" let load fall back and the next save
+/// overwrite a store this build never verified. A
+/// non-regular file (directory, FIFO, device) carries no
+/// header to protect and is left to the caller's own
+/// regular-file refusal, as before.
 fn peek_header_refusal(path: &Path, allow_store: bool, allow_alarms: bool) -> Option<String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -174,24 +248,70 @@ fn peek_header_refusal(path: &Path, allow_store: bool, allow_alarms: bool) -> Op
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         options.custom_flags(0x0004); // O_NONBLOCK (macOS/BSD)
     }
-    let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(unverifiable_error(
+                path,
+                &format!("cannot verify its header ({e})"),
+            ))
+        }
+    };
+    let file_len = match file.metadata() {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        Ok(_) => return None,
+        Err(e) => {
+            return Some(unverifiable_error(
+                path,
+                &format!("cannot verify its header ({e})"),
+            ))
+        }
+    };
     // Scan past blank/BOM padding for the header line:
     // 600 leading newlines pushed a future header past
     // the old 512-byte peek and a direct save overwrote
     // it; a BOM-only line hid it behind backup recovery
-    // (proof 19). The window is bounded; padding beyond
-    // it refuses rather than guessing.
+    // (proof 19). Padding scanned is bounded; padding
+    // beyond the window refuses rather than guessing.
+    // The header line itself is read whole up to one
+    // byte past the store cap plus one: a line longer
+    // than this was truncated by the peek, not ended by
+    // EOF, so its unseen remainder must be accounted for.
     const PEEK_BYTES: u64 = 1024 * 1024;
+    let limit = MAX_STORE_BYTES + 2;
+    let mut reader = std::io::BufReader::new(file);
     let mut bytes = Vec::new();
-    file.take(PEEK_BYTES).read_to_end(&mut bytes).ok()?;
+    let mut truncated = false;
+    loop {
+        let mut line = Vec::new();
+        if let Err(e) = (&mut reader).take(limit).read_until(b'\n', &mut line) {
+            return Some(unverifiable_error(
+                path,
+                &format!("cannot verify its header ({e})"),
+            ));
+        }
+        if line.is_empty() {
+            break;
+        }
+        let line_text = String::from_utf8_lossy(&line);
+        let padding = line_text
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .is_empty();
+        let before = bytes.len() as u64;
+        truncated =
+            line.len() as u64 == limit && !line.ends_with(b"\n") && file_len > before + limit;
+        bytes.extend_from_slice(&line);
+        if !padding || bytes.len() as u64 > PEEK_BYTES {
+            break;
+        }
+    }
     let text = String::from_utf8_lossy(&bytes);
     let is_padding = |l: &str| l.trim().trim_start_matches('\u{feff}').trim().is_empty();
     let header = text.lines().find(|l| !is_padding(l)).unwrap_or("");
-    if header.is_empty() && metadata.len() > bytes.len() as u64 {
+    if header.is_empty() && file_len > bytes.len() as u64 {
         return Some(format!(
             "{UNKNOWN_HEADER_PREFIX} store header (padding beyond peek window); \
              refusing to load or overwrite it with this build"
@@ -200,28 +320,11 @@ fn peek_header_refusal(path: &Path, allow_store: bool, allow_alarms: bool) -> Op
     if let Some(refusal) = header_refusal(header, allow_store, allow_alarms) {
         return Some(refusal);
     }
-    // A family header whose line runs past the peek window
-    // (spaces before the version) names our format with a
-    // version this peek cannot see: refuse rather than
-    // recover over / save over a possible newer store
-    // (proof 17).
-    if bytes.len() as u64 == PEEK_BYTES && metadata.len() > PEEK_BYTES {
-        let first = header
-            .trim()
-            .trim_start_matches('\u{feff}')
-            .trim()
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        if first.eq_ignore_ascii_case("crabby-clock-store")
-            || first.eq_ignore_ascii_case("crabby-clock-alarms")
-        {
-            return Some(format!(
-                "{UNKNOWN_HEADER_PREFIX} store header {:?}; \
-                 refusing to load or overwrite it with this build",
-                bounded_header(header)
-            ));
-        }
+    if truncated && truncated_header_may_be_ours(header) {
+        return Some(unverifiable_error(
+            path,
+            &format!("its header line exceeds the {MAX_STORE_BYTES}-byte store limit"),
+        ));
     }
     None
 }
@@ -504,10 +607,11 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
     let mut lines = text.lines().skip_while(|l| l.trim().is_empty());
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
-        Some(h) if header_refusal(h, false, true).is_some() => {
-            return Err(header_refusal(h, false, true).unwrap());
-        }
-        _ => return Err("not a crabby-clock alarms file (bad header)".into()),
+        Some(h) => match header_refusal(h, false, true) {
+            Some(refusal) => return Err(refusal),
+            None => return Err("not a crabby-clock alarms file (bad header)".into()),
+        },
+        None => return Err("not a crabby-clock alarms file (bad header)".into()),
     }
     validate_canonical_form(text, None)?;
     let mut alarms: Vec<Alarm> = Vec::new();
@@ -2332,33 +2436,43 @@ pub fn load_store(path: &Path, now_ms: i64) -> Result<Store, String> {
 /// [`load_store`] with the caller's local UTC offset, for
 /// focus daily-totals attribution on restore.
 pub fn load_store_at(path: &Path, now_ms: i64, offset_min: i32) -> Result<Store, String> {
-    match load_one_store(path, now_ms, offset_min) {
-        Ok(store) => Ok(store),
-        // A newer-format primary is never "recovered" from the
-        // older backup: the next save would overwrite it.
-        Err(primary_error) if is_future_error(&primary_error) => Err(primary_error),
-        // Oversized/non-UTF-8 primaries fail before the
-        // header is parsed; peek so a newer store is not
-        // recovered over from the older backup.
-        Err(_primary_error) if peek_header_refusal(path, true, true).is_some() => {
-            Err(peek_header_refusal(path, true, true).unwrap())
+    let primary_error = match load_one_store(path, now_ms, offset_min) {
+        Ok(store) => return Ok(store),
+        Err(primary_error) => primary_error,
+    };
+    // A newer-format primary is never "recovered" from the
+    // older backup: the next save would overwrite it.
+    if is_future_error(&primary_error) {
+        return Err(primary_error);
+    }
+    // Oversized/non-UTF-8 primaries fail before the header
+    // is parsed; peek so a newer store is not recovered
+    // over from the older backup. Bind the peek once: it
+    // re-opens the file, so a second peek in the arm could
+    // race a replaced/deleted/unreadable file and panic
+    // unwrapping a refusal that is no longer there.
+    if let Some(refusal) = peek_header_refusal(path, true, true) {
+        return Err(refusal);
+    }
+    match load_one_store(&backup_path(path), now_ms, offset_min) {
+        Ok(mut store) => {
+            store.recovered_from_backup = true;
+            store.primary_error = Some(primary_error);
+            Ok(store)
         }
-        Err(primary_error) => match load_one_store(&backup_path(path), now_ms, offset_min) {
-            Ok(mut store) => {
-                store.recovered_from_backup = true;
-                store.primary_error = Some(primary_error);
-                Ok(store)
-            }
+        Err(backup_error) => {
             // Same for a newer-format backup behind a corrupt
             // primary: name it, so saving stays off.
-            Err(backup_error) if is_future_error(&backup_error) => Err(backup_error),
-            Err(_) if peek_header_refusal(&backup_path(path), true, true).is_some() => {
-                Err(peek_header_refusal(&backup_path(path), true, true).unwrap())
+            if is_future_error(&backup_error) {
+                return Err(backup_error);
             }
-            Err(backup_error) => Err(format!(
+            if let Some(refusal) = peek_header_refusal(&backup_path(path), true, true) {
+                return Err(refusal);
+            }
+            Err(format!(
                 "{primary_error} (backup also unreadable: {backup_error})"
-            )),
-        },
+            ))
+        }
     }
 }
 

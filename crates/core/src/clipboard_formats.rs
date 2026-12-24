@@ -216,7 +216,11 @@ pub fn file_uri_for_path(path: &std::path::Path) -> String {
 /// Local path from a `file://` URI, or `None` for non-file URIs,
 /// remote hosts, and malformed input. Accepts `file:///path`,
 /// `file://localhost/path`, `file:/path`, and Windows drive forms
-/// (`file:///C:/path`, `file:///C|/path` legacy).
+/// (`file:///C:/path`, `file:///C|/path` legacy). A decoded path
+/// opening with two separators (`file:////host/share`,
+/// `file:///%5C%5Chost%5Cshare`) is a UNC form, however it was
+/// spelled, and is refused — mirroring
+/// `links::path_from_file_url`.
 pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     let uri = uri.trim();
     let rest = uri
@@ -245,6 +249,20 @@ pub fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
     };
     let decoded = percent_decode(&path_part)?;
     if decoded.contains('\0') || decoded.len() > MAX_CLIPBOARD_PATH_LEN {
+        return None;
+    }
+    // A decoded path opening with two separators (`//host/share`,
+    // `/\host\share`, or the percent-encoded spellings) is a UNC
+    // remote-host form on Windows and implementation-defined on
+    // POSIX. It must not slip past the remote-host refusal above
+    // just because the URI authority was empty/localhost: refuse
+    // rather than guess which reader's meaning wins (parity with
+    // `links::path_from_file_url`). The deliberate Windows
+    // `file://host/share` -> `\\host\share` form above opens with
+    // backslashes, not `/`, and is unaffected; a backslash deeper
+    // in the path stays filename data.
+    let db = decoded.as_bytes();
+    if db.len() >= 2 && db[0] == b'/' && matches!(db[1], b'/' | b'\\') {
         return None;
     }
     // /C:/... or /C|/... -> C:\... (only when it really looks like
@@ -487,9 +505,15 @@ pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipb
                 if cur.len() > MAX_CLIPBOARD_PATH_LEN {
                     out.skipped += 1;
                     cur.clear();
-                    // Resync at the next terminator.
+                    // Resync at the next terminator, consuming it:
+                    // leaving it for the outer loop would read as
+                    // the double-NUL end of list (empty `cur`) and
+                    // silently drop every following path.
                     while i + 1 < body.len() && u16::from_le_bytes([body[i], body[i + 1]]) != 0 {
                         i += 2;
+                    }
+                    if i + 1 < body.len() {
+                        i += 2; // consume the terminator
                     }
                 }
             }
@@ -1027,6 +1051,38 @@ mod tests {
     }
 
     #[test]
+    fn seeded_file_uri_double_separator_is_not_a_local_path() {
+        // Mirror of the `links::path_from_file_url` refusal: a
+        // decoded path opening with two separators is a UNC
+        // (remote-host) form on Windows and implementation-defined
+        // on POSIX, so it must not slip past the remote-host
+        // refusal just because the URI authority was empty or
+        // `localhost`. Raw, percent-encoded, and mixed `/` + `\`
+        // spellings all name the same remote share.
+        for uri in [
+            "file:////evil.example/share/x",
+            "file://localhost//evil.example/share/x",
+            "file:///%5C%5Cevil.example%5Cshare%5Cx",
+            "file:///%5cevil.example%5cshare",
+            "file:///\\evil.example\\share\\x",
+            "file:/%5C%5Cevil.example%5Cshare",
+        ] {
+            assert_eq!(path_from_file_uri(uri), None, "accepted: {uri}");
+        }
+        // A single leading separator stays a plain local path, and
+        // an encoded backslash inside a component stays filename
+        // data on POSIX.
+        assert_eq!(
+            path_from_file_uri("file:///tmp/a%5Cb"),
+            Some(PathBuf::from("/tmp/a\\b"))
+        );
+        assert_eq!(
+            path_from_file_uri("file://localhost/tmp/a"),
+            Some(PathBuf::from("/tmp/a"))
+        );
+    }
+
+    #[test]
     fn uri_list_and_gnome_encode_round_trip() {
         let src = paths(&["/tmp/a b.txt", "/tmp/ünïcode.txt"]);
         let parsed = parse_clipboard_text(&encode_uri_list(&src)).unwrap();
@@ -1056,6 +1112,36 @@ mod tests {
         // Truncated / garbage never panics.
         assert!(decode_cf_hdrop(&[0; 4], ClipboardEffect::Copy).is_none());
         let _ = decode_cf_hdrop(&bytes[..25], ClipboardEffect::Copy);
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_wide_oversize_resync_keeps_following_paths() {
+        // An oversize wide entry is skipped and decoding resyncs at
+        // its NUL terminator. The resync must consume that
+        // terminator: leaving it for the outer loop makes it look
+        // like the double-NUL end of list (empty `cur`), silently
+        // dropping every valid path that follows.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // fWide
+        for _ in 0..=MAX_CLIPBOARD_PATH_LEN {
+            bytes.extend_from_slice(&(b'a' as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]); // oversize entry terminator
+        for path in ["C:\\after.txt", "D:\\also-after.txt"] {
+            for u in path.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes.extend_from_slice(&[0, 0]); // end of list
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(
+            parsed.paths,
+            paths(&["C:\\after.txt", "D:\\also-after.txt"])
+        );
     }
 
     #[test]

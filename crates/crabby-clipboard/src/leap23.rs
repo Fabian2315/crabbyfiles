@@ -1148,6 +1148,16 @@ struct K8sDocDraft {
     has_tls: bool,
     is_ingress: bool,
     saw_content: bool,
+    /// Pod-level `securityContext.runAsNonRoot`, which
+    /// containers inherit (proof19).
+    pod_run_as_non_root: Option<bool>,
+    containers_run_as_unset: usize,
+    containers_run_as_false: usize,
+    /// Non-placeholder literal under data/stringData,
+    /// recorded regardless of key order; the Secret
+    /// refusal is applied at document finish, once
+    /// `kind` is known.
+    has_literal_data: bool,
 }
 
 /// Parse one image reference into (basename, tag,
@@ -1205,6 +1215,9 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
     // literal `value:` can be checked against it.
     let mut env_name: Option<String> = None;
     let mut env_indent = 0usize;
+    // Literal env value seen before its `name:` key
+    // (YAML mapping order is arbitrary).
+    let mut env_pending_literal = false;
 
     // Finish the in-progress container, if any.
     macro_rules! finish_container {
@@ -1243,8 +1256,13 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
                 if draft.allow_escalation == Some(true) {
                     bump_finding(&mut findings, F::AllowPrivilegeEscalation);
                 }
-                if draft.run_as_non_root != Some(true) {
-                    bump_finding(&mut findings, F::RunAsNonRootUnset);
+                // Deferred to document finish: a pod-level
+                // securityContext may set this for every
+                // container, before or after the list.
+                match draft.run_as_non_root {
+                    Some(true) => {}
+                    Some(false) => doc.containers_run_as_false += 1,
+                    None => doc.containers_run_as_unset += 1,
                 }
                 if draft.pull_always {
                     bump_finding(&mut findings, F::ImagePullAlways);
@@ -1274,7 +1292,19 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
 
     macro_rules! finish_doc {
         () => {
+            if doc.kind.as_deref() == Some("Secret") && doc.has_literal_data {
+                return Err("Secret manifest with literal data is refused".into());
+            }
             finish_container!();
+            {
+                let mut missing = doc.containers_run_as_false;
+                if doc.pod_run_as_non_root != Some(true) {
+                    missing += doc.containers_run_as_unset;
+                }
+                for _ in 0..missing {
+                    bump_finding(&mut findings, F::RunAsNonRootUnset);
+                }
+            }
             if doc.saw_content {
                 if documents.len() >= MAX_K8S_DOCUMENTS {
                     truncated = true;
@@ -1347,6 +1377,7 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
             doc = K8sDocDraft::default();
             stack.clear();
             env_name = None;
+            env_pending_literal = false;
         };
     }
 
@@ -1425,6 +1456,7 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
         }
         if is_item && effective_indent <= env_indent {
             env_name = None;
+            env_pending_literal = false;
         }
 
         let in_container_list = matches!(
@@ -1452,8 +1484,11 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
         // Secret / ConfigMap data: values are never stored;
         // a Secret carrying literal data refuses the input.
         if matches!(parent, "data" | "stringData") && effective_indent > 0 {
-            if doc.kind.as_deref() == Some("Secret") && !is_placeholder_value(value) {
-                return Err("Secret manifest with literal data is refused".into());
+            if !is_placeholder_value(value) && !value.is_empty() {
+                doc.has_literal_data = true;
+                if doc.kind.as_deref() == Some("Secret") {
+                    return Err("Secret manifest with literal data is refused".into());
+                }
             }
             if secret_shaped_key(&key) && !is_placeholder_value(value) {
                 return Err("secret-shaped key with a literal value is refused".into());
@@ -1559,6 +1594,9 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
 
         // Env entries: name first, then value/valueFrom.
         if parent == "env" && key == "name" {
+            if env_pending_literal && secret_shaped_key(value) {
+                return Err("secret-shaped env var with a literal value is refused".into());
+            }
             env_name = Some(value.chars().take(80).collect());
             env_indent = effective_indent;
             if let Some(label) = structural_label(value, 80) {
@@ -1570,6 +1608,10 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
         }
         if parent == "env" && key == "value" {
             bump_finding(&mut findings, F::EnvLiteralValue);
+            if !is_placeholder_value(value) && !value.is_empty() {
+                env_pending_literal = true;
+                env_indent = effective_indent;
+            }
             if let Some(name) = env_name.as_deref() {
                 if secret_shaped_key(name) && !is_placeholder_value(value) {
                     return Err("secret-shaped env var with a literal value is refused".into());
@@ -1577,6 +1619,9 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
             }
         }
 
+        if key == "runAsNonRoot" && parent == "securityContext" && !in_container_list {
+            doc.pod_run_as_non_root = yaml_bool(value);
+        }
         if in_container_list {
             if let Some(draft) = container.as_mut() {
                 match key.as_str() {
@@ -2640,6 +2685,7 @@ struct NginxServerDraft {
     listen_ports: Vec<u16>,
     listen_tls: bool,
     default_server: bool,
+    default_ports: Vec<u16>,
     server_name_count: usize,
     wildcard_name: bool,
     location_count: usize,
@@ -2667,7 +2713,7 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
     let mut servers: Vec<NginxServer> = Vec::new();
     let mut upstreams: Vec<NginxUpstream> = Vec::new();
     let mut server_count = 0usize;
-    let mut default_servers = 0usize;
+    let mut default_by_port: HashMap<u16, usize> = HashMap::new();
     let mut server_identities: HashSet<u64> = HashSet::new();
     let mut http_has_certificate = false;
     let mut saw_security_header = false;
@@ -2766,8 +2812,8 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
                         if draft.listen_tls && !draft.has_certificate && !http_has_certificate {
                             bump_finding(&mut findings, F::TlsWithoutCertificate);
                         }
-                        if draft.default_server {
-                            default_servers += 1;
+                        for port in &draft.default_ports {
+                            *default_by_port.entry(*port).or_insert(0) += 1;
                         }
                         if draft.identity_hash != 0
                             && !server_identities.insert(draft.identity_hash)
@@ -2831,7 +2877,8 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
                             // colon (or the whole argument);
                             // the address is never stored.
                             let port_part = arg0.rsplit(':').next().unwrap_or(arg0);
-                            if let Ok(port) = port_part.parse::<u16>() {
+                            let port = port_part.parse::<u16>().ok();
+                            if let Some(port) = port {
                                 if draft.listen_ports.len() < 32 {
                                     draft.listen_ports.push(port);
                                 }
@@ -2841,6 +2888,13 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
                             }
                             if args.iter().any(|a| a == "default_server") {
                                 draft.default_server = true;
+                                // One default per listen
+                                // socket is legitimate; only
+                                // same-port defaults collide
+                                // (proof19).
+                                if draft.default_ports.len() < 32 {
+                                    draft.default_ports.push(port.unwrap_or(0));
+                                }
                             }
                             draft.identity_hash ^= fnv1a(arg0);
                         }
@@ -2973,8 +3027,8 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
     if server_count == 0 && directives.is_empty() {
         return Err("not an nginx configuration".into());
     }
-    if default_servers > 1 {
-        for _ in 1..default_servers {
+    for count in default_by_port.values() {
+        for _ in 1..*count {
             bump_finding(&mut findings, F::MultipleDefaultServer);
         }
     }
