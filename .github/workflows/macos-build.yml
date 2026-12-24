@@ -1,8 +1,10 @@
 # macOS unsigned beta builds. Manual dispatch ONLY (Roshan
 # 2026-12-24: build for Mac too, signing later). Does not run
 # on push/PR and does not re-enable any other workflow.
-# Builds suite + 19 standalone .app zips for arm64 (native)
-# and x86_64 (cross target on the arm64 runner), unsigned /
+# Builds suite + 19 standalone .app zips for arm64 (native,
+# macos-latest) and x86_64 (native Intel, macos-15-intel —
+# arm64 runner queue kept cancelling the cross job, 2026-12-24),
+# unsigned /
 # unnotarized, with Gatekeeper bypass notes in every zip
 # (packaging/macos/INSTALL-MACOS.md). Optionally attaches
 # zips + SHA256SUMS-macos.txt to an existing release tag.
@@ -19,7 +21,7 @@ permissions:
 jobs:
   build:
     name: Build macOS ${{ matrix.arch }}
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -27,8 +29,10 @@ jobs:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
+            runner: macos-latest
           - arch: x86_64
             target: x86_64-apple-darwin
+            runner: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -74,8 +78,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist && shasum -a 256 *.zip > "SHA256SUMS-macos-${{ matrix.arch }}.txt" && cat "SHA256SUMS-macos-${{ matrix.arch }}.txt"
-      - name: GUI smoke (arm64 native only, best-effort)
-        if: matrix.arch == 'arm64'
+      - name: GUI smoke (native runner, best-effort)
         continue-on-error: true
         run: bash .github/scripts/macos-smoke.sh "target/${{ matrix.target }}/release/crabbyfiles" smoke-out
       - uses: actions/upload-artifact@v4
