@@ -1323,8 +1323,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// other, SamplesPerPixel, and the BitsPerSample
 /// count when they state, and ColorMap three SHORT
 /// planes of 2^BitsPerSample entries when both state
-/// (every stated sample depth agreeing); ColorMap
-/// states a palette image, the YCbCr tags a YCbCr
+/// (every stated sample depth agreeing); WhitePoint
+/// lies inside (or on) the PrimaryChromaticities
+/// triangle when both state, ColorMap states a
+/// palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
 /// summing to exactly one), and ReferenceBlackWhite
 /// an RGB or YCbCr image, when
@@ -1431,6 +1433,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut min_values, mut max_values) = (None::<Vec<u16>>, None::<Vec<u16>>);
         let (mut smin_values, mut smax_values) = (None::<Vec<f64>>, None::<Vec<f64>>);
         let (mut ycbcr_tag, mut refbw_tag) = (false, false);
+        let (mut white_point, mut primaries) = (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
         for i in 0..count {
@@ -1834,6 +1837,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // they neither coincide nor lie on
                     // one line (nonzero signed area).
                     let r = rats(value);
+                    if ty == 5 && n == if tag == 0x013E { 2 } else { 6 } {
+                        if tag == 0x013E {
+                            white_point = Some(r.clone());
+                        } else {
+                            primaries = Some(r.clone());
+                        }
+                    }
                     ty == 5
                         && n == if tag == 0x013E { 2 } else { 6 }
                         && r.chunks_exact(2).all(|pair| {
@@ -2617,6 +2627,63 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 || (ycbcr_tag && photo != 6)
                 || (refbw_tag && !matches!(photo, 2 | 6))
             {
+                return false;
+            }
+        }
+        // WhitePoint is the chromaticity of the white
+        // the three primaries mix to: a non-negative
+        // mixture, so when both state, the white lies
+        // inside (or on) the PrimaryChromaticities
+        // triangle -- every edge cross product shares
+        // one sign (or is zero on an edge/vertex).
+        if let (Some(white), Some(primaries)) = (&white_point, &primaries) {
+            let point = |r: &[(u32, u32)], i: usize| (r[2 * i], r[2 * i + 1]);
+            let cross_sign = |a: ((u32, u32), (u32, u32)),
+                              b: ((u32, u32), (u32, u32)),
+                              w: ((u32, u32), (u32, u32))|
+             -> i32 {
+                // Difference of rationals, exact where
+                // i128 fits; past that the f64 cross
+                // decides, as in the triangle check.
+                let diff = |a: (u32, u32), b: (u32, u32)| {
+                    (
+                        i128::from(a.0) * i128::from(b.1) - i128::from(b.0) * i128::from(a.1),
+                        i128::from(a.1) * i128::from(b.1),
+                    )
+                };
+                let (dx1, dx1d) = diff(b.0, a.0);
+                let (dy1, dy1d) = diff(b.1, a.1);
+                let (dx2, dx2d) = diff(w.0, a.0);
+                let (dy2, dy2d) = diff(w.1, a.1);
+                let exact = dx1
+                    .checked_mul(dy2)
+                    .and_then(|lhs| lhs.checked_mul(dy1d).and_then(|lhs| lhs.checked_mul(dx2d)))
+                    .and_then(|lhs| {
+                        dy1.checked_mul(dx2)
+                            .and_then(|rhs| {
+                                rhs.checked_mul(dx1d).and_then(|rhs| rhs.checked_mul(dy2d))
+                            })
+                            .map(|rhs| lhs.cmp(&rhs))
+                    });
+                let ordering = exact.unwrap_or_else(|| {
+                    let f = |r: (u32, u32)| f64::from(r.0) / f64::from(r.1);
+                    let cross = (f(b.0) - f(a.0)) * (f(w.1) - f(a.1))
+                        - (f(b.1) - f(a.1)) * (f(w.0) - f(a.0));
+                    cross.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                match ordering {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }
+            };
+            let w = point(white, 0);
+            let signs = [
+                cross_sign(point(primaries, 0), point(primaries, 1), w),
+                cross_sign(point(primaries, 1), point(primaries, 2), w),
+                cross_sign(point(primaries, 2), point(primaries, 0), w),
+            ];
+            if !(signs.iter().all(|s| *s >= 0) || signs.iter().all(|s| *s <= 0)) {
                 return false;
             }
         }
@@ -5335,7 +5402,9 @@ fn icc_tag_element_exact(
 /// spaces a LUT; output profiles also carry `gamt`,
 /// the gamut and preview tags state an output
 /// profile only, `lumi` and `view` agree on the
-/// absolute illuminant Y when both are stated, and
+/// absolute illuminant Y when both are stated, the
+/// `bkpt` Y lies below the `wtpt` Y when both
+/// state, and
 /// only input profiles may omit
 /// the B2A direction. A partial matrix, matrix tags in a
 /// non-RGB space, or a `kTRC` in a non-gray space is
@@ -5575,6 +5644,20 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         tags.iter().find(|(s, ..)| s == b"view"),
     ) {
         if profile[lumi_at + 12..lumi_at + 16] != profile[view_at + 12..view_at + 16] {
+            return None;
+        }
+    }
+    // The media black point is the darkest colour
+    // the medium states and the media white point
+    // the lightest, so the black point's Y lies
+    // below the white point's Y when both state
+    // (only Y is ordered; the black chromaticity
+    // is not pinned against the white's).
+    if let (Some((_, bkpt_at, _)), Some((_, wtpt_at, _))) = (
+        tags.iter().find(|(s, ..)| s == b"bkpt"),
+        tags.iter().find(|(s, ..)| s == b"wtpt"),
+    ) {
+        if u32_at(bkpt_at + 12) >= u32_at(wtpt_at + 12) {
             return None;
         }
     }
@@ -31446,6 +31529,197 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf PrimaryChromaticities nondegenerate cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof266_heif_icc_bkpt_below_wtpt() {
+        // The media black point is the darkest colour
+        // the medium states and the media white point
+        // the lightest, so when both are stated the
+        // black point's Y (luminance) lies below the
+        // white point's Y; a black at or past the
+        // white luminance states no contrast range.
+        // Only Y is ordered: the black chromaticity
+        // (X/Z) is not pinned against the white's.
+        // The meas/view illuminant enum against its
+        // XYZ stays unpinned: proof243 pins view
+        // stating D65/F8 over D50 XYZ, so pinning the
+        // chromaticity would revise that pin, and no
+        // in-repo layout states which XYZ the meas
+        // illuminant names.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        // Base wtpt is D50, Y 0x1_0000.
+        let extra = |bkpt: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"bkpt", bkpt));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        for (bkpt, label) in [
+            (p234_xyz(0, 0, 0), "pin: bkpt zero below wtpt"),
+            (
+                p234_xyz(0x0100, 0x0100, 0x0100),
+                "pin: bkpt faint below wtpt",
+            ),
+            (
+                p234_xyz(0xF6D6, 0xFFFF, 0xD32D),
+                "pin: bkpt Y one unit below wtpt",
+            ),
+            (
+                p234_xyz(0x2_0000, 0x8000, 0x2_0000),
+                "pin: bkpt X/Z past wtpt, Y below",
+            ),
+        ] {
+            add(&extra(bkpt), true, label);
+        }
+        for (bkpt, label) in [
+            (p234_xyz(0, 0x1_0000, 0), "bkpt Y equals wtpt Y"),
+            (p234_d50(), "bkpt states the white point"),
+            (
+                p234_xyz(0xF6D6, 0x1_0001, 0xD32D),
+                "bkpt Y one unit past wtpt",
+            ),
+            (p234_xyz(0, 0x2_0000, 0), "bkpt Y twice wtpt"),
+            (p234_xyz(0, i32::MAX, 0), "bkpt Y maximal"),
+        ] {
+            add(&extra(bkpt), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC bkpt/wtpt ordering cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof266_png_exif_white_point_inside_primaries() {
+        // WhitePoint is the chromaticity of the white
+        // the three primaries mix to: a non-negative
+        // mixture of the primaries, so when both tags
+        // state, the white point lies inside (or on)
+        // the PrimaryChromaticities gamut triangle
+        // (proof265). A white outside the triangle
+        // states a colour no mixture of the stated
+        // primaries reaches.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        // Coordinates in thousandths. Entries are
+        // tag-sorted (WhitePoint before
+        // PrimaryChromaticities); external values sit
+        // past the IFD.
+        let case = |white: Option<(u32, u32)>, primaries: Option<[(u32, u32); 3]>| {
+            let count = u16::from(white.is_some()) + u16::from(primaries.is_some());
+            let values_at = 8 + 2 + 12 * u32::from(count) + 4;
+            let mut exif = b"II*\0".to_vec();
+            exif.extend_from_slice(&8u32.to_le_bytes());
+            exif.extend_from_slice(&count.to_le_bytes());
+            let mut at = values_at;
+            if white.is_some() {
+                exif.extend_from_slice(&0x013Eu16.to_le_bytes());
+                exif.extend_from_slice(&5u16.to_le_bytes());
+                exif.extend_from_slice(&2u32.to_le_bytes());
+                exif.extend_from_slice(&at.to_le_bytes());
+                at += 16;
+            }
+            if primaries.is_some() {
+                exif.extend_from_slice(&0x013Fu16.to_le_bytes());
+                exif.extend_from_slice(&5u16.to_le_bytes());
+                exif.extend_from_slice(&6u32.to_le_bytes());
+                exif.extend_from_slice(&at.to_le_bytes());
+            }
+            exif.extend_from_slice(&0u32.to_le_bytes());
+            let rat = |exif: &mut Vec<u8>, v: u32| {
+                exif.extend_from_slice(&v.to_le_bytes());
+                exif.extend_from_slice(&1000u32.to_le_bytes());
+            };
+            if let Some((x, y)) = white {
+                rat(&mut exif, x);
+                rat(&mut exif, y);
+            }
+            if let Some(pairs) = primaries {
+                for (x, y) in pairs {
+                    rat(&mut exif, x);
+                    rat(&mut exif, y);
+                }
+            }
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let srgb = [(640, 330), (300, 600), (150, 60)];
+        for (white, primaries, label) in [
+            (
+                Some((313, 329)),
+                Some(srgb),
+                "pin: D65 white inside sRGB primaries",
+            ),
+            (
+                Some((363, 330)),
+                Some(srgb),
+                "pin: white at primaries centroid",
+            ),
+            (Some((470, 465)), Some(srgb), "pin: white on red-green edge"),
+            (Some((640, 330)), Some(srgb), "pin: white at red primary"),
+            (Some((100, 100)), None, "pin: WhitePoint alone"),
+            (None, Some(srgb), "pin: PrimaryChromaticities alone"),
+        ] {
+            add(&case(white, primaries), true, label);
+        }
+        for (white, label) in [
+            ((700, 200), "white past red primary"),
+            ((500, 100), "white below blue-red edge"),
+            ((300, 650), "white past green primary"),
+            ((200, 500), "white past green-blue edge"),
+            ((100, 100), "white below blue primary"),
+            ((100, 400), "white left of green-blue edge"),
+        ] {
+            add(&case(Some(white), Some(srgb)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf WhitePoint-in-primaries cases wrong: {bad:?}"
         );
     }
 }
