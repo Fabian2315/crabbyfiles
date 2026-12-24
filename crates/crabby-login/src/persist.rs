@@ -276,9 +276,7 @@ fn clean_value(raw: &str) -> Option<String> {
     // Proof20 gap: musical format controls U+1D17B..=U+1D182
     // are not yet in the shared set.
     let hostile = |c: char| {
-        c.is_control()
-            || crabby_auth::is_format_spoof(c)
-            || matches!(c, '\u{1d17b}'..='\u{1d182}')
+        c.is_control() || crabby_auth::is_format_spoof(c) || matches!(c, '\u{1d17b}'..='\u{1d182}')
     };
     // Identifiers are exact: padded or path-shaped values
     // are not remembered choices the writer emits (proof19).

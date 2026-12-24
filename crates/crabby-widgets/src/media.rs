@@ -2812,7 +2812,10 @@ mod proof20_tests {
                 Value::String("Real Artist".into()),
             ],
         );
-        assert_eq!(metadata_artist(&[("xesam:artist", Some(&artist))]), "Real Artist");
+        assert_eq!(
+            metadata_artist(&[("xesam:artist", Some(&artist))]),
+            "Real Artist"
+        );
         assert_eq!(
             sanitize_media_text(&format!("{}Song", " ".repeat(1000)), 200),
             "Song"

@@ -392,12 +392,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 if f[1] != "-" {
                     match canon_u64(f[1]).filter(|v| *v != 0) {
                         Some(nb) => note_notebooks.push(nb),
-                        None => {
-                            return Err(format!(
-                                "notes store line {}: bad notebook",
-                                n + 2
-                            ))
-                        }
+                        None => return Err(format!("notes store line {}: bad notebook", n + 2)),
                     }
                 }
                 let pinned = flag(f[2])?;
