@@ -433,6 +433,7 @@ fn shape_paint(attrs: &[(String, String)]) -> Option<(Option<u32>, Option<u32>, 
     let mut stroke_opacity = num_attr(attrs, "stroke-opacity", parse_opacity)?.unwrap_or(1.0);
     let mut stroke_width = num_attr(attrs, "stroke-width", parse_length)?.unwrap_or(1.0);
     if let Some(style) = attr(attrs, "style") {
+        let style = css_strip_comments(&css_unescape(style));
         let decls: Vec<&str> = style.split(';').collect();
         if decls.len() > 32 {
             // Truncating the declaration list could drop a
@@ -441,7 +442,8 @@ fn shape_paint(attrs: &[(String, String)]) -> Option<(Option<u32>, Option<u32>, 
         }
         for decl in decls {
             if let Some((k, v)) = decl.split_once(':') {
-                let v = v.trim();
+                let v = css_decl_value(v);
+                let v = v.as_str();
                 match k.trim().to_ascii_lowercase().as_str() {
                     "fill" => fill_s = Some(v.to_string()),
                     "stroke" => stroke_s = Some(v.to_string()),

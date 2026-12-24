@@ -434,7 +434,11 @@ pub fn hsl_to_argb(hue: f32, sat: f32, lightness: f32) -> u32 {
 /// channel order, and oversized canvases are stride-sampled.
 /// A canvas with no such pixels yields an empty palette.
 pub fn extract_palette(canvas: &Canvas, max_colors: usize) -> Palette {
-    let max_colors = max_colors.clamp(1, 256);
+    // Out-of-range counts yield an empty palette, never a
+    // clamped extraction (proof20).
+    if !(1..=256).contains(&max_colors) {
+        return Palette::new("Extracted", Vec::new());
+    }
     if !canvas.is_consistent() {
         // Declared geometry disagrees with the buffer (or a
         // side is past the canvas cap): sampling the orphan

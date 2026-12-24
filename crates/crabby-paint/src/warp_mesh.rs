@@ -241,7 +241,8 @@ impl MeshWarp {
     /// measure for UI/history labels.
     pub fn energy(&self) -> f32 {
         if !self.valid() {
-            return 0.0;
+            // NaN, not 0: a forged mesh is not identity.
+            return f32::NAN;
         }
         let sum: f32 = self
             .displacements
@@ -254,7 +255,7 @@ impl MeshWarp {
     /// Largest single displacement magnitude, pixels.
     pub fn max_displacement(&self) -> f32 {
         if !self.valid() {
-            return 0.0;
+            return f32::NAN;
         }
         self.displacements
             .iter()
@@ -305,7 +306,7 @@ impl MeshWarp {
     /// return `(NaN, NaN)`.
     pub fn displacement_at(&self, u: f32, v: f32) -> (f32, f32) {
         if !self.valid() {
-            return (0.0, 0.0);
+            return (f32::NAN, f32::NAN);
         }
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             // Outside the normalised canvas there is no
@@ -352,7 +353,12 @@ impl MeshWarp {
     /// `width`/`height` are the canvas size the mesh spans.
     pub fn folded_cells(&self, width: u32, height: u32) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        if !self.valid() || width < 2 || height < 2 {
+        if !self.valid()
+            || width < 2
+            || height < 2
+            || width > crate::canvas::MAX_CANVAS_DIM
+            || height > crate::canvas::MAX_CANVAS_DIM
+        {
             return out;
         }
         let cell_w = (width - 1) as f32 / (self.cols - 1) as f32;

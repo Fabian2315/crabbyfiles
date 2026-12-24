@@ -375,8 +375,8 @@ mod tests {
         };
         assert_eq!(forged.point(0, 0), (0.0, 0.0));
         assert!(!forged.is_identity());
-        assert_eq!(forged.energy(), 0.0);
-        assert_eq!(forged.max_displacement(), 0.0);
+        assert!(forged.energy().is_nan());
+        assert!(forged.max_displacement().is_nan());
         let c = flat(4, 4, 0xff80_8080);
         assert!(forged.render(&c).is_none());
         let mut mesh = forged.clone();

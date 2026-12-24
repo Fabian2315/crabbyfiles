@@ -186,7 +186,14 @@ fn argb(alpha: u32, r: f32, g: f32, b: f32) -> u32 {
 }
 
 fn field_canvas(width: usize, height: usize, field: &[f32]) -> Option<Canvas> {
-    if width == 0 || height == 0 || field.len() != width.checked_mul(height)? {
+    // Refuse past-canvas dims before allocating the pixel
+    // buffer or casting usize dims to u32 (proof20).
+    if width == 0
+        || height == 0
+        || width > crate::canvas::MAX_CANVAS_DIM as usize
+        || height > crate::canvas::MAX_CANVAS_DIM as usize
+        || field.len() != width.checked_mul(height)?
+    {
         return None;
     }
     let pixels: Vec<u32> = field
@@ -817,10 +824,19 @@ impl DistanceField {
     /// (signed fields may be negative, empty-target fields
     /// may be +inf; NaN is never produced).
     fn honest(&self) -> bool {
+        // Producer distances are bounded by the grid
+        // diagonal (signed fields included) and only
+        // `+inf` marks an empty target set; a forged
+        // 1e30 / -inf entry is not a distance field
+        // (proof20).
+        let diagonal = ((self.width as f64).powi(2) + (self.height as f64).powi(2)).sqrt() as f32;
         self.width > 0
             && self.height > 0
             && self.width.checked_mul(self.height) == Some(self.distances.len())
-            && self.distances.iter().all(|d| !d.is_nan())
+            && self.distances.iter().all(|d| {
+                !d.is_nan() && *d != f32::NEG_INFINITY && d.abs() <= diagonal.max(1.0)
+                    || *d == f32::INFINITY
+            })
     }
     pub fn at(&self, x: usize, y: usize) -> f32 {
         if x >= self.width || y >= self.height {
@@ -3116,8 +3132,28 @@ pub struct BezierFit {
 }
 
 impl BezierFit {
+    /// Producer invariants: control points finite and
+    /// within the curve coordinate cap, errors finite and
+    /// non-negative.
+    fn honest(&self) -> bool {
+        [self.p0, self.p1, self.p2, self.p3].iter().all(|p| {
+            p.0.is_finite()
+                && p.1.is_finite()
+                && p.0.abs() <= MAX_CURVE_COORD
+                && p.1.abs() <= MAX_CURVE_COORD
+        }) && self.max_error.is_finite()
+            && self.max_error >= 0.0
+            && self.rms_error.is_finite()
+            && self.rms_error >= 0.0
+    }
+    /// Point at `t` in `0..=1`; out-of-range `t` or a
+    /// forged fit reads `(NaN, NaN)`, never a clamped
+    /// endpoint (proof20).
     pub fn point_at(&self, t: f32) -> (f32, f32) {
-        let t = sane(t, 0.0, 1.0, 0.0) as f64;
+        if !self.honest() || !(0.0..=1.0).contains(&t) {
+            return (f32::NAN, f32::NAN);
+        }
+        let t = t as f64;
         let u = 1.0 - t;
         let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
         (
@@ -3131,9 +3167,14 @@ impl BezierFit {
                 + b3 * self.p3.1 as f64) as f32,
         )
     }
-    /// Sample `count` points along the curve (endpoints included).
+    /// Sample `count` points along the curve (endpoints
+    /// included). Counts outside `2..=MAX_POLYLINE_POINTS`
+    /// or a forged fit yield an empty refusal, never a
+    /// clamped count (proof20).
     pub fn sample(&self, count: usize) -> Vec<(f32, f32)> {
-        let count = count.clamp(2, MAX_POLYLINE_POINTS);
+        if !self.honest() || !(2..=MAX_POLYLINE_POINTS).contains(&count) {
+            return Vec::new();
+        }
         (0..count)
             .map(|i| self.point_at(i as f32 / (count - 1) as f32))
             .collect()
