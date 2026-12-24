@@ -568,6 +568,11 @@ pub fn battery_minutes(
             _ => return None,
         };
         let mins = (remaining as i128 * 60) / rate as i128;
+        // Sub-minute estimate from a nonzero charge is noise,
+        // not "0 minutes left" (proof18).
+        if mins == 0 && remaining > 0 {
+            return None;
+        }
         // Range-check in i128: casting first could wrap a huge
         // counter/estimate into a plausible-looking small
         // minute count.
@@ -611,8 +616,11 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             format!("{} unavailable: no battery reported", root.display()),
         );
     };
+    // Filter-after-cap crowd-out (proof18): scan a large
+    // bounded prefix so junk/peripheral entries cannot hide
+    // the real battery; evaluation below filters by type.
     let mut dirs: Vec<PathBuf> = entries
-        .take(1024)
+        .take(65_536)
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
     dirs.sort();
@@ -904,7 +912,10 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
     }
     let mut out: Vec<(String, f64)> = Vec::new();
     let mut conflicted: Vec<String> = Vec::new();
-    for line in content.lines().take(4096) {
+    // Junk lines must not crowd out the real iface row
+    // (proof18): scan a large bounded prefix, keep only
+    // valid rows.
+    for line in content.lines().take(65_536) {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
@@ -929,7 +940,9 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
             continue;
         }
         if let Some(link) = dotted(fields[1], false) {
-            if (0.0..=1000.0).contains(&link) {
+            // Link quality is 0..=70 or a percent; >100 is
+            // incoherent, not full signal (proof18).
+            if (0.0..=100.0).contains(&link) {
                 match out.iter().find(|(n, _)| n == iface) {
                     // Conflicting duplicate rows drop the iface:
                     // the first row must not spoof full signal.
@@ -950,7 +963,7 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
 
 /// Link quality (usually 0..=70, sometimes a percentage) to bars.
 pub fn signal_bars(link: f64) -> u8 {
-    if !link.is_finite() || link <= 0.0 {
+    if !link.is_finite() || link <= 0.0 || link > 100.0 {
         return 0;
     }
     let frac = if link > 70.0 {
@@ -1062,7 +1075,10 @@ pub fn read_network() -> (NetworkStatus, String) {
         read_bounded(Path::new("/proc/net/wireless"), MAX_SMALL_FILE_BYTES).unwrap_or_default();
     let mut operstates = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-        for entry in entries.take(128).filter_map(|e| e.ok()) {
+        // >128 interfaces is realistic (containers/veth);
+        // the default-route iface must not be crowded out
+        // into a false Offline (proof18).
+        for entry in entries.take(65_536).filter_map(|e| e.ok()) {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !is_valid_iface(&name) {
                 continue;
@@ -1702,20 +1718,36 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
             DBUS_TIMEOUT,
         )
         .map_err(|e| clean_error(&e))?;
+    // Filter/dedupe over the whole (already received) name
+    // list before capping: unique :1.NNN names must not
+    // crowd out the real player (proof18).
     let mut players: Vec<String> = Vec::new();
     if let Some(Value::Array { items, .. }) = names.first() {
-        for item in items.iter().take(512) {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for item in items {
             if let Value::String(name) = item {
-                if valid_mpris_bus_name(name) && !players.contains(name) {
+                if valid_mpris_bus_name(name) && seen.insert(name.as_str()) {
                     players.push(name.clone());
                 }
             }
         }
     }
     players.sort();
-    players.truncate(16);
+    players.truncate(64);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut best: Option<MprisPlayer> = None;
     for name in players {
+        // Overall budget: hanging fake players must not
+        // freeze the lock UI for 16 sequential timeouts.
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        if best
+            .as_ref()
+            .is_some_and(|b| b.session.state == PlaybackState::Playing)
+        {
+            break;
+        }
         let props = conn.call_timeout(
             Some(&name),
             "/org/mpris/MediaPlayer2",
@@ -3839,5 +3871,68 @@ mod proof16b_tests {
             m.artist, "Real Artist",
             "junk artists crowded out the real one"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_wireless_junk_lines_do_not_crowd_out_real_iface() {
+        let mut text = String::new();
+        for i in 0..5000 {
+            text.push_str(&format!("junk{i} not-a-reading\n"));
+        }
+        text.push_str("wl0: 0000 49. -60. -256 0 0 0 0 0 0\n");
+        let rows = parse_wireless(&text);
+        assert!(rows.iter().any(|(n, _)| n == "wl0"), "{rows:?}");
+    }
+
+    #[test]
+    fn proof18_battery_junk_entries_do_not_crowd_out_real_battery() {
+        let root = std::env::temp_dir().join(format!("crabby-lock-proof18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Real battery first: readdir order must not be what
+        // saves it from the junk entries created after it.
+        let bat = root.join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+        std::fs::write(bat.join("capacity"), "5\n").unwrap();
+        std::fs::write(bat.join("present"), "1\n").unwrap();
+        for i in 0..3000 {
+            let dir = root.join(format!("AC{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), "Mains\n").unwrap();
+        }
+        let (status, _label) = read_battery_from(&root);
+        assert_eq!(status.percent, Some(5), "real battery crowded out");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof18_battery_minutes_zero_is_unknown_not_imminent() {
+        // A nonzero charge draining to a sub-minute estimate
+        // is noise, not "0 minutes left".
+        assert_eq!(
+            battery_minutes(
+                BatteryState::Discharging,
+                Some(1),
+                Some(1_000_000),
+                Some(1_000_000),
+                None,
+                None,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn proof18_wireless_link_over_100_is_not_full_signal() {
+        assert_eq!(signal_bars(1000.0), 0);
+        let rows = parse_wireless("wl0: 0000 1000. -60. -256 0 0 0 0 0 0\n");
+        assert!(rows.is_empty(), "{rows:?}");
     }
 }

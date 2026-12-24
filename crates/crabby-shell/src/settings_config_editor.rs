@@ -202,8 +202,10 @@ impl ConfigTree {
     pub fn seed(&mut self, path: &str, value: ConfigValue) {
         // Seeding is for system-owned subtrees, not for
         // shadowing the wrapper's own key (same collision
-        // `set` refuses).
-        if valid_path(path) && path != RESERVED_WRAPPER_KEY {
+        // `set` refuses). Unexportable values refuse too
+        // (proof18): stored-then-dropped on export was a
+        // silent vanish.
+        if valid_path(path) && path != RESERVED_WRAPPER_KEY && validate_value(&value).is_ok() {
             if let Some(slot) = self.entries.iter_mut().find(|(p, _)| p == path) {
                 slot.1 = value;
             } else if self.entries.len() < MAX_KEYS {
@@ -296,6 +298,12 @@ impl ConfigTree {
                 first
                     && valid_path(p)
                     && p.as_str() != RESERVED_WRAPPER_KEY
+                    // Seeded protected values are re-seeded
+                    // by the backend each load, never
+                    // persisted (proof18): exporting them
+                    // made our own file count as corrupt on
+                    // import and could leak system values.
+                    && !is_protected(p)
                     && validate_value(v).is_ok()
             })
             .take(MAX_KEYS)
@@ -626,5 +634,34 @@ mod proof17_tests {
         .unwrap();
         assert!(!s.show_protected, "duplicate wrapper line last-won");
         assert!(skipped >= 1, "duplicate wrapper not counted: {skipped}");
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_seeded_protected_value_round_trips_clean() {
+        let mut settings = ConfigEditorSettings::default();
+        settings
+            .tree
+            .seed("system.version", ConfigValue::Str("0.2.0".into()));
+        let text = settings.to_text();
+        let (back, skipped) = ConfigEditorSettings::from_text_counted(&text).unwrap();
+        assert_eq!(skipped, 0, "own export counted corrupt: {text}");
+        // Seeded protected values are not persisted; the
+        // backend re-seeds them each load.
+        assert_eq!(back.tree.get("system.version"), None);
+        assert!(!text.contains("system.version"), "{text}");
+    }
+
+    #[test]
+    fn proof18_seed_refuses_unexportable_value() {
+        let mut tree = ConfigTree::default();
+        tree.seed("ui.label", ConfigValue::Str("a\nb".into()));
+        assert_eq!(tree.get("ui.label"), None, "control-char seed stored");
+        tree.seed("ui.big", ConfigValue::Str("x".repeat(100_000)));
+        assert_eq!(tree.get("ui.big"), None, "overlong seed stored");
     }
 }

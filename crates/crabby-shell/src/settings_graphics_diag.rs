@@ -578,7 +578,7 @@ impl GraphicsDiagReport {
                 let value = value.trim();
                 let value = if value == "Not reported" { "" } else { value };
                 // Singleton field gate: open block + first use.
-                let mut field = |open: bool, name: &'static str, seen: &mut Vec<&'static str>| {
+                let field = |open: bool, name: &'static str, seen: &mut Vec<&'static str>| {
                     if !open || seen.contains(&name) {
                         return None;
                     }

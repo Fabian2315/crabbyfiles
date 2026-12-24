@@ -266,12 +266,11 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     // evidence (proof16): refuse the whole sync rather
     // than letting the last copy win and take focus.
     {
-        let mut ids: Vec<u64> = Vec::new();
+        let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for w in &snap.windows {
-            if w.id == 0 || ids.contains(&w.id) {
+            if w.id == 0 || !ids.insert(w.id) {
                 return;
             }
-            ids.push(w.id);
         }
     }
     let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
@@ -306,17 +305,23 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     let _ = wm.switch_workspace(monitor, current_id);
 
     let live: Vec<u64> = snap.windows.iter().map(|w| w.id).collect();
+    let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     let stale: Vec<u64> = wm
         .windows
         .iter()
         .map(|w| w.id)
-        .filter(|id| !live.contains(id))
+        .filter(|id| !live_set.contains(id))
         .collect();
     for id in stale {
         let _ = wm.close_window(id);
     }
     for win in &snap.windows {
-        let ws_index = win.desktop.unwrap_or(current).min(want - 1);
+        // Out-of-range desktop is corrupt: land on current,
+        // never clamp to the last workspace (proof18).
+        let ws_index = match win.desktop {
+            Some(d) if d < want => d,
+            _ => current,
+        };
         let ws_id = wm.workspaces[ws_index].id;
         wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
@@ -337,8 +342,17 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             always_on_top: win.always_on_top,
         });
     }
+    // Windows refused by upsert (contradictory flags, id
+    // collisions) must leave no dangling z/mru/focus
+    // entries (proof18): stacking/focus use only windows
+    // that actually landed in the model.
+    let live: Vec<u64> = live
+        .into_iter()
+        .filter(|id| wm.window(*id).is_some())
+        .collect();
+    let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
     // Stacking: snapshot order is bottom-to-top.
-    wm.z_order.retain(|id| live.contains(id));
+    wm.z_order.retain(|id| live_set.contains(id));
     for id in &live {
         if !wm.z_order.contains(id) {
             wm.z_order.push(*id);
@@ -348,16 +362,19 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
         .sort_by_key(|id| live.iter().position(|l| l == id).unwrap_or(usize::MAX));
     // MRU: active first, then reverse stacking.
     let mut mru: Vec<u64> = Vec::new();
-    if let Some(active) = snap.active_window.filter(|a| live.contains(a)) {
+    let mut mru_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    if let Some(active) = snap.active_window.filter(|a| live_set.contains(a)) {
+        mru_set.insert(active);
         mru.push(active);
     }
     for id in live.iter().rev() {
-        if !mru.contains(id) {
+        if !mru_set.contains(id) {
+            mru_set.insert(*id);
             mru.push(*id);
         }
     }
     wm.mru = mru;
-    match snap.active_window.filter(|a| live.contains(a)) {
+    match snap.active_window.filter(|a| live_set.contains(a)) {
         Some(active) => {
             // Focus without un-minimizing a window the WM says
             // is minimized: set the fields directly.
@@ -370,7 +387,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             // No active window published: keep a live focus
             // if we have one, else fall back to the most
             // recent non-minimized window (never dangling).
-            if wm.focused.is_none_or(|f| !live.contains(&f)) {
+            if wm.focused.is_none_or(|f| !live_set.contains(&f)) {
                 wm.focused = wm
                     .mru
                     .iter()
@@ -1141,6 +1158,76 @@ mod proof16_tests {
             before_workspaces,
             "duplicate-id sync grew workspaces"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    fn win(id: u64, desktop: Option<usize>) -> EwmhWindow {
+        EwmhWindow {
+            id,
+            title: format!("w{id}"),
+            app: "app".into(),
+            desktop,
+            pid: None,
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: Vec::new(),
+        }
+    }
+
+    fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(0),
+            desktop_count: 2,
+            desktop_names: vec!["one".into(), "two".into()],
+            workareas: Vec::new(),
+            windows,
+        }
+    }
+
+    #[test]
+    fn proof18_sync_refused_window_leaves_no_dangling_focus_mru_z() {
+        let mut bad = win(101, Some(0));
+        bad.minimized = true;
+        bad.maximized = true;
+        bad.fullscreen = true;
+        let mut s = snap(vec![bad, win(102, Some(0))]);
+        s.active_window = Some(101);
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        assert!(wm.window(101).is_none(), "contradictory window imported");
+        assert_ne!(wm.focused, Some(101), "dangling focus on refused window");
+        assert!(!wm.mru.contains(&101), "dangling mru: {:?}", wm.mru);
+        assert!(!wm.z_order.contains(&101), "dangling z: {:?}", wm.z_order);
+    }
+
+    #[test]
+    fn proof18_sync_out_of_range_desktop_lands_on_current_not_last() {
+        let s = snap(vec![win(101, Some(99))]);
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &s);
+        let w = wm.window(101).expect("window imported");
+        assert_eq!(
+            w.workspace, wm.workspaces[0].id,
+            "out-of-range desktop clamped to last workspace"
+        );
+    }
+
+    #[test]
+    fn proof18_desktop_names_control_only_name_does_not_shift() {
+        let names = parse_desktop_names(b"one\0\x01\x02\0three\0");
+        assert_eq!(names, vec!["one".to_string()], "{names:?}");
     }
 }
 

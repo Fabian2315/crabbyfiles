@@ -101,7 +101,7 @@ fn list(dir: &Path) -> Vec<String> {
     };
     let mut out: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
-            rd.take(512)
+            rd.take(65_536)
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .filter(|n| plain(n) && clean_name(n) == *n)
@@ -110,6 +110,7 @@ fn list(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     out.sort();
     out.dedup();
+    out.truncate(4096);
     out
 }
 
@@ -200,9 +201,13 @@ pub fn estimate_minutes(remaining: f64, rate: f64) -> Option<u32> {
     if !minutes.is_finite() || minutes < 1.0 {
         return None;
     }
-    // Cap at a week: beyond that the estimate is noise from a
-    // near-zero rate, not a runtime anyone should display.
-    Some(minutes.min(7.0 * 24.0 * 60.0) as u32)
+    // Beyond a week the estimate is noise from a near-zero
+    // rate: refuse, never clamp into a plausible runtime
+    // (proof18).
+    if minutes > 7.0 * 24.0 * 60.0 {
+        return None;
+    }
+    Some(minutes as u32)
 }
 
 /// /sys/class/backlight/*/actual_brightness over max_brightness.
@@ -615,7 +620,7 @@ mod tests {
         assert!(parse_battery("NaN", "Charging", "BAT0").is_none());
         assert_eq!(estimate_minutes(f64::NAN, 10.0), None);
         assert_eq!(estimate_minutes(10.0, f64::INFINITY), None);
-        assert_eq!(estimate_minutes(1e18, 1.0), Some(7 * 24 * 60));
+        assert_eq!(estimate_minutes(1e18, 1.0), None);
         assert_eq!(parse_brightness("-1", "100"), None);
         assert_eq!(parse_brightness("nan", "100"), None);
         assert_eq!(parse_brightness("50", "inf"), None);
@@ -929,5 +934,16 @@ mod proof13_tests {
             None,
             "pid above u32 accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_estimate_minutes_refuses_implausible_not_clamps() {
+        assert_eq!(estimate_minutes(1.0e12, 1.0), None);
+        assert_eq!(estimate_minutes(60.0, 1.0), Some(3600));
     }
 }

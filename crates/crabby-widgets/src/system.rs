@@ -257,7 +257,9 @@ pub fn parse_meminfo(text: &str) -> Option<MemoryInfo> {
 
     let mut total: Option<u64> = None;
     let mut available: Option<u64> = None;
-    for line in text.lines().take(512) {
+    // Junk lines must not crowd out the real fields
+    // (proof18): scan a large bounded prefix.
+    for line in text.lines().take(65_536) {
         // A MemTotal/MemAvailable line in a non-kernel spelling
         // poisons the readout; other lines are not ours to judge.
         let Some(parts) = proc_fields(line) else {
@@ -1241,5 +1243,22 @@ mod proof17_tests {
             parse_battery("BAT0", "Battery", "101", "Discharging").is_none(),
             "101% capacity accepted as a real battery"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_meminfo_junk_lines_do_not_crowd_out_real_fields() {
+        let mut text = String::new();
+        for i in 0..2000 {
+            text.push_str(&format!("Junk{i}: 1 kB\n"));
+        }
+        text.push_str("MemTotal: 1000 kB\nMemAvailable: 250 kB\n");
+        let info = parse_meminfo(&text).expect("real fields crowded out");
+        assert_eq!(info.total_kb, 1000);
+        assert_eq!(info.available_kb, 250);
     }
 }

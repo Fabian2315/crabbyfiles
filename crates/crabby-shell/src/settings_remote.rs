@@ -182,6 +182,15 @@ impl RemoteDesktopSettings {
     }
 
     pub fn remove_allowed_user(&mut self, user: &str) -> Result<(), RemoteError> {
+        // Removing the last user while enabled would break
+        // validate()'s invariant and leave a false-ready
+        // exposure (proof18): refuse, state unchanged.
+        if self.enabled
+            && self.allowed_users.len() == 1
+            && self.allowed_users.iter().any(|u| u == user)
+        {
+            return Err(RemoteError::DesktopWithoutUsers);
+        }
         let before = self.allowed_users.len();
         self.allowed_users.retain(|u| u != user);
         if self.allowed_users.len() == before {
@@ -668,5 +677,23 @@ mod proof11_tests {
         // Repeatable allowed_user still works.
         let ok = "remote.desktop.allowed_user=alice\nremote.desktop.allowed_user=bob\n";
         assert!(RemoteSettings::from_text(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_remove_last_user_while_enabled_refused() {
+        let mut s = RemoteDesktopSettings::default();
+        s.add_allowed_user("alice").unwrap();
+        s.enabled = true;
+        assert!(s.remove_allowed_user("alice").is_err());
+        assert_eq!(s.allowed_users, vec!["alice".to_string()]);
+        assert!(s.validate().is_ok());
+        // Disabled: removal is fine.
+        s.enabled = false;
+        assert!(s.remove_allowed_user("alice").is_ok());
     }
 }

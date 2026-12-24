@@ -365,7 +365,11 @@ pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
     // generation and scoring both use this bounded set, so
     // hostile rects (right() == i32::MAX) cannot overflow
     // candidate arithmetic and scoring stays bounded.
-    let existing: Vec<Geo> = existing.iter().take(64).map(|e| e.sanitized()).collect();
+    // Score against every existing window (bounded scan):
+    // capping at 64 let the 65th occupant be overlapped
+    // as if absent (proof18). Candidate generation below
+    // stays capped.
+    let existing: Vec<Geo> = existing.iter().take(4096).map(|e| e.sanitized()).collect();
     let existing = &existing[..];
     let w = w.clamp(1, area.w.max(1));
     let h = h.clamp(1, area.h.max(1));
@@ -1032,6 +1036,22 @@ mod proof9_tests {
         let w = wm.windows[0].clone();
         let order = restack(&[w.clone(), w.clone()], &[w.id, w.id], &[]);
         assert_eq!(order, vec![w.id]);
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_smart_place_65th_existing_window_not_ignored() {
+        let area = Geo::new(0, 0, 400, 400);
+        let mut existing: Vec<Geo> = (0..64).map(|_| Geo::new(390, 390, 10, 10)).collect();
+        // The real occupant of the top-left 200x200.
+        existing.push(Geo::new(0, 0, 200, 200));
+        let placed = smart_place(area, 100, 100, &existing);
+        let overlap = total_overlap(placed, &existing);
+        assert_eq!(overlap, 0, "placed {placed:?} overlaps existing");
     }
 }
 

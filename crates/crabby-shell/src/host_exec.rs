@@ -2770,7 +2770,7 @@ pub fn compositor_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
         let start = Instant::now();
         let (status, detail) = match std::fs::read_dir("/sys/class/drm") {
             Ok(entries) => {
-                let (mut cards, mut connectors, mut connected, mut disconnected, mut edid) =
+                let (mut cards, mut connectors, mut connected, mut _disconnected, mut edid) =
                     (0, 0, 0, 0, 0);
                 for entry in entries.filter_map(|e| e.ok()) {
                     let name = entry.file_name().to_string_lossy().to_string();
@@ -2783,7 +2783,7 @@ pub fn compositor_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
                             .trim()
                         {
                             "connected" => connected += 1,
-                            "disconnected" => disconnected += 1,
+                            "disconnected" => _disconnected += 1,
                             _ => {}
                         }
                         if std::fs::metadata(entry.path().join("edid"))

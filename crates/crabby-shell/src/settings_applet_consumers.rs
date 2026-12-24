@@ -988,11 +988,19 @@ mod tests {
             "system.hostname",
             settings_config_editor::ConfigValue::Str("secret-host".into()),
         );
+        // Seeded protected values are not persisted
+        // (proof18): export excludes them, so our own state
+        // syncs clean and the protected value never leaks.
+        assert!(!s.to_text().contains("secret-host"));
         seed(&r, "config_editor", &s.to_text());
-        // A protected entry in the state file is a line the
-        // parser drops, so the state is partially corrupt:
-        // sync refuses to overwrite it and nothing is
-        // materialized (the protected value never leaks).
+        // A hand-planted protected entry in the state file
+        // is still a line the parser drops: sync refuses to
+        // overwrite partially-corrupt state.
+        seed(
+            &r,
+            "config_editor",
+            "config_editor.show_protected=true\nsystem.hostname=str:secret-host\n",
+        );
         let err = sync_module(&r, "config_editor", &[]).expect_err("protected entry refuses");
         assert!(err.contains("refusing to overwrite"), "{err}");
         assert!(!config_tree_file(&r).exists());

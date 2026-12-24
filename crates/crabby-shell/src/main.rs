@@ -12283,9 +12283,7 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "clipboard-history" | "clipboard" | "clipboard panel" => Some("clipboard-history"),
         "emoji-picker" | "emoji" | "symbols" | "kaomoji" => Some("emoji-picker"),
         "snipping-tool" | "snip" | "screenshot tool" => Some("snipping-tool"),
-        "task-view-overview" | "task view" | "desktop overview" | "virtual desktops" => {
-            Some("task-view-overview")
-        }
+        "task-view-overview" | "task view" | "desktop overview" => Some("task-view-overview"),
         "quick-tile-edit" | "edit tiles" | "quick tiles" => Some("quick-tile-edit"),
         "share-sheet" | "share" | "nearby sharing" => Some("share-sheet"),
         "lock-greeter" | "lock screen" | "greeter" | "sign-in screen" => Some("lock-greeter"),

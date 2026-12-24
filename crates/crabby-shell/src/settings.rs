@@ -2140,6 +2140,7 @@ pub(crate) fn row_info(id: &str, label: &str, desc: &str, value: String) -> Row 
 pub(crate) fn row_toggle(id: &str, label: &str, desc: &str, on: bool) -> Row {
     toggle(id, label, desc, on)
 }
+#[allow(dead_code)]
 pub(crate) fn row_toggle_locked(id: &str, label: &str, desc: &str, on: bool) -> Row {
     Row {
         id: id.into(),
@@ -2160,6 +2161,7 @@ pub(crate) fn row_choice(
 pub(crate) fn row_stepper_pct(id: &str, label: &str, desc: &str, pct: u16) -> Row {
     slider(id, label, desc, pct.min(100), 0, 100)
 }
+#[allow(dead_code)]
 pub(crate) fn row_button(id: &str, label: &str, desc: &str, button: &str, danger: bool) -> Row {
     Row {
         id: id.into(),

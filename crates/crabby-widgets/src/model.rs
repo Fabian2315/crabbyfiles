@@ -685,7 +685,22 @@ impl Board {
         // over-cap board must not make layout pack unbounded
         // widgets. The cap `add` enforces applies here too.
         let mut out = Vec::with_capacity(self.widgets.len().min(MAX_WIDGETS));
-        for w in self.widgets.iter().take(MAX_WIDGETS) {
+        // Dedupe before cap (proof18): duplicate ids must
+        // not crowd distinct widgets out of the layout or
+        // be placed repeatedly.
+        let mut seen: Vec<u64> = Vec::new();
+        for w in self
+            .widgets
+            .iter()
+            .filter(|w| {
+                let first = !seen.contains(&w.id);
+                if first {
+                    seen.push(w.id);
+                }
+                first
+            })
+            .take(MAX_WIDGETS)
+        {
             let (cs, rs) = w.size.span();
             let cs = cs.min(columns);
             let placed: Option<(usize, usize)>;
@@ -1239,14 +1254,14 @@ mod proof3_tests {
     use super::*;
     #[test]
     fn layout_caps_directly_constructed_overfull_board() {
-        let mut board = Board::default();
-        for _ in 0..(MAX_WIDGETS + 40) {
-            let _ = board.add(WidgetKind::Clock);
-            // Bypass add()'s cap the way a direct field write can.
-            if let Some(w) = board.widgets.last().cloned() {
-                board.widgets.push(w);
-            }
-        }
+        // Bypass add()'s cap the way a direct field write can,
+        // with distinct ids (duplicates dedupe, proof18).
+        let board = Board {
+            widgets: (0..(MAX_WIDGETS + 40) as u64)
+                .map(|id| WidgetInstance::new(id + 1, WidgetKind::Clock))
+                .collect(),
+            next_id: (MAX_WIDGETS + 41) as u64,
+        };
         assert!(board.widgets.len() > MAX_WIDGETS);
         assert_eq!(board.layout(4).len(), MAX_WIDGETS);
     }
@@ -1356,6 +1371,33 @@ mod proof17_tests {
             board.validate().is_ok(),
             "board with sanitised copy does not validate: {:?}",
             board.validate()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_layout_duplicate_ids_do_not_crowd_out_distinct_widgets() {
+        let mut widgets: Vec<_> = (0..MAX_WIDGETS)
+            .map(|_| WidgetInstance::new(1, WidgetKind::Weather))
+            .collect();
+        widgets.push(WidgetInstance::new(2, WidgetKind::Clock));
+        let board = Board {
+            widgets,
+            next_id: 3,
+        };
+        let placements = board.layout(4);
+        assert!(
+            placements.iter().any(|p| p.id == 2),
+            "distinct widget crowded out by duplicate ids: {placements:?}"
+        );
+        assert_eq!(
+            placements.iter().filter(|p| p.id == 1).count(),
+            1,
+            "duplicate id placed repeatedly"
         );
     }
 }

@@ -3486,9 +3486,9 @@ pub fn session_logind_rows(state_dir: &Path, now: i64) -> Result<Vec<String>, St
     let decision_after =
         inhibitors.decision("sleep", now + host_next2::INHIBITOR_DELAY_TIMEOUT_SECS + 1);
     let dup_fd = inhibitors.dup(fd)?;
-    let closed_one = inhibitors.close(fd);
+    let _closed_one = inhibitors.close(fd);
     let decision_dup_held = inhibitors.decision("sleep", now);
-    let closed_dup = inhibitors.close(dup_fd);
+    let _closed_dup = inhibitors.close(dup_fd);
     let decision_released = inhibitors.decision("sleep", now);
     // Idle-hint propagation executed.
     let notified_idle = model.propagate_idle_hint(true, now, 3)?;

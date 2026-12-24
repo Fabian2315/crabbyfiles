@@ -714,7 +714,7 @@ pub fn session_dirs() -> Vec<(PathBuf, SessionKind)> {
 /// tests). Duplicate ids keep the first occurrence (so
 /// `/usr/local/share` wins over `/usr/share`). Sorted by name.
 pub fn discover_sessions_in(dirs: &[(PathBuf, SessionKind)]) -> Vec<DesktopSession> {
-    discover_sessions_capped(dirs, MAX_SESSION_ENTRIES_SCANNED, MAX_SESSIONS * 2)
+    discover_sessions_capped(dirs, MAX_SESSION_ENTRIES_SCANNED, MAX_SESSIONS * 8)
 }
 
 fn discover_sessions_capped(
@@ -728,25 +728,27 @@ fn discover_sessions_capped(
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        // Cap during iteration, not after collecting every
-        // .desktop path: collecting first is exactly the
-        // unbounded allocation being refused.
+        // Scan the bounded entry stream collecting only
+        // .desktop candidates, sort, then parse in sorted
+        // order until enough *valid* sessions (proof18):
+        // capping paths in readdir order let junk files
+        // crowd out every real session. Parse attempts are
+        // separately bounded so work stays finite.
         let mut paths: Vec<PathBuf> = Vec::new();
         for entry in entries.take(max_scanned) {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             if path.extension().map(|e| e == "desktop").unwrap_or(false) {
                 paths.push(path);
-                if paths.len() >= max_paths {
-                    break;
-                }
             }
         }
         paths.sort();
+        let mut attempts = 0usize;
         for path in paths {
-            if sessions.len() >= MAX_SESSIONS {
+            if sessions.len() >= MAX_SESSIONS || attempts >= max_paths {
                 break;
             }
+            attempts += 1;
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -1591,6 +1593,38 @@ mod proof16_tests {
             parse_passwd(&by_name).is_empty(),
             "overlong first row let a later same-name row list"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_junk_desktop_files_do_not_crowd_out_real_session() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-login-proof18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("zz-real.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Real Session\n\
+             Exec=/bin/true\n",
+        )
+        .unwrap();
+        for i in 0..300 {
+            std::fs::write(
+                root.join(format!("junk{i:03}.desktop")),
+                "[Desktop Entry]\nType=Application\nName=Junk\n",
+            )
+            .unwrap();
+        }
+        let sessions = discover_sessions_in(&[(root.clone(), SessionKind::Wayland)]);
+        assert!(
+            sessions.iter().any(|s| s.name == "Real Session"),
+            "real session crowded out: {sessions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

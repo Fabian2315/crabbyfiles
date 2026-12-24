@@ -302,10 +302,10 @@ impl App {
         let prefs = GreeterPrefs::load_from(path);
         let mut notes = Vec::new();
         if prefs.remembered_user_missing(&self.controller.users) {
-            notes.push("remembered user no longer exists");
+            notes.push("remembered user no longer exists".to_string());
         }
         if prefs.remembered_session_missing(&self.controller.sessions) {
-            notes.push("remembered session no longer exists");
+            notes.push("remembered session no longer exists".to_string());
         }
         self.controller.selected_user = prefs.user_index(&self.controller.users);
         self.controller.selected_session = prefs.session_index(&self.controller.sessions);
@@ -317,11 +317,53 @@ impl App {
             self.locale.keyboard = remembered.keyboard;
         }
         self.a11y = prefs.accessibility;
+        // Remembered keyboard/a11y must actually apply at
+        // startup, not just render ON (proof18): a label
+        // showing `de` over a `us` XKB layout makes password
+        // entry fail toward lockout, and a screen-reader
+        // toggle shown on with no reader running is
+        // false-ready. Failures roll the toggle/layout back
+        // and are reported in status.
+        if !self.demo {
+            if prefs.keyboard_code.is_some() {
+                match apply_keyboard(self.locale.keyboard().code) {
+                    Ok(msg) => notes.push(msg),
+                    Err(e) => {
+                        self.locale.keyboard = 0;
+                        notes.push(format!("remembered keyboard not applied: {e}"));
+                    }
+                }
+            }
+            for (tool, on, label) in [
+                (
+                    A11yTool::ScreenReader,
+                    self.a11y.screen_reader,
+                    "screen reader",
+                ),
+                (
+                    A11yTool::OnScreenKeyboard,
+                    self.a11y.on_screen_keyboard,
+                    "on-screen keyboard",
+                ),
+                (A11yTool::Magnifier, self.a11y.magnifier, "magnifier"),
+            ] {
+                if on {
+                    match self.a11y_launcher.set(tool, true) {
+                        Ok(msg) => notes.push(msg),
+                        Err(e) => {
+                            match tool {
+                                A11yTool::ScreenReader => self.a11y.screen_reader = false,
+                                A11yTool::OnScreenKeyboard => self.a11y.on_screen_keyboard = false,
+                                A11yTool::Magnifier => self.a11y.magnifier = false,
+                            }
+                            notes.push(format!("remembered {label} not applied: {e}"));
+                        }
+                    }
+                }
+            }
+        }
         if !notes.is_empty() {
-            self.status = format!(
-                "Preview only: does not log you in. {} - defaults selected.",
-                notes.join("; ")
-            );
+            self.status = format!("Preview only: does not log you in. {}.", notes.join("; "));
         }
     }
 
@@ -976,6 +1018,7 @@ impl App {
                 };
             }
             "kb-prev" => {
+                let prev_keyboard = self.locale.keyboard;
                 self.locale.cycle_keyboard(false);
                 self.status = if self.demo {
                     format!(
@@ -986,15 +1029,23 @@ impl App {
                 } else {
                     match apply_keyboard(self.locale.keyboard().code) {
                         Ok(msg) => msg,
-                        Err(e) => format!(
-                            "Keyboard {} ({}) not applied: {e}",
-                            self.locale.keyboard().name,
-                            self.locale.keyboard().code
-                        ),
+                        Err(e) => {
+                            // Roll back (proof18): a failed
+                            // layout must not stay in the UI
+                            // or be persisted as remembered.
+                            let failed = self.locale.keyboard();
+                            let msg = format!(
+                                "Keyboard {} ({}) not applied: {e}",
+                                failed.name, failed.code
+                            );
+                            self.locale.keyboard = prev_keyboard;
+                            msg
+                        }
                     }
                 };
             }
             "kb-next" => {
+                let prev_keyboard = self.locale.keyboard;
                 self.locale.cycle_keyboard(true);
                 self.status = if self.demo {
                     format!(
@@ -1005,11 +1056,18 @@ impl App {
                 } else {
                     match apply_keyboard(self.locale.keyboard().code) {
                         Ok(msg) => msg,
-                        Err(e) => format!(
-                            "Keyboard {} ({}) not applied: {e}",
-                            self.locale.keyboard().name,
-                            self.locale.keyboard().code
-                        ),
+                        Err(e) => {
+                            // Roll back (proof18): a failed
+                            // layout must not stay in the UI
+                            // or be persisted as remembered.
+                            let failed = self.locale.keyboard();
+                            let msg = format!(
+                                "Keyboard {} ({}) not applied: {e}",
+                                failed.name, failed.code
+                            );
+                            self.locale.keyboard = prev_keyboard;
+                            msg
+                        }
                     }
                 };
             }
@@ -3137,5 +3195,72 @@ mod proof17_tests {
             accepted.is_empty(),
             "non-canonical args accepted: {accepted:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::{App, SeedState, DEMO_NOW_UNIX};
+    use crabby_login::persist::GreeterPrefs;
+    use crabby_login::time::OffsetSource;
+
+    fn app_with_prefs(tag: &str, prefs: GreeterPrefs) -> (App, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-proof18-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-prefs.txt");
+        prefs.save_to(&path).unwrap();
+        let app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        (app, path)
+    }
+
+    #[test]
+    fn proof18_remembered_a11y_not_shown_on_unless_applied() {
+        let mut prefs = GreeterPrefs::default();
+        prefs.accessibility.screen_reader = true;
+        prefs.keyboard_code = Some("de".into());
+        let (app, _path) = app_with_prefs("startup", prefs);
+        assert!(
+            !app.a11y.screen_reader || app.status.contains("launched"),
+            "remembered screen reader shown on but never launched: {}",
+            app.status
+        );
+        assert!(
+            app.locale.keyboard().code != "de" || app.status.contains("applied"),
+            "remembered keyboard shown but never applied: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn proof18_keyboard_cycle_failed_apply_rolls_back_unpersisted() {
+        let (mut app, path) = app_with_prefs("kb", GreeterPrefs::default());
+        let before_code = app.locale.keyboard().code;
+        let before_file = std::fs::read(&path).unwrap();
+        app.activate("kb-next");
+        if app.status.contains("not applied") {
+            assert_eq!(
+                app.locale.keyboard().code,
+                before_code,
+                "failed layout kept in UI: {}",
+                app.status
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before_file,
+                "failed layout persisted"
+            );
+        }
     }
 }

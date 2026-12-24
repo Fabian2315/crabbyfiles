@@ -227,7 +227,10 @@ impl LayoutReport {
         if self.total_cells == 0 {
             return 0;
         }
-        ((self.occupied_cells * 100) / self.total_cells) as u32
+        // Forged report: occupied > total is incoherent;
+        // saturate at 100 without overflowing (proof18).
+        let pct = (self.occupied_cells as u128 * 100) / self.total_cells as u128;
+        pct.min(100) as u32
     }
     pub fn is_compact(&self) -> bool {
         self.holes.is_empty()
@@ -909,5 +912,25 @@ mod proof7b_tests {
                 .any(|p| p.contains("truncated") || p.contains("too many")),
             "{problems:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_utilisation_forged_report_never_over_100_or_overflows() {
+        let report = LayoutReport {
+            columns: 1,
+            rows: 1,
+            widget_count: 1,
+            occupied_cells: usize::MAX / 2,
+            total_cells: 10,
+            holes: Vec::new(),
+            overflow_rows: 0,
+        };
+        assert!(report.utilisation_percent() <= 100);
+        assert!(!report.is_compact() || report.holes.is_empty());
     }
 }

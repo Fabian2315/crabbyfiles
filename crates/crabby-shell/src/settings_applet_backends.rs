@@ -1088,6 +1088,15 @@ pub fn write_state_text(
         return Err(format!("{module} has no applet backend"));
     }
     let (canonical, skipped) = canonical_text(module, text)?;
+    // Partially-dropped input refuses before writing
+    // (proof18), matching sync_module/clear_module_keys:
+    // dropped lines can be security-relevant and must not
+    // overwrite good state under a clean success report.
+    if skipped > 0 {
+        return Err(format!(
+            "{module} state text has {skipped} dropped line(s); refusing to overwrite"
+        ));
+    }
     let mut report = SyncReport {
         state_file: state_file(roots, module),
         merged: 1,
@@ -3736,5 +3745,31 @@ mod integrity_tests {
             out.message
         );
         assert!(out.total_legs > 1, "{}", out.message);
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_write_state_text_refuses_partially_dropped_input() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-shell-proof18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let roots = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        let file = state_file(&roots, "remote");
+        std::fs::write(&file, "sentinel\n").unwrap();
+        let result = write_state_text(&roots, "remote", "garbage-line\n");
+        assert!(
+            result.is_err(),
+            "partially dropped input applied: {result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "sentinel\n");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -311,6 +311,13 @@ impl CommandRunner for SystemRunner {
 /// This is the single source the plan text and the executor
 /// agree on (the plan's display command may add explanation).
 pub fn argv_for_change(change: &Change) -> Option<Vec<String>> {
+    // Forged slider percent >100 refuses whole, never
+    // clamp-applies (proof18).
+    if let Change::Slider(_, v) = change {
+        if *v > 100 {
+            return None;
+        }
+    }
     let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     match change {
         Change::Toggle(Toggle::Wifi, on) => Some(argv(&[
@@ -356,6 +363,11 @@ pub fn argv_for_change(change: &Change) -> Option<Vec<String>> {
 /// `argv_for_change` is always the head of the chain, so the
 /// plan text and the first attempt agree.
 pub fn argv_chain_for_change(change: &Change) -> Vec<Vec<String>> {
+    if let Change::Slider(_, v) = change {
+        if *v > 100 {
+            return Vec::new();
+        }
+    }
     let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     match change {
         Change::Toggle(Toggle::Wifi, on) => vec![
@@ -448,6 +460,13 @@ pub fn readback_argv(change: &Change, program: &str) -> Option<Vec<String>> {
 pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bool> {
     if stdout.len() > 64 * 1024 {
         return None;
+    }
+    // A forged slider percent cannot be verified against
+    // its clamped value (proof18).
+    if let Change::Slider(_, v) = change {
+        if *v > 100 {
+            return None;
+        }
     }
     // One exact output line (optional single trailing newline):
     // padding, blank lines or extra lines are not the tool's
@@ -2330,7 +2349,7 @@ mod proof14_tests {
         std::fs::create_dir_all(&device).unwrap();
         std::fs::write(device.join("max_brightness"), "255").unwrap();
         std::fs::write(device.join("brightness"), "10").unwrap();
-        let mut state = QuickState::default();
+        let state = QuickState::default();
         let p = state.plan(Change::Slider(Slider::Brightness, 50)).unwrap();
         struct OkRunner;
         impl CommandRunner for OkRunner {
@@ -2389,5 +2408,29 @@ mod proof15_tests {
                 "untyped rfkill entry verified airplane-on: {text:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_forged_slider_never_clamp_applied_or_verified() {
+        assert_eq!(argv_for_change(&Change::Slider(Slider::Volume, 250)), None);
+        assert_eq!(
+            argv_for_change(&Change::Slider(Slider::Brightness, 250)),
+            None
+        );
+        assert!(argv_chain_for_change(&Change::Slider(Slider::Volume, 250)).is_empty());
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 250),
+                "wpctl",
+                "Volume: 1.00\n"
+            ),
+            None,
+            "forged 250 verified against clamped 100"
+        );
     }
 }
