@@ -1224,6 +1224,11 @@ pub(crate) fn confusable_latin(c: char) -> Option<char> {
         '\u{2ca3}' => 'p',
         '\u{2ca5}' => 'c',
         '\u{2ca7}' => 't',
+        // Cherokee syllables that render as Latin letters.
+        '\u{13a2}' => 'I',
+        '\u{13aa}' => 'D',
+        '\u{13d4}' => 'W',
+        '\u{13df}' => 'C',
         _ => return None,
     })
 }
@@ -1308,6 +1313,7 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{fb02}' => Some("fl"),
         '\u{fb03}' => Some("ffi"),
         '\u{fb04}' => Some("ffl"),
+        '\u{fb05}' | '\u{fb06}' => Some("st"),
         '\u{ff65}' => Some("\u{30fb}"),
         _ => None,
     };
@@ -1455,6 +1461,12 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
     };
     if let Some(letter) = small_cap {
         out.push(letter);
+        return true;
+    }
+    if (0x1f1e6..=0x1f1ff).contains(&cp) {
+        // Regional-indicator letters spell the plain
+        // letter they render as (flag sequences included).
+        out.push(char::from_u32(cp - 0x1f1e6 + 'a' as u32).unwrap_or(c));
         return true;
     }
     if (0x1f130..=0x1f149).contains(&cp)
@@ -2064,6 +2076,24 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".sif",
         ".oci",
         ".rev",
+        ".swu",
+        ".raucb",
+        ".tibx",
+        ".phar",
+        ".hpi",
+        ".warc",
+        ".zim",
+        ".dar",
+        ".kgb",
+        ".b1",
+        ".sz",
+        ".sfs",
+        ".opk",
+        ".maff",
+        ".webarchive",
+        ".hdd",
+        ".ima",
+        ".flp",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -2637,13 +2667,22 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     comp.trim_end_matches(['.', ' '])
                         .to_ascii_lowercase()
                         .as_str(),
-                    "desktop.ini" | "autorun.inf"
+                    "desktop.ini"
+                        | "autorun.inf"
+                        | "thumbs.db"
+                        | "ehthumbs.db"
+                        | "ehthumbs_vista.db"
+                        | ".ds_store"
                 )
                 || matches!(
                     comp.trim_end_matches(['.', ' '])
                         .to_ascii_lowercase()
                         .as_str(),
-                    "$recycle.bin" | "system volume information"
+                    "$recycle.bin"
+                        | "system volume information"
+                        | "$rmmetadata"
+                        | "$txflog"
+                        | "$txf"
                 )
                 // NTFS metadata files and Windows setup
                 // planting directories at the root.
@@ -2669,6 +2708,11 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                             | "recycler"
                             | "config.msi"
                             | "msocache"
+                            | "pagefile.sys"
+                            | "hiberfil.sys"
+                            | "swapfile.sys"
+                            | "bootmgr"
+                            | "found.000"
                     ))
                 || mixed_homoglyph
                 || comp.len() > 255

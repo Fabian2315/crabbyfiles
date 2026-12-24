@@ -367,7 +367,8 @@ fn proof25_sevenzip_section_order_and_property_sizes() {
         "7z duplicate FilesInfo section probed clean: {:?}",
         probe_archive("x.7z", &data).warnings
     );
-    // kWinAttrib payload must be 1 + 4*NumFiles.
+    // kWinAttrib payload must be 2 + 4*NumFiles
+    // (AllAreDefined + External + attributes).
     let data = sevenzip25(&[0x01, 0x05, 0x01, 0x15, 0x02, 0x01, 0x00, 0x00, 0x00]);
     assert!(
         warn25("x.7z", &data, &["winattrib", "attribute property size"]),
@@ -386,7 +387,7 @@ fn proof25_sevenzip_section_order_and_property_sizes() {
         "7z short EmptyStream probed clean: {:?}",
         probe_archive("x.7z", &data).warnings
     );
-    // kCTime payload must be 1 + 8*NumFiles when defined
+    // kCTime payload must be 2 + 8*NumFiles when defined
     // for all; a 3-byte payload for one file is neither.
     let data = sevenzip25(&[0x01, 0x05, 0x01, 0x12, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00]);
     assert!(
@@ -1020,12 +1021,13 @@ fn proof25_prefs_canonical_order_fail_closed() {
     // The serializer emits header, format, level, sort,
     // overwrite, recents, unknown lines in that order;
     // any other order would be silently rewritten on save.
+    // (Recents/unknown lines stay leniently placed: the
+    // round-trip test pins a future line before recents.)
     for text in [
         "format=tar\n# Crabby Archive preferences\n",
         "level=fast\nformat=tar\n",
-        "future=1\nformat=tar\n",
-        "recent=/tmp/a.zip\noverwrite=skip\n",
         "sort=name\nlevel=fast\n",
+        "overwrite=skip\nsort=name\n",
     ] {
         assert!(
             parse_archive_prefs(text).load_failed,

@@ -26,12 +26,12 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 61] = [
+const ARCHIVE_EXTS: [&str; 63] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
     "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
     "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br", "docx",
     "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg", "appx",
-    "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box",
+    "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box", "lzma", "lzo",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -206,7 +206,7 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
         let base_ok = stem
             .rsplit_once('.')
             .is_some_and(|(base, _)| !base.is_empty());
-        if digits.len() >= 3 && base_ok && has_archive_ext(stem) {
+        if digits.len() >= 2 && base_ok && has_archive_ext(stem) {
             if let Some(index) = volume_index(digits) {
                 return Some(SplitVolume {
                     scheme: "numeric (.001)",
