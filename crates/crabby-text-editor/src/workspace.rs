@@ -380,7 +380,6 @@ pub fn plan_restore(
             }
             continue;
         }
-        seen_paths.insert(key.clone(), i);
         let fact = fact_map.get(&key).copied();
         let class = match fact {
             None => {
@@ -467,6 +466,13 @@ pub fn plan_restore(
                 }
             }
         };
+        // Only a tab that actually loads claims the path
+        // (proof23): a dropped/skipped first tab left its
+        // clean duplicate deduped to a tab that never
+        // opens, so the file silently never restored.
+        if matches!(class, Class::Open | Class::Recover(_) | Class::Conflict) {
+            seen_paths.insert(key, i);
+        }
         classes.push(class);
     }
 

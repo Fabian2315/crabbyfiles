@@ -557,6 +557,31 @@ fn parse_dollar(
 /// nested `${…}` and `\}`-style escapes. `None` if unclosed.
 fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
     let mut depth = 1usize;
+    // Regex brace quantifiers (`{2,4}`, `{3}`, `{2,}`) inside
+    // a transform — or the same shape in a placeholder
+    // default — carry their own `}` (proof23: it closed the
+    // construct early and the transform was inserted
+    // literally). A `{` only opens a quantifier when the
+    // full `{digits(,digits?)?}` shape follows.
+    let mut quantifier_depth = 0usize;
+    let is_quantifier = |at: usize| -> bool {
+        let mut k = at + 1;
+        let digits = |k: &mut usize| {
+            let start = *k;
+            while chars.get(*k).is_some_and(|c| c.is_ascii_digit()) {
+                *k += 1;
+            }
+            *k > start
+        };
+        if !digits(&mut k) {
+            return false;
+        }
+        if chars.get(k) == Some(&',') {
+            k += 1;
+            digits(&mut k);
+        }
+        chars.get(k) == Some(&'}')
+    };
     let mut j = i + 2;
     while j < chars.len() {
         match chars[j] {
@@ -564,6 +589,12 @@ fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
             '$' if chars.get(j + 1) == Some(&'{') => {
                 depth += 1;
                 j += 1;
+            }
+            '{' if is_quantifier(j) => {
+                quantifier_depth += 1;
+            }
+            '}' if quantifier_depth > 0 => {
+                quantifier_depth -= 1;
             }
             '}' => {
                 depth -= 1;

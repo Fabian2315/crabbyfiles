@@ -680,76 +680,127 @@ impl JsonValue {
 /// the count).
 fn collect_dupes(root: &JsonValue, out: &mut Vec<String>) -> usize {
     let mut total = 0usize;
-    // Iterative with a segment stack: formatting a fresh
-    // path String per node copied long keys once per
-    // descendant (quadratic under a long key), and the
-    // duplicate scan was a Vec::contains per key (quadratic
-    // in object size). Paths materialise only for dupes.
-    enum Work<'a> {
-        Visit(&'a JsonValue, Option<String>),
-        PopSegment,
+    // Iterator frames over containers only (proof23: the
+    // work stack pushed an item AND a formatted segment
+    // String per child, leaves included, so a wide forged
+    // array allocated a String per element). Segments are
+    // borrowed; paths materialise only for dupes, capped.
+    #[derive(Clone, Copy)]
+    enum Segment<'a> {
+        Index(usize),
+        Key(&'a str),
     }
-    let mut segments: Vec<String> = Vec::new();
-    let mut stack: Vec<Work> = vec![Work::Visit(root, None)];
-    while let Some(work) = stack.pop() {
-        match work {
-            Work::PopSegment => {
-                segments.pop();
-            }
-            Work::Visit(v, segment) => {
-                if let Some(segment) = segment {
-                    segments.push(segment);
-                    stack.push(Work::PopSegment);
-                }
-                match v {
-                    JsonValue::Array(items) => {
-                        for (i, item) in items.iter().enumerate().rev() {
-                            stack.push(Work::Visit(item, Some(format!("[{i}]"))));
+    fn check_object(
+        entries: &[(String, JsonValue)],
+        segments: &[Segment],
+        out: &mut Vec<String>,
+        total: &mut usize,
+    ) {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (k, _) in entries {
+            if !seen.insert(k.as_str()) {
+                *total += 1;
+                if out.len() < MAX_DIAGNOSTICS {
+                    // Cap path bytes (proof21: each of 200
+                    // paths copied a 200k ancestor key,
+                    // amplifying diagnostics ~200x input).
+                    const MAX_PATH_BYTES: usize = 512;
+                    let mut path = String::from("$");
+                    for seg in segments {
+                        if path.len() >= MAX_PATH_BYTES {
+                            break;
                         }
-                    }
-                    JsonValue::Object(entries) => {
-                        let mut seen: std::collections::HashSet<&str> =
-                            std::collections::HashSet::new();
-                        for (k, _) in entries {
-                            if !seen.insert(k.as_str()) {
-                                total += 1;
-                                if out.len() < MAX_DIAGNOSTICS {
-                                    // Cap path bytes (proof21:
-                                    // each of 200 paths copied a
-                                    // 200k ancestor key,
-                                    // amplifying diagnostics
-                                    // ~200x the input).
-                                    const MAX_PATH_BYTES: usize = 512;
-                                    let mut path = String::from("$");
-                                    for seg in &segments {
-                                        if path.len() >= MAX_PATH_BYTES {
-                                            break;
-                                        }
-                                        let room = MAX_PATH_BYTES - path.len();
-                                        let mut end = room.min(seg.len());
-                                        while end > 0 && !seg.is_char_boundary(end) {
-                                            end -= 1;
-                                        }
-                                        path.push_str(&seg[..end]);
-                                    }
-                                    if path.len() < MAX_PATH_BYTES {
-                                        path.push('.');
-                                        let room = MAX_PATH_BYTES - path.len();
-                                        let mut end = room.min(k.len());
-                                        while end > 0 && !k.is_char_boundary(end) {
-                                            end -= 1;
-                                        }
-                                        path.push_str(&k[..end]);
-                                    }
-                                    out.push(path);
+                        let room = MAX_PATH_BYTES - path.len();
+                        match seg {
+                            Segment::Index(i) => {
+                                let text = format!("[{i}]");
+                                path.push_str(&text[..room.min(text.len())]);
+                            }
+                            Segment::Key(key) => {
+                                path.push('.');
+                                let room = room.saturating_sub(1);
+                                let mut end = room.min(key.len());
+                                while end > 0 && !key.is_char_boundary(end) {
+                                    end -= 1;
                                 }
+                                path.push_str(&key[..end]);
                             }
                         }
-                        for (k, val) in entries.iter().rev() {
-                            stack.push(Work::Visit(val, Some(format!(".{k}"))));
-                        }
                     }
-                    _ => {}
+                    if path.len() < MAX_PATH_BYTES {
+                        path.push('.');
+                        let room = MAX_PATH_BYTES - path.len();
+                        let mut end = room.min(k.len());
+                        while end > 0 && !k.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        path.push_str(&k[..end]);
+                    }
+                    out.push(path);
+                }
+            }
+        }
+    }
+    struct Frame<'a> {
+        value: &'a JsonValue,
+        next_child: usize,
+        segment_pushed: bool,
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    if let JsonValue::Object(entries) = root {
+        check_object(entries, &segments, out, &mut total);
+    }
+    let mut stack: Vec<Frame> = vec![Frame {
+        value: root,
+        next_child: 0,
+        segment_pushed: false,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        // Next container child, skipping leaves in place.
+        let child: Option<(&JsonValue, Segment)> = match frame.value {
+            JsonValue::Array(items) => {
+                let mut found = None;
+                while frame.next_child < items.len() {
+                    let i = frame.next_child;
+                    frame.next_child += 1;
+                    if matches!(items[i], JsonValue::Array(_) | JsonValue::Object(_)) {
+                        found = Some((&items[i], Segment::Index(i)));
+                        break;
+                    }
+                }
+                found
+            }
+            JsonValue::Object(entries) => {
+                let mut found = None;
+                while frame.next_child < entries.len() {
+                    let i = frame.next_child;
+                    frame.next_child += 1;
+                    let (k, v) = &entries[i];
+                    if matches!(v, JsonValue::Array(_) | JsonValue::Object(_)) {
+                        found = Some((v, Segment::Key(k.as_str())));
+                        break;
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        match child {
+            Some((value, segment)) => {
+                segments.push(segment);
+                if let JsonValue::Object(entries) = value {
+                    check_object(entries, &segments, out, &mut total);
+                }
+                stack.push(Frame {
+                    value,
+                    next_child: 0,
+                    segment_pushed: true,
+                });
+            }
+            None => {
+                let done = stack.pop().expect("frame checked above");
+                if done.segment_pushed {
+                    segments.pop();
                 }
             }
         }
@@ -1183,6 +1234,12 @@ pub fn validate_json(text: &str) -> StructuredReport {
             stats.keys = count_keys(&value);
             let mut dupes = Vec::new();
             stats.duplicate_keys = collect_dupes(&value, &mut dupes);
+            if stats.duplicate_keys > dupes.len() {
+                // Paths past the diagnostic cap were dropped
+                // (proof23 batch 2: the sink never saw them,
+                // so the report claimed truncated=false).
+                sink.truncated = true;
+            }
             for path in dupes {
                 sink.warn(
                     DiagKind::DuplicateKey,
@@ -1382,6 +1439,29 @@ pub fn check_xml(text: &str) -> StructuredReport {
                             .is_some_and(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
                         {
                             sink.error(DiagKind::Syntax, pos, "malformed processing instruction");
+                        } else if target == "xml" && pos == 0 {
+                            // XML declaration requires a
+                            // version pseudo-attribute
+                            // (proof23 batch 2: `<?xml foo?>`
+                            // and `<?xml?>` were valid).
+                            let rest = body[target.len()..].trim_start();
+                            let version_ok =
+                                rest.strip_prefix("version")
+                                    .map(str::trim_start)
+                                    .and_then(|r| r.strip_prefix('='))
+                                    .map(str::trim_start)
+                                    .is_some_and(|r| {
+                                        (r.starts_with("\"1.0\"")
+                                            || r.starts_with("'1.0'")
+                                            || r.starts_with("\"1.1\"")
+                                            || r.starts_with("'1.1'"))
+                                            && r[5..].chars().next().is_none_or(|c| {
+                                                matches!(c, ' ' | '\t' | '\r' | '\n')
+                                            })
+                                    });
+                            if !version_ok {
+                                sink.error(DiagKind::Syntax, pos, "malformed XML declaration");
+                            }
                         }
                         pos += 2 + end + 2;
                     }
@@ -1398,6 +1478,19 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "DOCTYPE after root element");
                 }
                 saw_doctype = true;
+                // DOCTYPE requires whitespace + a name, and
+                // its content must be valid XML chars
+                // (proof23 batch 2: `<!DOCTYPE>` and a
+                // control char in the subset were valid).
+                let after = &text[pos + 9..];
+                let name_ok = after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                    && !read_xml_name(after.trim_start(), 0).0.is_empty();
+                if !name_ok {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
                 // Skip to '>', tolerating an internal subset [ … ].
                 let mut i = pos + 9;
                 let mut bracket = 0i32;
@@ -1414,6 +1507,10 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "unterminated DOCTYPE");
                     break;
                 }
+                if bracket < 0 {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
+                check_xml_chars(&mut sink, &text[pos..=i], pos);
                 pos = i + 1;
             } else if text[pos..].starts_with("<!") {
                 sink.error(DiagKind::Syntax, pos, "unsupported markup declaration");

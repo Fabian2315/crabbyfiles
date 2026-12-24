@@ -596,7 +596,21 @@ pub fn merge3(
     // Trailing newline: whichever side changed it relative to
     // base wins; if both or neither changed it, ours decides
     // (they agree in the both-changed case by construction).
-    let trailing = if ours_trailing != base_trailing {
+    // Exception (proof23): when the other side APPENDED
+    // lines at EOF, the trailing change was made against
+    // base's last line, not the new last line — applying it
+    // at the new EOF silently ate the appended line's
+    // terminator. The appending side's trailing state wins.
+    let appended_at_eof = |hunks: &[Hunk]| {
+        hunks
+            .iter()
+            .any(|h| h.end == base_lines.len() && h.lines.len() > h.end.saturating_sub(h.start))
+    };
+    let trailing = if ours_trailing != base_trailing && appended_at_eof(&theirs_hunks) {
+        theirs_trailing
+    } else if theirs_trailing != base_trailing && appended_at_eof(&ours_hunks) {
+        ours_trailing
+    } else if ours_trailing != base_trailing {
         ours_trailing
     } else {
         theirs_trailing

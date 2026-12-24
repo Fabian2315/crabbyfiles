@@ -1686,13 +1686,28 @@ pub fn parse_code_actions(result: &Json) -> Result<CodeActions, String> {
         if matches!(item.get("command"), Some(Json::Str(_)))
             && matches!(item.get("edit"), None | Some(Json::Null))
         {
+            // A `disabled` field on the bare-Command shape
+            // still disables it (proof23 batch 2: only the
+            // literal branch examined it, so a
+            // server-disabled action became runnable).
+            let disabled_reason = match item.get("disabled") {
+                None | Some(Json::Null) => None,
+                Some(disabled) => Some(
+                    disabled
+                        .get("reason")
+                        .and_then(Json::as_str)
+                        .map(sanitize_server_text)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| "disabled by the language server".to_string()),
+                ),
+            };
             match parse_lsp_command(item) {
                 Some(command) if !command.title.is_empty() => out.actions.push(CodeAction {
                     title: command.title.clone(),
                     kind: None,
                     edit: None,
                     command: Some(command),
-                    disabled_reason: None,
+                    disabled_reason,
                     is_preferred: false,
                 }),
                 _ => out.skipped += 1,
@@ -2926,6 +2941,14 @@ impl LspClient {
                         total_bytes += diag_bytes(&diag);
                         diags.push(diag);
                     }
+                }
+                // All-malformed array (proof23): replacing
+                // with the empty parse result is the same
+                // false all-clear as a missing array. Only
+                // an explicit empty array (or one with at
+                // least one well-formed entry) replaces.
+                if !items.is_empty() && diags.is_empty() {
+                    return None;
                 }
                 self.diagnostics.insert(uri.clone(), diags);
                 Some(LspEvent::Diagnostics { uri })

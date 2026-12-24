@@ -259,6 +259,26 @@ impl AgentApi {
         }
     }
 
+    /// read_gate for &mut verbs: a permission denial is
+    /// audited like every other refusal (proof23 batch 2:
+    /// these verbs logged successes and content refusals
+    /// but left no trail on denial). The &self readers
+    /// (health/list_tabs) cannot log and keep read_gate.
+    fn read_gate_audited(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.permissions.can_read {
+            Ok(())
+        } else {
+            self.log(
+                now,
+                action,
+                "refused: permission denied (can_read)".into(),
+                false,
+                "no state changed",
+            );
+            Err("permission denied: agent may not read editor state".into())
+        }
+    }
+
     fn summary(&self, index: usize, doc: &Document) -> TabSummary {
         let (caret_line, caret_col) = doc.line_col(doc.cursor);
         TabSummary {
@@ -1893,8 +1913,16 @@ impl AgentApi {
         self.doc_or_err("sort_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.sort_lines(descending);
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1925,8 +1953,16 @@ impl AgentApi {
         self.doc_or_err("trim_trailing_whitespace", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let changed = doc.trim_trailing_whitespace();
+        if changed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1946,8 +1982,16 @@ impl AgentApi {
         self.doc_or_err("reverse_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.reverse_lines();
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1971,8 +2015,16 @@ impl AgentApi {
         self.doc_or_err("remove_duplicate_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let removed = doc.remove_duplicate_lines();
+        if removed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2061,8 +2113,16 @@ impl AgentApi {
         }
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let changed = doc.convert_indentation(to_tabs, width);
+        if changed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2105,8 +2165,16 @@ impl AgentApi {
         }
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let adjusted = doc.adjust_number(delta);
+        if adjusted == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2131,8 +2199,16 @@ impl AgentApi {
         self.doc_or_err("transpose_chars", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.transpose_chars();
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2255,7 +2331,7 @@ impl AgentApi {
         query: &str,
         now: i64,
     ) -> Result<Vec<(usize, String, i32)>, String> {
-        self.read_gate()?;
+        self.read_gate_audited("fuzzy_rank_tabs", now)?;
         let titles: Vec<String> = self.editor.tabs.iter().map(|d| d.title()).collect();
         let ranked = fuzzy_rank(query, &titles, 50);
         let out: Vec<(usize, String, i32)> = ranked
@@ -2306,8 +2382,16 @@ impl AgentApi {
         self.doc_or_err("sort_lines_mode", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.sort_lines_mode(mode, descending, unique);
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2569,7 +2653,7 @@ impl AgentApi {
     /// caller-supplied, so this needs only `can_read`; the
     /// abbreviation itself is never audited, only sizes.
     pub fn emmet_expand(&mut self, abbr: &str, now: i64) -> Result<Expansion, String> {
-        self.read_gate()?;
+        self.read_gate_audited("emmet_expand", now)?;
         match expand_emmet(abbr) {
             Ok(expansion) => {
                 self.log(
@@ -2606,7 +2690,7 @@ impl AgentApi {
         output: &str,
         now: i64,
     ) -> Result<QuickfixParseReport, String> {
-        self.read_gate()?;
+        self.read_gate_audited("quickfix_parse", now)?;
         const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
         if output.len() > MAX_OUTPUT_BYTES {
             self.log(
@@ -2953,7 +3037,7 @@ impl AgentApi {
         sequence: &str,
         now: i64,
     ) -> Result<KeymapPlan, String> {
-        self.read_gate()?;
+        self.read_gate_audited("keymap_plan", now)?;
         match plan_keymap(profile, sequence) {
             Ok(plan) => {
                 self.log(
@@ -2997,7 +3081,7 @@ impl AgentApi {
         repeat: usize,
         now: i64,
     ) -> Result<PlaybackPlan, String> {
-        self.read_gate()?;
+        self.read_gate_audited("macro_plan", now)?;
         let result = MacroLibrary::from_text(definition)
             .and_then(|library| expand_macro(&library, entry, repeat));
         match result {
@@ -3487,7 +3571,22 @@ impl AgentApi {
         self.body_gate("ts_query_tab", tab, now)?;
         self.doc_or_err("ts_query_tab", tab, now)?;
         let text = &self.editor.tabs[tab].text;
-        let tree = parse_syntax_tree(text).map_err(|e| e)?;
+        // Parse refusal is audited like the invalid-query
+        // refusal below (proof23: it propagated with no
+        // audit entry, invisible in the log).
+        let tree = match parse_syntax_tree(text) {
+            Ok(tree) => tree,
+            Err(e) => {
+                self.log(
+                    now,
+                    "ts_query_tab",
+                    format!("ts query on tab {tab}: parse refused"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let report = ts_query_report(query, &tree, text).map_err(|e| {
             self.log(
                 now,

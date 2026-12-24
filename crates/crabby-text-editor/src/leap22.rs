@@ -1366,8 +1366,10 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
             Some(b'{') | Some(b'[') => {
                 // String-aware skip (proof16: braces inside
                 // nested strings broke the record, dropping
-                // level/msg to a generic fallback).
-                let mut depth = 0usize;
+                // level/msg to a generic fallback). Bracket
+                // TYPES must match (proof23 batch 2: `{]`
+                // closed cleanly by depth counting alone).
+                let mut stack: Vec<u8> = Vec::new();
                 while i < bytes.len() {
                     match bytes[i] {
                         b'"' => {
@@ -1385,19 +1387,24 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
                             }
                             continue;
                         }
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => depth = depth.saturating_sub(1),
+                        b'{' => stack.push(b'}'),
+                        b'[' => stack.push(b']'),
+                        b'}' | b']' => {
+                            if stack.pop() != Some(bytes[i]) {
+                                return None;
+                            }
+                        }
                         _ => {}
                     }
                     i += 1;
-                    if depth == 0 {
+                    if stack.is_empty() {
                         break;
                     }
-                    if depth > MAX_BRACE_DEPTH {
+                    if stack.len() > MAX_BRACE_DEPTH {
                         return None;
                     }
                 }
-                if depth != 0 {
+                if !stack.is_empty() {
                     return None;
                 }
                 "<nested>".into()
@@ -1408,7 +1415,16 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
                     .iter()
                     .take_while(|&&b| b != b',' && b != b'}')
                     .count();
-                line[start..i].trim().into()
+                let scalar = line[start..i].trim();
+                // Scalars must be JSON scalars (proof23
+                // batch 2: empty/`nul`/`01` values presented
+                // as a clean structured record).
+                if !matches!(scalar, "true" | "false" | "null")
+                    && !crate::leap17::valid_json_number(scalar)
+                {
+                    return None;
+                }
+                scalar.into()
             }
             None => return None,
         };
@@ -1555,13 +1571,26 @@ pub fn fingerprint_message(message: &str) -> String {
         // header segment starting `eyJ` (base64 for `{"`).
         // It is not hexish, so digit-masking left most of
         // the payload verbatim.
-        let jwt = core.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+        // Sentence punctuation, wrapping parens and base64
+        // `=` padding are part of how JWTs appear in logs
+        // (proof23: each broke the exact charset check and
+        // the payload passed through).
+        let jwt = core
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+                )
+            })
+            .trim_end_matches('.');
         if jwt.starts_with("eyJ") {
             let segments: Vec<&str> = jwt.split('.').collect();
             if segments.len() == 3
                 && segments.iter().all(|s| {
-                    s.len() >= 8
-                        && s.bytes()
+                    let body = s.trim_end_matches('=');
+                    body.len() >= 8
+                        && body
+                            .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 })
             {
@@ -1663,11 +1692,26 @@ pub fn fingerprint_message(message: &str) -> String {
             "authorization",
             "signature",
             "otp",
+            // `private=`, `ssh_key=` and friends (proof23:
+            // only the privatekey/signingkey compounds were
+            // known, so these passed through).
+            "private",
+            "csrf",
+            "xsrf",
+            "jwt",
+            "sshkey",
+            "gpgkey",
+            "deploykey",
+            "rsakey",
+            "hostkey",
         ]
         .iter()
         .any(|word| norm.contains(word))
-            || matches!(norm.as_str(), "pwd" | "auth" | "bearer" | "basic" | "key")
-            || ["pass", "pwd", "auth"]
+            || matches!(
+                norm.as_str(),
+                "pwd" | "auth" | "bearer" | "basic" | "key" | "pin" | "pass"
+            )
+            || ["pass", "pwd", "auth", "pin"]
                 .iter()
                 .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
     }
@@ -1682,7 +1726,28 @@ pub fn fingerprint_message(message: &str) -> String {
             .trim_matches(|c| matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')'))
             .to_ascii_lowercase();
         match scheme.as_str() {
-            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" => Some(false),
+            // Token/ApiKey/HMAC are common real schemes
+            // (proof23 batch 2: unlisted schemes were
+            // redacted as if they were the secret, and the
+            // credential after them leaked).
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" | "oauth2" | "token" | "apikey"
+            | "api-key" | "hmac" | "signature" | "jwt" => Some(false),
+            "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
+            | "scram-sha-256" => Some(true),
+            _ => None,
+        }
+    }
+    // Bare (no `Authorization:` context) scheme words that
+    // arm redaction on their own. The ambiguous proof23
+    // additions (`token`, `signature`, `jwt`, …) are
+    // ordinary/sensitive words outside that context:
+    // `token bucket refilled` must stay readable
+    // (proof15 guard), while `Authorization: Token <x>`
+    // still redacts via `auth_scheme` above.
+    fn bare_auth_scheme(word: &str) -> Option<bool> {
+        let scheme = word.trim_matches(wrapper).to_ascii_lowercase();
+        match scheme.as_str() {
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" | "oauth2" => Some(false),
             "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
             | "scram-sha-256" => Some(true),
             _ => None,
@@ -1704,13 +1769,18 @@ pub fn fingerprint_message(message: &str) -> String {
             .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '{' | '}' | ')' | ']'));
         match core.split_once('@') {
             Some((local, domain)) => {
+                // IP-literal (`alice@[127.0.0.1]`),
+                // internationalised and single-label
+                // intranet domains too (proof23: requiring
+                // an ASCII dotted domain leaked the local
+                // part). Redaction errs safe.
                 !local.is_empty()
-                    && domain.contains('.')
-                    && domain
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                    && !domain.starts_with('.')
-                    && !domain.ends_with('.')
+                    && domain.chars().any(|c| c.is_alphanumeric())
+                    && domain.chars().all(|c| {
+                        c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':')
+                    })
+                    && !domain.starts_with(['.', '-'])
+                    && !domain.ends_with(['.', '-'])
             }
             None => false,
         }
@@ -1749,11 +1819,14 @@ pub fn fingerprint_message(message: &str) -> String {
             let mut out = String::with_capacity(span.len());
             let mut rest = span;
             loop {
-                let (pair, sep, tail) = match rest.find(['&', ';']) {
+                // Comma-joined pairs too (proof23 batch 2:
+                // `user=alice,password=…` in one token never
+                // reached this scanner).
+                let (pair, sep, tail) = match rest.find(['&', ';', ',']) {
                     Some(i) => (&rest[..i], Some(&rest[i..i + 1]), &rest[i + 1..]),
                     None => (rest, None, ""),
                 };
-                match pair.split_once('=') {
+                match pair.split_once(['=', ':']) {
                     Some((key, _)) if sensitive_key(key) => {
                         out.push_str(key);
                         out.push_str("=<redacted>");
@@ -1772,7 +1845,11 @@ pub fn fingerprint_message(message: &str) -> String {
         }
         let query_start = match text.find('?') {
             Some(i) => Some(i + 1),
-            None if (text.contains('&') || text.contains(';')) && text.contains('=') => Some(0),
+            None if (text.contains(['&', ';', ','])
+                && (text.contains('=') || text.contains(':'))) =>
+            {
+                Some(0)
+            }
             None => None,
         };
         if let Some(start) = query_start {
@@ -1942,6 +2019,11 @@ pub fn fingerprint_message(message: &str) -> String {
     // following non-separator token flushes the key as an
     // ordinary word (`password expired` stays readable).
     let mut pending_key: Option<String> = None;
+    // Spaced auth-parameter assignment stage (proof23:
+    // `Digest response = <secret>` ended parameter state
+    // at the bare key): 1 = saw key, 2 = saw `=`, the
+    // next token is the value.
+    let mut auth_param_stage = 0u8;
     // Scheme name as printed (lowercased core) for a token
     // `auth_scheme` recognised.
     fn scheme_name(value: &str) -> String {
@@ -1972,7 +2054,7 @@ pub fn fingerprint_message(message: &str) -> String {
             || raw_t.starts_with("//")
             || raw_t.contains('?')
             || raw_t.contains('#')
-            || ((raw_t.contains('&') || raw_t.contains(';')) && raw_t.contains('='))
+            || (raw_t.contains(['&', ';', ',']) && (raw_t.contains('=') || raw_t.contains(':')))
         {
             owned = redact_json_pairs(&redact_url_parts(raw_t));
             &owned
@@ -2010,20 +2092,56 @@ pub fn fingerprint_message(message: &str) -> String {
             continue;
         }
         if redact_next {
-            if t == "=" || t == ":" {
+            if (t == "=" || t == ":") && auth_param_stage != 1 {
                 continue; // separator noise; secret still next
             }
             // Auth-scheme parameters (`Digest username="…",
             // response="…"`, AWS `Credential=…, Signature=…`)
             // keep redacting while parameter-shaped.
             if auth_params {
+                if auth_param_stage == 2 {
+                    // Spaced/`key=`-then-value parameter
+                    // value: redact it (quoted multiword
+                    // values swallow until the close).
+                    auth_param_stage = 0;
+                    redact_quote = open_quote(t);
+                    out.push("<redacted>".into());
+                    continue;
+                }
+                if auth_param_stage == 1 {
+                    if t == "=" {
+                        out.push("=".into());
+                        auth_param_stage = 2;
+                        continue;
+                    }
+                    // Bare key not followed by `=`: treat
+                    // this token as its value rather than
+                    // letting it through (err safe).
+                    auth_param_stage = 0;
+                    redact_quote = open_quote(t);
+                    out.push("<redacted>".into());
+                    continue;
+                }
                 if let Some((key, value)) = t.split_once('=') {
                     let key_core = key.trim_matches(wrapper);
                     if key_shaped(key_core) {
-                        out.push(format!("{}=<redacted>", map_token(key_core)));
-                        redact_quote = open_quote(value);
+                        if value.is_empty() {
+                            out.push(format!("{}=", map_token(key_core)));
+                            auth_param_stage = 2;
+                        } else {
+                            redact_quote = open_quote(value);
+                            out.push(format!("{}=<redacted>", map_token(key_core)));
+                        }
                         continue;
                     }
+                }
+                // Bare parameter key of a spaced assignment
+                // (`username = alice, …`).
+                let key_core = t.trim_matches(|c| matches!(c, ',' | ';' | '"' | '\'' | '(' | '['));
+                if key_shaped(key_core) {
+                    out.push(map_token(key_core));
+                    auth_param_stage = 1;
+                    continue;
                 }
                 auth_params = false;
                 redact_next = false;
@@ -2140,7 +2258,7 @@ pub fn fingerprint_message(message: &str) -> String {
         // prose, not a bare key: let `<str>` handling take
         // it (handled above).
         let bare = t.trim_matches(wrapper);
-        if let Some(params) = auth_scheme(bare) {
+        if let Some(params) = bare_auth_scheme(bare) {
             out.push(scheme_name(bare));
             redact_next = true;
             auth_params = params;
