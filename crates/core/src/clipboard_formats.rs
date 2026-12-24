@@ -519,9 +519,19 @@ pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipb
             }
         }
     } else {
-        for chunk in body.split(|&b| b == 0) {
+        // Only NUL-terminated entries are complete paths: an
+        // unterminated tail is truncated damage (the wide branch
+        // likewise never flushes its unterminated `cur`), not a
+        // possibly shortened filename to paste.
+        let mut start = 0;
+        for (i, &b) in body.iter().enumerate() {
+            if b != 0 {
+                continue;
+            }
+            let chunk = &body[start..i];
+            start = i + 1;
             if chunk.is_empty() {
-                break;
+                break; // double NUL: end of list
             }
             if chunk.len() > MAX_CLIPBOARD_PATH_LEN {
                 out.skipped += 1;
@@ -1142,6 +1152,29 @@ mod tests {
             parsed.paths,
             paths(&["C:\\after.txt", "D:\\also-after.txt"])
         );
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_ansi_unterminated_tail_is_not_a_path() {
+        // Truncated ANSI payload: the final entry has no NUL
+        // terminator, so it is incomplete damage, not a path. The
+        // wide branch already drops an unterminated tail (`cur`
+        // never flushed); the ANSI branch must do the same instead
+        // of pasting a possibly truncated filename, keeping only
+        // the complete paths that precede the damage.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 16]); // pt.x, pt.y, fNC, fWide=0
+        bytes.extend_from_slice(b"C:\\complete.txt\0D:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.paths, paths(&["C:\\complete.txt"]));
+        // A lone unterminated entry yields no paths at all.
+        let mut lone: Vec<u8> = Vec::new();
+        lone.extend_from_slice(&20u32.to_le_bytes());
+        lone.extend_from_slice(&[0; 16]);
+        lone.extend_from_slice(b"C:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&lone, ClipboardEffect::Copy).unwrap();
+        assert!(parsed.paths.is_empty());
     }
 
     #[test]
