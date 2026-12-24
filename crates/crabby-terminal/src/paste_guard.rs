@@ -188,7 +188,16 @@ impl PasteReport {
     }
 
     pub fn should_confirm(&self) -> bool {
-        self.effective_risk() == PasteRisk::Danger && self.submitting_lines > 0
+        // An AutoSubmits finding means lines submit in any
+        // real report; a forged submitting_lines = 0 must
+        // not talk the confirmation down (proof25).
+        let submitting = self.submitting_lines > 0
+            || self
+                .findings
+                .iter()
+                .take(4096)
+                .any(|f| f.kind == FindingKind::AutoSubmits);
+        self.effective_risk() == PasteRisk::Danger && submitting
     }
 
     /// Compact status-bar summary, e.g.
@@ -221,6 +230,11 @@ impl PasteReport {
             } else {
                 labels.push(FindingKind::AutoSubmits.label());
             }
+        }
+        // A forged report with risk but no findings still
+        // owes the user a reason (proof25).
+        if labels.is_empty() {
+            labels.push("suspicious content");
         }
         let head = match risk {
             PasteRisk::Danger => "paste warning",
@@ -271,12 +285,35 @@ fn logical_lines(text: &str) -> Vec<(&str, bool)> {
 /// wrapper is spelled. The word after a wrapper (past its
 /// flags/assignments) is also a command-position word.
 const COMMAND_WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "exec", "xargs", "nice", "nohup", "time", "stdbuf",
+    "sudo",
+    "doas",
+    "env",
+    "command",
+    "exec",
+    "xargs",
+    "nice",
+    "nohup",
+    "time",
+    "stdbuf",
     "timeout",
     // Multicall binaries run the next word as the command:
     // `curl … | busybox sh` is a pipe into a shell
     // (proof 20).
-    "busybox", "toybox",
+    "busybox",
+    "toybox",
+    // Session/privilege/scheduling wrappers run the next
+    // word as a command too (proof24): `curl … | setsid
+    // sh` read the shell as a mere argument.
+    "setsid",
+    "pkexec",
+    "flock",
+    "ionice",
+    "taskset",
+    "unshare",
+    "systemd-run",
+    "runuser",
+    "capsh",
+    "setpriv",
 ];
 
 fn is_assignment(word: &str) -> bool {
@@ -379,11 +416,82 @@ fn command_words(line: &str) -> Vec<String> {
                 "timeout" => matches!(cur.as_str(), "-k" | "-s" | "--kill-after" | "--signal"),
                 "exec" => matches!(cur.as_str(), "-a"),
                 "time" => matches!(cur.as_str(), "-o" | "-f" | "--output" | "--format"),
+                // proof24's wrappers: their flag arguments
+                // are not the command word either (proof25).
+                "runuser" => matches!(
+                    cur.as_str(),
+                    "-u" | "-g" | "-G" | "-s" | "--user" | "--group" | "--supp-group" | "--shell"
+                ),
+                "pkexec" => matches!(cur.as_str(), "--user"),
+                "setpriv" => matches!(
+                    cur.as_str(),
+                    "--reuid"
+                        | "--regid"
+                        | "--groups"
+                        | "--inh-caps"
+                        | "--ambient-caps"
+                        | "--bounding-set"
+                        | "--securebits"
+                        | "--pdeathsig"
+                        | "--selinux-label"
+                        | "--apparmor-label"
+                ),
+                "taskset" => matches!(cur.as_str(), "-c" | "-p" | "--cpu-list" | "--pid"),
+                "ionice" => matches!(
+                    cur.as_str(),
+                    "-c" | "-n" | "-p" | "-u" | "--class" | "--data" | "--pid" | "--uid"
+                ),
+                "unshare" => matches!(
+                    cur.as_str(),
+                    "-S" | "-G"
+                        | "-R"
+                        | "-w"
+                        | "--setuid"
+                        | "--setgid"
+                        | "--map-user"
+                        | "--map-group"
+                        | "--map-users"
+                        | "--map-groups"
+                        | "--root"
+                        | "--wd"
+                        | "--propagation"
+                ),
+                "systemd-run" => matches!(
+                    cur.as_str(),
+                    "-u" | "--unit"
+                        | "-p"
+                        | "--property"
+                        | "-E"
+                        | "--setenv"
+                        | "--uid"
+                        | "--gid"
+                        | "--working-directory"
+                        | "--description"
+                        | "--slice"
+                        | "-M"
+                        | "--machine"
+                        | "-H"
+                        | "--host"
+                        | "--service-type"
+                        | "--timer-property"
+                        | "--on-active"
+                        | "--on-calendar"
+                ),
+                "flock" | "flock:lockfile" => {
+                    matches!(cur.as_str(), "-w" | "--wait" | "--timeout")
+                }
                 _ => false,
             };
             if flag_takes_arg {
                 *skip_wrapper_arg = true;
             }
+            cur.clear();
+            return;
+        }
+        // flock's first positional is the lockfile, not
+        // the command (`flock /tmp/lock sh`, proof25).
+        if *after_wrapper && wrapper_name.as_str() == "flock:lockfile" {
+            *wrapper_name = "flock".to_string();
             cur.clear();
             return;
         }
@@ -401,7 +509,11 @@ fn command_words(line: &str) -> Vec<String> {
         let base = basename(&word).to_ascii_lowercase();
         *after_wrapper = COMMAND_WRAPPERS.contains(&base.as_str());
         if *after_wrapper {
-            *wrapper_name = base;
+            *wrapper_name = if base == "flock" {
+                "flock:lockfile".to_string()
+            } else {
+                base
+            };
         }
         *at_command = *after_wrapper;
         words.push(word);
@@ -569,10 +681,25 @@ const FETCHERS: &[&str] = &[
 /// `eval "…"` for the command that will actually run.
 fn quoted_substrings(line: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\'' || c == '"' {
-            let inner: String = chars.by_ref().take_while(|&ch| ch != c).collect();
+            let mut inner = String::new();
+            let mut quote = c;
+            loop {
+                inner.extend(chars.by_ref().take_while(|&ch| ch != quote));
+                // Adjacent quoted fragments concatenate in
+                // shell: 'curl … | s''h' is one inner
+                // command ending in sh (proof24). Join
+                // fragments with no separator between them.
+                match chars.peek() {
+                    Some(&next) if next == '\'' || next == '"' => {
+                        quote = next;
+                        chars.next();
+                    }
+                    _ => break,
+                }
+            }
             if !inner.is_empty() && out.len() < 8 {
                 out.push(inner);
             }
@@ -601,6 +728,7 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
             out.push(path.to_string());
         }
     };
+    let mut output_dir: Option<String> = None;
     for (i, tok) in toks.iter().enumerate() {
         match tok.as_str() {
             // Tokens are lowercased, so `-O` arrives as
@@ -615,9 +743,14 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
                     }
                 }
             }
-            ">" => {
+            ">" | ">>" | "1>" | "1>>" | "&>" | "&>>" => {
                 if let Some(next) = toks.get(i + 1) {
                     push(next);
+                }
+            }
+            "--output-dir" => {
+                if let Some(next) = toks.get(i + 1) {
+                    output_dir = Some(next.clone());
                 }
             }
             _ => {
@@ -649,10 +782,10 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
                             push(next);
                         }
                     }
-                } else if let Some(path) = tok.strip_prefix('>') {
-                    if !path.is_empty() {
-                        push(path);
-                    }
+                } else if let Some(dir) = tok.strip_prefix("--output-dir=") {
+                    output_dir = Some(dir.to_string());
+                } else if let Some(path) = redirect_target(tok) {
+                    push(path);
                 }
             }
         }
@@ -681,7 +814,35 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
             }
         }
     }
+    // --output-dir relocates remote-name downloads
+    // (proof23): record the joined path too.
+    if let Some(dir) = output_dir {
+        let joined: Vec<String> = out
+            .iter()
+            .filter(|p| !p.contains('/'))
+            .map(|p| format!("{}/{p}", dir.trim_end_matches('/')))
+            .collect();
+        for path in joined {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
     out
+}
+
+/// Attached redirect target: `>tool`, `>>tool`, `1>tool`,
+/// `1>>tool`, `&>tool` (proof23). Fd 2 is stderr, not the
+/// downloaded body.
+fn redirect_target(tok: &str) -> Option<&str> {
+    let rest = tok
+        .strip_prefix("&>>")
+        .or_else(|| tok.strip_prefix("&>"))
+        .or_else(|| tok.strip_prefix("1>>"))
+        .or_else(|| tok.strip_prefix("1>"))
+        .or_else(|| tok.strip_prefix(">>"))
+        .or_else(|| tok.strip_prefix('>'))?;
+    (!rest.is_empty()).then_some(rest)
 }
 
 /// Analyse `text`. `bracketed` says whether the focused

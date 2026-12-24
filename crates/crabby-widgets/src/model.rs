@@ -326,11 +326,18 @@ fn is_forbidden_text_char(c: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{061c}' | '\u{00ad}'
+        | '\u{034f}' | '\u{180b}'..='\u{180e}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0000}'..='\u{e00ff}' | '\u{2800}' | '\u{3164}'
+        // Hangul/Khmer fillers, interlinear anchors and
+        // supplementary variation selectors (proof16);
+        // proof22 tag/format holes (proof23); main's
+        // shorthand/musical/Egyptian/noncharacter ranges.
+        | '\u{115f}' | '\u{1160}' | '\u{ffa0}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{fff0}'..='\u{fffb}' | '\u{fffc}'
         | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+        | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 
 fn clean_line(s: &str) -> String {
@@ -490,17 +497,33 @@ impl Board {
 
     pub fn remove(&mut self, id: u64) -> Result<WidgetInstance, String> {
         match self.index_of(id) {
-            Some(pos) => Ok(self.widgets.remove(pos)),
+            Some(pos) => {
+                let removed = self.widgets.remove(pos);
+                // Consume forged duplicate twins too
+                // (proof24): success must mean the id is gone.
+                self.widgets.retain(|w| w.id != id);
+                Ok(removed)
+            }
             None => Err(format!("no widget with id {id}")),
+        }
+    }
+
+    /// Duplicate ids are ambiguous: id-addressed mutations
+    /// other than remove refuse rather than acting on the
+    /// first twin and reporting success (proof24).
+    fn unique_index(&self, id: u64) -> Result<usize, String> {
+        let mut found = self.widgets.iter().enumerate().filter(|(_, w)| w.id == id);
+        match (found.next(), found.next()) {
+            (Some((pos, _)), None) => Ok(pos),
+            (Some(_), Some(_)) => Err(format!("duplicate widget id {id}")),
+            _ => Err(format!("no widget with id {id}")),
         }
     }
 
     /// Move a widget `delta` places in board order (negative =
     /// earlier). Clamped at both ends; returns the new index.
     pub fn move_by(&mut self, id: u64, delta: i64) -> Result<usize, String> {
-        let from = self
-            .index_of(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let from = self.unique_index(id)?;
         // Saturating: delta may be i64::MIN/MAX from an agent.
         let to = (from as i64)
             .saturating_add(delta)
@@ -512,9 +535,7 @@ impl Board {
 
     /// Move a widget to an absolute board-order index (clamped).
     pub fn move_to(&mut self, id: u64, index: usize) -> Result<usize, String> {
-        let from = self
-            .index_of(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let from = self.unique_index(id)?;
         let to = index.min(self.widgets.len() - 1);
         let w = self.widgets.remove(from);
         self.widgets.insert(to, w);
@@ -522,9 +543,8 @@ impl Board {
     }
 
     pub fn resize(&mut self, id: u64, size: WidgetSize) -> Result<WidgetSize, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
+        let w = &mut self.widgets[pos];
         let before = w.size;
         w.size = size;
         Ok(before)
@@ -533,9 +553,8 @@ impl Board {
     /// Replace a widget's configuration (sanitised on the way
     /// in). Returns the previous configuration for undo notes.
     pub fn configure(&mut self, id: u64, config: WidgetConfig) -> Result<WidgetConfig, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
+        let w = &mut self.widgets[pos];
         let kind = w.kind;
         let before = std::mem::replace(&mut w.config, config.sanitised_for_kind(kind));
         Ok(before)
@@ -549,9 +568,7 @@ impl Board {
         if self.widgets.len() >= MAX_WIDGETS {
             return Err(format!("board is full ({MAX_WIDGETS} widgets)"));
         }
-        let pos = self
-            .index_of(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
         let mut copy = self.widgets[pos].clone();
         copy.id = self.alloc_id()?;
         // Sanitise the copy (proof17): a forged spoof title
@@ -623,9 +640,8 @@ impl Board {
     }
 
     fn notes_mut(&mut self, id: u64) -> Result<&mut WidgetInstance, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
+        let w = &mut self.widgets[pos];
         if w.kind != WidgetKind::Notes {
             return Err(format!("widget {id} is not a notes widget"));
         }
@@ -1445,5 +1461,39 @@ mod proof22_tests {
         assert!(r.is_stale(-100_000));
         assert_eq!(r.next_due_in(-100_000), Some(0));
         assert_ne!(r.staleness_label(-100_000), "Live");
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_title_spoof_ranges_stripped() {
+        assert_eq!(sanitise_title("a\u{fff0}b\u{e0000}c\u{e0080}d"), "abcd");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_remove_consumes_duplicate_id_twins() {
+        let mut board = Board::starter();
+        let id = board.widgets[0].id;
+        board.widgets[1].id = id;
+        board.remove(id).unwrap();
+        assert!(
+            board.widgets.iter().all(|w| w.id != id),
+            "duplicate twin survived remove"
+        );
+        // Other id mutations refuse ambiguous twins instead of
+        // acting on the first and reporting success.
+        let mut board = Board::starter();
+        let id = board.widgets[0].id;
+        board.widgets[1].id = id;
+        assert!(
+            board.move_by(id, 1).is_err(),
+            "move_by acted on ambiguous twin"
+        );
     }
 }

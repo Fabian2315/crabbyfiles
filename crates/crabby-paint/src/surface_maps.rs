@@ -88,12 +88,14 @@ pub fn height_field(
             .iter()
             .map(|&px| {
                 let mut h = height_of(px, source).clamp(0.0, 1.0);
-                if invert && px >> 24 != 0 {
-                    h = 1.0 - h;
+                if invert {
+                    // Invert the premultiplied height
+                    // (proof25): alpha - h, so alpha-1
+                    // black is near 0, not the tallest
+                    // surface; opaque inverts as 1 - h and
+                    // transparent stays 0 (proof19).
+                    h = (px >> 24) as f32 / 255.0 - h;
                 }
-                // Transparent pixels stay height 0 even
-                // inverted: invisible pixels are not the
-                // tallest surface (proof19).
                 h.powf(gamma)
             })
             .collect(),

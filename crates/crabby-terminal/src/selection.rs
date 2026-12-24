@@ -467,6 +467,11 @@ pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
     {
         return None;
     }
+    // Exact-fit boundary (proof23): half-cap each side
+    // plus the clicked char is MAX_WORD_CHARS + 1.
+    if end - start + 1 > MAX_WORD_CHARS {
+        return None;
+    }
     while end > start && matches!(chars[end], '.' | ':') && chars[end - 1].is_alphanumeric() {
         end -= 1;
     }

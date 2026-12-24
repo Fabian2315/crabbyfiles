@@ -382,6 +382,21 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
                 "patch line {lineno}: binary patches are not supported"
             ));
         }
+        // Mode changes and copies cannot be carried by
+        // FilePatch (proof23: they were skipped as preamble
+        // and the executable-bit change / copy silently
+        // vanished while the text hunks applied cleanly).
+        // `new file mode` / `deleted file mode` stay legal:
+        // the ---/dev/null hunks already represent those.
+        if line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("copy from ")
+            || line.starts_with("copy to ")
+        {
+            return Err(format!(
+                "patch line {lineno}: mode changes and copies are not supported"
+            ));
+        }
         if line.starts_with("diff --git ") {
             finish_file(&mut patch, &mut current);
             if patch.files.len() >= MAX_PATCH_FILES {
@@ -1008,6 +1023,25 @@ pub fn apply_patch(
                     ));
                 }
             }
+            // The converse (proof23): no marker asserts the
+            // final old line IS terminated. Applying to an
+            // unterminated file silently added the newline
+            // and reported success.
+            if !last_old.no_newline_after && trim_r == 0 && reaches_eof && !trailing {
+                return Err(format!(
+                    "hunk {} expects a final newline, but the text has none",
+                    hunk_idx + 1
+                ));
+            }
+        } else if trim_r == 0 && reaches_eof && !trailing && working_len > 0 {
+            // Pure insertion at an unterminated EOF: a real
+            // patch carries the last line as context/delete
+            // with its marker; this shape would silently
+            // terminate it.
+            return Err(format!(
+                "hunk {} inserts at an unterminated end of file with no context line",
+                hunk_idx + 1
+            ));
         }
         if old_side[..old_side.len().saturating_sub(1)]
             .iter()

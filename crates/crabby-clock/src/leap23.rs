@@ -141,6 +141,92 @@ fn ok23(value: f64) -> Option<f64> {
     }
 }
 
+/// Product of `numerators` over product of `denominators`,
+/// computed on mantissas with a summed binary exponent so
+/// intermediates neither underflow to a false 0 nor
+/// overflow to a false inf/None when the true quotient is
+/// representable (proof 25). `exp_offset` adds a further
+/// power of two (for exp(-y) factors decomposed by the
+/// caller). A zero numerator yields 0; a zero denominator
+/// yields infinity, matching plain division.
+fn scaled_prod_div23(numerators: &[f64], denominators: &[f64]) -> f64 {
+    scaled_prod_div_exp23(numerators, denominators, 0)
+}
+
+#[allow(dead_code)]
+fn scaled_prod_div_exp23(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
+    fn decompose(value: f64) -> (f64, i32) {
+        // (mantissa in [1, 2), exponent) for finite nonzero.
+        let mut value = value;
+        let mut adjust = 0i32;
+        if value.abs() < f64::MIN_POSITIVE {
+            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+            adjust = -64;
+        }
+        let bits = value.abs().to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+        (mantissa, exponent)
+    }
+    let mut sign = 1.0f64;
+    let mut mantissa = 1.0f64;
+    let mut exponent = exp_offset;
+    for &value in numerators {
+        if value == 0.0 {
+            return 0.0;
+        }
+        if !value.is_finite() {
+            return value;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa *= m;
+        exponent += e;
+        if mantissa >= 2.0 {
+            mantissa /= 2.0;
+            exponent += 1;
+        }
+    }
+    for &value in denominators {
+        if value == 0.0 {
+            return sign * f64::INFINITY;
+        }
+        if !value.is_finite() {
+            return 0.0;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa /= m;
+        exponent -= e;
+        if mantissa < 1.0 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+    }
+    // Split the power of two so subnormal results round
+    // correctly instead of flushing through powi's 0.
+    sign * mantissa * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2)
+}
+
+/// `exp(-y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, for `y >= 0`: the plain
+/// exponential underflows to 0 past y ~ 745 although a
+/// large prefactor can bring the product back into range.
+#[allow(dead_code)]
+fn exp_neg_parts23(y: f64) -> (f64, i32) {
+    if y == 0.0 {
+        return (1.0, 0);
+    }
+    if !(y < 1.0e6) {
+        // Decay beyond any prefactor's range: exactly 0
+        // after scaling, never NaN from an infinite y.
+        return (1.0, -2_000_000);
+    }
+    let q = -y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
 /// `ln(a / b)` for positive, capped `a`/`b`, without
 /// forming the ratio: `a / b` can overflow to infinity
 /// (or underflow to zero) while the log ratio is a tame
@@ -1747,8 +1833,21 @@ pub fn consecutive_b_peak_time23(k1: f64, k2: f64) -> Option<f64> {
 
 /// Peak intermediate concentration in a consecutive chain.
 pub fn consecutive_b_peak_conc23(initial_a: f64, k1: f64, k2: f64) -> Option<f64> {
-    let t = consecutive_b_peak_time23(k1, k2)?;
-    Some(consecutive_chain23(initial_a, k1, k2, t)?.b)
+    if !nonnegative23(initial_a, 1.0e15) || !positive23(k1, 1.0e15) || !positive23(k2, 1.0e15) {
+        return None;
+    }
+    // Closed form B_max = A0 * exp(ln(k1/k2) / (1 - k1/k2)),
+    // written -(k2/(k2-k1)) * ln1p((k2-k1)/k1) so near-equal
+    // rates keep precision. Evaluating the chain at the
+    // peak time refused when that time overflowed (tiny
+    // equal rates) although B_max = A0/e is tame (proof 25).
+    let exponent = if k1 == k2 {
+        -1.0
+    } else {
+        let d = k2 - k1;
+        -(k2 / d) * (d / k1).ln_1p()
+    };
+    ok23(initial_a * exponent.exp())
 }
 
 /// Reversible first-order A <-> B: equilibrium fraction
@@ -1817,8 +1916,12 @@ pub fn eyring_rate23(temperature_k: f64, delta_g_activation_j_mol: f64) -> Optio
     if !positive23(temperature_k, 1.0e6) || !finite_in23(delta_g_activation_j_mol, -1.0e7, 1.0e7) {
         return None;
     }
-    let prefactor = BOLTZMANN23 * temperature_k / (2.0 * std::f64::consts::PI * HBAR23);
-    ok23(prefactor * (-delta_g_activation_j_mol / (GAS_CONSTANT23 * temperature_k)).exp())
+    // Log domain: the prefactor underflows at tiny T
+    // although the Boltzmann factor brings the rate back
+    // into range (proof 25).
+    let ln_prefactor =
+        (BOLTZMANN23 / (2.0 * std::f64::consts::PI * HBAR23)).ln() + temperature_k.ln();
+    ok23((ln_prefactor - delta_g_activation_j_mol / (GAS_CONSTANT23 * temperature_k)).exp())
 }
 
 /// Activation free energy implied by an Eyring rate, J/mol.
@@ -1826,8 +1929,12 @@ pub fn eyring_delta_g23(temperature_k: f64, rate_per_sec: f64) -> Option<f64> {
     if !positive23(temperature_k, 1.0e6) || !positive23(rate_per_sec, 1.0e30) {
         return None;
     }
-    let prefactor = BOLTZMANN23 * temperature_k / (2.0 * std::f64::consts::PI * HBAR23);
-    ok23(-GAS_CONSTANT23 * temperature_k * (rate_per_sec / prefactor).ln())
+    // Log domain: rate/prefactor overflowed (prefactor
+    // underflows at tiny T) although the log ratio and
+    // dG are representable (proof 25).
+    let ln_prefactor =
+        (BOLTZMANN23 / (2.0 * std::f64::consts::PI * HBAR23)).ln() + temperature_k.ln();
+    ok23(-GAS_CONSTANT23 * temperature_k * (rate_per_sec.ln() - ln_prefactor))
 }
 
 /// Activation free energy from enthalpy and entropy,
@@ -1852,7 +1959,7 @@ pub fn michaelis_menten_rate23(vmax: f64, km: f64, substrate: f64) -> Option<f64
     {
         return None;
     }
-    ok23(vmax * substrate / (km + substrate))
+    ok23(scaled_prod_div23(&[vmax, substrate], &[km + substrate]))
 }
 
 /// Integrated Michaelis-Menten time to consume substrate
@@ -1960,7 +2067,7 @@ pub fn noncompetitive_apparent_vmax23(vmax: f64, inhibitor: f64, ki: f64) -> Opt
     }
     // vmax*ki/(ki + I): forming 1 + I/ki overflowed to
     // inf for tiny ki and collapsed the result to 0.
-    ok23(vmax * ki / (ki + inhibitor))
+    ok23(scaled_prod_div23(&[vmax, ki], &[ki + inhibitor]))
 }
 
 /// Apparent Vmax and Km under uncompetitive inhibition:
@@ -1976,8 +2083,10 @@ pub fn uncompetitive_apparent23(vmax: f64, km: f64, inhibitor: f64, ki: f64) -> 
     // Both scaled by ki/(ki + I); the formed factor
     // 1 + I/ki overflowed to inf for tiny ki, collapsing
     // both apparent values to 0 (proof round 12).
-    let vmax_app = vmax * ki / (ki + inhibitor);
-    let km_app = km * ki / (ki + inhibitor);
+    // Scaled: vmax*ki / km*ki underflowed to 0 although
+    // the apparent values are representable (proof 25).
+    let vmax_app = scaled_prod_div23(&[vmax, ki], &[ki + inhibitor]);
+    let km_app = scaled_prod_div23(&[km, ki], &[ki + inhibitor]);
     (vmax_app.is_finite() && km_app.is_finite()).then_some((vmax_app, km_app))
 }
 
@@ -1987,7 +2096,7 @@ pub fn cheng_prusoff_ki23(ic50: f64, substrate: f64, km: f64) -> Option<f64> {
     if !positive23(ic50, 1.0e15) || !nonnegative23(substrate, 1.0e15) || !positive23(km, 1.0e15) {
         return None;
     }
-    ok23(ic50 * km / (km + substrate))
+    ok23(scaled_prod_div23(&[ic50, km], &[km + substrate]))
 }
 
 /// Hill response `Vmax S^n / (K^n + S^n)`; `K` is the
@@ -2034,7 +2143,10 @@ pub fn hill_coefficient23(f1: f64, s1: f64, f2: f64, s2: f64) -> Option<f64> {
     {
         return None;
     }
-    ok23(((f2 / (1.0 - f2)) / (f1 / (1.0 - f1))).ln() / (s2 / s1).ln())
+    // Log-ratio form: the odds ratio and s2/s1 each
+    // overflow/underflow although their logs are tame
+    // (proof 25).
+    ok23(log_ratio23(f2 / (1.0 - f2), f1 / (1.0 - f1)) / log_ratio23(s2, s1))
 }
 
 /// Lineweaver-Burk estimates from `(substrate, rate)`
@@ -2886,7 +2998,9 @@ pub fn mutation_selection_balance_recessive23(
     if !nonnegative23(mutation_rate, 1.0) || !positive23(selection_coeff, 100.0) {
         return None;
     }
-    ok23((mutation_rate / selection_coeff).sqrt())
+    // A balance above 1 is not a frequency (proof 23).
+    let balance = (mutation_rate / selection_coeff).sqrt();
+    (balance <= 1.0).then(|| ok23(balance)).flatten()
 }
 
 /// Mutation-selection balance for a deleterious dominant
@@ -2898,7 +3012,8 @@ pub fn mutation_selection_balance_dominant23(
     if !nonnegative23(mutation_rate, 1.0) || !positive23(selection_coeff, 100.0) {
         return None;
     }
-    ok23(mutation_rate / selection_coeff)
+    let balance = mutation_rate / selection_coeff;
+    (balance <= 1.0).then(|| ok23(balance)).flatten()
 }
 
 /// Hardy-Weinberg genotype frequencies `(AA, Aa, aa)` for

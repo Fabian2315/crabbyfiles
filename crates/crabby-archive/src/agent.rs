@@ -199,16 +199,88 @@ fn resolve_lexical(p: &Path) -> PathBuf {
 /// `.env ` and `.ssh ` are the credential names there,
 /// and invisible-format characters do not launder them.
 fn sensitive_name(name: &str) -> bool {
+    // Trailing dot/space/Unicode-space noise does not
+    // launder a credential name either: `.npmrc.bak ` and
+    // `#.npmrc# ` are the same files on Windows and in
+    // every trim-happy reader.
+    let name = name.trim_end_matches(|c: char| {
+        c == '.'
+            || c == ' '
+            || matches!(
+                c,
+                '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                    ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            )
+    });
     // Backup/temp suffixes do not launder a credential
     // name: `.npmrc.bak` carries the same secrets.
+    // Editor autosave wrapper (`#name#`) likewise.
+    if name.len() > 2 && name.starts_with('#') && name.ends_with('#') {
+        if sensitive_name(&name[1..name.len() - 1]) {
+            return true;
+        }
+    }
     let lower_name = name.to_ascii_lowercase();
     for suffix in [
-        ".bak", ".old", ".orig", ".save", ".swp", ".tmp", ".temp", ".backup", "~",
+        ".bak",
+        ".old",
+        ".orig",
+        ".save",
+        ".swp",
+        ".swo",
+        ".swx",
+        ".tmp",
+        ".temp",
+        ".backup",
+        ".bkp",
+        ".bk",
+        ".rej",
+        ".copy",
+        ".dpkg-old",
+        ".dpkg-new",
+        ".rpmnew",
+        ".rpmsave",
+        ".pacnew",
+        ".pacsave",
+        ".ucf-old",
+        // A compressed credential file carries the same
+        // secrets one decode later.
+        ".gz",
+        ".zip",
+        ".xz",
+        ".bz2",
+        ".zst",
+        ".7z",
+        ".rar",
+        ".tgz",
+        ".disabled",
+        ".inactive",
+        ".enc",
+        ".txt",
+        "~",
     ] {
         if lower_name.ends_with(suffix) && name.len() > suffix.len() {
             if sensitive_name(&name[..name.len() - suffix.len()]) {
                 return true;
             }
+        }
+    }
+    if lower_name.len() > 2
+        && lower_name.as_bytes()[lower_name.len() - 2] == b'.'
+        && lower_name.as_bytes()[lower_name.len() - 1].is_ascii_digit()
+        && sensitive_name(&name[..name.len() - 2])
+    {
+        return true;
+    }
+    // Multi-digit rotation suffixes (`.12`, `.20261223`)
+    // likewise.
+    if let Some((head, digits)) = lower_name.rsplit_once('.') {
+        if !head.is_empty()
+            && digits.len() >= 2
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && sensitive_name(&name[..head.len()])
+        {
+            return true;
         }
     }
     // Unicode spaces (NBSP and friends) around a component
@@ -296,9 +368,56 @@ fn sensitive_name(name: &str) -> bool {
         "my.cnf",
         ".htdigest",
         "wg0.conf",
+        "auth.json",
+        "credentials.json",
+        "my-credentials.json",
+        "aws_credentials",
+        "nuget.config",
+        "local.properties",
+        ".mylogin.cnf",
+        "adbkey",
+        ".envrc",
+        "wpa_supplicant.conf",
+        ".wpa_supplicant.conf",
+        ".sops.yaml",
+        "sops.yaml",
+        ".sops.yml",
+        "sops.yml",
+        ".consul-token",
+        ".nomad-token",
+        "access-token",
+        "refresh-token",
+        "auth-token.txt",
+        "api-token.txt",
+        ".github_token",
+        "github_token",
+        ".gitlab-token",
+        ".vault-token",
+        ".terraformrc",
+        "kubeconfig",
+        ".dockerconfigjson",
+        "dockerconfigjson",
+        ".gnupg",
+        "gnupg",
     ];
     let folded_lower = folded.to_ascii_lowercase();
+    // Hyphen spellings of the underscore credential names,
+    // and generic-suffix credential stores.
+    let hyphen_folded = folded_lower.replace('-', "_");
     if EXTRA_SENSITIVE.contains(&folded_lower.as_str())
+        || matches!(
+            hyphen_folded.as_str(),
+            "api_key.txt"
+                | "access_token.json"
+                | "auth_token.json"
+                | "private_key"
+                | "secret_key.txt"
+        )
+        || folded_lower.ends_with(".nmconnection")
+        || folded_lower.ends_with(".age")
+        || folded_lower.ends_with(".agekey")
+        || folded_lower.ends_with(".kubeconfig")
+        || folded_lower.ends_with(".tfstate")
         || folded_lower.ends_with(".har")
         || folded_lower.ends_with(".kdb")
         || folded_lower.ends_with(".keyring")
@@ -339,16 +458,65 @@ fn sensitive_component(rel: &Path) -> Option<String> {
     let normalized = text
         .replace(['\u{ff0f}', '\u{ff3c}'], "/")
         .replace('\\', "/");
-    let components: Vec<&str> = normalized.split('/').collect();
+    let components: Vec<&str> = normalized
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
     // Credential files whose bare name is generic are
     // judged by their parent directory (gh hosts.yml,
-    // docker config.json, wireguard *.conf).
+    // docker config.json, wireguard *.conf). Pair judging
+    // gets the same normalization as single names: backup
+    // suffixes, trailing dots/spaces, fullwidth and fold
+    // spellings, and a leading dot on the parent directory
+    // (`.docker/`, `.git/`) do not launder the pair.
+    fn pair_part(part: &str) -> String {
+        // An ADS spelling (`hosts.yml:evil`) names a
+        // stream of the credential file itself.
+        let part = part.split(':').next().unwrap_or(part);
+        let mut part = part.trim_end_matches(['.', ' ']).to_string();
+        // Editor autosave wrapper (`#hosts.yml#`) likewise.
+        if part.len() > 2 && part.starts_with('#') && part.ends_with('#') {
+            part = part[1..part.len() - 1].to_string();
+        }
+        loop {
+            let lower = part.to_ascii_lowercase();
+            let mut stripped = false;
+            for suffix in [
+                ".bak", ".old", ".orig", ".save", ".swp", ".swo", ".swx", ".tmp", ".temp", ".copy",
+                ".gz", ".zip", ".xz", ".bz2", ".zst", ".7z", ".rar", ".tgz", "~",
+            ] {
+                if lower.ends_with(suffix) && part.len() > suffix.len() {
+                    part.truncate(part.len() - suffix.len());
+                    part = part.trim_end_matches(['.', ' ']).to_string();
+                    stripped = true;
+                }
+            }
+            if !stripped {
+                break;
+            }
+        }
+        crate::analysis::destination_fold(&part)
+    }
     for pair in components.windows(2) {
-        let parent = pair[0].to_ascii_lowercase();
-        let leaf = pair[1].to_ascii_lowercase();
+        let parent = pair_part(pair[0]);
+        let parent = parent.strip_prefix('.').unwrap_or(&parent).to_string();
+        let leaf = pair_part(pair[1]);
         if (parent == "gh" && leaf == "hosts.yml")
             || (parent == "docker" && leaf == "config.json")
             || (parent == "wireguard" && leaf.ends_with(".conf"))
+            || (parent == "git" && leaf == "config")
+            || (parent == "hg" && leaf == "hgrc")
+            || (parent == "kube" && leaf == "config")
+            || (parent == "aws" && leaf == "credentials")
+            || (parent == "cargo" && matches!(leaf.as_str(), "credentials" | "credentials.toml"))
+            || (parent == "composer" && leaf == "auth.json")
+            || (parent == "gem" && leaf == "credentials")
+            || (parent == "m2" && matches!(leaf.as_str(), "settings.xml" | "settings-security.xml"))
+            || (matches!(parent.as_str(), "sbt" | "ivy2") && leaf == ".credentials")
+            || (parent == "fly" && leaf == "config.yml")
+            || (parent == "glab-cli" && leaf == "config.yml")
+            || (parent == "gcloud" && leaf == "credentials.db")
+            || (parent == "azure" && leaf == "azureprofile.json")
         {
             return Some(pair[1].to_string());
         }
@@ -1215,6 +1383,24 @@ impl AgentApi {
                         ));
                     }
                 }
+                // Parent-judged pairs inside the tree
+                // (`tree/gh/hosts.yml`): the basename alone
+                // is benign, so judge the descendant's path
+                // relative to the granted root and to the
+                // source's parent (the archive entry shape).
+                for base in [Some(root_abs), canonical.parent()] {
+                    if let Some(rel) = base.and_then(|b| path.strip_prefix(b).ok()) {
+                        if let Some(name) = sensitive_component(rel) {
+                            return Err(refuse(
+                                self,
+                                format!(
+                                    "sensitive file name {name:?} inside {} is denied by default",
+                                    src.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
             // A hardlink inside the root to a file outside it
             // canonicalizes inside the root; its content is
@@ -1340,10 +1526,22 @@ impl AgentApi {
             );
             return Err("empty extract selection".into());
         }
+        // The joined destination is judged too: extracting
+        // a benign `hosts.yml` into a `gh/` dest plants the
+        // credential pair neither half triggers alone.
+        let dest_rel = self
+            .allowed_root
+            .as_deref()
+            .map(|root| resolve_lexical(root))
+            .and_then(|root| dest.strip_prefix(&root).ok().map(|r| r.to_path_buf()))
+            .unwrap_or_default();
         for idx in &selected {
             if let Some(entry_name) = self.doc.entries.get(*idx).map(|e| e.name.clone()) {
                 let rel = PathBuf::from(entry_name.replace('\\', "/"));
-                if let Some(name) = sensitive_component(&rel) {
+                let joined = dest_rel.join(&rel);
+                if let Some(name) =
+                    sensitive_component(&rel).or_else(|| sensitive_component(&joined))
+                {
                     self.log(
                         now,
                         action,
@@ -1881,6 +2079,38 @@ impl AgentApi {
                         return Err(format!(
                             "rename target contains sensitive name {name:?}; denied by default"
                         ));
+                    }
+                    // Renaming a folder re-roots its subtree:
+                    // `x/` (holding hosts.yml) renamed to
+                    // `gh/` plants the credential pair.
+                    if let Some(entry) = self.doc.entries.get(*index) {
+                        if entry.is_dir {
+                            // Only a direct child leaf can
+                            // complete a parent-judged pair
+                            // with the new folder name; deeper
+                            // pairs already exist in the kept
+                            // names judged above. Judging every
+                            // resulting name was quadratic on a
+                            // subtree flood.
+                            for other in &self.doc.entries {
+                                if let Some(suffix) =
+                                    crate::analysis::subtree_suffix(&entry.name, &other.name)
+                                {
+                                    if suffix.contains('/') {
+                                        continue;
+                                    }
+                                    let resulting =
+                                        format!("{}/{}", new_name.trim_end_matches('/'), suffix);
+                                    let rel = PathBuf::from(resulting.replace('\\', "/"));
+                                    if let Some(name) = sensitive_component(&rel) {
+                                        self.log(now, "edit", format!("refused: rename would plant sensitive name {name:?}"), false, "no state changed");
+                                        return Err(format!(
+                                            "rename would plant sensitive name {name:?}; denied by default"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                     model_ops.push(EditOp::Rename {
                         index: *index,

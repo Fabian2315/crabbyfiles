@@ -5,9 +5,9 @@ Updated: 2026-12-17 (dashboard + CI truth pass, chief shared duty)
 ## v0.2.0 download documentation (2026-12-24)
 
 - [#1040](https://github.com/crabbyfiles/crabbyfiles/issues/1040): README
-  and install docs link to the published Windows and Linux portable
-  zips and checksums. macOS binaries and a Windows release installer
-  remain unavailable in v0.2.0.
+  and install docs link to the published Windows, Linux, and macOS beta
+  portable zips and their platform checksums. Windows installer builds
+  are not published in the v0.2.0 release.
 
 ## Truth pass 2026-12-17 ~15:30 EST (main b7ca2cf7)
 

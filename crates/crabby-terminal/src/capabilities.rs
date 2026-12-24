@@ -598,6 +598,16 @@ pub fn parse_da2(input: &[u8]) -> Option<SecondaryDa> {
 /// and conformance ≥ 62 implies alternate screen / cursor shape
 /// era behaviour. Deliberately conservative.
 pub fn apply_da1(caps: &mut Capabilities, da: &DeviceAttributes) {
+    // Conformance outside the modelled domain (61..=65,
+    // as vt_geometry::Conformance accepts) is not a
+    // response any terminal in the domain sent; it
+    // confirms nothing, features included (proof25).
+    if da
+        .conformance
+        .is_some_and(|level| !(61..=65).contains(&level))
+    {
+        return;
+    }
     if da.features.contains(&4) {
         caps.observe(Feature::Sixel, Support::Confirmed);
     }
@@ -635,17 +645,20 @@ impl ModeStatus {
     }
 }
 
-/// Parse a DECRQM response, returning `(mode, status)`. Accepts
-/// the DEC private form (`CSI ? … $ y`); the ANSI form
-/// (`CSI mode ; status $ y`) parses too.
+/// Parse a DECRQM response, returning `(mode, status)`.
+/// DEC private form only (`CSI ? … $ y`): the returned bare
+/// number is folded through the DEC feature map by
+/// [`apply_decrqm`], so accepting the ANSI form (whose mode
+/// numbers live in a different space) would confirm DEC
+/// features nobody reported (proof24). Prefix-less text is
+/// not a reply either.
 pub fn parse_decrqm(input: &[u8]) -> Option<(u32, ModeStatus)> {
     let text = std::str::from_utf8(input).ok()?;
     let body = text
         .strip_prefix("\x1b[")
-        .or_else(|| text.strip_prefix("\u{9b}"))
-        .unwrap_or(text);
+        .or_else(|| text.strip_prefix("\u{9b}"))?;
     let body = body.strip_suffix("$y")?;
-    let body = body.strip_prefix('?').unwrap_or(body);
+    let body = body.strip_prefix('?')?;
     let mut parts = body.split(';');
     // Canonical decimal only, mode in the registry domain:
     // `+2026`, `02026` and mode 100000 are not DECRQM replies
@@ -661,7 +674,7 @@ pub fn parse_decrqm(input: &[u8]) -> Option<(u32, ModeStatus)> {
         raw.parse().ok()
     };
     let mode: u32 = canonical(parts.next()?)?;
-    if mode > crate::mode_report::MAX_MODE_NUMBER {
+    if mode == 0 || mode > crate::mode_report::MAX_MODE_NUMBER {
         return None;
     }
     let status: u32 = canonical(parts.next()?)?;

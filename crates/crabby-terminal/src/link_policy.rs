@@ -256,8 +256,20 @@ impl LinkPlan {
             && parsed.port != Some(0)
             && match scheme {
                 "http" | "https" => valid_host(&parsed.host),
-                "file" => parsed.host.is_empty() || valid_host(&parsed.host),
-                "mailto" => parsed.host.is_empty() && parsed.port.is_none(),
+                // Parser emits path=before_query, non-empty
+                // for file; a forged empty/?-carrying path
+                // is not a parser shape (proof23).
+                "file" => {
+                    (parsed.host.is_empty() || valid_host(&parsed.host))
+                        && !parsed.path.is_empty()
+                        && !parsed.path.contains(['?', '#'])
+                }
+                "mailto" => {
+                    parsed.host.is_empty()
+                        && parsed.port.is_none()
+                        && !parsed.path.contains(['?', '#'])
+                        && valid_mailto_address(&parsed.path)
+                }
                 _ => false,
             }
             && self.display_host
@@ -380,10 +392,16 @@ fn derived_risks(parsed: &ParsedUri) -> Vec<Risk> {
         let last_segment = last_segment.trim_end_matches(['.', ' ', '\t']);
         let stem = last_segment.split(':').next().unwrap_or(last_segment);
         let ext = stem.rsplit('.').next().unwrap_or("");
-        let unc_path = normalised.strip_prefix("//").is_some_and(|rest| {
-            let net_host = rest.split('/').next().unwrap_or("");
-            !net_host.is_empty() && net_host != "localhost"
-        });
+        // Collapse the leading slash run first (proof25):
+        // percent-decoding can create a third slash, and
+        // stripping exactly "//" left an empty host.
+        let unc_path = {
+            let slashes = normalised.len() - normalised.trim_start_matches('/').len();
+            slashes >= 2 && {
+                let net_host = normalised[slashes..].split('/').next().unwrap_or("");
+                !net_host.is_empty() && net_host != "localhost"
+            }
+        };
         if EXECUTABLE_EXTS.contains(&ext)
             || (!host.is_empty() && host != "localhost")
             || unc_path
@@ -489,23 +507,7 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
             "mailto" => {
                 // A real address shape (proof 20): a@b and
                 // a@b..co planned Open before.
-                let address = before_query;
-                let ok = address.split_once('@').is_some_and(|(user, domain)| {
-                    !user.is_empty()
-                        && !user.starts_with('.')
-                        && !user.ends_with('.')
-                        && !user.contains("..")
-                        && domain.split('.').count() >= 2
-                        && domain.split('.').all(|label| {
-                            !label.is_empty()
-                                && !label.starts_with('-')
-                                && !label.ends_with('-')
-                                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
-                        })
-                        && domain.rsplit('.').next().is_some_and(|tld| {
-                            tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic())
-                        })
-                });
+                let ok = valid_mailto_address(before_query);
                 if !ok {
                     return None;
                 }
@@ -523,6 +525,52 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
             has_fragment,
         })
     }
+}
+
+fn valid_mailto_address(address: &str) -> bool {
+    address.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty()
+            && !user.starts_with('.')
+            && !user.ends_with('.')
+            && !user.contains("..")
+            // Local-part charset (proof25): '%' let
+            // percent-encoded CRLF/? smuggle mail headers
+            // past the MailtoWithHeaders risk, and ':'/'/'
+            // are not address characters either.
+            && user.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '.' | '!'
+                            | '#'
+                            | '$'
+                            | '&'
+                            | '\''
+                            | '*'
+                            | '+'
+                            | '-'
+                            | '='
+                            | '^'
+                            | '_'
+                            | '`'
+                            | '{'
+                            | '|'
+                            | '}'
+                            | '~'
+                    )
+            })
+            && domain.split('.').count() >= 2
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+            })
+            && domain
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
+    })
 }
 
 /// A real IPv6 literal, optionally with an RFC 6874
@@ -899,8 +947,23 @@ pub fn visible_text_host(text: &str) -> Option<String> {
         }
     }
     // Bare host form: labels of [a-z0-9-] with at least one dot,
-    // optionally followed by /path.
-    let host_part = t.split('/').next().unwrap_or("");
+    // optionally followed by /path. A scheme prefix is
+    // stripped first (proof24): https://bank.example./…
+    // fails parse_uri on the trailing dot, and splitting
+    // the raw text at '/' yielded "https:" — no host named,
+    // mismatch check skipped.
+    let authority = match t.split_once("://") {
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            rest
+        }
+        _ => t.as_str(),
+    };
+    let host_part = authority.split('/').next().unwrap_or("");
     let host_part = host_part.split('?').next().unwrap_or("");
     let host = host_part
         .rsplit_once('@')
@@ -1012,10 +1075,16 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
         let unc_authority = uri.to_ascii_lowercase().starts_with("file://")
             && !host.is_empty()
             && host != "localhost";
-        let unc_path = normalised.strip_prefix("//").is_some_and(|rest| {
-            let net_host = rest.split('/').next().unwrap_or("");
-            !net_host.is_empty() && net_host != "localhost"
-        });
+        // Collapse the leading slash run first (proof25):
+        // percent-decoding can create a third slash, and
+        // stripping exactly "//" left an empty host.
+        let unc_path = {
+            let slashes = normalised.len() - normalised.trim_start_matches('/').len();
+            slashes >= 2 && {
+                let net_host = normalised[slashes..].split('/').next().unwrap_or("");
+                !net_host.is_empty() && net_host != "localhost"
+            }
+        };
         // A decoded NUL truncates the path for C-string
         // openers: `setup.exe%00.txt` opens the .exe
         // (proof 18).

@@ -144,7 +144,7 @@ impl AgentApi {
             raw.chars()
                 .take(max.saturating_mul(4).saturating_add(64))
                 .map(|c| {
-                    if crate::tray::is_format_spoof(c) {
+                    if crate::tray::is_format_spoof(c) || matches!(c, '\u{e0080}'..='\u{e00ff}') {
                         ' '
                     } else {
                         c
@@ -168,14 +168,28 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit is a read like any other (proof23, mirroring
+        // lock/login proof22).
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
     pub fn undo_depth(&self) -> usize {
-        self.undo_stack.len()
+        if self.permissions.can_read {
+            self.undo_stack.len()
+        } else {
+            0
+        }
     }
     /// Audit entries dropped to enforce `MAX_AUDIT_ENTRIES`.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     pub fn get_state(&self) -> Result<StateSnapshot, String> {
@@ -1032,6 +1046,65 @@ mod proof19_tests {
         agent.state.brightness = 0;
         let snap = agent.get_state().unwrap();
         assert_eq!(snap.brightness, None, "below-floor brightness reported");
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    #[test]
+    fn proof23_audit_and_undo_reads_gated_by_can_read() {
+        let perms = AgentPermissions {
+            can_read: false,
+            can_control: true,
+            require_confirmation: false,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms);
+        let _ = a.set_toggle(0, "dnd", true, true);
+        assert!(a.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(a.audit_dropped(), 0);
+        assert_eq!(a.undo_depth(), 0, "undo depth readable without can_read");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn forged_api(state: QuickState) -> AgentApi {
+        AgentApi::new(
+            state,
+            crate::tray::demo_registry(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+    #[test]
+    fn proof24_noop_success_not_manufactured_from_forged_state() {
+        let mut state = QuickState::default();
+        state.brightness = 200;
+        let mut a = forged_api(state);
+        let out = a.set_slider(0, "brightness", 100, true);
+        assert!(
+            out.as_ref()
+                .map(|s| !s.contains("already set"))
+                .unwrap_or(true),
+            "forged brightness 200 claimed already 100: {out:?}"
+        );
+        let mut state = QuickState::default();
+        state.airplane = true;
+        state.wifi = true;
+        let mut a = forged_api(state);
+        let out = a.set_toggle(0, "wifi", true, true);
+        assert!(
+            out.as_ref()
+                .map(|s| !s.contains("already set"))
+                .unwrap_or(true),
+            "airplane+wifi claimed already set: {out:?}"
+        );
     }
 }
 

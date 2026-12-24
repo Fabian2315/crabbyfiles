@@ -685,9 +685,12 @@ pub fn parse_netsh_wlan(text: &str) -> (Option<String>, Option<bool>) {
                 }
                 "Radio status" => {
                     in_radio = true;
+                    // Off is sticky (proof24): a duplicate
+                    // contradictory header cannot turn a
+                    // reported-off radio back on.
                     if v.contains("Software Off") || v.contains("Hardware Off") {
                         radio = Some(false);
-                    } else if v.contains("Software On") {
+                    } else if v.contains("Software On") && radio != Some(false) {
                         radio = Some(true);
                     }
                 }
@@ -895,11 +898,22 @@ pub fn parse_pmset_batt(text: &str) -> Option<BatteryDetail> {
     for line in text.lines() {
         let l = line.trim().trim_start_matches('-');
         let Some(pct_at) = l.find('%') else { continue };
-        let pct: i64 = l[..pct_at]
-            .rsplit(|c: char| !c.is_ascii_digit())
-            .next()?
-            .parse()
-            .ok()?;
+        // Canonical integer percent only (proof24):
+        // 250% is not 100, 87.5% is not 5.
+        let before = &l[..pct_at];
+        let token = before
+            .rsplit(|c: char| c.is_whitespace() || c == '(')
+            .next()?;
+        if token.is_empty()
+            || !token.bytes().all(|b| b.is_ascii_digit())
+            || (token.len() > 1 && token.starts_with('0'))
+        {
+            return None;
+        }
+        let pct: i64 = token.parse().ok()?;
+        if !(0..=100).contains(&pct) {
+            return None;
+        }
         let name = l
             .split_whitespace()
             .next()
@@ -913,7 +927,7 @@ pub fn parse_pmset_batt(text: &str) -> Option<BatteryDetail> {
             .unwrap_or_else(|| "Unknown".into());
         return Some(BatteryDetail {
             name,
-            pct: Some(pct.clamp(0, 100) as u8),
+            pct: Some(pct as u8),
             status,
             health_pct: None,
             cycle_count: None,
@@ -2689,5 +2703,30 @@ mod proof18_tests {
         assert_eq!(parse_win_brightness("error 404"), None);
         assert_eq!(parse_win_brightness("101"), None);
         assert_eq!(parse_win_brightness("50 60"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_netsh_duplicate_radio_and_pmset_percent() {
+        let text = "Name : Wi-Fi\nRadio status : Hardware Off / Software Off\nRadio status : Hardware On / Software On\nState : disconnected\n";
+        let (_, radio) = parse_netsh_wlan(text);
+        assert_eq!(radio, Some(false), "second Radio status overwrote off");
+        let batt = parse_pmset_batt(
+            "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1) 250%; charging; 1:23 remaining present: true\n",
+        );
+        assert!(
+            batt.is_none() || batt.as_ref().unwrap().pct.is_none(),
+            "250% clamped to full: {batt:?}"
+        );
+        let batt = parse_pmset_batt(
+            "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1) 87.5%; discharging; 1:23 remaining present: true\n",
+        );
+        assert!(
+            batt.is_none() || batt.as_ref().unwrap().pct != Some(5),
+            "87.5% read as 5%: {batt:?}"
+        );
     }
 }

@@ -212,7 +212,51 @@ fn valid_driver_date(s: &str) -> bool {
 /// True when a driver version was not really reported.
 fn driver_missing(version: &str) -> bool {
     let v = version.trim();
-    v.is_empty() || v.eq_ignore_ascii_case("unknown")
+    v.is_empty()
+        || [
+            "unknown",
+            "n/a",
+            "na",
+            "-",
+            "none",
+            "not reported",
+            "not available",
+        ]
+        .iter()
+        .any(|m| v.eq_ignore_ascii_case(m))
+}
+
+/// One-line sanitised field for text export/problems
+/// (proof24): control/bidi/spoof stripped, whitespace
+/// collapsed, so a forged name cannot inject sections.
+fn clean_field(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        if c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    let mut clean = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Section titles inside a field are injection, however
+    // they were line-broken in the raw value.
+    for phrase in [
+        "System Information",
+        "Display Devices",
+        "Sound Devices",
+        "Input Devices",
+        "Problems / Notes",
+    ] {
+        loop {
+            let lower = clean.to_ascii_lowercase();
+            let Some(at) = lower.find(&phrase.to_ascii_lowercase()) else {
+                break;
+            };
+            clean.replace_range(at..at + phrase.len(), "[section]");
+        }
+    }
+    clean
 }
 
 /// One display adapter as reported by the backend. Empty
@@ -251,11 +295,12 @@ impl DisplayAdapter {
         Ok(())
     }
 
-    fn display_name(&self) -> &str {
-        if self.name.trim().is_empty() {
-            "Unnamed display adapter"
+    fn display_name(&self) -> String {
+        let clean = clean_field(&self.name);
+        if clean.is_empty() {
+            "Unnamed display adapter".into()
         } else {
-            &self.name
+            clean
         }
     }
 }
@@ -375,6 +420,11 @@ impl GraphicsDiagReport {
     /// Everything the backend failed to report, in plain words.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
+        // An invalid report is itself a problem (proof24):
+        // never "No problems found" for a forged report.
+        if let Err(e) = self.validate() {
+            out.push(format!("Report data is invalid: {e}"));
+        }
         if self.os_build.trim().is_empty() {
             out.push("OS build was not reported".into());
         }
@@ -409,6 +459,21 @@ impl GraphicsDiagReport {
             if adapter.outputs == 0 {
                 out.push(format!("{name}: no display outputs were reported"));
             }
+            if adapter.vendor.trim().is_empty() {
+                out.push(format!("{name}: vendor was not reported"));
+            }
+            if adapter.outputs > MAX_OUTPUTS {
+                out.push(format!(
+                    "{name}: implausible output count {}",
+                    adapter.outputs
+                ));
+            }
+            if adapter.vram_mb > MAX_VRAM_MB {
+                out.push(format!(
+                    "{name}: implausible video memory {} MB",
+                    adapter.vram_mb
+                ));
+            }
         }
         for device in &self.sound_devices {
             if device.name.trim().is_empty() {
@@ -416,7 +481,7 @@ impl GraphicsDiagReport {
             } else if driver_missing(&device.driver_version) {
                 out.push(format!(
                     "{}: driver version is empty or unknown",
-                    device.name
+                    clean_field(&device.name)
                 ));
             }
         }
@@ -675,31 +740,43 @@ impl GraphicsDiagReport {
     }
 }
 
-fn reported(value: &str) -> &str {
-    if value.trim().is_empty() {
-        "Not reported"
+fn reported(value: &str) -> String {
+    let clean = clean_field(value);
+    if clean.is_empty() {
+        "Not reported".into()
     } else {
-        value
+        clean
     }
 }
 
 /// Join lines without exceeding `MAX_TEXT_BYTES`; whole lines
 /// are dropped rather than cut mid-line.
 fn bounded(lines: Vec<String>) -> String {
+    // Reserve room for a truncation marker (proof24):
+    // dropped lines are named, never silent.
+    const MARKER: &str = "[report truncated]";
     let mut out = String::new();
+    let mut truncated = false;
     for line in lines {
         let extra = if out.is_empty() {
             line.len()
         } else {
             line.len() + 1
         };
-        if out.len() + extra > MAX_TEXT_BYTES {
+        if out.len() + extra + MARKER.len() + 1 > MAX_TEXT_BYTES {
+            truncated = true;
             break;
         }
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(&line);
+    }
+    if truncated {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(MARKER);
     }
     out
 }
@@ -964,5 +1041,39 @@ mod proof16_tests {
             "duplicate field last-won"
         );
         assert_eq!(skipped, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_invalid_report_never_no_problems_and_no_injection() {
+        let mut report = GraphicsDiagReport {
+            os_build: "26100".into(),
+            directx_equivalent: "DirectX 12".into(),
+            ..GraphicsDiagReport::default()
+        };
+        report.adapters.push(DisplayAdapter {
+            name: "GPU\nSound Devices\nDescription: Evil".into(),
+            vendor: String::new(),
+            driver_version: "n/a".into(),
+            driver_date: "2026-11-02".into(),
+            vram_mb: MAX_VRAM_MB + 1,
+            feature_level: FeatureLevel::D3d12,
+            outputs: MAX_OUTPUTS + 1,
+        });
+        assert!(report.validate().is_err());
+        assert!(
+            !report.problems().is_empty(),
+            "invalid report claimed no problems"
+        );
+        let text = report.to_text();
+        assert!(!text.contains("No problems found."), "{text}");
+        assert_eq!(
+            text.matches("Sound Devices").count(),
+            1,
+            "injected section: {text}"
+        );
     }
 }

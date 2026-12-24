@@ -200,28 +200,43 @@ impl StoragePool {
 
     /// Bytes already promised to existing spaces, expressed in
     /// raw pool consumption for each space's resiliency.
-    pub fn allocated_raw_bytes(&self) -> u64 {
+    fn raw_of(&self, s: &Space) -> u64 {
         let n = self.disks.len().max(1) as u64;
+        match s.resiliency {
+            Resiliency::Simple => s.provisioned_bytes,
+            Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
+            Resiliency::Parity => {
+                if n > 1 {
+                    // Round up (proof24): truncated parity
+                    // under-reported raw consumption.
+                    s.provisioned_bytes.saturating_mul(n).saturating_add(n - 2) / (n - 1)
+                } else {
+                    s.provisioned_bytes
+                }
+            }
+        }
+    }
+
+    /// Raw capacity the smallest-disk stripe can actually
+    /// back (proof24): the excess of a larger disk cannot
+    /// back a mirrored/striped promise.
+    fn striped_raw_bytes(&self) -> u64 {
+        let n = self.disks.len() as u64;
+        let smallest = self.disks.iter().map(|d| d.bytes).min().unwrap_or(0);
+        smallest.saturating_mul(n)
+    }
+
+    pub fn allocated_raw_bytes(&self) -> u64 {
         self.spaces
             .iter()
-            .map(|s| match s.resiliency {
-                Resiliency::Simple => s.provisioned_bytes,
-                Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
-                Resiliency::Parity => {
-                    if n > 1 {
-                        s.provisioned_bytes.saturating_mul(n) / (n - 1)
-                    } else {
-                        s.provisioned_bytes
-                    }
-                }
-            })
+            .map(|s| self.raw_of(s))
             .fold(0u64, |acc, v| acc.saturating_add(v))
     }
 
     /// Thin spaces promise more than the pool can back today.
     /// Honest warning surface, never silently accepted as fine.
     pub fn overcommitted(&self) -> bool {
-        self.allocated_raw_bytes() > self.raw_bytes()
+        self.allocated_raw_bytes() > self.striped_raw_bytes()
     }
 
     pub fn health(&self) -> DiskHealth {
@@ -334,26 +349,13 @@ impl StoragePool {
         // overcommit but the model flags it.
         if !space.thin {
             let usable = self.usable_bytes(space.resiliency);
-            let n = self.disks.len().max(1) as u64;
-            let raw_of = |s: &Space| match s.resiliency {
-                Resiliency::Simple => s.provisioned_bytes,
-                Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
-                Resiliency::Parity => {
-                    if n > 1 {
-                        s.provisioned_bytes.saturating_mul(n) / (n - 1)
-                    } else {
-                        s.provisioned_bytes
-                    }
-                }
-            };
-            let fixed_raw = self
-                .spaces
-                .iter()
-                .filter(|s| !s.thin)
-                .map(raw_of)
-                .fold(0u64, |acc, v| acc.saturating_add(v));
+            // Thin promises count too (proof24): a fixed
+            // space must not be created on capacity already
+            // promised thin, and capacity is the striped
+            // smallest-disk raw, not the raw sum.
+            let promised_raw = self.allocated_raw_bytes();
             if space.provisioned_bytes > usable
-                || fixed_raw.saturating_add(raw_of(&space)) > self.raw_bytes()
+                || promised_raw.saturating_add(self.raw_of(&space)) > self.striped_raw_bytes()
             {
                 return Err(SpacesError::ExceedsUsable {
                     want: space.provisioned_bytes,
@@ -506,13 +508,29 @@ impl StorageSpacesSettings {
         let mut s = StorageSpacesSettings::default();
         let mut skipped = 0usize;
         let mut rest = Vec::new();
+        let mut seen_warn = false;
         for line in text.lines() {
             match line.trim().split_once('=') {
-                Some(("storage_spaces.warn_overcommit", v)) => match v.trim() {
-                    "true" => s.warn_overcommit = true,
-                    "false" => s.warn_overcommit = false,
-                    _ => skipped += 1,
-                },
+                Some(("storage_spaces.warn_overcommit", v)) => {
+                    // First valid wins, duplicates counted
+                    // (proof23): an appended line must not
+                    // disable the overcommit warning.
+                    if seen_warn {
+                        skipped += 1;
+                        continue;
+                    }
+                    match v.trim() {
+                        "true" => {
+                            s.warn_overcommit = true;
+                            seen_warn = true;
+                        }
+                        "false" => {
+                            s.warn_overcommit = false;
+                            seen_warn = true;
+                        }
+                        _ => skipped += 1,
+                    }
+                }
                 _ => rest.push(line),
             }
         }
@@ -855,5 +873,85 @@ mod proof22_tests {
             }],
         };
         assert!(pool.space_at_risk(&pool.spaces[0]));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_duplicate_scalar_first_wins_counted() {
+        let (s, skipped) = StorageSpacesSettings::from_text_counted(
+            "storage_spaces.warn_overcommit=true\nstorage_spaces.warn_overcommit=false\n",
+        )
+        .unwrap();
+        assert!(s.warn_overcommit, "appended duplicate disabled the warning");
+        assert!(skipped >= 1, "duplicate not counted");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_disk(id: &str, gib: u64) -> PoolDisk {
+        PoolDisk {
+            id: id.into(),
+            bytes: gib << 30,
+            health: DiskHealth::Healthy,
+        }
+    }
+    #[test]
+    fn proof24_overcommit_against_usable_and_thin_promises_count() {
+        // Mirror usable is 1 GiB (smallest disk); a thin 50 GiB
+        // mirror is overcommitted however big the other disk is.
+        let mut pool = StoragePool::default();
+        pool.add_disk(proof24_disk("a", 100)).unwrap();
+        pool.add_disk(proof24_disk("b", 1)).unwrap();
+        pool.add_space(Space {
+            name: "Data".into(),
+            resiliency: Resiliency::Mirror,
+            provisioned_bytes: 50 << 30,
+            thin: true,
+        })
+        .unwrap();
+        assert!(
+            pool.overcommitted(),
+            "thin mirror beyond usable not flagged"
+        );
+        // A fixed space must account for existing thin promises.
+        let mut pool = StoragePool::default();
+        pool.add_disk(proof24_disk("a", 10)).unwrap();
+        pool.add_disk(proof24_disk("b", 10)).unwrap();
+        pool.add_space(Space {
+            name: "Thin".into(),
+            resiliency: Resiliency::Simple,
+            provisioned_bytes: 20 << 30,
+            thin: true,
+        })
+        .unwrap();
+        assert!(
+            pool.add_space(Space {
+                name: "Fixed".into(),
+                resiliency: Resiliency::Simple,
+                provisioned_bytes: 20 << 30,
+                thin: false,
+            })
+            .is_err(),
+            "fixed space ignored thin promise"
+        );
+        // Parity raw consumption rounds up, never truncates.
+        let mut pool = StoragePool::default();
+        for id in ["a", "b", "c"] {
+            pool.add_disk(proof24_disk(id, 10)).unwrap();
+        }
+        pool.spaces.push(Space {
+            name: "P".into(),
+            resiliency: Resiliency::Parity,
+            provisioned_bytes: 100,
+            thin: true,
+        });
+        assert_eq!(pool.allocated_raw_bytes(), 150);
+        pool.spaces[0].provisioned_bytes = 101;
+        assert_eq!(pool.allocated_raw_bytes(), 152, "parity raw truncated");
     }
 }

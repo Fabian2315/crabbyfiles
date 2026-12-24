@@ -183,9 +183,24 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
     let before = &text[..offset];
     // Only the tail can belong to the last cluster; collect
     // just that tail (backwards) so one keypress is never
-    // O(document) on a long line.
-    let mut chars: Vec<(usize, char)> = before.char_indices().rev().take(512).collect();
-    chars.reverse();
+    // O(document) on a long line. If the walk reaches the
+    // tail boundary while more text precedes it, the cluster
+    // may continue past the tail (proof25: >512 extenders
+    // split the cluster), so retry with a larger tail.
+    let mut limit = 512usize;
+    loop {
+        let mut chars: Vec<(usize, char)> = before.char_indices().rev().take(limit).collect();
+        chars.reverse();
+        let truncated = chars.first().is_some_and(|&(at, _)| at > 0);
+        let result = prev_in_tail(before, &chars);
+        if !truncated || result > chars[0].0 {
+            return result;
+        }
+        limit = limit.saturating_mul(4);
+    }
+}
+
+fn prev_in_tail(before: &str, chars: &[(usize, char)]) -> usize {
     let mut i = chars.len();
     // CRLF is one cluster (in-memory text is LF, but pasted
     // text can carry CR).
@@ -200,7 +215,7 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
             run += 1;
         }
         if run == i && chars[0].0 > 0 {
-            // The run fills the 512-char tail: parity from the
+            // The run fills the tail: parity from the
             // truncated run is wrong when the real run is
             // longer (proof11). Count the full trailing run;
             // only its parity is needed, but counting is the
@@ -271,12 +286,9 @@ pub fn next_grapheme(text: &str, offset: usize) -> usize {
         return end;
     }
     let mut end = offset + first.len_utf8();
-    let mut steps = 0;
+    // No step cap (proof25): a cluster with >512 extenders
+    // or ZWJ joins is still one cluster; capping split it.
     while let Some(&(j, c)) = it.peek() {
-        steps += 1;
-        if steps > 512 {
-            break;
-        }
         if is_extend(c) {
             end = offset + j + c.len_utf8();
             it.next();

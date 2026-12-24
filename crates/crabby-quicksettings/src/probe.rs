@@ -172,10 +172,11 @@ pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery
     ) {
         return None;
     }
-    // Incoherent status/capacity (proof13): "Full" at 0% is
-    // a broken/forged readout, not a plugged-in full battery
-    // that suppresses low-battery logic.
-    if percent == 0 && status == "Full" {
+    // Incoherent status/capacity (proof13/proof24): "Full"
+    // below 90% (real full reports 95-100) or "Not charging"
+    // at 0% is a broken/forged readout, not a plugged-in
+    // full battery that suppresses low-battery logic.
+    if (percent < 90 && status == "Full") || (percent == 0 && status == "Not charging") {
         return None;
     }
     Some(Battery {
@@ -541,9 +542,11 @@ impl Probe {
             b.percent = b.percent.min(100);
             state.battery = Some(b);
         }
-        if let Some(v) = self.brightness_pct {
-            state.brightness = v.clamp(5, 100);
-        }
+        // Brightness seeding is deferred past repair below
+        // (proof23): a dark panel (0) is a real reading the
+        // summary reports unknown, not the 5% floor, and a
+        // forged >100 is unknown, not full brightness.
+        let seed_brightness = self.brightness_pct;
         // Adapter presence / interface operstate do not prove
         // radio power (unassociated wifi is operstate down with
         // the radio on; a present BT adapter may be powered
@@ -568,6 +571,11 @@ impl Probe {
         // state (rfkill blocked while an interface reports up);
         // repair cross-toggle invariants before anyone renders it.
         state.repair_invariants();
+        match seed_brightness {
+            Some(0) => state.brightness = 0,
+            Some(v) if v <= 100 => state.brightness = v.clamp(5, 100),
+            _ => {}
+        }
     }
 }
 
@@ -652,7 +660,7 @@ mod tests {
         // Proof12: garbage status is no readout at all.
         assert!(parse_battery("50", "garbage", "BAT0").is_none());
         assert!(parse_battery("50", "Not charging", "BAT0").unwrap().plugged);
-        assert!(parse_battery("50", "Full", "BAT0").unwrap().plugged);
+        assert!(parse_battery("99", "Full", "BAT0").unwrap().plugged);
         let probe = Probe {
             bluetooth_present: true,
             ..Default::default()
@@ -742,7 +750,10 @@ mod proof82_tests {
         };
         let mut state = QuickState::default();
         probe.seed_state(&mut state);
-        assert_eq!(state.brightness, 100);
+        // Proof18/23 contract supersedes proof82 clamping for
+        // brightness: a forged >100 seed is unknown, so the
+        // default stands instead of a plausible full panel.
+        assert_eq!(state.brightness, QuickState::default().brightness);
         assert_eq!(state.battery.unwrap().percent, 100);
     }
 
@@ -945,5 +956,45 @@ mod proof18_tests {
     fn proof18_estimate_minutes_refuses_implausible_not_clamps() {
         assert_eq!(estimate_minutes(1.0e12, 1.0), None);
         assert_eq!(estimate_minutes(60.0, 1.0), Some(3600));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_seed_brightness_dark_and_forged_not_clamped() {
+        let mut s = QuickState::default();
+        Probe {
+            brightness_pct: Some(0),
+            ..Default::default()
+        }
+        .seed_state(&mut s);
+        assert_eq!(s.brightness, 0, "dark panel seeded as floor brightness");
+        let mut s = QuickState::default();
+        Probe {
+            brightness_pct: Some(255),
+            ..Default::default()
+        }
+        .seed_state(&mut s);
+        assert_eq!(s.brightness, 70, "forged 255 seeded as full brightness");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_battery_full_at_low_percent_not_plugged_full() {
+        assert!(
+            parse_battery("20", "Full", "BAT0").is_none(),
+            "20% Full claimed full"
+        );
+        assert!(parse_battery("89", "Full", "BAT0").is_none());
+        assert!(
+            parse_battery("0", "Not charging", "BAT0").is_none(),
+            "0% not-charging claimed plugged"
+        );
+        assert!(parse_battery("99", "Full", "BAT0").is_some());
     }
 }

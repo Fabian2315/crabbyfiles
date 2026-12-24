@@ -511,7 +511,9 @@ impl TileLayout {
     /// panel. A file with a valid header and at least one known
     /// tile is honoured as written.
     pub fn from_text(text: &str) -> TileLayout {
-        let mut lines = text.lines().take(MAX_VISIBLE_TILES + 64);
+        // Scan past junk lines (proof25): a junk prefix must
+        // not hide the real tiles. Still bounded.
+        let mut lines = text.lines().take(4096);
         if lines.next() != Some(LAYOUT_HEADER) {
             return TileLayout::default();
         }
@@ -596,7 +598,7 @@ pub fn grid_shape(count: usize, width_px: u32) -> (usize, usize) {
     if count == 0 {
         return (0, 0);
     }
-    let cols = ((width_px + 8) / 120).clamp(2, 6) as usize;
+    let cols = (width_px.saturating_add(8) / 120).clamp(2, 6) as usize;
     let cols = cols.min(count);
     (cols, count.div_ceil(cols))
 }
@@ -636,7 +638,9 @@ impl SliderKind {
     pub fn pct(self, s: &Settings) -> u8 {
         match self {
             SliderKind::Volume => s.volume_pct.min(100),
-            SliderKind::Brightness => s.brightness_pct.min(100),
+            // The panel floor applies to the shown value too
+            // (proof25), not only to drags.
+            SliderKind::Brightness => s.brightness_pct.clamp(BRIGHTNESS_FLOOR_PCT, 100),
         }
     }
 
@@ -1247,5 +1251,25 @@ mod tests {
             .collect();
         assert_eq!(names, ["quick-settings-tiles.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_grid_slider_floor_and_layout_junk_prefix() {
+        assert_eq!(grid_shape(12, u32::MAX), (6, 2));
+        let mut s = Settings::default();
+        s.brightness_pct = 0;
+        assert_eq!(SliderKind::Brightness.pct(&s), BRIGHTNESS_FLOOR_PCT);
+        // Junk lines before the real tiles must not hide them.
+        let mut text = String::from(LAYOUT_HEADER);
+        text.push('\n');
+        for _ in 0..200 {
+            text.push_str("junk\n");
+        }
+        text.push_str("tile\twifi\n");
+        assert_eq!(TileLayout::from_text(&text).visible(), [TileKind::Wifi]);
     }
 }

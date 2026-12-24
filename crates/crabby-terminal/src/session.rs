@@ -307,6 +307,10 @@ impl TabSession {
         cols: usize,
         rows: usize,
     ) -> Self {
+        // The resolved profile is what actually spawns;
+        // storing a mismatched caller kind made snapshot()
+        // respawn a different shell (proof25).
+        let kind = resolved.as_ref().map(|p| p.kind).unwrap_or(kind);
         let (cols, rows) = clamp_geometry(cols, rows);
         // A restored cwd may have been deleted since the session
         // file was written. Spawn in the nearest existing
@@ -722,19 +726,21 @@ impl TabSession {
         dirty
     }
 
-    /// Queue input for the PTY, dropping whatever exceeds
-    /// `MAX_WRITE_QUEUE` (a child that stopped reading must not
-    /// turn pasted/typed input into unbounded memory).
-    /// Returns how many bytes were actually queued (the
-    /// queue cap drops the rest). Senders reporting success
-    /// must check this: a full queue otherwise turned
-    /// send_key/paste into false-ready "sent" reports
-    /// (proof round 6).
+    /// Queue input for the PTY, atomically: a write that
+    /// does not fit whole under `MAX_WRITE_QUEUE` queues
+    /// nothing and returns 0 (proof24). Queueing a prefix
+    /// and flushing before senders compared lengths meant
+    /// a refused send still executed its first line / half
+    /// an escape sequence in the shell. Returns bytes
+    /// queued (`bytes.len()` or 0); senders reporting
+    /// success must check this (proof round 6).
     fn queue_write(&mut self, bytes: &[u8]) -> usize {
         let room = MAX_WRITE_QUEUE.saturating_sub(self.write_queue.len());
-        let take = bytes.len().min(room);
-        self.write_queue.extend(bytes.iter().take(take).copied());
-        take
+        if bytes.len() > room {
+            return 0;
+        }
+        self.write_queue.extend(bytes.iter().copied());
+        bytes.len()
     }
 
     /// Push queued input at the PTY. True when bytes moved.
@@ -1160,18 +1166,15 @@ impl TabSession {
     /// otherwise the safe sanitized plain paste (newlines act as
     /// Enter). Returns `Some(bracketed)` when something was
     /// sent, `None` for a paste that sanitized to nothing.
-    /// Input past `MAX_PASTE_BYTES` is truncated on a char
-    /// boundary rather than queued without bound.
+    /// Input past `MAX_PASTE_BYTES` is refused whole
+    /// (proof24): truncating and still returning `Some`
+    /// claimed "Pasted" for a cut paste.
     pub fn paste_text(&mut self, text: &str) -> Option<bool> {
-        if !self.can_send() {
+        if !self.can_send() || text.len() > MAX_PASTE_BYTES {
             return None;
         }
         let bracketed = self.grid.bracketed_paste;
-        let mut end = text.len().min(MAX_PASTE_BYTES);
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let prepared = crate::selection::prepare_paste(&text[..end], bracketed);
+        let prepared = crate::selection::prepare_paste(text, bracketed);
         if prepared.is_empty() {
             return None;
         }
@@ -1215,8 +1218,10 @@ impl TabSession {
         if mods.shift && !mods.ctrl && !mods.alt {
             match key {
                 Key::PageUp => {
-                    self.scroll_offset =
-                        (self.scroll_offset + self.grid.rows).min(self.grid.scrollback_len());
+                    self.scroll_offset = self
+                        .scroll_offset
+                        .saturating_add(self.grid.rows)
+                        .min(self.grid.scrollback_len());
                     return true;
                 }
                 Key::PageDown => {
@@ -3257,11 +3262,14 @@ mod tests {
         );
         // Each refused send still flushes, and the PTY may
         // accept some queued bytes, so refill to the cap
-        // before each following sender.
-        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        // before each following sender. Atomic queue_write
+        // (proof24): top up exactly the room freed.
+        let room = MAX_WRITE_QUEUE - tab.write_queue.len();
+        tab.queue_write(&vec![b'x'; room]);
         assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
         assert!(!tab.send_text("x"), "text reported sent into a full queue");
-        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
+        let room = MAX_WRITE_QUEUE - tab.write_queue.len();
+        tab.queue_write(&vec![b'x'; room]);
         assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
         assert!(!tab.send_wheel_keys(true, 1));
     }
@@ -3269,7 +3277,11 @@ mod tests {
     #[test]
     fn write_queue_is_capped_and_dropped_without_pty() {
         let mut tab = cleared_tab(20, 4);
-        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE + 10]);
+        // Atomic since proof24: an over-cap write queues
+        // nothing rather than a flushed prefix.
+        assert_eq!(tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE + 10]), 0);
+        assert!(tab.write_queue.is_empty());
+        tab.queue_write(&vec![b'x'; MAX_WRITE_QUEUE]);
         assert_eq!(tab.write_queue.len(), MAX_WRITE_QUEUE);
         assert!(!tab.flush_write_queue());
         assert!(tab.write_queue.is_empty());

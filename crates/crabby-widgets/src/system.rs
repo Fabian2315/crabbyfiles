@@ -472,7 +472,14 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
 
 impl NetInterface {
     pub fn is_loopback(&self) -> bool {
+        // Loopback aliases are loopback (proof23, mirroring
+        // lock/login proof22): lo0 and lo:<digits>.
         self.name == "lo"
+            || self.name == "lo0"
+            || self
+                .name
+                .strip_prefix("lo:")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 
@@ -547,7 +554,9 @@ pub fn parse_battery(
     {
         return None;
     }
-    if percent == 0 && status == "Full" {
+    // "Full" below 90% is incoherent (proof24, mirroring
+    // quicksettings): not a full battery.
+    if percent < 90 && status == "Full" {
         return None;
     }
     Some(BatteryInfo {
@@ -1233,7 +1242,7 @@ mod proof16_tests {
             parse_battery("../BAT\u{202e}0", "Battery", "50", "Discharging").is_none(),
             "path/bidi battery name accepted"
         );
-        assert!(parse_battery("BAT0", "Battery", "50", "Full").is_some());
+        assert!(parse_battery("BAT0", "Battery", "99", "Full").is_some());
     }
 }
 
@@ -1316,5 +1325,37 @@ mod proof21_tests {
     #[test]
     fn proof21_uptime_idle_absurd_refused() {
         assert_eq!(parse_uptime("100.00 9999999999.00\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_loopback_alias_is_not_primary_interface() {
+        let mk = |name: &str, bytes: u64| NetInterface {
+            name: name.into(),
+            rx_bytes: bytes,
+            tx_bytes: 0,
+            rx_packets: 0,
+            tx_packets: 0,
+        };
+        assert!(mk("lo0", 0).is_loopback());
+        assert!(mk("lo:0", 0).is_loopback());
+        let ifaces = vec![mk("lo0", u64::MAX / 2), mk("eth0", 10)];
+        assert_eq!(
+            primary_interface(&ifaces).map(|i| i.name.as_str()),
+            Some("eth0")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_battery_full_at_low_percent_refused() {
+        assert!(parse_battery("BAT0", "Battery", "20", "Full").is_none());
+        assert!(parse_battery("BAT0", "Battery", "99", "Full").is_some());
     }
 }

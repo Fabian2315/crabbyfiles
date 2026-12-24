@@ -1078,7 +1078,11 @@ fn unescape_bytes(s: &str) -> Option<Vec<u8>> {
                             let byte = hi * 16 + lo;
                             // Only control / non-ASCII bytes
                             // are byte-escaped by the writer.
-                            if (0x20..0x7f).contains(&byte) {
+                            // \t \n \r have named escapes;
+                            // \x09/\x0a/\x0d are non-canonical
+                            // alternate spellings (proof23).
+                            if (0x20..0x7f).contains(&byte) || matches!(byte, b'\t' | b'\n' | b'\r')
+                            {
                                 return None;
                             }
                             out.push(byte);

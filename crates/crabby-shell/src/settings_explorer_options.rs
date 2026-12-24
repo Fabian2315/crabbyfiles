@@ -319,7 +319,19 @@ impl ExplorerSettings {
                 o.default_open_location.slug()
             ),
         ];
-        for entry in &self.folder_views.entries {
+        // Canonical export (proof24): valid paths only,
+        // first twin wins, capped.
+        let mut seen_paths: Vec<&str> = Vec::new();
+        for entry in self.folder_views.entries.iter().filter(|e| {
+            if seen_paths.len() >= MAX_FOLDER_VIEWS
+                || !valid_path(&e.path)
+                || seen_paths.contains(&e.path.as_str())
+            {
+                return false;
+            }
+            seen_paths.push(&e.path);
+            true
+        }) {
             lines.push(format!(
                 "explorer.folder_view={}:{}:{}:{}",
                 esc(&entry.path),
@@ -392,22 +404,25 @@ impl ExplorerSettings {
                         o.default_open_location = DefaultOpenLocation::from_slug(value)?
                     }
                     "explorer.folder_view" => {
+                        // Malformed first row claims its path
+                        // (proof24): a later valid twin must
+                        // not surrender-claim it.
+                        let path = unesc(value.split(':').next().unwrap_or(""));
+                        if seen_folder_views.contains(&path) {
+                            return None;
+                        }
+                        seen_folder_views.push(path.clone());
                         let parts: Vec<&str> = value.split(':').collect();
                         if parts.len() != 4 {
                             return None;
                         }
-                        let path = unesc(parts[0]);
                         let view_mode = FolderViewMode::from_slug(parts[1])?;
                         let sort_key = SortKey::from_slug(parts[2])?;
                         let ascending = parse_bool(parts[3])?;
-                        if seen_folder_views.contains(&path) {
-                            return None;
-                        }
                         settings
                             .folder_views
                             .remember(&path, view_mode, sort_key, ascending)
                             .ok()?;
-                        seen_folder_views.push(path);
                     }
                     _ => return None,
                 }
@@ -977,5 +992,39 @@ mod proof17_tests {
             ],
         };
         assert!(forged.validate().is_err(), "duplicate entries validated");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_malformed_folder_view_claims_path_and_to_text_canonical() {
+        let text = "explorer.folder_view=/home/u:garbage:name:true\n\
+                    explorer.folder_view=/home/u:icons:name:true\n";
+        let (s, skipped) = ExplorerSettings::from_text(text).unwrap();
+        assert!(
+            s.folder_views.recall("/home/u").is_none(),
+            "malformed twin surrendered path"
+        );
+        assert_eq!(skipped, 2);
+        let mut s = ExplorerSettings::default();
+        for _ in 0..2 {
+            s.folder_views.entries.push(FolderViewEntry {
+                path: "/docs".into(),
+                view_mode: FolderViewMode::Icons,
+                sort_key: SortKey::Name,
+                ascending: true,
+            });
+        }
+        s.folder_views.entries.push(FolderViewEntry {
+            path: "/bad\u{7}path".into(),
+            view_mode: FolderViewMode::Icons,
+            sort_key: SortKey::Name,
+            ascending: true,
+        });
+        let (back, skipped) = ExplorerSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(back.folder_views.entries.len(), 1);
+        assert_eq!(skipped, 0, "to_text emitted duplicate/control folder views");
     }
 }

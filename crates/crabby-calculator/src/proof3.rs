@@ -439,7 +439,10 @@ fn proof3_leap_panics() {
 fn proof3_gp_underflowed_variance_refuses() {
     use crate::leap16::{GaussianProcess, GpHyper, GpKernel};
     // signal_var underflowed to 0 and the jitter loop could
-    // never progress: fit hung forever.
+    // never progress: fit hung forever. Since proof23 the
+    // fit is normalised by signal_sd and succeeds; the
+    // preserved contract is termination with an honest
+    // interpolating prediction.
     let hyper = GpHyper {
         kernel: GpKernel::SquaredExponential,
         length_scales: vec![1.0],
@@ -447,7 +450,8 @@ fn proof3_gp_underflowed_variance_refuses() {
         noise_sd: 0.0,
         mean: 0.0,
     };
-    assert!(GaussianProcess::fit_1d(&[0.0], &[1.0], &hyper).is_none());
+    let gp = GaussianProcess::fit_1d(&[0.0], &[1.0], &hyper).unwrap();
+    assert_eq!(gp.predict(&[0.0]).unwrap(), (1.0, 0.0));
 }
 
 #[test]

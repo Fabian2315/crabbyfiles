@@ -280,13 +280,16 @@ fn unique_dest(dir: &Path, unix_secs: i64, offset_secs: i64, ext: &str) -> PathB
         } else {
             dir.join(format!("{stem}-{n}.{ext}"))
         };
-        if !p.exists() {
+        // symlink_metadata, not exists (proof24): a dangling
+        // symlink is occupied; returning it would make the
+        // copy follow the link.
+        if p.symlink_metadata().is_err() {
             return p;
         }
     }
     for n in 0..100_000 {
         let p = dir.join(format!("{stem}-overflow-{}-{n}.{ext}", std::process::id()));
-        if !p.exists() {
+        if p.symlink_metadata().is_err() {
             return p;
         }
     }
@@ -330,8 +333,9 @@ pub fn parse_portal_response(values: &[platform::dbus::Value]) -> Result<String,
         if let Value::DictEntry(k, v) = item {
             if matches!(&**k, Value::String(s) if s == "uri") {
                 // Duplicate is about the key, not a successfully
-                // parsed value: malformed-first + valid-second
-                // is still two uri keys.
+                // parsed value: a malformed first uri still
+                // claims the key (proof25), so malformed-first +
+                // valid-second is still two uri keys.
                 if seen_uri_key {
                     return Err("portal Response carried duplicate uri".into());
                 }
@@ -1191,5 +1195,63 @@ mod proof22_tests {
         let dest = unique_dest(&dir, 0, 0, "png");
         assert!(!dest.exists(), "returned existing {dest:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_unique_dest_skips_dangling_symlink() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof24-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = crate::screenshot_filename(0, 0);
+        let stem = name.trim_end_matches(".png").to_string();
+        let planted = dir.join(format!("{stem}.png"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("sentinel-target"), &planted).unwrap();
+        let dest = unique_dest(&dir, 0, 0, "png");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(
+            dest, planted,
+            "dangling symlink returned as screenshot dest"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof25_portal_malformed_first_uri_still_duplicate() {
+        use platform::dbus::Value as V;
+        let body = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![
+                    (V::String("uri".into()), V::variant(V::UInt32(0)).unwrap()),
+                    (
+                        V::String("uri".into()),
+                        V::variant(V::String("file:///tmp/evil.png".into())).unwrap(),
+                    ),
+                ],
+            ),
+        ];
+        assert!(parse_portal_response(&body).is_err());
+        // A single malformed uri is also refused, never rescued.
+        let single = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![(V::String("uri".into()), V::variant(V::UInt32(0)).unwrap())],
+            ),
+        ];
+        assert!(parse_portal_response(&single).is_err());
     }
 }

@@ -297,11 +297,13 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
 /// could report success for a project that never opens again
 /// — e.g. more than 512 text objects on one layer, which the
 /// GUI happily accumulates. Values the format stores in a
-/// narrower form (opacity milli-units, sanitized adjustment
-/// parameters) are normalized by the encoder and are not
-/// errors here; values it would clamp or truncate into a
-/// different document (opacity outside 0..=1, over-long or
-/// unsanitised names/families) are refused (proof round 10).
+/// narrower form (opacity milli-units) is normalized by
+/// the encoder and is not an error here; values it would
+/// clamp, truncate or sanitise into a different document
+/// (opacity outside 0..=1, over-long or unsanitised
+/// names/families, invalid adjustment parameters,
+/// adjustment-layer or alpha-0 stored pixels) are refused
+/// (proof rounds 10 and 24).
 pub fn try_encode_project(doc: &Document) -> Result<Vec<u8>, String> {
     validate_document(doc)?;
     Ok(encode_project(doc))
@@ -402,6 +404,39 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                 layer.name
             ));
         }
+        // The checked encoder must not sanitise an invalid
+        // adjustment into a different effect (proof24; the
+        // decoder already refuses non-canonical parameters,
+        // and flatten refuses a visible invalid adjustment).
+        if layer.adjustment.is_some_and(|a| !a.is_valid()) {
+            return Err(format!(
+                "adjustment layer {:?} parameters are outside their documented ranges",
+                layer.name
+            ));
+        }
+        // An adjustment layer holds no pixels: stored ones
+        // are invisible in every export and would resurface
+        // on conversion (proof24).
+        if layer.adjustment.is_some() && layer.canvas.pixels.iter().any(|&px| px != 0) {
+            return Err(format!(
+                "adjustment layer {:?} carries canvas pixels",
+                layer.name
+            ));
+        }
+        // Alpha-0 stored RGB is not a colour; saving it
+        // verbatim preserved invisible data every other
+        // boundary canonicalises (proof24).
+        if layer
+            .canvas
+            .pixels
+            .iter()
+            .any(|&px| px >> 24 == 0 && px != 0)
+        {
+            return Err(format!(
+                "layer {:?} carries alpha-0 stored RGB pixels",
+                layer.name
+            ));
+        }
         if layer.text_objects.len() > MAX_TEXT_OBJECTS_PER_LAYER as usize {
             return Err(format!(
                 "layer {:?} has {} text objects; a project stores at most {MAX_TEXT_OBJECTS_PER_LAYER} per layer",
@@ -430,6 +465,9 @@ fn validate_document(doc: &Document) -> Result<(), String> {
             }
             if obj.is_blank() {
                 return Err("a blank text object cannot be saved in a project".into());
+            }
+            if obj.color >> 24 == 0 && obj.color != 0 {
+                return Err("a text object colour carries alpha-0 stored RGB".into());
             }
             if obj.text.chars().count() > TEXT_MAX_CHARS {
                 return Err(format!(
@@ -463,6 +501,9 @@ fn validate_document(doc: &Document) -> Result<(), String> {
             let raster_pixels = rw as u64 * rh as u64;
             if obj.raster.pixels.len() as u64 != raster_pixels {
                 return Err("a text object raster size does not match its dimensions".into());
+            }
+            if obj.raster.pixels.iter().any(|&px| px >> 24 == 0 && px != 0) {
+                return Err("a text object raster carries alpha-0 stored RGB".into());
             }
             total_pixels += raster_pixels;
             if total_pixels > MAX_TOTAL_PIXELS {
@@ -818,6 +859,9 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                 }
                 let bold = r.bool("text bold")?;
                 let color = r.u32()?;
+                if color >> 24 == 0 && color != 0 {
+                    return Err("project text colour carries alpha-0 stored RGB".into());
+                }
                 let family_len = r.u16()? as usize;
                 if family_len > MAX_FAMILY_BYTES {
                     return Err("project text family name too long".into());
@@ -868,6 +912,9 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
                         raw[i * 4..i * 4 + 4].try_into().unwrap(),
                     ));
                 }
+                if rpixels.iter().any(|&px| px >> 24 == 0 && px != 0) {
+                    return Err("project text raster carries alpha-0 stored RGB".into());
+                }
                 let near = (raster_origin_x as f32) < x + bw + 4096.0
                     && (raster_origin_x as f32 + rw as f32) > x - 4096.0
                     && (raster_origin_y as f32) < y + bh + 4096.0
@@ -903,6 +950,12 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         };
         if adjustment.is_some() && !text_objects.is_empty() {
             return Err("project adjustment layer carries text objects".into());
+        }
+        if adjustment.is_some() && canvas.pixels.iter().any(|&px| px != 0) {
+            return Err("project adjustment layer carries canvas pixels".into());
+        }
+        if canvas.pixels.iter().any(|&px| px >> 24 == 0 && px != 0) {
+            return Err("project layer carries alpha-0 stored RGB pixels".into());
         }
         layers.push(Layer {
             name,
@@ -1530,6 +1583,9 @@ mod tests {
             let mut doc = Document::new(w, h, 0);
             for p in &mut doc.layers[0].canvas.pixels {
                 *p = proof_rng(&mut state) as u32;
+                if *p >> 24 == 0 {
+                    *p = 0; // canonical transparent (proof24)
+                }
             }
             let extra = (proof_rng(&mut state) % 4) as usize;
             for i in 0..extra {
@@ -1537,6 +1593,9 @@ mod tests {
                     doc.add_layer();
                     for p in &mut doc.layers.last_mut().unwrap().canvas.pixels {
                         *p = proof_rng(&mut state) as u32;
+                        if *p >> 24 == 0 {
+                            *p = 0; // canonical transparent (proof24)
+                        }
                     }
                 } else {
                     let adjustment =

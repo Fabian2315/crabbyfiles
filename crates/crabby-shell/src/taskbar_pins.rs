@@ -536,7 +536,21 @@ impl JumpLists {
         // the tail of the file and drop its head.
         for line in &lines {
             let p: Vec<&str> = line.split('\t').collect();
-            if (p.len() == 4 && p[0] == "task") || (p.len() == 3 && p[0] == "recent") {
+            // Only lines that would produce a valid entry
+            // claim a cap slot (proof24).
+            let valid = match p.as_slice() {
+                ["task", app, id, label] => {
+                    unesc(app).is_some_and(|v| clean_id(&v).is_some())
+                        && unesc(id).is_some_and(|v| clean_id(&v).is_some())
+                        && unesc(label).is_some_and(|v| clean_label(&v, 60).is_some())
+                }
+                ["recent", app, item] => {
+                    unesc(app).is_some_and(|v| clean_id(&v).is_some())
+                        && unesc(item).is_some_and(|v| clean_recent(&v).is_some())
+                }
+                _ => false,
+            };
+            if valid {
                 if let Some(app) = unesc(p[1]) {
                     let _ = lists.entry(&app);
                 }
@@ -548,7 +562,11 @@ impl JumpLists {
                 if let (Some(app), Some(id), Some(label)) = (unesc(p[1]), unesc(p[2]), unesc(p[3]))
                 {
                     if let Some(list) = lists.entry(&app) {
-                        let _ = list.add_task(&id, &label);
+                        // Persisted duplicates are first-wins
+                        // (proof24), unlike live add_task refresh.
+                        if !list.tasks.iter().any(|t| t.id == id) {
+                            let _ = list.add_task(&id, &label);
+                        }
                     }
                 }
             }
@@ -684,7 +702,15 @@ impl TaskbarGroup {
     /// windows -> focus the most recent, then cycle on repeat
     /// clicks while one of the group stays focused.
     pub fn primary_click(&self) -> ClickAction {
-        match self.windows.as_slice() {
+        // Dedupe forged windows; foreign focus focuses the
+        // first window instead of cycling (proof24).
+        let mut windows: Vec<u64> = Vec::new();
+        for w in &self.windows {
+            if !windows.contains(w) {
+                windows.push(*w);
+            }
+        }
+        match windows.as_slice() {
             [] => ClickAction::Launch,
             [only] => {
                 if self.focused_window == Some(*only) {
@@ -694,11 +720,11 @@ impl TaskbarGroup {
                 }
             }
             many => match self.focused_window {
-                None => ClickAction::Focus(many[0]),
-                Some(focused) => {
+                Some(focused) if many.contains(&focused) => {
                     let pos = many.iter().position(|w| *w == focused).unwrap_or(0);
                     ClickAction::CycleTo(many[(pos + 1) % many.len()])
                 }
+                _ => ClickAction::Focus(many[0]),
             },
         }
     }
@@ -1139,5 +1165,54 @@ mod proof22_tests {
         let loaded =
             PinStore::deserialize("# Crabby taskbar pins v1\npin\tapp\tFiles\npin\tapp\tEvil\n");
         assert_eq!(loaded.pins()[0].label, "Files");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_jump_deserialize_first_wins_cap_and_click_dedupes() {
+        let lists =
+            JumpLists::deserialize("task\tfiles\tnew\tNew window\ntask\tfiles\tnew\tEvil\n");
+        assert_eq!(
+            lists.get("files").unwrap().tasks[0].label,
+            "New window",
+            "duplicate task last-wins"
+        );
+        // Junk apps with invalid labels must not claim cap slots.
+        let mut text = String::new();
+        for i in 0..MAX_JUMP_LIST_APPS {
+            text.push_str(&format!("task\tjunk{i}\tt\t\u{202e}\n"));
+        }
+        text.push_str("task\tfiles\tnew\tNew window\n");
+        let lists = JumpLists::deserialize(&text);
+        assert!(
+            lists.get("files").is_some(),
+            "junk apps crowded out real app"
+        );
+        // Forged group: duplicate windows / focused not in group.
+        let g = TaskbarGroup {
+            app_id: "files".into(),
+            windows: vec![1, 1],
+            focused_window: Some(1),
+            urgent: false,
+            all_minimized: false,
+        };
+        assert_eq!(
+            g.primary_click(),
+            ClickAction::Minimize(1),
+            "cycle to itself"
+        );
+        let g = TaskbarGroup {
+            windows: vec![1, 2],
+            focused_window: Some(99),
+            ..g
+        };
+        assert_eq!(
+            g.primary_click(),
+            ClickAction::Focus(1),
+            "foreign focus cycled to second"
+        );
     }
 }

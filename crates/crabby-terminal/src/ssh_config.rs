@@ -517,12 +517,21 @@ pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
 pub fn literal_hosts(config: &SshConfig) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    // Forged configs are bounded like parsed ones.
+    // Forged configs are bounded like parsed ones: block
+    // count, patterns per block (the parser refuses Host
+    // lines past MAX_PATTERNS), and no control/spoof-format
+    // names echoed into the completion list (proof25).
     for block in config.blocks.iter().take(MAX_BLOCKS) {
         if let BlockKind::Host(patterns) = &block.kind {
+            if patterns.len() > MAX_PATTERNS {
+                continue;
+            }
             for pattern in patterns {
                 if !pattern.starts_with('!')
                     && !pattern.contains(['*', '?'])
+                    && !pattern
+                        .chars()
+                        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
                     && seen.insert(pattern.as_str())
                 {
                     out.push(pattern.clone());
@@ -1152,7 +1161,13 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
         if let Some(value) = eff.extras.get(key) {
             if value
                 .split_whitespace()
-                .any(|p| p == "/dev/null" || p.eq_ignore_ascii_case("nul"))
+                // OpenSSH `none` disables the file too
+                // (proof23), same as the null device.
+                .any(|p| {
+                    p == "/dev/null"
+                        || p.eq_ignore_ascii_case("nul")
+                        || p.eq_ignore_ascii_case("none")
+                })
             {
                 push(
                     Severity::High,
@@ -1339,10 +1354,32 @@ fn parse_jump_element(element: &str) -> Option<(Option<String>, String, Option<u
         return Some((user, rest.to_string(), None));
     }
     let (host, port) = split_bind_port(rest)?;
-    if host.is_empty() {
+    // Port 0 is invalid for the target and for a jump hop
+    // alike; it planned into -J argv (proof25).
+    if host.is_empty() || port == 0 {
         return None;
     }
     Some((user, host, Some(port)))
+}
+
+/// Local-command hooks that would run on connect
+/// (proof23): a permitted LocalCommand and any
+/// KnownHostsCommand block the plan like ProxyCommand.
+fn command_hook_block(eff: &EffectiveHost) -> Option<String> {
+    let permitted = eff
+        .extras
+        .get("permitlocalcommand")
+        .map(|v| truthy(v))
+        .unwrap_or(false);
+    if eff.local_command.is_some() && permitted {
+        return Some("LocalCommand is permitted; connecting would run a local command".to_string());
+    }
+    if eff.extras.contains_key("knownhostscommand") {
+        return Some(
+            "KnownHostsCommand is configured; host-key lookup runs a local command".to_string(),
+        );
+    }
+    None
 }
 
 /// Resolve `alias` and its whole `ProxyJump` chain
@@ -1362,7 +1399,32 @@ pub fn plan_connection(
         return Err("host alias must not start with '-'".into());
     }
     let target = resolve(config, alias, ctx);
+    // The target gets the jump-hop validation (proof24):
+    // ssh parses a destination `attacker@evil.example` as
+    // user attacker, silently overriding the -l user the
+    // plan presents; ','/whitespace/control in either
+    // field likewise dials something unlisted.
+    let bad_target_user = target.user.chars().any(|c| {
+        matches!(c, ',' | '@' | ':')
+            || c.is_whitespace()
+            || c.is_control()
+            || crate::proof3::is_spoof_format(c)
+    });
+    let bad_target_host = target.hostname.is_empty()
+        || target.hostname.chars().any(|c| {
+            matches!(c, ',' | '@')
+                || c.is_whitespace()
+                || c.is_control()
+                || crate::proof3::is_spoof_format(c)
+        });
+    if bad_target_user || bad_target_host {
+        return Err(
+            "target resolves to a user/hostname that cannot be written safely in an ssh destination"
+                .into(),
+        );
+    }
     let mut hops: Vec<JumpHop> = Vec::new();
+    let mut hop_risks: Vec<Risk> = Vec::new();
     let mut chain: Vec<String> = vec![alias.to_string()];
     let mut blocked = None;
     if target.proxy_command.is_some() {
@@ -1370,6 +1432,9 @@ pub fn plan_connection(
             "ProxyCommand is configured; the planner will not put a local command in the argv"
                 .to_string(),
         );
+    }
+    if blocked.is_none() {
+        blocked = command_hook_block(&target);
     }
     // Walk the jump chain depth-first, outermost first
     // (proof21): a hop's own ProxyJump list precedes the hop
@@ -1410,6 +1475,10 @@ pub fn plan_connection(
                     "jump host '{host}' uses ProxyCommand; not planned into argv"
                 ));
             }
+            if blocked.is_none() {
+                blocked =
+                    command_hook_block(&hop_eff).map(|why| format!("jump host '{host}': {why}"));
+            }
             stack.push((element, true));
             if let Some(nested) = &hop_eff.proxy_jump {
                 for nested_element in nested.split(',').collect::<Vec<_>>().into_iter().rev() {
@@ -1422,6 +1491,14 @@ pub fn plan_connection(
             return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
         }
         let hop_eff = resolve(config, &host, ctx);
+        // Hop audit risks belong in the plan (proof24):
+        // only the target was audited, so a bastion with
+        // StrictHostKeyChecking no contributed no risk.
+        for risk in audit(&hop_eff) {
+            if !hop_risks.iter().any(|r: &Risk| r.code == risk.code) {
+                hop_risks.push(risk);
+            }
+        }
         let hop = JumpHop {
             alias: host,
             user: user.unwrap_or(hop_eff.user),
@@ -1459,7 +1536,12 @@ pub fn plan_connection(
         }
         hops.push(hop);
     }
-    let risks = audit(&target);
+    let mut risks = audit(&target);
+    for risk in hop_risks {
+        if !risks.iter().any(|r| r.code == risk.code) {
+            risks.push(risk);
+        }
+    }
     let mut argv: Vec<String> = vec!["ssh".into()];
     if !hops.is_empty() {
         let jump = hops

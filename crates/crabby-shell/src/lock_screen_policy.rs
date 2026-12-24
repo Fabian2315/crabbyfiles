@@ -235,6 +235,23 @@ impl LockPolicy {
         if self.preview_mode == PreviewMode::ShowAll {
             w.push("Notification contents are visible on the lock screen".into());
         }
+        // Out-of-from_text-range forged values warn instead of
+        // reporting clean (proof23).
+        if self.idle_timeout_secs > MAX_IDLE_TIMEOUT_SECS {
+            w.push("Auto-lock timeout is beyond the supported range".into());
+        }
+        if !(1..=20).contains(&self.max_attempts) {
+            w.push("Maximum sign-in attempts is outside the supported range".into());
+        }
+        if !(1..=MAX_LOCKOUT_SECS).contains(&self.base_lockout_secs) {
+            w.push("Lockout duration is outside the supported range".into());
+        }
+        if self.dynamic_lock
+            && (!(-120..=-30).contains(&self.dynamic_lock_rssi_dbm)
+                || !(0..=3600).contains(&self.dynamic_lock_grace_secs))
+        {
+            w.push("Dynamic lock proximity settings are outside the supported range".into());
+        }
         w
     }
 
@@ -249,19 +266,28 @@ impl LockPolicy {
     }
 
     pub fn to_text(&self) -> String {
-        let methods: Vec<&str> = self.configured_methods.iter().map(|m| m.as_str()).collect();
+        // Canonical export (proof25): forged numerics clamp
+        // to the ranges from_text accepts, so a reload never
+        // silently substitutes defaults for the policy.
+        // Empty set encodes as explicit `none` (proof25):
+        // an empty methods line stays corrupt-and-default.
+        let methods: Vec<&str> = if self.configured_methods.is_empty() {
+            vec!["none"]
+        } else {
+            self.configured_methods.iter().map(|m| m.as_str()).collect()
+        };
         format!(
             "crabby-lock-policy\t1\nidle\t{}\nlock_on_sleep\t{}\nrequire\t{}\n\
              dynamic\t{}\t{}\t{}\nattempts\t{}\t{}\nmethods\t{}\npreview\t{}\n\
              media\t{}\nwidgets\t{}\n",
-            self.idle_timeout_secs,
+            self.idle_timeout_secs.clamp(0, MAX_IDLE_TIMEOUT_SECS),
             self.lock_on_sleep as u8,
             self.require_sign_in_after_sleep.as_str(),
             self.dynamic_lock as u8,
-            self.dynamic_lock_rssi_dbm,
-            self.dynamic_lock_grace_secs,
-            self.max_attempts,
-            self.base_lockout_secs,
+            self.dynamic_lock_rssi_dbm.clamp(-120, -30),
+            self.dynamic_lock_grace_secs.clamp(0, 3600),
+            self.max_attempts.clamp(1, 20),
+            self.base_lockout_secs.clamp(1, MAX_LOCKOUT_SECS),
             methods.join(","),
             self.preview_mode.as_str(),
             self.media_controls_on_lock as u8,
@@ -373,8 +399,11 @@ impl LockPolicy {
                     // distinct; junk is not filtered into a
                     // policy the file did not declare.
                     let mut set = BTreeSet::new();
-                    let ok = !v.is_empty()
-                        && v.split(',').all(|part| {
+                    // Explicit `none` means no method
+                    // configured (proof25); empty stays
+                    // corrupt and falls back to default.
+                    let ok = *v == "none"
+                        || v.split(',').all(|part| {
                             AuthMethod::parse(part)
                                 .filter(|m| m.as_str() == part)
                                 .is_some_and(|m| set.insert(m))
@@ -963,6 +992,58 @@ mod proof12_tests {
             p.idle_timeout_secs,
             LockPolicy::default().idle_timeout_secs,
             "non-canonical idle accepted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_forged_policy_values_warn() {
+        let mut p = LockPolicy::default();
+        p.max_attempts = u32::MAX;
+        p.base_lockout_secs = 0;
+        p.idle_timeout_secs = i64::MAX;
+        p.dynamic_lock = true;
+        p.dynamic_lock_rssi_dbm = 0;
+        p.dynamic_lock_grace_secs = -5;
+        assert!(
+            !p.warnings().is_empty(),
+            "out-of-range forged policy reported no warnings"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_export_canonical_and_empty_methods_stay_empty() {
+        let mut p = LockPolicy::default();
+        p.configured_methods.clear();
+        p.idle_timeout_secs = 999_999;
+        p.max_attempts = 0;
+        p.base_lockout_secs = 0;
+        p.dynamic_lock = true;
+        p.dynamic_lock_rssi_dbm = 0;
+        p.dynamic_lock_grace_secs = 99_999;
+        let back = LockPolicy::from_text(&p.to_text());
+        assert!(
+            back.configured_methods.is_empty(),
+            "removed method must not resurrect"
+        );
+        assert_eq!(back.idle_timeout_secs, MAX_IDLE_TIMEOUT_SECS);
+        assert_eq!(back.max_attempts, 1);
+        assert_eq!(back.base_lockout_secs, 1);
+        assert_eq!(back.dynamic_lock_rssi_dbm, -30);
+        assert_eq!(back.dynamic_lock_grace_secs, 3600);
+        let mut q = LockPolicy::default();
+        q.idle_timeout_secs = -5;
+        assert_eq!(LockPolicy::from_text(&q.to_text()).idle_timeout_secs, 0);
+        assert_eq!(
+            LockPolicy::from_text(&LockPolicy::default().to_text()),
+            LockPolicy::default()
         );
     }
 }

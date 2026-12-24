@@ -858,6 +858,13 @@ pub fn encode_modify_other_keys(
     if FunctionalKey::from_codepoint(codepoint).is_some() {
         return None;
     }
+    // The format expresses shift/alt/ctrl only: super /
+    // hyper / meta present means this report would name a
+    // different chord, so refuse rather than drop them
+    // silently (proof24).
+    if mods.super_key || mods.hyper || mods.meta {
+        return None;
+    }
     let modified = mods.shift || mods.alt || mods.ctrl;
     if !modified {
         return None;
@@ -886,6 +893,9 @@ pub fn legacy_collides(codepoint: u32, mods: KeyMods) -> bool {
         codepoint,
         // i, m, [, h, j, @/space, ?, \, ], ^, _
         105 | 109 | 91 | 104 | 106 | 64 | 32 | 63 | 92 | 93 | 94 | 95
+        // Ctrl+2=NUL, Ctrl+6=RS, Ctrl+-=US, Ctrl+/=DEL
+        // share bytes with Ctrl+@, Ctrl+^, Ctrl+_, Ctrl+?.
+        | 50 | 54 | 45 | 47
     )
 }
 

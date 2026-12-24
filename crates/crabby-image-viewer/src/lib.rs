@@ -58,6 +58,9 @@
 //! - [`proof20`]: hostile/false-ready depth round 20.
 //! - [`proof21`]: hostile/false-ready depth round 21.
 //! - [`proof22`]: hostile/false-ready depth round 22.
+//! - [`proof23`]: hostile/false-ready depth round 23.
+//! - [`proof24`]: hostile/false-ready depth round 24.
+//! - [`proof25`]: hostile/false-ready depth round 25.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -100,6 +103,9 @@ pub mod proof2;
 pub mod proof20;
 pub mod proof21;
 pub mod proof22;
+pub mod proof23;
+pub mod proof24;
+pub mod proof25;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;

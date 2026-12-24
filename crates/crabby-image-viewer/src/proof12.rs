@@ -797,9 +797,27 @@ mod tests {
         let exif = crate::hostile::seed_exif_tiff();
         let mut app1 = b"Exif\0\0".to_vec();
         app1.extend_from_slice(&exif);
+        let mut tables = jpeg_segment(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        });
+        tables.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        tables.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
         let sof = jpeg_segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
         let sos = jpeg_segment(0xDA, &[1, 1, 0x00, 0, 63, 0]);
         let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend(&tables);
         jpeg.extend(&sof);
         jpeg.extend(&sos);
         jpeg.push(0x11);
@@ -815,6 +833,7 @@ mod tests {
         // Guard: header EXIF still reports.
         let mut jpeg = vec![0xFF, 0xD8];
         jpeg.extend(jpeg_segment(0xE1, &app1));
+        jpeg.extend(&tables);
         jpeg.extend(&sof);
         jpeg.extend(&sos);
         jpeg.push(0x11);

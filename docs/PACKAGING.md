@@ -17,7 +17,7 @@ zero-dependency; don't revive that claim in package descriptions.
 | Windows (MSIX / Store) | `packaging/windows/msix/` | Prep only, not submitted: unsigned pack proof; needs Partner Center identity + real-Windows sideload smoke before any submission (see `packaging/windows/msix/README.md`) |
 | Windows (winget) | `packaging/windows/winget/` | Draft for 0.2.0 in `draft-0.2.0/` (placeholders, do not submit); needs a published setup.exe asset + hash (see there) |
 | macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized; `--suite` builds one `.app` per app |
-| macOS (portable zip) | `packaging/macos/package-zip.sh` | Build from a checkout only; macOS is not in v0.2.0 |
+| macOS (portable zip) | `packaging/macos/package-zip.sh` | Unsigned beta: [Apple Silicon](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-arm64.zip) and [Intel](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-x86_64.zip) |
 
 Signing status/blockers for every platform: `docs/SIGNING.md`
 (`tools/signing/check-signing-readiness.sh` for the live report).
@@ -229,13 +229,19 @@ zips them as `crabby-suite-macos-<arch>.zip`); there is no signed
 bundles they want to `/Applications` — see
 `packaging/macos/INSTALL-MACOS.md`.
 
-The unsigned v0.2.0 pre-release (2026-12-19) ships a
-[`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip)
-and a
-[`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip),
-plus [per-app zips](../README.md#download). macOS is not in v0.2.0,
-and this release does not include a Windows setup executable. Verify
-each zip against [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt) before running it:
-`Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell on Windows or
-`sha256sum <asset>` on Linux. Never run a file whose hash does not match.
-Checksums are not code signing; Windows SmartScreen may still warn.
+The unsigned v0.2.0 pre-release ships these portable suite zips:
+
+- Windows x64: [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip)
+- Linux x86_64: [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip)
+- macOS Apple Silicon: [`crabby-suite-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip) (unsigned beta)
+- macOS Intel: [`crabby-suite-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip) (unsigned beta)
+
+For standalone apps, use the [per-app zips](../README.md#download).
+This release does not include a Windows setup executable. Verify the
+zip before running it against [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt) (Windows/Linux),
+[`SHA256SUMS-macos-arm64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt) (macOS Apple Silicon), or
+[`SHA256SUMS-macos-x86_64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt) (macOS Intel). Use
+`Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell,
+`sha256sum <asset>` on Linux, or `shasum -a 256 <asset>` on macOS.
+Never run a file whose hash does not match. Checksums are not code
+signing; Windows SmartScreen and macOS Gatekeeper may still warn.

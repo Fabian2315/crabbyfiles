@@ -170,7 +170,11 @@ impl RemoteDesktopSettings {
         if !valid_user(user) {
             return Err(RemoteError::InvalidUser(user.into()));
         }
-        if self.allowed_users.iter().any(|u| u == user) {
+        if self
+            .allowed_users
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(user))
+        {
             return Err(RemoteError::DuplicateUser(user.into()));
         }
         if self.allowed_users.len() >= MAX_ALLOWED_USERS {
@@ -188,13 +192,19 @@ impl RemoteDesktopSettings {
         // Forged duplicates too (proof20): refuse whenever
         // removal would leave an enabled desktop userless.
         if self.enabled
-            && self.allowed_users.iter().any(|u| u == user)
-            && self.allowed_users.iter().all(|u| u == user)
+            && self
+                .allowed_users
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(user))
+            && self
+                .allowed_users
+                .iter()
+                .all(|u| u.eq_ignore_ascii_case(user))
         {
             return Err(RemoteError::DesktopWithoutUsers);
         }
         let before = self.allowed_users.len();
-        self.allowed_users.retain(|u| u != user);
+        self.allowed_users.retain(|u| !u.eq_ignore_ascii_case(user));
         if self.allowed_users.len() == before {
             return Err(RemoteError::InvalidUser(user.into()));
         }
@@ -213,7 +223,10 @@ impl RemoteDesktopSettings {
             if !valid_user(user) {
                 return Err(RemoteError::InvalidUser(user.clone()));
             }
-            if self.allowed_users[..i].contains(user) {
+            if self.allowed_users[..i]
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(user))
+            {
                 return Err(RemoteError::DuplicateUser(user.clone()));
             }
         }
@@ -283,7 +296,12 @@ impl RemoteSettings {
     }
 
     pub fn exposure(&self) -> RemoteExposure {
-        match (self.desktop.enabled, self.assistance.enabled) {
+        // Only a valid enabled half exposes (proof24): an
+        // invalid configuration will not be applied, so it
+        // must not report exposure either.
+        let desktop = self.desktop.enabled && self.desktop.validate().is_ok();
+        let assistance = self.assistance.enabled && self.assistance.validate().is_ok();
+        match (desktop, assistance) {
             (false, false) => RemoteExposure::None,
             (false, true) => RemoteExposure::AssistanceOnly,
             (true, false) => RemoteExposure::DesktopOnly,
@@ -735,6 +753,35 @@ mod proof22_tests {
         assert!(
             !s.warnings().is_empty(),
             "invalid state reported no concerns"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_exposure_invalid_and_case_variant_users() {
+        let mut s = RemoteSettings::default();
+        s.desktop.enabled = true;
+        s.desktop.port = 0;
+        s.assistance.enabled = true;
+        s.assistance.require_password = false;
+        assert_eq!(
+            s.exposure(),
+            RemoteExposure::None,
+            "invalid remote claimed exposure"
+        );
+        let mut d = RemoteDesktopSettings::default();
+        d.add_allowed_user("Alice").unwrap();
+        assert!(
+            d.add_allowed_user("alice").is_err(),
+            "case-variant duplicate user"
+        );
+        d.remove_allowed_user("ALICE").unwrap();
+        assert!(
+            d.allowed_users.is_empty(),
+            "case-variant removal left user allowed"
         );
     }
 }

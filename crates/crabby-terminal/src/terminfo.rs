@@ -229,7 +229,20 @@ fn decode_string(raw: &str, issues: &mut Vec<String>, cap: &str) -> (Vec<u8>, us
                             value = value * 8 + u32::from(bytes[i + 1 + digits] - b'0');
                             digits += 1;
                         }
-                        out.push((value & 0xff) as u8);
+                        if value > 0o377 {
+                            // \400 / \777 wrapped to NUL /
+                            // 0xFF silently (proof24): record
+                            // an issue and keep the escape
+                            // literal, like unknown escapes.
+                            push_issue(
+                                issues,
+                                format!("cap {cap}: octal escape out of byte range"),
+                            );
+                            out.push(b'\\');
+                            out.extend_from_slice(&bytes[i + 1..i + 1 + digits]);
+                        } else {
+                            out.push(value as u8);
+                        }
                         i += 1 + digits;
                         continue;
                     }

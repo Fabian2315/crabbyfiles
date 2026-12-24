@@ -70,6 +70,7 @@ pub enum SecretKind {
     GitlabToken,
     SlackToken,
     Jwt,
+    PrefixedToken,
     Authorization,
     UrlPassword,
     EnvAssignment,
@@ -86,6 +87,7 @@ impl SecretKind {
             SecretKind::GitlabToken => "gitlab-token",
             SecretKind::SlackToken => "slack-token",
             SecretKind::Jwt => "jwt",
+            SecretKind::PrefixedToken => "prefixed-token",
             SecretKind::Authorization => "authorization",
             SecretKind::UrlPassword => "url-password",
             SecretKind::EnvAssignment => "env-assignment",
@@ -178,7 +180,16 @@ fn is_secret_name(name: &str) -> bool {
     lower.split(['_', '-', '.']).any(|segment| {
         matches!(
             segment,
-            "auth" | "session" | "dsn" | "passwd" | "pwd" | "pass" | "sig" | "key"
+            "auth"
+                | "authorization"
+                | "bearer"
+                | "session"
+                | "dsn"
+                | "passwd"
+                | "pwd"
+                | "pass"
+                | "sig"
+                | "key"
         )
     })
 }
@@ -381,6 +392,18 @@ fn detect_prefixed_tokens(chars: &[char], out: &mut Vec<Candidate>) {
         ("xoxa-", SecretKind::SlackToken, 20),
         ("xoxr-", SecretKind::SlackToken, 20),
         ("xoxs-", SecretKind::SlackToken, 20),
+        // Modern provider prefixes env_model already knew
+        // (proof24): bare values leaked verbatim without an
+        // assignment keyword nearby.
+        ("sk_live_", SecretKind::PrefixedToken, 24),
+        ("rk_live_", SecretKind::PrefixedToken, 24),
+        ("sk-", SecretKind::PrefixedToken, 24),
+        ("hf_", SecretKind::PrefixedToken, 24),
+        ("npm_", SecretKind::PrefixedToken, 24),
+        ("pypi-", SecretKind::PrefixedToken, 24),
+        ("dop_v1_", SecretKind::PrefixedToken, 24),
+        ("shpat_", SecretKind::PrefixedToken, 24),
+        ("AIza", SecretKind::PrefixedToken, 30),
     ];
     let mut i = 0;
     while i < chars.len() {
@@ -609,7 +632,9 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
             if is_secret_name(&name) {
                 let mut value_start = j;
                 if value_start < chars.len() && chars[value_start] == '=' {
-                    value_start += 1;
+                    // --token= value: whitespace after '='
+                    // is spelling, not an empty value.
+                    value_start = skip_value_ws(chars, value_start + 1);
                 } else {
                     value_start = skip_value_ws(chars, value_start);
                 }
@@ -637,11 +662,21 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
             let name: String = chars[i..j].iter().collect();
             // JSON-quoted name: "api_key": value (single
             // quotes too, proof 19).
-            let j = if j + 1 < chars.len()
-                && (chars[j] == '"' || chars[j] == '\'')
-                && chars[j + 1] == ':'
-            {
-                j + 1
+            let j = if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+                // Whitespace between the closing quote and
+                // the colon is valid JSON and leaked the
+                // value whole (proof25).
+                let mut k = j + 1;
+                while k < chars.len()
+                    && (chars[k] == ' ' || chars[k] == '\t' || chars[k] == '\n' || chars[k] == '\r')
+                {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == ':' {
+                    k
+                } else {
+                    j
+                }
             } else {
                 j
             };
@@ -654,6 +689,25 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                 let mut sep = j;
                 while sep < chars.len() && (chars[sep] == ' ' || chars[sep] == '\t') {
                     sep += 1;
+                }
+                // XML element form <password>value</...>
+                // (proof24): '>' after a secret-y tag name
+                // introduces the value, which runs to '<'.
+                if i > 0 && chars[i - 1] == '<' && sep < chars.len() && chars[sep] == '>' {
+                    let start = sep + 1;
+                    let mut end = start;
+                    while end < chars.len() && chars[end] != '<' {
+                        end += 1;
+                    }
+                    if end - start >= MIN_SECRET_CHARS {
+                        out.push(Candidate {
+                            start,
+                            end,
+                            kind: SecretKind::KeywordValue,
+                        });
+                        i = end;
+                        continue;
+                    }
                 }
                 let mut value_start = None;
                 if sep < chars.len() && (chars[sep] == '=' || chars[sep] == ':') {
@@ -709,6 +763,43 @@ fn skip_value_ws(chars: &[char], mut at: usize) -> usize {
 /// unterminated quote runs to end of input — over-redact
 /// rather than leak.
 fn value_span_quoted(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    // JSON array value: {"api_key": ["..."]} — the secret
+    // is the quoted element, not the bracket (proof23).
+    if at < chars.len() && chars[at] == '[' {
+        // Every quoted element, not just the first
+        // (proof24): the span runs first-element-start to
+        // last-element-end so later elements cannot leak.
+        let mut i = at + 1;
+        let mut span: Option<(usize, usize)> = None;
+        while i < chars.len() && chars[i] != ']' {
+            if chars[i] == '"' || chars[i] == '\'' {
+                match value_span_quoted(chars, i) {
+                    Some((start, end)) => {
+                        span = Some(match span {
+                            None => (start, end),
+                            Some((first, _)) => (first, end),
+                        });
+                        i = end + 1;
+                        continue;
+                    }
+                    None => {
+                        let quote = chars[i];
+                        i += 1;
+                        while i < chars.len() && chars[i] != quote && chars[i] != ']' {
+                            i += 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            if !chars[i].is_whitespace() && chars[i] != ',' {
+                break;
+            }
+            i += 1;
+        }
+        return span;
+    }
     if at < chars.len() && (chars[at] == '"' || chars[at] == '\'') {
         let quote = chars[at];
         let start = at + 1;

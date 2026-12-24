@@ -766,7 +766,14 @@ pub fn preset_layout(
     }
     // Area past the parser's cell/coordinate domain planned
     // a layout no parser would accept back (proof 18).
-    if area.w > MAX_CELLS || area.h > MAX_CELLS || area.x > MAX_CELLS || area.y > MAX_CELLS {
+    // Edge sums, not just fields (proof24): x=4096 with
+    // w=4096 passed field checks and children landed past
+    // MAX_CELLS in a tree validate_tiling rejects.
+    if area.w > MAX_CELLS
+        || area.h > MAX_CELLS
+        || u32::from(area.x) + u32::from(area.w) > u32::from(MAX_CELLS)
+        || u32::from(area.y) + u32::from(area.h) > u32::from(MAX_CELLS)
+    {
         return Err("layout area out of range".into());
     }
     // main_cells is honoured exactly or refused: past the
@@ -799,6 +806,15 @@ pub fn preset_layout(
                 split(Dir::Horizontal, ids.iter().map(|i| leaf(*i)).collect())
             }
             Preset::EvenVertical => split(Dir::Vertical, ids.iter().map(|i| leaf(*i)).collect()),
+            // n == 2: the secondary container is one pane;
+            // a single-child split fails validate_tiling
+            // and serialises to "" (proof23).
+            Preset::MainHorizontal if n == 2 => {
+                split(Dir::Vertical, vec![leaf(ids[0]), leaf(ids[1])])
+            }
+            Preset::MainVertical if n == 2 => {
+                split(Dir::Horizontal, vec![leaf(ids[0]), leaf(ids[1])])
+            }
             Preset::MainHorizontal => split(
                 Dir::Vertical,
                 vec![
@@ -1192,11 +1208,11 @@ pub fn swap_panes(root: &mut Node, a: u32, b: u32) -> Result<(), String> {
             return Err("swap involves a sub-minimum pane".into());
         }
     }
-    if a == b {
-        return Ok(());
-    }
     if root.find(a).is_none() || root.find(b).is_none() {
         return Err("swap needs two existing panes".into());
+    }
+    if a == b {
+        return Ok(());
     }
     fn rename(node: &mut Node, from: u32, to: u32) {
         match node {

@@ -22,7 +22,12 @@
 //!   (not in Shell single quotes, where backslash is literal);
 //!   Python triple-quoted strings; Rust raw strings
 //!   (`r#"…"#`) and char literals are handled so a `'"'` does
-//!   not open a phantom string.
+//!   not open a phantom string; Go backtick raw strings are
+//!   strings. Interpolation expressions inside strings are
+//!   code, not string content: Rust format captures
+//!   (`println!("{count}")`), Python f-string braces, JS
+//!   template `${…}`, and Shell `$name`/`${…}`/`$(…)` in
+//!   double quotes (proof24).
 //! - An occurrence is a whole identifier: bounded by
 //!   non-identifier characters, so `counter` never matches
 //!   `count` and `my_count` does not either (`_` is an
@@ -173,6 +178,847 @@ enum Region {
     Comment,
 }
 
+// ---- interpolation carving (proof24) ----
+//
+// A string span is marked Str whole, then interpolation
+// expressions inside it are carved back to Code so rename
+// binds them: Rust format captures, Python f-string
+// braces, JS template `${…}`, Shell `$name`/`${…}`/`$(…)`
+// in double quotes. Literal parts stay Str.
+
+fn fill_region(regions: &mut [Region], from: usize, to: usize, region: Region) {
+    let to = to.min(regions.len());
+    if from < to {
+        regions[from..to].fill(region);
+    }
+}
+
+/// End past the closing quote of the quoted span at `i`
+/// (or at the newline/EOF when unterminated).
+fn skip_quoted(text: &str, i: usize, quote: char) -> usize {
+    let mut j = i + quote.len_utf8();
+    while j < text.len() {
+        let c = text[j..].chars().next().unwrap();
+        if c == '\\' {
+            j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+            continue;
+        }
+        if c == quote {
+            return j + c.len_utf8();
+        }
+        if c == '\n' {
+            return j;
+        }
+        j += c.len_utf8();
+    }
+    text.len()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceFlavor {
+    JavaScript,
+    Python,
+    Shell,
+}
+
+/// End past the `}` matching the `{` at `open`, skipping
+/// quoted spans (and JS templates/comments). Depth-capped
+/// recursion for hostile nesting.
+fn brace_span_end(text: &str, open: usize, flavor: BraceFlavor, depth: usize) -> Option<usize> {
+    let mut braces = 0usize;
+    let mut j = open;
+    while j < text.len() {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '"' | '\'' => {
+                j = if flavor == BraceFlavor::Shell && c == '\'' {
+                    // Shell single quotes: no escapes.
+                    text[j + 1..]
+                        .find('\'')
+                        .map_or(text.len(), |e| j + 1 + e + 1)
+                } else {
+                    skip_quoted(text, j, c)
+                };
+                continue;
+            }
+            '`' if flavor == BraceFlavor::JavaScript => {
+                j = template_end(text, j, depth + 1);
+                continue;
+            }
+            '/' if flavor == BraceFlavor::JavaScript && text[j..].starts_with("//") => {
+                j = text[j..].find('\n').map_or(text.len(), |e| j + e);
+                continue;
+            }
+            '/' if flavor == BraceFlavor::JavaScript && text[j..].starts_with("/*") => {
+                j = text[j + 2..]
+                    .find("*/")
+                    .map_or(text.len(), |e| j + 2 + e + 2);
+                continue;
+            }
+            '\\' if flavor != BraceFlavor::Shell => {
+                j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                continue;
+            }
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                if braces == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    None
+}
+
+/// End past the closing backtick of the JS template at
+/// `start`, honouring `${…}` nesting.
+fn template_end(text: &str, start: usize, depth: usize) -> usize {
+    if depth > 32 {
+        // Hostile nesting: resync at the next backtick.
+        return text[start + 1..]
+            .find('`')
+            .map_or(text.len(), |e| start + 1 + e + 1);
+    }
+    let mut j = start + 1;
+    while j < text.len() {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '\\' => {
+                j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                continue;
+            }
+            '`' => return j + 1,
+            '$' if text[j..].starts_with("${") => {
+                match brace_span_end(text, j + 1, BraceFlavor::JavaScript, depth) {
+                    Some(end) => {
+                        j = end;
+                        continue;
+                    }
+                    None => return text.len(),
+                }
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    text.len()
+}
+
+/// Re-mark string/comment spans inside an interpolation
+/// expression (already carved Code) back to Str/Comment,
+/// recursing into nested templates/f-strings.
+fn mark_expr_literals(
+    regions: &mut [Region],
+    text: &str,
+    from: usize,
+    to: usize,
+    flavor: BraceFlavor,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    let mut j = from;
+    while j < to {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '"' | '\'' => {
+                let end = skip_quoted(text, j, c).min(to);
+                fill_region(regions, j, end, Region::Str);
+                if flavor == BraceFlavor::Python {
+                    if let Some(prefix) = python_prefix(text, j) {
+                        if prefix.contains('f') && end > j + 1 {
+                            let closed = text[..end].ends_with(c);
+                            let body_end = if closed { end - 1 } else { end };
+                            carve_python_fstring(regions, text, j + 1, body_end, depth + 1);
+                        }
+                    }
+                }
+                j = end.max(j + 1);
+                continue;
+            }
+            '`' if flavor == BraceFlavor::JavaScript => {
+                let end = template_end(text, j, depth).min(to);
+                fill_region(regions, j, end, Region::Str);
+                carve_js_template(regions, text, j, end, depth + 1);
+                j = end.max(j + 1);
+                continue;
+            }
+            '/' if flavor == BraceFlavor::JavaScript && text[j..].starts_with("//") => {
+                let end = text[j..to].find('\n').map_or(to, |e| j + e);
+                fill_region(regions, j, end, Region::Comment);
+                j = end.max(j + 1);
+                continue;
+            }
+            '/' if flavor == BraceFlavor::JavaScript && text[j..].starts_with("/*") => {
+                let end = text[j + 2..to].find("*/").map_or(to, |e| j + 2 + e + 2);
+                fill_region(regions, j, end, Region::Comment);
+                j = end.max(j + 1);
+                continue;
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+}
+
+/// Python string prefix immediately before the quote at
+/// `quote_idx` (`f`, `rb`, …), lowercased, when it is a
+/// valid prefix standing alone.
+fn python_prefix(text: &str, quote_idx: usize) -> Option<String> {
+    let before = &text[..quote_idx];
+    let run_len = before
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if run_len == 0 || run_len > 3 {
+        return None;
+    }
+    let run = &before[before.len() - run_len..];
+    if !run
+        .bytes()
+        .all(|b| matches!(b.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u'))
+    {
+        return None;
+    }
+    if before[..before.len() - run_len]
+        .chars()
+        .next_back()
+        .is_some_and(|c| is_identifier_char(c) || c == '.')
+    {
+        return None;
+    }
+    Some(run.to_ascii_lowercase())
+}
+
+/// Is the Rust string at `start` a format string (first
+/// argument of a macro invocation, or the argument after
+/// the first comma for `write!`/`assert!`-shaped macros)?
+/// A plain `let s = "{count}";` is not interpolation.
+fn rust_format_context(text: &str, start: usize) -> bool {
+    // Allowlist (proof25): any macro's first string argument
+    // used to count as a format string, so
+    // `assert_eq!("{count}", other)` had its literal
+    // rewritten. Only known format macros interpolate;
+    // unknown macros are treated as plain literals, which
+    // is the safe direction for rename.
+    const FORMAT_FIRST: &[&str] = &[
+        "println",
+        "print",
+        "eprintln",
+        "eprint",
+        "format",
+        "format_args",
+        "panic",
+        "todo",
+        "unimplemented",
+        "unreachable",
+        "info",
+        "warn",
+        "error",
+        "debug",
+        "trace",
+        "bail",
+        "anyhow",
+    ];
+    const FORMAT_AFTER_COMMA: &[&str] = &[
+        "write",
+        "writeln",
+        "assert",
+        "debug_assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert_eq",
+        "debug_assert_ne",
+    ];
+    // Main's denylist, kept as a guard on the allowlist
+    // above (union): these never interpolate.
+    const NON_FORMAT: &[&str] = &[
+        "concat",
+        "include_str",
+        "include_bytes",
+        "env",
+        "option_env",
+        "cfg",
+        "matches",
+        "vec",
+        "macro_rules",
+        "thread_local",
+        "lazy_static",
+    ];
+    let before = &text[..start];
+    let seg_start = before.rfind(';').map_or(0, |p| p + 1);
+    let seg = &before[seg_start..];
+    let bytes = seg.as_bytes();
+    // Every `name!(` / `name![` / `name!{` in the segment:
+    // the string is a format string when it directly
+    // follows the opener, or follows a top-level comma
+    // inside it (write!/assert! shape).
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'!' {
+            let mut k = i + 1;
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            if k < bytes.len() && matches!(bytes[k], b'(' | b'[' | b'{') {
+                // Macro name before the bang.
+                let mut name_start = i;
+                while name_start > 0
+                    && (bytes[name_start - 1].is_ascii_alphanumeric()
+                        || bytes[name_start - 1] == b'_')
+                {
+                    name_start -= 1;
+                }
+                let name = &seg[name_start..i];
+                let inner = &seg[k + 1..];
+                let trimmed = inner.trim();
+                if !NON_FORMAT.contains(&name) && FORMAT_FIRST.contains(&name) && trimmed.is_empty()
+                {
+                    return true;
+                }
+                if !NON_FORMAT.contains(&name)
+                    && (FORMAT_FIRST.contains(&name) || FORMAT_AFTER_COMMA.contains(&name))
+                    && trimmed.ends_with(',')
+                    && bracket_depth(inner) == 0
+                {
+                    // write!/assert! shape: format string
+                    // after a top-level comma. (For
+                    // FORMAT_FIRST macros a string after a
+                    // comma is an argument, not the format
+                    // string — but then it is not directly
+                    // after the comma in a way this segment
+                    // scan can prove; the previous behaviour
+                    // is kept only for the after-comma list.)
+                    return FORMAT_AFTER_COMMA.contains(&name);
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Net bracket depth of `s`, skipping double-quoted
+/// strings and line comments.
+fn bracket_depth(s: &str) -> i64 {
+    let mut depth = 0i64;
+    let mut j = 0usize;
+    while j < s.len() {
+        let c = s[j..].chars().next().unwrap();
+        match c {
+            '"' => {
+                j = skip_quoted(s, j, '"');
+                continue;
+            }
+            '/' if s[j..].starts_with("//") => {
+                j = s[j..].find('\n').map_or(s.len(), |e| j + e);
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    depth
+}
+
+/// Carve Rust format captures in body `from..to`:
+/// `{ident}`, `{ident:spec}`, and named width/precision
+/// arguments (`{x:>width$}`). `{{`/`}}` are literal.
+fn carve_rust_format(regions: &mut [Region], text: &str, from: usize, to: usize) {
+    let bytes = text.as_bytes();
+    let mut j = from;
+    while j < to {
+        if text[j..to].starts_with("{{") || text[j..to].starts_with("}}") {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'\\' {
+            j = (j + 2).min(to);
+            continue;
+        }
+        if bytes[j] == b'{' {
+            let Some(close) = text[j..to].find('}').map(|e| j + e) else {
+                break;
+            };
+            let inner = &text[j + 1..close];
+            // Leading captured identifier.
+            let ident_len = inner
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if ident_len > 0
+                && !inner.as_bytes()[0].is_ascii_digit()
+                && (ident_len == inner.len() || inner[ident_len..].starts_with(':'))
+            {
+                fill_region(regions, j + 1, j + 1 + ident_len, Region::Code);
+            }
+            // Named width/precision: `ident$` in the spec.
+            let inner_bytes = inner.as_bytes();
+            let mut k = 0usize;
+            while k < inner_bytes.len() {
+                if inner_bytes[k].is_ascii_alphabetic() || inner_bytes[k] == b'_' {
+                    let start = k;
+                    while k < inner_bytes.len()
+                        && (inner_bytes[k].is_ascii_alphanumeric() || inner_bytes[k] == b'_')
+                    {
+                        k += 1;
+                    }
+                    if k < inner_bytes.len() && inner_bytes[k] == b'$' {
+                        fill_region(regions, j + 1 + start, j + 1 + k, Region::Code);
+                    }
+                } else {
+                    k += 1;
+                }
+            }
+            j = close + 1;
+            continue;
+        }
+        j += text[j..].chars().next().unwrap().len_utf8();
+    }
+}
+
+/// Does `spec` (a Python format spec, nested braces
+/// already placeholdered) match the format-spec grammar?
+fn python_spec_valid(spec: &str) -> bool {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0usize;
+    // [[fill]align]
+    if chars.len() >= 2 && matches!(chars[1], '<' | '>' | '=' | '^') {
+        i = 2;
+    } else if chars
+        .first()
+        .is_some_and(|c| matches!(c, '<' | '>' | '=' | '^'))
+    {
+        i = 1;
+    }
+    if chars.get(i).is_some_and(|c| matches!(c, '+' | '-' | ' ')) {
+        i += 1;
+    }
+    if chars.get(i) == Some(&'#') {
+        i += 1;
+    }
+    if chars.get(i) == Some(&'0') {
+        i += 1;
+    }
+    while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if chars.get(i).is_some_and(|c| matches!(c, ',' | '_')) {
+        i += 1;
+    }
+    if chars.get(i) == Some(&'.') {
+        i += 1;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if chars.get(i).is_some_and(|c| "bcdeEfFgGnosxX%".contains(*c)) {
+        i += 1;
+    }
+    i == chars.len()
+}
+
+/// Carve Python f-string interpolation in body `from..to`.
+fn carve_python_fstring(regions: &mut [Region], text: &str, from: usize, to: usize, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    let mut j = from;
+    while j < to {
+        if text[j..to].starts_with("{{") || text[j..to].starts_with("}}") {
+            j += 2;
+            continue;
+        }
+        if text.as_bytes()[j] == b'{' {
+            let Some(end) =
+                brace_span_end(text, j, BraceFlavor::Python, depth).filter(|e| *e <= to)
+            else {
+                break;
+            };
+            fill_region(regions, j, end, Region::Code);
+            // Find a top-level conversion/debug/format-spec
+            // delimiter: the spec part is literal except for
+            // nested replacement fields.
+            let inner_from = j + 1;
+            let inner_to = end - 1;
+            if let Some(delim) = python_spec_delimiter(text, inner_from, inner_to) {
+                fill_region(regions, delim, inner_to, Region::Str);
+                carve_python_fstring(regions, text, delim, inner_to, depth + 1);
+                mark_expr_literals(
+                    regions,
+                    text,
+                    inner_from,
+                    delim,
+                    BraceFlavor::Python,
+                    depth + 1,
+                );
+            } else {
+                mark_expr_literals(
+                    regions,
+                    text,
+                    inner_from,
+                    inner_to,
+                    BraceFlavor::Python,
+                    depth + 1,
+                );
+            }
+            j = end;
+            continue;
+        }
+        j += text[j..].chars().next().unwrap().len_utf8();
+    }
+}
+
+/// Byte index of the `!conversion`, debug `=`, or
+/// `:format-spec` delimiter at the top level of an
+/// f-string replacement field, when one is present.
+fn python_spec_delimiter(text: &str, from: usize, to: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i64;
+    let mut j = from;
+    while j < to {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '"' | '\'' => {
+                j = skip_quoted(text, j, c).min(to);
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '!' if depth == 0
+                && bytes
+                    .get(j + 1)
+                    .is_some_and(|b| matches!(b, b'r' | b's' | b'a'))
+                && bytes.get(j + 2).is_none_or(|b| matches!(b, b':' | b'}')) =>
+            {
+                return Some(j);
+            }
+            '=' if depth == 0
+                && bytes.get(j + 1).is_none_or(|b| *b != b'=')
+                && (j == from || !matches!(bytes[j - 1], b'=' | b'!' | b'<' | b'>'))
+                && text[j + 1..to].trim_start().starts_with([':', '!', '}'])
+                || (depth == 0
+                    && bytes.get(j + 1).is_none_or(|b| *b != b'=')
+                    && (j == from || !matches!(bytes[j - 1], b'=' | b'!' | b'<' | b'>'))
+                    && text[j + 1..to].trim().is_empty()) =>
+            {
+                return Some(j);
+            }
+            ':' if depth == 0 => {
+                // Spec only when the suffix matches the
+                // format-spec grammar (nested fields
+                // placeholdered as a width digit); otherwise
+                // it is a slice/dict/lambda colon.
+                let suffix = &text[j + 1..to];
+                let mut placeholder = String::new();
+                let mut k = 0usize;
+                let suffix_bytes = suffix.as_bytes();
+                let mut ok = true;
+                while k < suffix_bytes.len() {
+                    if suffix_bytes[k] == b'{' {
+                        match brace_span_end(suffix, k, BraceFlavor::Python, 0) {
+                            Some(end) => {
+                                placeholder.push('0');
+                                k = end;
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        let ch = suffix[k..].chars().next().unwrap();
+                        placeholder.push(ch);
+                        k += ch.len_utf8();
+                    }
+                }
+                if ok && python_spec_valid(&placeholder) {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    None
+}
+
+/// End of the Python f-string whose quote is at `start`
+/// (same-line form): braces nest, and quotes inside a
+/// replacement field do not close the string.
+fn python_fstring_end(text: &str, start: usize, quote: char) -> usize {
+    let mut j = start + 1;
+    while j < text.len() {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '\\' => {
+                j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                continue;
+            }
+            '\n' => return j,
+            '{' if text[j..].starts_with("{{") => {
+                j += 2;
+                continue;
+            }
+            '{' => match brace_span_end(text, j, BraceFlavor::Python, 0) {
+                Some(end) => {
+                    j = end;
+                    continue;
+                }
+                None => return text.len(),
+            },
+            c if c == quote => return j + 1,
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    text.len()
+}
+
+/// Carve JS template `${…}` interpolation in the template
+/// span `start..end` (already marked Str).
+fn carve_js_template(regions: &mut [Region], text: &str, start: usize, end: usize, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    let closed = end > start + 1 && text[..end].ends_with('`');
+    let body_to = if closed { end - 1 } else { end };
+    let mut j = start + 1;
+    while j < body_to {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '\\' => {
+                j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                continue;
+            }
+            '$' if text[j..].starts_with("${") => {
+                let Some(span_end) = brace_span_end(text, j + 1, BraceFlavor::JavaScript, depth)
+                    .filter(|e| *e <= end)
+                else {
+                    break;
+                };
+                fill_region(regions, j, span_end, Region::Code);
+                mark_expr_literals(
+                    regions,
+                    text,
+                    j + 2,
+                    span_end - 1,
+                    BraceFlavor::JavaScript,
+                    depth + 1,
+                );
+                j = span_end;
+                continue;
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+}
+
+/// End past the `)` matching the `(` at `open` in shell
+/// command substitution, skipping quoted spans.
+fn shell_paren_end(text: &str, open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < text.len() {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '\'' => {
+                j = text[j + 1..]
+                    .find('\'')
+                    .map_or(text.len(), |e| j + 1 + e + 1);
+                continue;
+            }
+            '"' => {
+                j = shell_double_end(text, j);
+                continue;
+            }
+            '`' => {
+                j = shell_backtick_end(text, j);
+                continue;
+            }
+            '\\' => {
+                j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    text.len()
+}
+
+/// End past the closing backtick of shell command
+/// substitution at `start`.
+fn shell_backtick_end(text: &str, start: usize) -> usize {
+    let mut j = start + 1;
+    while j < text.len() {
+        match text.as_bytes()[j] {
+            b'\\' => j = (j + 2).min(text.len()),
+            b'`' => return j + 1,
+            b'\n' => return j,
+            _ => j += text[j..].chars().next().unwrap().len_utf8(),
+        }
+    }
+    text.len()
+}
+
+/// End past the closing quote of the shell double-quoted
+/// span at `start` (same-line form), honouring `$(…)`
+/// and backtick substitution nesting.
+fn shell_double_end(text: &str, start: usize) -> usize {
+    let mut j = start + 1;
+    while j < text.len() {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '\\' => {
+                j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                continue;
+            }
+            '\n' => return j,
+            '"' => return j + 1,
+            '`' => {
+                j = shell_backtick_end(text, j);
+                continue;
+            }
+            '$' if text[j..].starts_with("$(") => {
+                j = shell_paren_end(text, j + 1);
+                continue;
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+    text.len()
+}
+
+/// Carve shell expansions in double-quote body `from..to`:
+/// `$name`, `${…}`, `$(…)`, `` `…` ``.
+fn carve_shell_double(regions: &mut [Region], text: &str, from: usize, to: usize) {
+    let bytes = text.as_bytes();
+    let mut j = from;
+    while j < to {
+        let c = text[j..].chars().next().unwrap();
+        match c {
+            '\\' if bytes
+                .get(j + 1)
+                .is_some_and(|b| matches!(b, b'$' | b'`' | b'"' | b'\\' | b'\n')) =>
+            {
+                j += 2;
+                continue;
+            }
+            '`' => {
+                let end = shell_backtick_end(text, j).min(to);
+                fill_region(regions, j, end, Region::Code);
+                j = end.max(j + 1);
+                continue;
+            }
+            '$' if text[j..].starts_with("${") => {
+                let end = brace_span_end(text, j + 1, BraceFlavor::Shell, 0)
+                    .filter(|e| *e <= to)
+                    .unwrap_or(to);
+                fill_region(regions, j, end, Region::Code);
+                j = end.max(j + 1);
+                continue;
+            }
+            '$' if text[j..].starts_with("$(") => {
+                let end = shell_paren_end(text, j + 1).min(to);
+                fill_region(regions, j, end, Region::Code);
+                j = end.max(j + 1);
+                continue;
+            }
+            '$' => {
+                // $name (special parameters $@/$#/$?/… carry
+                // no identifier to rename).
+                let rest = &text[j + 1..to];
+                let mut chars = rest.char_indices();
+                if let Some((_, first)) = chars.next() {
+                    if is_identifier_start(first) {
+                        let mut end = j + 1 + first.len_utf8();
+                        for (off, ch) in chars {
+                            if is_identifier_char(ch) {
+                                end = j + 1 + off + ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        fill_region(regions, j, end, Region::Code);
+                        j = end;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        j += c.len_utf8();
+    }
+}
+
+/// Parse a shell heredoc opener at `rest` (`<<EOF`,
+/// `<<-'EOF'`, `<< "EOF"`): delimiter, quoted (no
+/// expansion in body), strip-tabs, bytes consumed.
+/// `None` for shifts and other non-heredoc `<<`.
+fn parse_heredoc_start(rest: &str) -> Option<(String, bool, bool, usize)> {
+    let mut s = rest.strip_prefix("<<")?;
+    let mut consumed = 2usize;
+    let strip_tabs = s.starts_with('-');
+    if strip_tabs {
+        s = &s[1..];
+        consumed += 1;
+    }
+    let ws = s.len() - s.trim_start_matches([' ', '\t']).len();
+    s = &s[ws..];
+    consumed += ws;
+    let (delim, quoted, used) =
+        if let Some(q) = s.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+            let close = s[1..].find(q)? + 1;
+            (s[1..close].to_string(), true, close + 1)
+        } else if let Some(stripped) = s.strip_prefix('\\') {
+            let word_len = stripped
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if word_len == 0 {
+                return None;
+            }
+            (stripped[..word_len].to_string(), true, word_len + 1)
+        } else {
+            let word_len = s
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if word_len == 0 || s.as_bytes()[0].is_ascii_digit() {
+                return None;
+            }
+            (s[..word_len].to_string(), false, word_len)
+        };
+    if delim.is_empty() {
+        return None;
+    }
+    // After the delimiter must come a separator, not an
+    // arithmetic continuation (`((a<<b))`).
+    match s[used..].chars().next() {
+        None => {}
+        Some(c) if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<') => {}
+        _ => return None,
+    }
+    Some((delim, quoted, strip_tabs, consumed + used))
+}
+
 /// Classify every byte of `text` as code/string/comment.
 /// One linear pass; multi-byte chars get one region per byte
 /// (callers only index at char boundaries).
@@ -194,6 +1040,11 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             | Language::Css
     );
     let mut i = 0usize;
+    // Pending shell heredocs: (delimiter, quoted, strip
+    // leading tabs). Bodies start after the newline and
+    // are string text (proof25: quoted heredoc bodies
+    // classified as code and rename rewrote them).
+    let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
     let mark = |regions: &mut Vec<Region>, from: usize, to: usize, region: Region| {
         // Slice fill, not take/skip from the start: the old
         // form rescanned the prefix for every string/comment
@@ -206,6 +1057,51 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
     while i < text.len() {
         let rest = &text[i..];
         let ch = rest.chars().next().unwrap();
+        if lang == Language::Shell && ch == '\n' && !heredocs.is_empty() {
+            let mut pos = i + 1;
+            for (delim, quoted, strip_tabs) in std::mem::take(&mut heredocs) {
+                let body_start = pos;
+                let mut body_end = text.len();
+                let mut after = text.len();
+                let mut line_start = pos;
+                while line_start <= text.len() {
+                    let line_end = text[line_start..]
+                        .find('\n')
+                        .map_or(text.len(), |e| line_start + e);
+                    let line = &text[line_start..line_end];
+                    let candidate = if strip_tabs {
+                        line.trim_start_matches('\t')
+                    } else {
+                        line
+                    };
+                    if candidate == delim {
+                        body_end = line_start;
+                        after = (line_end + 1).min(text.len());
+                        break;
+                    }
+                    if line_end >= text.len() {
+                        break;
+                    }
+                    line_start = line_end + 1;
+                }
+                mark(&mut regions, body_start, after, Region::Str);
+                if !quoted {
+                    carve_shell_double(&mut regions, text, body_start, body_end);
+                }
+                pos = after;
+            }
+            i = pos;
+            continue;
+        }
+        if lang == Language::Shell && rest.starts_with("<<") && !rest.starts_with("<<<") {
+            if let Some((delim, quoted, strip_tabs, consumed)) = parse_heredoc_start(rest) {
+                // The delimiter word itself is not a reference.
+                mark(&mut regions, i, i + consumed, Region::Str);
+                heredocs.push((delim, quoted, strip_tabs));
+                i += consumed;
+                continue;
+            }
+        }
         // Comments.
         if slash_comments && rest.starts_with("//") {
             let end = rest.find('\n').map_or(text.len(), |j| i + j);
@@ -274,17 +1170,22 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
                 // length (r####...#) was unbounded allocation.
                 let bytes = text.as_bytes();
                 let mut end = text.len();
+                let mut body_end = text.len();
                 let mut j = body_start;
                 while j < text.len() {
                     if bytes[j] == b'"'
                         && bytes[j + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
                     {
                         end = j + 1 + hashes;
+                        body_end = j;
                         break;
                     }
                     j += 1;
                 }
                 mark(&mut regions, i, end, Region::Str);
+                if rust_format_context(text, i) {
+                    carve_rust_format(&mut regions, text, body_start, body_end);
+                }
                 i = end;
                 continue;
             }
@@ -292,8 +1193,15 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
         // Python triple-quoted strings.
         if lang == Language::Python && (rest.starts_with("\"\"\"") || rest.starts_with("'''")) {
             let quote = &rest[..3];
-            let end = rest[3..].find(quote).map_or(text.len(), |j| i + 3 + j + 3);
+            let (end, closed) = match rest[3..].find(quote) {
+                Some(j) => (i + 3 + j + 3, true),
+                None => (text.len(), false),
+            };
             mark(&mut regions, i, end, Region::Str);
+            if python_prefix(text, i).is_some_and(|p| p.contains('f')) {
+                let body_end = if closed { end - 3 } else { end };
+                carve_python_fstring(&mut regions, text, i + 3, body_end, 0);
+            }
             i = end;
             continue;
         }
@@ -397,9 +1305,12 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
         let quote = match ch {
             '"' => Some('"'),
             '\'' if lang != Language::Rust => Some('\''),
+            // Go backtick raw strings are strings too
+            // (proof24: they classified as code and rename
+            // rewrote their contents).
             '`' if matches!(
                 lang,
-                Language::JavaScript | Language::TypeScript | Language::Shell
+                Language::JavaScript | Language::TypeScript | Language::Shell | Language::Go
             ) =>
             {
                 Some('`')
@@ -413,25 +1324,69 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
                 i += ch.len_utf8();
                 continue;
             }
-            let escapes = !(lang == Language::Shell && q == '\'');
-            let mut j = i + 1;
-            while j < text.len() {
-                let c = text[j..].chars().next().unwrap();
-                if escapes && c == '\\' {
-                    j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
-                    continue;
+            let py_prefix = if lang == Language::Python {
+                python_prefix(text, i)
+            } else {
+                None
+            };
+            let j = if matches!(lang, Language::JavaScript | Language::TypeScript) && q == '`' {
+                template_end(text, i, 0)
+            } else if lang == Language::Go && q == '`' {
+                // Raw: no escapes, may span lines.
+                text[i + 1..]
+                    .find('`')
+                    .map_or(text.len(), |e| i + 1 + e + 1)
+            } else if lang == Language::Shell && q == '"' {
+                shell_double_end(text, i)
+            } else if lang == Language::Shell && q == '`' {
+                shell_backtick_end(text, i)
+            } else if py_prefix.as_deref().is_some_and(|p| p.contains('f')) {
+                python_fstring_end(text, i, q)
+            } else {
+                let escapes = !(lang == Language::Shell && q == '\'');
+                let mut j = i + 1;
+                while j < text.len() {
+                    let c = text[j..].chars().next().unwrap();
+                    if escapes && c == '\\' {
+                        j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                        continue;
+                    }
+                    if c == q {
+                        j += 1;
+                        break;
+                    }
+                    if c == '\n' && q != '`' {
+                        break; // unterminated: string ends at EOL
+                    }
+                    j += c.len_utf8();
                 }
-                if c == q {
-                    j += 1;
-                    break;
+                j.min(text.len())
+            };
+            mark(&mut regions, i, j, Region::Str);
+            // Carve interpolation expressions back to Code.
+            let closed = j > i + 1 && text[..j].ends_with(q);
+            let body_from = i + 1;
+            let body_to = if closed { j - 1 } else { j };
+            match lang {
+                Language::Rust if q == '"' && rust_format_context(text, i) => {
+                    carve_rust_format(&mut regions, text, body_from, body_to);
                 }
-                if c == '\n' && q != '`' {
-                    break; // unterminated: string ends at EOL
+                Language::Python if py_prefix.as_deref().is_some_and(|p| p.contains('f')) => {
+                    carve_python_fstring(&mut regions, text, body_from, body_to, 0);
                 }
-                j += c.len_utf8();
+                Language::JavaScript | Language::TypeScript if q == '`' => {
+                    carve_js_template(&mut regions, text, i, j, 0);
+                }
+                Language::Shell if q == '"' => {
+                    carve_shell_double(&mut regions, text, body_from, body_to);
+                }
+                Language::Shell if q == '`' => {
+                    // Command substitution: the body is code.
+                    mark(&mut regions, body_from, body_to, Region::Code);
+                }
+                _ => {}
             }
-            mark(&mut regions, i, j.min(text.len()), Region::Str);
-            i = j.min(text.len());
+            i = j;
             continue;
         }
         i += ch.len_utf8();

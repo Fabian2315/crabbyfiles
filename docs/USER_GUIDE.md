@@ -7,8 +7,8 @@ engine, with audited pure-Rust cryptography — no C, no frameworks.
 On Linux it needs libX11, a running X11 session (or XWayland), and a
 system font (DejaVu/Noto).
 
-> Status: unsigned pre-release 0.2.0 is available for Windows x64
-> and Linux x86_64. macOS runs in CI but is not in this release.
+> Status: unsigned pre-release 0.2.0 is available for Windows x64 and
+> Linux x86_64, plus an unsigned macOS beta for Apple Silicon and Intel.
 > See [Install](#install) for direct downloads and
 > [Architecture](ARCHITECTURE.md) for platform verification status.
 
@@ -425,15 +425,22 @@ Choose the standalone file manager or the full suite for your platform:
 |---|---|---|
 | Windows x64 | [`crabby-files-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-windows-x64.zip) | [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip) |
 | Linux x86_64 | [`crabby-files-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-files-0.2.0-linux-x86_64.zip) | [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip) |
+| macOS Apple Silicon | [`crabbyfiles-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-arm64.zip) | [`crabby-suite-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip) |
+| macOS Intel | [`crabbyfiles-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabbyfiles-macos-x86_64.zip) | [`crabby-suite-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip) |
 
 For other standalone apps, see the [README download table](../README.md#download).
-This is an unsigned pre-release; macOS is not in v0.2.0 and there is no
-published Windows installer for this version. Verify the zip against
-[`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt) before extracting and running it. Use
-`sha256sum <asset>` on Linux or `Get-FileHash .\<asset> -Algorithm SHA256`
-in PowerShell. A mismatch means do not run the file. Download the same
-asset again. A matching checksum is not code signing, so Windows
-SmartScreen may still warn.
+There is no published Windows installer for this version. Verify the
+zip before extracting and running it against [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt)
+(Windows/Linux), [`SHA256SUMS-macos-arm64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt) (macOS Apple Silicon), or
+[`SHA256SUMS-macos-x86_64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt) (macOS Intel). Use
+`sha256sum <asset>` on Linux, `Get-FileHash .\<asset> -Algorithm SHA256`
+in PowerShell, or `shasum -a 256 <asset>` on macOS. If the hash does not
+match, download the same asset again instead of running it. A matching
+checksum does not replace code signing.
+
+On macOS, the beta is unsigned, not notarized, and not verified on a
+real Mac. Move the app to Applications and right-click → Open on first
+launch. See the [macOS install guide](../packaging/macos/INSTALL-MACOS.md).
 
 To build and install from a checkout instead:
 
@@ -444,6 +451,6 @@ To build and install from a checkout instead:
   Nautilus/Dolphin/Nemo entries.
 - **Windows:** Build the unsigned Inno Setup installer locally using
   [the Windows installer notes](../packaging/windows/installer-notes.md).
-- **macOS (arm64):** Build the unsigned `.app` with
+- **macOS:** Build the unsigned `.app` with
   `packaging/macos/make-app.sh`. Gatekeeper may warn; real-Mac
   verification is pending. See the [macOS build and install guide](../packaging/macos/INSTALL-MACOS.md).

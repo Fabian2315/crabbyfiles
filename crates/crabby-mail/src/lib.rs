@@ -533,7 +533,11 @@ fn strip_address_comments(raw: &str) -> Option<String> {
                         out.push(' ');
                     }
                 }
-                _ => {}
+                // Quoted-pair: the escaped char is data, not
+                // syntax, so `\\` does not leave the closing
+                // paren escaped (same rule as the list scanner
+                // in `parse_address_list`).
+                _ => escaped = false,
             }
             if ch != '\\' {
                 escaped = false;
@@ -755,6 +759,10 @@ pub fn is_valid_email(email: &str) -> bool {
 
 /// Split an address list on commas that are not inside quotes or
 /// angle brackets, then parse each entry (invalid ones are skipped).
+/// Groups (`Team: a@x, b@y;`) may nest; the label is discarded and
+/// members are flattened. An unterminated `<` drops that entry and
+/// resyncs at the next comma/semicolon, so one broken angle-addr
+/// cannot swallow the rest of the field.
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // Bound the scan itself: a header value is already capped,
     // but this is also called on typed compose input.
@@ -771,7 +779,10 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
     // before ':' is not an address, ';' closes the group. A
     // ';' outside a group is the Outlook separator spelling.
-    let mut in_group = false;
+    // Groups nest in real-world headers, so track depth: a
+    // bool would leave an inner label (`Outer: Inner: a@x;`)
+    // as data and lose the inner group's first member.
+    let mut group_depth = 0i32;
     for ch in raw.chars() {
         if comment_depth > 0 {
             // RFC 5322 comments `(like this)` carry no address;
@@ -822,7 +833,7 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                 depth = (depth - 1).max(0);
                 cur.push(ch);
             }
-            ':' if !in_quotes && depth <= 0 && literal_depth <= 0 && !in_group => {
+            ':' if !in_quotes && depth <= 0 && literal_depth <= 0 && group_depth < 32 => {
                 // Group label (possibly quoted, handled above):
                 // discard it; members follow until ';'. Only a
                 // plausible display-name label qualifies: a colon
@@ -837,24 +848,42 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
                     && (quoted || !label.chars().any(|c| "@<>[]();,\"\\".contains(c)));
                 if plausible {
                     cur.clear();
-                    in_group = true;
+                    group_depth += 1;
                 } else {
                     cur.push(ch);
                 }
             }
-            ';' if !in_quotes && depth <= 0 && literal_depth <= 0 => {
-                if !cur.trim().is_empty() {
+            ';' if !in_quotes && literal_depth <= 0 => {
+                if depth > 0 {
+                    // Unterminated '<': an unquoted ';' is never
+                    // angle-addr data, so this entry is broken.
+                    // Drop it and resync here instead of letting
+                    // it swallow the rest of the field.
+                    cur.clear();
+                    depth = 0;
+                } else if !cur.trim().is_empty() {
                     parts.push(std::mem::take(&mut cur));
                 } else {
                     cur.clear();
                 }
-                in_group = false;
+                group_depth = (group_depth - 1).max(0);
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
             }
-            ',' if !in_quotes && depth <= 0 && literal_depth <= 0 => {
-                parts.push(std::mem::take(&mut cur));
+            ',' if !in_quotes && literal_depth <= 0 => {
+                if depth > 0 {
+                    // Unterminated '<' comma-resync, as for ';'
+                    // above: a comma inside a closed angle-addr
+                    // is quoted or literal data (both guarded),
+                    // so an unquoted one means the '<' never
+                    // closed. Drop the broken entry, keep the
+                    // entries after the comma.
+                    cur.clear();
+                    depth = 0;
+                } else {
+                    parts.push(std::mem::take(&mut cur));
+                }
                 if parts.len() >= MAX_ADDRESSES_PER_FIELD {
                     break;
                 }
@@ -10941,7 +10970,10 @@ mod address_list_corpus_912_tests {
                 "Maya <maya@example.com>>, sam@example.com",
                 &["sam@example.com"],
             ),
-            ("a@x.com, <b@y.com, c@z.com", &["a@x.com"]),
+            // Unterminated '<': that entry is dropped, but the
+            // comma resyncs so later entries still parse (see
+            // issue912_nested_groups_and_unterminated_angle_resync).
+            ("a@x.com, <b@y.com, c@z.com", &["a@x.com", "c@z.com"]),
             // Comments in parentheses (CFWS): leading, trailing,
             // nested, escaped, carrying commas/semicolons.
             ("(comment) a@x.com, b@y.com", &["a@x.com", "b@y.com"]),
@@ -11049,5 +11081,157 @@ mod address_list_corpus_912_tests {
                 "{raw:?} -> {parsed:?}"
             );
         }
+    }
+
+    /// Issue #912 follow-up: nested groups need depth tracking
+    /// (a bool loses the first member of every inner group),
+    /// and an unterminated '<' must resync at the next list
+    /// separator instead of swallowing the rest of the field.
+    /// The unterminated entry itself is still dropped whole:
+    /// it is not trusted, only its neighbours are recovered.
+    #[test]
+    fn issue912_nested_groups_and_unterminated_angle_resync() {
+        let cases: &[(&str, &[&str])] = &[
+            // Nested groups: inner label is syntax, not data.
+            (
+                "Outer: Inner: a@x.com, b@y.com;, c@z.com;",
+                &["a@x.com", "b@y.com", "c@z.com"],
+            ),
+            (
+                "Outer: a@x.com, Inner: b@y.com, c@z.com;, d@w.com;",
+                &["a@x.com", "b@y.com", "c@z.com", "d@w.com"],
+            ),
+            (
+                "A: B: C: a@x.com;, b@y.com;, c@z.com;",
+                &["a@x.com", "b@y.com", "c@z.com"],
+            ),
+            ("Outer: Inner:;, a@x.com;", &["a@x.com"]),
+            (
+                "x@w.com, Outer: Inner: a@x.com;;, y@v.com",
+                &["x@w.com", "a@x.com", "y@v.com"],
+            ),
+            (
+                "Outer: \"Inner, Ops\": a@x.com;, b@y.com;",
+                &["a@x.com", "b@y.com"],
+            ),
+            (
+                "Outer: Inner: Maya <maya@example.com>, sam@example.com;, lee@example.com;",
+                &["maya@example.com", "sam@example.com", "lee@example.com"],
+            ),
+            // Missing outer ';' at end of field: members kept.
+            ("Outer: Inner: a@x.com, b@y.com;", &["a@x.com", "b@y.com"]),
+            // A colon after a real address is still not a group,
+            // nested or not.
+            ("Team: a@x.com: b@y.com;", &[]),
+            ("Outer: Inner: a@x.com: b@y.com;;", &[]),
+            // Unterminated '<': drop that entry, resync at the
+            // comma/semicolon, keep everything after it.
+            (
+                "Maya <maya@example.com, sam@example.com, lee@example.com",
+                &["sam@example.com", "lee@example.com"],
+            ),
+            ("<b@y.com, c@z.com, d@w.com", &["c@z.com", "d@w.com"]),
+            ("Team: <a@x.com, b@y.com;, c@z.com", &["b@y.com", "c@z.com"]),
+            ("<a@x.com, <b@y.com, c@z.com", &["c@z.com"]),
+            ("<a@x.com, Team: b@y.com, c@z.com;", &["b@y.com", "c@z.com"]),
+            (
+                "Maya <maya@example.com; sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "Team: Maya <maya@example.com; sam@example.com",
+                &["sam@example.com"],
+            ),
+            // No separator after the unterminated entry: still
+            // dropped whole, completed neighbours kept.
+            ("a@x.com, Maya <maya@example.com", &["a@x.com"]),
+            // Commas that are data must not resync: quoted local
+            // part inside angle brackets, domain literal.
+            (
+                "<\"a,b\"@example.com>, c@y.com",
+                &["\"a,b\"@example.com", "c@y.com"],
+            ),
+            ("<a@[127.0.0.1]>, b@y.com", &["a@[127.0.0.1]", "b@y.com"]),
+            // Obsolete route-addr is not a mailbox; the plain
+            // neighbour after it survives.
+            (
+                "<@relay.example.com:user@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Seeded nesting depth: 1..=16 group levels around one
+        // member, closed by that many semicolons.
+        let mut state: u64 = 0x9120_2026_1341;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..64 {
+            let depth = 1 + (next() % 16) as usize;
+            let mut raw = String::new();
+            for level in 0..depth {
+                raw.push_str(&format!("G{level}: "));
+            }
+            raw.push_str("a@x.com, b@y.com");
+            raw.push_str(&";".repeat(depth));
+            raw.push_str(", c@z.com");
+            assert_eq!(
+                emails(&raw),
+                ["a@x.com", "b@y.com", "c@z.com"],
+                "depth {depth}: {raw:?}"
+            );
+        }
+        // Seeded unterminated-angle placement: however many
+        // completed entries precede it, the entries after the
+        // resync comma survive and the broken one does not.
+        for _ in 0..64 {
+            let before = (next() % 5) as usize;
+            let after = 1 + (next() % 5) as usize;
+            let mut raw = String::new();
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..before {
+                raw.push_str(&format!("pre{i}@example.com, "));
+                expected.push(format!("pre{i}@example.com"));
+            }
+            raw.push_str("Broken <broken@example.com");
+            for i in 0..after {
+                raw.push_str(&format!(", post{i}@example.com"));
+                expected.push(format!("post{i}@example.com"));
+            }
+            assert_eq!(emails(&raw), expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: an escaped backslash inside a
+    /// comment must not leave the next parenthesis escaped.
+    /// The list scanner already gets this right; the single
+    /// address path (`Address::parse`, used for From/Reply-To)
+    /// strips comments separately and must agree: `(a\\)`
+    /// closes, so the address after it parses, while `(a\\(b)`
+    /// nests, so the address after it is still inside an
+    /// unterminated comment and must not be extracted.
+    #[test]
+    fn issue912_comment_escaped_backslash_in_single_address() {
+        let closed = Address::parse(r"(a\\) maya@example.com")
+            .expect("comment with escaped backslash closes");
+        assert_eq!(closed.email, "maya@example.com");
+        let named = Address::parse(r"Maya (a\\) <maya@example.com>")
+            .expect("comment with escaped backslash closes before angle-addr");
+        assert_eq!(named.email, "maya@example.com");
+        assert!(
+            Address::parse(r"(a\\(b) evil@example.com").is_none(),
+            "address inside unterminated nested comment must not be extracted"
+        );
+        // The list path already agrees; pin parity.
+        assert_eq!(
+            emails(r"(a\\) maya@example.com, sam@example.com"),
+            ["maya@example.com", "sam@example.com"]
+        );
+        assert_eq!(emails(r"(a\\(b) evil@example.com"), Vec::<String>::new());
     }
 }

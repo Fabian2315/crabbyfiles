@@ -277,21 +277,25 @@ fn axis_contributions(
 /// transparent pixels can never bleed into the result, and
 /// negative kernel lobes clamp instead of wrapping).
 ///
-/// Returns `None` for an inconsistent source canvas or a
-/// destination/intermediate past [`MAX_RESAMPLE_PIXELS`];
-/// destination dimensions clamp to 1..=[`MAX_CANVAS_DIM`]
-/// as in `Canvas::scaled`.
+/// Returns `None` for an inconsistent source canvas, a
+/// destination outside 1..=[`MAX_CANVAS_DIM`] (refused, as
+/// in `Canvas::scaled`, not clamped), or a
+/// destination/intermediate past [`MAX_RESAMPLE_PIXELS`].
 pub fn scaled_with(
     canvas: &Canvas,
     width: u32,
     height: u32,
     kernel: ResampleKernel,
 ) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas)
+        || width == 0
+        || height == 0
+        || width > MAX_CANVAS_DIM
+        || height > MAX_CANVAS_DIM
+    {
         return None;
     }
-    let dw = width.clamp(1, MAX_CANVAS_DIM);
-    let dh = height.clamp(1, MAX_CANVAS_DIM);
+    let (dw, dh) = (width, height);
     if dw as u64 * dh as u64 > MAX_RESAMPLE_PIXELS
         || dw as u64 * canvas.height as u64 > MAX_RESAMPLE_PIXELS
     {
@@ -919,13 +923,13 @@ pub fn histogram_percentile(bins: &[u32; 256], _counted: u64, q: f32) -> u8 {
 }
 
 /// Compute [`ImageStats`], returning at most `top_n`
-/// dominant colours (clamped to [`MAX_DOMINANT_COLORS`]).
+/// dominant colours (at most [`MAX_DOMINANT_COLORS`]; past
+/// it, `None` rather than a clamped count, proof24).
 /// `None` for an inconsistent canvas.
 pub fn image_stats(canvas: &Canvas, top_n: usize) -> Option<ImageStats> {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas) || top_n > MAX_DOMINANT_COLORS {
         return None;
     }
-    let top_n = top_n.min(MAX_DOMINANT_COLORS);
     let mut counted = 0u64;
     let mut transparent = 0u64;
     let mut alpha_sum_all = 0u64;
@@ -1298,11 +1302,11 @@ pub enum PressureCurve {
     Firm,
     /// Smoothstep: gentle at both ends, steep in the middle.
     SCurve,
-    /// Explicit gamma, clamped to 0.1..=10.
+    /// Explicit gamma, 0.1..=10.
     Gamma(f32),
     /// Cubic-Bézier easing with control points (x1, y1),
     /// (x2, y2), endpoints fixed at (0,0)/(1,1). Controls
-    /// clamp into the unit square, which keeps the curve
+    /// must lie in the unit square, which keeps the curve
     /// a monotonic function.
     Bezier {
         x1: f32,
@@ -1324,10 +1328,26 @@ impl PressureCurve {
         }
     }
 
-    /// Effective pressure for raw `pressure` (sanitised to
-    /// 0..=1; NaN reads as no pressure).
+    /// True when the curve parameters are inside their
+    /// documented ranges.
+    pub(crate) fn is_valid(self) -> bool {
+        match self {
+            PressureCurve::Gamma(g) => (0.1..=10.0).contains(&g),
+            PressureCurve::Bezier { x1, y1, x2, y2 } => {
+                [x1, y1, x2, y2].iter().all(|v| (0.0..=1.0).contains(v))
+            }
+            _ => true,
+        }
+    }
+
+    /// Effective pressure for raw `pressure` (0..=1). An
+    /// invalid curve or pressure refuses as NaN instead of
+    /// clamping/defaulting into a different curve (proof24).
     pub fn apply(self, pressure: f32) -> f32 {
-        let p = clamp_or(pressure, 0.0, 1.0, 0.0);
+        if !self.is_valid() || !(0.0..=1.0).contains(&pressure) {
+            return f32::NAN;
+        }
+        let p = pressure;
         if p <= 0.0 {
             return 0.0;
         }
@@ -1339,10 +1359,8 @@ impl PressureCurve {
             PressureCurve::Soft => p.powf(0.5),
             PressureCurve::Firm => p.powf(2.0),
             PressureCurve::SCurve => p * p * (3.0 - 2.0 * p),
-            PressureCurve::Gamma(g) => p.powf(clamp_or(g, 0.1, 10.0, 1.0)),
+            PressureCurve::Gamma(g) => p.powf(g),
             PressureCurve::Bezier { x1, y1, x2, y2 } => {
-                let (x1, y1) = (clamp_or(x1, 0.0, 1.0, 0.0), clamp_or(y1, 0.0, 1.0, 0.0));
-                let (x2, y2) = (clamp_or(x2, 0.0, 1.0, 1.0), clamp_or(y2, 0.0, 1.0, 1.0));
                 // Solve x(t) = p by bisection: x is monotonic
                 // for controls in the unit square.
                 let bez = |t: f32, c1: f32, c2: f32| {
@@ -1403,10 +1421,12 @@ fn next_rand(state: &mut u64) -> f32 {
 /// a jittered stroke still starts/ends where the pen did);
 /// the same `seed` reproduces the same stroke.
 ///
-/// Non-finite points are skipped (segments touching them
-/// contribute nothing), spacing sanitises to 0.5..=1024,
-/// jitter to 0..=256, input walk and output are capped
-/// ([`MAX_STROKE_INPUT_POINTS`]/[`MAX_STAMP_SAMPLES`]).
+/// A non-finite or forged-pressure point, spacing outside
+/// 0.5..=1024, jitter outside 0..=256, an invalid curve, or
+/// input/output past the caps
+/// ([`MAX_STROKE_INPUT_POINTS`]/[`MAX_STAMP_SAMPLES`])
+/// refuses empty whole instead of dropping/clamping/
+/// truncating into a different stroke (proof24).
 pub fn sample_stroke(
     points: &[StrokePoint],
     spacing_px: f32,
@@ -1414,15 +1434,32 @@ pub fn sample_stroke(
     seed: u64,
     curve: PressureCurve,
 ) -> Vec<StampSample> {
-    let spacing = clamp_or(spacing_px, 0.5, 1024.0, 4.0) as f64;
-    let jitter = clamp_or(jitter_px, 0.0, 256.0, 0.0);
-    let pts: Vec<StrokePoint> = points
-        .iter()
-        .take(MAX_STROKE_INPUT_POINTS)
-        .copied()
-        .filter(|p| p.x.is_finite() && p.y.is_finite())
-        .collect();
+    if !(0.5..=1024.0).contains(&spacing_px)
+        || !(0.0..=256.0).contains(&jitter_px)
+        || !curve.is_valid()
+        || points.len() > MAX_STROKE_INPUT_POINTS
+        || points
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !(0.0..=1.0).contains(&p.pressure))
+    {
+        return Vec::new();
+    }
+    let spacing = spacing_px as f64;
+    let jitter = jitter_px;
+    let pts: Vec<StrokePoint> = points.to_vec();
     if pts.is_empty() {
+        return Vec::new();
+    }
+    // Charge the output count before sampling: a truncated
+    // stamp list reported a partial stroke as complete.
+    let total_arc: f64 = pts
+        .windows(2)
+        .map(|w| {
+            ((w[1].x as f64 - w[0].x as f64).powi(2) + (w[1].y as f64 - w[0].y as f64).powi(2))
+                .sqrt()
+        })
+        .sum();
+    if total_arc / spacing + 2.0 > MAX_STAMP_SAMPLES as f64 {
         return Vec::new();
     }
     let mut out: Vec<StampSample> = Vec::new();
@@ -1464,8 +1501,8 @@ pub fn sample_stroke(
             let t = (next_at - arc) / len;
             let x = a.x as f64 + (b.x as f64 - a.x as f64) * t;
             let y = a.y as f64 + (b.y as f64 - a.y as f64) * t;
-            let pa = clamp_or(a.pressure, 0.0, 1.0, 0.0);
-            let pb = clamp_or(b.pressure, 0.0, 1.0, 0.0);
+            let pa = a.pressure;
+            let pb = b.pressure;
             // The exact stroke end is an endpoint, not
             // interior: it gets its own un-jittered stamp
             // below, so skip jitter only there.
@@ -1515,11 +1552,15 @@ pub fn draw_jittered_stroke(
     seed: u64,
     curve: PressureCurve,
 ) -> usize {
-    if !is_consistent_canvas(canvas) {
+    if !is_consistent_canvas(canvas)
+        || !(0.5..=256.0).contains(&radius)
+        || !(0.0..=1.0).contains(&hardness)
+    {
+        // Invalid radius/hardness refuse unmutated instead
+        // of painting the sanitised different brush
+        // (proof24). sample_stroke validates the rest.
         return 0;
     }
-    let radius = clamp_or(radius, 0.5, 256.0, 6.0);
-    let hardness = clamp_or(hardness, 0.0, 1.0, 0.85);
     let base_a = ((color >> 24) & 0xff) as f32;
     // Plan and charge stamps x clipped stamp area before
     // painting (proof round 8): sample count and radius
@@ -1902,18 +1943,11 @@ mod tests {
             PressureCurve::Firm,
             PressureCurve::SCurve,
             PressureCurve::Gamma(0.3),
-            PressureCurve::Gamma(f32::NAN),
             PressureCurve::Bezier {
                 x1: 0.1,
                 y1: 0.9,
                 x2: 0.9,
                 y2: 0.1,
-            },
-            PressureCurve::Bezier {
-                x1: -5.0,
-                y1: 99.0,
-                x2: f32::NAN,
-                y2: -1.0,
             },
         ];
         for curve in curves {
@@ -1925,8 +1959,18 @@ mod tests {
                 assert!(v >= prev - 1e-6, "{} not monotonic at {i}", curve.label());
                 prev = v;
             }
-            assert_eq!(curve.apply(f32::NAN), 0.0);
+            assert!(curve.apply(f32::NAN).is_nan());
         }
+        // Invalid curves refuse as NaN (proof24).
+        assert!(PressureCurve::Gamma(f32::NAN).apply(0.5).is_nan());
+        assert!(PressureCurve::Bezier {
+            x1: -5.0,
+            y1: 99.0,
+            x2: f32::NAN,
+            y2: -1.0,
+        }
+        .apply(0.5)
+        .is_nan());
         assert!(PressureCurve::Soft.apply(0.25) > 0.25);
         assert!(PressureCurve::Firm.apply(0.25) < 0.25);
         assert!((PressureCurve::SCurve.apply(0.5) - 0.5).abs() < 1e-6);
@@ -1958,13 +2002,11 @@ mod tests {
         assert_eq!((a[0].x, a[0].y), (0.0, 0.0));
         let last = a[a.len() - 1];
         assert_eq!((last.x, last.y), (30.0, 40.0));
-        // Hostile inputs: empty, non-finite, absurd spacing.
+        // Hostile inputs refuse empty whole (proof24).
         assert!(sample_stroke(&[], 5.0, 0.0, 1, PressureCurve::Linear).is_empty());
         let bad = [StrokePoint::new(f32::NAN, 0.0), StrokePoint::new(10.0, 0.0)];
-        assert_eq!(
-            sample_stroke(&bad, f32::NAN, f32::INFINITY, 1, PressureCurve::Linear).len(),
-            1
-        );
+        assert!(sample_stroke(&bad, 5.0, 0.0, 1, PressureCurve::Linear).is_empty());
+        assert!(sample_stroke(&pts, f32::NAN, f32::INFINITY, 1, PressureCurve::Linear).is_empty());
         // Drawing lays stamps and respects an inconsistent canvas.
         let mut cv = Canvas::new(40, 40, 0xffffffff);
         let laid = draw_jittered_stroke(

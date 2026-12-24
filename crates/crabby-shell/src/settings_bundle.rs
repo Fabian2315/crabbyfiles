@@ -952,12 +952,15 @@ pub fn is_bidi_or_zero_width(c: char) -> bool {
         c,
         '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
             | '\u{feff}'
             | '\u{00ad}'
             | '\u{061c}'
-            | '\u{180e}'
+            | '\u{034f}'
+            | '\u{180b}'..='\u{180e}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e00ff}'
     )
 }
 
@@ -2610,5 +2613,23 @@ mod proof12_tests {
             value_has_url_credentials("https:\\\\user:pass@host.example/"),
             "backslash authority missed"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_holes_closed() {
+        for c in [
+            '\u{2065}',
+            '\u{fff9}',
+            '\u{e0041}',
+            '\u{fe0f}',
+            '\u{180b}',
+            '\u{034f}',
+        ] {
+            assert!(is_bidi_or_zero_width(c), "{c:?} not treated as spoof");
+        }
     }
 }

@@ -196,7 +196,11 @@ impl Spectrum {
         else {
             return 0.0;
         };
-        re.hypot(im)
+        if re.is_finite() && im.is_finite() {
+            re.hypot(im)
+        } else {
+            0.0 // forged bin: no magnitude (proof25)
+        }
     }
 
     /// Phase of one bin in radians (0 out of range).
@@ -211,14 +215,20 @@ impl Spectrum {
         else {
             return 0.0;
         };
-        im.atan2(re)
+        if re.is_finite() && im.is_finite() {
+            im.atan2(re)
+        } else {
+            0.0
+        }
     }
 
     /// Signed frequency of a bin index along an axis, in
-    /// cycles per pixel (`-0.5..0.5`).
+    /// cycles per pixel (`-0.5..=0.5`). An index outside
+    /// the axis (or a zero size) is NaN, not a frequency
+    /// past Nyquist (proof25).
     pub fn bin_frequency(index: usize, size: usize) -> f64 {
-        if size == 0 {
-            return 0.0;
+        if size == 0 || index >= size {
+            return f64::NAN;
         }
         let signed = if index <= size / 2 {
             index as f64
@@ -329,7 +339,9 @@ pub fn spectrum_canvas(spectrum: &Spectrum) -> Option<Canvas> {
     let mut logs = Vec::with_capacity(spectrum.bins.len());
     let mut max_log = 0.0f64;
     for &(re, im) in &spectrum.bins {
-        let v = (1.0 + (re * re + im * im).sqrt()).ln();
+        // hypot: re*re overflowed for huge finite bins and
+        // the strongest bin rendered black (proof25).
+        let v = (1.0 + re.hypot(im)).ln();
         max_log = max_log.max(v);
         logs.push(v);
     }
@@ -406,8 +418,11 @@ impl BandSpec {
             return false;
         }
         match self.kind {
-            BandKind::LowPass => self.high_cutoff >= 0.001,
-            BandKind::HighPass => self.low_cutoff >= 0.001,
+            // The unused cutoff is pinned by the
+            // constructors; a forged value there is a spec
+            // that does not describe its filter (proof25).
+            BandKind::LowPass => self.low_cutoff == 0.0 && self.high_cutoff >= 0.001,
+            BandKind::HighPass => self.high_cutoff == 1.0 && self.low_cutoff >= 0.001,
             BandKind::BandPass | BandKind::BandStop => {
                 self.low_cutoff >= 0.001 && self.low_cutoff < self.high_cutoff
             }
@@ -607,14 +622,20 @@ pub fn notch_filter(canvas: &Canvas, peaks: &[SpectralPeak], radius: f32) -> Opt
         return None;
     }
     if peaks.iter().any(|p| {
+        // Peak metadata must agree with itself (proof25):
+        // DC is never reported, magnitude is positive, and
+        // period_px is 1/|f| as detect_spectral_peaks emits.
+        let freq = p.fx.hypot(p.fy);
         !p.fx.is_finite()
             || !p.fy.is_finite()
             || p.fx.abs() > 0.5
             || p.fy.abs() > 0.5
+            || freq <= 1e-12
             || !p.magnitude.is_finite()
-            || p.magnitude < 0.0
+            || p.magnitude <= 0.0
             || !p.period_px.is_finite()
             || p.period_px <= 0.0
+            || (p.period_px * freq - 1.0).abs() > 0.01
     }) {
         return None;
     }

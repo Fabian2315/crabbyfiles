@@ -138,12 +138,17 @@ impl std::fmt::Display for ColorError {
 }
 impl std::error::Error for ColorError {}
 
+fn spoof_free(s: &str) -> bool {
+    s.chars()
+        .all(|c| !c.is_control() && !crate::settings_bundle::is_bidi_or_zero_width(c))
+}
+
 fn valid_profile_file(file: &str) -> bool {
     let lower = file.to_ascii_lowercase();
     (lower.ends_with(".icc") || lower.ends_with(".icm"))
         && file.len() <= MAX_NAME_LEN
         && !file.contains(['/', '\\', '=', ':'])
-        && file.chars().all(|c| !c.is_control())
+        && spoof_free(file)
         && file.len() > 4
 }
 
@@ -167,7 +172,7 @@ impl ColorSettings {
     pub fn install(&mut self, profile: IccProfile) -> Result<(), ColorError> {
         if !valid_profile_file(&profile.file)
             || profile.description.len() > MAX_NAME_LEN
-            || profile.description.chars().any(|c| c.is_control())
+            || !spoof_free(&profile.description)
         {
             return Err(ColorError::InvalidName(profile.file));
         }
@@ -220,7 +225,8 @@ impl ColorSettings {
     ) -> Result<(), ColorError> {
         if device.is_empty()
             || device.len() > MAX_NAME_LEN
-            || device.chars().any(|c| c.is_control() || c == '=')
+            || device.chars().any(|c| c == '=')
+            || !spoof_free(device)
         {
             return Err(ColorError::InvalidName(device.into()));
         }
@@ -286,9 +292,17 @@ impl ColorSettings {
         // class; conflicting duplicates are ambiguous and
         // serve nothing.
         let valid = |file: &str| {
-            self.profiles
+            // Exactly one profile with this identity
+            // (proof24): a duplicate under another class
+            // makes the identity ambiguous.
+            let mut matches = self
+                .profiles
                 .iter()
-                .any(|p| p.file == file && p.class == class)
+                .filter(|p| p.file.eq_ignore_ascii_case(file));
+            match (matches.next(), matches.next()) {
+                (Some(p), None) => p.file == file && p.class == class,
+                _ => false,
+            }
         };
         let mut assigned: Vec<&str> = self
             .assignments
@@ -760,6 +774,43 @@ mod proof20_tests {
             back.effective_profile("Monitor 1", DeviceClass::Display),
             None,
             "round-trip granted injected assignment"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    fn proof24_profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: "d".into(),
+            class,
+        }
+    }
+    #[test]
+    fn proof24_duplicate_profile_identity_ambiguous_and_spoof_refused() {
+        let mut s = ColorSettings::default();
+        s.profiles = vec![
+            proof24_profile("sRGB.icc", DeviceClass::Display),
+            proof24_profile("sRGB.icc", DeviceClass::Printer),
+        ];
+        s.assignments = vec![("mon".into(), DeviceClass::Display, "sRGB.icc".into())];
+        assert_eq!(
+            s.effective_profile("mon", DeviceClass::Display),
+            None,
+            "ambiguous profile served"
+        );
+        assert!(s
+            .install(proof24_profile("sRGB\u{202e}icc.icc", DeviceClass::Display))
+            .is_err());
+        let mut s = ColorSettings::default();
+        s.install(proof24_profile("ok.icc", DeviceClass::Display))
+            .unwrap();
+        assert!(
+            s.assign("mon\u{202e}", DeviceClass::Display, "ok.icc")
+                .is_err(),
+            "spoof device accepted"
         );
     }
 }

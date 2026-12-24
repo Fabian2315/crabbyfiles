@@ -364,9 +364,36 @@ pub fn write_tzif(zone: &TzWriteZone, version: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Checked form of [`tz_write_zone_from_parsed`]: `None`
+/// for a forged zone (oversized, unsorted, bad type index
+/// or abbreviation, unparseable footer), decided from the
+/// caps in `TzifZone::is_valid` before any clone, so a
+/// hostile zone cannot force an unbounded allocation
+/// (proof 24).
+pub fn tz_write_zone_from_parsed_checked(zone: &TzifZone) -> Option<TzWriteZone> {
+    if !zone.is_valid() {
+        return None;
+    }
+    let write_zone = tz_write_zone_from_parsed(zone);
+    validate_tz_write_zone(&write_zone).ok()?;
+    Some(write_zone)
+}
+
 /// Convenience: build a write-zone from a parsed zone
-/// (e.g. to re-emit at a newer version).
+/// (e.g. to re-emit at a newer version). A forged zone
+/// yields an empty, unwritable zone rather than an
+/// unbounded clone of its fields (proof 24); use
+/// [`tz_write_zone_from_parsed_checked`] to refuse
+/// explicitly.
 pub fn tz_write_zone_from_parsed(zone: &TzifZone) -> TzWriteZone {
+    if !zone.is_valid() {
+        return TzWriteZone {
+            transitions: Vec::new(),
+            types: Vec::new(),
+            leap_seconds: Vec::new(),
+            footer: None,
+        };
+    }
     TzWriteZone {
         transitions: zone
             .transitions
@@ -475,12 +502,19 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
     );
     if let Some(dst) = &tz.dst {
         out.push_str(&format_posix_name(&dst.name));
-        if dst.offset_secs.clamp(-86_400, 86_400)
-            != tz
-                .std_offset_secs
-                .clamp(-86_400, 86_400)
-                .saturating_add(3600)
-        {
+        let std_clamped = tz.std_offset_secs.clamp(-86_400, 86_400);
+        let dst_clamped = dst.offset_secs.clamp(-86_400, 86_400);
+        if dst_clamped == std_clamped && std_clamped + 3600 > 86_400 {
+            // A forged DST offset equal to standard at the
+            // +24h cap has no parseable "+1h" form; sanitise
+            // to std-1h explicitly so the output still
+            // parses back (proof 24).
+            out.push_str(&format_posix_offset(std_clamped - 3600));
+        } else if dst_clamped != std_clamped.saturating_add(3600) && dst_clamped != std_clamped {
+            // dst == std (forged) also omits the offset:
+            // the parser's std+1h default is the sanitised
+            // reading, where printing the equal offset
+            // produced text the parser refuses.
             out.push_str(&format_posix_offset(dst.offset_secs));
         }
         out.push(',');
@@ -489,6 +523,18 @@ pub fn format_posix_tz(tz: &PosixTz) -> String {
         out.push_str(&format_posix_rule(&dst.end));
     }
     out
+}
+
+/// Checked form of [`format_posix_tz`]: `None` for a
+/// forged struct instead of the legacy sanitising
+/// rewrite into a different, parseable zone (whose
+/// parse-back contract proof2 pins). Refuse-never-repair
+/// callers use this form (proof 24).
+pub fn format_posix_tz_checked(tz: &PosixTz) -> Option<String> {
+    if !tz.is_valid() {
+        return None;
+    }
+    Some(format_posix_tz(tz))
 }
 
 /// The next offset transition of a POSIX zone strictly
@@ -1002,19 +1048,37 @@ pub fn parse_leap_seconds_file(text: &str) -> Result<LeapSecondsFile, String> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("#@") {
+            // Duplicate metadata refuses instead of last-win,
+            // and the instant must be bounded like entries
+            // (proof 23): an unbounded expiry read as fresh
+            // forever and could not be written back.
+            if expires.is_some() {
+                return Err("duplicate #@ expiry".into());
+            }
             let v: i64 = rest
                 .trim()
                 .parse()
                 .map_err(|_| "bad #@ expiry".to_string())?;
-            expires = Some(v.checked_sub(NTP_EPOCH_OFFSET).ok_or("expiry overflow")?);
+            let unix = v.checked_sub(NTP_EPOCH_OFFSET).ok_or("expiry overflow")?;
+            if !bounded_unix(unix) {
+                return Err("expiry out of range".into());
+            }
+            expires = Some(unix);
             continue;
         }
         if let Some(rest) = line.strip_prefix("#$") {
+            if updated.is_some() {
+                return Err("duplicate #$ update".into());
+            }
             let v: i64 = rest
                 .trim()
                 .parse()
                 .map_err(|_| "bad #$ update".to_string())?;
-            updated = Some(v.checked_sub(NTP_EPOCH_OFFSET).ok_or("update overflow")?);
+            let unix = v.checked_sub(NTP_EPOCH_OFFSET).ok_or("update overflow")?;
+            if !bounded_unix(unix) {
+                return Err("update out of range".into());
+            }
+            updated = Some(unix);
             continue;
         }
         if line.starts_with('#') {
@@ -1109,8 +1173,32 @@ pub fn format_leap_seconds_file(
     Some(out)
 }
 
-/// Is a parsed leap file stale at `now_unix`?
+/// Is a parsed leap file stale at `now_unix`? Fail-closed
+/// (proof 23): a forged file — no/invalid entries, an
+/// expiry or update instant outside the bounded range —
+/// or an unbounded `now_unix` reads as stale, never as
+/// fresh forever.
 pub fn leap_file_expired(file: &LeapSecondsFile, now_unix: i64) -> bool {
+    if !bounded_unix(now_unix)
+        || file.entries.is_empty()
+        || file.entries.len() > MAX_LEAP_FILE_ENTRIES
+        || file.expires_unix.is_some_and(|e| !bounded_unix(e))
+        || file.updated_unix.is_some_and(|u| !bounded_unix(u))
+    {
+        return true;
+    }
+    let mut prev: Option<&LeapSecondEntry> = None;
+    for e in &file.entries {
+        if !bounded_unix(e.unix) || e.tai_minus_utc.unsigned_abs() > 1_000 {
+            return true;
+        }
+        if let Some(prev) = prev {
+            if e.unix <= prev.unix || (e.tai_minus_utc - prev.tai_minus_utc).unsigned_abs() != 1 {
+                return true;
+            }
+        }
+        prev = Some(e);
+    }
     file.expires_unix.is_some_and(|e| now_unix > e)
 }
 
@@ -1235,6 +1323,13 @@ pub fn iso_week_date(date: CivilDate) -> IsoWeekDate {
     }
 }
 
+/// [`iso_week_date`] refusing a forged Gregorian date
+/// instead of laundering it through the epoch into an
+/// absurd week number (proof 23).
+pub fn iso_week_date_checked(date: CivilDate) -> Option<IsoWeekDate> {
+    date.is_valid().then(|| iso_week_date(date))
+}
+
 /// Gregorian date of an ISO week date; `None` when the
 /// week does not exist in that ISO year.
 pub fn date_from_iso_week_date(w: IsoWeekDate) -> Option<CivilDate> {
@@ -1250,8 +1345,14 @@ pub fn date_from_iso_week_date(w: IsoWeekDate) -> Option<CivilDate> {
     CivilDate::from_days(days)
 }
 
-/// `2026-W51-5` formatting.
+/// `2026-W51-5` formatting. A forged week date that does
+/// not exist reads `Invalid ISO week date` instead of a
+/// plausible-looking `2026-W99-99` (proof 23, mirroring
+/// `CivilDate::iso`).
 pub fn format_iso_week_date(w: IsoWeekDate) -> String {
+    if date_from_iso_week_date(w).is_none() {
+        return "Invalid ISO week date".to_string();
+    }
     format!("{:04}-W{:02}-{}", w.iso_year, w.week, w.weekday)
 }
 
@@ -1365,10 +1466,40 @@ pub fn cutover_preset(name: &str) -> Option<CutoverPreset> {
     CUTOVER_PRESETS.iter().find(|c| c.name == name).copied()
 }
 
+/// Whether a (public-field) preset is a real cutover: a
+/// clean name, Gregorian-valid boundary dates, and
+/// 1..=31 skipped nominal days between them (proof 23;
+/// mirrors Leap-11's CalendarCutover rule). Forged presets
+/// previously classified and converted as if real.
+fn cutover_preset_valid(preset: &CutoverPreset) -> bool {
+    let name = preset.name;
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 64
+        && name.chars().all(|c| !c.is_control() && !c.is_whitespace())
+        && preset.last_julian.is_valid()
+        && preset.first_gregorian.is_valid()
+        && (1..=31).contains(&(preset.last_julian.days_until(preset.first_gregorian) - 1))
+}
+
+/// Whether a nominal date could exist in Julian reckoning
+/// (1700-02-29 did, though Gregorian reckoning refuses
+/// it), within the supported year range.
+fn nominal_julian_possible(date: CivilDate) -> bool {
+    (-9999..=9999).contains(&date.year)
+        && (1..=12).contains(&date.month)
+        && date.day >= 1
+        && date.day <= month_lengths(julian_leap(date.year))[(date.month - 1) as usize]
+}
+
 /// Days skipped at a cutover (the nominal dates that never
 /// existed there): 10 in 1582, 11 in Britain, 13 in Russia.
+/// A forged preset reads -1, below every real cutover.
 pub fn cutover_skipped_days(preset: CutoverPreset) -> i64 {
-    preset.first_gregorian.days_until(preset.last_julian).abs() - 1
+    if !cutover_preset_valid(&preset) {
+        return -1;
+    }
+    preset.last_julian.days_until(preset.first_gregorian) - 1
 }
 
 /// Where a nominal date falls relative to a cutover.
@@ -1382,14 +1513,31 @@ pub enum CutoverSide14 {
     Gregorian,
 }
 
-pub fn cutover_classify(preset: CutoverPreset, nominal: CivilDate) -> CutoverSide14 {
-    if nominal <= preset.last_julian {
-        CutoverSide14::Julian
-    } else if nominal >= preset.first_gregorian {
-        CutoverSide14::Gregorian
-    } else {
-        CutoverSide14::Skipped
+/// [`cutover_classify`] refusing a forged preset or a
+/// nominal date that could not exist in either reckoning
+/// (proof 23). Julian-side nominal dates need only be
+/// Julian-possible (1700-02-29); Gregorian-side dates must
+/// be Gregorian-valid.
+pub fn cutover_classify_checked(
+    preset: CutoverPreset,
+    nominal: CivilDate,
+) -> Option<CutoverSide14> {
+    if !cutover_preset_valid(&preset) || !nominal_julian_possible(nominal) {
+        return None;
     }
+    if nominal <= preset.last_julian {
+        Some(CutoverSide14::Julian)
+    } else if nominal >= preset.first_gregorian {
+        nominal.is_valid().then_some(CutoverSide14::Gregorian)
+    } else {
+        Some(CutoverSide14::Skipped)
+    }
+}
+
+pub fn cutover_classify(preset: CutoverPreset, nominal: CivilDate) -> CutoverSide14 {
+    // Forged preset/nominal reads Skipped (never existed)
+    // rather than a fabricated Julian/Gregorian side.
+    cutover_classify_checked(preset, nominal).unwrap_or(CutoverSide14::Skipped)
 }
 
 // Day-count conversions for Julian / Revised Julian dates.
@@ -1501,6 +1649,9 @@ pub fn gregorian_from_julian14(year: i64, month: u32, day: u32) -> Option<CivilD
 
 /// Proleptic Gregorian → proleptic Julian date.
 pub fn julian_from_gregorian14(date: CivilDate) -> Option<(i64, u32, u32)> {
+    if !date.is_valid() {
+        return None;
+    }
     let anchor_julian = calendar_days(2000, 1, 1, julian_leap)?;
     let anchor_greg = CivilDate::new(2000, 1, 14)?.to_days();
     calendar_from_days(
@@ -1520,6 +1671,9 @@ pub fn gregorian_from_revised_julian(year: i64, month: u32, day: u32) -> Option<
 
 /// Proleptic Gregorian → Revised Julian date.
 pub fn revised_julian_from_gregorian(date: CivilDate) -> Option<(i64, u32, u32)> {
+    if !date.is_valid() {
+        return None;
+    }
     let anchor_rj = calendar_days(2000, 1, 1, revised_julian_leap)?;
     let anchor_greg = CivilDate::new(2000, 1, 1)?.to_days();
     calendar_from_days(
@@ -1533,7 +1687,7 @@ pub fn revised_julian_from_gregorian(date: CivilDate) -> Option<(i64, u32, u32)>
 /// shift by the era's offset, Gregorian-side dates are
 /// already Gregorian, skipped dates are refused.
 pub fn historical_to_gregorian14(preset: CutoverPreset, nominal: CivilDate) -> Option<CivilDate> {
-    match cutover_classify(preset, nominal) {
+    match cutover_classify_checked(preset, nominal)? {
         CutoverSide14::Gregorian => Some(nominal),
         CutoverSide14::Skipped => None,
         CutoverSide14::Julian => gregorian_from_julian14(nominal.year, nominal.month, nominal.day),
@@ -1777,6 +1931,9 @@ pub fn islamic_from_gregorian14(
     variant: IslamicVariant,
     date: CivilDate,
 ) -> Option<(i64, u32, u32)> {
+    if !date.is_valid() {
+        return None;
+    }
     let mut remaining = date.to_days().checked_sub(variant.epoch_days())?;
     if remaining < 0 {
         return None;

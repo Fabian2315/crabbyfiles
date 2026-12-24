@@ -314,17 +314,28 @@ impl UndoTree {
     }
 
     /// Charge replay work for a sequence of
-    /// `(from_len, to_len)` delta applications starting
-    /// from a text of `start_len`: each application
-    /// memmoves/compares up to the whole text.
+    /// `(pos, from_len, to_len)` delta applications starting
+    /// from a text of `start_len`. The initial clone costs
+    /// `start_len` once; each application memmoves only the
+    /// tail after the edit (proof23: charging the whole
+    /// text per delta made a legitimately built tree —
+    /// 1 MiB root, 100 EOF appends — fail its own
+    /// serialize/deserialize round-trip, although each
+    /// append moves ~no tail; deserialize already charged
+    /// tail-aware). Edits at offset 0 still charge ~the
+    /// whole text each, as they should.
     fn charge_replay(
         start_len: usize,
-        deltas: impl Iterator<Item = (usize, usize)>,
+        deltas: impl Iterator<Item = (usize, usize, usize)>,
     ) -> Result<(), String> {
         let mut len = start_len;
-        let mut work = 0usize;
-        for (from, to) in deltas {
-            work = work.saturating_add(len);
+        let mut work = start_len;
+        for (pos, from, to) in deltas {
+            let tail = len.saturating_sub(pos.saturating_add(from));
+            work = work
+                .saturating_add(tail)
+                .saturating_add(from)
+                .saturating_add(to);
             if work > MAX_REPLAY_BYTES {
                 return Err("history replay work budget exceeded; undo/redo in steps".to_string());
             }
@@ -343,7 +354,7 @@ impl UndoTree {
             self.root_text.len(),
             path.iter().skip(1).map(|&node_id| {
                 let node = &self.nodes[node_id];
-                (node.removed.len(), node.inserted.len())
+                (node.pos, node.removed.len(), node.inserted.len())
             }),
         )?;
         let mut text = self.root_text.clone();
@@ -412,11 +423,11 @@ impl UndoTree {
             up.iter()
                 .map(|&id| {
                     let node = &self.nodes[id];
-                    (node.inserted.len(), node.removed.len())
+                    (node.pos, node.inserted.len(), node.removed.len())
                 })
                 .chain(down.iter().map(|&id| {
                     let node = &self.nodes[id];
-                    (node.removed.len(), node.inserted.len())
+                    (node.pos, node.removed.len(), node.inserted.len())
                 })),
         )?;
         let mut text = self.current_text.clone();
@@ -630,6 +641,26 @@ impl UndoTree {
         for i in 1..new_nodes.len() {
             let p = new_nodes[i].parent.unwrap_or(0);
             new_nodes[i].depth = new_nodes[p].depth + 1;
+        }
+        // Refuse before committing if the squashed tree
+        // would no longer round-trip (proof24): recomputed
+        // single-range deltas can each approach whole-text
+        // size, so squash returned Ok with a serialised
+        // form past MAX_SERIALIZED_BYTES that deserialize
+        // then rejected. Accounting matches
+        // `recompute_stored` (64 + escaped root + per-node
+        // node_cost), which upper-bounds the actual
+        // serialised length: header/root/current lines fit
+        // in the top-level 64, and a node line's fixed
+        // fields (ids, timestamp, pos, tabs) fit in
+        // node_cost's 64. So stored <= cap guarantees
+        // serialize() <= cap and deserialize accepts it.
+        let new_stored = new_nodes.iter().fold(
+            64usize.saturating_add(escaped_len(&self.root_text)),
+            |acc, n| acc.saturating_add(node_cost(&n.label, &n.removed, &n.inserted)),
+        );
+        if new_stored > MAX_SERIALIZED_BYTES {
+            return Err("squash would exceed the serialised-size cap; prune first".to_string());
         }
         let removed_count = self.nodes.len() - new_nodes.len();
         self.current = remap[self.current];

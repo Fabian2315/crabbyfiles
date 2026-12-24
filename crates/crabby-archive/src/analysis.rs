@@ -1204,6 +1204,31 @@ pub(crate) fn confusable_latin(c: char) -> Option<char> {
         '\u{03c4}' => 't',
         '\u{03c5}' => 'u',
         '\u{03c9}' => 'w',
+        '\u{03f2}' => 'c',
+        '\u{03f3}' => 'j',
+        '\u{0251}' => 'a',
+        '\u{0261}' => 'g',
+        '\u{028a}' => 'u',
+        '\u{0259}' => 'e',
+        '\u{0254}' => 'c',
+        // Greek Nu/Zeta/Upsilon and Cyrillic U are the
+        // Latin N/Z/Y lookalikes the first skeleton missed
+        // (visual NUL via Nu); Armenian o/u and Coptic
+        // alpha/omicron/rho/sigma/tau likewise.
+        '\u{039d}' => 'N',
+        '\u{0396}' => 'Z',
+        '\u{03a5}' | '\u{0423}' => 'Y',
+        '\u{0585}' | '\u{2c9f}' => 'o',
+        '\u{057d}' => 'u',
+        '\u{2c81}' => 'a',
+        '\u{2ca3}' => 'p',
+        '\u{2ca5}' => 'c',
+        '\u{2ca7}' => 't',
+        // Cherokee syllables that render as Latin letters.
+        '\u{13a2}' => 'I',
+        '\u{13aa}' => 'D',
+        '\u{13d4}' => 'W',
+        '\u{13df}' => 'C',
         _ => return None,
     })
 }
@@ -1268,11 +1293,27 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{339e}' => Some("km"),
         '\u{33a1}' => Some("m2"),
         '\u{33a5}' => Some("m3"),
+        // Vulgar fractions and ordinal indicators render
+        // as the plain spelling; keycap/VS16 sequences are
+        // the digit they decorate.
+        '\u{00bc}' => Some("1/4"),
+        '\u{00bd}' => Some("1/2"),
+        '\u{00be}' => Some("3/4"),
+        '\u{2153}' => Some("1/3"),
+        '\u{2154}' => Some("2/3"),
+        '\u{215b}' => Some("1/8"),
+        '\u{215c}' => Some("3/8"),
+        '\u{215d}' => Some("5/8"),
+        '\u{215e}' => Some("7/8"),
+        '\u{00aa}' => Some("a"),
+        '\u{00ba}' => Some("o"),
+        '\u{fe0f}' | '\u{20e3}' => Some(""),
         '\u{fb00}' => Some("ff"),
         '\u{fb01}' => Some("fi"),
         '\u{fb02}' => Some("fl"),
         '\u{fb03}' => Some("ffi"),
         '\u{fb04}' => Some("ffl"),
+        '\u{fb05}' | '\u{fb06}' => Some("st"),
         '\u{ff65}' => Some("\u{30fb}"),
         _ => None,
     };
@@ -1367,6 +1408,89 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         out.push_str(text);
         return true;
     }
+    // Small capitals, squared / negative-circled /
+    // negative-squared letters, and parenthesized digits
+    // render as the plain letter/digit (small-caps CON,
+    // squared CON, COM(parenthesized 1)).
+    let small_cap: Option<char> = match c {
+        '\u{a730}' => Some('f'),
+        '\u{a731}' => Some('s'),
+        // Modifier capitals (ᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ).
+        '\u{1d2c}' => Some('a'),
+        '\u{1d2e}' => Some('b'),
+        '\u{1d30}' => Some('d'),
+        '\u{1d31}' => Some('e'),
+        '\u{1d33}' => Some('g'),
+        '\u{1d34}' => Some('h'),
+        '\u{1d35}' => Some('i'),
+        '\u{1d36}' => Some('j'),
+        '\u{1d37}' => Some('k'),
+        '\u{1d38}' => Some('l'),
+        '\u{1d39}' => Some('m'),
+        '\u{1d3a}' => Some('n'),
+        '\u{1d3c}' => Some('o'),
+        '\u{1d3e}' => Some('p'),
+        '\u{1d3f}' => Some('r'),
+        '\u{1d40}' => Some('t'),
+        '\u{1d41}' => Some('u'),
+        '\u{2c7d}' => Some('v'),
+        '\u{1d42}' => Some('w'),
+        '\u{1d00}' => Some('a'),
+        '\u{0299}' => Some('b'),
+        '\u{1d04}' => Some('c'),
+        '\u{1d05}' => Some('d'),
+        '\u{1d07}' => Some('e'),
+        '\u{0262}' => Some('g'),
+        '\u{029c}' => Some('h'),
+        '\u{026a}' => Some('i'),
+        '\u{1d0a}' => Some('j'),
+        '\u{1d0b}' => Some('k'),
+        '\u{029f}' => Some('l'),
+        '\u{1d0d}' => Some('m'),
+        '\u{0274}' => Some('n'),
+        '\u{1d0f}' => Some('o'),
+        '\u{1d18}' => Some('p'),
+        '\u{0280}' | '\u{1d19}' => Some('r'),
+        '\u{1d1b}' => Some('t'),
+        '\u{1d1c}' => Some('u'),
+        '\u{1d20}' => Some('v'),
+        '\u{1d21}' => Some('w'),
+        '\u{028f}' => Some('y'),
+        '\u{1d22}' => Some('z'),
+        _ => None,
+    };
+    if let Some(letter) = small_cap {
+        out.push(letter);
+        return true;
+    }
+    if (0x1f1e6..=0x1f1ff).contains(&cp) {
+        // Regional-indicator letters spell the plain
+        // letter they render as (flag sequences included).
+        out.push(char::from_u32(cp - 0x1f1e6 + 'a' as u32).unwrap_or(c));
+        return true;
+    }
+    if (0x1f130..=0x1f149).contains(&cp)
+        || (0x1f150..=0x1f169).contains(&cp)
+        || (0x1f170..=0x1f189).contains(&cp)
+    {
+        let base = if cp >= 0x1f170 {
+            0x1f170
+        } else if cp >= 0x1f150 {
+            0x1f150
+        } else {
+            0x1f130
+        };
+        out.push(char::from_u32('a' as u32 + cp - base).unwrap_or(c));
+        return true;
+    }
+    if (0x2474..=0x2487).contains(&cp) {
+        out.push_str(&(cp - 0x2474 + 1).to_string());
+        return true;
+    }
+    if (0x2776..=0x277f).contains(&cp) {
+        out.push_str(&(cp - 0x2776 + 1).to_string());
+        return true;
+    }
     if let Some(latin) = confusable_latin(c) {
         out.push(latin);
         return true;
@@ -1421,6 +1545,7 @@ pub(crate) fn destination_fold(name: &str) -> String {
             && !trimmed.contains("./")
             && !trimmed.contains(". /")
             && !trimmed.contains(" /")
+            && !trimmed.contains("/ ")
             && !trimmed.contains(':')
             && !trimmed.starts_with('.')
             && !trimmed.starts_with(' ')
@@ -1449,7 +1574,29 @@ pub(crate) fn destination_fold(name: &str) -> String {
         // An NTFS alternate-data-stream suffix names a
         // stream of the same file, not a second file.
         let comp = comp.split(':').next().unwrap_or(comp);
-        let comp = comp.trim_end_matches(['.', ' ']);
+        // Unicode spaces at a component edge are the
+        // trailing-space disguise in another alphabet;
+        // collision judging must trim them like the
+        // hostile-name judge does.
+        let comp = comp.trim_end_matches(|c: char| {
+            c == '.'
+                || c == ' '
+                || matches!(
+                    c,
+                    '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                        ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                )
+        });
+        // Leading space/Unicode-space edges are the same
+        // disguise at the other end of the component.
+        let comp = comp.trim_start_matches(|c: char| {
+            c == ' '
+                || matches!(
+                    c,
+                    '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                        ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                )
+        });
         if comp.is_empty() {
             continue;
         }
@@ -1495,17 +1642,27 @@ pub(crate) fn destination_fold(name: &str) -> String {
         // long s, micro sign, and dotless i fold onto a
         // different letter on NTFS/APFS, so lowercase alone
         // let those collisions through as distinct names.
-        let mut folded: Vec<char> = decomposed
-            .chars()
-            .flat_map(|c| c.to_lowercase())
-            .map(|c| match c {
-                '\u{03c2}' => '\u{03c3}',
-                '\u{017f}' => 's',
-                '\u{00b5}' => '\u{03bc}',
-                '\u{0131}' => 'i',
-                other => other,
-            })
-            .collect();
+        let mut folded: Vec<char> = Vec::new();
+        for c in decomposed.chars().flat_map(|c| c.to_lowercase()) {
+            // Full case folding expansions lowercase alone
+            // misses: sharp s, U+0149, Armenian ech-yiwn
+            // and the Armenian ligatures.
+            match c {
+                '\u{00df}' => folded.extend(['s', 's']),
+                '\u{0149}' => folded.extend(['\u{02bc}', 'n']),
+                '\u{0587}' => folded.extend(['\u{0565}', '\u{0582}']),
+                '\u{fb13}' => folded.extend(['\u{0574}', '\u{0576}']),
+                '\u{fb14}' => folded.extend(['\u{0574}', '\u{0565}']),
+                '\u{fb15}' => folded.extend(['\u{0574}', '\u{056b}']),
+                '\u{fb16}' => folded.extend(['\u{057e}', '\u{0576}']),
+                '\u{fb17}' => folded.extend(['\u{0574}', '\u{056d}']),
+                '\u{03c2}' => folded.push('\u{03c3}'),
+                '\u{017f}' => folded.push('s'),
+                '\u{00b5}' => folded.push('\u{03bc}'),
+                '\u{0131}' => folded.push('i'),
+                other => folded.push(confusable_latin(other).unwrap_or(other)),
+            }
+        }
         // Canonical combining-mark order: a+acute+cedilla and
         // a+cedilla+acute are one name after normalization.
         // Sort each run of combining marks by combining class
@@ -1663,8 +1820,34 @@ pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
     // unsafe destinations judged elsewhere; here they
     // are simply not owned by any subtree.
     fn has_dotdot(n: &str) -> bool {
-        n.split(['/', '\\']).any(|c| {
-            let c = c.trim_end_matches(' ');
+        // Small-form/dot-leader spellings and Unicode-space
+        // edges are the same traversal component. Fast
+        // path: plain ASCII names judge without allocating
+        // (subtree expansion calls this per entry).
+        if n.is_ascii() {
+            return n.split(['/', '\\']).any(|c| {
+                let c = c.trim_end_matches(' ');
+                c == ".." || (c.starts_with("..") && c[2..].bytes().all(|b| b == b'.' || b == b' '))
+            });
+        }
+        let normalized: String = n
+            .chars()
+            .flat_map(|c| match c {
+                '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => "/".chars().collect::<Vec<_>>(),
+                '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => ".".chars().collect(),
+                '\u{2025}' => "..".chars().collect(),
+                _ => vec![c],
+            })
+            .collect();
+        normalized.split(['/', '\\']).any(|c| {
+            let c = c.trim_end_matches(|ch: char| {
+                ch == ' '
+                    || matches!(
+                        ch,
+                        '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                    )
+            });
             c == ".." || (c.starts_with("..") && c[2..].bytes().all(|b| b == b'.' || b == b' '))
         })
     }
@@ -1853,6 +2036,64 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".nar",
         ".mar",
         ".cbz",
+        ".lzo",
+        ".lz",
+        ".apkm",
+        ".xlsm",
+        ".docm",
+        ".pptm",
+        ".odg",
+        ".xps",
+        ".toast",
+        ".cdr",
+        ".nrg",
+        ".mdf",
+        ".par2",
+        ".sar",
+        ".har",
+        ".alz",
+        ".arc",
+        ".pak",
+        ".unitypackage",
+        ".sparseimage",
+        ".z",
+        ".zz",
+        ".shar",
+        ".erofs",
+        ".cramfs",
+        ".sparsebundle",
+        ".vbox",
+        ".ffu",
+        ".obb",
+        ".mds",
+        ".daa",
+        ".isz",
+        ".uif",
+        ".b5t",
+        ".pdi",
+        ".ccd",
+        ".initrd",
+        ".sif",
+        ".oci",
+        ".rev",
+        ".swu",
+        ".raucb",
+        ".tibx",
+        ".phar",
+        ".hpi",
+        ".warc",
+        ".zim",
+        ".dar",
+        ".kgb",
+        ".b1",
+        ".sz",
+        ".sfs",
+        ".opk",
+        ".maff",
+        ".webarchive",
+        ".hdd",
+        ".ima",
+        ".flp",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -1861,18 +2102,28 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
     // `inner.z01`, `inner.r00`) is nested-archive shaped
     // too: strip the volume suffix and judge the stem.
     if let Some((stem, digits)) = lower.rsplit_once('.') {
-        if digits.len() >= 3
+        if digits.len() >= 2
             && digits.bytes().all(|b| b.is_ascii_digit())
             && EXTS.iter().any(|e| stem.ends_with(e))
         {
             return true;
         }
-        if digits.len() == 3
+        if (3..=4).contains(&digits.len())
             && (digits.starts_with('z') || digits.starts_with('r'))
             && digits[1..].bytes().all(|b| b.is_ascii_digit())
             && !stem.is_empty()
         {
             return true;
+        }
+        // `inner.zip.part1`: strip the part suffix and
+        // judge the stem's extension.
+        if let Some(num) = digits.strip_prefix("part") {
+            if !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && EXTS.iter().any(|e| stem.ends_with(e))
+            {
+                return true;
+            }
         }
     }
     false
@@ -2366,7 +2617,8 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
     let hostile = name
         .split(['/', '\\'])
         .filter(|comp| !comp.is_empty() && *comp != ".")
-        .any(|comp| {
+        .enumerate()
+        .any(|(index, comp)| {
             any_real = true;
             // Fullwidth spellings are the reserved/illegal
             // names other toolchains normalize them to, and
@@ -2407,6 +2659,61 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
             // (mixed_homoglyph judged on the raw component
             // above, before the skeleton fold erases it.)
             (stem.len() <= 8 && RESERVED.contains(&stem.to_ascii_uppercase().as_str()))
+                // Windows planting names: a desktop.ini /
+                // autorun.inf payload or a recycle-bin /
+                // system-volume subtree is not a plain file
+                // name however extractable it reads.
+                || matches!(
+                    comp.trim_end_matches(['.', ' '])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "desktop.ini"
+                        | "autorun.inf"
+                        | "thumbs.db"
+                        | "ehthumbs.db"
+                        | "ehthumbs_vista.db"
+                        | ".ds_store"
+                )
+                || matches!(
+                    comp.trim_end_matches(['.', ' '])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "$recycle.bin"
+                        | "system volume information"
+                        | "$rmmetadata"
+                        | "$txflog"
+                        | "$txf"
+                )
+                // NTFS metadata files and Windows setup
+                // planting directories at the root.
+                || (index == 0
+                    && matches!(
+                        comp.trim_end_matches(['.', ' '])
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "$mft"
+                            | "$mftmirr"
+                            | "$logfile"
+                            | "$volume"
+                            | "$attrdef"
+                            | "$bitmap"
+                            | "$boot"
+                            | "$badclus"
+                            | "$secure"
+                            | "$upcase"
+                            | "$extend"
+                            | "$quota"
+                            | "$objid"
+                            | "$reparse"
+                            | "recycler"
+                            | "config.msi"
+                            | "msocache"
+                            | "pagefile.sys"
+                            | "hiberfil.sys"
+                            | "swapfile.sys"
+                            | "bootmgr"
+                            | "found.000"
+                    ))
                 || mixed_homoglyph
                 || comp.len() > 255
                 || comp.starts_with(' ')

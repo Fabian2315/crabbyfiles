@@ -220,7 +220,10 @@ fn ink_px(ink: f32) -> u32 {
 /// ink limit (applied per pixel; coverage reports both the
 /// limited plates and how much was over the limit).
 pub fn separate(canvas: &Canvas, gcr: f32, max_total_ink: f32) -> Option<Separations> {
-    if !usable(canvas) {
+    // The Option surface refuses out-of-range parameters
+    // whole (proof round 23); the scalar rgb_to_cmyk /
+    // limit_total_ink clamps stay as pinned in proof2.
+    if !usable(canvas) || !(0.0..=1.0).contains(&gcr) || !(0.0..=4.0).contains(&max_total_ink) {
         return None;
     }
     let (mut pc, mut pm, mut py, mut pk) =
@@ -228,7 +231,7 @@ pub fn separate(canvas: &Canvas, gcr: f32, max_total_ink: f32) -> Option<Separat
     let mut sums = [0f64; 4];
     let mut maxs = [0f32; 4];
     let (mut total_sum, mut max_total, mut over) = (0f64, 0f32, 0usize);
-    let limit = clamp_total(max_total_ink);
+    let limit = max_total_ink;
     for (i, &px) in canvas.pixels.iter().enumerate() {
         let raw = rgb_to_cmyk(px, gcr);
         if raw.total() > limit {
@@ -292,6 +295,37 @@ pub fn proof(sep: &Separations) -> Option<Canvas> {
             .any(|p| p.width != w || p.height != h || !plate_ok(p))
     {
         return None;
+    }
+    // Coverage metadata must agree with the plates
+    // (proof25), within quantisation tolerance (coverage
+    // is computed pre-quantisation). over_limit_fraction
+    // depends on the separate() limit, so it is only
+    // range-checked.
+    {
+        let plates = [&sep.c, &sep.m, &sep.y, &sep.k];
+        let n = sep.c.pixels.len() as f64;
+        let mut mean = [0.0f64; 4];
+        let mut max = [0.0f32; 4];
+        let mut max_total = 0.0f32;
+        for i in 0..sep.c.pixels.len() {
+            let mut total = 0.0f32;
+            for (j, plate) in plates.iter().enumerate() {
+                let ink = (plate.pixels[i] & 0xff) as f32 / 255.0;
+                mean[j] += ink as f64;
+                max[j] = max[j].max(ink);
+                total += ink;
+            }
+            max_total = max_total.max(total);
+        }
+        let cov = &sep.coverage;
+        let honest = (0..4).all(|j| {
+            (cov.mean[j] as f64 - mean[j] / n).abs() <= 0.01 && (cov.max[j] - max[j]).abs() <= 0.01
+        }) && (cov.mean_total as f64 - mean.iter().sum::<f64>() / n).abs() <= 0.02
+            && (cov.max_total - max_total).abs() <= 0.02
+            && (0.0..=1.0).contains(&cov.over_limit_fraction);
+        if !honest {
+            return None;
+        }
     }
     let mut out = plate(&sep.c);
     for i in 0..out.pixels.len() {
@@ -401,15 +435,20 @@ pub fn halftone_plate(
     angle_deg: f32,
     method: HalftoneMethod,
 ) -> Option<Canvas> {
-    if !usable(plate_canvas) {
+    if !usable(plate_canvas) || cell < 2 || cell > MAX_HALFTONE_CELL || !angle_deg.is_finite() {
         return None;
     }
-    let cell = cell.clamp(2, MAX_HALFTONE_CELL) as f32;
-    let angle = if angle_deg.is_finite() {
-        angle_deg.rem_euclid(360.0)
-    } else {
-        0.0
-    };
+    // An ink plate is grey (proof25): reading a colour
+    // canvas's luma invented an ink amount. Semi-
+    // transparent grey stays allowed (alpha weights ink);
+    // alpha-0 stored RGB lays down nothing either way.
+    if plate_canvas.pixels.iter().any(|&px| {
+        px >> 24 != 0 && !((px >> 16) & 0xff == (px >> 8) & 0xff && (px >> 8) & 0xff == px & 0xff)
+    }) {
+        return None;
+    }
+    let cell = cell as f32;
+    let angle = angle_deg.rem_euclid(360.0);
     let (sin, cos) = angle.to_radians().sin_cos();
     let (w, h) = (plate_canvas.width as usize, plate_canvas.height as usize);
     let mut out = plate(plate_canvas);
@@ -604,8 +643,10 @@ mod tests {
         assert!(separate(&bad, 1.0, 4.0).is_none());
         assert!(halftone_plate(&bad, 8, f32::NAN, HalftoneMethod::ClusteredDot).is_none());
         let c = Canvas::new(4, 4, 0xff80_8080);
+        // Out-of-range cell / non-finite angle refuse
+        // (proof round 23), never clamp/default.
         assert!(
-            halftone_plate(&c, u32::MAX, f32::INFINITY, HalftoneMethod::ClusteredDot).is_some()
+            halftone_plate(&c, u32::MAX, f32::INFINITY, HalftoneMethod::ClusteredDot).is_none()
         );
         // NaN gcr falls back to full GCR, still round-trips.
         assert_eq!(

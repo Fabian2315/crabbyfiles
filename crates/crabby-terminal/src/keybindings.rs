@@ -771,7 +771,19 @@ pub fn parse_overrides(text: &str) -> (ParsedBindings, Vec<Action>) {
     let mut parsed = ParsedBindings::default();
     let mut unbound = Vec::new();
     let mut seen = 0usize;
+    // Examined-input cap (proof23): comment/blank floods
+    // must not scan unbounded before the content cap.
+    let mut examined = 0usize;
     for (lineno, raw) in text.lines().enumerate() {
+        examined += 1;
+        if examined > MAX_BINDING_LINES * 4 {
+            parsed.errors.push(format!(
+                "line {}: more than {} examined lines; rest ignored",
+                lineno + 1,
+                MAX_BINDING_LINES * 4
+            ));
+            break;
+        }
         if raw.chars().take(MAX_BINDING_LINE_CHARS + 1).count() > MAX_BINDING_LINE_CHARS {
             seen += 1;
             if seen > MAX_BINDING_LINES {

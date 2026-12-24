@@ -832,7 +832,11 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
             }
             quote_positions.clear();
         } else {
-            if !in_ranges(&ranges, line_start) {
+            // No whole-line gate (proof25): a line starting
+            // inside an inline-code span still has prose
+            // after the span; per-position range checks skip
+            // the code itself.
+            {
                 for (col, (j, c)) in line.char_indices().enumerate() {
                     let pos = line_start + j;
                     if in_ranges(&ranges, pos) {

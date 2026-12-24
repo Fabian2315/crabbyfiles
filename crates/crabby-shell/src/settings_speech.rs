@@ -221,9 +221,13 @@ impl SpeechProfile {
         // An empty/invalid microphone name (forged pub-field
         // state) is not a calibrated microphone, however the
         // calibration is labelled.
-        self.microphone_name
-            .as_deref()
-            .is_some_and(valid_microphone_name)
+        // The whole profile must validate (proof25): a
+        // calibrated label on an invalid profile is not ready.
+        self.validate().is_ok()
+            && self
+                .microphone_name
+                .as_deref()
+                .is_some_and(valid_microphone_name)
             && self.calibration == CalibrationState::Calibrated
     }
 }
@@ -313,6 +317,9 @@ impl SpeechSettings {
             .position(|p| p.name.to_lowercase() == name.to_lowercase())
             .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
         let removed = self.profiles.remove(idx);
+        // Consume forged case-insensitive twins (proof23).
+        self.profiles
+            .retain(|p| p.name.to_lowercase() != removed.name.to_lowercase());
         if self
             .active_profile
             .as_deref()
@@ -405,7 +412,16 @@ impl SpeechSettings {
                 self.active_profile.as_deref().map(esc).unwrap_or_default()
             ),
         ];
-        for profile in &self.profiles {
+        // Only validate-clean, first-copy profiles are
+        // written (proof23): a forged language tag must not
+        // inject a second profile line.
+        let mut seen_profiles: Vec<String> = Vec::new();
+        for profile in self.profiles.iter().filter(|p| {
+            p.validate().is_ok() && !seen_profiles.contains(&p.name.to_lowercase()) && {
+                seen_profiles.push(p.name.to_lowercase());
+                true
+            }
+        }) {
             lines.push(format!(
                 "speech.profile={}:{}:{}:{}:{}:{}",
                 esc(&profile.name),
@@ -449,10 +465,8 @@ impl SpeechSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
-                if key != "speech.profile" {
-                    if !seen_scalars.insert(key) {
-                        return None;
-                    }
+                if key != "speech.profile" && !seen_scalars.insert(key) {
+                    return None;
                 }
                 match key {
                     "speech.enabled" => pending_enabled = parse_bool(value)?,
@@ -934,5 +948,66 @@ mod proof21_tests {
             !p.has_calibrated_microphone(),
             "bidi microphone claimed calibrated"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_remove_consumes_twin_and_tag_cannot_inject() {
+        let mut s = SpeechSettings::default();
+        s.profiles = vec![
+            SpeechProfile::new("Sam", "en").unwrap(),
+            SpeechProfile::new("sam", "en").unwrap(),
+        ];
+        s.remove_profile("sam").unwrap();
+        assert!(s.profile("sam").is_none(), "duplicate profile resurrected");
+        let mut forged = SpeechProfile::new("Eve", "en").unwrap();
+        forged.language_tag = "en\nspeech.profile=Evil:en:mic:calibrated:0:100".into();
+        let mut s = SpeechSettings::default();
+        s.profiles = vec![forged];
+        let (back, _) = SpeechSettings::from_text(&s.to_text()).unwrap();
+        assert!(
+            back.profiles.iter().all(|p| p.name != "Evil"),
+            "language tag injected a profile: {:?}",
+            back.profiles
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_enable_requires_valid_profile_and_invalid_first_scalar_claims() {
+        let profile = SpeechProfile {
+            name: "Sam".into(),
+            language_tag: "EN".into(),
+            microphone_name: Some("Mic".into()),
+            calibration: CalibrationState::Calibrated,
+            training_sessions_completed: 0,
+            training_progress_pct: 0,
+        };
+        assert!(profile.validate().is_err());
+        assert!(
+            !profile.has_calibrated_microphone(),
+            "invalid profile is not ready"
+        );
+        let mut s = SpeechSettings::default();
+        s.profiles.push(profile);
+        s.active_profile = Some("Sam".into());
+        assert!(s.set_enabled(true).is_err());
+        assert!(!s.enabled);
+        // Landing chief-call: main's proof14/15 fail-safe
+        // supersedes proof25 first-valid-wins — an invalid
+        // first scalar still claims the key, so the later
+        // duplicate cannot drop push-to-talk and the
+        // protective default stands.
+        let (parsed, skipped) =
+            SpeechSettings::from_text("speech.push_to_talk=banana\nspeech.push_to_talk=false\n")
+                .unwrap();
+        assert!(parsed.push_to_talk);
+        assert_eq!(skipped, 2);
     }
 }

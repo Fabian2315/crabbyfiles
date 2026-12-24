@@ -355,7 +355,12 @@ fn parse_mark(payload: &str, command: u32) -> Option<ShellMark> {
             for param in params.split(';') {
                 if let Some((key, value)) = param.split_once('=') {
                     if key == "k" || key.eq_ignore_ascii_case("PromptType") {
-                        mark.prompt_kind = PromptKind::parse(value);
+                        // An invalid later k= must not erase
+                        // a valid earlier kind (proof24):
+                        // on_osc defaults None to primary.
+                        if let Some(kind) = PromptKind::parse(value) {
+                            mark.prompt_kind = Some(kind);
+                        }
                     }
                 }
             }
@@ -406,10 +411,21 @@ fn validate_cwd(path: &str) -> bool {
 
 /// Parsed OSC 7 report: the path plus the host that reported
 /// it, when the URI named one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Osc7 {
     pub host: Option<String>,
     pub path: String,
+}
+
+// Debug carries lengths only: cwd/host are user paths
+// (proof25; CommandBlock/ShellMark already do this).
+impl std::fmt::Debug for Osc7 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Osc7")
+            .field("host_chars", &self.host.as_ref().map(|h| h.chars().count()))
+            .field("path_chars", &self.path.chars().count())
+            .finish()
+    }
 }
 
 /// Parse `7;file://host/path` keeping the host. Percent-decoding
@@ -448,6 +464,13 @@ pub fn parse_osc7_full(payload: &str) -> Option<Osc7> {
         }
         Some(host)
     };
+    // Query/fragment are not path (proof24, aligning with
+    // drop_quote::file_uri_to_path): file:///tmp/a?b
+    // adopted "?b" as part of the cwd. Percent-encoded
+    // %3F/%23 remain legitimate filename bytes.
+    if path_raw.contains('?') || path_raw.contains('#') {
+        return None;
+    }
     let decoded = percent_decode(path_raw)?;
     let b = decoded.as_bytes();
     let path = if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
@@ -568,7 +591,7 @@ pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
 }
 
 /// Tracks command blocks for one pane.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ShellIntegration {
     blocks: Vec<CommandBlock>,
     /// Latest cwd reported by the shell.
@@ -588,6 +611,20 @@ pub struct ShellIntegration {
     /// stale host attribution must not adopt a later
     /// unattributed cwd as local/remote).
     remote_host_pending: bool,
+}
+
+impl std::fmt::Debug for ShellIntegration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellIntegration")
+            .field("blocks", &self.blocks.len())
+            .field("cwd_chars", &self.cwd.as_ref().map(|c| c.chars().count()))
+            .field(
+                "cwd_host_chars",
+                &self.cwd_host.as_ref().map(|h| h.chars().count()),
+            )
+            .field("max_blocks", &self.max_blocks)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ShellIntegration {
@@ -619,6 +656,20 @@ impl ShellIntegration {
     /// Whether the reported cwd may be adopted locally, given
     /// the local hostname when the caller knows it.
     pub fn cwd_is_local(&self, local_hostname: Option<&str>) -> bool {
+        // A UNC-shaped cwd names its host in the path
+        // (proof23): //evil/share or \\evil\share is
+        // remote however the report was attributed.
+        if let Some(cwd) = &self.cwd {
+            let rest = cwd
+                .strip_prefix("//")
+                .or_else(|| cwd.strip_prefix("\\\\"))
+                .or_else(|| cwd.strip_prefix("/\\"))
+                .or_else(|| cwd.strip_prefix("\\/"));
+            if let Some(rest) = rest {
+                let host = rest.split(['/', '\\']).next().unwrap_or("");
+                return !host.is_empty() && host_is_local(Some(host), local_hostname);
+            }
+        }
         host_is_local(self.cwd_host.as_deref(), local_hostname)
     }
 

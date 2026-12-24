@@ -35,15 +35,19 @@ fn clean_label(label: &str, max: usize) -> Option<String> {
     ok.then(|| label.to_string())
 }
 fn esc(s: &str) -> String {
+    // Comma too (proof25): the order line is comma-joined,
+    // so an id containing one split into two icons on load.
     s.replace('%', "%25")
         .replace('\t', "%09")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
+        .replace(',', "%2C")
 }
 fn unesc(s: &str) -> String {
     s.replace("%09", "\t")
         .replace("%0A", "\n")
         .replace("%0D", "\r")
+        .replace("%2C", ",")
         .replace("%25", "%")
 }
 
@@ -314,11 +318,15 @@ impl TrayStore {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["pref", id, v] => {
-                    let id = unesc(id);
-                    if !seen_prefs.contains(&id) {
-                        if let Some(v) = TrayVisibility::parse(v) {
-                            seen_prefs.push(id.clone());
-                            self.set_visibility(&id, v);
+                    // Canonical id before the duplicate check
+                    // (proof25): a padded twin is the same
+                    // icon and must not bypass first-wins.
+                    if let Some(id) = clean_id(&unesc(id)) {
+                        if !seen_prefs.contains(&id) {
+                            if let Some(v) = TrayVisibility::parse(v) {
+                                seen_prefs.push(id.clone());
+                                self.set_visibility(&id, v);
+                            }
                         }
                     }
                 }
@@ -513,12 +521,16 @@ pub fn agenda_for_day(
     day_start_unix: i64,
     day_end_unix: i64,
 ) -> Vec<AgendaEvent> {
+    // Filter and dedupe before the cap (proof25): junk or
+    // out-of-window head entries must not crowd out the day,
+    // and an inverted interval is not an event.
     let mut seen = std::collections::BTreeSet::new();
     let mut v: Vec<AgendaEvent> = events
         .iter()
-        .take(MAX_AGENDA_EVENTS)
+        .filter(|e| e.end_unix > e.start_unix)
         .filter(|e| e.end_unix > day_start_unix && e.start_unix < day_end_unix)
         .filter(|e| seen.insert(e.id.clone()))
+        .take(MAX_AGENDA_EVENTS)
         .cloned()
         .collect();
     v.sort_by(|a, b| {
@@ -535,7 +547,7 @@ pub fn agenda_for_day(
 pub fn next_event(events: &[AgendaEvent], now_unix: i64) -> Option<AgendaEvent> {
     events
         .iter()
-        .filter(|e| e.end_unix > now_unix)
+        .filter(|e| e.end_unix > e.start_unix && e.end_unix > now_unix)
         .min_by_key(|e| e.start_unix)
         .cloned()
 }
@@ -610,31 +622,75 @@ impl DndSchedule {
     }
     pub fn to_text(&self) -> String {
         let mut out = format!("crabby-dnd\t1\nmanual\t{}\n", self.manual_on as u8);
+        // Canonical export (proof25): forged rule fields are
+        // masked/clamped/cleaned as the parser would, invalid
+        // and duplicate rules are dropped, cap honoured.
+        let mut seen: Vec<DndRule> = Vec::new();
         for r in &self.rules {
+            let Some(mut rule) = DndRule::new(&r.name, r.days_mask, r.start_minute, r.end_minute)
+            else {
+                continue;
+            };
+            rule.enabled = r.enabled;
+            if seen.contains(&rule) || seen.len() >= MAX_DND_RULES {
+                continue;
+            }
+            seen.push(rule.clone());
             out.push_str(&format!(
                 "rule\t{}\t{}\t{}\t{}\t{}\n",
-                esc(&r.name),
-                r.days_mask,
-                r.start_minute,
-                r.end_minute,
-                r.enabled as u8
+                esc(&rule.name),
+                rule.days_mask,
+                rule.start_minute,
+                rule.end_minute,
+                rule.enabled as u8
             ));
         }
         out
     }
     pub fn from_text(text: &str) -> DndSchedule {
+        // Header required, first valid manual wins, duplicate
+        // rules collapse (proof25) — as tray prefs already do.
         let mut s = DndSchedule::default();
-        for line in text.lines().take(256) {
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-dnd\t1") {
+            return s;
+        }
+        let mut seen_manual = false;
+        for line in lines.take(256) {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
-                ["manual", v] => s.manual_on = *v == "1",
+                ["manual", v] if !seen_manual => {
+                    if let Some(on) = match *v {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => None,
+                    } {
+                        seen_manual = true;
+                        s.manual_on = on;
+                    }
+                }
                 ["rule", name, days, start, end, enabled] => {
-                    if let (Ok(days), Ok(start), Ok(end)) =
-                        (days.parse::<u8>(), start.parse::<u16>(), end.parse::<u16>())
-                    {
-                        if let Some(mut r) = DndRule::new(&unesc(name), days, start, end) {
-                            r.enabled = *enabled == "1";
-                            let _ = s.add_rule(r);
+                    let canonical = |v: &str| {
+                        !v.is_empty()
+                            && v.bytes().all(|b| b.is_ascii_digit())
+                            && (v.len() == 1 || !v.starts_with('0'))
+                    };
+                    if canonical(days) && canonical(start) && canonical(end) {
+                        if let (Ok(days), Ok(start), Ok(end)) =
+                            (days.parse::<u8>(), start.parse::<u16>(), end.parse::<u16>())
+                        {
+                            if days <= 0x7F && start <= 1439 && end <= 1439 {
+                                if let Some(mut r) = DndRule::new(&unesc(name), days, start, end) {
+                                    r.enabled = match *enabled {
+                                        "1" => true,
+                                        "0" => false,
+                                        _ => continue,
+                                    };
+                                    if !s.rules.contains(&r) {
+                                        let _ = s.add_rule(r);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -917,5 +973,100 @@ mod proof16_tests {
             TrayVisibility::Overflow,
             "headerless prefs text applied"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    fn icon(id: &str) -> TrayIcon {
+        TrayIcon {
+            id: id.into(),
+            app_id: format!("app-{id}"),
+            label: id.into(),
+            tooltip: String::new(),
+            state: TrayState::Passive,
+            badge: 0,
+        }
+    }
+    #[test]
+    fn proof25_tray_prefs_comma_id_and_padded_twin() {
+        let mut t = TrayStore::new();
+        for id in ["a,b", "a", "b"] {
+            t.register(icon(id)).unwrap();
+        }
+        let text = t.prefs_to_text();
+        let mut back = TrayStore::new();
+        for id in ["a,b", "a", "b"] {
+            back.register(icon(id)).unwrap();
+        }
+        back.load_prefs_text(&text);
+        let (_, over) = back.layout(10);
+        assert_eq!(
+            over.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["a,b", "a", "b"],
+            "comma id must round-trip in order"
+        );
+        assert_eq!(back.prefs_to_text(), text);
+        // Padded twin is the same icon: first pref wins.
+        let mut t2 = TrayStore::new();
+        t2.register(icon("a")).unwrap();
+        t2.load_prefs_text("crabby-tray-prefs\t1\npref\t a \thide\npref\ta\tshow\n");
+        assert_eq!(t2.visibility("a"), TrayVisibility::Hide);
+        // A malformed first pref does not block a valid later one.
+        let mut t3 = TrayStore::new();
+        t3.register(icon("a")).unwrap();
+        t3.load_prefs_text("crabby-tray-prefs\t1\npref\ta\tbogus\npref\ta\thide\n");
+        assert_eq!(t3.visibility("a"), TrayVisibility::Hide);
+    }
+    #[test]
+    fn proof25_dnd_header_first_manual_and_agenda_filter() {
+        assert!(
+            !DndSchedule::from_text("manual\t1\n").manual_on,
+            "headerless is not a schedule"
+        );
+        assert!(!DndSchedule::from_text("crabby-dnd\t999\nmanual\t1\n").manual_on);
+        assert!(DndSchedule::from_text("crabby-dnd\t1\nmanual\t1\nmanual\t0\n").manual_on);
+        assert!(DndSchedule::from_text("crabby-dnd\t1\nmanual\tgarbage\nmanual\t1\n").manual_on);
+        let dup = DndSchedule::from_text(
+            "crabby-dnd\t1\nmanual\t0\nrule\tSleep\t127\t1320\t420\t1\nrule\tSleep\t127\t1320\t420\t1\n");
+        assert_eq!(dup.rules.len(), 1, "duplicate rules collapse");
+        // Forged rule fields export canonicalised, never verbatim.
+        let forged = DndSchedule {
+            manual_on: false,
+            rules: vec![DndRule {
+                name: "Sleep".into(),
+                days_mask: 0xFF,
+                start_minute: 2000,
+                end_minute: 420,
+                enabled: true,
+            }],
+        };
+        assert!(
+            forged.to_text().contains("rule\tSleep\t127\t1439\t420\t1"),
+            "{}",
+            forged.to_text()
+        );
+        // Agenda: cap after filtering; inverted events are not events.
+        let ev = |id: &str, start: i64, end: i64| AgendaEvent {
+            id: id.into(),
+            title: id.into(),
+            start_unix: start,
+            end_unix: end,
+            all_day: false,
+            calendar: "c".into(),
+        };
+        let mut events: Vec<AgendaEvent> = (0..MAX_AGENDA_EVENTS)
+            .map(|i| ev(&format!("out{i}"), 10_000, 10_100))
+            .collect();
+        events.push(ev("real", 10, 20));
+        events.push(ev("inverted", 150, 50));
+        let day = agenda_for_day(&events, 0, 200);
+        assert_eq!(
+            day.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["real"]
+        );
+        let next = next_event(&[ev("inverted", 150, 50), ev("later", 200, 300)], 0);
+        assert_eq!(next.map(|e| e.id), Some("later".to_string()));
     }
 }

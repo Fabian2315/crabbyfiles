@@ -133,7 +133,7 @@ impl DropWarning {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedItem {
     pub kind: DropKind,
     /// The decoded, unquoted value (path for file URIs).
@@ -143,7 +143,7 @@ pub struct PlannedItem {
     pub warnings: Vec<DropWarning>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DropPlan {
     pub dialect: ShellDialect,
     pub items: Vec<PlannedItem>,
@@ -157,6 +157,32 @@ pub struct DropPlan {
     /// Joined insertion text, trailing space included when
     /// requested and at least one item survived.
     pub text: String,
+}
+
+// Debug carries kinds/counts/lengths only: values and
+// insertion text are user paths (proof25, same discipline
+// as links/snippets/triggers).
+impl std::fmt::Debug for PlannedItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedItem")
+            .field("kind", &self.kind)
+            .field("value_chars", &self.value.chars().count())
+            .field("quoted_chars", &self.quoted.chars().count())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for DropPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropPlan")
+            .field("dialect", &self.dialect)
+            .field("items", &self.items.len())
+            .field("refused", &self.refused.len())
+            .field("refused_dropped", &self.refused_dropped)
+            .field("text_chars", &self.text.chars().count())
+            .finish()
+    }
 }
 
 impl DropPlan {
@@ -176,7 +202,10 @@ impl DropPlan {
             "{} item(s) quoted for {}, {} refused, {} warning(s)",
             self.items.len(),
             self.dialect.name(),
-            self.refused.len() + self.refused_dropped,
+            // Forged refused_dropped overflowed this sum
+            // (proof24): saturate, never wrap to a small
+            // count.
+            self.refused.len().saturating_add(self.refused_dropped),
             self.warnings().len()
         )
     }

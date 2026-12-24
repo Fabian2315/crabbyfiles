@@ -206,10 +206,12 @@ impl FamilySessionWatcher {
     /// transition on the next tick; `None` clears the
     /// identity and stops claiming an allowed-apps check.
     pub fn set_app(&mut self, app: Option<&str>) {
-        self.app = app.map(str::to_string);
-        if self.app.is_none() {
+        // Any identity change clears the stale decision
+        // (proof24), not only clearing to None.
+        if self.app.as_deref() != app {
             self.last_launch_decision = None;
         }
+        self.app = app.map(str::to_string);
     }
 
     /// Most recently computed launch decision, when an app
@@ -962,5 +964,45 @@ mod proof3_tests {
         w.accrue_to(1_000 + 8 * 3600);
         assert!(w.accrued_unrecorded_secs() <= MAX_ACCRUE_PER_TICK_SECS);
         assert!(w.accrued_unrecorded_secs() > 0);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_set_app_clears_stale_launch_decision() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-proof24-famsess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let r = crate::settings_applet_backends::BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        let mut s = crate::settings_family::FamilySettings::default();
+        let mut kid = crate::settings_family::ChildProfile::new(
+            "Kid",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        kid.allowed_apps = vec!["Paint".into()];
+        s.add_child(kid).unwrap();
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&r, "family"),
+            s.to_text(),
+        )
+        .unwrap();
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.set_app(Some("Paint"));
+        w.tick(&r, 1_000, "2026-12-23", 12).unwrap();
+        assert!(w.last_launch_decision().is_some());
+        w.set_app(Some("Browser"));
+        assert_eq!(
+            w.last_launch_decision(),
+            None,
+            "stale Allowed survived app switch"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

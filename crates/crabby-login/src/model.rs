@@ -707,7 +707,9 @@ impl SecureEntry {
             CredentialKind::Password => {
                 !c.is_control()
                     && !crabby_auth::is_format_spoof(c)
-                    && !matches!(c, '\u{1d17b}'..='\u{1d182}')
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -945,6 +947,11 @@ impl GreeterController {
     /// Route one typed character: counted-and-discarded normally,
     /// into the secure buffer (length mirror only) in greetd mode.
     pub fn entry_push(&mut self, c: char) -> bool {
+        // Entry only at the greeter with a user selected
+        // (proof24), mirroring crabby-lock.
+        if self.phase != GreeterPhase::Greeter || self.users.is_empty() {
+            return false;
+        }
         match &mut self.secure_entry {
             Some(secure) => {
                 if !secure.push(self.entry.kind, c) {
@@ -2335,5 +2342,43 @@ mod proof19_tests {
         let mut menu = PowerMenu::default();
         menu.request_at(PowerAction::ShutDown, i64::MAX - 1);
         assert_eq!(menu.confirm_at(i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_ranges_refused_in_entry() {
+        for c in ['\u{fff0}', '\u{e0000}', '\u{e0080}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "invisible {c:?} accepted into masked entry"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_entry_push_refused_after_sign_in_or_no_user() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        c.enable_secure_entry();
+        c.phase = GreeterPhase::SignedInDemo;
+        assert!(!c.entry_push('x'), "secret accepted after sign-in");
+        assert_eq!(c.entry.len(), 0);
+        let mut empty =
+            GreeterController::new(Vec::new(), sample_sessions(), "s".into(), "s".into());
+        empty.enable_secure_entry();
+        assert!(!empty.entry_push('x'), "secret accepted with no user");
+        assert_eq!(empty.entry.len(), 0);
     }
 }

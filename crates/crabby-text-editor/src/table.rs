@@ -230,7 +230,10 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
             finish_row(&mut table, &mut row);
             field_start = true;
             after_quote = false;
-            if table.rows.len() >= MAX_TABLE_ROWS {
+            if table.rows.len() >= MAX_TABLE_ROWS && i < chars.len() {
+                // Only truncated when input actually remains
+                // (proof25: an exact-cap file ending in a
+                // newline claimed truncation).
                 table.truncated = true;
                 let cur_row = table.rows.len();
                 push_diag(

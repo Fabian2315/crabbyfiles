@@ -458,6 +458,15 @@ pub fn readback_argv(change: &Change, program: &str) -> Option<Vec<String>> {
 /// plainly disagrees, `None` when the output does not carry
 /// the fact (never guessed).
 pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bool> {
+    parse_readback_inner(change, program, stdout, false)
+}
+
+fn parse_readback_inner(
+    change: &Change,
+    program: &str,
+    stdout: &str,
+    pactl_positive_ok: bool,
+) -> Option<bool> {
     if stdout.len() > 64 * 1024 {
         return None;
     }
@@ -719,7 +728,12 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Slider(Slider::Volume, v), "wpctl") => {
-            let (frac, _) = wpctl(stdout)?;
+            let (frac, muted) = wpctl(stdout)?;
+            // Muted output is not the audible end state a
+            // positive volume change asked for (proof23).
+            if muted && *v > 0 {
+                return Some(false);
+            }
             let pct = (frac * 100.0).round() as i64;
             Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }
@@ -828,10 +842,20 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             if pcts.is_empty() {
                 return None;
             }
-            Some(
-                pcts.iter()
-                    .all(|pct| pct.abs_diff(i64::from(*v.min(&100))) <= 2),
-            )
+            if !pcts
+                .iter()
+                .all(|pct| pct.abs_diff(i64::from(*v.min(&100))) <= 2)
+            {
+                return Some(false);
+            }
+            // pactl volume output carries no mute state
+            // (proof24): a positive volume is unverifiable
+            // from this probe alone; execute_plan adds a
+            // get-sink-mute probe before claiming verified.
+            if *v > 0 && !pactl_positive_ok {
+                return None;
+            }
+            Some(true)
         }
         (Change::Muted(m), "wpctl") => {
             let (_, muted) = wpctl(stdout)?;
@@ -1155,9 +1179,10 @@ pub fn execute_plan(
                         }
                     }
                 }
-                let verified = readback_argv(&plan.change, program).and_then(|probe| {
+                let mut verified = readback_argv(&plan.change, program).and_then(|probe| {
                     runner.run_capture(&probe).ok().and_then(|out| {
-                        let verdict = parse_readback(&plan.change, program, &out);
+                        let verdict =
+                            parse_readback_inner(&plan.change, program, &out, program == "pactl");
                         if matches!(plan.change, Change::Slider(Slider::Volume, v) if v > 0)
                             && out.contains("[MUTED]")
                         {
@@ -1167,6 +1192,33 @@ pub fn execute_plan(
                         }
                     })
                 });
+                // pactl positive volume needs mute evidence
+                // too (proof24): volume matching while muted
+                // is not the audible end state.
+                if program == "pactl"
+                    && matches!(plan.change, Change::Slider(Slider::Volume, v) if v > 0)
+                    && verified == Some(true)
+                {
+                    let mute_probe = vec![
+                        "pactl".into(),
+                        "get-sink-mute".into(),
+                        "@DEFAULT_SINK@".into(),
+                    ];
+                    attempts.push(mute_probe.clone());
+                    verified = match runner.run_capture(&mute_probe) {
+                        Ok(out) => match parse_readback(&Change::Muted(false), "pactl", &out) {
+                            Some(true) => {
+                                // Volume already matched (else
+                                // verdict was Some(false)); with
+                                // unmuted evidence it verifies.
+                                Some(true)
+                            }
+                            Some(false) => Some(false),
+                            None => None,
+                        },
+                        Err(_) => None,
+                    };
+                }
                 return BackendOutcome::Applied {
                     argv: argv.clone(),
                     verified,
@@ -1380,7 +1432,7 @@ mod tests {
             Ok(self
                 .capture
                 .iter()
-                .find(|(p, _)| p == &argv[0])
+                .find(|(p, _)| p == &argv[0] || argv.join(" ").starts_with(&format!("{p} ")))
                 .map(|(_, out)| out.clone())
                 .unwrap_or_default())
         }
@@ -1588,10 +1640,13 @@ mod tests {
         let p = plan(&state, Change::Slider(Slider::Volume, 30));
         let mut runner = FakeRunner {
             fail_programs: vec!["wpctl".into()],
-            capture: vec![(
-                "pactl".into(),
-                "Volume: front-left: 19660 /  30% / -31.39 dB,   front-right: 19660 /  30% / -31.39 dB\n".into(),
-            )],
+            capture: vec![
+                (
+                    "pactl get-sink-volume".into(),
+                    "Volume: front-left: 19660 /  30% / -31.39 dB,   front-right: 19660 /  30% / -31.39 dB\n".into(),
+                ),
+                ("pactl get-sink-mute".into(), "Mute: no\n".into()),
+            ],
             ..Default::default()
         };
         let (outcome, _) = execute_and_apply(
@@ -1888,8 +1943,11 @@ mod proof82_tests {
                 "{bad}"
             );
         }
-        assert_eq!(parse_readback(&Change::Slider(Slider::Volume,45),"pactl",
-            "Volume: front-left: 29491 /  45% / -20.81 dB,   front-right: 29491 /  45% / -20.81 dB\n        balance 0.00\n"),Some(true));
+        // Coherent shape verifies once mute evidence is in
+        // hand (proof24: volume-only pactl output alone is
+        // unverifiable, so public parse_readback is None).
+        assert_eq!(parse_readback_inner(&Change::Slider(Slider::Volume,45),"pactl",
+            "Volume: front-left: 29491 /  45% / -20.81 dB,   front-right: 29491 /  45% / -20.81 dB\n        balance 0.00\n",true),Some(true));
         // rfkill: entries are header + soft/hard in order; stray
         // or reordered lines and non-canonical yes/no never verify.
         let wifi_off = Change::Toggle(Toggle::Wifi, false);
@@ -2064,11 +2122,13 @@ mod proof124_tests {
         ] {
             assert_eq!(parse_readback(&vol, "pactl", bad), None, "{bad:?}");
         }
+        // Coherent shape + mute evidence (proof24) verifies.
         assert_eq!(
-            parse_readback(
+            parse_readback_inner(
                 &vol,
                 "pactl",
-                "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -1.00\n"
+                "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -1.00\n",
+                true
             ),
             Some(true)
         );
@@ -2139,11 +2199,13 @@ mod proof156_tests {
             ),
             None
         );
+        // Coherent shape + mute evidence (proof24) verifies.
         assert_eq!(
-            parse_readback(
+            parse_readback_inner(
                 &vol,
                 "pactl",
-                "Volume: front-left: 65536 / 100% / 0.00 dB\n"
+                "Volume: front-left: 65536 / 100% / 0.00 dB\n",
+                true
             ),
             Some(true)
         );
@@ -2548,7 +2610,9 @@ mod proof20_tests {
                 "pactl",
                 "Volume: front-left: 32768 /  50% / -18.06 dB"
             ),
-            Some(true)
+            // Coherent, but volume-only pactl evidence has no
+            // mute state (proof24): unverifiable alone.
+            None
         );
     }
     #[test]
@@ -2599,5 +2663,46 @@ mod proof22_tests {
             parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_readback_duplicate_rfkill_name_and_muted_volume() {
+        let dup = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n\
+                   1: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", dup),
+            None,
+            "duplicate rfkill name verified wifi off"
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "wpctl",
+                "Volume: 0.50 [MUTED]"
+            ),
+            Some(false),
+            "muted output verified as audible 50%"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_pactl_positive_volume_without_mute_evidence_unverified() {
+        let text = "Volume: front-left: 19660 /  30% / -31.39 dB,   front-right: 19660 /  30% / -31.39 dB\n";
+        assert_eq!(
+            parse_readback(&Change::Slider(Slider::Volume, 30), "pactl", text),
+            None,
+            "pactl volume alone verified an audible positive volume"
+        );
+        // Zero volume needs no mute evidence.
+        let zero = "Volume: front-left: 0 /  0% / -inf dB\n";
+        let _ = zero;
     }
 }

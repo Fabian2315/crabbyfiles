@@ -167,7 +167,10 @@ mod tests {
             cycles_before_long: u32::MAX,
             note: "",
         };
-        assert_eq!(forged.set_wall_min(), u32::MAX);
+        // Proof 23: a forged protocol refuses (0) instead
+        // of saturating to a plausible u32::MAX total.
+        assert_eq!(forged.set_focus_min(), 0);
+        assert_eq!(forged.set_wall_min(), 0);
     }
 
     #[test]

@@ -680,76 +680,127 @@ impl JsonValue {
 /// the count).
 fn collect_dupes(root: &JsonValue, out: &mut Vec<String>) -> usize {
     let mut total = 0usize;
-    // Iterative with a segment stack: formatting a fresh
-    // path String per node copied long keys once per
-    // descendant (quadratic under a long key), and the
-    // duplicate scan was a Vec::contains per key (quadratic
-    // in object size). Paths materialise only for dupes.
-    enum Work<'a> {
-        Visit(&'a JsonValue, Option<String>),
-        PopSegment,
+    // Iterator frames over containers only (proof23: the
+    // work stack pushed an item AND a formatted segment
+    // String per child, leaves included, so a wide forged
+    // array allocated a String per element). Segments are
+    // borrowed; paths materialise only for dupes, capped.
+    #[derive(Clone, Copy)]
+    enum Segment<'a> {
+        Index(usize),
+        Key(&'a str),
     }
-    let mut segments: Vec<String> = Vec::new();
-    let mut stack: Vec<Work> = vec![Work::Visit(root, None)];
-    while let Some(work) = stack.pop() {
-        match work {
-            Work::PopSegment => {
-                segments.pop();
-            }
-            Work::Visit(v, segment) => {
-                if let Some(segment) = segment {
-                    segments.push(segment);
-                    stack.push(Work::PopSegment);
-                }
-                match v {
-                    JsonValue::Array(items) => {
-                        for (i, item) in items.iter().enumerate().rev() {
-                            stack.push(Work::Visit(item, Some(format!("[{i}]"))));
+    fn check_object(
+        entries: &[(String, JsonValue)],
+        segments: &[Segment],
+        out: &mut Vec<String>,
+        total: &mut usize,
+    ) {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (k, _) in entries {
+            if !seen.insert(k.as_str()) {
+                *total += 1;
+                if out.len() < MAX_DIAGNOSTICS {
+                    // Cap path bytes (proof21: each of 200
+                    // paths copied a 200k ancestor key,
+                    // amplifying diagnostics ~200x input).
+                    const MAX_PATH_BYTES: usize = 512;
+                    let mut path = String::from("$");
+                    for seg in segments {
+                        if path.len() >= MAX_PATH_BYTES {
+                            break;
                         }
-                    }
-                    JsonValue::Object(entries) => {
-                        let mut seen: std::collections::HashSet<&str> =
-                            std::collections::HashSet::new();
-                        for (k, _) in entries {
-                            if !seen.insert(k.as_str()) {
-                                total += 1;
-                                if out.len() < MAX_DIAGNOSTICS {
-                                    // Cap path bytes (proof21:
-                                    // each of 200 paths copied a
-                                    // 200k ancestor key,
-                                    // amplifying diagnostics
-                                    // ~200x the input).
-                                    const MAX_PATH_BYTES: usize = 512;
-                                    let mut path = String::from("$");
-                                    for seg in &segments {
-                                        if path.len() >= MAX_PATH_BYTES {
-                                            break;
-                                        }
-                                        let room = MAX_PATH_BYTES - path.len();
-                                        let mut end = room.min(seg.len());
-                                        while end > 0 && !seg.is_char_boundary(end) {
-                                            end -= 1;
-                                        }
-                                        path.push_str(&seg[..end]);
-                                    }
-                                    if path.len() < MAX_PATH_BYTES {
-                                        path.push('.');
-                                        let room = MAX_PATH_BYTES - path.len();
-                                        let mut end = room.min(k.len());
-                                        while end > 0 && !k.is_char_boundary(end) {
-                                            end -= 1;
-                                        }
-                                        path.push_str(&k[..end]);
-                                    }
-                                    out.push(path);
+                        let room = MAX_PATH_BYTES - path.len();
+                        match seg {
+                            Segment::Index(i) => {
+                                let text = format!("[{i}]");
+                                path.push_str(&text[..room.min(text.len())]);
+                            }
+                            Segment::Key(key) => {
+                                path.push('.');
+                                let room = room.saturating_sub(1);
+                                let mut end = room.min(key.len());
+                                while end > 0 && !key.is_char_boundary(end) {
+                                    end -= 1;
                                 }
+                                path.push_str(&key[..end]);
                             }
                         }
-                        for (k, val) in entries.iter().rev() {
-                            stack.push(Work::Visit(val, Some(format!(".{k}"))));
-                        }
                     }
-                    _ => {}
+                    if path.len() < MAX_PATH_BYTES {
+                        path.push('.');
+                        let room = MAX_PATH_BYTES - path.len();
+                        let mut end = room.min(k.len());
+                        while end > 0 && !k.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        path.push_str(&k[..end]);
+                    }
+                    out.push(path);
+                }
+            }
+        }
+    }
+    struct Frame<'a> {
+        value: &'a JsonValue,
+        next_child: usize,
+        segment_pushed: bool,
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    if let JsonValue::Object(entries) = root {
+        check_object(entries, &segments, out, &mut total);
+    }
+    let mut stack: Vec<Frame> = vec![Frame {
+        value: root,
+        next_child: 0,
+        segment_pushed: false,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        // Next container child, skipping leaves in place.
+        let child: Option<(&JsonValue, Segment)> = match frame.value {
+            JsonValue::Array(items) => {
+                let mut found = None;
+                while frame.next_child < items.len() {
+                    let i = frame.next_child;
+                    frame.next_child += 1;
+                    if matches!(items[i], JsonValue::Array(_) | JsonValue::Object(_)) {
+                        found = Some((&items[i], Segment::Index(i)));
+                        break;
+                    }
+                }
+                found
+            }
+            JsonValue::Object(entries) => {
+                let mut found = None;
+                while frame.next_child < entries.len() {
+                    let i = frame.next_child;
+                    frame.next_child += 1;
+                    let (k, v) = &entries[i];
+                    if matches!(v, JsonValue::Array(_) | JsonValue::Object(_)) {
+                        found = Some((v, Segment::Key(k.as_str())));
+                        break;
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        match child {
+            Some((value, segment)) => {
+                segments.push(segment);
+                if let JsonValue::Object(entries) = value {
+                    check_object(entries, &segments, out, &mut total);
+                }
+                stack.push(Frame {
+                    value,
+                    next_child: 0,
+                    segment_pushed: true,
+                });
+            }
+            None => {
+                let done = stack.pop().expect("frame checked above");
+                if done.segment_pushed {
+                    segments.pop();
                 }
             }
         }
@@ -1160,6 +1211,10 @@ pub fn parse_json(text: &str) -> Result<JsonValue, Diagnostic> {
 /// Validate JSON: syntax errors, plus duplicate-key warnings
 /// (legal JSON, almost always a bug) with key paths.
 pub fn validate_json(text: &str) -> StructuredReport {
+    // A leading BOM is stripped consistently with
+    // sniff_structured (proof24: sniff classified BOM JSON
+    // and this checker then rejected the same text).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sink = DiagSink::new(text);
     let mut stats = StructuredStats::default();
     if text.len() > MAX_STRUCTURED_BYTES {
@@ -1183,6 +1238,12 @@ pub fn validate_json(text: &str) -> StructuredReport {
             stats.keys = count_keys(&value);
             let mut dupes = Vec::new();
             stats.duplicate_keys = collect_dupes(&value, &mut dupes);
+            if stats.duplicate_keys > dupes.len() {
+                // Paths past the diagnostic cap were dropped
+                // (proof23 batch 2: the sink never saw them,
+                // so the report claimed truncated=false).
+                sink.truncated = true;
+            }
             for path in dupes {
                 sink.warn(
                     DiagKind::DuplicateKey,
@@ -1298,6 +1359,9 @@ fn check_xml_chars(sink: &mut DiagSink, chunk: &str, base: usize) {
 /// attributes, valid entity references, one root element,
 /// comments/CDATA/PI/DOCTYPE handled, depth/size capped.
 pub fn check_xml(text: &str) -> StructuredReport {
+    // Leading BOM stripped as in sniff_structured, so an
+    // XML declaration after a BOM is at offset 0 (proof24).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sink = DiagSink::new(text);
     let mut stats = StructuredStats::default();
     if text.len() > MAX_STRUCTURED_BYTES {
@@ -1382,6 +1446,96 @@ pub fn check_xml(text: &str) -> StructuredReport {
                             .is_some_and(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
                         {
                             sink.error(DiagKind::Syntax, pos, "malformed processing instruction");
+                        } else if target == "xml" && pos == 0 {
+                            // XML declaration requires a
+                            // version pseudo-attribute
+                            // (proof23 batch 2: `<?xml foo?>`
+                            // and `<?xml?>` were valid).
+                            let rest = body[target.len()..].trim_start();
+                            let version_ok =
+                                rest.strip_prefix("version")
+                                    .map(str::trim_start)
+                                    .and_then(|r| r.strip_prefix('='))
+                                    .map(str::trim_start)
+                                    .is_some_and(|r| {
+                                        (r.starts_with("\"1.0\"")
+                                            || r.starts_with("'1.0'")
+                                            || r.starts_with("\"1.1\"")
+                                            || r.starts_with("'1.1'"))
+                                            && r[5..].chars().next().is_none_or(|c| {
+                                                matches!(c, ' ' | '\t' | '\r' | '\n')
+                                            })
+                                    });
+                            // The remainder must be only the
+                            // optional encoding / standalone
+                            // pseudo-attributes, in order
+                            // (proof25: trailing garbage after
+                            // version was accepted).
+                            let mut decl_ok = version_ok;
+                            if decl_ok {
+                                let mut rest = rest
+                                    .strip_prefix("version")
+                                    .map(str::trim_start)
+                                    .and_then(|r| r.strip_prefix('='))
+                                    .map(str::trim_start)
+                                    .map(|r| &r[5..])
+                                    .unwrap_or("");
+                                for (name, values) in
+                                    [("encoding", None), ("standalone", Some(["yes", "no"]))]
+                                {
+                                    let trimmed = rest.trim_start();
+                                    if let Some(after) = trimmed.strip_prefix(name) {
+                                        if rest.len() == trimmed.len() {
+                                            decl_ok = false;
+                                            break;
+                                        }
+                                        let Some(after) = after
+                                            .trim_start()
+                                            .strip_prefix('=')
+                                            .map(str::trim_start)
+                                        else {
+                                            decl_ok = false;
+                                            break;
+                                        };
+                                        let quote = after.chars().next();
+                                        if !matches!(quote, Some('"' | '\'')) {
+                                            decl_ok = false;
+                                            break;
+                                        }
+                                        let quote = quote.unwrap();
+                                        let Some(close) = after[1..].find(quote) else {
+                                            decl_ok = false;
+                                            break;
+                                        };
+                                        let value = &after[1..1 + close];
+                                        let value_ok = match values {
+                                            Some(allowed) => allowed.contains(&value),
+                                            None => {
+                                                !value.is_empty()
+                                                    && value.chars().all(|c| {
+                                                        c.is_ascii_alphanumeric()
+                                                            || matches!(c, '.' | '_' | '-')
+                                                    })
+                                                    && value
+                                                        .chars()
+                                                        .next()
+                                                        .is_some_and(|c| c.is_ascii_alphabetic())
+                                            }
+                                        };
+                                        if !value_ok {
+                                            decl_ok = false;
+                                            break;
+                                        }
+                                        rest = &after[1 + close + 1..];
+                                    }
+                                }
+                                if !rest.trim().is_empty() {
+                                    decl_ok = false;
+                                }
+                            }
+                            if !decl_ok {
+                                sink.error(DiagKind::Syntax, pos, "malformed XML declaration");
+                            }
                         }
                         pos += 2 + end + 2;
                     }
@@ -1398,6 +1552,19 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "DOCTYPE after root element");
                 }
                 saw_doctype = true;
+                // DOCTYPE requires whitespace + a name, and
+                // its content must be valid XML chars
+                // (proof23 batch 2: `<!DOCTYPE>` and a
+                // control char in the subset were valid).
+                let after = &text[pos + 9..];
+                let name_ok = after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                    && !read_xml_name(after.trim_start(), 0).0.is_empty();
+                if !name_ok {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
                 // Skip to '>', tolerating an internal subset [ … ].
                 let mut i = pos + 9;
                 let mut bracket = 0i32;
@@ -1414,6 +1581,16 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "unterminated DOCTYPE");
                     break;
                 }
+                if bracket < 0 {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
+                // Validate the declaration shape (proof25):
+                // name, optional SYSTEM/PUBLIC external id,
+                // optional internal subset, nothing else.
+                if name_ok && !doctype_shape_ok(&text[pos + 9..i]) {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
+                check_xml_chars(&mut sink, &text[pos..=i], pos);
                 pos = i + 1;
             } else if text[pos..].starts_with("<!") {
                 sink.error(DiagKind::Syntax, pos, "unsupported markup declaration");
@@ -1635,6 +1812,73 @@ pub fn check_xml(text: &str) -> StructuredReport {
     }
 }
 
+/// Shape of a DOCTYPE body (between `<!DOCTYPE` and `>`):
+/// whitespace, name, optional `SYSTEM "…"` /
+/// `PUBLIC "…" "…"` external id, optional `[ … ]` internal
+/// subset, and nothing else (proof25).
+fn doctype_shape_ok(body: &str) -> bool {
+    fn skip_ws(s: &str) -> &str {
+        s.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+    }
+    fn quoted(s: &str) -> Option<&str> {
+        let quote = s.chars().next()?;
+        if !matches!(quote, '"' | '\'') {
+            return None;
+        }
+        let close = s[1..].find(quote)?;
+        Some(&s[1 + close + 1..])
+    }
+    if body.len() == skip_ws(body).len() {
+        return false;
+    }
+    let rest = skip_ws(body);
+    let (name, used) = read_xml_name(rest, 0);
+    if name.is_empty() {
+        return false;
+    }
+    let mut rest = &rest[used..];
+    let trimmed = skip_ws(rest);
+    let had_ws = trimmed.len() != rest.len();
+    rest = trimmed;
+    if let Some(after) = rest.strip_prefix("SYSTEM") {
+        if !had_ws {
+            return false;
+        }
+        let after = skip_ws(after);
+        if after.len() == rest.len() - "SYSTEM".len() {
+            return false;
+        }
+        match quoted(after) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    } else if let Some(after) = rest.strip_prefix("PUBLIC") {
+        if !had_ws {
+            return false;
+        }
+        let after = skip_ws(after);
+        let Some(after) = quoted(after) else {
+            return false;
+        };
+        let after = skip_ws(after);
+        match quoted(after) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    }
+    rest = skip_ws(rest);
+    if let Some(subset) = rest.strip_prefix('[') {
+        // Internal subset runs to the matching ']' (the
+        // caller already balanced brackets to find '>').
+        let Some(close) = subset.rfind(']') else {
+            return false;
+        };
+        rest = &subset[close + 1..];
+        rest = skip_ws(rest);
+    }
+    rest.is_empty()
+}
+
 fn read_xml_name(text: &str, pos: usize) -> (String, usize) {
     let mut end = pos;
     for (i, c) in text[pos..].char_indices() {
@@ -1727,7 +1971,7 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
     let mut prev_indent: Option<usize> = None;
     let mut offset = 0usize;
     let mut documents = 0usize;
-    let mut flow_depth: i64 = 0;
+    let mut flow_stack: Vec<u8> = Vec::new();
 
     for line in text.split('\n') {
         let line_start = offset;
@@ -1744,13 +1988,13 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
             // alias in document 2 must not resolve against a
             // document-1 anchor.
             anchors.clear();
-            if flow_depth > 0 {
+            if !flow_stack.is_empty() {
                 sink.error(
                     DiagKind::FlowImbalance,
                     line_start,
                     "unclosed flow collection at document end",
                 );
-                flow_depth = 0;
+                flow_stack.clear();
             }
             prev_indent = None;
             continue;
@@ -1759,13 +2003,13 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
             levels.clear();
             seen_indents.clear();
             anchors.clear();
-            if flow_depth > 0 {
+            if !flow_stack.is_empty() {
                 sink.error(
                     DiagKind::FlowImbalance,
                     line_start,
                     "unclosed flow collection at document end",
                 );
-                flow_depth = 0;
+                flow_stack.clear();
             }
             prev_indent = None;
             continue;
@@ -1880,11 +2124,12 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
         check_yaml_flow(
             content,
             line_start + indent_bytes,
-            &mut flow_depth,
+            &mut flow_stack,
             &mut sink,
         );
+        stats.max_depth = stats.max_depth.max(flow_stack.len());
     }
-    if flow_depth > 0 {
+    if !flow_stack.is_empty() {
         sink.error(
             DiagKind::FlowImbalance,
             text.len(),
@@ -1938,6 +2183,17 @@ fn split_yaml_key(body: &str) -> Option<(String, &str)> {
     Some((key.to_string(), &body[colon + 1..]))
 }
 
+/// A quote opens a quoted scalar only at scalar-start
+/// position (proof25: the apostrophe in `it's` toggled
+/// quote state and suppressed the rest of the line's
+/// audits). Closing quotes are handled by state.
+fn yaml_quote_opens(content: &str, i: usize) -> bool {
+    content[..i]
+        .chars()
+        .next_back()
+        .is_none_or(|c| matches!(c, ' ' | '\t' | ':' | '-' | '[' | '{' | ','))
+}
+
 fn scan_yaml_anchors(
     content: &str,
     base: usize,
@@ -1949,8 +2205,12 @@ fn scan_yaml_anchors(
     let mut in_double = false;
     while let Some((i, c)) = chars.next() {
         match c {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double && (in_single || yaml_quote_opens(content, i)) => {
+                in_single = !in_single
+            }
+            '"' if !in_single && (in_double || yaml_quote_opens(content, i)) => {
+                in_double = !in_double
+            }
             '#' if !in_single && !in_double => break,
             '&' | '*' if !in_single && !in_double => {
                 // Anchor/alias must follow whitespace or ':'/'-'.
@@ -1988,28 +2248,51 @@ fn scan_yaml_anchors(
     }
 }
 
-fn check_yaml_flow(content: &str, base: usize, depth: &mut i64, sink: &mut DiagSink) {
-    // Running depth across lines: multi-line flow is legal,
-    // but a collection still open at end of input (or at a
-    // document boundary) is an error, not a clean audit.
+fn check_yaml_flow(content: &str, base: usize, stack: &mut Vec<u8>, sink: &mut DiagSink) {
+    // Running bracket stack across lines (proof24): a
+    // single depth counter netted mismatched types (`[}`
+    // reported valid) and flow depth was never compared
+    // to MAX_STRUCTURED_DEPTH. Multi-line flow is legal,
+    // but a collection still open at end of input (or at
+    // a document boundary) is an error.
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     for (i, c) in content.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match c {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double && (in_single || yaml_quote_opens(content, i)) => {
+                in_single = !in_single
+            }
+            '"' if !in_single && (in_double || yaml_quote_opens(content, i)) => {
+                in_double = !in_double
+            }
             '#' if !in_single && !in_double => break,
-            '[' | '{' if !in_single && !in_double => *depth += 1,
-            ']' | '}' if !in_single && !in_double => {
-                *depth -= 1;
-                if *depth < 0 {
+            '[' | '{' if !in_single && !in_double => {
+                stack.push(c as u8);
+                if stack.len() == MAX_STRUCTURED_DEPTH + 1 {
                     sink.error(
-                        DiagKind::FlowImbalance,
+                        DiagKind::TooDeep,
                         base + i,
-                        "flow collection closes more than it opens",
+                        "YAML flow collection nesting too deep",
                     );
-                    *depth = 0;
-                    return;
+                }
+            }
+            ']' | '}' if !in_single && !in_double => {
+                let want = if c == ']' { b'[' } else { b'{' };
+                match stack.pop() {
+                    Some(open) if open == want => {}
+                    _ => {
+                        sink.error(
+                            DiagKind::FlowImbalance,
+                            base + i,
+                            "flow collection closes with a mismatched bracket",
+                        );
+                    }
                 }
             }
             _ => {}

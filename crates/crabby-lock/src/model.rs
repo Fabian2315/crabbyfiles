@@ -542,6 +542,8 @@ fn fold_for_sensitivity(text: &str) -> String {
                 '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
                     | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
                     | '\u{fe20}'..='\u{fe2f}'
+                    | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e00ff}'
             )
         {
             continue;
@@ -641,6 +643,13 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "passkeys",
         "otps",
         "logins",
+        // Same-claim forms (proof24): hyphenated/spaced
+        // "log-in" splits to log+in, and plural/derived
+        // payment/banking/approval/reset leaked.
+        "payments",
+        "banking",
+        "approvals",
+        "resets",
     ];
     if words.iter().any(|w| WORD_TERMS.contains(&w.as_str())) {
         return true;
@@ -660,6 +669,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "onetime",
         "twofactor",
         "signin",
+        "login",
         "credential",
         "passkey",
         "securitycode",
@@ -1159,7 +1169,9 @@ impl SecureEntry {
             CredentialKind::Password => {
                 !c.is_control()
                     && !crabby_auth::is_format_spoof(c)
-                    && !matches!(c, '\u{1d17b}'..='\u{1d182}')
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -1384,6 +1396,12 @@ impl LockController {
     /// counted and discarded; with it, it enters the secure
     /// buffer and only its length reaches the UI mirror.
     pub fn entry_push(&mut self, c: char) -> bool {
+        // Entry only while locked with a user to authenticate
+        // (proof24): after unlock, or with nobody selected,
+        // a typed secret must not park in the buffer.
+        if self.phase != LockPhase::Locked || self.users.is_empty() {
+            return false;
+        }
         match &mut self.secure_entry {
             Some(secure) => {
                 if !secure.push(self.entry.kind, c) {
@@ -1856,19 +1874,23 @@ impl AutoLockPolicy {
         // to the 5-minute default.
         let rank = |p: Option<u32>| p.map(i64::from).unwrap_or(i64::MAX);
         let current = rank(self.idle_minutes);
+        // No wrap at either end (proof24): stepping down from
+        // the 1-minute minimum must not land on Never (that
+        // disables auto-lock), and stepping up from Never
+        // stays Never.
         self.idle_minutes = if forward {
             PRESETS
                 .iter()
                 .copied()
                 .find(|p| rank(*p) > current)
-                .unwrap_or(PRESETS[0])
+                .unwrap_or(self.idle_minutes)
         } else {
             PRESETS
                 .iter()
                 .copied()
                 .rev()
                 .find(|p| rank(*p) < current)
-                .unwrap_or(PRESETS[PRESETS.len() - 1])
+                .unwrap_or(PRESETS[0])
         };
     }
     pub fn cycle_grace(&mut self) {
@@ -3547,5 +3569,78 @@ mod proof22_tests {
             ""
         ));
         assert!(notification_is_sensitive("", "\u{1e61}ecret", "", ""));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_ranges_refused_in_entry_and_folded_in_sensitivity() {
+        for c in ['\u{fff0}', '\u{e0000}', '\u{e0080}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "invisible {c:?} accepted into masked entry"
+            );
+        }
+        assert!(
+            notification_is_sensitive("", "p\u{fff0}in", "", ""),
+            "spoof-split keyword not sensitive"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_sensitivity_login_and_payment_forms() {
+        for (app, title, body) in [
+            ("Mail", "Log-in link", "Tap to continue"),
+            ("Mail", "Log in", "Tap to continue"),
+            ("Banking", "Payments due", "Open the app"),
+            ("Mail", "Approvals waiting", "Open the app"),
+            ("Mail", "Password resets", "Open the app"),
+        ] {
+            assert!(
+                notification_is_sensitive(app, title, body, ""),
+                "{app}/{title} not sensitive"
+            );
+        }
+    }
+    #[test]
+    fn proof24_entry_push_refused_when_unlocked_or_no_user() {
+        let mut c = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "Signed in", true)],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        c.phase = LockPhase::UnlockedVerified;
+        assert!(!c.entry_push('x'), "secret accepted after unlock");
+        assert_eq!(c.entry.len(), 0);
+        let mut empty = LockController::new(Vec::new(), CredentialKind::Password);
+        empty.enable_secure_entry();
+        assert!(!empty.entry_push('x'), "secret accepted with no user");
+        assert_eq!(empty.entry.len(), 0);
+    }
+    #[test]
+    fn proof24_cycle_idle_backward_never_wraps_to_never() {
+        let mut p = AutoLockPolicy {
+            idle_minutes: Some(1),
+            ..AutoLockPolicy::default()
+        };
+        p.cycle_idle(false);
+        assert_eq!(
+            p.idle_minutes,
+            Some(1),
+            "minus-step at minimum disabled auto-lock"
+        );
+        let mut p = AutoLockPolicy {
+            idle_minutes: None,
+            ..AutoLockPolicy::default()
+        };
+        p.cycle_idle(true);
+        assert_eq!(p.idle_minutes, None, "plus-step wrapped Never to a timeout");
     }
 }

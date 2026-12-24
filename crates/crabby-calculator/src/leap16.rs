@@ -2436,7 +2436,8 @@ fn validate_hyper(hyper: &GpHyper, dim: usize) -> Option<Vec<f64>> {
 
 /// Kernel value `k(x, y)` (without observation noise).
 /// `length_scales` must match the input dimension (or be a
-/// single broadcast value).
+/// single broadcast value). Refuses only when the true
+/// value overflows f64; underflow returns signed zero.
 pub fn gp_kernel_value(
     kernel: GpKernel,
     length_scales: &[f64],
@@ -2444,6 +2445,22 @@ pub fn gp_kernel_value(
     x: &[f64],
     y: &[f64],
 ) -> Option<f64> {
+    gp_kernel_scaled(kernel, length_scales, signal_sd, x, y)?.to_f64()
+}
+
+/// Scaled kernel value: the value itself may lie far
+/// outside f64 range (`signal_sd = 1e200` diagonal is
+/// 1e400) while products against a tiny `alpha` are
+/// ordinary, so GP fitting/prediction work with this form
+/// and only round at the boundary (proof23).
+fn gp_kernel_scaled(
+    kernel: GpKernel,
+    length_scales: &[f64],
+    signal_sd: f64,
+    x: &[f64],
+    y: &[f64],
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
     if x.is_empty() || x.len() != y.len() || x.len() > MAX_GP_DIM {
         return None;
     }
@@ -2458,76 +2475,240 @@ pub fn gp_kernel_value(
         mean: 0.0,
     };
     let scales = validate_hyper(&hyper, x.len())?;
-    // Scaled squared distance and (for the linear kernel) the
-    // scaled inner product.
-    let mut r2 = 0.0;
-    let mut dot = 0.0;
-    for k in 0..x.len() {
-        let d = (x[k] - y[k]) / scales[k];
-        r2 += d * d;
-        dot += (x[k] / scales[k]) * (y[k] / scales[k]);
+    // Per-dimension scaled differences in scaled arithmetic:
+    // (x - y) itself overflows at x = -y = 1e308, and the
+    // old f64 r2/dot finiteness gate refused every kernel
+    // when either overflowed, although most kernels need
+    // only one of them (proof23).
+    let diffs: Vec<ScaledFloat> = (0..x.len())
+        .map(|k| {
+            ScaledFloat::from_f64(x[k])
+                .sub(ScaledFloat::from_f64(y[k]))
+                .div(ScaledFloat::from_f64(scales[k]))
+        })
+        .collect();
+    let r2 = diffs
+        .iter()
+        .fold(ScaledFloat::zero(), |acc, d| acc.add(d.mul(*d)));
+    // (sign, log |factor|, factor when representable). A
+    // log factor below -10000 cannot be rescued by any
+    // signal_sd (2 ln sf <= 1419), so those kernels return
+    // exact zero instead of forming inf/NaN intermediates.
+    let (sign, log_factor, factor): (f64, f64, Option<f64>) = match kernel {
+        GpKernel::SquaredExponential => {
+            if r2.cmp_abs(ScaledFloat::from_f64(20_000.0)) == std::cmp::Ordering::Greater {
+                return Some(ScaledFloat::zero());
+            }
+            let r2 = r2.to_f64()?;
+            (1.0, -0.5 * r2, Some((-0.5 * r2).exp()))
+        }
+        GpKernel::Matern32 | GpKernel::Matern52 | GpKernel::Exponential => {
+            let c = match kernel {
+                GpKernel::Matern32 => 3.0f64.sqrt(),
+                GpKernel::Matern52 => 5.0f64.sqrt(),
+                _ => 1.0,
+            };
+            let t_scaled = r2.sqrt().mul_f64(c);
+            if t_scaled.cmp_abs(ScaledFloat::from_f64(10_000.0)) == std::cmp::Ordering::Greater {
+                return Some(ScaledFloat::zero());
+            }
+            let t = t_scaled.to_f64()?;
+            match kernel {
+                GpKernel::Matern32 => (1.0, (1.0 + t).ln() - t, Some((1.0 + t) * (-t).exp())),
+                GpKernel::Matern52 => {
+                    let poly = 1.0 + t + t * t / 3.0;
+                    (1.0, poly.ln() - t, Some(poly * (-t).exp()))
+                }
+                _ => (1.0, -t, Some((-t).exp())),
+            }
+        }
+        GpKernel::Periodic { period } => {
+            // sin^2(pi (x-y)/period) per dimension, with the
+            // phase reduced modulo the period in BigFloat:
+            // the f64 phase pi*1e16 read 0.7546 for an exact
+            // multiple of the period (factor exactly 1), and
+            // x - y overflowed outright at +-1e308 (proof23).
+            let mut s = ScaledFloat::zero();
+            for k in 0..x.len() {
+                let sin_phase = gp_periodic_sin(x[k], y[k], period)?;
+                let scaled_sin =
+                    ScaledFloat::from_f64(sin_phase).div(ScaledFloat::from_f64(scales[k]));
+                s = s.add(scaled_sin.mul(scaled_sin));
+            }
+            if s.cmp_abs(ScaledFloat::from_f64(5_000.0)) == std::cmp::Ordering::Greater {
+                return Some(ScaledFloat::zero());
+            }
+            let s = s.to_f64()?;
+            (1.0, -2.0 * s, Some((-2.0 * s).exp()))
+        }
+        GpKernel::Linear => {
+            // Dot product in BigFloat at spread-derived
+            // precision: terms +-2^1200 cancelling to 3
+            // formed inf - inf in f64, and a tiny signal_sd
+            // can compensate a dot far outside f64 range.
+            use crate::leap14::BigFloat;
+            let mut exponents = Vec::with_capacity(x.len());
+            for k in 0..x.len() {
+                if x[k] != 0.0 && y[k] != 0.0 {
+                    exponents.push(
+                        ScaledFloat::from_f64(x[k]).exponent()
+                            + ScaledFloat::from_f64(y[k]).exponent()
+                            - 2 * ScaledFloat::from_f64(scales[k]).exponent(),
+                    );
+                }
+            }
+            if exponents.is_empty() {
+                return Some(ScaledFloat::zero());
+            }
+            let spread = exponents.iter().max().unwrap() - exponents.iter().min().unwrap();
+            // Precision must also cover signal_sd^2
+            // amplification of the absolute dot error: at
+            // signal_sd = 1e29 an exactly-zero dot read
+            // kernel ~6.37 from 193-bit rounding (proof24).
+            let signal_bits = 2 * ScaledFloat::from_f64(signal_sd).exponent().abs();
+            let prec = (spread + signal_bits + 192).clamp(192, 2048) as usize;
+            let mut dot = BigFloat::zero(prec)?;
+            for k in 0..x.len() {
+                if x[k] == 0.0 || y[k] == 0.0 {
+                    continue;
+                }
+                let term = BigFloat::from_f64(x[k], prec)?
+                    .div(&BigFloat::from_f64(scales[k], prec)?)?
+                    .mul(
+                        &BigFloat::from_f64(y[k], prec)?
+                            .div(&BigFloat::from_f64(scales[k], prec)?)?,
+                    )?;
+                dot = dot.add(&term)?;
+            }
+            if dot.is_zero() {
+                return Some(ScaledFloat::zero());
+            }
+            // Exact scaled value signal_sd^2 * dot, bypassing
+            // the log-form assembly below: its exp/ln
+            // rounding (~1e-16 relative) left predict's
+            // variance k_self - quad as 1e384 of dust at
+            // k_self = 1e400 instead of cancelling (proof24).
+            let (mantissa, exponent) = dot.frexp_pair();
+            let sd = ScaledFloat::from_f64(signal_sd);
+            return Some(
+                ScaledFloat::from_f64(mantissa)
+                    .shifted(exponent as i64)
+                    .mul(sd)
+                    .mul(sd),
+            );
+        }
+        GpKernel::RationalQuadratic { alpha } => {
+            // log factor = -alpha ln1p(r2/(2 alpha)), formed
+            // stably at both alpha extremes: alpha = 1e308
+            // is the SE limit exp(-r2/2) (the ratio
+            // underflowed subnormal and the value read 1),
+            // and the polynomial tail compensates a huge
+            // signal_sd at huge r (proof23).
+            let q = r2.div(ScaledFloat::from_f64(alpha).mul_f64(2.0));
+            let log_factor =
+                if q.cmp_abs(ScaledFloat::from_f64(1e-4)) != std::cmp::Ordering::Greater {
+                    if r2.cmp_abs(ScaledFloat::from_f64(20_000.0)) == std::cmp::Ordering::Greater {
+                        return Some(ScaledFloat::zero());
+                    }
+                    let r2 = r2.to_f64()?;
+                    let q = q.to_f64().unwrap_or(0.0);
+                    -0.5 * r2 * (1.0 - q / 2.0 + q * q / 3.0)
+                } else if let Some(q) = q.to_f64() {
+                    let v = -alpha * q.ln_1p();
+                    if !v.is_finite() {
+                        return Some(ScaledFloat::zero());
+                    }
+                    v
+                } else {
+                    let v = -alpha * q.ln_abs();
+                    if !v.is_finite() {
+                        return Some(ScaledFloat::zero());
+                    }
+                    v
+                };
+            (
+                1.0,
+                log_factor,
+                (log_factor > -745.0).then(|| log_factor.exp()),
+            )
+        }
+    };
+    let sf2 = signal_sd * signal_sd;
+    if sf2.is_finite() && sf2 > 0.0 {
+        if let Some(factor) = factor {
+            if factor != 0.0 && factor.is_finite() {
+                let value = sf2 * factor;
+                if value.is_finite() && value != 0.0 {
+                    return Some(ScaledFloat::from_f64(value));
+                }
+            }
+        }
     }
-    if !finite(r2) || !finite(dot) {
+    // Log form: total log magnitude, split into a scaled
+    // mantissa/exponent so representable products against
+    // this value survive even when it does not.
+    let total = 2.0 * signal_sd.ln() + log_factor;
+    if !total.is_finite() || total < -12_000.0 {
+        return Some(ScaledFloat::zero());
+    }
+    let exponent = (total / std::f64::consts::LN_2).floor();
+    let mantissa = sign * (total - exponent * std::f64::consts::LN_2).exp() / 2.0;
+    Some(ScaledFloat::from_f64(mantissa).shifted(exponent as i64 + 1))
+}
+
+/// `sin(pi (x - y) / period)` with the quotient reduced
+/// modulo 1 in BigFloat (sin^2 has period 1 in the
+/// quotient), exact at represented inputs however large
+/// `x - y` or small `period` (proof23).
+fn gp_periodic_sin(x: f64, y: f64, period: f64) -> Option<f64> {
+    // Exact rational phase reduction: x, y, period are
+    // dyadic rationals, so frac((x-y)/period) is a ratio of
+    // integers computed exactly with BigInt. The BigFloat
+    // reduction needed int_bits + 240 precision, past the
+    // 2048-bit cap for subnormal periods: frac resolved to
+    // 2^-2 (kernel exp(-1) for exp(-1.5)) or refused
+    // outright (proof24).
+    use crate::leap12::BigInt;
+    if x == y {
+        return Some(0.0);
+    }
+    // Decompose v = m * 2^e exactly, m a signed 53-bit int.
+    fn decompose(v: f64) -> (i64, i64) {
+        let bits = v.to_bits();
+        let sign = if bits >> 63 == 1 { -1i64 } else { 1 };
+        let exp = ((bits >> 52) & 0x7ff) as i64;
+        let frac = (bits & ((1u64 << 52) - 1)) as i64;
+        if exp == 0 {
+            (sign * frac, -1074)
+        } else {
+            (sign * (frac + (1i64 << 52)), exp - 1075)
+        }
+    }
+    let (mx, ex) = decompose(x);
+    let (my, ey) = decompose(y);
+    let (mp, ep) = decompose(period);
+    if mp == 0 {
         return None;
     }
-    let r = r2.sqrt();
-    let sf2 = signal_sd * signal_sd;
-    // (factor, log factor): the log form rescues cases
-    // where sf2 overflows or the factor underflows but
-    // the product is representable.
-    let (factor, log_factor) = match kernel {
-        GpKernel::SquaredExponential => ((-0.5 * r2).exp(), -0.5 * r2),
-        GpKernel::Matern32 => {
-            let t = 3.0f64.sqrt() * r;
-            ((1.0 + t) * (-t).exp(), (1.0 + t).ln() - t)
-        }
-        GpKernel::Matern52 => {
-            let t = 5.0f64.sqrt() * r;
-            let poly = 1.0 + t + t * t / 3.0;
-            let log_poly = if poly.is_finite() {
-                poly.ln()
-            } else {
-                2.0 * t.ln() + (1.0 / 3.0 + 1.0 / t + 1.0 / (t * t)).ln()
-            };
-            (poly * (-t).exp(), log_poly - t)
-        }
-        GpKernel::Exponential => ((-r).exp(), -r),
-        GpKernel::Periodic { period } => {
-            // Sum of per-dimension sin^2 terms (product
-            // form). Divide before squaring: sin^2(0) /
-            // (1e-200)^2 was 0/0 = NaN at identical points.
-            let mut s = 0.0;
-            for k in 0..x.len() {
-                let phase = std::f64::consts::PI * (x[k] - y[k]).abs() / period;
-                let scaled_sin = phase.sin() / scales[k];
-                s += scaled_sin * scaled_sin;
-            }
-            ((-2.0 * s).exp(), -2.0 * s)
-        }
-        GpKernel::Linear => (dot, dot.abs().ln()),
-        GpKernel::RationalQuadratic { alpha } => {
-            let ratio = r2 / (2.0 * alpha);
-            let log_factor = if ratio.is_finite() {
-                -alpha * ratio.ln_1p()
-            } else {
-                -alpha * (r2.ln() - (2.0 * alpha).ln())
-            };
-            ((1.0 + ratio).powf(-alpha), log_factor)
-        }
-    };
-    // factor can be NaN (Matern-5/2 poly overflowed to inf
-    // times exp(-t) = 0); the log form still knows the
-    // answer is 0.
-    let value = if sf2.is_finite() && factor != 0.0 && factor.is_finite() {
-        sf2 * factor
-    } else if factor == 0.0 && log_factor == f64::NEG_INFINITY {
-        0.0
+    // Zero mantissas carry a dummy exponent; ignore them
+    // so shifts stay bounded by the actual operands.
+    let ex = if mx == 0 { ey } else { ex };
+    let ey = if my == 0 { ex } else { ey };
+    let emin = ex.min(ey);
+    let dx_num = BigInt::from_i64(mx)
+        .shl((ex - emin) as usize)?
+        .sub(&BigInt::from_i64(my).shl((ey - emin) as usize)?)?;
+    // t = dx_num * 2^emin / (mp * 2^ep)
+    let (num, den) = if emin >= ep {
+        (dx_num.shl((emin - ep) as usize)?, BigInt::from_i64(mp))
     } else {
-        // Sign only matters for the linear kernel.
-        let sign = if factor < 0.0 { -1.0 } else { 1.0 };
-        sign * (2.0 * signal_sd.ln() + log_factor).exp()
+        (dx_num, BigInt::from_i64(mp).shl((ep - emin) as usize)?)
     };
-    finite(value).then_some(value)
+    let (_, rem) = num.divmod(&den)?;
+    // frac = rem/den in (-1, 1), to ~64 bits.
+    let scaled = rem.shl(64)?.divmod(&den)?.0;
+    let frac = scaled.to_f64_approx()? / 18446744073709551616.0; // 2^64
+    Some((std::f64::consts::PI * frac).sin())
 }
 
 /// Cholesky factorisation `A = L L^T` (lower `L`), `None` if
@@ -2596,6 +2777,15 @@ pub struct GaussianProcess {
     chol: Vec<Vec<f64>>,
     alpha: Vec<f64>,
     scales: Vec<f64>,
+    // Normalisation (proof23): the factorisation is of
+    // A' = (K + noise^2 I + jitter) / s^2 and alpha' =
+    // A'^-1 ((y - mean) / s), with s = 2^norm_exp chosen
+    // near max(signal_sd, noise_sd) so neither variance
+    // over/underflows. jitter_norm is the jitter in A'
+    // units; the public `jitter` is jitter_norm * s^2
+    // rounded to f64 (0 when that underflows).
+    norm_exp: i64,
+    jitter_norm: f64,
     // Snapshot of the public fields at fit time: xs/ys/hyper/
     // jitter are pub, and value mutation (not just shape
     // mutation) silently combined new data with the private
@@ -2625,24 +2815,58 @@ impl GaussianProcess {
             return None;
         }
         let n = xs.len();
+        // Normalise by s = 2^norm_exp near
+        // max(signal_sd, noise_sd) (proof23): at
+        // signal_sd = 1e200 the kernel diagonal 1e400 and
+        // at 1e-200 both variances underflowed, refusing
+        // fits whose normalised problem is ordinary. The
+        // factorisation is of A' = A / s^2, alpha' solves
+        // against (y - mean) / s; outputs rescale in
+        // scaled arithmetic at the boundary.
+        use crate::numeric::ScaledFloat;
+        let mut norm_exp = ScaledFloat::from_f64(hyper.signal_sd.max(hyper.noise_sd)).exponent();
+        // The kernel diagonal can dwarf signal_sd^2 (Linear
+        // kernel at x = 1e200: diagonal 1e400 with
+        // signal_sd = 1), refusing ordinary fits whose
+        // normalised problem is trivial (proof24). Every
+        // kernel here satisfies |k_ij| <= sqrt(k_ii k_jj),
+        // so normalising by the largest diagonal covers
+        // the whole matrix.
+        for xi in xs {
+            let diag = gp_kernel_scaled(hyper.kernel, &scales, hyper.signal_sd, xi, xi)?;
+            if !diag.is_zero() {
+                norm_exp = norm_exp.max((diag.exponent() + 1).div_euclid(2));
+            }
+        }
+        let signal_norm = ScaledFloat::from_f64(hyper.signal_sd)
+            .shifted(-norm_exp)
+            .to_f64()
+            .unwrap_or(0.0);
+        let noise_norm = ScaledFloat::from_f64(hyper.noise_sd)
+            .shifted(-norm_exp)
+            .to_f64()
+            .unwrap_or(0.0);
         let mut k = vec![vec![0.0; n]; n];
         for i in 0..n {
             for j in 0..=i {
-                let v = gp_kernel_value(hyper.kernel, &scales, hyper.signal_sd, &xs[i], &xs[j])?;
+                let v = gp_kernel_scaled(hyper.kernel, &scales, hyper.signal_sd, &xs[i], &xs[j])?
+                    .shifted(-2 * norm_exp)
+                    .to_f64()?;
                 k[i][j] = v;
                 k[j][i] = v;
             }
         }
-        let noise_var = hyper.noise_sd * hyper.noise_sd;
-        let signal_var = hyper.signal_sd * hyper.signal_sd;
-        // Both variances underflowed to zero (signal_sd ~
-        // 1e-200): the kernel diagonal is 0 and the jitter
-        // escalation below could never progress — it looped
-        // forever. Refuse instead.
-        if signal_var == 0.0 && noise_var == 0.0 {
+        let noise_var = noise_norm * noise_norm;
+        let signal_var = signal_norm * signal_norm;
+        // Jitter base: the signal variance in normalised
+        // units, or the noise variance when the signal is
+        // negligible beside it (signal_var underflowed).
+        let diag_max = (0..n).fold(0.0f64, |acc, i| acc.max(k[i][i].abs()));
+        let jitter_base = signal_var.max(noise_var).max(diag_max);
+        if jitter_base == 0.0 {
             return None;
         }
-        let mut jitter = 0.0;
+        let mut jitter_norm = 0.0;
         let mut attempts = 0usize;
         let chol = loop {
             attempts += 1;
@@ -2651,27 +2875,42 @@ impl GaussianProcess {
             }
             let mut a = k.clone();
             for i in 0..n {
-                a[i][i] += noise_var + jitter;
+                a[i][i] += noise_var + jitter_norm;
             }
             match cholesky(&a) {
                 Some(l) => break l,
                 None => {
-                    jitter = if jitter == 0.0 {
-                        signal_var * 1e-10
+                    jitter_norm = if jitter_norm == 0.0 {
+                        jitter_base * 1e-10
                     } else {
-                        jitter * 10.0
+                        jitter_norm * 10.0
                     };
-                    // signal_var can be a nonzero subnormal
-                    // whose 1e-10 multiple underflows to 0:
-                    // jitter then never progressed and this
-                    // loop never terminated.
-                    if jitter == 0.0 || jitter > signal_var * 1e-4 {
+                    if jitter_norm == 0.0 || jitter_norm > jitter_base * 1e-4 {
                         return None;
                     }
                 }
             }
         };
-        let centered: Vec<f64> = ys.iter().map(|y| y - hyper.mean).collect();
+        // Public jitter in original units; refuse rather
+        // than report a capped/infinite amount when the
+        // jitter that was needed overflows f64 (underflow
+        // to 0 is honest rounding, jitter_norm is kept).
+        let jitter = if jitter_norm == 0.0 {
+            0.0
+        } else {
+            ScaledFloat::from_f64(jitter_norm)
+                .shifted(2 * norm_exp)
+                .to_f64()?
+        };
+        let centered: Vec<f64> = ys
+            .iter()
+            .map(|y| {
+                ScaledFloat::from_f64(*y)
+                    .sub(ScaledFloat::from_f64(hyper.mean))
+                    .shifted(-norm_exp)
+                    .to_f64()
+            })
+            .collect::<Option<Vec<f64>>>()?;
         let alpha = back_solve(&chol, &forward_solve(&chol, &centered));
         if !all_finite(&alpha) {
             return None;
@@ -2684,6 +2923,8 @@ impl GaussianProcess {
             chol,
             alpha,
             scales,
+            norm_exp,
+            jitter_norm,
             fitted_xs: xs.to_vec(),
             fitted_ys: ys.to_vec(),
             fitted_hyper: hyper.clone(),
@@ -2746,72 +2987,103 @@ impl GaussianProcess {
         if x.len() != self.dim() || !all_finite(x) {
             return None;
         }
-        let k_star: Vec<f64> = self
+        use crate::numeric::ScaledFloat;
+        // k* in scaled arithmetic (its entries may overflow
+        // f64 at huge signal_sd while k* . alpha is
+        // ordinary); the normalised copy feeds the solve.
+        let k_star: Vec<ScaledFloat> = self
             .xs
             .iter()
-            .map(|xi| gp_kernel_value(self.hyper.kernel, &self.scales, self.hyper.signal_sd, xi, x))
+            .map(|xi| {
+                gp_kernel_scaled(self.hyper.kernel, &self.scales, self.hyper.signal_sd, xi, x)
+            })
             .collect::<Option<Vec<_>>>()?;
-        use crate::numeric::ScaledFloat;
+        let k_star_norm: Vec<f64> = k_star
+            .iter()
+            .map(|v| v.shifted(-2 * self.norm_exp).to_f64())
+            .collect::<Option<Vec<f64>>>()?;
+        // sigma_eff^2 = noise^2 + jitter, scaled.
         let sigma2 = ScaledFloat::from_f64(self.hyper.noise_sd)
             .mul(ScaledFloat::from_f64(self.hyper.noise_sd))
-            .add(ScaledFloat::from_f64(self.jitter));
+            .add(ScaledFloat::from_f64(self.jitter_norm).shifted(2 * self.norm_exp));
         let training = self.xs.iter().position(|xi| xi.as_slice() == x);
+        let k_self = gp_kernel_scaled(self.hyper.kernel, &self.scales, self.hyper.signal_sd, x, x)?;
         // At an exact training point the posterior mean is
         // y_i - sigma_eff^2 alpha_i exactly (K alpha =
-        // centred y - sigma_eff^2 alpha). The direct
-        // mean + k* . alpha cancels catastrophically for
-        // near-duplicate inputs with opposite outputs and
-        // tiny noise: alpha ~ +/-2e12, the sum read exactly
-        // y_i instead of y_i - 2e-4.
+        // centred y - sigma_eff^2 alpha), alpha_i =
+        // alpha'_i / s. The direct mean + k* . alpha
+        // cancels catastrophically for near-duplicate
+        // inputs with opposite outputs and tiny noise, so
+        // the identity is used when sigma_eff^2 < k_self;
+        // when noise dominates it is the identity that
+        // cancels (y_i against sigma_eff^2 alpha_i ~ y_i,
+        // leaving a 1e-400 mean read as eps, proof23) and
+        // the direct scaled sum is the accurate one.
         let mean = match training {
-            Some(i) => ScaledFloat::from_f64(self.ys[i])
-                .sub(sigma2.mul(ScaledFloat::from_f64(self.alpha[i])))
-                .to_f64()?,
-            None => {
-                self.hyper.mean
-                    + k_star
-                        .iter()
-                        .zip(&self.alpha)
-                        .map(|(k, a)| k * a)
-                        .sum::<f64>()
+            Some(i) if sigma2.cmp_abs(k_self) == std::cmp::Ordering::Less => {
+                ScaledFloat::from_f64(self.ys[i])
+                    .sub(sigma2.mul(ScaledFloat::from_f64(self.alpha[i]).shifted(-self.norm_exp)))
+                    .to_f64()?
+            }
+            _ => {
+                let mut total = ScaledFloat::from_f64(self.hyper.mean);
+                for (k, a) in k_star.iter().zip(&self.alpha) {
+                    total = total.add(k.mul(ScaledFloat::from_f64(*a).shifted(-self.norm_exp)));
+                }
+                total.to_f64()?
             }
         };
-        let v = forward_solve(&self.chol, &k_star);
-        let k_self = gp_kernel_value(self.hyper.kernel, &self.scales, self.hyper.signal_sd, x, x)?;
-        // At an exact training point the latent variance is
-        // sigma_eff^2 (1 - sigma_eff^2 (A^-1)_ii) with
-        // A = K + sigma_eff^2 I, sigma_eff^2 = noise^2 +
-        // jitter (from K - K A^-1 K = sigma_eff^2 K A^-1).
-        // The direct k_self - ||L^-1 k*||^2 cancelled to 0
-        // or dust when noise << signal (variance ~1e-16
-        // against k_self ~1). The identity is used only
-        // when sigma_eff^2 < k_self, the regime where the
-        // direct form cancels; otherwise the direct form
-        // is the accurate one.
-        let variance = match training {
-            Some(i)
-                if sigma2.cmp_abs(ScaledFloat::from_f64(k_self)) == std::cmp::Ordering::Less =>
+        let v = forward_solve(&self.chol, &k_star_norm);
+        let direct_var = || {
+            // Quad in scaled arithmetic: v = 1e200 squared
+            // overflowed f64 to inf, which ScaledFloat then
+            // dropped, refusing a representable (mean, 0)
+            // tuple (proof24). A direct variance below
+            // 2^-44 of k_self is cancellation dust the
+            // direct form cannot resolve (exact training
+            // points use the identity below); clamp it to
+            // zero rather than reporting dust that may
+            // overflow f64 at huge k_self.
+            let quad = v.iter().fold(ScaledFloat::zero(), |acc, t| {
+                acc.add(ScaledFloat::from_f64(*t).mul(ScaledFloat::from_f64(*t)))
+            });
+            let var = k_self.sub(quad.shifted(2 * self.norm_exp));
+            if var.is_negative() || var.cmp_abs(k_self.shifted(-44)) != std::cmp::Ordering::Greater
             {
+                ScaledFloat::zero()
+            } else {
+                var
+            }
+        };
+        // At an exact training point the latent variance is
+        // sigma_eff^2 (1 - sigma_eff^2 (A^-1)_ii), with
+        // (A^-1)_ii = (A'^-1)_ii / s^2. The direct form
+        // cancels to dust when noise << signal; the
+        // identity is used only in that regime.
+        let variance = match training {
+            Some(i) if sigma2.cmp_abs(k_self) == std::cmp::Ordering::Less => {
                 let mut e = vec![0.0; self.xs.len()];
                 e[i] = 1.0;
-                let inv_diag = back_solve(&self.chol, &forward_solve(&self.chol, &e))[i];
-                if inv_diag > 0.0 && finite(inv_diag) {
-                    let bracket =
-                        ScaledFloat::from_f64(1.0).sub(sigma2.mul(ScaledFloat::from_f64(inv_diag)));
+                let inv_diag_norm = back_solve(&self.chol, &forward_solve(&self.chol, &e))[i];
+                if inv_diag_norm > 0.0 && finite(inv_diag_norm) {
+                    let bracket = ScaledFloat::from_f64(1.0).sub(
+                        sigma2
+                            .mul(ScaledFloat::from_f64(inv_diag_norm).shifted(-2 * self.norm_exp)),
+                    );
                     if bracket.is_negative() {
-                        // Rounding dust past the identity's
-                        // range; the direct form is no worse.
-                        (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0)
+                        direct_var()
                     } else {
-                        sigma2.mul(bracket).to_f64()?
+                        sigma2.mul(bracket)
                     }
                 } else {
-                    (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0)
+                    direct_var()
                 }
             }
-            _ => (k_self - v.iter().map(|t| t * t).sum::<f64>()).max(0.0),
+            _ => direct_var(),
         };
-        (finite(mean) && finite(variance)).then_some((mean, variance))
+        // Variance overflow refuses the tuple; underflow
+        // to 0 is the represented value.
+        Some((mean, variance.to_f64()?))
     }
 
     /// Posterior mean/variance at many points.
@@ -2832,15 +3104,23 @@ impl GaussianProcess {
     /// hyperparameters (the model-selection objective).
     pub fn log_marginal_likelihood(&self) -> Option<f64> {
         self.consistent()?;
+        use crate::numeric::ScaledFloat;
         let n = self.ys.len() as f64;
-        let data_fit: f64 = self
-            .ys
-            .iter()
-            .zip(&self.alpha)
-            .map(|(y, a)| (y - self.hyper.mean) * a)
-            .sum();
-        let log_det: f64 = (0..self.chol.len()).map(|i| self.chol[i][i].ln()).sum();
-        let lml = -0.5 * data_fit - log_det - 0.5 * n * (2.0 * std::f64::consts::PI).ln();
+        // data_fit = z . alpha' with z = (y - mean) / s,
+        // summed in scaled arithmetic; log det A =
+        // 2 n ln s + 2 sum ln L'_ii (proof23).
+        let mut data_fit = ScaledFloat::zero();
+        for (y, a) in self.ys.iter().zip(&self.alpha) {
+            let z = ScaledFloat::from_f64(*y)
+                .sub(ScaledFloat::from_f64(self.hyper.mean))
+                .shifted(-self.norm_exp);
+            data_fit = data_fit.add(z.mul_f64(*a));
+        }
+        let log_det_norm: f64 = (0..self.chol.len()).map(|i| self.chol[i][i].ln()).sum();
+        let lml = -0.5 * data_fit.to_f64()?
+            - n * self.norm_exp as f64 * std::f64::consts::LN_2
+            - log_det_norm
+            - 0.5 * n * (2.0 * std::f64::consts::PI).ln();
         finite(lml).then_some(lml)
     }
 
@@ -2849,8 +3129,12 @@ impl GaussianProcess {
     /// diagonal of `K^-1`, no refitting.
     pub fn leave_one_out(&self) -> Option<Vec<(f64, f64)>> {
         self.consistent()?;
+        use crate::numeric::ScaledFloat;
         let n = self.ys.len();
-        // K^-1 columns via the Cholesky factor.
+        // (A'^-1) diagonal via the Cholesky factor;
+        // loo_mean = y_i - s alpha'_i / (A'^-1)_ii and
+        // loo_variance = s^2 / (A'^-1)_ii, rescaled in
+        // scaled arithmetic (proof23).
         let mut inv_diag = vec![0.0; n];
         for j in 0..n {
             let mut e = vec![0.0; n];
@@ -2863,11 +3147,12 @@ impl GaussianProcess {
             if !(inv_diag[i] > 0.0) || !finite(inv_diag[i]) {
                 return None;
             }
-            let loo_mean = self.ys[i] - self.alpha[i] / inv_diag[i];
-            let loo_variance = 1.0 / inv_diag[i];
-            if !finite(loo_mean) || !finite(loo_variance) {
-                return None;
-            }
+            let loo_mean = ScaledFloat::from_f64(self.ys[i])
+                .sub(ScaledFloat::from_f64(self.alpha[i] / inv_diag[i]).shifted(self.norm_exp))
+                .to_f64()?;
+            let loo_variance = ScaledFloat::from_f64(1.0 / inv_diag[i])
+                .shifted(2 * self.norm_exp)
+                .to_f64()?;
             out.push((loo_mean, loo_variance));
         }
         Some(out)

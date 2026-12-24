@@ -238,9 +238,14 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // the first-row claim; the row itself is never listed.
         let overlong = line.chars().count() > MAX_LINE_CHARS;
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 {
+        if f.len() < 3 {
             continue;
         }
+        // A three-field row (missing gid) still claims its
+        // name/uid (proof23, mirroring lock parse_passwd_users):
+        // NSS resolves this row, so a later twin must not
+        // become the listed identity. It is filtered below by
+        // the seven-field check.
         // Canonical fields only: trimming/sign/leading-zero
         // forms would let a second spelling of an identity
         // (or a duplicate uid) into the greeter list.
@@ -279,7 +284,7 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // the row out below but must not let a later twin
         // steal the uid.
         let canonical = canonical_id(f[2]);
-        let gid_canonical = canonical_id(f[3]).is_some();
+        let gid_canonical = f.get(3).is_some_and(|g| canonical_id(g).is_some());
         let name_shadowed = seen_names.contains(username) && !sig_by_name.contains_key(username);
         seen_names.insert(username.to_string());
         let uid_shadowed = match canonical {
@@ -449,7 +454,8 @@ fn tryexec_present(value: &str) -> bool {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode();
-            mode & 0o111 != 0 && mode & 0o002 == 0
+            // Setuid/setgid never proves startable (proof24).
+            mode & 0o111 != 0 && mode & 0o002 == 0 && mode & 0o6000 == 0
         }
         #[cfg(not(unix))]
         {
@@ -1733,6 +1739,48 @@ mod proof22_tests {
         assert!(
             users.iter().all(|u| u.username != "bob"),
             "later twin stole uid: {users:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_three_field_passwd_row_claims_uid() {
+        let text = "alice:x:1000\nbob:x:1000:1000:Bob:/home/bob:/bin/bash\n";
+        assert!(
+            parse_passwd(text).iter().all(|u| u.username != "bob"),
+            "missing-gid first row surrendered the uid to a twin"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_setuid_tryexec_does_not_prove_session_startable() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof24-tryexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("session-prog");
+        std::fs::write(&prog, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        }
+        let content = format!(
+            "[Desktop Entry]\nName=Crabby\nType=Application\nExec=/bin/true\nTryExec={}\n",
+            prog.display()
+        );
+        let parsed = parse_desktop_session("crabby", &content, SessionKind::Wayland, "test");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            parsed.is_none(),
+            "setuid TryExec/Exec proved a session startable"
         );
     }
 }

@@ -95,10 +95,13 @@ impl AtlasPlan {
                 return false;
             }
             for q in &self.placements[i + 1..] {
-                let overlap = p.x < q.x.saturating_add(q.width)
-                    && q.x < p.x.saturating_add(p.width)
-                    && p.y < q.y.saturating_add(q.height)
-                    && q.y < p.y.saturating_add(p.height);
+                // Padding is a gap claim between sprites
+                // too, not only at the sheet edges: expanded
+                // placements must not overlap (proof25).
+                let overlap = p.x < q.x.saturating_add(q.width).saturating_add(self.padding)
+                    && q.x < p.x.saturating_add(p.width).saturating_add(self.padding)
+                    && p.y < q.y.saturating_add(q.height).saturating_add(self.padding)
+                    && q.y < p.y.saturating_add(p.height).saturating_add(self.padding);
                 if overlap || p.name.eq_ignore_ascii_case(&q.name) {
                     return false;
                 }
@@ -327,6 +330,9 @@ pub fn render_atlas(
         // The source list is capped too (proof round 12):
         // the duplicate scan is quadratic in it.
         || sprites.len() > MAX_SPRITES
+        // The whole plan claim, padding gaps included
+        // (proof25), not only overlap/duplicate checks.
+        || !plan.honest()
     {
         return None;
     }
@@ -418,8 +424,19 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     if text.len() > MAX_MANIFEST_BYTES {
         return Err("manifest too large".into());
     }
-    let mut lines = text.lines();
-    let header = lines.next().ok_or("empty manifest")?.trim();
+    // Canonical text only (proof25): exactly what
+    // manifest_text emits — LF endings, a final newline,
+    // no blank lines, single-space fields. Trimming and
+    // whitespace-splitting repaired spellings the writer
+    // never produces.
+    if !text.ends_with('\n') || text.contains('\r') {
+        return Err("manifest is not in canonical form".into());
+    }
+    let mut lines = text[..text.len() - 1].split('\n');
+    let header = lines.next().ok_or("empty manifest")?;
+    if header.is_empty() || header != header.trim() || header.contains("  ") {
+        return Err("manifest is not in canonical form".into());
+    }
     let rest = header
         .strip_prefix("# crabby-atlas 1 ")
         .ok_or("bad manifest header")?;
@@ -444,14 +461,16 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     }
     let mut placements: Vec<PlacedSprite> = Vec::new();
     for (i, line) in lines.enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+        if line.is_empty() || line != line.trim() {
+            return Err("manifest is not in canonical form".into());
         }
         if placements.len() >= MAX_SPRITES {
             return Err(format!("more than {MAX_SPRITES} sprites"));
         }
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.iter().any(|f| f.is_empty()) {
+            return Err("manifest is not in canonical form".into());
+        }
         if fields.len() != 5 {
             return Err(format!("manifest line {}: expected 5 fields", i + 2));
         }
@@ -519,12 +538,16 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
     if placements.is_empty() {
         return Err("manifest has no sprites".into());
     }
-    Ok(AtlasPlan {
+    let plan = AtlasPlan {
         width,
         height,
         padding,
         placements,
-    })
+    };
+    if !plan.honest() {
+        return Err("manifest placements do not honour the padding".into());
+    }
+    Ok(plan)
 }
 
 /// One planned batch-export file.

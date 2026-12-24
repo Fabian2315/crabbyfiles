@@ -286,11 +286,19 @@ fn strip_checksum(text: &str) -> Result<(&str, bool), String> {
         return Ok((text, false));
     };
     let body = &text[..pos + 1];
-    let claimed = text[pos + "\nchecksum\t".len()..].trim();
-    if claimed.len() != 16 || !claimed.chars().all(|c| c.is_ascii_hexdigit()) {
+    // Canonical spelling only (proof25): lower-case hex and
+    // exactly one trailing newline, no padding.
+    let claimed = text[pos + "\nchecksum\t".len()..]
+        .strip_suffix('\n')
+        .unwrap_or("");
+    if claimed.len() != 16
+        || !claimed
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
         return Err("malformed bundle checksum".into());
     }
-    if checksum_hex(body) != claimed.to_ascii_lowercase() {
+    if checksum_hex(body) != claimed {
         return Err(
             "bundle checksum mismatch: the file is corrupt or was modified after export".into(),
         );
@@ -321,6 +329,15 @@ fn esc_value(s: &str) -> String {
 /// `f<float>`, `a[<item>,...]`. Tables are not leaf values and
 /// are never encoded.
 pub fn encode_value(value: &ConfigValue) -> Option<String> {
+    encode_value_depth(value, 0)
+}
+
+fn encode_value_depth(value: &ConfigValue, depth: usize) -> Option<String> {
+    // Bounded nesting (proof25), matching the decoder: a
+    // forged deeply-nested value must not recurse unbounded.
+    if depth > 4 {
+        return None;
+    }
     Some(match value {
         ConfigValue::String(s) => format!("s{}", esc_value(s)),
         ConfigValue::Integer(i) => format!("i{i}"),
@@ -332,9 +349,12 @@ pub fn encode_value(value: &ConfigValue) -> Option<String> {
             format!("f{f:?}")
         }
         ConfigValue::Array(items) => {
+            if items.len() > 1024 {
+                return None;
+            }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
-                parts.push(encode_value(item)?);
+                parts.push(encode_value_depth(item, depth + 1)?);
             }
             format!("a[{}]", parts.join(","))
         }
@@ -459,7 +479,13 @@ pub fn decode_value(text: &str) -> Option<ConfigValue> {
         pos: 0,
     };
     let value = parser.parse(0)?;
-    (parser.pos == parser.chars.len()).then_some(value)
+    if parser.pos != parser.chars.len() {
+        return None;
+    }
+    // Canonical spelling only (proof25): signed/leading-zero
+    // numbers, loose floats and lower-case escapes are not
+    // what the encoder writes and must not be repaired.
+    (encode_value(&value).as_deref() == Some(text)).then_some(value)
 }
 
 pub fn value_type_name(value: &ConfigValue) -> &'static str {
@@ -566,8 +592,17 @@ pub fn validate_profile_name(name: &str) -> Result<String, String> {
     if trimmed != name {
         return Err("profile name has leading or trailing whitespace".into());
     }
-    if trimmed.chars().any(|c| c.is_control())
-        || trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            || matches!(c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    }) || trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         || trimmed.contains("..")
         || trimmed.starts_with(['.', '-'])
         || trimmed.ends_with(['.', ' '])
@@ -2855,5 +2890,40 @@ mod tests {
         );
         let text = with_checksum(body);
         assert!(RollbackSnapshot::deserialize(&text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_value_codec_canonical_and_bounded() {
+        for bad in [
+            "i+7", "i007", "i-0", "f+1.5", "f.5", "f1.", "f1", "s%0a", "s\ta",
+        ] {
+            assert_eq!(decode_value(bad), None, "{bad:?}");
+        }
+        assert_eq!(decode_value("i-7"), Some(ConfigValue::Integer(-7)));
+        assert_eq!(decode_value("f1.5"), Some(ConfigValue::Float(1.5)));
+        // Deeply nested forged value: encode refuses instead of recursing.
+        let mut deep = ConfigValue::Integer(1);
+        for _ in 0..64 {
+            deep = ConfigValue::Array(vec![deep]);
+        }
+        assert_eq!(encode_value(&deep), None);
+        let shallow = ConfigValue::Array(vec![ConfigValue::Array(vec![ConfigValue::Integer(1)])]);
+        assert!(encode_value(&shallow).is_some());
+        // Checksum spelling is canonical lower-case, no trailing padding.
+        let text = with_checksum("body\n".to_string());
+        let upper = text
+            .to_uppercase()
+            .replace("BODY", "body")
+            .replace("CHECKSUM", "checksum");
+        assert!(strip_checksum(&upper).is_err(), "{upper:?}");
+        assert!(strip_checksum(&format!("{} \n", text.trim_end())).is_err());
+        // Profile names: bidi / NBSP spoofing refused.
+        assert!(validate_profile_name("a\u{202e}b").is_err());
+        assert!(validate_profile_name("a\u{a0}b").is_err());
+        assert!(validate_profile_name("Work").is_ok());
     }
 }

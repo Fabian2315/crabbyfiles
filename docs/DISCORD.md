@@ -111,12 +111,16 @@ Built from scratch in Rust: our own UI engine, renderer, and text engine. Pure R
 
 Windows x64: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip
 Linux x86_64: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip
-Checksums: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt
+macOS Apple Silicon beta: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip
+macOS Intel beta: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip
+Windows/Linux checksums: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt
+macOS Apple Silicon checksums: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt
+macOS Intel checksums: https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt
 💻 Source (MIT): https://github.com/crabbyfiles/crabbyfiles
 📣 Releases: #announcements
 🆘 Help: #support · 🐛 Bugs: #bug-reports · 💡 Ideas: #feature-requests
 
-This is the unsigned v0.2.0 pre-release. Verify the zip against SHA256SUMS.txt before running it. Windows SmartScreen may warn. macOS is not in v0.2.0, and Wayland still needs real-compositor testing.
+This is the unsigned v0.2.0 pre-release. Verify the zip against the checksum file for your platform before running it. Windows SmartScreen and macOS Gatekeeper may warn. The macOS beta is not notarized or tested on a real Mac; Wayland still needs real-compositor testing.
 
 Bug reports with your OS + version are gold. Rules are in the next pinned post — short version: be kind, no spam.
 ```

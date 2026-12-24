@@ -3055,8 +3055,12 @@ pub fn apply_game_mode_with(cfg: &GameModeSettings, runner: Runner<'_>) -> ExecO
         &["powerprofilesctl", "set", profile],
     ) {
         Ok(out) if out.success => {
-            if let Ok(rb) = run_argv(runner, &mut attempted, &["powerprofilesctl", "get"]) {
-                if rb.success && rb.stdout.trim() != profile {
+            // Read-back is required evidence (proof24): a
+            // failed/absent probe is Failed, not Applied
+            // "(read back)".
+            match run_argv(runner, &mut attempted, &["powerprofilesctl", "get"]) {
+                Ok(rb) if rb.success && rb.stdout.trim() == profile => {}
+                Ok(rb) => {
                     return ExecOutcome::new(
                         ExecStatus::Failed,
                         format!(
@@ -3066,11 +3070,23 @@ pub fn apply_game_mode_with(cfg: &GameModeSettings, runner: Runner<'_>) -> ExecO
                         attempted,
                     );
                 }
+                Err(e) => {
+                    return ExecOutcome::new(
+                        ExecStatus::Failed,
+                        format!(
+                            "game mode profile set to {profile} but read-back unavailable ({e}); not claiming success"
+                        ),
+                        attempted,
+                    );
+                }
             }
             let daemon = match run_argv(runner, &mut attempted, &["gamemoded", "-s"]) {
                 Ok(out) if out.success => {
                     let text = out.stdout.trim().to_ascii_lowercase();
-                    if text.contains("inactive") || text.contains("not active") {
+                    if text.contains("inactive")
+                        || text.contains("not active")
+                        || text.contains("not currently active")
+                    {
                         "GameMode daemon present, currently inactive (activates per game via gamemoderun)"
                     } else if text.contains("active") {
                         "GameMode daemon active"
@@ -4213,6 +4229,57 @@ mod proof13_tests {
         assert_eq!(
             cfg.agent.permission(AgentAction::LaunchGame),
             Permission::Deny
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof24_game_mode_readback_failure_not_claimed() {
+        let mut cfg = GameModeSettings::default();
+        cfg.enabled = true;
+        cfg.power_profile = PowerProfile::Performance;
+        // Read-back command fails: must not claim "(read back)".
+        let runner = MockRunner::new()
+            .on(
+                &["powerprofilesctl", "set", "performance"],
+                CommandOutput::ok(""),
+            )
+            .on(&["powerprofilesctl", "get"], CommandOutput::fail("boom"))
+            .on(
+                &["gamemoded", "-s"],
+                CommandOutput::ok("gamemode is not currently active\n"),
+            );
+        let out = apply_game_mode_with(&cfg, &runner);
+        assert_eq!(
+            out.status,
+            ExecStatus::Failed,
+            "failed read-back claimed: {}",
+            out.message
+        );
+        // Daemon wording: "not currently active" is inactive.
+        let runner = MockRunner::new()
+            .on(
+                &["powerprofilesctl", "set", "performance"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["powerprofilesctl", "get"],
+                CommandOutput::ok("performance\n"),
+            )
+            .on(
+                &["gamemoded", "-s"],
+                CommandOutput::ok("gamemode is not currently active\n"),
+            );
+        let out = apply_game_mode_with(&cfg, &runner);
+        assert!(out.applied(), "{}", out.message);
+        assert!(
+            !out.message.contains("daemon active"),
+            "inactive daemon claimed active: {}",
+            out.message
         );
     }
 }

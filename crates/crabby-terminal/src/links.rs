@@ -16,7 +16,7 @@ pub enum LinkKind {
     Email,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Link {
     /// Cell column where the link starts.
     pub col: usize,
@@ -28,6 +28,22 @@ pub struct Link {
     pub target: String,
     pub line: Option<usize>,
     pub column: Option<usize>,
+}
+
+// Debug carries lengths/kind only (proof24): the target
+// can carry a userinfo password or token-bearing query,
+// like the Osc8/ParsedUri surfaces after proof17.
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("col", &self.col)
+            .field("len", &self.len)
+            .field("kind", &self.kind)
+            .field("target_chars", &self.target.chars().count())
+            .field("line", &self.line)
+            .field("column", &self.column)
+            .finish()
+    }
 }
 
 const URL_SCHEMES: &[&str] = &[
@@ -382,15 +398,10 @@ fn classify(col: usize, token: &str) -> Option<Link> {
         });
     }
     if lower.starts_with("www.")
-        && token[4..]
+        && token
             .split(['/', '?', '#'])
             .next()
-            .is_some_and(|host| {
-                host.contains('.')
-                    && !host.starts_with('.')
-                    && !host.ends_with('.')
-                    && host.chars().any(|c| c.is_alphanumeric())
-            })
+            .is_some_and(|authority| authority.contains('.') && valid_authority(authority))
     {
         return Some(Link {
             col,
@@ -514,7 +525,15 @@ fn bare_host_port(col: usize, token: &str) -> Option<Link> {
         Some(1..) => {}
         _ => return None,
     }
-    let local = host == "localhost" || host.starts_with("127.") || host == "[::1]";
+    // 127.evil.com is a public name, not loopback: only a
+    // numeric 127.0.0.0/8 literal is local (proof23).
+    let loopback_v4 = host.strip_prefix("127.").is_some_and(|rest| {
+        rest.split('.').count() == 3
+            && rest
+                .split('.')
+                .all(|o| crate::proof2::parse_small_decimal(o, 255).is_some())
+    });
+    let local = host == "localhost" || loopback_v4 || host == "[::1]";
     Some(Link {
         col,
         len: token.chars().count(),

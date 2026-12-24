@@ -470,8 +470,117 @@ fn expected_warnings(steps: &[MacroStep], total_delay_ms: u64, submits: bool) ->
             unique.push(warning);
         }
     }
+    // Cap at 8 without discarding the safety warnings
+    // (proof24): submit/destructive/paste/control-key
+    // warnings sort ahead of informational action
+    // warnings, so truncation drops the least important.
+    let safety = |w: &String| {
+        w.contains("submits a command")
+            || w.contains("destructive")
+            || w.contains("pastes clipboard")
+            || w.contains("shell control key")
+    };
+    unique.sort_by_key(|w| !safety(w));
     unique.truncate(8);
     unique
+}
+
+/// Does the effective typed stream ever contain a secret
+/// marker? Editing keys are simulated (proof25):
+/// Backspace/Delete/Ctrl+U/W/K/H/D and cursor movement
+/// assemble a marker from fragments no single step
+/// contains, and a marker assembled then erased was still
+/// typed. Bounded: simulation stops growing past the text
+/// cap (oversized forged steps are refused elsewhere).
+fn typed_contains_secret(steps: &[MacroStep]) -> bool {
+    use crate::keybindings::Key;
+    let mut chars: Vec<char> = Vec::new();
+    let mut cursor = 0usize;
+    let insert = |chars: &mut Vec<char>, cursor: &mut usize, text: &str| {
+        let room = MAX_TEXT_BYTES.saturating_sub(chars.len());
+        let addition: Vec<char> = text.chars().take(room).collect();
+        let added = addition.len();
+        let tail = chars.split_off(*cursor);
+        chars.extend(addition);
+        *cursor = chars.len();
+        chars.extend(tail);
+        let _ = added;
+    };
+    for step in steps {
+        match step {
+            MacroStep::Text(text) => {
+                if text.len() <= MAX_TEXT_BYTES {
+                    insert(&mut chars, &mut cursor, text);
+                }
+            }
+            MacroStep::Key(chord) => {
+                let m = chord.modifiers;
+                if m.ctrl && !m.alt && !m.meta {
+                    match chord.key {
+                        Key::Char('u' | 'U') => {
+                            chars.drain(..cursor);
+                            cursor = 0;
+                        }
+                        Key::Char('k' | 'K') => chars.truncate(cursor),
+                        Key::Char('w' | 'W') => {
+                            let mut end = cursor;
+                            while end > 0 && chars[end - 1] == ' ' {
+                                end -= 1;
+                            }
+                            while end > 0 && chars[end - 1] != ' ' {
+                                end -= 1;
+                            }
+                            chars.drain(end..cursor);
+                            cursor = end;
+                        }
+                        Key::Char('a' | 'A') => cursor = 0,
+                        Key::Char('e' | 'E') => cursor = chars.len(),
+                        Key::Char('h' | 'H') => {
+                            if cursor > 0 {
+                                cursor -= 1;
+                                chars.remove(cursor);
+                            }
+                        }
+                        Key::Char('d' | 'D') => {
+                            if cursor < chars.len() {
+                                chars.remove(cursor);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if !m.ctrl && !m.alt && !m.meta {
+                    match chord.key {
+                        Key::Char(c) => insert(&mut chars, &mut cursor, &c.to_string()),
+                        Key::Space => insert(&mut chars, &mut cursor, " "),
+                        Key::Tab => insert(&mut chars, &mut cursor, "\t"),
+                        Key::Enter => insert(&mut chars, &mut cursor, "\n"),
+                        Key::Backspace => {
+                            if cursor > 0 {
+                                cursor -= 1;
+                                chars.remove(cursor);
+                            }
+                        }
+                        Key::Delete => {
+                            if cursor < chars.len() {
+                                chars.remove(cursor);
+                            }
+                        }
+                        Key::Left => cursor = cursor.saturating_sub(1),
+                        Key::Right => cursor = (cursor + 1).min(chars.len()),
+                        Key::Home => cursor = 0,
+                        Key::End => cursor = chars.len(),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let typed: String = chars.iter().collect();
+        if contains_secret_marker(&typed) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse and validate one macro definition line:
@@ -565,25 +674,7 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
     // one string — including character key steps between text
     // steps (`text "API_"; key K; key E; key Y`) — so check
     // the effective typed stream (proof round 9).
-    let mut typed = String::new();
-    for step in &steps {
-        match step {
-            MacroStep::Text(t) => typed.push_str(t),
-            MacroStep::Key(chord)
-                if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta =>
-            {
-                match chord.key {
-                    crate::keybindings::Key::Char(c) => typed.push(c),
-                    crate::keybindings::Key::Space => typed.push(' '),
-                    crate::keybindings::Key::Tab => typed.push('\t'),
-                    crate::keybindings::Key::Enter => typed.push('\n'),
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-    if contains_secret_marker(&typed) {
+    if typed_contains_secret(&steps) {
         return Err(err("macro text looks secret-bearing and was refused; \
              macros must not store credentials"));
     }
@@ -667,7 +758,14 @@ fn canonical_chord(chord: Chord) -> bool {
             !c.is_control()
                 && !c.is_whitespace()
                 && !crate::proof3::is_spoof_format(c)
-                && !c.is_ascii_uppercase()
+                // Chord::parse canonicalizes É -> é too:
+                // any alphabetic char that is not already
+                // its single-char lowercase form is a dead
+                // trigger (proof24, mirroring
+                // keybindings::validate_binding).
+                && (!c.is_alphabetic()
+                    || (c.to_lowercase().count() == 1
+                        && c.to_lowercase().next() == Some(c)))
         }
         crate::keybindings::Key::F(n) => (1..=24).contains(&n),
         _ => true,
@@ -737,7 +835,6 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
         let mut text_bytes = 0usize;
         let mut delay_ms = 0u64;
         let mut submits = false;
-        let mut typed = String::new();
         let mut bad: Option<&'static str> = None;
         for step in &plan.steps {
             match step {
@@ -762,9 +859,6 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
                     {
                         bad = Some("text step is empty or carries controls");
                     }
-                    if typed.len() <= MAX_TEXT_BYTES {
-                        typed.push_str(text);
-                    }
                 }
                 MacroStep::Key(chord) => {
                     // Forged key steps the parser could never
@@ -781,15 +875,6 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
                         );
                     if chord.key == crate::keybindings::Key::Enter || ctrl_submit {
                         submits = true;
-                    }
-                    if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta {
-                        match chord.key {
-                            crate::keybindings::Key::Char(c) => typed.push(c),
-                            crate::keybindings::Key::Space => typed.push(' '),
-                            crate::keybindings::Key::Tab => typed.push('\t'),
-                            crate::keybindings::Key::Enter => typed.push('\n'),
-                            _ => {}
-                        }
                     }
                 }
                 MacroStep::DelayMs(ms) => {
@@ -808,7 +893,7 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
                 }
             }
         }
-        if bad.is_none() && contains_secret_marker(&typed) {
+        if bad.is_none() && typed_contains_secret(&plan.steps) {
             bad = Some("macro text looks secret-bearing");
         }
         if bad.is_none()
@@ -850,9 +935,11 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
             }
         }
         if let Some(chord) = a.trigger {
-            // Cap examined bindings: a forged slice made
-            // this quadratic (proof 17).
-            let bindings = &bindings[..bindings.len().min(1024)];
+            // Examine every binding (proof23): truncating
+            // at 1024 silently validated a shadow past the
+            // cap. Macros are capped at MAX_MACROS, and
+            // lookup stops at the first match; bound total
+            // work by the trigger count, not the table.
             if let Some(action) = lookup(bindings, chord) {
                 conflicts.push(MacroConflict::ShadowsBinding {
                     chord,
@@ -887,7 +974,16 @@ pub fn parse_file(text: &str) -> (Vec<MacroPlan>, Vec<(usize, String)>) {
         }
         match parse_definition(line) {
             Ok(plan) => plans.push(plan),
-            Err(e) => errors.push((index + 1, e.0)),
+            // Retained errors capped with an omission
+            // marker (proof24): one error string per bad
+            // line was unbounded under the input cap.
+            Err(e) => {
+                if errors.len() < 64 {
+                    errors.push((index + 1, e.0));
+                } else if errors.len() == 64 {
+                    errors.push((index + 1, "further errors truncated".to_string()));
+                }
+            }
         }
     }
     // Conflicting plans are not a clean file: duplicate

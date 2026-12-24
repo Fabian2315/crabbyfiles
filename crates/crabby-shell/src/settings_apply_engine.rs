@@ -1414,8 +1414,8 @@ pub struct ApplyJournal {
 
 impl ApplyJournal {
     pub fn record(&mut self, report: &BatchReport, at_unix: i64) {
-        if report.dry_run {
-            return; // dry runs are not history
+        if report.dry_run || at_unix < 0 {
+            return; // dry runs are not history; epochs are non-negative
         }
         // Only the newest MAX entries survive; a forged huge
         // report must not be copied whole first.
@@ -1444,13 +1444,16 @@ impl ApplyJournal {
         self.entries
             .iter()
             .filter(|e| {
-                !e.step_id.is_empty()
+                e.at_unix >= 0
+                    && !e.step_id.is_empty()
                     && e.step_id.chars().count() <= MAX_ID_CHARS
                     && e.step_id
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
                     && matches!(
                         e.code,
+                        // No "dry-run" (proof25): dry runs are
+                        // never journaled.
                         "applied"
                             | "stored"
                             | "partial"
@@ -1459,7 +1462,6 @@ impl ApplyJournal {
                             | "verify-failed"
                             | "rolled-back"
                             | "rollback-failed"
-                            | "dry-run"
                             | "not-run"
                     )
             })
@@ -1479,6 +1481,13 @@ impl ApplyJournal {
             let [at, id, code] = parts.as_slice() else {
                 continue;
             };
+            // Canonical non-negative epoch only (proof25).
+            let canonical = !at.is_empty()
+                && at.bytes().all(|b| b.is_ascii_digit())
+                && (at.len() == 1 || !at.starts_with('0'));
+            if !canonical {
+                continue;
+            }
             let Ok(at_unix) = at.parse::<i64>() else {
                 continue;
             };
@@ -1499,7 +1508,6 @@ impl ApplyJournal {
                 "verify-failed" => "verify-failed",
                 "rolled-back" => "rolled-back",
                 "rollback-failed" => "rollback-failed",
-                "dry-run" => "dry-run",
                 "not-run" => "not-run",
                 _ => continue,
             };
@@ -3108,5 +3116,53 @@ mod tests {
         let loaded = ApplyJournal::from_text(hostile);
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].at_unix, 9);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_journal_canonical_epochs_and_no_dry_run_code() {
+        let loaded = ApplyJournal::from_text(
+            "007\ta\tapplied\n-0\tb\tapplied\n-5\tc\tapplied\n5\td\tdry-run\n6\te\tapplied\n",
+        );
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].step_id, "e");
+        let forged = ApplyJournal {
+            entries: vec![
+                JournalEntry {
+                    at_unix: -1,
+                    step_id: "a".into(),
+                    code: "applied",
+                },
+                JournalEntry {
+                    at_unix: 5,
+                    step_id: "b".into(),
+                    code: "dry-run",
+                },
+                JournalEntry {
+                    at_unix: 6,
+                    step_id: "c".into(),
+                    code: "applied",
+                },
+            ],
+        };
+        assert_eq!(forged.to_text(), "6\tc\tapplied\n");
+        // Recording at a negative epoch writes no history.
+        let report = BatchReport {
+            dry_run: false,
+            steps: vec![StepReport {
+                id: "a",
+                label: "A".into(),
+                outcome: StepOutcome::Applied {
+                    via: "x",
+                    verified: true,
+                },
+            }],
+        };
+        let mut journal = ApplyJournal::default();
+        journal.record(&report, -5);
+        assert!(journal.entries.is_empty());
     }
 }

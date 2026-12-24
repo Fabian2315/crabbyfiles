@@ -53,7 +53,10 @@ pub const MAX_ENCODED_BYTES: usize = 80 * 1024 * 1024;
 /// Max blocks in one archive.
 pub const MAX_BLOCKS: usize = 16_384;
 
-const MAGIC: &[u8; 4] = b"CSB1";
+// CSB2 (proof24): truncated/dropped counters persist
+// after the block count; CSB1 archives reloaded claiming
+// a lossless history. Old magic is refused, not guessed.
+const MAGIC: &[u8; 4] = b"CSB2";
 const TOKEN_LITERAL: u8 = 0;
 const TOKEN_MATCH: u8 = 1;
 const TOKEN_REPEAT: u8 = 2;
@@ -795,6 +798,8 @@ impl Archive {
         let mut out = Vec::with_capacity(self.data.len() + self.blocks.len() * 16 + 8);
         out.extend_from_slice(MAGIC);
         put_varint(&mut out, self.blocks.len() as u64);
+        put_varint(&mut out, self.truncated_lines as u64);
+        put_varint(&mut out, self.dropped_lines as u64);
         for info in &self.blocks {
             put_varint(&mut out, info.first_line as u64);
             put_varint(&mut out, info.line_count as u64);
@@ -826,6 +831,11 @@ impl Archive {
         }
         let mut reader = Reader { bytes, pos: 4 };
         let block_count = reader.varint()?;
+        let truncated_lines = reader.varint()?;
+        let dropped_lines = reader.varint()?;
+        if truncated_lines > MAX_LINES as u64 || dropped_lines > MAX_LINES as u64 {
+            return Err(CodecError::TooLarge);
+        }
         if block_count > MAX_BLOCKS as u64 {
             return Err(CodecError::TooLarge);
         }
@@ -870,6 +880,12 @@ impl Archive {
                     .checked_add(line_count)
                     .ok_or(CodecError::TooLarge)?,
             );
+            // Absolute line indices live in the MAX_LINES
+            // domain ingest/eviction produce; a block
+            // starting past it is crafted (proof25).
+            if prev_end.is_some_and(|end| end > MAX_LINES) {
+                return Err(CodecError::TooLarge);
+            }
             total_lines = total_lines
                 .checked_add(line_count)
                 .ok_or(CodecError::TooLarge)?;
@@ -938,8 +954,8 @@ impl Archive {
             blocks,
             data,
             offsets,
-            truncated_lines: 0,
-            dropped_lines: 0,
+            truncated_lines: truncated_lines as usize,
+            dropped_lines: dropped_lines as usize,
         })
     }
 }
@@ -1152,6 +1168,8 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         put_varint(&mut bytes, 100);
+        put_varint(&mut bytes, 0); // truncated_lines (proof24)
+        put_varint(&mut bytes, 0); // dropped_lines
         for b in 0..100usize {
             put_varint(&mut bytes, (b * 30) as u64);
             put_varint(&mut bytes, 30);
@@ -1166,6 +1184,8 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         put_varint(&mut bytes, 1);
+        put_varint(&mut bytes, 0); // truncated_lines (proof24)
+        put_varint(&mut bytes, 0); // dropped_lines
         put_varint(&mut bytes, 0);
         put_varint(&mut bytes, 1); // one line...
         put_varint(&mut bytes, (MAX_LINE_BYTES + 2) as u64); // ...too many bytes

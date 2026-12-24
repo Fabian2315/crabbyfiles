@@ -262,19 +262,45 @@ pub fn compare_bmca(a: &BmcaDataset, b: &BmcaDataset) -> Ordering {
         .then_with(|| a.sender_port.cmp(&b.sender_port))
 }
 
+/// Whether a dataset carries only assigned 1588 values:
+/// a clockClass from the assigned set (the ranges
+/// [`ptp_clock_class_label`] names), a clockAccuracy of
+/// 0x20..=0x30 or 0xFE (unknown), and a sender port of at
+/// least 1. Reserved values sort *better* than real ones
+/// (class 0, accuracy 0x00), so a forged/reserved dataset
+/// must refuse rather than win an election (proof 24).
+fn bmca_dataset_valid15(dataset: &BmcaDataset) -> bool {
+    let class_ok = matches!(
+        dataset.clock_class,
+        6 | 7 | 13 | 14 | 52 | 58 | 68 | 70 | 80..=110 | 124 | 150..=180 | 187 | 193 | 248 | 255
+    );
+    let accuracy_ok =
+        (0x20..=0x30).contains(&dataset.clock_accuracy) || dataset.clock_accuracy == 0xFE;
+    class_ok && accuracy_ok && dataset.sender_port != 0
+}
+
 /// Index of the best master dataset, or `None` for an empty
-/// or oversized candidate list. Ties keep the earliest.
+/// or oversized candidate list, a list carrying a reserved
+/// dataset, or a list whose only candidates are class 255
+/// ("must not be master" clocks are ineligible, not
+/// electable). Ties keep the earliest.
 pub fn bmca_best(candidates: &[BmcaDataset]) -> Option<usize> {
-    if candidates.is_empty() || candidates.len() > MAX_PTP_PEERS {
+    if candidates.is_empty()
+        || candidates.len() > MAX_PTP_PEERS
+        || candidates.iter().any(|c| !bmca_dataset_valid15(c))
+    {
         return None;
     }
-    let mut best = 0usize;
-    for (i, cand) in candidates.iter().enumerate().skip(1) {
-        if compare_bmca(cand, &candidates[best]) == Ordering::Less {
-            best = i;
+    let mut best: Option<usize> = None;
+    for (i, cand) in candidates.iter().enumerate() {
+        if cand.clock_class == 255 {
+            continue;
+        }
+        if best.is_none_or(|b| compare_bmca(cand, &candidates[b]) == Ordering::Less) {
+            best = Some(i);
         }
     }
-    Some(best)
+    best
 }
 
 /// Human label for a 1588 clockClass value.
@@ -370,7 +396,21 @@ pub fn ptp_state_recommendation(
     {
         return None;
     }
+    if !bmca_dataset_valid15(own) {
+        return None;
+    }
+    // A stale remote is absent whatever it carried; a
+    // fresh reserved dataset is corrupt announce data and
+    // refuses, and a fresh class-255 clock must not be
+    // master so it cannot make this clock a slave
+    // (proof 24).
     let remote = best_remote.filter(|_| announce_age_secs <= timeout_secs);
+    if let Some(remote) = remote {
+        if !bmca_dataset_valid15(remote) {
+            return None;
+        }
+    }
+    let remote = remote.filter(|r| r.clock_class != 255);
     let slave_only = own.clock_class >= 248;
     Some(match remote {
         None => {
@@ -1039,6 +1079,14 @@ pub fn timing_mask_check15(mtie: &[MtiePoint15], mask: &[MaskPoint15]) -> Option
             worst_tau = point.tau_secs;
         }
     }
+    // An all-zero (or subnormal-against-huge-mask) series
+    // has an infinite margin ratio; refuse the non-finite
+    // statistic instead of reporting Some(.., inf, ..)
+    // (proof 24). A zero point beside a measured point
+    // keeps the honest finite worst margin.
+    if !worst_margin.is_finite() {
+        return None;
+    }
     Some(MaskCheck15 {
         pass: violations == 0,
         violations,
@@ -1219,20 +1267,48 @@ pub fn tle_parse15(line1: &str, line2: &str) -> Option<Tle15> {
 }
 
 impl Tle15 {
-    /// Orbital period in minutes from the mean motion.
+    /// Parser-range validity (proof 23): the derived-value
+    /// methods below refuse a forged TLE the way
+    /// `satellite_state15` already did, instead of
+    /// returning inf/negative/NaN as fact.
+    fn valid15(&self) -> bool {
+        finite_in15(self.mean_motion_rev_day, 0.1, 30.0)
+            && finite_in15(self.eccentricity, 0.0, 0.95)
+            && self.eccentricity < 0.95
+            && finite_in15(self.inclination_deg, 0.0, 180.0)
+            && finite_in15(self.raan_deg, 0.0, 360.0)
+            && finite_in15(self.arg_perigee_deg, 0.0, 360.0)
+            && finite_in15(self.mean_anomaly_deg, 0.0, 360.0)
+            && self.epoch_unix_secs.is_finite()
+            && self.mean_motion_dot.is_finite()
+            && self.bstar.is_finite()
+    }
+
+    /// Orbital period in minutes from the mean motion;
+    /// 0 for a forged TLE.
     pub fn period_min(&self) -> f64 {
+        if !self.valid15() {
+            return 0.0;
+        }
         1_440.0 / self.mean_motion_rev_day
     }
 
-    /// Semi-major axis, km, from Kepler's third law.
+    /// Semi-major axis, km, from Kepler's third law;
+    /// 0 for a forged TLE.
     pub fn semi_major_axis_km(&self) -> f64 {
+        if !self.valid15() {
+            return 0.0;
+        }
         let n = self.mean_motion_rev_day * 2.0 * std::f64::consts::PI / 86_400.0;
         (EARTH_MU_KM3_S2 / (n * n)).cbrt()
     }
 
     /// (perigee altitude, apogee altitude) in km over the
-    /// spherical Earth radius.
+    /// spherical Earth radius; (0, 0) for a forged TLE.
     pub fn perigee_apogee_km(&self) -> (f64, f64) {
+        if !self.valid15() {
+            return (0.0, 0.0);
+        }
         let a = self.semi_major_axis_km();
         (
             a * (1.0 - self.eccentricity) - EARTH_RADIUS_KM15,
@@ -1243,7 +1319,7 @@ impl Tle15 {
     /// Ground footprint radius (km) visible above
     /// `min_elevation_deg` at the mean altitude.
     pub fn footprint_radius_km(&self, min_elevation_deg: f64) -> Option<f64> {
-        if !finite_in15(min_elevation_deg, 0.0, 89.0) {
+        if !self.valid15() || !finite_in15(min_elevation_deg, 0.0, 89.0) {
             return None;
         }
         let r = self.semi_major_axis_km();
@@ -2051,6 +2127,12 @@ impl OnCalendar15 {
     /// Short human description, e.g.
     /// `Mon..Fri *-*-* 09:00:00 (3 times/day)`.
     pub fn describe(&self) -> String {
+        // A forged expression its own valid15 rejects must
+        // not describe as a plausible schedule (proof 23;
+        // leap16 describe_day_rule16 precedent).
+        if !self.valid15() {
+            return "invalid calendar expression".to_string();
+        }
         let mut parts: Vec<String> = Vec::new();
         if let Some(weekdays) = &self.weekdays {
             let names: Vec<&str> = (0..7)

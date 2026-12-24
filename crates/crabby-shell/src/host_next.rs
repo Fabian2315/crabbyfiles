@@ -517,7 +517,10 @@ pub enum DbusVariant {
 }
 
 fn align_up(at: usize, align: usize) -> usize {
-    at.div_ceil(align) * align
+    // Saturating (proof25): a forged body offset must not
+    // overflow-panic; the saturated offset then fails every
+    // bounds check in the caller.
+    at.div_ceil(align).saturating_mul(align)
 }
 
 /// Parse one variant value at `at` (offset from message
@@ -534,22 +537,33 @@ pub fn dbus_parse_variant(
         return None;
     }
     let sig = std::str::from_utf8(body.get(at + 1..at + 1 + sig_len)?).ok()?;
+    // Signature NUL is part of the wire format (proof25).
+    if body.get(at + 1 + sig_len) != Some(&0) {
+        return None;
+    }
     let mut cur = at + 1 + sig_len + 1; // signature + NUL
-    let abs = |rel: usize| body_offset + rel;
+    let abs = |rel: usize| body_offset.saturating_add(rel);
     match sig {
         "s" | "o" => {
-            cur = align_up(abs(cur), 4) - body_offset;
+            cur = align_up(abs(cur), 4).checked_sub(body_offset)?;
             let len = u32::from_le_bytes(body.get(cur..cur + 4)?.try_into().ok()?) as usize;
             if len > 4096 {
                 return None;
             }
             let start = cur + 4;
             std::str::from_utf8(body.get(start..start + len)?).ok()?;
+            if body.get(start + len) != Some(&0) {
+                return None;
+            }
             Some((DbusVariant::Str(len), start + len + 1))
         }
         "b" | "u" | "i" => {
-            cur = align_up(abs(cur), 4) - body_offset;
+            cur = align_up(abs(cur), 4).checked_sub(body_offset)?;
             let raw = u32::from_le_bytes(body.get(cur..cur + 4)?.try_into().ok()?);
+            // D-Bus bool is exactly 0 or 1 (proof25).
+            if sig == "b" && raw > 1 {
+                return None;
+            }
             let value = match sig {
                 "b" => DbusVariant::Bool(raw != 0),
                 "u" => DbusVariant::U32(raw),
@@ -558,26 +572,36 @@ pub fn dbus_parse_variant(
             Some((value, cur + 4))
         }
         "x" | "t" => {
-            cur = align_up(abs(cur), 8) - body_offset;
-            let raw = i64::from_le_bytes(body.get(cur..cur + 8)?.try_into().ok()?);
+            cur = align_up(abs(cur), 8).checked_sub(body_offset)?;
+            let raw = u64::from_le_bytes(body.get(cur..cur + 8)?.try_into().ok()?);
+            // u64 beyond i64 must not wrap negative (proof25).
+            let raw = i64::try_from(raw).ok()?;
             Some((DbusVariant::I64(raw), cur + 8))
         }
         "as" => {
-            cur = align_up(abs(cur), 4) - body_offset;
+            cur = align_up(abs(cur), 4).checked_sub(body_offset)?;
             let array_len = u32::from_le_bytes(body.get(cur..cur + 4)?.try_into().ok()?) as usize;
             if array_len > 512 * 1024 {
                 return None;
             }
-            let mut inner = align_up(abs(cur + 4), 4) - body_offset;
-            let end = (inner + array_len).min(body.len());
+            let mut inner = align_up(abs(cur + 4), 4).checked_sub(body_offset)?;
+            // Declared length beyond the body is truncation
+            // (proof25), not a shorter array.
+            let end = inner.checked_add(array_len)?;
+            if end > body.len() {
+                return None;
+            }
             let mut count = 0usize;
             while inner < end {
-                inner = align_up(abs(inner), 4) - body_offset;
+                inner = align_up(abs(inner), 4).checked_sub(body_offset)?;
                 if inner + 4 > end {
                     break;
                 }
                 let len = u32::from_le_bytes(body.get(inner..inner + 4)?.try_into().ok()?) as usize;
-                if len > 512 || inner + 4 + len > body.len() {
+                if len > 512 || inner + 4 + len >= end {
+                    return None;
+                }
+                if body.get(inner + 4 + len) != Some(&0) {
                     return None;
                 }
                 count += 1;
@@ -600,16 +624,19 @@ pub fn dbus_parse_getall(body: &[u8], body_offset: usize) -> Option<Vec<(String,
     if array_len > 512 * 1024 {
         return None;
     }
-    let mut at = align_up(body_offset + 4, 8) - body_offset;
-    let end = (at + array_len).min(body.len());
+    let mut at = align_up(body_offset.saturating_add(4), 8).checked_sub(body_offset)?;
+    let end = at.checked_add(array_len)?;
+    if end > body.len() {
+        return None;
+    }
     let mut out = Vec::new();
     while at < end {
-        at = align_up(body_offset + at, 8) - body_offset;
+        at = align_up(body_offset.saturating_add(at), 8).checked_sub(body_offset)?;
         if at >= end {
             break;
         }
         // dict entry: string key, variant value
-        let key_at = align_up(body_offset + at, 4) - body_offset;
+        let key_at = align_up(body_offset.saturating_add(at), 4).checked_sub(body_offset)?;
         let key_len = u32::from_le_bytes(body.get(key_at..key_at + 4)?.try_into().ok()?) as usize;
         if key_len > 256 {
             return None;
@@ -618,6 +645,13 @@ pub fn dbus_parse_getall(body: &[u8], body_offset: usize) -> Option<Vec<(String,
         let key = std::str::from_utf8(body.get(key_start..key_start + key_len)?)
             .ok()?
             .to_string();
+        if body.get(key_start + key_len) != Some(&0) {
+            return None;
+        }
+        // Duplicate property names are ambiguous (proof25).
+        if out.iter().any(|(k, _)| *k == key) {
+            return None;
+        }
         let variant_at = key_start + key_len + 1;
         let (value, next) = dbus_parse_variant(body, body_offset, variant_at)?;
         out.push((key, value));
@@ -856,6 +890,12 @@ pub fn dbus_props_rows(
 /// Encode one Wayland wire message (object id, opcode,
 /// payload). Payload words are little-endian u32/i32.
 pub fn wayland_encode(object: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+    // The u16 size field cannot represent a larger message
+    // (proof25): refuse with an empty encoding instead of
+    // truncating the size into a corrupt frame.
+    if payload.len() > u16::MAX as usize - 8 {
+        return Vec::new();
+    }
     let size = (8 + payload.len()) as u16;
     let mut msg = Vec::with_capacity(size as usize);
     msg.extend_from_slice(&object.to_le_bytes());
@@ -897,6 +937,12 @@ fn wl_get_string(buf: &[u8], at: usize) -> Option<(String, usize)> {
     }
     let start = at + 4;
     let raw = buf.get(start..start + len)?;
+    // Terminator must be NUL and the string non-empty
+    // (proof25): the last byte was previously discarded
+    // whatever it was.
+    if raw.last() != Some(&0) || len == 1 {
+        return None;
+    }
     let text = std::str::from_utf8(raw.get(..len - 1)?).ok()?.to_string();
     let mut next = start + len;
     while next % 4 != 0 {
@@ -911,6 +957,11 @@ pub fn wayland_parse_global(payload: &[u8]) -> Option<(u32, String, u32)> {
     let name = u32::from_le_bytes(payload.get(0..4)?.try_into().ok()?);
     let (interface, next) = wl_get_string(payload, 4)?;
     let version = u32::from_le_bytes(payload.get(next..next + 4)?.try_into().ok()?);
+    // Exact shape (proof25): real name/version, no trailing
+    // bytes the parser would silently ignore.
+    if name == 0 || version == 0 || next + 4 != payload.len() {
+        return None;
+    }
     Some((name, interface, version))
 }
 
@@ -933,28 +984,40 @@ pub fn output_apply(model: &mut OutputModel, opcode: u16, payload: &[u8]) -> Res
             .get(i * 4..i * 4 + 4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
+    // Validate whole before mutating (proof25): a refused
+    // event must leave the model exactly as it was.
     match opcode {
         0 => {
             // geometry: x, y, physical w/h, subpixel, make, model, transform
-            model.x = word(0).ok_or("output geometry truncated")?;
-            model.y = word(1).ok_or("output geometry truncated")?;
+            let x = word(0).ok_or("output geometry truncated")?;
+            let y = word(1).ok_or("output geometry truncated")?;
+            model.x = x;
+            model.y = y;
             Ok(())
         }
         1 => {
-            // mode: flags, width, height, refresh
+            // mode: flags, width, height, refresh — always
+            // four words, current or not.
             let flags = word(0).ok_or("output mode truncated")?;
+            let width = word(1).ok_or("output mode truncated")?;
+            let height = word(2).ok_or("output mode truncated")?;
+            let refresh = word(3).ok_or("output mode truncated")?;
             if flags & 0x1 != 0 {
-                model.width_px = word(1).ok_or("output mode truncated")?;
-                model.height_px = word(2).ok_or("output mode truncated")?;
-                model.refresh_mhz = word(3).ok_or("output mode truncated")?;
+                if width <= 0 || height <= 0 || refresh < 0 {
+                    return Err("output mode refused: non-positive geometry".into());
+                }
+                model.width_px = width;
+                model.height_px = height;
+                model.refresh_mhz = refresh;
             }
             Ok(())
         }
         3 => {
-            model.scale = word(0).ok_or("output scale truncated")?;
-            if !(1..=4).contains(&model.scale) {
+            let scale = word(0).ok_or("output scale truncated")?;
+            if !(1..=4).contains(&scale) {
                 return Err("output scale refused: outside 1..=4".into());
             }
+            model.scale = scale;
             Ok(())
         }
         2 => {
@@ -1025,6 +1088,10 @@ pub fn x11_parse_setup(buf: &[u8]) -> Option<X11Setup> {
     if buf.len() < 8 {
         return None;
     }
+    // Success byte is exactly 0 (failure) or 1 (proof25).
+    if buf[0] > 1 {
+        return None;
+    }
     let success = buf[0] == 1;
     if !success {
         return Some(X11Setup {
@@ -1038,7 +1105,10 @@ pub fn x11_parse_setup(buf: &[u8]) -> Option<X11Setup> {
         return None;
     }
     let length = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-    if 8 + length * 4 > buf.len() + 4 {
+    if 8 + length * 4 > buf.len() {
+        return None;
+    }
+    if buf[28] == 0 {
         return None;
     }
     Some(X11Setup {
@@ -2670,5 +2740,101 @@ mod tests {
         ] {
             assert!(agent_assess4(op).is_none(), "{op} must not assess");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_dbus_variant_strict_wire() {
+        // Bool must be 0/1 on the wire.
+        let mut body = vec![1u8, b'b', 0, 0];
+        body.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // Signature NUL is part of the format.
+        let mut body = vec![1u8, b'b', b'X', 0];
+        body.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // String terminator must be NUL.
+        let mut body = vec![1u8, b's', 0, 0];
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(b"hiX");
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // u64 variant beyond i64 must not wrap negative.
+        let mut body = vec![1u8, b't', 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // Declared array length beyond the body is truncation, not a short array.
+        let mut body = vec![2u8, b'a', b's', 0];
+        body.extend_from_slice(&100u32.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(b"x\0");
+        assert_eq!(dbus_parse_variant(&body, 0, 0), None);
+        // Forged body offset must not overflow-panic.
+        let mut body = vec![1u8, b'b', 0, 0];
+        body.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(dbus_parse_variant(&body, usize::MAX - 1, 0), None);
+        assert_eq!(dbus_parse_getall(&1000u32.to_le_bytes(), 0), None);
+    }
+    #[test]
+    fn proof25_wayland_and_x11_strict_wire() {
+        let global = |name: u32, iface: &[u8], version: u32, trailing: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&name.to_le_bytes());
+            p.extend_from_slice(&((iface.len() + 1) as u32).to_le_bytes());
+            p.extend_from_slice(iface);
+            p.push(0);
+            while p.len() % 4 != 0 {
+                p.push(0);
+            }
+            p.extend_from_slice(&version.to_le_bytes());
+            p.extend_from_slice(trailing);
+            p
+        };
+        assert!(wayland_parse_global(&global(1, b"wl_seat", 9, &[])).is_some());
+        assert_eq!(wayland_parse_global(&global(0, b"wl_seat", 9, &[])), None);
+        assert_eq!(wayland_parse_global(&global(1, b"", 9, &[])), None);
+        assert_eq!(wayland_parse_global(&global(1, b"wl_seat", 0, &[])), None);
+        assert_eq!(wayland_parse_global(&global(1, b"wl_seat", 9, &[0])), None);
+        // Non-NUL string terminator.
+        let mut p = global(1, b"wl_seat", 9, &[]);
+        p[8 + 7] = b'X';
+        assert_eq!(wayland_parse_global(&p), None);
+        // Output events: refused events mutate nothing.
+        let mut model = OutputModel {
+            x: 7,
+            scale: 2,
+            ..Default::default()
+        };
+        assert!(output_apply(&mut model, 3, &99i32.to_le_bytes()).is_err());
+        assert_eq!(model.scale, 2);
+        assert!(output_apply(&mut model, 0, &9i32.to_le_bytes()).is_err());
+        assert_eq!(model.x, 7);
+        let mut mode = Vec::new();
+        for w in [1i32, -5, 100, 60_000] {
+            mode.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(output_apply(&mut model, 1, &mode).is_err());
+        assert_eq!(model.width_px, 0);
+        assert!(
+            output_apply(&mut model, 1, &0i32.to_le_bytes()).is_err(),
+            "truncated mode"
+        );
+        // Oversize payload cannot be encoded: refuse, never truncate the size.
+        assert!(wayland_encode(2, 0, &vec![0u8; 70_000]).is_empty());
+        // X11 setup: declared length must fit, success byte exact, screens present.
+        let mut buf = vec![0u8; 40];
+        buf[0] = 1;
+        buf[6..8].copy_from_slice(&9u16.to_le_bytes());
+        buf[28] = 1;
+        assert_eq!(x11_parse_setup(&buf), None);
+        buf[6..8].copy_from_slice(&8u16.to_le_bytes());
+        assert!(x11_parse_setup(&buf).is_some());
+        buf[0] = 2;
+        assert_eq!(x11_parse_setup(&buf), None);
+        buf[0] = 1;
+        buf[28] = 0;
+        assert_eq!(x11_parse_setup(&buf), None);
     }
 }

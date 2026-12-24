@@ -82,6 +82,92 @@ fn ok21(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+/// Product of `numerators` over product of `denominators`,
+/// computed on mantissas with a summed binary exponent so
+/// intermediates neither underflow to a false 0 nor
+/// overflow to a false inf/None when the true quotient is
+/// representable (proof 25). `exp_offset` adds a further
+/// power of two (for exp(-y) factors decomposed by the
+/// caller). A zero numerator yields 0; a zero denominator
+/// yields infinity, matching plain division.
+fn scaled_prod_div21(numerators: &[f64], denominators: &[f64]) -> f64 {
+    scaled_prod_div_exp21(numerators, denominators, 0)
+}
+
+#[allow(dead_code)]
+fn scaled_prod_div_exp21(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
+    fn decompose(value: f64) -> (f64, i32) {
+        // (mantissa in [1, 2), exponent) for finite nonzero.
+        let mut value = value;
+        let mut adjust = 0i32;
+        if value.abs() < f64::MIN_POSITIVE {
+            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+            adjust = -64;
+        }
+        let bits = value.abs().to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+        (mantissa, exponent)
+    }
+    let mut sign = 1.0f64;
+    let mut mantissa = 1.0f64;
+    let mut exponent = exp_offset;
+    for &value in numerators {
+        if value == 0.0 {
+            return 0.0;
+        }
+        if !value.is_finite() {
+            return value;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa *= m;
+        exponent += e;
+        if mantissa >= 2.0 {
+            mantissa /= 2.0;
+            exponent += 1;
+        }
+    }
+    for &value in denominators {
+        if value == 0.0 {
+            return sign * f64::INFINITY;
+        }
+        if !value.is_finite() {
+            return 0.0;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa /= m;
+        exponent -= e;
+        if mantissa < 1.0 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+    }
+    // Split the power of two so subnormal results round
+    // correctly instead of flushing through powi's 0.
+    sign * mantissa * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2)
+}
+
+/// `exp(-y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, for `y >= 0`: the plain
+/// exponential underflows to 0 past y ~ 745 although a
+/// large prefactor can bring the product back into range.
+#[allow(dead_code)]
+fn exp_neg_parts21(y: f64) -> (f64, i32) {
+    if y == 0.0 {
+        return (1.0, 0);
+    }
+    if !(y < 1.0e6) {
+        // Decay beyond any prefactor's range: exactly 0
+        // after scaling, never NaN from an infinite y.
+        return (1.0, -2_000_000);
+    }
+    let q = -y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
 fn positive21(value: f64, hi: f64) -> bool {
     finite_in21(value, f64::MIN_POSITIVE, hi)
 }
@@ -689,8 +775,19 @@ impl Cosmology21 {
     }
 
     /// Curvature density parameter (positive = open).
+    /// Forged density parameters (non-finite or outside
+    /// their accepted ranges) read NaN, never a plausible
+    /// curvature or an infinity (proof 24); a finite
+    /// out-of-valid-range sum still reads its true value.
     pub fn omega_k21(&self) -> f64 {
-        1.0 - self.omega_m - self.omega_lambda - self.omega_r
+        if nonnegative21(self.omega_m, 2.0)
+            && nonnegative21(self.omega_lambda, 2.0)
+            && nonnegative21(self.omega_r, 0.1)
+        {
+            1.0 - self.omega_m - self.omega_lambda - self.omega_r
+        } else {
+            f64::NAN
+        }
     }
 }
 
@@ -1050,6 +1147,31 @@ fn event_g21(cosmo: &Cosmology21, s: f64) -> f64 {
     (-0.5 * m).exp() / scaled.sqrt()
 }
 
+/// Hubble time in Gyr times H0 (the constant factor), and
+/// Hubble distance in Mpc times H0.
+fn hubble_time_const21() -> f64 {
+    PARSEC_M21 * 1.0e6 / 1_000.0 / JULIAN_YEAR_SECS21 / 1.0e9
+}
+
+/// `dimensionless * hubble_time` as a scaled quotient:
+/// at tiny H0 the hubble time itself overflows (refusing
+/// finite products with a tiny dimensionless factor) and
+/// at large finite hubble times the plain product read
+/// Some(inf) (proof 25).
+fn hubble_time_product21(dimensionless: f64, h0_km_s_mpc: f64) -> Option<f64> {
+    ok21(scaled_prod_div21(
+        &[dimensionless, hubble_time_const21()],
+        &[h0_km_s_mpc],
+    ))
+}
+
+fn hubble_distance_product21(dimensionless: f64, h0_km_s_mpc: f64) -> Option<f64> {
+    ok21(scaled_prod_div21(
+        &[dimensionless, SPEED_OF_LIGHT21 / 1_000.0],
+        &[h0_km_s_mpc],
+    ))
+}
+
 /// Age of the universe at redshift `z` in gigayears, by
 /// integrating `da / (a H(a))` from 0 to `a = 1/(1+z)`.
 /// Planck parameters give about 13.8 Gyr today and about
@@ -1073,7 +1195,7 @@ pub fn age_at_redshift_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     // e^-s g(s) ds (see cosmo_g21).
     // ln_1p: (1 + z) rounds to 1 for z below ~1e-16.
     let dimensionless = cosmo_integral_to_inf21(&cosmo, redshift.ln_1p(), true)?;
-    Some(dimensionless * hubble_time_gyr21(cosmo.h0_km_s_mpc)?)
+    hubble_time_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Age of the universe today in gigayears.
@@ -1100,7 +1222,7 @@ pub fn lookback_time_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     // ln_1p: (1 + z) rounds to 1 for z below ~1e-16 and
     // the integral collapsed to a zero-width interval.
     let dimensionless = adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)?;
-    Some(dimensionless * hubble_time_gyr21(cosmo.h0_km_s_mpc)?)
+    hubble_time_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Line-of-sight comoving distance in megaparsecs, by
@@ -1109,6 +1231,15 @@ pub fn lookback_time_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
 /// 3.4 Gpc at z = 1 for Planck parameters.
 pub fn comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
+    let dimensionless = comoving_dimensionless21(&cosmo, redshift)?;
+    hubble_distance_product21(dimensionless, cosmo.h0_km_s_mpc)
+}
+
+/// Dimensionless line-of-sight comoving distance
+/// `D_C / D_H`, kept separate so transverse distance can
+/// be formed even when `D_C` itself overflows (closed
+/// models past the antipode, proof 25).
+fn comoving_dimensionless21(cosmo: &Cosmology21, redshift: f64) -> Option<f64> {
     if !nonnegative21(redshift, MAX_REDSHIFT21) {
         return None;
     }
@@ -1116,16 +1247,15 @@ pub fn comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64>
     if redshift == 0.0 {
         return Some(0.0);
     }
-    if !cosmo_inside_positive21(&cosmo, a, 1.0) {
+    if !cosmo_inside_positive21(cosmo, a, 1.0) {
         return None;
     }
     // a = e^-s turns the endpoint singularity at a -> 0
     // (tiny omega_r) into a smooth plateau in s; the old
     // fixed grid in a fabricated the distance from the
     // endpoint sample alone (proof round 7).
-    let integrand = |s: f64| cosmo_g21(&cosmo, s);
-    let dimensionless = adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)?;
-    Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
+    let integrand = |s: f64| cosmo_g21(cosmo, s);
+    adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)
 }
 
 /// Transverse comoving distance in megaparsecs, applying
@@ -1133,25 +1263,28 @@ pub fn comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64>
 /// line-of-sight distance.
 pub fn transverse_comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
-    let line_of_sight = comoving_distance_mpc21(cosmo, redshift)?;
     let ok = cosmo.omega_k21();
     if ok.abs() < 1.0e-9 {
-        return Some(line_of_sight);
+        return comoving_distance_mpc21(cosmo, redshift);
     }
-    let dh = hubble_distance_mpc21(cosmo.h0_km_s_mpc)?;
+    // Formed from the dimensionless distance directly:
+    // dh/root overflowed for tiny curvature although
+    // sinh(arg)/root is tame, and a closed model's D_M
+    // can be finite when D_C itself overflows (proof 25).
+    let dimensionless = comoving_dimensionless21(&cosmo, redshift)?;
     let root = ok.abs().sqrt();
-    let arg = root * line_of_sight / dh;
-    let value = if ok > 0.0 {
-        dh / root * arg.sinh()
-    } else {
-        dh / root * arg.sin()
-    };
-    value.is_finite().then_some(value)
+    let arg = root * dimensionless;
+    let curved = if ok > 0.0 { arg.sinh() } else { arg.sin() };
+    ok21(scaled_prod_div21(
+        &[SPEED_OF_LIGHT21 / 1_000.0, curved],
+        &[cosmo.h0_km_s_mpc, root],
+    ))
 }
 
 /// Luminosity distance in megaparsecs, `(1+z) D_M`.
 pub fn luminosity_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
-    Some((1.0 + redshift) * transverse_comoving_distance_mpc21(cosmo, redshift)?)
+    // (1+z) * D_M overflowed into Some(inf) (proof 25).
+    ok21((1.0 + redshift) * transverse_comoving_distance_mpc21(cosmo, redshift)?)
 }
 
 /// Angular-diameter distance in megaparsecs, `D_M / (1+z)`.
@@ -1167,13 +1300,17 @@ pub fn cosmology_distance_modulus21(cosmo: Cosmology21, redshift: f64) -> Option
     if mpc <= 0.0 {
         return None;
     }
-    Some(5.0 * (mpc * 1.0e6 / 10.0).log10())
+    // 5*log10(mpc*1e5) split: mpc*1e6 overflowed inside
+    // the log for huge finite distances (proof 25).
+    ok21(5.0 * (mpc.log10() + 5.0))
 }
 
 /// Angular scale at redshift `z`, kiloparsecs per arcsecond.
 pub fn angular_scale_kpc_per_arcsec21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let da_mpc = angular_diameter_distance_mpc21(cosmo, redshift)?;
-    Some(da_mpc * 1_000.0 * std::f64::consts::PI / 648_000.0)
+    // Scaled: da*1000 overflowed although the angular
+    // scale is representable (proof 25).
+    ok21(scaled_prod_div21(&[da_mpc, std::f64::consts::PI], &[648.0]))
 }
 
 /// Comoving particle-horizon distance in megaparsecs: the
@@ -1188,7 +1325,7 @@ pub fn particle_horizon_mpc21(cosmo: Cosmology21) -> Option<f64> {
         return None;
     }
     let dimensionless = cosmo_integral_to_inf21(&cosmo, 0.0, false)?;
-    Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
+    hubble_distance_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Comoving event-horizon distance in megaparsecs: how far
@@ -1230,7 +1367,7 @@ pub fn event_horizon_mpc21(cosmo: Cosmology21) -> Option<f64> {
         lo = hi;
         width *= 2.0;
     }
-    Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
+    hubble_distance_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Deceleration parameter today,
@@ -1298,10 +1435,18 @@ pub fn redshift_of_cmb_temperature21(temp_k: f64, t0_k: f64) -> Option<f64> {
 pub fn redshift_drift_cm_s_per_decade21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
     let e = expansion_rate_e21(cosmo, redshift)?;
-    let hubble_time = hubble_time_gyr21(cosmo.h0_km_s_mpc)?;
-    // dz/dt in 1/Gyr, then c/(1+z) * dz/dt over 10 years.
-    let dz_dt_per_gyr = ((1.0 + redshift) - e) / hubble_time;
-    let cm_per_s = SPEED_OF_LIGHT21 * 100.0 / (1.0 + redshift) * dz_dt_per_gyr * 10.0 / 1.0e9;
+    // dz/dt = ((1+z) - E) * H0 / hubble_time_const per Gyr,
+    // formed as a scaled product: at tiny H0 the hubble
+    // time overflows although the drift tends to 0
+    // (proof 25). Then c/(1+z) * dz/dt over 10 years.
+    let cm_per_s = scaled_prod_div21(
+        &[
+            SPEED_OF_LIGHT21 * 100.0 * 10.0 / 1.0e9,
+            (1.0 + redshift) - e,
+            cosmo.h0_km_s_mpc,
+        ],
+        &[1.0 + redshift, hubble_time_const21()],
+    );
     cm_per_s.is_finite().then_some(cm_per_s)
 }
 
@@ -1310,7 +1455,7 @@ pub fn redshift_drift_cm_s_per_decade21(cosmo: Cosmology21, redshift: f64) -> Op
 pub fn age_fraction_at_redshift21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let then = age_at_redshift_gyr21(cosmo, redshift)?;
     let now = age_of_universe_gyr21(cosmo)?;
-    (now > 0.0).then_some(then / now)
+    (now > 0.0).then(|| ok21(then / now)).flatten()
 }
 
 // ---------- queueing waiting times ----------
@@ -1333,6 +1478,23 @@ pub struct QueueMetrics21 {
     pub prob_wait: f64,
 }
 
+/// Queue metrics with every field finite; a subnormal
+/// service-arrival gap made w overflow to inf inside a
+/// Some struct (proof 23).
+fn queue_metrics21(metrics: QueueMetrics21) -> Option<QueueMetrics21> {
+    [
+        metrics.utilisation,
+        metrics.mean_in_system,
+        metrics.mean_in_queue,
+        metrics.mean_system_time,
+        metrics.mean_wait_time,
+        metrics.prob_wait,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    .then_some(metrics)
+}
+
 fn rates_ok21(arrival: f64, service: f64) -> bool {
     positive21(arrival, 1.0e12) && positive21(service, 1.0e12)
 }
@@ -1351,7 +1513,7 @@ pub fn mm1_metrics21(arrival: f64, service: f64) -> Option<QueueMetrics21> {
     // tiny rho, and arrival / (service * (service-arrival))
     // underflows its denominator at subnormal rates.
     let wq = rho / (service - arrival);
-    Some(QueueMetrics21 {
+    queue_metrics21(QueueMetrics21 {
         utilisation: rho,
         mean_in_system: arrival * w,
         mean_in_queue: arrival * wq,
@@ -1389,7 +1551,10 @@ pub fn mm1_wait_quantile21(arrival: f64, service: f64, p: f64) -> Option<f64> {
 
 /// Offered load in erlangs, `arrival / service`.
 pub fn offered_load_erlangs21(arrival: f64, service: f64) -> Option<f64> {
-    rates_ok21(arrival, service).then_some(arrival / service)
+    if !rates_ok21(arrival, service) {
+        return None;
+    }
+    ok21(arrival / service)
 }
 
 /// Erlang B blocking probability for `servers` trunks at
@@ -1433,7 +1598,7 @@ pub fn mmc_metrics21(arrival: f64, service: f64, servers: u32) -> Option<QueueMe
     let prob_wait = erlang_c21(servers, offered)?;
     let wq = prob_wait / (servers as f64 * service - arrival);
     let w = wq + 1.0 / service;
-    Some(QueueMetrics21 {
+    queue_metrics21(QueueMetrics21 {
         utilisation: offered / servers as f64,
         mean_in_system: arrival * w,
         mean_in_queue: arrival * wq,
@@ -1607,7 +1772,7 @@ pub fn allen_cunneen_mean_wait21(
         return None;
     }
     let metrics = mmc_metrics21(arrival, service, servers)?;
-    Some(metrics.mean_wait_time * (ca2 + cs2) / 2.0)
+    ok21(metrics.mean_wait_time * (ca2 + cs2) / 2.0)
 }
 
 /// Little's law: mean number `L = lambda W`.
@@ -1623,7 +1788,7 @@ pub fn littles_law_time21(mean_number: f64, arrival: f64) -> Option<f64> {
     if !nonnegative21(mean_number, 1.0e12) || !positive21(arrival, 1.0e12) {
         return None;
     }
-    Some(mean_number / arrival)
+    ok21(mean_number / arrival)
 }
 
 /// Finite-capacity M/M/1/K results (capacity includes the
@@ -2177,7 +2342,8 @@ impl Bathtub21 {
         if !positive21(t, 1.0e15) || !nonnegative21(self.constant_rate, 1.0e6) {
             return None;
         }
-        Some(self.infant.hazard21(t)? + self.constant_rate + self.wear_out.hazard21(t)?)
+        // Individually finite hazards can sum to inf.
+        ok21(self.infant.hazard21(t)? + self.constant_rate + self.wear_out.hazard21(t)?)
     }
 
     /// Survival to time `t`: `exp(-H(t))` with cumulative
@@ -2238,7 +2404,7 @@ pub fn age_replacement_cost_rate21(
     if expected_length <= 0.0 {
         return None;
     }
-    Some(expected_cost / expected_length)
+    ok21(expected_cost / expected_length)
 }
 
 /// Cost rate of run-to-failure (no preventive replacement):
@@ -2248,7 +2414,7 @@ pub fn run_to_failure_cost_rate21(life: Weibull21, failure_cost: f64) -> Option<
     if !positive21(failure_cost, 1.0e15) {
         return None;
     }
-    Some(failure_cost / life.mean21()?)
+    ok21(failure_cost / life.mean21()?)
 }
 
 /// Near-optimal age-replacement interval by a bounded
@@ -2363,7 +2529,10 @@ pub fn renewal_expected21(t: f64, mean_life: f64, variance_life: f64) -> Option<
     }
     let value =
         t / mean_life + (variance_life - mean_life * mean_life) / (2.0 * mean_life * mean_life);
-    Some(value.max(0.0))
+    // The zero clamp applies only to a finite negative:
+    // f64::max(NaN, 0.0) silently claimed zero expected
+    // replacements at overflow extremes (proof 23).
+    ok21(value).map(|v| v.max(0.0))
 }
 
 /// Burn-in decision helper: conditional survival through a
@@ -2458,7 +2627,7 @@ pub fn baud_error_ppm21(actual_baud: f64, target_baud: f64) -> Option<f64> {
     if !positive21(actual_baud, 1.0e9) || !positive21(target_baud, 1.0e9) {
         return None;
     }
-    Some((actual_baud - target_baud) / target_baud * 1.0e6)
+    ok21((actual_baud - target_baud) / target_baud * 1.0e6)
 }
 
 /// Divider giving the closest baud to `target_baud` from
@@ -2562,7 +2731,7 @@ pub fn i2c_transfer_secs21(
         return None;
     }
     let clocks = 9.0 * (payload_bytes as f64 + address_bytes as f64) + overhead_clocks;
-    Some(clocks / clock_hz)
+    ok21(clocks / clock_hz)
 }
 
 /// I2C rise time in nanoseconds from pull-up resistance
@@ -2581,7 +2750,7 @@ pub fn i2c_max_pullup_ohms21(mode: I2cMode21, bus_capacitance_pf: f64) -> Option
     if !positive21(bus_capacitance_pf, 1.0e6) {
         return None;
     }
-    Some(mode.max_rise_ns21() * 1_000.0 / (0.8473 * bus_capacitance_pf))
+    ok21(mode.max_rise_ns21() * 1_000.0 / (0.8473 * bus_capacitance_pf))
 }
 
 /// Seconds for an SPI transfer of `bytes` at `clock_hz`,
@@ -2597,7 +2766,7 @@ pub fn spi_transfer_secs21(
     {
         return None;
     }
-    Some(bytes as f64 * 8.0 / clock_hz + chip_select_overhead_secs)
+    ok21(bytes as f64 * 8.0 / clock_hz + chip_select_overhead_secs)
 }
 
 /// Classic CAN data-frame length in bits for `payload`
@@ -2631,7 +2800,7 @@ pub fn can_bus_load21(frame_bits: u32, frames_per_sec: f64, bitrate: f64) -> Opt
     if !nonnegative21(frames_per_sec, 1.0e9) || !positive21(bitrate, 1.0e9) {
         return None;
     }
-    Some(frame_bits as f64 * frames_per_sec / bitrate)
+    ok21(frame_bits as f64 * frames_per_sec / bitrate)
 }
 
 /// LoRa radio configuration for airtime computation.
@@ -2664,14 +2833,26 @@ impl LoraConfig21 {
     /// 125 kHz bandwidth (symbol time over 16 ms), the
     /// usual Semtech rule.
     pub fn low_data_rate_optimise21(&self) -> bool {
-        self.symbol_ms21().map(|ms| ms > 16.0).unwrap_or(false)
+        // Compare without dividing: at minimum-positive
+        // bandwidth the symbol time overflowed to inf,
+        // symbol_ms21 refused, and the slowest possible
+        // symbol read as not low-data-rate (proof 24).
+        // Symbol ms = 2^SF / BW * 1000 > 16 exactly when
+        // 2^SF * 1000 > 16 * BW.
+        self.valid21()
+            && (1u32 << self.spreading_factor) as f64 * 1_000.0 > 16.0 * self.bandwidth_hz
     }
 
     /// Symbol duration in milliseconds, `2^SF / BW`.
     /// SF7 at 125 kHz is 1.024 ms; SF12 is 32.768 ms.
     pub fn symbol_ms21(&self) -> Option<f64> {
-        self.valid21()
-            .then_some((1u32 << self.spreading_factor) as f64 / self.bandwidth_hz * 1_000.0)
+        // then_some evaluated the shift eagerly: a forged
+        // spreading factor >= 32 panicked before the
+        // validity guard could refuse it (proof 23).
+        if !self.valid21() {
+            return None;
+        }
+        ok21((1u32 << self.spreading_factor) as f64 / self.bandwidth_hz * 1_000.0)
     }
 
     /// Payload symbol count for `payload_bytes` by the
@@ -2712,13 +2893,13 @@ pub fn duty_cycle_min_interval_ms21(airtime_ms: f64, duty_fraction: f64) -> Opti
     if !positive21(airtime_ms, 1.0e9) || !finite_in21(duty_fraction, f64::MIN_POSITIVE, 1.0) {
         return None;
     }
-    Some(airtime_ms / duty_fraction)
+    ok21(airtime_ms / duty_fraction)
 }
 
 /// Maximum messages per hour under a duty-cycle limit.
 pub fn duty_cycle_messages_per_hour21(airtime_ms: f64, duty_fraction: f64) -> Option<f64> {
     let interval = duty_cycle_min_interval_ms21(airtime_ms, duty_fraction)?;
-    Some(3_600_000.0 / interval)
+    ok21(3_600_000.0 / interval)
 }
 
 /// Charge per transmission in milliamp-hours from transmit
@@ -2766,7 +2947,11 @@ pub fn pwm_resolution_bits21(timer_clock_hz: f64, pwm_frequency_hz: f64) -> Opti
         return None;
     }
     let steps = timer_clock_hz / pwm_frequency_hz;
-    (steps >= 1.0).then_some(steps.log2())
+    if steps >= 1.0 {
+        ok21(steps.log2())
+    } else {
+        None
+    }
 }
 
 /// Hobby-servo pulse width in microseconds for an angle,
@@ -2807,7 +2992,7 @@ pub fn audio_buffer_latency_ms21(frames: u64, sample_rate_hz: f64) -> Option<f64
     if frames > 1_000_000_000 || !positive21(sample_rate_hz, 10.0e6) {
         return None;
     }
-    Some(frames as f64 / sample_rate_hz * 1_000.0)
+    ok21(frames as f64 / sample_rate_hz * 1_000.0)
 }
 
 /// Sample frames in a duration at a sample rate.
@@ -2845,7 +3030,7 @@ pub fn secs_per_sample_slip21(sample_rate_hz: f64, relative_ppm: f64) -> Option<
     if relative_ppm == 0.0 {
         return None;
     }
-    Some(1.0 / (sample_rate_hz * relative_ppm.abs() / 1.0e6))
+    ok21(1.0 / (sample_rate_hz * relative_ppm.abs() / 1.0e6))
 }
 
 /// PCM bitrate in bits per second:
@@ -2875,12 +3060,17 @@ pub fn resampled_frames21(input_frames: u64, from_rate_hz: f64, to_rate_hz: f64)
     {
         return None;
     }
-    Some(input_frames as f64 * to_rate_hz / from_rate_hz)
+    ok21(input_frames as f64 * to_rate_hz / from_rate_hz)
 }
 
 /// Video frame duration in milliseconds at `fps`.
 pub fn frame_duration_ms21(fps: f64) -> Option<f64> {
-    positive21(fps, 10_000.0).then_some(1_000.0 / fps)
+    if !positive21(fps, 10_000.0) {
+        return None;
+    }
+    // Subnormal fps overflowed the duration to inf and
+    // poisoned the whole frame-timing cluster (proof 23).
+    ok21(1_000.0 / fps)
 }
 
 /// Exposure time in milliseconds from shutter angle:
@@ -2890,7 +3080,7 @@ pub fn shutter_exposure_ms21(shutter_angle_deg: f64, fps: f64) -> Option<f64> {
     if !finite_in21(shutter_angle_deg, 0.0, 360.0) {
         return None;
     }
-    Some(shutter_angle_deg / 360.0 * frame_duration_ms21(fps)?)
+    ok21(shutter_angle_deg / 360.0 * frame_duration_ms21(fps)?)
 }
 
 /// Shutter angle from exposure time, the inverse.
@@ -2921,7 +3111,7 @@ pub fn ms_until_vsync21(refresh_hz: f64, phase_ms: f64) -> Option<f64> {
         return None;
     }
     let into = phase_ms.rem_euclid(period);
-    Some(if into == 0.0 { 0.0 } else { period - into })
+    ok21(if into == 0.0 { 0.0 } else { period - into })
 }
 
 /// Whole refresh intervals a render taking `render_ms`
@@ -2932,14 +3122,18 @@ pub fn frame_intervals_spanned21(render_ms: f64, refresh_hz: f64) -> Option<u64>
         return None;
     }
     let period = frame_duration_ms21(refresh_hz)?;
-    Some((render_ms / period).ceil() as u64)
+    let intervals = (render_ms / period).ceil();
+    if !intervals.is_finite() || intervals < 1.0 || intervals > u64::MAX as f64 {
+        return None;
+    }
+    Some(intervals as u64)
 }
 
 /// Effective display frame rate when each frame takes
 /// `render_ms` on a `refresh_hz` display.
 pub fn effective_fps21(render_ms: f64, refresh_hz: f64) -> Option<f64> {
     let intervals = frame_intervals_spanned21(render_ms, refresh_hz)?;
-    Some(refresh_hz / intervals as f64)
+    ok21(refresh_hz / intervals as f64)
 }
 
 /// Total input-lag budget in milliseconds: the sum of
@@ -2962,7 +3156,12 @@ pub fn input_lag_total_ms21(components_ms: &[f64]) -> Option<f64> {
 /// 5G NR slot duration in milliseconds for numerology
 /// `mu` (0..=5): `1 / 2^mu` ms, 14 symbols per slot.
 pub fn nr_slot_duration_ms21(numerology: u32) -> Option<f64> {
-    (numerology <= 5).then_some(1.0 / (1u32 << numerology) as f64)
+    // Guard before shifting: then_some shifted eagerly
+    // and panicked at numerology >= 32 (proof 23).
+    if numerology > 5 {
+        return None;
+    }
+    Some(1.0 / (1u32 << numerology) as f64)
 }
 
 /// 5G NR symbol duration in microseconds (slot / 14,
@@ -2974,7 +3173,10 @@ pub fn nr_symbol_duration_us21(numerology: u32) -> Option<f64> {
 /// Subcarrier spacing in kHz for NR numerology `mu`:
 /// `15 * 2^mu` kHz.
 pub fn nr_subcarrier_spacing_khz21(numerology: u32) -> Option<f64> {
-    (numerology <= 5).then_some(15.0 * (1u32 << numerology) as f64)
+    if numerology > 5 {
+        return None;
+    }
+    Some(15.0 * (1u32 << numerology) as f64)
 }
 
 // ---------- traffic-signal timing ----------
@@ -3001,7 +3203,7 @@ impl SignalPhase21 {
         {
             return None;
         }
-        Some(self.flow_veh_h / self.saturation_flow_veh_h)
+        ok21(self.flow_veh_h / self.saturation_flow_veh_h)
     }
 }
 
@@ -3041,7 +3243,18 @@ pub fn green_splits_secs21(
     let mut ratios = Vec::with_capacity(phases.len());
     let mut min_total = 0.0;
     for phase in phases {
-        ratios.push(phase.flow_ratio21()?);
+        // Raw quotient, not flow_ratio21: an overflowing
+        // ratio is rescaled in the log domain below
+        // (proof 11), while flow_ratio21 itself now
+        // refuses non-finite results (proof 23). Field
+        // ranges still gate here.
+        if !nonnegative21(phase.flow_veh_h, 1.0e6)
+            || !positive21(phase.saturation_flow_veh_h, 1.0e6)
+            || !nonnegative21(phase.min_green_secs, 600.0)
+        {
+            return None;
+        }
+        ratios.push(phase.flow_veh_h / phase.saturation_flow_veh_h);
         min_total += phase.min_green_secs;
     }
     if min_total > available {
@@ -3140,7 +3353,7 @@ pub fn degree_of_saturation21(flow_veh_h: f64, capacity_veh_h: f64) -> Option<f6
     if !nonnegative21(flow_veh_h, 1.0e6) || !positive21(capacity_veh_h, 1.0e6) {
         return None;
     }
-    Some(flow_veh_h / capacity_veh_h)
+    ok21(flow_veh_h / capacity_veh_h)
 }
 
 /// HCM uniform delay in seconds per vehicle:
@@ -3181,7 +3394,7 @@ pub fn incremental_delay_secs21(
         return None;
     }
     let term = 8.0 * k_factor * i_factor * degree_x / (capacity_veh_h * period_hours);
-    Some(900.0 * period_hours * ((degree_x - 1.0) + ((degree_x - 1.0).powi(2) + term).sqrt()))
+    ok21(900.0 * period_hours * ((degree_x - 1.0) + ((degree_x - 1.0).powi(2) + term).sqrt()))
 }
 
 /// Signalised-intersection level of service by control

@@ -176,7 +176,11 @@ fn split_lines(text: &str) -> Vec<String> {
 /// non-monotonic indices) — the verifier hosts can run on any
 /// diff, including one received from elsewhere.
 pub fn apply_ops(old_lines: &[String], new_lines: &[String], ops: &[POp]) -> Option<Vec<String>> {
-    if ops.len() > MAX_DIFF_LINES.saturating_mul(2).saturating_add(2) {
+    // Every op consumes an old and/or a new line, so a valid
+    // stream is at most old+new long. The old fixed cap
+    // (2*MAX_DIFF_LINES+2) rejected patience_diff's own
+    // coarse streams past the line cap (proof25).
+    if ops.len() > old_lines.len().saturating_add(new_lines.len()) {
         return None;
     }
     let mut out = Vec::new();

@@ -948,7 +948,18 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             if x.abs() < 1.0 {
                 return Err(CalcError::Domain("asec needs |x| >= 1".into()));
             }
-            mode.from_rad((1.0 / x).acos())
+            // atan(sqrt(x^2-1)) form: acos(1/x) amplified
+            // the reciprocal's rounding near |x| = 1
+            // (3.7e-9 relative at x = 1 + 2^-27, proof25).
+            // (x-1)(x+1) keeps the small factor exact; at
+            // huge |x| it overflows to inf and atan(inf)
+            // = pi/2 is the correctly rounded limit.
+            let t = ((x.abs() - 1.0) * (x.abs() + 1.0)).sqrt().atan();
+            mode.from_rad(if x >= 0.0 {
+                t
+            } else {
+                std::f64::consts::PI - t
+            })
         }
         "acsc" => {
             if x.abs() < 1.0 {
@@ -960,12 +971,29 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             // Range (0, pi), matching atan2(1, x); acot(0) = pi/2.
             mode.from_rad(1.0f64.atan2(x))
         }
-        "sech" => 1.0 / x.cosh(),
+        "sech" => {
+            // exp(ln2-|x|)/(1+exp(-2|x|)) past |x| = 20:
+            // 1/cosh read 0 once cosh overflowed at
+            // |x| >~ 710, although sech(745) is still the
+            // smallest subnormal (proof25).
+            let a = x.abs();
+            if a > 20.0 {
+                (std::f64::consts::LN_2 - a).exp() / (1.0 + (-2.0 * a).exp())
+            } else {
+                1.0 / x.cosh()
+            }
+        }
         "csch" => {
             if x == 0.0 {
                 return Err(CalcError::Domain("csch(0) is undefined".into()));
             }
-            1.0 / x.sinh()
+            // As sech: 1/sinh read 0 past sinh overflow.
+            let a = x.abs();
+            if a > 20.0 {
+                x.signum() * (std::f64::consts::LN_2 - a).exp() / (1.0 - (-2.0 * a).exp())
+            } else {
+                1.0 / x.sinh()
+            }
         }
         "coth" => {
             if x == 0.0 {
@@ -1002,8 +1030,18 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
                 // sinc(1e308) into NaN instead of 0.
                 0.0
             } else {
-                let px = std::f64::consts::PI * x;
-                px.sin() / px
+                // Reduce modulo 2 first (exact remainder),
+                // then to [-1/2, 1/2] by an integer shift:
+                // sin(pi*x) formed directly inherited the
+                // pi*x rounding, so sinc at a nonzero
+                // integer read ~1e-16 instead of exactly 0
+                // and near-integer large x lost the phase
+                // (proof25).
+                let r = x % 2.0;
+                let k = r.round();
+                let d = r - k;
+                let sign = if (k as i32) % 2 == 0 { 1.0 } else { -1.0 };
+                sign * (std::f64::consts::PI * d).sin() / (std::f64::consts::PI * x)
             }
         }
         "lgamma" => return lgamma(x),
@@ -3645,6 +3683,8 @@ mod tests {
         assert!((ev("2airyai(0)") - 2.0 * 0.355_028_053_887_817).abs() < 1e-12);
         // Fresnel past the old |x| <= 20 cap (proof21).
         assert!((ev("fresnelc(100)") - 0.499_999_898_678_817_9).abs() < 1e-12);
+        // Elliptic K at negative m (proof23).
+        assert!((ev("ellipk(-0.5)") - 1.415_737_208_425_956_2).abs() < 1e-12);
         for bad in [
             "airyai(1e999)",
             "expinte1(0)",
@@ -3652,7 +3692,6 @@ mod tests {
             "ci(0)",
             "eta(0)",
             "ellipk(1)",
-            "ellipk(-0.5)",
             "hurwitzzeta(1,1)",
             "hurwitzzeta(2,0)",
             "legendrep(2.5,0.5)",

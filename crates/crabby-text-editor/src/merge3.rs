@@ -265,18 +265,64 @@ fn check_input(name: &str, text: &str) -> Result<(), String> {
 /// precedes (or one past the end at EOF).
 fn hunks(base: &str, side: &str) -> Vec<Hunk> {
     let diff = diff_texts(base, side);
+    // A coarse Myers diff (delete-all/insert-all past its
+    // line cap) groups into one whole-file hunk, turning
+    // disjoint sparse edits into a whole-file conflict
+    // (proof25). Fall back to patience, whose anchors keep
+    // sparse edits separate, when it is not itself coarse.
+    let (ops, new_lines): (Vec<(u8, usize, usize)>, Vec<String>) = if diff.coarse {
+        let patience = crate::patience::patience_diff(base, side);
+        if patience.coarse {
+            (
+                diff.ops
+                    .iter()
+                    .map(|op| match *op {
+                        DiffOp::Equal { old, new } => (0, old, new),
+                        DiffOp::Delete { old } => (1, old, 0),
+                        DiffOp::Insert { new } => (2, 0, new),
+                    })
+                    .collect(),
+                diff.new_lines.clone(),
+            )
+        } else {
+            (
+                patience
+                    .ops
+                    .iter()
+                    .map(|op| match *op {
+                        crate::patience::POp::Equal { old, new } => (0, old, new),
+                        crate::patience::POp::Delete { old } => (1, old, 0),
+                        crate::patience::POp::Insert { new } => (2, 0, new),
+                    })
+                    .collect(),
+                patience.new_lines.clone(),
+            )
+        }
+    } else {
+        (
+            diff.ops
+                .iter()
+                .map(|op| match *op {
+                    DiffOp::Equal { old, new } => (0, old, new),
+                    DiffOp::Delete { old } => (1, old, 0),
+                    DiffOp::Insert { new } => (2, 0, new),
+                })
+                .collect(),
+            diff.new_lines.clone(),
+        )
+    };
     let mut out: Vec<Hunk> = Vec::new();
     let mut cur: Option<Hunk> = None;
     let mut base_pos = 0usize;
-    for op in &diff.ops {
-        match *op {
-            DiffOp::Equal { old, .. } => {
+    for (kind, old, new) in ops {
+        match kind {
+            0 => {
                 if let Some(h) = cur.take() {
                     out.push(h);
                 }
                 base_pos = old + 1;
             }
-            DiffOp::Delete { old } => {
+            1 => {
                 let h = cur.get_or_insert_with(|| Hunk {
                     start: old,
                     end: old,
@@ -285,13 +331,13 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
                 h.end = old + 1;
                 base_pos = old + 1;
             }
-            DiffOp::Insert { new } => {
+            _ => {
                 let h = cur.get_or_insert_with(|| Hunk {
                     start: base_pos,
                     end: base_pos,
                     lines: Vec::new(),
                 });
-                if let Some(line) = diff.new_lines.get(new) {
+                if let Some(line) = new_lines.get(new) {
                     h.lines.push(line.clone());
                 }
             }
@@ -596,7 +642,21 @@ pub fn merge3(
     // Trailing newline: whichever side changed it relative to
     // base wins; if both or neither changed it, ours decides
     // (they agree in the both-changed case by construction).
-    let trailing = if ours_trailing != base_trailing {
+    // Exception (proof23): when the other side APPENDED
+    // lines at EOF, the trailing change was made against
+    // base's last line, not the new last line — applying it
+    // at the new EOF silently ate the appended line's
+    // terminator. The appending side's trailing state wins.
+    let appended_at_eof = |hunks: &[Hunk]| {
+        hunks
+            .iter()
+            .any(|h| h.end == base_lines.len() && h.lines.len() > h.end.saturating_sub(h.start))
+    };
+    let trailing = if ours_trailing != base_trailing && appended_at_eof(&theirs_hunks) {
+        theirs_trailing
+    } else if theirs_trailing != base_trailing && appended_at_eof(&ours_hunks) {
+        ours_trailing
+    } else if ours_trailing != base_trailing {
         ours_trailing
     } else {
         theirs_trailing

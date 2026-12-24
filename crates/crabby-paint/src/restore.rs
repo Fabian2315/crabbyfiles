@@ -89,13 +89,12 @@ impl Psf {
         })
     }
 
-    /// Gaussian PSF, `sigma` in pixels (clamped), radius
-    /// covering about 3 sigma.
+    /// Gaussian PSF, `sigma` in pixels (0.1..=16.0), radius
+    /// covering about 3 sigma. Out-of-range sigma refuses.
     pub fn gaussian(sigma: f32) -> Option<Self> {
-        if !sigma.is_finite() || sigma <= 0.0 {
+        if !(0.1..=16.0).contains(&sigma) {
             return None;
         }
-        let sigma = sigma.clamp(0.1, 16.0);
         let radius = ((sigma * 3.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
         let side = 2 * radius + 1;
         let mut kernel = vec![0.0f32; side * side];
@@ -114,10 +113,12 @@ impl Psf {
     /// coordinates). Samples the segment densely so diagonal
     /// motion has no gaps.
     pub fn motion(length: f32, angle_deg: f32) -> Option<Self> {
-        if !length.is_finite() || !angle_deg.is_finite() || length < 1.0 {
+        if !(1.0..=MAX_PSF_SIDE as f32).contains(&length) || !angle_deg.is_finite() {
             return None;
         }
-        let length = length.clamp(1.0, MAX_PSF_SIDE as f32);
+        // Reduce first, as in filters::motion_blur_kernel:
+        // a huge finite angle must not reach to_radians().
+        let angle_deg = angle_deg.rem_euclid(360.0);
         let radius = ((length / 2.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
         let side = 2 * radius + 1;
         let theta = angle_deg.to_radians();
@@ -149,10 +150,9 @@ impl Psf {
     /// Uniform disk (defocus/bokeh) PSF of `radius` pixels,
     /// anti-aliased at the rim by coverage sampling.
     pub fn disk(radius: f32) -> Option<Self> {
-        if !radius.is_finite() || radius < 0.5 {
+        if !(0.5..=(MAX_PSF_SIDE / 2) as f32).contains(&radius) {
             return None;
         }
-        let radius = radius.clamp(0.5, (MAX_PSF_SIDE / 2) as f32);
         let r = radius.ceil() as usize;
         let side = 2 * r + 1;
         let mut kernel = vec![0.0f32; side * side];
@@ -188,10 +188,9 @@ impl Psf {
     /// `scale` sets the first zero at about `3.83 * scale`
     /// pixels.
     pub fn airy(scale: f32) -> Option<Self> {
-        if !scale.is_finite() || scale <= 0.0 {
+        if !(0.2..=8.0).contains(&scale) {
             return None;
         }
-        let scale = scale.clamp(0.2, 8.0);
         let radius = ((scale * 8.0).ceil() as usize).clamp(1, MAX_PSF_SIDE / 2);
         let side = 2 * radius + 1;
         let mut kernel = vec![0.0f32; side * side];
@@ -364,7 +363,7 @@ pub fn convolve_psf(canvas: &Canvas, psf: &Psf) -> Option<Canvas> {
 }
 
 /// Richardson–Lucy deconvolution of `canvas` blurred by
-/// `psf`. Iterations are clamped to [`MAX_RL_ITERATIONS`];
+/// `psf`. Iterations must be in 1..=[`MAX_RL_ITERATIONS`];
 /// more iterations sharpen more but amplify noise — 10–50
 /// is the useful range for photographs. The estimate stays
 /// non-negative by construction.
@@ -372,8 +371,11 @@ pub fn richardson_lucy(canvas: &Canvas, psf: &Psf, iterations: u32) -> Option<Ca
     if !psf.is_valid() {
         return None;
     }
+    if iterations == 0 || iterations > MAX_RL_ITERATIONS {
+        return None;
+    }
     let (w, h, observed) = channels(canvas)?;
-    let iters = iterations.clamp(1, MAX_RL_ITERATIONS);
+    let iters = iterations;
     if !work_ok(w * h, psf, iters.saturating_mul(2)) {
         return None;
     }
@@ -433,7 +435,7 @@ fn fft2(data: &mut [(f64, f64)], w: usize, h: usize, inverse: bool) -> bool {
 /// to powers of two, so the convolution is circular —
 /// expect some wrap-around at the edges on strong blurs.
 pub fn wiener_deconvolve(canvas: &Canvas, psf: &Psf, noise_to_signal: f32) -> Option<Canvas> {
-    if !noise_to_signal.is_finite() || noise_to_signal <= 0.0 || !psf.is_valid() {
+    if !(1e-8..=1.0).contains(&noise_to_signal) || !psf.is_valid() {
         return None;
     }
     let (w, h, rgb) = channels(canvas)?;
@@ -458,7 +460,7 @@ pub fn wiener_deconvolve(canvas: &Canvas, psf: &Psf, noise_to_signal: f32) -> Op
     if !fft2(&mut psf_spec, pw, ph, false) {
         return None;
     }
-    let k = noise_to_signal.clamp(1e-8, 1.0) as f64;
+    let k = noise_to_signal as f64;
     let mut out = [
         vec![0.0f32; w * h],
         vec![0.0f32; w * h],
@@ -516,12 +518,13 @@ pub fn non_local_means(
     search_radius: u32,
     h: f32,
 ) -> Option<Canvas> {
-    if !h.is_finite() || h <= 0.0 {
+    if !(1e-4..=2.0).contains(&h) || patch_radius > MAX_NLM_PATCH || search_radius > MAX_NLM_SEARCH
+    {
         return None;
     }
     let (w, hgt, rgb) = channels(canvas)?;
-    let pr = patch_radius.min(MAX_NLM_PATCH) as i32;
-    let sr = search_radius.min(MAX_NLM_SEARCH) as i32;
+    let pr = patch_radius as i32;
+    let sr = search_radius as i32;
     let patch = (2 * pr + 1) as usize;
     let search = (2 * sr + 1) as usize;
     let work = (w * hgt)
@@ -530,7 +533,7 @@ pub fn non_local_means(
     if work > 1_073_741_824 {
         return None;
     }
-    let h2 = (h.clamp(1e-4, 2.0) as f64).powi(2);
+    let h2 = (h as f64).powi(2);
     let at = |field: &[f32], x: i32, y: i32| -> f32 {
         field[y.clamp(0, hgt as i32 - 1) as usize * w + x.clamp(0, w as i32 - 1) as usize]
     };
@@ -589,18 +592,18 @@ pub fn non_local_means(
 /// Total-variation denoising (Rudin–Osher–Fatemi) by
 /// Chambolle's dual projection. `lambda` is the fidelity
 /// weight: smaller `lambda` flattens more (typical
-/// `0.02..=0.2` for values in `0..=1`). Iterations clamped
-/// to [`MAX_TV_ITERATIONS`], work capped.
+/// `0.02..=0.2` for values in `0..=1`). Lambda must be in
+/// 1e-4..=10.0 and iterations in 1..=[`MAX_TV_ITERATIONS`];
+/// work capped.
 pub fn tv_denoise(canvas: &Canvas, lambda: f32, iterations: u32) -> Option<Canvas> {
-    if !lambda.is_finite() || lambda <= 0.0 {
+    if !(1e-4..=10.0).contains(&lambda) || iterations == 0 || iterations > MAX_TV_ITERATIONS {
         return None;
     }
     let (w, h, rgb) = channels(canvas)?;
-    let iters = iterations.clamp(1, MAX_TV_ITERATIONS) as usize;
+    let iters = iterations as usize;
     if (w * h).checked_mul(iters).map_or(true, |x| x > 536_870_912) {
         return None;
     }
-    let lambda = lambda.clamp(1e-4, 10.0);
     let tau = 0.02f32; // Chambolle step, <= 1/8 for stability
     let mut out = [
         vec![0.0f32; w * h],
@@ -656,8 +659,11 @@ pub fn tv_denoise(canvas: &Canvas, lambda: f32, iterations: u32) -> Option<Canva
 /// impulse; pixels that are not impulses pass through
 /// unchanged, so detail survives.
 pub fn adaptive_median(canvas: &Canvas, max_radius: u32) -> Option<Canvas> {
+    if max_radius == 0 || max_radius > 8 {
+        return None;
+    }
     let (w, h, rgb) = channels(canvas)?;
-    let max_r = max_radius.clamp(1, 8) as i32;
+    let max_r = max_radius as i32;
     // Charge what actually runs (proof round 8): 3
     // channels x every radius 1..=max_r (a flat image
     // grows the window at every pixel), not one max-size

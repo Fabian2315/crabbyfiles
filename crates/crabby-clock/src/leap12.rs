@@ -195,6 +195,17 @@ impl Rrule2 {
         if self.count.is_some() && self.until_unix.is_some() {
             return false;
         }
+        // UNTIL must lie in the range the parser can
+        // produce (0000-01-01T00:00:00Z..=
+        // 9999-12-31T23:59:59Z); a forged i64-extreme UNTIL
+        // expanded as if real while format_rrule2 silently
+        // dropped it (proof 23).
+        if self
+            .until_unix
+            .is_some_and(|u| !(-62_167_219_200..=253_402_300_799).contains(&u))
+        {
+            return false;
+        }
         // Length caps before any scan of the lists: the
         // duplicate check below is quadratic, so an oversized
         // hand-built list must be refused by length alone,

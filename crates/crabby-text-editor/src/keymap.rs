@@ -927,14 +927,24 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
     let mut register: Option<char> = None;
     let mut recording = false;
     let mut insert_text = String::new();
+    // Count before an insert-entry key repeats the inserted
+    // text (`3ihello<Esc>` inserts it three times, proof25).
+    let mut insert_repeat = 1usize;
     let mut i = 0usize;
 
     let take_count = |count: &mut Option<usize>| count.take().unwrap_or(1).min(MAX_COUNT);
-    let flush_insert = |plan: &mut KeymapPlan, buf: &mut String| {
+    let flush_insert = |plan: &mut KeymapPlan, buf: &mut String, repeat: &mut usize| {
         if !buf.is_empty() {
+            let text = std::mem::take(buf);
+            let repeats = (*repeat).min(1_048_576 / text.len().max(1));
+            if repeats < *repeat {
+                plan.warnings
+                    .push("insert repeat truncated at size cap".into());
+            }
             plan.actions
-                .push(PlannedAction::InsertText(std::mem::take(buf)));
+                .push(PlannedAction::InsertText(text.repeat(repeats.max(1))));
         }
+        *repeat = 1;
     };
 
     while i < tokens.len() {
@@ -945,21 +955,21 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
         if mode == VimMode::Insert {
             match token {
                 VimToken::Stroke(s) if s.key == Key::Escape => {
-                    flush_insert(&mut plan, &mut insert_text);
+                    flush_insert(&mut plan, &mut insert_text, &mut insert_repeat);
                     plan.actions.push(PlannedAction::ExitToNormal);
                     mode = VimMode::Normal;
                 }
                 VimToken::Stroke(s) if s.key == Key::Enter => insert_text.push('\n'),
                 VimToken::Stroke(s) if s.key == Key::Tab => insert_text.push('\t'),
                 VimToken::Stroke(s) if s.key == Key::Backspace => {
-                    flush_insert(&mut plan, &mut insert_text);
+                    flush_insert(&mut plan, &mut insert_text, &mut insert_repeat);
                     plan.actions.push(PlannedAction::DeleteChar {
                         count: 1,
                         backward: true,
                     });
                 }
                 VimToken::Stroke(s) if s.ctrl && s.key == Key::Char('w') => {
-                    flush_insert(&mut plan, &mut insert_text);
+                    flush_insert(&mut plan, &mut insert_text, &mut insert_repeat);
                     plan.actions.push(PlannedAction::Command {
                         name: "delete-word-backward",
                         count: 1,
@@ -967,7 +977,7 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
                 }
                 VimToken::Char(c) => insert_text.push(c),
                 VimToken::Stroke(s) => {
-                    flush_insert(&mut plan, &mut insert_text);
+                    flush_insert(&mut plan, &mut insert_text, &mut insert_repeat);
                     plan.actions.push(PlannedAction::Unsupported {
                         input: s.format(),
                         reason: "special key in insert mode is host-defined".into(),
@@ -1266,6 +1276,20 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
             continue;
         }
 
+        // A key that is not a motion/text-object/operator
+        // cancels a pending operator and does not execute
+        // (proof25: `dxw` deleted a char and then a word).
+        if operator.is_some() {
+            let (op, _, _) = operator.take().unwrap();
+            plan.warnings.push(format!(
+                "{c} is not a motion; {} operator cancelled",
+                op.name()
+            ));
+            count = None;
+            register = None;
+            continue;
+        }
+
         // Everything else, by key.
         let n = take_count(&mut count);
         match c {
@@ -1279,6 +1303,7 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
                     _ => InsertAt::NewLineAbove,
                 };
                 plan.actions.push(PlannedAction::EnterInsert { at });
+                insert_repeat = n;
                 mode = VimMode::Insert;
             }
             'v' | 'V' => {
@@ -1470,6 +1495,8 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
                             break;
                         }
                         VimToken::Char(ch) => text.push(ch),
+                        VimToken::Stroke(s) if s.key == Key::Space => text.push(' '),
+                        VimToken::Stroke(s) if s.key == Key::Tab => text.push('\t'),
                         VimToken::Stroke(s) => text.push_str(&s.format()),
                     }
                     i += 1;
@@ -1508,7 +1535,7 @@ pub fn plan_vim(input: &str, start: VimMode) -> Result<KeymapPlan, String> {
         }
     }
 
-    flush_insert(&mut plan, &mut insert_text);
+    flush_insert(&mut plan, &mut insert_text, &mut insert_repeat);
     if let Some((op, _, _)) = operator {
         plan.complete = false;
         plan.pending = Some(format!("motion or text object after {}", op.name()));

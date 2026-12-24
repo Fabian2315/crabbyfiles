@@ -474,12 +474,29 @@ impl ForegroundAppSource for ForegroundAppFeed {
 }
 
 fn validate_app(app: &str) -> Result<(), String> {
-    if app.is_empty() || app.len() > 96 || app.chars().any(char::is_control) {
+    // Exact identity (proof25): no surrounding whitespace,
+    // no spoof/format characters, and the reserved marker
+    // is refused in any case.
+    let spoof = app.chars().any(|c| {
+        c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            || matches!(c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    });
+    if app.is_empty() || app.len() > 96 || spoof {
         return Err(format!(
-            "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)"
+            "invalid app: {app:?} (non-empty, at most 96 bytes, no control or spoof characters)"
         ));
     }
-    if app == "none" {
+    // Padded/case variants of the reserved marker are
+    // still the marker (proof25), though other padded
+    // identities stay exact and legal.
+    if app.trim().eq_ignore_ascii_case("none") {
         return Err("invalid app: \"none\" is reserved for no app foregrounded".into());
     }
     Ok(())
@@ -2341,5 +2358,35 @@ mod tests {
         assert_eq!(reading.app, None);
         assert_eq!(reading.origin, ForegroundAppOrigin::Disabled);
         assert_eq!(reading.error, None);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_reserved_and_spoof_identities_refused() {
+        for bad in [
+            "None",
+            "NONE",
+            " none",
+            "none ",
+            "app\u{202e}",
+            "\u{a0}app",
+            "app\u{200b}",
+        ] {
+            assert!(render_foreground_app(Some(bad), 1, 0).is_err(), "{bad:?}");
+            assert!(
+                validate_foreground_app_alias(bad, "chrome").is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                validate_foreground_app_alias("producer", bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(render_foreground_app(Some("Reader: Kids"), 1, 0).is_ok());
+        let seam = "crabby-foreground-app 1\napp\tNone\nwriter-pid\t1\nupdated-epoch-secs\t0\n";
+        assert!(parse_foreground_app(seam).is_err());
     }
 }

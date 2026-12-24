@@ -1463,12 +1463,16 @@ pub fn cauchy_quantile(p: f64, x0: f64, gamma: f64) -> Option<f64> {
     // Reciprocal-tan form near the poles: tan(pi*(p-1/2))
     // rounds the argument near pi/2, losing the distance
     // 1-p (relative error ~1e-4 at p = 1 - 1e-12).
-    let t = if p > 0.5 {
+    // Near the median the pole form rounds pi*(1-p)
+    // against its pi/2 distance (~8e-6 relative at
+    // p = 1/2 + 1e-12, proof25); tan(pi*(p-1/2)) with
+    // p-1/2 exact (Sterbenz) is accurate there.
+    let t = if (p - 0.5).abs() < 0.25 {
+        (std::f64::consts::PI * (p - 0.5)).tan()
+    } else if p > 0.5 {
         1.0 / (std::f64::consts::PI * (1.0 - p)).tan()
-    } else if p < 0.5 {
-        -1.0 / (std::f64::consts::PI * p).tan()
     } else {
-        0.0
+        -1.0 / (std::f64::consts::PI * p).tan()
     };
     fin(x0 + gamma * t)
 }
@@ -1540,7 +1544,17 @@ pub fn logistic_quantile(p: f64, mu: f64, s: f64) -> Option<f64> {
     if !(positive(s) && mu.is_finite() && p > 0.0 && p < 1.0) {
         return None;
     }
-    fin(mu + s * (p / (1.0 - p)).ln())
+    // 2*atanh(2p-1) near the median: ln(p/(1-p)) inherited
+    // the ratio rounding (~2e-12 relative at p = 1/2+1e-12,
+    // proof25). Away from it, ln p - ln(1-p) (1-p exact
+    // for p > 1/2).
+    let d = 2.0 * p - 1.0;
+    let q = if d.abs() < 0.5 {
+        2.0 * d.atanh()
+    } else {
+        p.ln() - (1.0 - p).ln()
+    };
+    fin(mu + s * q)
 }
 
 /// Pareto (type I) pdf/cdf/quantile: scale xm > 0, shape alpha.
@@ -1755,7 +1769,18 @@ pub fn gumbel_quantile(p: f64, mu: f64, beta: f64) -> Option<f64> {
     if !(positive(beta) && mu.is_finite() && p > 0.0 && p < 1.0) {
         return None;
     }
-    fin(mu - beta * (-p.ln()).ln())
+    // Near p = e^-1 the quantile is 0 and -ln p rounds
+    // against 1 (~5e-6 relative at p = e^-1 + 1e-12,
+    // proof25); recompute both logs in BigFloat there.
+    let u = -p.ln();
+    if (u - 1.0).abs() < 0.01 {
+        use crate::leap14::{bigfloat_ln, BigFloat};
+        let prec = 192usize;
+        let ln_p = bigfloat_ln(&BigFloat::from_f64(p, prec)?)?;
+        let q = bigfloat_ln(&ln_p.neg())?.neg().to_f64()?;
+        return fin(mu + beta * q);
+    }
+    fin(mu - beta * u.ln())
 }
 
 // ---------- nonparametric / time-series statistics ----------

@@ -374,7 +374,11 @@ impl QuickState {
     fn plan_inner(&self, change: Change, force: bool) -> Option<MutationPlan> {
         let (title, summary, steps, command, reversible) = match &change {
             Change::Toggle(t, on) => {
-                if self.get(*t) == *on && !force {
+                // No no-op success from incoherent state
+                // (proof24): airplane on with a radio on is
+                // not "already set" for that radio.
+                let incoherent = self.airplane && (self.wifi || self.bluetooth);
+                if self.get(*t) == *on && !force && !incoherent {
                     return None;
                 }
                 let verb = if *on { "Turn on" } else { "Turn off" };
@@ -430,8 +434,13 @@ impl QuickState {
             }
             Change::Slider(s, v) => {
                 let v = s.clamp(*v as i32);
-                if self.slider(*s) == v && !(*s == Slider::Volume && self.muted && v > 0) && !force
-                {
+                // Raw forged percent (>100) clamps for display
+                // but is not "already set" (proof24).
+                let raw = match s {
+                    Slider::Brightness => self.brightness,
+                    Slider::Volume => self.volume,
+                };
+                if raw == v && !(*s == Slider::Volume && self.muted && v > 0) && !force {
                     return None;
                 }
                 let (steps, command) = match s {
@@ -1035,6 +1044,17 @@ impl QuickState {
                     // One airplane change remembers both radios,
                     // instead of two radio changes losing them.
                     out.push(Change::Toggle(Toggle::Airplane, true));
+                } else if self.airplane && (self.wifi || self.bluetooth) {
+                    // Forged airplane-on with a radio still on
+                    // (proof23): empty would claim radios already
+                    // off, and an airplane-on change no-ops in
+                    // plan(), so name the radios explicitly.
+                    if self.wifi {
+                        out.push(Change::Toggle(Toggle::Wifi, false));
+                    }
+                    if self.bluetooth {
+                        out.push(Change::Toggle(Toggle::Bluetooth, false));
+                    }
                 }
             }
             ToggleGroup::Focus | ToggleGroup::Display => {
@@ -2085,5 +2105,21 @@ mod proof22_tests {
         s.night_schedule = Some(DaySchedule::new(19 * 60, 7 * 60));
         assert_eq!(s.schedule_status(2640).night_light, None);
         assert!(s.schedule_changes(2640).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_group_master_radios_off_forged_airplane_on_radio_on() {
+        let mut s = QuickState::default();
+        s.airplane = true;
+        s.wifi = true;
+        let changes = s.group_master_changes(ToggleGroup::Radios, false);
+        assert!(
+            changes.contains(&Change::Toggle(Toggle::Wifi, false)),
+            "radios-off claimed already matched with wifi on: {changes:?}"
+        );
     }
 }

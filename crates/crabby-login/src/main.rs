@@ -2437,8 +2437,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let n: i32 = v
                     .parse()
                     .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
-                if !(-840..=840).contains(&n) {
-                    return Err(format!("--offset-min out of range -840..=840, got {n}"));
+                if !(-720..=840).contains(&n) {
+                    return Err(format!("--offset-min out of range -720..=840, got {n}"));
                 }
                 a.offset_min = Some(n);
             }
@@ -3262,5 +3262,16 @@ mod proof18_tests {
                 "failed layout persisted"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    #[test]
+    fn proof23_offset_below_minus_twelve_hours_refused() {
+        let p = |v: &[&str]| super::parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--offset-min", "-800"]).is_err());
+        assert!(p(&["--offset-min", "-720"]).is_ok());
+        assert!(p(&["--offset-min", "840"]).is_ok());
     }
 }

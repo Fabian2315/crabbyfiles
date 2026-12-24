@@ -2132,6 +2132,28 @@ impl AgentApi {
             );
             return Err(e);
         }
+        // An extensionless shebang script is a shell/
+        // interpreter string in a file whatever its name:
+        // the kernel runs the interpreter in the #! line
+        // (proof25). Judge the resolved file's magic, not
+        // only its name.
+        if has_shebang(&spawn_program) {
+            let e = format!(
+                "refusing to run {}: script files are not agent-runnable",
+                program_basename(&spawn_program)
+            );
+            self.log(
+                now,
+                "run_argv",
+                format!(
+                    "refused resolved program {}: {e}",
+                    program_basename(&spawn_program)
+                ),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         // The session kind is only the tab's profile label; the
         // spawned program is exactly the resolved `program`
         // plus `args`. On Unix a bare name is pinned to the
@@ -2371,6 +2393,18 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "chrt",
     "prlimit",
     "systemd-run",
+    // Exec-capable wrappers missing from the list
+    // (proof24): each runs the next argv as a command.
+    "pkexec",
+    "time",
+    "setpriv",
+    "capsh",
+    "direnv",
+    "rustup",
+    "ssh-agent",
+    "dbus-launch",
+    "gjs",
+    "batch",
     "dbus-run-session",
     "flatpak",
     "snap",
@@ -2782,6 +2816,18 @@ const REFUSED_EXTENSIONS: &[&str] = &[
     "rpm", "pkg", "dmg", "iso", "wasm",
 ];
 
+/// True when the resolved file starts with a `#!` line:
+/// executing it runs the named interpreter on the file's
+/// text, which is the script execution the denylist
+/// refuses by extension (proof25).
+fn has_shebang(path: &str) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| &magic == b"#!")
+}
+
 fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     // Caps first: content scans below must be bounded work,
     // not proportional to a hostile argv (proof 14).
@@ -2887,6 +2933,10 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         || REFUSED_PROGRAMS.contains(&base.as_str())
         || base.starts_with("ld-linux")
         || base.starts_with("ld.so")
+        // musl/other dynamic loaders execute their argv
+        // program just like ld-linux (proof23).
+        || (base.starts_with("ld-") && base.contains(".so"))
+        || (base.starts_with("ld") && base.contains(".so."))
         || base.starts_with("qemu-")
         // `mkfs.ext4` does not reduce to `mkfs` under the
         // stem loop; `git-lfs`/`docker-compose` are the
@@ -2898,7 +2948,7 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         || base.starts_with("docker-")
         || ["-gcc", "-g++", "-cc", "-clang", "-clang++"]
             .iter()
-            .any(|suffix| base.ends_with(suffix))
+            .any(|suffix| base.ends_with(suffix) || stem.ends_with(suffix))
         // Windows 8.3 short names (`POWERS~1.EXE`) resolve
         // to the long program; no legitimate program name
         // needs a `~<digit>` stem (proof16 supplement).

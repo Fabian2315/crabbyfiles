@@ -599,13 +599,23 @@ impl<'a> Ctx<'a> {
                 }
                 "properties" | "dependentSchemas" => match as_obj(v) {
                     Some(defs) => {
+                        // Index the instance once (proof25:
+                        // a linear get per declared property
+                        // was quadratic on wide objects).
+                        let index: std::collections::HashMap<&str, &V> = obj
+                            .into_iter()
+                            .flatten()
+                            .map(|(name, value)| (name.as_str(), value))
+                            .collect();
                         let list = defs.iter().filter_map(|(name, sub)| {
                             if k == "properties" {
-                                i.get(name).map(|value| {
-                                    (Some(name.clone()), k, Some(name.clone()), sub, value)
+                                index.get(name.as_str()).map(|value| {
+                                    (Some(name.clone()), k, Some(name.clone()), sub, *value)
                                 })
                             } else {
-                                i.get(name).map(|_| (None, k, Some(name.clone()), sub, i))
+                                index
+                                    .get(name.as_str())
+                                    .map(|_| (None, k, Some(name.clone()), sub, i))
                             }
                         });
                         ok &= self.fold(list)?;
@@ -851,7 +861,19 @@ fn infer_values(values: &[&V], opts: &InferOptions, steps: &mut u64) -> Result<V
     if opts.enum_max_distinct > 0 && values.len() >= 2 && values.iter().all(scalar) {
         let mut distinct: Vec<&V> = Vec::new();
         for v in values {
-            seq!(*steps += distinct.len() as u64; when!(!distinct.iter().any(|d| d.json_eq(v)), distinct.push(v)););
+            // Early exit past the enum cap (proof25: all
+            // distinct scalars were collected pairwise, and
+            // the step budget was never checked in the loop).
+            if distinct.len() > opts.enum_max_distinct {
+                break;
+            }
+            *steps += distinct.len() as u64;
+            if *steps > MAX_SCHEMA_STEPS {
+                return err("inference step budget exceeded");
+            }
+            if !distinct.iter().any(|d| d.json_eq(v)) {
+                distinct.push(v);
+            }
         }
         if distinct.len() <= opts.enum_max_distinct {
             seq!(let values = distinct.iter().map(|v| (*v).clone()).collect(); return Ok(V::Object(vec![kv("enum", V::Array(values))])););
@@ -865,12 +887,31 @@ fn infer_values(values: &[&V], opts: &InferOptions, steps: &mut u64) -> Result<V
     seq!(let type_value = match types[..] { [one] => js(one), _ => V::Array(types.iter().map(|t| js(t)).collect()), };);
     seq!(let mut members = vec![kv("type", type_value)]; let objects: Vec<&Members> = values.iter().filter_map(|v| as_obj(v)).collect(););
     if !objects.is_empty() {
+        // One-pass grouping (proof25: keys.contains plus a
+        // linear get per key per object was quadratic on
+        // wide objects).
         let mut keys: Vec<&str> = Vec::new();
-        seq!(objects .iter() .flat_map(|o| o.iter()) .for_each(|(key, _)| when!(!keys.contains(&key.as_str()), keys.push(key.as_str()))););
-        seq!(*steps += (keys.len() * objects.len()) as u64; let (mut props, mut required) = (Vec::new(), Vec::new()););
+        let mut by_key: std::collections::HashMap<&str, Vec<&V>> = std::collections::HashMap::new();
+        for object in &objects {
+            for (key, value) in object.iter() {
+                let entry = by_key.entry(key.as_str()).or_insert_with(|| {
+                    keys.push(key.as_str());
+                    Vec::new()
+                });
+                entry.push(value);
+            }
+        }
+        *steps += (keys.len() * objects.len()) as u64;
+        if *steps > MAX_SCHEMA_STEPS {
+            return err("inference step budget exceeded");
+        }
+        let (mut props, mut required) = (Vec::new(), Vec::new());
         for key in &keys {
-            let present: Vec<&V> = values.iter().filter_map(|v| v.get(key)).collect();
-            seq!(when!(present.len() == objects.len(), required.push(js(key))); props.push(kv(key, infer_values(&present, opts, steps)?)););
+            let present = &by_key[key];
+            if present.len() == objects.len() {
+                required.push(js(key));
+            }
+            props.push(kv(key, infer_values(present, opts, steps)?));
         }
         seq!(when!( !props.is_empty(), members.push(kv("properties", V::Object(props))) ););
         seq!(when!( !required.is_empty(), members.push(kv("required", V::Array(required))) ););

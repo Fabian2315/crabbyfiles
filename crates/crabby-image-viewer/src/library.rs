@@ -1077,19 +1077,42 @@ impl PhotoLibrary {
         // Final uniqueness pass: a folder literally named
         // like another folder's qualified name (or a month
         // qualifier colliding with a folder) still produced
-        // two albums sharing one name.
+        // two albums sharing one name. User album names are
+        // identity (lookup verbs key on them), so a derived
+        // album that collides with one created earlier --
+        // e.g. user "Coast (/a/Coast)" before the colliding
+        // Coast folders arrived -- yields, never the user
+        // album: its displayed name must round-trip.
+        let user_names: std::collections::HashSet<String> = albums
+            .iter()
+            .filter(|a| matches!(a.kind, AlbumKind::User))
+            .map(|a| a.name.trim().to_lowercase())
+            .collect();
         let mut seen_names: std::collections::HashSet<String> = Default::default();
+        let mut seen_user: std::collections::HashSet<String> = Default::default();
         for album in &mut albums {
-            if !seen_names.insert(album.name.trim().to_lowercase()) {
+            let key = album.name.trim().to_lowercase();
+            let is_user = matches!(album.kind, AlbumKind::User);
+            let collides = if is_user {
+                !seen_user.insert(key.clone())
+            } else {
+                seen_names.contains(&key) || user_names.contains(&key)
+            };
+            if collides {
                 let mut n = 2usize;
                 loop {
                     let candidate = format!("{} ({n})", album.name.trim());
-                    if seen_names.insert(candidate.trim().to_lowercase()) {
+                    let candidate_key = candidate.trim().to_lowercase();
+                    if !seen_names.contains(&candidate_key) && !user_names.contains(&candidate_key)
+                    {
+                        seen_names.insert(candidate_key);
                         album.name = candidate;
                         break;
                     }
                     n += 1;
                 }
+            } else {
+                seen_names.insert(key);
             }
         }
         albums

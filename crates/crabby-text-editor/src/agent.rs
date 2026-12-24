@@ -88,7 +88,7 @@ use crate::table_ops::{infer_schema, ColumnSchema};
 use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
 use crate::tsquery::{query_report as ts_query_report, QueryReport};
 use crate::unicode_audit::{audit_unicode, UnicodeAudit};
-use crate::{Document, Editor};
+use crate::{Document, Editor, Language};
 use std::path::{Path, PathBuf};
 
 /// Cap on matches returned by one search.
@@ -255,6 +255,26 @@ impl AgentApi {
         if self.permissions.can_read {
             Ok(())
         } else {
+            Err("permission denied: agent may not read editor state".into())
+        }
+    }
+
+    /// read_gate for &mut verbs: a permission denial is
+    /// audited like every other refusal (proof23 batch 2:
+    /// these verbs logged successes and content refusals
+    /// but left no trail on denial). The &self readers
+    /// (health/list_tabs) cannot log and keep read_gate.
+    fn read_gate_audited(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.permissions.can_read {
+            Ok(())
+        } else {
+            self.log(
+                now,
+                action,
+                "refused: permission denied (can_read)".into(),
+                false,
+                "no state changed",
+            );
             Err("permission denied: agent may not read editor state".into())
         }
     }
@@ -1691,7 +1711,10 @@ impl AgentApi {
 
     /// Save a tab to `path`. Needs `can_save` and confirmation;
     /// refuses to overwrite an existing file that is not the
-    /// tab's own path, and the parent directory must exist.
+    /// tab's own path, refuses a path another tab owns (even
+    /// when the file was deleted since it was opened —
+    /// proof24: two tabs must not end up owning one path),
+    /// and the parent directory must exist.
     pub fn save_as(
         &mut self,
         tab: usize,
@@ -1706,6 +1729,19 @@ impl AgentApi {
             std::fs::canonicalize(p).ok() == std::fs::canonicalize(path).ok()
                 && std::fs::canonicalize(path).is_ok()
         });
+        if path_owned_by_other_tab(&self.editor, tab, path) {
+            self.log(
+                now,
+                "save_as",
+                format!("refused save_as from tab {tab}: target owned by another tab"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "target path is owned by another tab; save_as never takes over another tab's path"
+                    .into(),
+            );
+        }
         // symlink_metadata, not exists(): a dangling symlink
         // must not be followed into creating a file at its
         // target, outside the directory the caller named.
@@ -1738,9 +1774,12 @@ impl AgentApi {
     /// in-memory edit: trim trailing whitespace per line,
     /// collapse runs of 3+ blank lines to one blank line, and
     /// end a non-empty document with exactly one newline.
-    /// Indentation and content are never rewritten, so this is
-    /// safe for any language. Returns whether text changed;
-    /// a no-op does not dirty the tab or push undo history.
+    /// Indentation and content are never rewritten:
+    /// language-aware (proof24) so Python triple-quoted
+    /// literal content and Markdown hard breaks / fenced
+    /// code survive byte-identical. Returns whether text
+    /// changed; a no-op does not dirty the tab or push undo
+    /// history.
     pub fn format_document(
         &mut self,
         tab: usize,
@@ -1750,7 +1789,10 @@ impl AgentApi {
         self.gate("format_document", confirmed, now)?;
         self.doc_or_err("format_document", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
-        let formatted = format_whitespace(&self.editor.tabs[tab].text);
+        let formatted = format_whitespace(
+            &self.editor.tabs[tab].text,
+            self.editor.tabs[tab].language(),
+        );
         if formatted == self.editor.tabs[tab].text {
             self.log(
                 now,
@@ -1893,8 +1935,16 @@ impl AgentApi {
         self.doc_or_err("sort_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.sort_lines(descending);
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1925,8 +1975,16 @@ impl AgentApi {
         self.doc_or_err("trim_trailing_whitespace", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let changed = doc.trim_trailing_whitespace();
+        if changed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1946,8 +2004,16 @@ impl AgentApi {
         self.doc_or_err("reverse_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.reverse_lines();
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -1971,8 +2037,16 @@ impl AgentApi {
         self.doc_or_err("remove_duplicate_lines", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let removed = doc.remove_duplicate_lines();
+        if removed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2061,8 +2135,16 @@ impl AgentApi {
         }
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let changed = doc.convert_indentation(to_tabs, width);
+        if changed == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2105,8 +2187,16 @@ impl AgentApi {
         }
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let adjusted = doc.adjust_number(delta);
+        if adjusted == 0 {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2131,8 +2221,16 @@ impl AgentApi {
         self.doc_or_err("transpose_chars", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.transpose_chars();
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2255,7 +2353,7 @@ impl AgentApi {
         query: &str,
         now: i64,
     ) -> Result<Vec<(usize, String, i32)>, String> {
-        self.read_gate()?;
+        self.read_gate_audited("fuzzy_rank_tabs", now)?;
         let titles: Vec<String> = self.editor.tabs.iter().map(|d| d.title()).collect();
         let ranked = fuzzy_rank(query, &titles, 50);
         let out: Vec<(usize, String, i32)> = ranked
@@ -2306,8 +2404,16 @@ impl AgentApi {
         self.doc_or_err("sort_lines_mode", tab, now)?;
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
+        // Document-scoped: collapse the selection so the
+        // verb cannot act on it alone, but restore it on
+        // a no-op (proof23 batch 2: selection loss is not
+        // undoable, and a no-op changed no state).
+        let saved_selection = (doc.anchor, doc.cursor);
         doc.anchor = doc.cursor;
         let done = doc.sort_lines_mode(mode, descending, unique);
+        if !done {
+            (doc.anchor, doc.cursor) = saved_selection;
+        }
         doc.reseed_multi();
         self.log(
             now,
@@ -2569,7 +2675,7 @@ impl AgentApi {
     /// caller-supplied, so this needs only `can_read`; the
     /// abbreviation itself is never audited, only sizes.
     pub fn emmet_expand(&mut self, abbr: &str, now: i64) -> Result<Expansion, String> {
-        self.read_gate()?;
+        self.read_gate_audited("emmet_expand", now)?;
         match expand_emmet(abbr) {
             Ok(expansion) => {
                 self.log(
@@ -2606,7 +2712,7 @@ impl AgentApi {
         output: &str,
         now: i64,
     ) -> Result<QuickfixParseReport, String> {
-        self.read_gate()?;
+        self.read_gate_audited("quickfix_parse", now)?;
         const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
         if output.len() > MAX_OUTPUT_BYTES {
             self.log(
@@ -2953,7 +3059,7 @@ impl AgentApi {
         sequence: &str,
         now: i64,
     ) -> Result<KeymapPlan, String> {
-        self.read_gate()?;
+        self.read_gate_audited("keymap_plan", now)?;
         match plan_keymap(profile, sequence) {
             Ok(plan) => {
                 self.log(
@@ -2997,7 +3103,7 @@ impl AgentApi {
         repeat: usize,
         now: i64,
     ) -> Result<PlaybackPlan, String> {
-        self.read_gate()?;
+        self.read_gate_audited("macro_plan", now)?;
         let result = MacroLibrary::from_text(definition)
             .and_then(|library| expand_macro(&library, entry, repeat));
         match result {
@@ -3487,7 +3593,22 @@ impl AgentApi {
         self.body_gate("ts_query_tab", tab, now)?;
         self.doc_or_err("ts_query_tab", tab, now)?;
         let text = &self.editor.tabs[tab].text;
-        let tree = parse_syntax_tree(text).map_err(|e| e)?;
+        // Parse refusal is audited like the invalid-query
+        // refusal below (proof23: it propagated with no
+        // audit entry, invisible in the log).
+        let tree = match parse_syntax_tree(text) {
+            Ok(tree) => tree,
+            Err(e) => {
+                self.log(
+                    now,
+                    "ts_query_tab",
+                    format!("ts query on tab {tab}: parse refused"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let report = ts_query_report(query, &tree, text).map_err(|e| {
             self.log(
                 now,
@@ -3736,6 +3857,14 @@ impl AgentApi {
                 "new_name is the current file name".into(),
             ));
         }
+        if path_owned_by_other_tab(&self.editor, tab, &new) {
+            return Err(refuse(
+                self,
+                format!("refused rename of tab {tab}: target owned by another tab"),
+                "target path is owned by another tab; rename never takes over another tab's path"
+                    .into(),
+            ));
+        }
         if std::fs::symlink_metadata(&new).is_ok() {
             return Err(refuse(
                 self,
@@ -3980,31 +4109,241 @@ pub(crate) fn valid_basename(name: &str) -> bool {
         })
 }
 
+/// True when a tab other than `tab` owns `target`'s path
+/// (proof24: the filesystem check alone missed a target
+/// whose file was deleted since the other tab opened it,
+/// leaving two tabs owning one path).
+fn path_owned_by_other_tab(editor: &Editor, tab: usize, target: &Path) -> bool {
+    let target = normalize_path_for_compare(target);
+    editor.tabs.iter().enumerate().any(|(idx, doc)| {
+        idx != tab
+            && doc
+                .path
+                .as_deref()
+                .is_some_and(|p| normalize_path_for_compare(p) == target)
+    })
+}
+
+/// Canonical form where possible (the path itself, else
+/// its parent directory plus file name — the file may not
+/// exist yet/anymore), lexical absolute normalization
+/// (`.`/`..` folded) otherwise.
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+                return canonical_parent.join(name);
+            }
+        }
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Byte spans of Python triple-quoted string *contents*,
+/// plus whether the text ends inside one. Comments and
+/// single-line strings are skipped so a `"""` inside them
+/// does not open a phantom literal.
+fn python_triple_spans(text: &str) -> (Vec<(usize, usize)>, bool) {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let c = text[i..].chars().next().unwrap();
+        match c {
+            '#' => {
+                i = text[i..].find('\n').map_or(text.len(), |e| i + e);
+            }
+            '"' | '\'' => {
+                let triple =
+                    bytes.get(i + 1) == Some(&(c as u8)) && bytes.get(i + 2) == Some(&(c as u8));
+                if triple {
+                    let content_start = i + 3;
+                    let mut j = content_start;
+                    let mut closed = false;
+                    while j < text.len() {
+                        if bytes[j] == b'\\' {
+                            j = (j + 2).min(text.len());
+                            continue;
+                        }
+                        if bytes[j] == c as u8
+                            && bytes.get(j + 1) == Some(&(c as u8))
+                            && bytes.get(j + 2) == Some(&(c as u8))
+                        {
+                            spans.push((content_start, j));
+                            i = j + 3;
+                            closed = true;
+                            break;
+                        }
+                        j += text[j..].chars().next().unwrap().len_utf8();
+                    }
+                    if !closed {
+                        spans.push((content_start, text.len()));
+                        return (spans, true);
+                    }
+                } else {
+                    // Single-line string: skip to its close
+                    // (or EOL when unterminated).
+                    let mut j = i + 1;
+                    while j < text.len() {
+                        match bytes[j] {
+                            b'\\' => j = (j + 2).min(text.len()),
+                            b'\n' => break,
+                            b if b == c as u8 => {
+                                j += 1;
+                                break;
+                            }
+                            _ => j += text[j..].chars().next().unwrap().len_utf8(),
+                        }
+                    }
+                    i = j;
+                }
+            }
+            _ => i += c.len_utf8(),
+        }
+    }
+    (spans, false)
+}
+
+/// Byte spans of Markdown fenced code blocks (fence lines
+/// included), plus whether the text ends inside one.
+fn markdown_fence_spans(text: &str) -> (Vec<(usize, usize)>, bool) {
+    fn fence(line: &str) -> Option<(u8, usize, &str)> {
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        if indent > 3 {
+            return None;
+        }
+        let rest = &line[indent..];
+        let marker = *rest.as_bytes().first()?;
+        if marker != b'`' && marker != b'~' {
+            return None;
+        }
+        let count = rest.bytes().take_while(|b| *b == marker).count();
+        if count < 3 {
+            return None;
+        }
+        Some((marker, count, &rest[count..]))
+    }
+    let mut spans = Vec::new();
+    let mut open: Option<(u8, usize, usize)> = None; // marker, count, block start
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let line_start = offset;
+        let line_end = offset + line.len();
+        offset = line_end + 1;
+        match open {
+            None => {
+                if let Some((marker, count, info)) = fence(line) {
+                    // A backtick fence's info string cannot
+                    // contain backticks (that is inline code).
+                    if marker != b'`' || !info.contains('`') {
+                        open = Some((marker, count, line_start));
+                    }
+                }
+            }
+            Some((marker, count, block_start)) => {
+                if let Some((close_marker, close_count, info)) = fence(line) {
+                    if close_marker == marker && close_count >= count && info.trim().is_empty() {
+                        spans.push((block_start, line_end));
+                        open = None;
+                    }
+                }
+            }
+        }
+    }
+    match open {
+        Some((_, _, block_start)) => {
+            spans.push((block_start, text.len()));
+            (spans, true)
+        }
+        None => (spans, false),
+    }
+}
+
 /// The whitespace rules behind `format_document`, pure so the
 /// adapter/tests can reason about them without a tab.
-pub(crate) fn format_whitespace(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
+/// Language-aware (proof24): lines touching Python
+/// triple-quoted literal content or a Markdown fenced code
+/// block are preserved byte-identical (blank runs and
+/// trailing spaces inside are content), and Markdown hard
+/// breaks (2+ trailing spaces) survive the trailing trim.
+/// Other languages keep the plain rules.
+pub(crate) fn format_whitespace(text: &str, lang: Language) -> String {
+    let (protected_spans, ends_in_literal) = match lang {
+        Language::Python => python_triple_spans(text),
+        Language::Markdown => markdown_fence_spans(text),
+        _ => (Vec::new(), false),
+    };
+    let mut out: Vec<(String, bool)> = Vec::new();
     let mut blank_run = 0usize;
-    for line in text.lines() {
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let line_start = offset;
+        let line_end = offset + line.len();
+        offset = line_end + 1;
+        let protected = protected_spans
+            .iter()
+            .any(|&(start, end)| line_start < end && start <= line_end);
+        if protected {
+            out.push((line.to_string(), true));
+            blank_run = 0;
+            continue;
+        }
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             blank_run += 1;
             if blank_run <= 1 && !out.is_empty() {
-                out.push("");
+                out.push((String::new(), false));
             }
         } else {
             blank_run = 0;
-            out.push(trimmed);
+            let mut processed = trimmed.to_string();
+            if lang == Language::Markdown {
+                let without_cr = line.strip_suffix('\r').unwrap_or(line);
+                let trailing_spaces = without_cr.len() - without_cr.trim_end_matches(' ').len();
+                if trailing_spaces >= 2 {
+                    processed.push_str(&" ".repeat(trailing_spaces));
+                }
+            }
+            out.push((processed, false));
         }
     }
-    while out.last().is_some_and(|l| l.is_empty()) {
+    while out
+        .last()
+        .is_some_and(|(line, protected)| line.is_empty() && !protected)
+    {
         out.pop();
     }
     if out.is_empty() {
         return String::new();
     }
-    let mut joined = out.join("\n");
-    joined.push('\n');
+    let mut joined = out
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Appending the final newline inside an unterminated
+    // literal would rewrite its content.
+    if !(ends_in_literal && !text.ends_with('\n')) {
+        joined.push('\n');
+    }
     joined
 }
 

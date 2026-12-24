@@ -306,16 +306,22 @@ impl OpeningHours19 {
         !self.rules.is_empty()
             && self.rules.len() <= MAX_OPENING_RULES19
             && self.rules.iter().all(|rule| {
-                if rule.off {
-                    rule.ranges.is_empty()
-                } else {
-                    !rule.ranges.is_empty()
-                        && rule.ranges.len() <= MAX_OPENING_RANGES19
-                        && rule
-                            .ranges
-                            .iter()
-                            .all(|&(start, end)| start < 1440 && end <= 1440 && start != end)
-                }
+                // An all-false selector matches no day, yet
+                // describe19 rendered it as an empty selector
+                // that re-parses as always-open (proof 23);
+                // the parser can never produce one.
+                rule.months.iter().any(|on| *on)
+                    && rule.weekdays.iter().any(|on| *on)
+                    && if rule.off {
+                        rule.ranges.is_empty()
+                    } else {
+                        !rule.ranges.is_empty()
+                            && rule.ranges.len() <= MAX_OPENING_RANGES19
+                            && rule
+                                .ranges
+                                .iter()
+                                .all(|&(start, end)| start < 1440 && end <= 1440 && start != end)
+                    }
             })
     }
 
@@ -658,9 +664,21 @@ where
     value.parse().ok()
 }
 
+/// A clean GTFS identifier: non-empty, bounded, no
+/// padding/control/format characters (proof 23: quoted
+/// CSV ids carrying them parsed and were echoed back).
+fn gtfs_id_clean19(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= MAX_GTFS_ID_CHARS19
+        && value.trim() == value
+        && value
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+}
+
 fn gtfs_id19(value: &str) -> Result<String, String> {
-    if value.is_empty() || value.chars().count() > MAX_GTFS_ID_CHARS19 {
-        return Err("GTFS identifier empty or too long".to_string());
+    if !gtfs_id_clean19(value) {
+        return Err("GTFS identifier empty, too long, or unclean".to_string());
     }
     Ok(value.to_string())
 }
@@ -878,7 +896,42 @@ pub fn parse_gtfs_frequencies19(text: &str) -> Result<Vec<GtfsFrequency19>, Stri
             exact_times,
         });
     }
+    // Duplicate (trip, start) rows and overlapping
+    // same-trip windows double-count departures on
+    // expansion; other GTFS parsers refuse duplicate
+    // primary keys, and frequencies do the same
+    // (proof 25). Adjacent windows are fine.
+    let mut sorted: Vec<&GtfsFrequency19> = out.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.trip_id
+            .cmp(&b.trip_id)
+            .then(a.start_secs.cmp(&b.start_secs))
+    });
+    for pair in sorted.windows(2) {
+        if pair[0].trip_id == pair[1].trip_id && pair[1].start_secs < pair[0].end_secs {
+            return Err(
+                "GTFS frequencies has duplicate/overlapping windows for a trip".to_string(),
+            );
+        }
+    }
     Ok(out)
+}
+
+/// Validate every stop-time row, not only rows matching a
+/// query: a corrupt feed (dirty ids, inverted or
+/// out-of-range times, duplicate trip/sequence primary
+/// key) refuses whole rather than boarding the clean
+/// subset (proof 24).
+fn gtfs_stop_times_valid19(stop_times: &[GtfsStopTime19]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    stop_times.iter().all(|row| {
+        gtfs_id_clean19(&row.trip_id)
+            && gtfs_id_clean19(&row.stop_id)
+            && (0..=MAX_GTFS_TIME_SECS19).contains(&row.arrival_secs)
+            && (0..=MAX_GTFS_TIME_SECS19).contains(&row.departure_secs)
+            && row.departure_secs >= row.arrival_secs
+            && seen.insert((row.trip_id.as_str(), row.sequence))
+    })
 }
 
 /// Whether `service_id` runs on `date`: calendar pattern
@@ -894,8 +947,7 @@ pub fn gtfs_service_active19(
 ) -> Option<bool> {
     if calendars.len() > MAX_GTFS_ROWS19
         || exceptions.len() > MAX_GTFS_ROWS19
-        || service_id.is_empty()
-        || service_id.chars().count() > MAX_GTFS_ID_CHARS19
+        || !gtfs_id_clean19(service_id)
     {
         return None;
     }
@@ -903,41 +955,38 @@ pub fn gtfs_service_active19(
     date_from_days19(days)?;
     let mut known = false;
     let mut active = false;
-    let mut seen_calendar = false;
+    // Validate every row, not only this service's: a
+    // corrupt feed refuses whole (proof 24).
+    let mut seen_calendars = std::collections::HashSet::new();
     for cal in calendars {
-        if cal.service_id != service_id {
-            continue;
+        if !gtfs_id_clean19(&cal.service_id) || !seen_calendars.insert(cal.service_id.as_str()) {
+            return None; // dirty id or duplicate primary key
         }
-        if seen_calendar {
-            return None; // duplicate primary key
-        }
-        seen_calendar = true;
-        known = true;
         let start = checked_days19(cal.start)?;
         let end = checked_days19(cal.end)?;
         if end < start {
             return None;
         }
-        let monday_first = ((weekday_from_days(days) + 6) % 7) as usize;
-        if days >= start && days <= end && cal.weekdays[monday_first] {
-            active = true;
+        if cal.service_id == service_id {
+            known = true;
+            let monday_first = ((weekday_from_days(days) + 6) % 7) as usize;
+            if days >= start && days <= end && cal.weekdays[monday_first] {
+                active = true;
+            }
         }
     }
     let mut seen_exception_days = std::collections::HashSet::new();
     for exception in exceptions {
-        if exception.service_id != service_id {
-            continue;
-        }
-        // Validate every exception for this service, not
-        // only the one whose date matches the query.
-        if exception.exception_type != 1 && exception.exception_type != 2 {
+        if !gtfs_id_clean19(&exception.service_id)
+            || (exception.exception_type != 1 && exception.exception_type != 2)
+        {
             return None;
         }
         let exception_days = checked_days19(exception.date)?;
-        if !seen_exception_days.insert(exception_days) {
+        if !seen_exception_days.insert((exception.service_id.as_str(), exception_days)) {
             return None; // duplicate primary key
         }
-        if exception_days == days {
+        if exception.service_id == service_id && exception_days == days {
             known = true;
             active = exception.exception_type == 1;
         }
@@ -966,7 +1015,7 @@ pub fn gtfs_active_services19(
     // is quadratic at the row cap).
     let mut state: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
     for cal in calendars {
-        if cal.service_id.is_empty() || cal.service_id.chars().count() > MAX_GTFS_ID_CHARS19 {
+        if !gtfs_id_clean19(&cal.service_id) {
             return None;
         }
         let start = checked_days19(cal.start)?;
@@ -981,8 +1030,7 @@ pub fn gtfs_active_services19(
     }
     let mut seen_exceptions = std::collections::HashSet::new();
     for exception in exceptions {
-        if exception.service_id.is_empty()
-            || exception.service_id.chars().count() > MAX_GTFS_ID_CHARS19
+        if !gtfs_id_clean19(&exception.service_id)
             || (exception.exception_type != 1 && exception.exception_type != 2)
         {
             return None;
@@ -1015,7 +1063,12 @@ pub fn gtfs_service_days_between19(
     from: CivilDate,
     to: CivilDate,
 ) -> Option<u32> {
-    if calendars.len() > MAX_GTFS_ROWS19 || exceptions.len() > MAX_GTFS_ROWS19 {
+    if calendars.len() > MAX_GTFS_ROWS19
+        || exceptions.len() > MAX_GTFS_ROWS19
+        || !gtfs_id_clean19(service_id)
+        || calendars.iter().any(|c| !gtfs_id_clean19(&c.service_id))
+        || exceptions.iter().any(|e| !gtfs_id_clean19(&e.service_id))
+    {
         return None;
     }
     let start = checked_days19(from)?;
@@ -1023,6 +1076,13 @@ pub fn gtfs_service_days_between19(
     if end < start || end - start > MAX_SERVICE_SPAN_DAYS19 {
         return None;
     }
+    // Validate every row, not only this service's, and
+    // refuse an unknown service up front: corrupt
+    // non-matching rows (duplicate keys, inverted
+    // calendars, bad exception types) previously counted
+    // clean here although gtfs_service_active19 refuses
+    // the same feed whole (proof 25).
+    gtfs_service_active19(calendars, exceptions, service_id, from)?;
     // Filter to this service once; scanning both files
     // for every day of a five-year span is quadratic in
     // the row cap.
@@ -1060,25 +1120,27 @@ pub fn gtfs_departures19(
     active_trips: &[&str],
     stop_id: &str,
 ) -> Option<Vec<(i64, String)>> {
-    if stop_times.len() > MAX_GTFS_ROWS19 || active_trips.len() > MAX_GTFS_ROWS19 {
+    if stop_times.len() > MAX_GTFS_ROWS19
+        || active_trips.len() > MAX_GTFS_ROWS19
+        || !gtfs_id_clean19(stop_id)
+        || !gtfs_stop_times_valid19(stop_times)
+    {
         return None;
     }
     // Hash the trip set: a linear `contains` per stop
-    // time is quadratic at the row cap.
-    let active: std::collections::HashSet<&str> = active_trips.iter().copied().collect();
+    // time is quadratic at the row cap. Query ids are
+    // clean-checked and duplicates refused, not silently
+    // deduplicated (proof 24).
+    let mut active: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(active_trips.len());
+    for trip in active_trips {
+        if !gtfs_id_clean19(trip) || !active.insert(trip) {
+            return None;
+        }
+    }
     let mut out: Vec<(i64, String)> = Vec::new();
     for stop_time in stop_times {
         if stop_time.stop_id == stop_id && active.contains(stop_time.trip_id.as_str()) {
-            // A matching row that is inverted or out of
-            // range is a corrupt feed, not a row to drop
-            // silently from the departure board.
-            if stop_time.trip_id.is_empty()
-                || !(0..=MAX_GTFS_TIME_SECS19).contains(&stop_time.arrival_secs)
-                || !(0..=MAX_GTFS_TIME_SECS19).contains(&stop_time.departure_secs)
-                || stop_time.departure_secs < stop_time.arrival_secs
-            {
-                return None;
-            }
             out.push((stop_time.departure_secs, stop_time.trip_id.clone()));
         }
     }
@@ -1107,7 +1169,8 @@ pub fn gtfs_next_departure19(
 /// start+headway, ... while before end (the GTFS rule).
 /// Refuses expansions over the cap instead of truncating.
 pub fn gtfs_frequency_departures19(frequency: &GtfsFrequency19) -> Option<Vec<i64>> {
-    if !(0..=MAX_GTFS_TIME_SECS19).contains(&frequency.start_secs)
+    if !gtfs_id_clean19(&frequency.trip_id)
+        || !(0..=MAX_GTFS_TIME_SECS19).contains(&frequency.start_secs)
         || !(0..=MAX_GTFS_TIME_SECS19).contains(&frequency.end_secs)
         || frequency.end_secs <= frequency.start_secs
         || !(1..=86_400).contains(&frequency.headway_secs)
@@ -1135,7 +1198,10 @@ pub fn gtfs_trip_summary19(
     stop_times: &[GtfsStopTime19],
     trip_id: &str,
 ) -> Option<(i64, i64, i64, usize)> {
-    if stop_times.len() > MAX_GTFS_ROWS19 {
+    if stop_times.len() > MAX_GTFS_ROWS19
+        || !gtfs_id_clean19(trip_id)
+        || !gtfs_stop_times_valid19(stop_times)
+    {
         return None;
     }
     let mut rows: Vec<&GtfsStopTime19> =
@@ -1144,14 +1210,6 @@ pub fn gtfs_trip_summary19(
         return None;
     }
     rows.sort_by_key(|s| s.sequence);
-    for row in &rows {
-        if !(0..=MAX_GTFS_TIME_SECS19).contains(&row.arrival_secs)
-            || !(0..=MAX_GTFS_TIME_SECS19).contains(&row.departure_secs)
-            || row.departure_secs < row.arrival_secs
-        {
-            return None;
-        }
-    }
     for pair in rows.windows(2) {
         if pair[1].sequence == pair[0].sequence || pair[1].arrival_secs < pair[0].departure_secs {
             return None;
@@ -2047,6 +2105,32 @@ fn tz_on_day19(year: i64, month: u32, on: TzOn19) -> Option<u32> {
     }
 }
 
+/// A tzdata abbreviation format the evaluator can expand:
+/// bounded, graphic, at most one STD/DST slash with both
+/// parts non-empty, and only %s/%z escapes (proof 23: %q
+/// produced transitions with an empty abbreviation).
+fn tz_format_ok19(format: &str) -> bool {
+    if format.is_empty()
+        || format.chars().count() > 32
+        || !format.chars().all(|c| c.is_ascii_graphic())
+        || format.matches('/').count() > 1
+    {
+        return false;
+    }
+    if let Some((std_part, dst_part)) = format.split_once('/') {
+        if std_part.is_empty() || dst_part.is_empty() {
+            return false;
+        }
+    }
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' && !matches!(chars.next(), Some('s') | Some('z')) {
+            return false;
+        }
+    }
+    true
+}
+
 fn tz_source_valid19(source: &TzSource19) -> bool {
     if source.zones.len() > MAX_TZ_ENTRIES19
         || source.rules.len() > MAX_TZ_ENTRIES19
@@ -2073,6 +2157,9 @@ fn tz_source_valid19(source: &TzSource19) -> bool {
                 && r.at_secs.unsigned_abs() <= 48 * 3_600
                 && r.save_secs.unsigned_abs() <= 4 * 3_600
                 && r.letter.chars().count() <= 8
+                && r.letter
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
                 && match r.on {
                     // An out-of-range weekday looped the day
                     // counter through zero in tz_on_day19.
@@ -2091,8 +2178,7 @@ fn tz_source_valid19(source: &TzSource19) -> bool {
                 && z.lines.len() <= MAX_TZ_ZONE_LINES19
                 && z.lines.iter().all(|l| {
                     offset_ok(l.std_offset_secs)
-                        && !l.format.is_empty()
-                        && l.format.chars().count() <= 32
+                        && tz_format_ok19(&l.format)
                         && match &l.rules {
                             TzRulesRef19::FixedSave(save) => save.unsigned_abs() <= 4 * 3_600,
                             TzRulesRef19::Named(name) => tz_name_ok19(name),
@@ -2489,11 +2575,15 @@ pub fn crossdate19(
         ) else {
             continue;
         };
-        let t = if r.abs() >= 1.0 {
-            f64::INFINITY * r.signum()
-        } else {
-            r * ((overlap - 2) as f64).sqrt() / (1.0 - r * r).sqrt()
-        };
+        // A perfect correlation has an unbounded
+        // Baillie-Pilcher t; clamp r to the largest
+        // representable value below 1 for the t
+        // computation so the statistic stays finite
+        // (proof 24). The lag/r of a perfect match are
+        // exact and established tests pin its success, so
+        // this clamps rather than refuses.
+        let r_eff = r.clamp(-(1.0f64).next_down(), (1.0f64).next_down());
+        let t = r_eff * ((overlap - 2) as f64).sqrt() / (1.0 - r_eff * r_eff).sqrt();
         let better = match best {
             None => true,
             Some((_, _, best_t, _)) => t > best_t,
@@ -3185,15 +3275,17 @@ pub fn decode_cbor_epoch19(bytes: &[u8]) -> Option<(i64, u32)> {
         }
         let secs = value.floor();
         let nanos = ((value - secs) * 1e9).round();
-        if nanos == 1e9 {
-            // Rounding carried into the next second.
-            let carried = secs as i64 + 1;
-            if !bounded_unix19(carried) {
-                return None;
-            }
-            return Some((carried, 0));
+        if !(1.0..1e9).contains(&nanos) {
+            // Includes the rounding-carry case: a float
+            // that quantises to an integral second is not
+            // the instant it encodes (proof 23).
+            return None;
         }
-        if !(0.0..1e9).contains(&nanos) {
+        // Exact round-trip, mirroring the encoder: a float
+        // that is not exactly secs + nanos/1e9 refuses
+        // instead of silently rounding to a different
+        // instant.
+        if secs + nanos / 1e9 != value {
             return None;
         }
         return Some((secs as i64, nanos as u32));

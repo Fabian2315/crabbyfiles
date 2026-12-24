@@ -483,6 +483,12 @@ fn tag_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
 /// Indentation blocks: a non-blank line followed by a more-indented
 /// non-blank line folds until indentation returns to its level.
 fn indent_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
+    // Indents computed once (proof23: the per-line extension
+    // scan recomputed indent() — itself O(line) — for every
+    // visit, cubic on a monotonically indented file), then
+    // a single stack pass: a start line's fold ends at the
+    // last non-blank line before the first line at or
+    // below its indent.
     let indent = |l: &str| -> Option<usize> {
         if l.trim().is_empty() {
             None
@@ -497,32 +503,38 @@ fn indent_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
             )
         }
     };
+    let indents: Vec<Option<usize>> = lines.iter().map(|l| indent(l)).collect();
     let mut out = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let Some(base) = indent(line) else { continue };
-        // Next non-blank line must be deeper.
-        let mut j = i + 1;
-        while j < lines.len() && indent(lines[j]).is_none() {
-            j += 1;
-        }
-        if j >= lines.len() || indent(lines[j]).unwrap() <= base {
-            continue;
-        }
-        // Extend while deeper or blank; end at last deeper line.
-        let mut end = j;
-        let mut k = j + 1;
-        while k < lines.len() {
-            match indent(lines[k]) {
-                Some(ind) if ind > base => end = k,
-                Some(_) => break,
-                None => {}
+    // Stack of (indent, start_line) with strictly
+    // increasing indents; `prev_nonblank` is the last
+    // non-blank line seen, which is every popped entry's
+    // fold end (all non-blank lines since its start were
+    // deeper, or it would have been popped earlier). An
+    // entry whose next non-blank line was not deeper pops
+    // with end == start and emits nothing.
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut prev_nonblank: Option<usize> = None;
+    for (i, ind) in indents.iter().enumerate() {
+        let Some(ind) = *ind else { continue };
+        while stack.last().is_some_and(|&(base, _)| base >= ind) {
+            let (_, start) = stack.pop().expect("checked above");
+            if let Some(end) = prev_nonblank {
+                if end > start {
+                    out.push((start, end, FoldKind::Indent));
+                }
             }
-            k += 1;
         }
-        if end > i {
-            out.push((i, end, FoldKind::Indent));
+        stack.push((ind, i));
+        prev_nonblank = Some(i);
+    }
+    while let Some((_, start)) = stack.pop() {
+        if let Some(end) = prev_nonblank {
+            if end > start {
+                out.push((start, end, FoldKind::Indent));
+            }
         }
     }
+    out.sort_by_key(|&(start, _, _)| start);
     out
 }
 
@@ -613,15 +625,25 @@ fn region_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
 fn region_keyword(line: &str) -> Option<&'static str> {
     let mut body = line.trim();
     // Strip stacked comment openers: `<!--`, `/*`, `//`, `--`,
-    // `#`, `;`, `%`, `*` (block-comment continuation).
+    // `#`, `;`, `%`, `*` (block-comment continuation). At
+    // least one opener is required (proof25): a bare
+    // `region:` YAML key or `region = ...` assignment is
+    // ordinary code, not a region marker.
+    let mut saw_opener = false;
     loop {
         let stripped = ["<!--", "/*", "//", "--", "#", ";", "%", "*"]
             .iter()
             .find_map(|p| body.strip_prefix(p));
         match stripped {
-            Some(rest) => body = rest.trim_start(),
+            Some(rest) => {
+                saw_opener = true;
+                body = rest.trim_start()
+            }
             None => break,
         }
+    }
+    if !saw_opener {
+        return None;
     }
     for word in ["endregion", "region"] {
         if let Some(rest) = body.strip_prefix(word) {
@@ -1046,21 +1068,42 @@ impl FoldState {
     pub fn prune(&mut self, folds: &[FoldRange]) {
         let by_start: BTreeMap<usize, &FoldRange> =
             folds.iter().map(|f| (f.start_line, f)).collect();
-        let mut next: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut moved: Vec<(usize, u64)> = Vec::new();
-        for (&line, &fp) in &self.collapsed {
-            if let Some(f) = by_start.get(&line) {
-                next.insert(line, f.fingerprint);
-            } else if fp != 0 {
-                moved.push((line, fp));
-            }
-            // fp == 0 with no fold at the line: dead, drop.
-        }
         // Index folds by fingerprint once; scanning every
         // fold per moved entry was quadratic after big edits.
         let mut by_fingerprint: BTreeMap<u64, Vec<&FoldRange>> = BTreeMap::new();
         for f in folds {
             by_fingerprint.entry(f.fingerprint).or_default().push(f);
+        }
+        let mut next: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut moved: Vec<(usize, u64)> = Vec::new();
+        for (&line, &fp) in &self.collapsed {
+            match by_start.get(&line) {
+                // The block at the old line is a different
+                // block (fingerprint differs) and the
+                // collapsed block survives uniquely
+                // elsewhere (proof23: keeping the line
+                // silently folded the neighbour). Follow
+                // the fingerprint. With no unique match the
+                // start line was probably just edited, so
+                // the fold stays (below).
+                Some(f)
+                    if fp != 0
+                        && f.fingerprint != fp
+                        && by_fingerprint
+                            .get(&fp)
+                            .is_some_and(|c| c.len() == 1 && c[0].start_line != line) =>
+                {
+                    moved.push((line, fp));
+                }
+                Some(f) => {
+                    next.insert(line, f.fingerprint);
+                }
+                None if fp != 0 => {
+                    moved.push((line, fp));
+                }
+                // fp == 0 with no fold at the line: dead.
+                None => {}
+            }
         }
         for (line, fp) in moved {
             let candidate = by_fingerprint

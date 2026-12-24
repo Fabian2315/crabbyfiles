@@ -469,10 +469,11 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
     };
     let name_rest = |fields: usize| -> Result<String, String> {
         let (_, tail) = exact_fields(fields)?;
-        if tail.is_empty() {
+        let name = clean_name(tail);
+        if name.is_empty() {
             return Err(format!("{head}: missing name"));
         }
-        Ok(clean_name(tail))
+        Ok(name)
     };
     Ok(match head {
         "%begin" | "%end" | "%error" => {
@@ -589,12 +590,11 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
             name: name_rest(1)?,
         },
         "%session-renamed" => {
-            if rest.is_empty() {
+            let name = clean_name(rest);
+            if name.is_empty() {
                 return Err("%session-renamed: missing name".to_string());
             }
-            Notification::SessionRenamed {
-                name: clean_name(rest),
-            }
+            Notification::SessionRenamed { name }
         }
         "%sessions-changed" => {
             exact_parts(0)?;
@@ -636,12 +636,11 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
             }
         }
         "%message" => {
-            if rest.is_empty() {
+            let text = clean_name(rest);
+            if text.is_empty() {
                 return Err("%message: missing text".to_string());
             }
-            Notification::Message {
-                text: clean_name(rest),
-            }
+            Notification::Message { text }
         }
         "%exit" => Notification::Exit {
             reason: (!rest.is_empty()).then(|| clean_name(rest)),

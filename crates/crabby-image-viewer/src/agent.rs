@@ -2191,7 +2191,29 @@ impl AgentApi {
         // when the photo itself has none.
         let old_sidecar = Self::sidecar_path(&old);
         let new_sidecar = Self::sidecar_path(&new);
-        let has_sidecar = std::fs::symlink_metadata(&old_sidecar).is_ok();
+        // A present sidecar must be a regular file: a
+        // directory/FIFO/symlink named *.crabbyedit was
+        // moved as if it were the edit (current_edit
+        // already refuses to read one). Refuse before
+        // touching the photo.
+        let has_sidecar = match std::fs::symlink_metadata(&old_sidecar) {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => {
+                return Err(refuse(
+                    self,
+                    format!("refused rename of image {index}: edit sidecar not a regular file"),
+                    "edit sidecar is not a regular file; rename refused, nothing moved".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("refused rename of image {index}: edit sidecar unreadable"),
+                    format!("edit sidecar unreadable; rename refused, nothing moved: {e}"),
+                ));
+            }
+        };
         if std::fs::symlink_metadata(&new_sidecar).is_ok() {
             return Err(refuse(
                 self,
@@ -3029,8 +3051,13 @@ mod tests {
         jpeg.extend_from_slice(b"Exif\0\0");
         jpeg.extend_from_slice(&t);
         jpeg.extend_from_slice(&[
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         jpeg
     }
@@ -3412,8 +3439,13 @@ mod tests {
         jpeg.extend(((payload.len() + 2) as u16).to_be_bytes());
         jpeg.extend(&payload);
         jpeg.extend([
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         std::fs::write(dir.join("harbour.jpg"), &jpeg).unwrap();
 

@@ -53,6 +53,16 @@ pub const MAX_TABSTOPS: usize = 4096;
 /// Largest accepted tabstop index; larger (including digit
 /// strings that would overflow `usize`) is kept literal.
 pub const MAX_TABSTOP_INDEX: usize = 10_000;
+/// Aggregate transform work one expansion may do, charged
+/// as source + pattern bytes + a fixed compile cost per
+/// transform (proof25: 400 transforms over a 64 KiB variable
+/// had no aggregate budget). Past it transforms are kept
+/// literal with a warning, like a transform error.
+const MAX_TRANSFORM_WORK: usize = 131_072;
+thread_local! {
+    static TRANSFORM_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Cap on recorded warnings; further ones are suppressed.
 pub const MAX_WARNINGS: usize = 32;
 
@@ -246,8 +256,12 @@ pub fn expand(body: &str, ctx: &SnippetContext) -> Expanded {
     // before `${1:count}`), so initial placeholder values are
     // collected from the whole body first.
     let mut values: Vec<(usize, String)> = Vec::new();
+    // Reset the aggregate transform budget for this
+    // expansion (restored after, for re-entrant callers).
+    let saved_work = TRANSFORM_WORK.with(|w| w.replace(0));
     collect_placeholder_values(body, ctx, &mut values, 0);
     let mut expanded = expand_inner(body, ctx, &values, 0);
+    TRANSFORM_WORK.with(|w| w.set(saved_work));
     extend_warnings(&mut warnings, expanded.warnings);
     expanded.warnings = warnings;
     expanded
@@ -557,6 +571,31 @@ fn parse_dollar(
 /// nested `${…}` and `\}`-style escapes. `None` if unclosed.
 fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
     let mut depth = 1usize;
+    // Regex brace quantifiers (`{2,4}`, `{3}`, `{2,}`) inside
+    // a transform — or the same shape in a placeholder
+    // default — carry their own `}` (proof23: it closed the
+    // construct early and the transform was inserted
+    // literally). A `{` only opens a quantifier when the
+    // full `{digits(,digits?)?}` shape follows.
+    let mut quantifier_depth = 0usize;
+    let is_quantifier = |at: usize| -> bool {
+        let mut k = at + 1;
+        let digits = |k: &mut usize| {
+            let start = *k;
+            while chars.get(*k).is_some_and(|c| c.is_ascii_digit()) {
+                *k += 1;
+            }
+            *k > start
+        };
+        if !digits(&mut k) {
+            return false;
+        }
+        if chars.get(k) == Some(&',') {
+            k += 1;
+            digits(&mut k);
+        }
+        chars.get(k) == Some(&'}')
+    };
     let mut j = i + 2;
     while j < chars.len() {
         match chars[j] {
@@ -564,6 +603,12 @@ fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
             '$' if chars.get(j + 1) == Some(&'{') => {
                 depth += 1;
                 j += 1;
+            }
+            '{' if is_quantifier(j) => {
+                quantifier_depth += 1;
+            }
+            '}' if quantifier_depth > 0 => {
+                quantifier_depth -= 1;
             }
             '}' => {
                 depth -= 1;
@@ -588,6 +633,55 @@ fn find_construct_end(chars: &[char], i: usize) -> Option<usize> {
 /// such a tabstop sees an empty initial value. The collected
 /// values are themselves capped in count and total bytes.
 fn collect_placeholder_values(
+    body: &str,
+    ctx: &SnippetContext,
+    values: &mut Vec<(usize, String)>,
+    depth: usize,
+) {
+    if depth == 0 {
+        // Two-phase (proof25): collect raw defaults first,
+        // then expand them to a fixpoint, so a default that
+        // references a later placeholder (`${1:$2} ${2:foo}`)
+        // mirrors the same value the placeholder inserts.
+        // Cycles (`${1:$1}`) stay at their first-pass value
+        // because passes are bounded and only changes count.
+        let mut raw: Vec<(usize, String, bool)> = Vec::new();
+        collect_placeholder_raw(body, &mut raw, 0);
+        for (index, _, _) in &raw {
+            values.push((*index, String::new()));
+        }
+        // Bounded passes: total re-expansion work stays
+        // proportional to the tabstop cap, and the collected
+        // values keep the old total-bytes room rule.
+        let max_passes = (8192 / raw.len().max(1)).clamp(1, 64);
+        for _ in 0..max_passes {
+            if values.iter().map(|(_, v)| v.len()).sum::<usize>() >= MAX_EXPANDED_BYTES {
+                break;
+            }
+            let mut changed = false;
+            for (index, default, is_choice) in &raw {
+                let value = if *is_choice {
+                    default.clone()
+                } else {
+                    expand_inner(default, ctx, values, 1).text
+                };
+                if let Some(slot) = values.iter_mut().find(|(n, _)| n == index) {
+                    if slot.1 != value {
+                        slot.1 = value;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        return;
+    }
+    collect_placeholder_raw_values(body, ctx, values, depth);
+}
+
+fn collect_placeholder_raw_values(
     body: &str,
     ctx: &SnippetContext,
     values: &mut Vec<(usize, String)>,
@@ -620,7 +714,7 @@ fn collect_placeholder_values(
                         && values.iter().map(|(_, v)| v.len()).sum::<usize>() < MAX_EXPANDED_BYTES;
                     if index <= MAX_TABSTOP_INDEX {
                         if let Some(default) = rest.strip_prefix(':') {
-                            collect_placeholder_values(default, ctx, values, depth + 1);
+                            collect_placeholder_raw_values(default, ctx, values, depth + 1);
                             if room && !values.iter().any(|(n, _)| *n == index) {
                                 let value = expand_inner(default, ctx, values, depth + 1).text;
                                 values.push((index, value));
@@ -646,6 +740,60 @@ fn collect_placeholder_values(
     }
 }
 
+/// Collect `(index, raw default or first choice, is_choice)`
+/// for each placeholder, first definition wins, recursing
+/// into defaults. Bounded like the value collection it
+/// feeds.
+fn collect_placeholder_raw(body: &str, raw: &mut Vec<(usize, String, bool)>, depth: usize) {
+    if depth > MAX_EXPAND_DEPTH {
+        return;
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                let Some(end) = find_construct_end(&chars, i) else {
+                    return;
+                };
+                let inner: String = chars[i + 2..end].iter().collect();
+                let digit_len = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digit_len > 0 {
+                    let mut index = 0usize;
+                    for b in inner[..digit_len].bytes() {
+                        index = index.saturating_mul(10).saturating_add((b - b'0') as usize);
+                    }
+                    let rest = &inner[digit_len..];
+                    let room = raw.len() < MAX_TABSTOPS
+                        && raw.iter().map(|(_, v, _)| v.len()).sum::<usize>() < MAX_EXPANDED_BYTES;
+                    if index <= MAX_TABSTOP_INDEX {
+                        if let Some(default) = rest.strip_prefix(':') {
+                            collect_placeholder_raw(default, raw, depth + 1);
+                            if room && !raw.iter().any(|(n, _, _)| *n == index) {
+                                raw.push((index, default.to_string(), false));
+                            }
+                        } else if rest.starts_with('|')
+                            && rest.ends_with('|')
+                            && rest.len() >= 2
+                            && room
+                            && !raw.iter().any(|(n, _, _)| *n == index)
+                        {
+                            let first = parse_choices(&rest[1..rest.len() - 1])
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default();
+                            raw.push((index, first, true));
+                        }
+                    }
+                }
+                i = end + 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 /// Evaluate a transform whose `rest` is `/regex/format/flags`
 /// against `source`. On any error the whole construct is kept
 /// literal and a warning names the problem — never a mangled
@@ -657,6 +805,19 @@ fn transform_result(
     after: usize,
     warnings: &mut Vec<String>,
 ) -> (String, Vec<TabStop>, usize) {
+    let charge = source.len().saturating_add(rest.len()).saturating_add(1024);
+    let over_budget = TRANSFORM_WORK.with(|w| {
+        let used = w.get().saturating_add(charge);
+        w.set(used);
+        used > MAX_TRANSFORM_WORK
+    });
+    if over_budget {
+        push_warning(
+            warnings,
+            format!("snippet transform ${{{inner}}} not applied: transform work budget exceeded"),
+        );
+        return (format!("${{{inner}}}"), Vec::new(), after);
+    }
     match eval_transform(rest, source) {
         Ok(text) => (text, Vec::new(), after),
         Err(e) => {

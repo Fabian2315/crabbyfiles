@@ -165,8 +165,9 @@ pub enum AdaptiveMethod {
 }
 
 /// Adaptive threshold: white where `luma > local_mean -
-/// offset`. `offset` may be negative (stricter). Radius is
-/// clamped to [`MAX_ADAPTIVE_RADIUS`]; windows shrink at
+/// offset`. `offset` may be negative (stricter). Radius
+/// must be in 1..=[`MAX_ADAPTIVE_RADIUS`] and offset in
+/// -255..=255 (out-of-range refuses); windows shrink at
 /// borders rather than padding.
 pub fn adaptive_threshold(
     canvas: &Canvas,
@@ -174,10 +175,10 @@ pub fn adaptive_threshold(
     offset: f32,
     method: AdaptiveMethod,
 ) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas) || radius == 0 || radius > MAX_ADAPTIVE_RADIUS {
         return None;
     }
-    let radius = radius.clamp(1, MAX_ADAPTIVE_RADIUS) as i32;
+    let radius = radius as i32;
     // Gaussian path is O(pixels x radius) per axis; the
     // Mean path is O(pixels) via the summed-area table.
     if method == AdaptiveMethod::Gaussian
@@ -185,11 +186,9 @@ pub fn adaptive_threshold(
     {
         return None;
     }
-    let offset = if offset.is_finite() {
-        offset.clamp(-255.0, 255.0)
-    } else {
-        0.0
-    };
+    if !(-255.0..=255.0).contains(&offset) {
+        return None;
+    }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
     let lumas: Vec<f32> = canvas.pixels.iter().map(|&p| luma(p)).collect();
     let means: Vec<f32> = match method {
@@ -489,14 +488,102 @@ pub fn connected_components(
 
 /// Deterministic colourised view of a label map (golden-ratio
 /// hue walk; background black).
-pub fn colorize_labels(map: &ComponentMap) -> Option<Canvas> {
+/// A component map whose metadata agrees with its labels
+/// (proof25): ids are exactly `1..=count`, and every
+/// reported component's area/bbox/centroid/perimeter/
+/// border flag is the one the labels produce (mean_luma
+/// cannot be re-derived without the source, so it is only
+/// range-checked).
+fn component_map_honest(map: &ComponentMap) -> bool {
     if map.labels.len() as u64 != map.width as u64 * map.height as u64
         || map.width == 0
         || map.height == 0
         || map.width > crate::canvas::MAX_CANVAS_DIM
         || map.height > crate::canvas::MAX_CANVAS_DIM
         || map.labels.len() > MAX_SEGMENT_PIXELS
+        || map.count > map.labels.len()
+        || map.components.len() > map.count.min(MAX_REPORTED_COMPONENTS)
     {
+        return false;
+    }
+    let (w, h) = (map.width as usize, map.height as usize);
+    // Per-id (area, minx, miny, maxx, maxy, sumx, sumy,
+    // perimeter, touches_border), index 0 unused.
+    let mut stats = vec![
+        (
+            0usize,
+            usize::MAX,
+            usize::MAX,
+            0usize,
+            0usize,
+            0u64,
+            0u64,
+            0usize,
+            false
+        );
+        map.count + 1
+    ];
+    for y in 0..h {
+        for x in 0..w {
+            let id = map.labels[y * w + x] as usize;
+            if id > map.count {
+                return false;
+            }
+            if id == 0 {
+                continue;
+            }
+            let s = &mut stats[id];
+            s.0 += 1;
+            s.1 = s.1.min(x);
+            s.2 = s.2.min(y);
+            s.3 = s.3.max(x);
+            s.4 = s.4.max(y);
+            s.5 += x as u64;
+            s.6 += y as u64;
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                s.8 = true;
+            }
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if nx >= w || ny >= h || map.labels[ny * w + nx] as usize != id {
+                    s.7 += 1;
+                }
+            }
+        }
+    }
+    if stats[1..].iter().any(|s| s.0 == 0) {
+        return false; // count claims a component no label has
+    }
+    let mut seen = vec![false; map.count + 1];
+    for c in &map.components {
+        let id = c.id as usize;
+        if id == 0 || id > map.count || seen[id] {
+            return false;
+        }
+        seen[id] = true;
+        let s = stats[id];
+        let centroid = (s.5 as f32 / s.0 as f32, s.6 as f32 / s.0 as f32);
+        if c.area as usize != s.0
+            || c.bbox != (s.1 as u32, s.2 as u32, s.3 as u32, s.4 as u32)
+            || (c.centroid.0 - centroid.0).abs() > 0.01
+            || (c.centroid.1 - centroid.1).abs() > 0.01
+            || c.perimeter as usize != s.7
+            || c.touches_border != s.8
+            || !c.mean_luma.is_finite()
+            || !(0.0..=255.0).contains(&c.mean_luma)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn colorize_labels(map: &ComponentMap) -> Option<Canvas> {
+    if !component_map_honest(map) {
         return None;
     }
     let mut out = Canvas::new(map.width, map.height, 0xff00_0000);
@@ -1024,7 +1111,7 @@ mod tests {
         assert!(connected_components(&bad, 1, false, Connectivity::Four).is_none());
         assert!(distance_transform(&bad, 1, false).is_none());
         let c = Canvas::new(4, 4, 0xffff_ffff);
-        assert!(adaptive_threshold(&c, u32::MAX, f32::NAN, AdaptiveMethod::Mean).is_some());
+        assert!(adaptive_threshold(&c, u32::MAX, f32::NAN, AdaptiveMethod::Mean).is_none());
         // All foreground: distance capped, not inf/nan.
         let (_, max_d) = distance_transform(&c, 128, false).unwrap();
         assert!(max_d.is_finite());

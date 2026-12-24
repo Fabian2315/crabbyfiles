@@ -794,12 +794,29 @@ pub fn parse_rfkill(text: &str) -> RadioState {
 
 /// `ip -brief addr` -> (interface, state) pairs, loopback excluded.
 pub fn parse_ip_brief(text: &str) -> Vec<(String, String)> {
+    // Loopback aliases (lo0, lo:0) excluded and duplicate
+    // interfaces first-wins (proof24).
+    let is_loopback = |name: &str| {
+        if name == "lo" {
+            return true;
+        }
+        let Some(rest) = name.strip_prefix("lo") else {
+            return false;
+        };
+        let digits = rest.strip_prefix(':').unwrap_or(rest);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut seen: Vec<String> = Vec::new();
     text.lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let name = f.next()?.split('@').next()?.to_string();
             let state = f.next()?.to_string();
-            (name != "lo").then_some((name, state))
+            if is_loopback(&name) || seen.contains(&name) {
+                return None;
+            }
+            seen.push(name.clone());
+            Some((name, state))
         })
         .collect()
 }
@@ -2443,5 +2460,19 @@ mod proof19_tests {
             );
         }
         assert!(plan_display_mode(&caps, "HDMI-1", "1920x1080", Some("59.94"), None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_ip_brief_loopback_aliases_and_dupes() {
+        let ifaces = parse_ip_brief("lo UNKNOWN 127.0.0.1/8\nlo0 UP 127.0.0.1/8\nlo:0 UP 127.0.0.1/8\nwlan0 UP 192.168.1.5/24\nwlan0 DOWN\n");
+        assert_eq!(
+            ifaces,
+            vec![("wlan0".to_string(), "UP".to_string())],
+            "{ifaces:?}"
+        );
     }
 }

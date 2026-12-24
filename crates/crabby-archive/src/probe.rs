@@ -26,12 +26,12 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 61] = [
+const ARCHIVE_EXTS: [&str; 63] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
     "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
     "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br", "docx",
     "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg", "appx",
-    "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box",
+    "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box", "lzma", "lzo",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -73,10 +73,15 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     let normalized: String = file_name
         .chars()
         .map(|c| match c {
-            '\u{ff0e}' => '.',
+            '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => '.',
             '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xff10 + '0' as u32).unwrap_or(c),
             '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 'A' as u32).unwrap_or(c),
             '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 'a' as u32).unwrap_or(c),
+            '\u{2070}' => '0',
+            '\u{00b9}' => '1',
+            '\u{00b2}' => '2',
+            '\u{00b3}' => '3',
+            '\u{2074}'..='\u{2079}' => char::from_u32(c as u32 - 0x2074 + '4' as u32).unwrap_or(c),
             '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
             _ => c,
         })
@@ -120,6 +125,20 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
                         });
                     }
                 }
+            }
+        }
+    }
+    // name.<archive-ext>.partN (part suffix after the
+    // extension, the mirror of .partN.<archive-ext>).
+    if let Some(pos) = lower.rfind(".part") {
+        if pos > 0 && has_archive_ext(&lower[..pos]) {
+            if let Some(index) = volume_index(&lower[pos + 5..]) {
+                return Some(SplitVolume {
+                    scheme: "part (<archive>.partN)",
+                    index,
+                    is_first: index == Some(1),
+                    base_name: name[..pos].to_string(),
+                });
             }
         }
     }
@@ -187,7 +206,7 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
         let base_ok = stem
             .rsplit_once('.')
             .is_some_and(|(base, _)| !base.is_empty());
-        if digits.len() >= 3 && base_ok && has_archive_ext(stem) {
+        if digits.len() >= 2 && base_ok && has_archive_ext(stem) {
             if let Some(index) = volume_index(digits) {
                 return Some(SplitVolume {
                     scheme: "numeric (.001)",

@@ -1856,13 +1856,23 @@ impl FocusProtocol {
             && self.long_break_min <= 240
             && (1..=12).contains(&self.cycles_before_long)
     }
-    /// Focus minutes in one full set.
+    /// Focus minutes in one full set. A forged protocol
+    /// (outside the published ranges, unclean name/note)
+    /// reads 0 — below every valid set — instead of a
+    /// saturated plausible total (proof 23).
     pub fn set_focus_min(&self) -> u32 {
+        if !self.valid() {
+            return 0;
+        }
         self.focus_min.saturating_mul(self.cycles_before_long)
     }
     /// Wall-clock minutes of one full set including its
-    /// breaks and the closing long break.
+    /// breaks and the closing long break; 0 for a forged
+    /// protocol, as [`Self::set_focus_min`].
     pub fn set_wall_min(&self) -> u32 {
+        if !self.valid() {
+            return 0;
+        }
         self.set_focus_min()
             .saturating_add(
                 self.short_break_min

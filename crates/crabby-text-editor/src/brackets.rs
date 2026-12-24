@@ -622,22 +622,32 @@ fn plan_from_events(
         }
     };
     let mut stack: Vec<(usize, BracketChar)> = Vec::new();
+    // Per-kind opener counts (proof25): searching the whole
+    // stack for a matching opener per stray closer was
+    // quadratic on a closer flood; counts make the
+    // no-opener case O(1).
+    let mut counts = [0usize; 4];
     for &(offset, kind, is_open) in events {
         if is_open {
             if stack.len() >= MAX_STACK_DEPTH {
                 truncated = true;
             } else {
+                counts[kind as usize] += 1;
                 stack.push((offset, kind));
             }
             continue;
         }
         match stack.last().copied() {
             Some((_, top)) if top == kind => {
+                counts[top as usize] -= 1;
                 stack.pop();
             }
             Some((_, top)) => match strategy {
                 RepairStrategy::InsertClosers => {
-                    if let Some(pos) = stack.iter().rposition(|&(_, k)| k == kind) {
+                    if let Some(pos) = (counts[kind as usize] > 0)
+                        .then(|| stack.iter().rposition(|&(_, k)| k == kind))
+                        .flatten()
+                    {
                         // Close every intervening opener,
                         // innermost first, then this closer
                         // matches its own opener.
@@ -686,6 +696,7 @@ fn plan_from_events(
                         },
                         &mut truncated,
                     );
+                    counts[top as usize] -= 1;
                     stack.pop();
                 }
             },

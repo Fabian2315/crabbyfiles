@@ -7,7 +7,8 @@ unless the exception is written next to it.
 
 This snapshot predates publication. The unsigned v0.2.0 pre-release
 shipped Windows x64 and Linux x86_64 portable zips on 2026-12-19.
-macOS is not in v0.2.0. Use the [current download links](../README.md#download)
+The unsigned macOS beta (Apple Silicon and Intel) was added on
+2026-12-24. Use the [current download links](../README.md#download)
 for the published files; the checklist below records preparation
 and does not imply that every planned asset shipped.
 

@@ -472,13 +472,18 @@ pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// Decode Windows `CF_HDROP` (wide or ANSI). The header's pFiles
-/// offset is honored; malformed/truncated payloads yield whatever
-/// complete paths precede the damage, never a panic.
+/// offset is honored (an offset into the 20-byte header itself is
+/// refused, never reinterpreted as path data); malformed/truncated
+/// payloads yield whatever complete paths precede the damage,
+/// never a panic.
 pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipboard> {
     if data.len() < 20 {
         return None;
     }
     let offset = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    if offset < 20 {
+        return None; // pFiles must not point into the DROPFILES header
+    }
     let wide = i32::from_le_bytes(data[16..20].try_into().ok()?) != 0;
     let body = data.get(offset..)?;
     let mut out = FileClipboard::new(ClipboardFormat::CfHdrop);
@@ -505,17 +510,33 @@ pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipb
                 if cur.len() > MAX_CLIPBOARD_PATH_LEN {
                     out.skipped += 1;
                     cur.clear();
-                    // Resync at the next terminator.
+                    // Resync at the next terminator, consuming it:
+                    // leaving it for the outer loop would read as
+                    // the double-NUL end of list (empty `cur`) and
+                    // silently drop every following path.
                     while i + 1 < body.len() && u16::from_le_bytes([body[i], body[i + 1]]) != 0 {
                         i += 2;
+                    }
+                    if i + 1 < body.len() {
+                        i += 2; // consume the terminator
                     }
                 }
             }
         }
     } else {
-        for chunk in body.split(|&b| b == 0) {
+        // Only NUL-terminated entries are complete paths: an
+        // unterminated tail is truncated damage (the wide branch
+        // likewise never flushes its unterminated `cur`), not a
+        // possibly shortened filename to paste.
+        let mut start = 0;
+        for (i, &b) in body.iter().enumerate() {
+            if b != 0 {
+                continue;
+            }
+            let chunk = &body[start..i];
+            start = i + 1;
             if chunk.is_empty() {
-                break;
+                break; // double NUL: end of list
             }
             if chunk.len() > MAX_CLIPBOARD_PATH_LEN {
                 out.skipped += 1;
@@ -549,11 +570,37 @@ pub fn encode_mac_filenames_plist(paths: &[PathBuf]) -> String {
 /// Decode macOS `NSFilenamesPboardType`. Only `<string>` entries
 /// inside the top array are read; entities are unescaped.
 pub fn decode_mac_filenames_plist(text: &str) -> Option<FileClipboard> {
-    if !text.contains("<plist") || !text.contains("<array") {
+    if !text.contains("<plist") {
         return None;
     }
+    // Scope the scan to the top array's content: `<string>`
+    // elements elsewhere in the document (a dict before the
+    // array, trailing markup after `</array>`) are not filename
+    // entries and must not be harvested as paths. A self-closing
+    // `<array/>` has no entries. A missing `</array>` is
+    // truncated damage; complete entries before it still count,
+    // as with the other decoders.
+    let mut search = text;
+    let array_content = loop {
+        let start = search.find("<array")?;
+        let after_name = &search[start + "<array".len()..];
+        // `<arrayx>` is a different element, not the top array.
+        if !after_name.starts_with(['>', '/', ' ', '\t', '\r', '\n']) {
+            search = after_name;
+            continue;
+        }
+        let tag_end = after_name.find('>')?;
+        if after_name[..tag_end].trim_end().ends_with('/') {
+            break "";
+        }
+        let content = &after_name[tag_end + 1..];
+        break match content.find("</array>") {
+            Some(end) => &content[..end],
+            None => content,
+        };
+    };
     let mut out = FileClipboard::new(ClipboardFormat::MacFilenamesPlist);
-    let mut rest = text;
+    let mut rest = array_content;
     while let Some(start) = rest.find("<string>") {
         rest = &rest[start + "<string>".len()..];
         let Some(end) = rest.find("</string>") else {
@@ -1109,6 +1156,90 @@ mod tests {
     }
 
     #[test]
+    fn seeded_cf_hdrop_wide_oversize_resync_keeps_following_paths() {
+        // An oversize wide entry is skipped and decoding resyncs at
+        // its NUL terminator. The resync must consume that
+        // terminator: leaving it for the outer loop makes it look
+        // like the double-NUL end of list (empty `cur`), silently
+        // dropping every valid path that follows.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // fWide
+        for _ in 0..=MAX_CLIPBOARD_PATH_LEN {
+            bytes.extend_from_slice(&(b'a' as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]); // oversize entry terminator
+        for path in ["C:\\after.txt", "D:\\also-after.txt"] {
+            for u in path.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes.extend_from_slice(&[0, 0]); // end of list
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(
+            parsed.paths,
+            paths(&["C:\\after.txt", "D:\\also-after.txt"])
+        );
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_ansi_unterminated_tail_is_not_a_path() {
+        // Truncated ANSI payload: the final entry has no NUL
+        // terminator, so it is incomplete damage, not a path. The
+        // wide branch already drops an unterminated tail (`cur`
+        // never flushed); the ANSI branch must do the same instead
+        // of pasting a possibly truncated filename, keeping only
+        // the complete paths that precede the damage.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        bytes.extend_from_slice(&[0; 16]); // pt.x, pt.y, fNC, fWide=0
+        bytes.extend_from_slice(b"C:\\complete.txt\0D:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&bytes, ClipboardEffect::Copy).unwrap();
+        assert_eq!(parsed.paths, paths(&["C:\\complete.txt"]));
+        // A lone unterminated entry yields no paths at all.
+        let mut lone: Vec<u8> = Vec::new();
+        lone.extend_from_slice(&20u32.to_le_bytes());
+        lone.extend_from_slice(&[0; 16]);
+        lone.extend_from_slice(b"C:\\truncated.txt");
+        let parsed = decode_cf_hdrop(&lone, ClipboardEffect::Copy).unwrap();
+        assert!(parsed.paths.is_empty());
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_offset_inside_header_is_not_a_path_list() {
+        // pFiles is the offset from the start of DROPFILES to the
+        // path list, so it can never point inside the 20-byte
+        // header itself. Honoring such an offset reinterprets the
+        // header fields (offset, point, flags) as path data and
+        // pastes bogus control-character "paths"; the platform
+        // decoder already refuses this, core must too. A padded
+        // offset past the header stays valid (covered above).
+        for offset in [0u32, 4, 19] {
+            for wide in [true, false] {
+                let mut bytes: Vec<u8> = Vec::new();
+                bytes.extend_from_slice(&offset.to_le_bytes()); // pFiles
+                bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+                bytes.extend_from_slice(&(wide as i32).to_le_bytes()); // fWide
+                if wide {
+                    for u in "C:\\real.txt".encode_utf16() {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    bytes.extend_from_slice(b"C:\\real.txt\0\0");
+                }
+                assert!(
+                    decode_cf_hdrop(&bytes, ClipboardEffect::Copy).is_none(),
+                    "offset {offset} wide={wide} reinterpreted the header"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drop_effect_dwords() {
         assert_eq!(
             ClipboardEffect::from_drop_effect_dword(2),
@@ -1134,6 +1265,26 @@ mod tests {
         assert_eq!(parsed.paths, src);
         assert_eq!(parsed.format, ClipboardFormat::MacFilenamesPlist);
         assert!(decode_mac_filenames_plist("not a plist").is_none());
+    }
+
+    #[test]
+    fn seeded_mac_plist_strings_outside_top_array_are_not_paths() {
+        // Only `<string>` entries inside the top array are
+        // filenames. Strings elsewhere in the document (a dict
+        // before the array, trailing markup after `</array>`, or
+        // any string when the array is empty/self-closing) are
+        // not entries and must not be harvested as paths.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                    <plist version=\"1.0\">\n\
+                    <dict><key>note</key><string>/before.txt</string></dict>\n\
+                    <array>\n<string>/real.txt</string>\n</array>\n\
+                    <string>/after.txt</string>\n</plist>\n";
+        let parsed = decode_mac_filenames_plist(text).unwrap();
+        assert_eq!(parsed.paths, paths(&["/real.txt"]));
+        let empty = "<plist version=\"1.0\"><array/> \
+                     <string>/evil.txt</string></plist>";
+        let parsed = decode_mac_filenames_plist(empty).unwrap();
+        assert!(parsed.paths.is_empty(), "got {:?}", parsed.paths);
     }
 
     #[test]

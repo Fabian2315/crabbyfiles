@@ -500,18 +500,22 @@ impl Recorder {
             self.dropped_events = self.dropped_events.saturating_add(1);
             return false;
         }
-        if self.events.len() >= MAX_EVENTS
-            || self.data_bytes.saturating_add(data.len()) > MAX_RECORDING_BYTES
+        let offset = now_ms
+            .saturating_sub(self.started_ms)
+            .max(self.last_time_ms);
+        // The parser refuses event times past seven days;
+        // recording one exports an unparseable cast
+        // (proof25). Latch truncation like the byte cap.
+        if offset > 7 * 24 * 60 * 60 * 1000
+            || self.events.len() >= MAX_EVENTS
+            || self.data_bytes.saturating_add(json_escaped_len(&data)) > MAX_RECORDING_BYTES
         {
             self.truncated = true;
             self.dropped_events = self.dropped_events.saturating_add(1);
             return false;
         }
-        let offset = now_ms
-            .saturating_sub(self.started_ms)
-            .max(self.last_time_ms);
         self.last_time_ms = offset;
-        self.data_bytes += data.len();
+        self.data_bytes += json_escaped_len(&data);
         self.events.push(CastEvent {
             time_ms: offset,
             kind,
@@ -555,16 +559,17 @@ impl Recorder {
             }
             // push() refuses once truncated, so record the
             // ready prefix directly under the byte cap.
-            if self.data_bytes.saturating_add(scrubbed.len()) > MAX_RECORDING_BYTES
+            let offset = now_ms
+                .saturating_sub(self.started_ms)
+                .max(self.last_time_ms);
+            if offset > 7 * 24 * 60 * 60 * 1000
+                || self.data_bytes.saturating_add(json_escaped_len(&scrubbed)) > MAX_RECORDING_BYTES
                 || self.events.len() >= MAX_EVENTS
             {
                 return false;
             }
-            let offset = now_ms
-                .saturating_sub(self.started_ms)
-                .max(self.last_time_ms);
             self.last_time_ms = offset;
-            self.data_bytes += scrubbed.len();
+            self.data_bytes += json_escaped_len(&scrubbed);
             self.events.push(CastEvent {
                 time_ms: offset,
                 kind: EventKind::Output,
@@ -589,7 +594,7 @@ impl Recorder {
             InputPolicy::Redact => self.push(now_ms, EventKind::Input, REDACTED_INPUT.into()),
             InputPolicy::Record => {
                 if self.truncated
-                    || self.data_bytes.saturating_add(input.len()) > MAX_RECORDING_BYTES
+                    || self.data_bytes.saturating_add(json_escaped_len(input)) > MAX_RECORDING_BYTES
                 {
                     // Refuse before cloning the whole input.
                     self.truncated = true;
@@ -662,6 +667,20 @@ impl Recorder {
         summary.pending_bytes = self.pending_output.len();
         summary
     }
+}
+
+/// Length of `text` after JSON escaping: control bytes
+/// expand to `\u00XX` (6x), so the recording cap must be
+/// charged on the escaped size or the export exceeds
+/// MAX_CAST_BYTES and our own parser refuses it (proof25).
+fn json_escaped_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
 }
 
 fn json_escape(text: &str) -> String {
@@ -738,8 +757,8 @@ pub struct CastSummary {
     pub output_bytes: usize,
     /// Longest gap between consecutive events (idle time).
     pub longest_idle_ms: u64,
-    /// Recording stopped at a cap (Recorder summaries only;
-    /// `summarize` over bare events cannot know).
+    /// Recording stopped at a cap; `summarize` also sets
+    /// this when the slice itself exceeds MAX_EVENTS.
     pub truncated: bool,
     pub dropped_events: usize,
     /// Unterminated output tail held, not yet recorded.
@@ -747,7 +766,11 @@ pub struct CastSummary {
 }
 
 pub fn summarize(events: &[CastEvent]) -> CastSummary {
-    let mut s = CastSummary::default();
+    let mut s = CastSummary {
+        truncated: events.len() > MAX_EVENTS,
+        dropped_events: events.len().saturating_sub(MAX_EVENTS),
+        ..Default::default()
+    };
     let mut prev: Option<u64> = None;
     for e in events.iter().take(MAX_EVENTS) {
         s.duration_ms = s.duration_ms.max(e.time_ms);

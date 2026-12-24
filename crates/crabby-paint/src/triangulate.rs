@@ -175,13 +175,16 @@ fn sanitize_points(raw: &[(f32, f32)]) -> Option<Vec<(f32, f32)>> {
     }
     let mut points: Vec<(f32, f32)> = Vec::with_capacity(raw.len());
     for &(x, y) in raw {
-        if !x.is_finite() || !y.is_finite() {
+        // Past the coordinate cap refuses the set instead
+        // of clamping into a different point set (proof25).
+        if !x.is_finite()
+            || !y.is_finite()
+            || x.abs() > MAX_POINT_COORD
+            || y.abs() > MAX_POINT_COORD
+        {
             return None;
         }
-        let p = (
-            x.clamp(-MAX_POINT_COORD, MAX_POINT_COORD),
-            y.clamp(-MAX_POINT_COORD, MAX_POINT_COORD),
-        );
+        let p = (x, y);
         // Drop exact/near duplicates: Bowyer-Watson degenerates
         // on coincident points.
         if !points
@@ -327,6 +330,27 @@ pub fn voronoi_cells(tri: &Triangulation, bounds: (f32, f32, f32, f32)) -> Vec<V
     if tri.points.len() > MAX_TRIANGULATION_POINTS {
         return Vec::new();
     }
+    // Forged sites/bounds refuse whole (proof25):
+    // duplicate sites each claimed the full bounds cell,
+    // and bounds far past the coordinate cap overflowed
+    // the clipping/area arithmetic.
+    if [min_x, min_y, max_x, max_y]
+        .iter()
+        .any(|v| v.abs() > MAX_POINT_COORD)
+        || tri.points.iter().any(|&(x, y)| {
+            !x.is_finite()
+                || !y.is_finite()
+                || x.abs() > MAX_POINT_COORD
+                || y.abs() > MAX_POINT_COORD
+        })
+        || tri.points.iter().enumerate().any(|(i, p)| {
+            tri.points[i + 1..]
+                .iter()
+                .any(|q| (q.0 - p.0).abs() < 1e-6 && (q.1 - p.1).abs() < 1e-6)
+        })
+    {
+        return Vec::new();
+    }
     // Build adjacency once: neighbours(site) rebuilt and
     // sorted the full edge list per site (billions of
     // comparisons at the point cap, proof round 7).
@@ -445,8 +469,10 @@ pub fn sample_barycentric(tri: &Triangulation, values: &[f32], p: (f32, f32)) ->
 }
 
 /// Inverse-distance-weighted interpolation of scattered
-/// samples (Shepard's method). `power` clamped to
-/// `0.5..=8.0`; an exact hit returns that sample's value.
+/// samples (Shepard's method). `power` must be in
+/// `0.5..=8.0` and every sample finite — out-of-range
+/// power or an invalid sample refuses whole rather than
+/// clamping/dropping. An exact hit returns that value.
 pub fn sample_idw(points: &[(f32, f32)], values: &[f32], p: (f32, f32), power: f32) -> Option<f32> {
     if points.is_empty()
         || points.len() != values.len()
@@ -456,17 +482,17 @@ pub fn sample_idw(points: &[(f32, f32)], values: &[f32], p: (f32, f32), power: f
     {
         return None;
     }
-    let power = if power.is_finite() {
-        power.clamp(0.5, 8.0)
-    } else {
-        2.0
-    };
+    if !(0.5..=8.0).contains(&power)
+        || points
+            .iter()
+            .zip(values)
+            .any(|(q, v)| !q.0.is_finite() || !q.1.is_finite() || !v.is_finite())
+    {
+        return None;
+    }
     let mut weighted = 0.0f64;
     let mut weights = 0.0f64;
     for (q, v) in points.iter().zip(values) {
-        if !q.0.is_finite() || !q.1.is_finite() || !v.is_finite() {
-            continue;
-        }
         let d2 = ((p.0 - q.0) as f64).powi(2) + ((p.1 - q.1) as f64).powi(2);
         if d2 < 1e-12 {
             return Some(*v);
@@ -483,15 +509,17 @@ pub fn sample_idw(points: &[(f32, f32)], values: &[f32], p: (f32, f32), power: f
 }
 
 /// Index of the nearest point to `p` (ties: lowest index).
+/// Any non-finite sample refuses whole rather than being
+/// silently dropped.
 pub fn nearest_point(points: &[(f32, f32)], p: (f32, f32)) -> Option<usize> {
-    if !p.0.is_finite() || !p.1.is_finite() {
+    if !p.0.is_finite()
+        || !p.1.is_finite()
+        || points.iter().any(|q| !q.0.is_finite() || !q.1.is_finite())
+    {
         return None;
     }
     let mut best: Option<(usize, f64)> = None;
     for (i, q) in points.iter().enumerate() {
-        if !q.0.is_finite() || !q.1.is_finite() {
-            continue;
-        }
         let d2 = ((p.0 - q.0) as f64).powi(2) + ((p.1 - q.1) as f64).powi(2);
         if best.is_none_or(|(_, bd)| d2 < bd) {
             best = Some((i, d2));

@@ -294,7 +294,10 @@ pub fn is_tga(data: &[u8]) -> bool {
         // entry both undeclareable and unreadable.
         (1 | 9, _) => match hd.cmap_depth {
             32 => matches!(alpha_bits, 0 | 8),
-            15 | 16 => alpha_bits <= 1,
+            // 15-bit entries have no alpha bit to declare
+            // (truecolor-15 already refuses it); declaring
+            // one silently dropped the claimed channel.
+            16 => alpha_bits <= 1,
             _ => alpha_bits == 0,
         },
         (3 | 11, 16) => matches!(alpha_bits, 0 | 8),
@@ -689,6 +692,19 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
                     "CUR: entry {i} colour count {colors} disagrees with {selection_depth}bpp"
                 ));
             }
+        }
+        // Duplicate size+depth entries are ambiguous: the
+        // first silently won and the second picture was
+        // unreachable (audit already errors).
+        if entries
+            .iter()
+            .any(|&(_, prev_bpp, _, _, prev_w, prev_h, _)| {
+                (prev_w, prev_h, prev_bpp) == (w, h, bpp)
+            })
+        {
+            return Err(format!(
+                "ICO: entry {i} duplicates an earlier {w}x{h} entry"
+            ));
         }
         entries.push((w * h, bpp, offset, len, w, h, selection_depth));
     }
@@ -1245,7 +1261,10 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
     // Header text hygiene: control/bidi bytes in a comment
     // or value are log injection the writer never emits.
     if text.chars().any(|c| {
-        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        // NBSP & friends are not PAM grammar whitespace;
+        // Unicode trim/split_whitespace accepted them.
+        (c.is_whitespace() && !matches!(c, ' ' | '\n' | '\r' | '\t'))
+            || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             || matches!(
                 c,
                 '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'

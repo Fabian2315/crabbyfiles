@@ -423,6 +423,12 @@ pub fn decode_qoi(bytes: &[u8]) -> Result<Canvas, String> {
     if bytes[13] > 1 {
         return Err(format!("QOI colorspace byte {} is not 0 or 1", bytes[13]));
     }
+    if bytes[13] == 1 {
+        // Linear colourscape: the canvas is sRGB, so
+        // decoding would silently misrender every pixel
+        // (proof24), like colour-mapped TGA refusal.
+        return Err("QOI linear colorspace is not supported".into());
+    }
     let count = check_dims(width, height)?;
     if !bytes.ends_with(&QOI_END) {
         return Err("QOI stream is missing its end marker (truncated?)".into());
@@ -999,6 +1005,17 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+fn sanitize_utf8_text(raw: &str) -> String {
+    // iTXt text is UTF-8 by spec (proof24): decode it as
+    // such instead of mapping each byte through Latin-1.
+    raw.chars()
+        .take(MAX_PNG_TEXT_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn sanitize_text(raw: &[u8]) -> String {
     // Latin-1-ish: bytes map to chars, controls become
     // spaces (metadata lands in logs/UI), length capped.
@@ -1044,6 +1061,7 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     let mut plte_entries = 0usize;
     let mut seen_idat = false;
     let mut idat_bytes = 0usize;
+    let mut idat_head: Vec<u8> = Vec::new();
     let mut idat_ended = false;
     for _ in 0..MAX_PNG_CHUNKS {
         if pos + 8 > bytes.len() {
@@ -1133,6 +1151,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
             }
             seen_idat = true;
             idat_bytes += len;
+            if idat_head.len() < 2 {
+                idat_head.extend_from_slice(&data[..(2 - idat_head.len()).min(len)]);
+            }
         } else if seen_idat {
             idat_ended = true;
         }
@@ -1231,8 +1252,9 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 };
                 if meta.width == 0
                     || meta.height == 0
-                    || meta.width > 0x7fff_ffff
-                    || meta.height > 0x7fff_ffff
+                    || meta.width > MAX_CANVAS_DIM
+                    || meta.height > MAX_CANVAS_DIM
+                    || meta.width as u64 * meta.height as u64 > MAX_CODEC_PIXELS
                     || !depth_ok
                     || data[10] != 0
                     || data[11] != 0
@@ -1391,7 +1413,12 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     .map(|p| lang_end + 1 + p)
                     .ok_or("PNG iTXt translated keyword is not NUL-terminated")?;
                 let value = if rest[0] == 0 {
-                    sanitize_text(&rest[translated_end + 1..])
+                    let raw = std::str::from_utf8(&rest[translated_end + 1..])
+                        .map_err(|_| "PNG iTXt text is not valid UTF-8".to_string())?;
+                    // The translated keyword is UTF-8 too.
+                    std::str::from_utf8(&rest[lang_end + 1..translated_end])
+                        .map_err(|_| "PNG iTXt translated keyword is not UTF-8".to_string())?;
+                    sanitize_utf8_text(raw)
                 } else {
                     String::new()
                 };
@@ -1405,6 +1432,18 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                     // An empty IDAT carries no image data a
                     // decoder could render (proof round 13).
                     return Err("PNG has no IDAT image data".into());
+                }
+                // The IDAT stream is zlib: at minimum its
+                // 2-byte header must be a valid deflate
+                // header (CM=8, check bits, no preset
+                // dictionary), or no decoder could render
+                // the file this inspector certifies (proof24).
+                if idat_head.len() < 2
+                    || idat_head[0] & 0x0f != 8
+                    || (idat_head[0] as u16 * 256 + idat_head[1] as u16) % 31 != 0
+                    || idat_head[1] & 0x20 != 0
+                {
+                    return Err("PNG IDAT is not a zlib stream".into());
                 }
                 if len != 0 {
                     return Err("PNG IEND chunk is not empty".into());

@@ -8,9 +8,9 @@ version (currently 0.2.0, pre-release).
 
 ### Documentation: v0.2.0 download links (#1040)
 
-- Link directly to all published Windows and Linux portable zips and
-  the checksum file. Clarify that v0.2.0 is unsigned and has no macOS
-  release asset or Windows installer.
+- Link directly to the published Windows, Linux, and macOS beta
+  portable zips and platform checksums. Clarify that v0.2.0 is unsigned
+  and has no published Windows installer.
 
 ### Mail: sidebar overlap fix (#991)
 

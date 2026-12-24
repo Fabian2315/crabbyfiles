@@ -27,7 +27,21 @@ pub const PROTECTED_PREFIXES: &[&str] = &["system.", "security.", "agent.permiss
 /// The settings wrapper's own serialized key. It must never
 /// also live in the tree: export would emit two lines with
 /// one key and import could not tell which owner meant it.
+/// It is a leaf bool, so its whole segment-boundary subtree
+/// is reserved too — a child key would plant entries under
+/// the wrapper's own key.
 pub const RESERVED_WRAPPER_KEY: &str = "config_editor.show_protected";
+
+/// Reserved wrapper key or a dotted descendant of it. A
+/// sibling segment sharing the spelling
+/// (`config_editor.show_protectedx`) stays editable, as with
+/// protected prefixes.
+pub fn is_reserved(path: &str) -> bool {
+    path == RESERVED_WRAPPER_KEY
+        || path
+            .strip_prefix(RESERVED_WRAPPER_KEY)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigValue {
@@ -132,9 +146,17 @@ pub fn valid_path(path: &str) -> bool {
 }
 
 pub fn is_protected(path: &str) -> bool {
-    PROTECTED_PREFIXES
-        .iter()
-        .any(|p| path == p.trim_end_matches('.') || path.starts_with(p))
+    // Segment boundary: the exact root or a dotted child.
+    // A sibling segment that merely shares the spelling
+    // (`agent.permissionsx`, `agent.permissions-extra`) is a
+    // different subtree and stays editable.
+    PROTECTED_PREFIXES.iter().any(|p| {
+        let root = p.trim_end_matches('.');
+        path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 fn validate_value(value: &ConfigValue) -> Result<(), ConfigError> {
@@ -181,7 +203,7 @@ impl ConfigTree {
         if !valid_path(path) {
             return Err(ConfigError::InvalidPath(path.into()));
         }
-        if is_protected(path) || path == RESERVED_WRAPPER_KEY {
+        if is_protected(path) || is_reserved(path) {
             return Err(ConfigError::Protected(path.into()));
         }
         validate_value(&value)?;
@@ -219,7 +241,7 @@ impl ConfigTree {
         // `set` refuses). Unexportable values refuse too
         // (proof18): stored-then-dropped on export was a
         // silent vanish.
-        if valid_path(path) && path != RESERVED_WRAPPER_KEY && validate_value(&value).is_ok() {
+        if valid_path(path) && !is_reserved(path) && validate_value(&value).is_ok() {
             if self.entries.iter().any(|(p, _)| p == path) {
                 let mut first = true;
                 self.entries.retain(|(p, _)| {
@@ -242,7 +264,10 @@ impl ConfigTree {
     }
 
     pub fn remove(&mut self, path: &str) -> Result<ConfigValue, ConfigError> {
-        if is_protected(path) {
+        // The wrapper's own key is refused here exactly as in
+        // `set`/`seed`: it never lives in the tree, so a forged
+        // copy is not the editor's to delete either.
+        if is_protected(path) || is_reserved(path) {
             return Err(ConfigError::Protected(path.into()));
         }
         match self.entries.iter().position(|(p, _)| p == path) {
@@ -262,15 +287,13 @@ impl ConfigTree {
         if !valid_path(prefix) {
             return Err(ConfigError::InvalidPath(prefix.into()));
         }
-        if is_protected(prefix) {
+        if is_protected(prefix) || is_reserved(prefix) {
             return Err(ConfigError::Protected(prefix.into()));
         }
         let dotted = format!("{prefix}.");
-        if self
-            .entries
-            .iter()
-            .any(|(p, _)| (p == prefix || p.starts_with(&dotted)) && is_protected(p))
-        {
+        if self.entries.iter().any(|(p, _)| {
+            (p == prefix || p.starts_with(&dotted)) && (is_protected(p) || is_reserved(p))
+        }) {
             return Err(ConfigError::Protected(prefix.into()));
         }
         let before = self.entries.len();
@@ -324,18 +347,23 @@ impl ConfigTree {
         self.entries
             .iter()
             .filter(|(p, v)| {
-                let first = !seen.contains(&p.as_str());
-                seen.push(p.as_str());
-                first
-                    && valid_path(p)
-                    && p.as_str() != RESERVED_WRAPPER_KEY
+                // Only a valid entry claims the key
+                // (proof25): an invalid first copy must not
+                // block the valid twin.
+                let valid = valid_path(p)
+                    && !is_reserved(p)
                     // Seeded protected values are re-seeded
                     // by the backend each load, never
                     // persisted (proof18): exporting them
                     // made our own file count as corrupt on
                     // import and could leak system values.
                     && !is_protected(p)
-                    && validate_value(v).is_ok()
+                    && validate_value(v).is_ok();
+                let first = valid && !seen.contains(&p.as_str());
+                if first {
+                    seen.push(p.as_str());
+                }
+                first
             })
             .take(MAX_KEYS)
             .map(|(p, v)| format!("{p}={}", v.to_text()))
@@ -469,6 +497,135 @@ impl ConfigEditorSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chief1341_protected_prefix_segment_boundary() {
+        // Exact roots and dotted children stay protected.
+        for p in [
+            "system",
+            "system.version",
+            "security",
+            "security.lock",
+            "agent.permissions",
+            "agent.permissions.files",
+        ] {
+            assert!(is_protected(p), "{p} must stay protected");
+        }
+        // Sibling segments that merely share the spelling are
+        // different subtrees, not protected ones.
+        for p in [
+            "systemx",
+            "systemx.version",
+            "security2",
+            "agent.permissionsx",
+            "agent.permissions2",
+            "agent.permissions-extra",
+            "agent.permissions_extra.files",
+        ] {
+            assert!(!is_protected(p), "{p} must not be protected");
+        }
+        // And such a sibling key is editable end to end.
+        let mut tree = ConfigTree::default();
+        tree.set("agent.permissionsx.theme", ConfigValue::Str("dark".into()))
+            .unwrap();
+        assert_eq!(
+            tree.get("agent.permissionsx.theme"),
+            Some(&ConfigValue::Str("dark".into()))
+        );
+    }
+
+    #[test]
+    fn chief1411_reserved_wrapper_key_remove_refused() {
+        // `set`/`seed`/`export` all refuse the wrapper's own
+        // key; removal must too, or a forged entry can be
+        // deleted out from under the wrapper directly or via
+        // its ancestor subtree (the protected-descendant rule
+        // `remove_subtree` already applies to system keys).
+        let mut tree = ConfigTree {
+            entries: vec![
+                (RESERVED_WRAPPER_KEY.into(), ConfigValue::Bool(false)),
+                ("config_editor.note".into(), ConfigValue::Str("mine".into())),
+                (
+                    "config_editorx.note".into(),
+                    ConfigValue::Str("sibling".into()),
+                ),
+            ],
+        };
+        assert!(matches!(
+            tree.remove(RESERVED_WRAPPER_KEY),
+            Err(ConfigError::Protected(_))
+        ));
+        assert!(matches!(
+            tree.remove_subtree(RESERVED_WRAPPER_KEY),
+            Err(ConfigError::Protected(_))
+        ));
+        assert!(matches!(
+            tree.remove_subtree("config_editor"),
+            Err(ConfigError::Protected(_))
+        ));
+        assert_eq!(tree.entries.len(), 3, "refused removals deleted entries");
+        // Sibling segment and ordinary user keys stay removable.
+        assert_eq!(tree.remove_subtree("config_editorx").unwrap(), 1);
+        assert!(tree.remove("config_editor.note").is_ok());
+        assert_eq!(tree.entries.len(), 1);
+    }
+
+    #[test]
+    fn chief1441_reserved_wrapper_descendants_refused() {
+        // The reserved wrapper key is a leaf bool owned by the
+        // wrapper, so its whole segment-boundary subtree is
+        // reserved exactly like a protected prefix: a child
+        // key (`config_editor.show_protected.child`) must not
+        // be settable/seedable/importable/exportable/removable
+        // through the tree, or planted entries live under the
+        // wrapper's own key and materialize for consumers.
+        let child = "config_editor.show_protected.child";
+        let mut tree = ConfigTree::default();
+        assert!(matches!(
+            tree.set(child, ConfigValue::Str("planted".into())),
+            Err(ConfigError::Protected(_))
+        ));
+        tree.seed(child, ConfigValue::Str("planted".into()));
+        assert_eq!(tree.get(child), None, "seeded reserved child stored");
+        let (imported, skipped) =
+            ConfigTree::import("config_editor.show_protected.child=str:planted\nui.theme=str:dark")
+                .unwrap();
+        assert_eq!(imported.get(child), None, "imported reserved child");
+        assert_eq!(skipped, 1, "reserved child import not counted");
+        assert_eq!(
+            imported.get("ui.theme"),
+            Some(&ConfigValue::Str("dark".into()))
+        );
+        // Forged copies already in the tree: export must not
+        // emit them and removal must refuse, directly and via
+        // the ancestor subtree.
+        let mut forged = ConfigTree {
+            entries: vec![
+                (child.into(), ConfigValue::Str("planted".into())),
+                ("config_editor.note".into(), ConfigValue::Str("mine".into())),
+            ],
+        };
+        assert_eq!(forged.export(), "config_editor.note=str:mine");
+        assert!(matches!(
+            forged.remove(child),
+            Err(ConfigError::Protected(_))
+        ));
+        assert!(matches!(
+            forged.remove_subtree("config_editor"),
+            Err(ConfigError::Protected(_))
+        ));
+        assert_eq!(forged.entries.len(), 2, "refused removals deleted entries");
+        // Sibling segments sharing the spelling stay editable,
+        // as with protected prefixes (segment boundary only).
+        for p in [
+            "config_editor.show_protectedx",
+            "config_editor.show_protected-extra.child",
+            "config_editor.note",
+        ] {
+            tree.set(p, ConfigValue::Bool(true)).unwrap();
+            assert!(tree.remove(p).is_ok(), "{p} must stay removable");
+        }
+    }
+
     #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
@@ -711,5 +868,28 @@ mod proof22_tests {
         t.set("ui.theme", ConfigValue::Str("blue".into())).unwrap();
         t.remove("ui.theme").unwrap();
         assert_eq!(t.get("ui.theme"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_export_invalid_first_entry_does_not_claim_key() {
+        let tree = ConfigTree {
+            entries: vec![
+                ("ui.theme".into(), ConfigValue::Str("a\nb".into())),
+                ("ui.theme".into(), ConfigValue::Str("dark".into())),
+            ],
+        };
+        assert_eq!(tree.export(), "ui.theme=str:dark");
+        // First valid copy still wins over a later valid twin.
+        let tree2 = ConfigTree {
+            entries: vec![
+                ("ui.theme".into(), ConfigValue::Str("dark".into())),
+                ("ui.theme".into(), ConfigValue::Str("light".into())),
+            ],
+        };
+        assert_eq!(tree2.export(), "ui.theme=str:dark");
     }
 }

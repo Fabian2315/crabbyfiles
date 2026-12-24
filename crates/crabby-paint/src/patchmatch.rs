@@ -576,14 +576,23 @@ pub fn exemplar_inpaint(canvas: &Canvas, hole: &[bool], patch_radius: u32) -> Op
     if hole.len() != n {
         return None;
     }
-    let hole_count = hole.iter().filter(|&&x| x).count();
-    if hole_count == 0 {
-        return Some(canvas.clone());
-    }
-    if hole_count == n {
+    // Validate before the hole-free shortcut (proof25):
+    // it accepted any radius and returned alpha-0 stored
+    // RGB residue verbatim.
+    if patch_radius == 0 || patch_radius > MAX_PATCH_RADIUS {
         return None;
     }
-    if patch_radius == 0 || patch_radius > MAX_PATCH_RADIUS {
+    let hole_count = hole.iter().filter(|&&x| x).count();
+    if hole_count == 0 {
+        let mut out = canvas.clone();
+        for px in out.pixels.iter_mut() {
+            if *px >> 24 == 0 {
+                *px = 0;
+            }
+        }
+        return Some(out);
+    }
+    if hole_count == n {
         return None;
     }
     // No visible source material: filling from fully

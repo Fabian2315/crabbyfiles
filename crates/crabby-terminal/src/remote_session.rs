@@ -528,6 +528,9 @@ pub fn parse_mosh_connect(line: &str) -> Result<MoshConnect, String> {
     let key_ok = (22..=24).contains(&key.len())
         && padding <= 2
         && key.len() - padding >= 22
+        // Padding only trails: an internal '=' is not a
+        // base64 key spelling (proof25).
+        && !key[..key.len() - padding].contains('=')
         && key
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));

@@ -54,6 +54,26 @@ pub const MAX_ACTORS: usize = 1_024;
 pub const MAX_SEEN: usize = MAX_ELEMENTS;
 /// Cap on chars in one local insert batch.
 pub const MAX_BATCH: usize = 10_000;
+/// Admission bound on a remote insert's Lamport timestamp
+/// (proof24). The old bound (`u64::MAX - 1_000_000`) let one
+/// admitted op pin the local clock at the bound, after
+/// which every local insert refused forever. Half the u64
+/// range is unreachable by legitimately incrementing clocks
+/// (one tick per inserted char, elements capped far below),
+/// so anything past it is forged. The same bound is
+/// enforced by `integrate`, `decode_op`, and merge-state
+/// clock adoption.
+pub const MAX_TS: u64 = u64::MAX / 2;
+/// Cap on clock value adopted from a remote op / merged
+/// state. An admitted op at exactly [`MAX_TS`] would
+/// otherwise still pin the clock at the local-insert limit;
+/// adopting at most `MAX_TS - 1_000_000` leaves headroom
+/// (more than [`MAX_ELEMENTS`]) for local inserts, whose
+/// generated timestamps stay within [`MAX_TS`] and so
+/// remain admissible by peers. Sibling ordering against a
+/// forged near-bound element degrades, but convergence and
+/// local liveness do not.
+const MAX_ADOPTED_CLOCK: u64 = MAX_TS - 1_000_000;
 
 /// Globally unique element/op id. Ordered by `(seq, actor)` for
 /// the RGA sibling tie-break: a later insert at the same anchor
@@ -323,7 +343,10 @@ impl Crdt {
         // bound pinned the local clock and the next local
         // insert applied locally but was refused by every
         // peer (proof14). Refuse the batch whole instead.
-        if self.clock.saturating_add(chars.len() as u64) > u64::MAX - 1_000_000 {
+        // Remote clock adoption is capped below MAX_TS
+        // (proof24), so this only trips after ~1M local
+        // inserts past a bound-ts op, never immediately.
+        if self.clock.saturating_add(chars.len() as u64) > MAX_TS {
             return None;
         }
         let mut ops = Vec::with_capacity(chars.len());
@@ -434,7 +457,12 @@ impl Crdt {
     fn apply(&mut self, op: Op) {
         match op {
             Op::Insert { id, after, ch, ts } => {
-                self.clock = self.clock.max(ts);
+                // Cap adopted clock below MAX_TS (proof24):
+                // a bound-ts op must not pin the clock at
+                // the local-insert limit. Local ops arrive
+                // with clock already advanced to ts, so the
+                // max() keeps local monotonicity intact.
+                self.clock = self.clock.max(ts.min(MAX_ADOPTED_CLOCK));
                 self.elements.insert(
                     id,
                     Element {
@@ -539,11 +567,12 @@ impl Crdt {
 
     /// Integrate a remote (or echoed) op with causal buffering.
     pub fn integrate(&mut self, op: Op) -> Integrated {
-        // A Lamport ts near u64::MAX would pin the local clock
-        // (saturating increments lose sibling ordering forever).
+        // A Lamport ts past MAX_TS would pin the local clock
+        // (proof24: the old near-u64::MAX bound admitted an
+        // op after which every local insert refused).
         if op.id().seq == 0
             || op.id().seq == u64::MAX
-            || matches!(op, Op::Insert { ts, .. } if ts > u64::MAX - 1_000_000)
+            || matches!(op, Op::Insert { ts, .. } if ts > MAX_TS)
         {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
@@ -565,6 +594,32 @@ impl Crdt {
         if op.dependency() == Some(op.id()) {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
+        }
+        // Impossible / cyclic dependencies (proof23 batch
+        // 2): a dependency on seq 0 or u64::MAX can never
+        // integrate, and a cycle through pending ops waits
+        // on itself forever. Both buffered permanently,
+        // occupying MAX_PENDING slots.
+        if let Some(dep) = op.dependency() {
+            if dep.seq == 0 || dep.seq == u64::MAX {
+                self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                return Integrated::Refused;
+            }
+            let mut cursor = dep;
+            for _ in 0..=self.pending.len() {
+                if cursor == op.id() {
+                    self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                    return Integrated::Refused;
+                }
+                match self
+                    .pending
+                    .get(&cursor)
+                    .and_then(|pending| pending.dependency())
+                {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
         }
         // Dependency seen but absent as an element: it was
         // garbage-collected (or never was an element). An
@@ -876,13 +931,24 @@ impl Crdt {
         // `apply`; this covers GC'd history on clean
         // merges.
         if refused_actors.is_empty() {
-            self.clock = self.clock.max(other.clock);
+            // Same adopted-clock cap as `apply` (proof24):
+            // a clean merge from a replica whose clock sits
+            // at MAX_TS must not pin local inserts either.
+            self.clock = self.clock.max(other.clock.min(MAX_ADOPTED_CLOCK));
         }
         for (&actor, &frontier) in &other.vector {
             if refused_actors.contains(&actor) {
                 continue;
             }
-            if !self.vector.contains_key(&actor) && self.vector.len() >= MAX_ACTORS {
+            // Reserve the self slot like `apply_cap_refused`
+            // (proof24): adopting foreign actors up to the
+            // cap left no room for this replica's own id,
+            // breaching MAX_ACTORS on the next local insert.
+            if actor != self.actor
+                && !self.vector.contains_key(&actor)
+                && self.vector.len() + usize::from(!self.vector.contains_key(&self.actor))
+                    >= MAX_ACTORS
+            {
                 continue;
             }
             let mut adopt = frontier;
@@ -907,7 +973,12 @@ impl Crdt {
             {
                 continue;
             }
-            if !self.vector.contains_key(&id.actor) && self.vector.len() >= MAX_ACTORS {
+            // Self-slot reserve, as in the vector loop above.
+            if id.actor != self.actor
+                && !self.vector.contains_key(&id.actor)
+                && self.vector.len() + usize::from(!self.vector.contains_key(&self.actor))
+                    >= MAX_ACTORS
+            {
                 continue;
             }
             self.vector.entry(id.actor).or_insert(0);
@@ -997,13 +1068,22 @@ impl Crdt {
         // anchor with an ignored seq, trim-repaired
         // whitespace) let one op travel under many spellings.
         fn canonical_u64(s: &str) -> Option<u64> {
+            // Length before scanning (proof23 batch 2): a
+            // canonical u64 is at most 20 digits.
             if s.is_empty()
+                || s.len() > 20
                 || !s.bytes().all(|b| b.is_ascii_digit())
                 || (s.len() > 1 && s.starts_with('0'))
             {
                 return None;
             }
             s.parse().ok()
+        }
+        // A canonical op line is well under 200 bytes; cap
+        // before collecting fields (proof23 batch 2: a
+        // space flood allocated a field vec per space).
+        if line.len() > 256 {
+            return None;
         }
         let fields: Vec<&str> = line.split(' ').collect();
         if fields.iter().any(|f| f.is_empty()) {
@@ -1044,9 +1124,9 @@ impl Crdt {
                 let ch = char::from_u32(code)?;
                 let ts = num(6)?;
                 // Same admission bound as `integrate`
-                // (proof22): decode admitted clock-pinning
-                // timestamps integrate would refuse.
-                if ts > u64::MAX - 1_000_000 {
+                // (proof22, lowered proof24): decode admitted
+                // clock-pinning timestamps integrate refuses.
+                if ts > MAX_TS {
                     return None;
                 }
                 Some(Op::Insert { id, after, ch, ts })
@@ -1815,6 +1895,11 @@ mod proof14_tests {
     use super::*;
     #[test]
     fn proof14_local_insert_never_generates_unreplicable_op() {
+        // Updated proof24: the admission bound dropped to
+        // MAX_TS and remote clock adoption is capped below
+        // it, so a bound-ts op no longer bricks local
+        // inserts — and the ops they generate stay within
+        // the bound peers enforce (the proof14 invariant).
         let mut a = Crdt::new(1);
         assert_eq!(
             a.integrate(Op::Insert {
@@ -1823,12 +1908,29 @@ mod proof14_tests {
                 ch: 'a',
                 ts: u64::MAX - 1_000_000,
             }),
+            Integrated::Refused
+        );
+        assert_eq!(
+            a.integrate(Op::Insert {
+                id: Id { actor: 2, seq: 1 },
+                after: None,
+                ch: 'a',
+                ts: MAX_TS,
+            }),
             Integrated::Applied
         );
-        // The next local ts would exceed the admission bound
-        // peers enforce, so the batch must refuse whole
-        // instead of applying locally and diverging.
-        assert!(a.insert_local(1, "x").is_none());
-        assert_eq!(a.text(), "a");
+        let ops = a
+            .insert_local(1, "x")
+            .expect("bound-ts op bricked local insert");
+        assert_eq!(a.text(), "ax");
+        let mut peer = Crdt::new(3);
+        peer.integrate(Op::Insert {
+            id: Id { actor: 2, seq: 1 },
+            after: None,
+            ch: 'a',
+            ts: MAX_TS,
+        });
+        assert_eq!(peer.integrate(ops[0]), Integrated::Applied);
+        assert_eq!(peer.text(), "ax");
     }
 }

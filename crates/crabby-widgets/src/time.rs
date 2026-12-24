@@ -480,6 +480,18 @@ mod proof22_tests {
 }
 
 #[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_offset_below_minus_twelve_hours_refused() {
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("-1201"), None);
+        assert_eq!(parse_offset_hhmm("-1230"), None);
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+    }
+}
+
+#[cfg(test)]
 mod proof39_tests {
     use super::*;
     #[test]

@@ -235,7 +235,11 @@ pub fn value_looks_secret(value: &str) -> bool {
     // Leading whitespace and prefix case are spelling, not a
     // different value: `  ghp_…` and `SK-…` leaked past the
     // exact-prefix check (proof round 7).
-    let trimmed = value.trim_start();
+    // Surrounding quotes are spelling too (proof23).
+    let trimmed = value
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim_start();
     let lower = trimmed.to_ascii_lowercase();
     if PREFIXES
         .iter()
@@ -244,13 +248,14 @@ pub fn value_looks_secret(value: &str) -> bool {
         return true;
     }
     // An Authorization header value pasted into a profile.
-    if lower
-        .strip_prefix("bearer ")
-        .is_some_and(|rest| rest.trim().len() >= 8)
-        || lower
-            .strip_prefix("basic ")
-            .is_some_and(|rest| rest.trim().len() >= 8)
-    {
+    // Any whitespace after the scheme, not only a space:
+    // a tab evaded the check (proof25).
+    let auth_value = |scheme: &str| {
+        lower
+            .strip_prefix(scheme)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim().len() >= 8)
+    };
+    if auth_value("bearer") || auth_value("basic") {
         return true;
     }
     // A URL with a password in the userinfo
@@ -262,7 +267,66 @@ pub fn value_looks_secret(value: &str) -> bool {
             .next()
             .unwrap_or(after_scheme);
         if let Some((userinfo, _host)) = authority.rsplit_once('@') {
-            if userinfo.contains(':') {
+            // Token-as-username (ghp_...@host) is the
+            // standard clone-URL credential (proof23);
+            // any non-empty userinfo masks.
+            if !userinfo.is_empty() {
+                return true;
+            }
+        }
+        // Credential-looking query parameters (proof23).
+        if let Some((_, query)) = after_scheme.split_once('?') {
+            let query = query.split('#').next().unwrap_or(query);
+            for pair in query.split('&') {
+                if let Some((name, val)) = pair.split_once('=') {
+                    let name = name.to_ascii_lowercase();
+                    if !val.is_empty()
+                        && [
+                            "api_key", "apikey", "token", "password", "passwd", "secret", "auth",
+                            "key",
+                        ]
+                        .iter()
+                        .any(|n| name == *n || name.ends_with(&format!("_{n}")))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Embedded credential assignments under an innocuous
+    // name (proof24): connection strings
+    // (AccountKey=...), presigned URLs
+    // (?X-Amz-Signature=...) and fragment tokens
+    // (#access_token=...) failed the entropy charset and
+    // their parameter names were not checked.
+    // Comma (ADO.NET) and whitespace (libpq) are the
+    // other connection-string dialects (proof25).
+    for pair in
+        trimmed.split(|c: char| matches!(c, ';' | '&' | '#' | '?' | ',') || c.is_whitespace())
+    {
+        if let Some((name, val)) = pair.split_once('=') {
+            let name = name
+                .trim()
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase();
+            let credential_name = name == "key"
+                || name == "auth"
+                || name.ends_with("_key")
+                || [
+                    "password",
+                    "passwd",
+                    "secret",
+                    "token",
+                    "signature",
+                    "credential",
+                    "accountkey",
+                    "apikey",
+                    "api_key",
+                ]
+                .iter()
+                .any(|n| name.contains(n));
+            if credential_name && !val.trim().is_empty() {
                 return true;
             }
         }

@@ -278,11 +278,15 @@ impl std::fmt::Debug for Expansion {
 }
 
 /// Is the placeholder at byte `at` inside single/double
-/// quotes in the template? Small shell-quote scan: backslash
-/// escapes outside single quotes.
+/// quotes — or inside backticks / `$(…)`, where it sits in
+/// command position and a quoted value still runs as the
+/// command name (proof24) — in the template? Small shell
+/// scan: backslash escapes outside single quotes.
 fn placeholder_is_quoted(body: &str, at: usize) -> bool {
     let mut quote: Option<char> = None;
-    let mut chars = body[..at].chars();
+    let mut backtick = false;
+    let mut subst_depth = 0usize;
+    let mut chars = body[..at].chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
             Some('\'') => {
@@ -295,10 +299,31 @@ fn placeholder_is_quoted(body: &str, at: usize) -> bool {
                     let _ = chars.next();
                 } else if c == '"' {
                     quote = None;
+                } else if c == '`' {
+                    backtick = !backtick;
+                } else if c == '$' && chars.peek() == Some(&'(') {
+                    let _ = chars.next();
+                    subst_depth += 1;
+                } else if c == ')' && subst_depth > 0 {
+                    subst_depth -= 1;
                 }
             }
             _ => match c {
-                '\'' | '"' => quote = Some(c),
+                '\'' | '"' if !backtick && subst_depth == 0 => quote = Some(c),
+                '\'' | '"' => {}
+                '`' => backtick = !backtick,
+                '$' if chars.peek() == Some(&'(') => {
+                    let _ = chars.next();
+                    subst_depth += 1;
+                }
+                // Process substitution <(...) / >(...): the
+                // placeholder is the command that runs
+                // (proof25), like $(...).
+                '<' | '>' if chars.peek() == Some(&'(') => {
+                    let _ = chars.next();
+                    subst_depth += 1;
+                }
+                ')' if subst_depth > 0 => subst_depth -= 1,
                 '\\' => {
                     let _ = chars.next();
                 }
@@ -306,7 +331,79 @@ fn placeholder_is_quoted(body: &str, at: usize) -> bool {
             },
         }
     }
-    quote.is_some()
+    quote.is_some() || backtick || subst_depth > 0 || placeholder_in_heredoc(body, at)
+}
+
+/// Is the placeholder at byte `at` inside an unquoted
+/// heredoc body? Heredocs perform command substitution
+/// regardless of single quotes around the value, so a
+/// quoted placeholder there still executes (proof25).
+/// A quoted delimiter (`<<'EOF'`) disables substitution
+/// and is not refused.
+fn placeholder_in_heredoc(body: &str, at: usize) -> bool {
+    let prefix = &body[..at];
+    // The placeholder's own (partial) line is the last
+    // entry; a heredoc operator on that same line has not
+    // started its body yet.
+    let lines: Vec<&str> = prefix.split('\n').collect();
+    let mut idx = 0usize;
+    while idx + 1 < lines.len() {
+        let line = lines[idx];
+        let bytes = line.as_bytes();
+        let mut delimiter: Option<String> = None;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if &bytes[i..i + 2] == b"<<" && bytes.get(i + 2) != Some(&b'<') {
+                let mut j = i + 2;
+                if bytes.get(j) == Some(&b'-') {
+                    j += 1;
+                }
+                while bytes.get(j).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                    j += 1;
+                }
+                let quoted = matches!(bytes.get(j), Some(b'\'') | Some(b'"'));
+                if quoted {
+                    j += 1;
+                }
+                let start = j;
+                while bytes
+                    .get(j)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    j += 1;
+                }
+                if j > start
+                    && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
+                    && !quoted
+                {
+                    delimiter = Some(line[start..j].to_string());
+                }
+                break;
+            }
+            i += 1;
+        }
+        idx += 1;
+        let Some(delimiter) = delimiter else {
+            continue;
+        };
+        // Body lines follow until the delimiter line; the
+        // placeholder line is lines.last(), so reaching it
+        // without a close means we are inside the body.
+        while idx + 1 < lines.len() {
+            if lines[idx].trim() == delimiter {
+                idx += 1;
+                break;
+            }
+            idx += 1;
+        }
+        if idx + 1 >= lines.len() {
+            // Either still inside the body, or the closing
+            // delimiter was the last complete line and the
+            // placeholder sits after it.
+            return !(idx > 0 && lines[idx - 1].trim() == delimiter && idx == lines.len() - 1);
+        }
+    }
+    false
 }
 
 /// Expand `snippet` with `values`. When `quote_dialect` is
@@ -628,6 +725,9 @@ impl SnippetLibrary {
             }
             if s.uses > 0 {
                 out.push_str(&format!("uses: {}\n", s.uses));
+            }
+            // Timestamp survives even at zero uses (proof23).
+            if s.last_used_ms > 0 {
                 out.push_str(&format!("last_used_ms: {}\n", s.last_used_ms));
             }
             out.push_str("body:\n");
@@ -671,6 +771,17 @@ impl SnippetLibrary {
                 last.1.push(line);
             }
         }
+        // Retained errors are capped with an omission
+        // marker (proof24, as triggers did in proof16):
+        // input bytes were bounded but a record flood
+        // minted one error string per record.
+        let mut push_error = |errors: &mut Vec<(usize, String)>, line: usize, e: String| {
+            if errors.len() < 64 {
+                errors.push((line, e));
+            } else if errors.len() == 64 {
+                errors.push((line, "further errors truncated".to_string()));
+            }
+        };
         for (start_line, lines) in records {
             if lines.iter().all(|l| l.trim().is_empty()) {
                 continue;
@@ -678,10 +789,10 @@ impl SnippetLibrary {
             match parse_record(&lines) {
                 Ok(snippet) => {
                     if let Err(e) = library.add(snippet) {
-                        errors.push((start_line, e));
+                        push_error(&mut errors, start_line, e);
                     }
                 }
-                Err(e) => errors.push((start_line, e)),
+                Err(e) => push_error(&mut errors, start_line, e),
             }
         }
         (library, errors)
@@ -777,7 +888,13 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                     .filter(|t| !t.is_empty())
                     .collect()
             }
-            "description" => description = value.to_string(),
+            // Description whitespace is data (proof23):
+            // strip only the one separator space the
+            // writer emits, keep the rest verbatim.
+            "description" => {
+                let raw = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+                description = raw.strip_prefix(' ').unwrap_or(raw).to_string()
+            }
             "uses" => uses = parse_canonical_u64(value).ok_or("bad uses count".to_string())?,
             "last_used_ms" => {
                 last_used_ms = parse_canonical_u64(value).ok_or("bad last_used_ms".to_string())?

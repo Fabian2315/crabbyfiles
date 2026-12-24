@@ -278,6 +278,7 @@ mod tests {
             continuation: false,
             payload_decoded_len: 0,
             payload_b64: String::new(),
+            declared_data_size: None,
             unknown_keys: Vec::new(),
         };
         // Must not panic (debug overflow) or wrap to a small
@@ -306,7 +307,9 @@ mod tests {
         png.extend_from_slice(&24u32.to_be_bytes());
         assert_eq!(png_dimensions(&png), None, "truncated IHDR");
         png.extend_from_slice(&[8, 6, 0, 0, 0]);
-        png.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+        // Real IHDR CRC: the probe validates it (proof25).
+        let crc = crate::grid_codec::crc32(&png[12..29]);
+        png.extend_from_slice(&crc.to_be_bytes());
         assert_eq!(png_dimensions(&png), Some((80, 24)));
         let mut huge = png.clone();
         huge[16..20].copy_from_slice(&100_000u32.to_be_bytes());
@@ -813,8 +816,10 @@ mod tests {
         }
         let (h0, p0) = block(0, b"a\n");
         let (h1, p1) = block(10, b"b\n");
-        let mut bytes = b"CSB1".to_vec();
+        let mut bytes = b"CSB2".to_vec();
         bytes.push(2);
+        bytes.push(0); // truncated_lines (proof24)
+        bytes.push(0); // dropped_lines
         bytes.extend_from_slice(&h0);
         bytes.extend_from_slice(&h1);
         bytes.extend_from_slice(&p0);
@@ -824,8 +829,10 @@ mod tests {
             "internal gap accepted"
         );
         let (h0, p0) = block(10, b"b\n");
-        let mut bytes = b"CSB1".to_vec();
+        let mut bytes = b"CSB2".to_vec();
         bytes.push(1);
+        bytes.push(0); // truncated_lines (proof24)
+        bytes.push(0); // dropped_lines
         bytes.extend_from_slice(&h0);
         bytes.extend_from_slice(&p0);
         let archive = Archive::from_bytes(&bytes).unwrap();

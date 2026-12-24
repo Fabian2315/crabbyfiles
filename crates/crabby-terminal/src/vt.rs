@@ -378,7 +378,7 @@ impl Sequence {
                 }
             }
             SequenceKind::Cursor => {
-                (inter.is_empty()
+                (plain
                     && matches!(
                         fin,
                         Some(
@@ -401,7 +401,7 @@ impl Sequence {
                     || (inter == b" " && fin == Some(b'q') && self.private_marker.is_none())
             }
             SequenceKind::Edit => {
-                (inter.is_empty()
+                (plain
                     && matches!(
                         fin,
                         Some(
@@ -452,8 +452,7 @@ impl Sequence {
                     && classify_escape(inter, fin.unwrap_or(0)) == SequenceKind::Charset
             }
             SequenceKind::EscapeOther => {
-                self.private_marker.is_none()
-                    && fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
+                fin.is_some_and(|f| (0x30..=0x7E).contains(&f))
                     && fin != Some(b'y')
                     && (classify_escape(inter, fin.unwrap_or(0)) == SequenceKind::EscapeOther
                         && classify_csi(self.private_marker, &[], inter, fin.unwrap_or(0))
@@ -554,6 +553,13 @@ impl Sequence {
     }
 
     fn csi_param_bytes(&self, input: &[u8]) -> Vec<u8> {
+        // The accessors share risk()'s forged-shape
+        // validation (proof25): a record whose kind/final/
+        // marker/intermediates disagree is malformed and
+        // hands out no parameters or payload.
+        if self.risk() == Risk::Malformed {
+            return Vec::new();
+        }
         // Only CSI kinds have CSI parameters; a forged Text
         // record pointing at CSI bytes gets none (proof 12).
         if !matches!(
@@ -646,6 +652,9 @@ impl Sequence {
     /// without introducer or terminator. Empty for other kinds.
     /// Lossy UTF-8 is the caller's choice; this returns bytes.
     pub fn string_payload<'a>(&self, input: &'a [u8]) -> &'a [u8] {
+        if self.risk() == Risk::Malformed {
+            return &[];
+        }
         let bytes = self.bytes(input);
         if !matches!(
             self.kind,
@@ -1128,7 +1137,16 @@ pub(crate) fn classify_csi(
     // back a port (leap19::dec_tst policy gate).
     if intermediates.is_empty() && final_byte == b'y' {
         let first = params.split(|&b| b == b';').next().unwrap_or(&[]);
-        if first == b"2" {
+        // Numeric, not byte-exact: 02 / 002 is the same
+        // self-test to a terminal parsing parameters, so
+        // the leading-zero spelling must not demote it to
+        // replayable EscapeOther (proof24).
+        let dectst = !first.is_empty()
+            && first.iter().all(|b| b.is_ascii_digit())
+            && first.iter().fold(0u32, |acc, b| {
+                acc.saturating_mul(10).saturating_add(u32::from(b - b'0'))
+            }) == 2;
+        if dectst {
             return SequenceKind::HostCommand;
         }
     }
@@ -1149,23 +1167,32 @@ pub(crate) fn classify_csi(
         ([b'!'], b'p') => return SequenceKind::EscapeOther,
         _ => {}
     }
+    // Final-byte table is for plain CSI only (proof23):
+    // a private marker or intermediate makes it a
+    // different function (?A is not CUU, $m is not SGR),
+    // and unnamed forms are EscapeOther, never Benign.
+    let plain = private.is_none() && intermediates.is_empty();
     match final_byte {
-        // CSI > … m is modifyOtherKeys, CSI ? … m is not SGR either:
-        // a private marker means the final byte is not ECMA-48 SGR.
-        b'm' if private.is_none() => SequenceKind::Sgr,
-        b'm' => SequenceKind::Mode,
+        b'm' if plain => SequenceKind::Sgr,
+        b'm' if private.is_some() && intermediates.is_empty() => SequenceKind::Mode,
         b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'`' | b'a' | b'd'
-        | b'e' | b'I' | b'Z' => SequenceKind::Cursor,
-        b'J' | b'K' | b'L' | b'M' | b'P' | b'X' | b'@' | b'S' | b'T' | b'b' | b'u' | b'g' => {
+        | b'e' | b'I' | b'Z'
+            if plain =>
+        {
+            SequenceKind::Cursor
+        }
+        b'J' | b'K' | b'L' | b'M' | b'P' | b'X' | b'@' | b'S' | b'T' | b'b' | b'u' | b'g'
+            if plain =>
+        {
             SequenceKind::Edit
         }
-        b'h' | b'l' => SequenceKind::Mode,
+        b'h' | b'l' if intermediates.is_empty() => SequenceKind::Mode,
         // DEC save/restore modes (CSI ? Pm s/r) are mode
         // state, not the benign SCOSC/DECSTBM the ANSI
         // finals are (proof 13).
-        b's' | b'r' if private == Some(b'?') => SequenceKind::Mode,
-        b's' | b'r' => SequenceKind::Edit,
-        b't' => SequenceKind::Window,
+        b's' | b'r' if private == Some(b'?') && intermediates.is_empty() => SequenceKind::Mode,
+        b's' | b'r' if plain => SequenceKind::Edit,
+        b't' if plain => SequenceKind::Window,
         _ => SequenceKind::EscapeOther,
     }
 }
@@ -1493,6 +1520,13 @@ pub fn parse_sgr(input: &[u8], sequence: &Sequence) -> Vec<SgrAttribute> {
             }
             let operands = &params[i + 1..];
             let (color, consumed) = color_from_semicolon(operands);
+            // Operand fields carrying colon sub-parameters
+            // are not semicolon operands (proof23): 38;5:9;196
+            // discarded :9 and read 196 as the index, where
+            // sgr_state refuses the form whole.
+            let operand_has_subs =
+                (0..consumed).any(|k| !sequence.csi_subparams(input, i + 1 + k).is_empty());
+            let color = if operand_has_subs { None } else { color };
             match color {
                 Some(color) => out.push(color_attribute(code, color)),
                 None => out.push(SgrAttribute::Unknown(code)),
@@ -1598,7 +1632,17 @@ fn color_from_semicolon(operands: &[Option<u32>]) -> (Option<ColorSpec>, usize) 
             (color, consumed)
         }
         Some(_) => (None, operands.len().min(1)),
-        None => (None, operands.len().min(1)),
+        // Empty first operand (38;;5): consume the
+        // colour-shaped remains too, or the 5 resyncs as
+        // Blink (proof23).
+        None => {
+            let consumed = match operands.get(1).copied().flatten() {
+                Some(5) => operands.len().min(3),
+                Some(2) => operands.len().min(5),
+                _ => operands.len().min(1),
+            };
+            (None, consumed)
+        }
     }
 }
 
@@ -1707,6 +1751,13 @@ pub fn sanitize_for_replay(input: &[u8], policy: ReplayPolicy) -> Vec<u8> {
             SequenceKind::Hyperlink => policy.keep_hyperlinks && sequence.risk() <= policy.max_risk,
             SequenceKind::Title => policy.keep_titles && sequence.risk() <= policy.max_risk,
             SequenceKind::InvalidBytes | SequenceKind::Malformed => false,
+            // Unnamed private-marker CSI (?A) is not a
+            // known stateful form; do not replay it
+            // (proof23). Named private forms classify as
+            // Mode/Query/HostCommand above.
+            SequenceKind::EscapeOther => {
+                sequence.private_marker.is_none() && sequence.risk() <= policy.max_risk
+            }
             _ => sequence.risk() <= policy.max_risk,
         };
         if keep {

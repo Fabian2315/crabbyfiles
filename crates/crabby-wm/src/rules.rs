@@ -955,6 +955,21 @@ pub fn apply_to_window(
             w.placement = Placement::Floating;
         }
     }
+    // Initial state first (proof24): restoring a minimized
+    // window to Normal is what makes the snap below
+    // possible; snapping first silently dropped it.
+    if let Some(state) = resolved.initial_state {
+        // Minimized + focus/follow is contradictory;
+        // validation flags it, apply drops both requests.
+        if state == WindowState::Minimized {
+            report.want_focus = false;
+            report.want_follow = false;
+        }
+        if wm.set_state(window_id, state).is_err() {
+            report.want_focus = false;
+            report.want_follow = false;
+        }
+    }
     if let Some(zone) = resolved.snap {
         if wm.snap(window_id, zone).is_err() {
             // Placement did not happen (e.g. minimized): do
@@ -968,16 +983,11 @@ pub fn apply_to_window(
             report.want_follow = false;
         }
     }
-    if let Some(state) = resolved.initial_state {
-        // Minimized + focus is contradictory; validation flags
-        // it, apply drops the focus request in that case.
-        if state == WindowState::Minimized {
-            report.want_focus = false;
-        }
-        if wm.set_state(window_id, state).is_err() {
-            report.want_focus = false;
-            report.want_follow = false;
-        }
+    // Follow needs a workspace that exists and was targeted
+    // (proof23): a missing/unresolved target cannot be
+    // followed to.
+    if report.workspace_missing || resolved.workspace.is_none() {
+        report.want_follow = false;
     }
     // Clamp an explicit rect into the final monitor work
     // area, unless a fullscreen/maximized state owns the
@@ -1619,6 +1629,48 @@ mod proof22_tests {
         assert!(
             !report.want_focus,
             "snap failed (minimized) but focus claimed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof23_follow_dropped_when_workspace_missing() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let resolved = ResolvedPlacement {
+            workspace: Some(WorkspaceTarget::Name("no such place".into())),
+            follow_on_open: Some(true),
+            ..Default::default()
+        };
+        let report = apply_to_window(&mut wm, id, &resolved, None);
+        assert!(report.workspace_missing);
+        assert!(!report.want_follow, "follow claimed to a missing workspace");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use crate::demo_wm;
+    #[test]
+    fn proof24_rules_snap_applies_after_initial_state_restore() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        let resolved = ResolvedPlacement {
+            snap: Some(SnapZone::LeftHalf),
+            initial_state: Some(WindowState::Normal),
+            ..Default::default()
+        };
+        apply_to_window(&mut wm, id, &resolved, None);
+        assert_eq!(
+            wm.window(id).unwrap().placement,
+            Placement::Snapped(SnapZone::LeftHalf),
+            "snap silently dropped before restore"
         );
     }
 }

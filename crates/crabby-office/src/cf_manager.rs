@@ -363,6 +363,18 @@ impl CfManagerBook {
     /// Record one rule, `move:<name>:<priority>` to reorder
     /// (a taken priority refuses), or `toggle-stop:<name>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        // Transactional: run on a candidate clone and swap
+        // in only on success, so a record/move/toggle-stop
+        // refused by book-level validation leaves the book
+        // unchanged instead of sticking the pushed rule,
+        // reordered priority, or flipped stop flag.
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("move:") {
             let (name, priority) = rest
@@ -728,5 +740,39 @@ mod tests {
             assert!(save_cf_manager(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn refused_record_on_invalid_workbook_leaves_book_unchanged() {
+        let mut book = CfManagerBook::demo();
+        book.workbook = " Budget".into();
+        let before = book.clone();
+        assert!(
+            book.apply_record("New|A1:B2|greater|1|0|9|no|s").is_err(),
+            "padded workbook refuses at book validation"
+        );
+        assert_eq!(book, before, "refused record must not stick");
+    }
+    #[test]
+    fn refused_move_on_invalid_sheet_leaves_book_unchanged() {
+        let mut book = CfManagerBook::demo();
+        book.sheet = "Sheet1 ".into();
+        let before = book.clone();
+        assert!(
+            book.apply_record("move:Low:2").is_err(),
+            "padded sheet refuses at book validation"
+        );
+        assert_eq!(book, before, "refused move must not stick");
+    }
+    #[test]
+    fn refused_toggle_stop_on_duplicate_book_leaves_book_unchanged() {
+        let mut book = CfManagerBook::demo();
+        let dup = book.rules[0].clone();
+        book.rules.push(dup);
+        let before = book.clone();
+        assert!(
+            book.apply_record("toggle-stop:Low").is_err(),
+            "pre-existing duplicate refuses at book validation"
+        );
+        assert_eq!(book, before, "refused toggle-stop must not stick");
     }
 }

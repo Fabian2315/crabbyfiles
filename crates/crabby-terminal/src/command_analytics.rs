@@ -269,9 +269,13 @@ pub fn contains_secret_marker(command: &str) -> bool {
     // marker (`pass\u{200b}word=`) evaded the raw scan,
     // then display sanitising removed it and showed the
     // secret cleaned.
+    // Unicode whitespace normalises to ASCII space too
+    // (proof23): Bearer<NBSP> evaded "bearer ", then
+    // display sanitising collapsed it to a space.
     let normalised: String = command
         .chars()
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
     let hay = normalised.as_bytes();
     if SECRET_MARKERS.iter().any(|marker| {
@@ -709,7 +713,10 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
             total_ms: total,
             min_ms: durations[0],
             max_ms: durations[count - 1],
-            mean_ms: total / count as u64,
+            // u128 mean (proof24): saturating total halved
+            // the mean of maximal durations.
+            mean_ms: (durations.iter().map(|&d| u128::from(d)).sum::<u128>() / count as u128)
+                as u64,
             median_ms: quantile(500),
             p90_ms: quantile(900),
         });

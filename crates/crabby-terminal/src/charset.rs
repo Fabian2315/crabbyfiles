@@ -440,6 +440,18 @@ impl PendingWrap {
         if width == 0 {
             return PrintOutcome::Advanced;
         }
+        if width > 2 {
+            // Not a printable cell width: refuse whole
+            // rather than advancing by a forged amount.
+            return PrintOutcome::DoesNotFit;
+        }
+        if self.pending && !self.autowrap {
+            // autowrap is pub: a direct write bypasses
+            // set_autowrap's pending clear. DECAWM off
+            // means overwrite at the margin, never wrap
+            // (proof24).
+            self.pending = false;
+        }
         if self.cols == 0 {
             return PrintOutcome::DoesNotFit;
         }

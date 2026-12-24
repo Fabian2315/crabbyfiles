@@ -248,7 +248,9 @@ pub fn rocket_after_proper20(accel_g: f64, proper_years: f64) -> Option<RocketFl
         proper_years,
         coordinate_years,
         distance_ly,
-        beta: phi.tanh(),
+        // tanh rounds to exactly 1.0 at large phi; a
+        // massive ship never reports beta == c (proof 23).
+        beta: beta_below_c20(phi.tanh()),
         gamma: phi.cosh(),
     })
 }
@@ -300,7 +302,7 @@ pub fn rocket_flip_and_burn20(accel_g: f64, distance_ly: f64) -> Option<(f64, f6
     let proper = 2.0 * c_over_a_1g * phi / accel_g;
     let coordinate = 2.0 * c_over_a_1g * phi.sinh() / accel_g;
     if proper.is_finite() && coordinate.is_finite() {
-        Some((proper, coordinate, phi.tanh()))
+        Some((proper, coordinate, beta_below_c20(phi.tanh())))
     } else {
         None
     }
@@ -2364,7 +2366,12 @@ pub const JULIAN_PERIOD_YEARS20: i64 = 7_980;
 /// Julian Period year for an astronomical year (1 BC = 0,
 /// 2 BC = -1, ...). AD 2026 is JP 6739; 4713 BC is JP 1.
 pub fn julian_period_year20(astronomical_year: i64) -> Option<i64> {
-    if !(-100_000..=100_000).contains(&astronomical_year) {
+    // Only years inside the period itself have a Julian
+    // Period year: 4713 BC (astronomical -4712) is JP 1
+    // and JP 7980 is AD 3267. Outside that the result was
+    // a JP 0 / negative / >7980 value that
+    // dionysian_cycles20 refuses (proof 24).
+    if !(-4712..=3267).contains(&astronomical_year) {
         return None;
     }
     Some(astronomical_year + 4713)

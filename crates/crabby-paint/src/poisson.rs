@@ -213,7 +213,7 @@ pub fn seamless_clone(
     }
     // All-masked has no Dirichlet boundary: the solve is
     // unanchored yet reported converged (proof16).
-    if mask.iter().all(|&m| m) {
+    if mask.iter().all(|&m| m) || max_iterations == 0 || max_iterations > MAX_POISSON_ITERATIONS {
         return None;
     }
     let (w, h) = (destination.width as usize, destination.height as usize);
@@ -281,7 +281,7 @@ pub fn membrane_fill(
     if !canvas_ok(canvas) || mask.len() != canvas.pixels.len() {
         return None;
     }
-    if mask.iter().all(|&m| m) {
+    if mask.iter().all(|&m| m) || max_iterations == 0 || max_iterations > MAX_POISSON_ITERATIONS {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -320,7 +320,11 @@ pub fn alpha_matte(
     trimap: &[Trimap],
     max_iterations: usize,
 ) -> Option<(Vec<f32>, PoissonReport)> {
-    if !canvas_ok(canvas) || trimap.len() != canvas.pixels.len() {
+    if !canvas_ok(canvas)
+        || trimap.len() != canvas.pixels.len()
+        || max_iterations == 0
+        || max_iterations > MAX_POISSON_ITERATIONS
+    {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -428,18 +432,16 @@ pub fn composite_matte(
     background: u32,
     spill: u32,
 ) -> Option<Canvas> {
-    if !canvas_ok(canvas) || alpha.len() != canvas.pixels.len() {
+    if !canvas_ok(canvas)
+        || alpha.len() != canvas.pixels.len()
+        || alpha.iter().any(|a| !(0.0..=1.0).contains(a))
+    {
         return None;
     }
     let bg = rgb_f(background);
     let spill_rgb = rgb_f(spill);
     let mut pixels = Vec::with_capacity(canvas.pixels.len());
-    for (px, a) in canvas.pixels.iter().zip(alpha) {
-        let a = if a.is_finite() {
-            a.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+    for (px, &a) in canvas.pixels.iter().zip(alpha) {
         let observed = rgb_f(*px);
         let mut out = [0.0f32; 3];
         for ch in 0..3 {

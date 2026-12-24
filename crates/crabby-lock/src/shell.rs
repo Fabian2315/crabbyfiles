@@ -82,6 +82,12 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         }
         if pending_space {
             if chars >= max_chars {
+                // Truncation through a space is still
+                // truncation (proof23): mark it.
+                if max_chars > 0 {
+                    out.pop();
+                    out.push('\u{2026}');
+                }
                 break;
             }
             out.push(' ');
@@ -965,5 +971,14 @@ mod proof21_tests {
                 .any(|d| d.code == "duplicate-user-id" || d.code == "too-many-users"),
             "duplicate past the 512 cap diagnosed healthy: {diags:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_sanitise_truncation_through_space_is_marked() {
+        assert_eq!(sanitize_display_text("ab c", 2), "a\u{2026}");
     }
 }
