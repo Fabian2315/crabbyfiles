@@ -2035,8 +2035,8 @@ pub fn fingerprint_message(message: &str) -> String {
             | "kerberos" | "saml" | "saml2" | "spnego" | "gssapi" | "wsse" | "x509" | "mtls"
             | "psk" | "srp" | "eap" | "radius" | "ldap" | "scram" | "chap" | "cram-md5"
             | "hmac" | "apikey" | "api-key" | "openid" | "oidc" => Some(false),
-            "digest" | "hoba" | "hawk" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
-            | "scram-sha-256" => Some(true),
+            "digest" | "hoba" | "hawk" | "mutual" | "vapid" | "aws4-hmac-sha256"
+            | "scram-sha-1" | "scram-sha-256" => Some(true),
             _ => None,
         }
     }

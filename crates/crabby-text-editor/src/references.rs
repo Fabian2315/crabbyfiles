@@ -438,7 +438,6 @@ fn rust_format_context(text: &str, start: usize) -> bool {
     // Main's denylist, kept as a guard on the allowlist
     // above (union): these never interpolate.
     const NON_FORMAT: &[&str] = &[
-    const NON_FORMAT: &[&str] = &[
         "concat",
         "include_str",
         "include_bytes",
@@ -478,9 +477,7 @@ fn rust_format_context(text: &str, start: usize) -> bool {
                 let name = &seg[name_start..i];
                 let inner = &seg[k + 1..];
                 let trimmed = inner.trim();
-                if !NON_FORMAT.contains(&name)
-                    && FORMAT_FIRST.contains(&name)
-                    && trimmed.is_empty()
+                if !NON_FORMAT.contains(&name) && FORMAT_FIRST.contains(&name) && trimmed.is_empty()
                 {
                     return true;
                 }
