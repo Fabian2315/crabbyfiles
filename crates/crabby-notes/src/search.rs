@@ -1176,6 +1176,93 @@ mod tests {
     }
 
     #[test]
+    fn large_unicode_corpus_search_returns_exact_notes() {
+        const NOTE_COUNT: usize = 5_000;
+        const PLANTED_BODIES: [&str; 12] = [
+            "Café, Straße—ΟΔΟΣ",
+            "CAFÉ STRAẞE\nοδος",
+            "Café scenic Straße ΟΔΟΣ",
+            "ΟΔΟΣ Straße Café",
+            "Cafe Straße ΟΔΟΣ",
+            "Café Straßen ΟΔΟΣ",
+            "Café Straße ΟΔΟΣ draftsmanship",
+            "Café Straße ΟΔΟΣ rough—draft",
+            "Café Straße ΟΔΟΣ rough current draft",
+            "Café Straße",
+            "Café ΟΔΟΣ",
+            "Café Straße ΟΔΟΣ",
+        ];
+        let mut store = Store::new();
+        let mut planted: [Vec<Id>; PLANTED_BODIES.len()] = Default::default();
+        let mut seed = 0x673a_214bu32;
+        for i in 0..NOTE_COUNT {
+            // Seeded xorshift32 varies the filler vocabulary independently of the matches.
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let mut body = format!("common field log sample{seed:08x}");
+            // Plant one of each variant per 50 notes, for 100 copies of each.
+            let variant = i % 50;
+            if let Some(fragment) = PLANTED_BODIES.get(variant) {
+                body.push(' ');
+                body.push_str(fragment);
+            }
+            let id = store.create_note(&format!("Log {i}"), &body, None, 1_700_000_000);
+            if let Some(ids) = planted.get_mut(variant) {
+                ids.push(id);
+            }
+        }
+
+        let index = SearchIndex::build(&store);
+        assert_eq!(index.len(), NOTE_COUNT);
+        let [punctuation, newline, separate, reversed, unaccented, prefix, excluded_term, excluded_phrase, separate_exclusion, _, _, adjacent] =
+            &planted;
+        let assert_hits = |query: &str, groups: &[&[Id]]| {
+            let mut expected: Vec<Id> = groups.iter().flat_map(|ids| ids.iter().copied()).collect();
+            let mut actual: Vec<Id> = index
+                .search(query)
+                .into_iter()
+                .map(|hit| hit.note_id)
+                .collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual.len(), expected.len(), "hit count for {query:?}");
+            assert_eq!(actual, expected, "note IDs for {query:?}");
+        };
+
+        assert_hits(
+            "CAFÉ! STRASSE, οδος",
+            &[
+                punctuation,
+                newline,
+                separate,
+                reversed,
+                prefix,
+                excluded_term,
+                excluded_phrase,
+                separate_exclusion,
+                adjacent,
+            ],
+        );
+        assert_hits(
+            r#""café strasse οδοσ""#,
+            &[
+                punctuation,
+                newline,
+                excluded_term,
+                excluded_phrase,
+                separate_exclusion,
+                adjacent,
+            ],
+        );
+        assert_hits(r#""cafe strasse οδοσ""#, &[unaccented]);
+        assert_hits(
+            r#"common "café strasse οδοσ" -drafts -"rough draft""#,
+            &[punctuation, newline, separate_exclusion, adjacent],
+        );
+    }
+
+    #[test]
     fn reminder_field_filters() {
         let mut s = Store::new();
         let a = s.create_note("Alpha", "body", None, 1_700_000_000);

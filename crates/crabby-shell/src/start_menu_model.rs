@@ -21,6 +21,7 @@ pub const MAX_FOLDERS: usize = 32;
 pub const MAX_FOLDER_APPS: usize = 24;
 pub const MAX_RECENTS: usize = 128;
 pub const MAX_BLOCKED: usize = 256;
+pub const MAX_DISMISSED: usize = 256;
 pub const GRID_COLUMNS: usize = 6;
 /// Frecency half-life: an open counts half as much every week.
 pub const RECENT_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
@@ -38,12 +39,14 @@ fn clean_label(label: &str, max: usize) -> Option<String> {
 }
 fn esc(s: &str) -> String {
     s.replace('%', "%25")
+        .replace(',', "%2C")
         .replace('\t', "%09")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
 }
 fn unesc(s: &str) -> String {
-    s.replace("%09", "\t")
+    s.replace("%2C", ",")
+        .replace("%09", "\t")
         .replace("%0A", "\n")
         .replace("%0D", "\r")
         .replace("%25", "%")
@@ -147,7 +150,9 @@ impl StartPins {
         &self.folders
     }
     pub fn is_pinned(&self, app_id: &str) -> bool {
-        self.pins.iter().any(|p| p.app_id == app_id)
+        // Canonicalize like pin() does (trim), or a padded id
+        // pins as "files" but never reads back as pinned.
+        clean_id(app_id).is_some_and(|id| self.pins.iter().any(|p| p.app_id == id))
     }
     fn folder_of(&self, app_id: &str) -> Option<usize> {
         self.folders
@@ -157,6 +162,12 @@ impl StartPins {
 
     pub fn pin(&mut self, app_id: &str, label: &str) -> Result<(), String> {
         let app_id = clean_id(app_id).ok_or("invalid app id")?;
+        // `folder:<id>` is the order namespace for folders; an
+        // app id with that prefix would collide with a folder
+        // cell and become unreachable / unpin both meanings.
+        if app_id.starts_with("folder:") {
+            return Err("app id uses the reserved folder: prefix".into());
+        }
         let label = clean_label(label, 64).ok_or("invalid label")?;
         if self.is_pinned(&app_id) {
             return Err(format!("'{app_id}' is already pinned"));
@@ -170,15 +181,16 @@ impl StartPins {
     }
 
     pub fn unpin(&mut self, app_id: &str) -> Result<(), String> {
+        let app_id = clean_id(app_id).ok_or("invalid app id")?;
         let pos = self
             .pins
             .iter()
             .position(|p| p.app_id == app_id)
             .ok_or_else(|| format!("'{app_id}' is not pinned"))?;
         self.pins.remove(pos);
-        self.order.retain(|o| o != app_id);
-        if let Some(fi) = self.folder_of(app_id) {
-            self.folders[fi].app_ids.retain(|a| a != app_id);
+        self.order.retain(|o| o != &app_id);
+        if let Some(fi) = self.folder_of(&app_id) {
+            self.folders[fi].app_ids.retain(|a| a != &app_id);
             self.dissolve_if_small(fi);
         }
         Ok(())
@@ -203,6 +215,12 @@ impl StartPins {
     /// Drag one pinned app onto another: forms a folder at the
     /// target's grid position (or joins the target's folder).
     pub fn group(&mut self, dragged: &str, target: &str) -> Result<String, String> {
+        // Canonicalise like pin/is_pinned (proof16): a
+        // padded id must not end up both top-level and in
+        // a folder under its raw spelling.
+        let dragged_owned = clean_id(dragged).ok_or("invalid app id")?;
+        let target_owned = clean_id(target).ok_or("invalid app id")?;
+        let (dragged, target) = (dragged_owned.as_str(), target_owned.as_str());
         if dragged == target {
             return Err("cannot group an app with itself".into());
         }
@@ -220,8 +238,29 @@ impl StartPins {
         if self.folders.len() >= MAX_FOLDERS {
             return Err("too many folders".into());
         }
-        let id = format!("f{}", self.next_folder);
-        self.next_folder = self.next_folder.saturating_add(1);
+        // Never reuse an existing folder id: a persisted
+        // f4294967295 saturates next_folder at u32::MAX, and
+        // blindly formatting it would duplicate that folder.
+        // Scan forward for a free id; at the ceiling with the
+        // ceiling taken, refuse honestly.
+        let id = {
+            // Bounded scan (at most folders+1 candidates,
+            // wrapping past u32::MAX back to 1): a free id
+            // always exists because folders are capped.
+            let mut candidate = self.next_folder.max(1);
+            let mut found = None;
+            for _ in 0..=self.folders.len() {
+                let id = format!("f{candidate}");
+                if !self.folders.iter().any(|f| f.id == id) {
+                    found = Some(id);
+                    break;
+                }
+                candidate = candidate.checked_add(1).unwrap_or(1);
+            }
+            let id = found.ok_or("folder id space exhausted")?;
+            self.next_folder = candidate.saturating_add(1);
+            id
+        };
         let pos = self
             .order
             .iter()
@@ -239,6 +278,8 @@ impl StartPins {
     }
 
     pub fn add_to_folder(&mut self, app_id: &str, folder_id: &str) -> Result<(), String> {
+        let app_id_owned = clean_id(app_id).ok_or("invalid app id")?;
+        let app_id = app_id_owned.as_str();
         if !self.is_pinned(app_id) {
             return Err("app is not pinned".into());
         }
@@ -262,6 +303,8 @@ impl StartPins {
     /// after the folder cell. Dissolves the folder if it shrinks
     /// below two apps.
     pub fn remove_from_folder(&mut self, app_id: &str) -> Result<(), String> {
+        let app_id_owned = clean_id(app_id).ok_or("invalid app id")?;
+        let app_id = app_id_owned.as_str();
         let fi = self.folder_of(app_id).ok_or("app is not in a folder")?;
         self.folders[fi].app_ids.retain(|a| a != app_id);
         let key = format!("folder:{}", self.folders[fi].id);
@@ -369,12 +412,18 @@ impl StartPins {
     pub fn from_text(text: &str) -> StartPins {
         let mut s = StartPins::new();
         let mut order: Vec<String> = Vec::new();
+        // Singleton lines first-win (proof21): appended
+        // layout/order duplicates must not flip the store.
+        let (mut seen_layout, mut seen_order) = (false, false);
         for line in text.lines().take(4096) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["layout", v] => {
-                    if let Some(l) = StartLayout::parse(v) {
-                        s.layout = l;
+                    if !seen_layout {
+                        seen_layout = true;
+                        if let Some(l) = StartLayout::parse(v) {
+                            s.layout = l;
+                        }
                     }
                 }
                 ["pin", id, label] => {
@@ -385,10 +434,21 @@ impl StartPins {
                         if let (Some(id), Some(name)) =
                             (clean_id(&unesc(id)), clean_label(&unesc(name), 48))
                         {
+                            // Dedup within the folder line too
+                            // (proof21): "a,a,b" kept a twice and
+                            // ungroup duplicated its grid cell.
+                            let mut seen_apps: Vec<String> = Vec::new();
                             let app_ids: Vec<String> = apps
                                 .split(',')
                                 .filter_map(|a| clean_id(&unesc(a)))
                                 .filter(|a| s.is_pinned(a) && s.folder_of(a).is_none())
+                                .filter(|a| {
+                                    let first = !seen_apps.contains(a);
+                                    if first {
+                                        seen_apps.push(a.clone());
+                                    }
+                                    first
+                                })
                                 .take(MAX_FOLDER_APPS)
                                 .collect();
                             if app_ids.len() >= 2 && !s.folders.iter().any(|f| f.id == id) {
@@ -403,7 +463,10 @@ impl StartPins {
                     }
                 }
                 ["order", v] if !v.is_empty() => {
-                    order = v.split(',').map(unesc).collect();
+                    if !seen_order {
+                        seen_order = true;
+                        order = v.split(',').map(unesc).collect();
+                    }
                 }
                 _ => {}
             }
@@ -450,9 +513,7 @@ impl StartPins {
         std::fs::write(path, self.to_text())
     }
     pub fn load_from(path: &Path) -> StartPins {
-        std::fs::read_to_string(path)
-            .map(|t| StartPins::from_text(&t))
-            .unwrap_or_default()
+        StartPins::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
 }
 
@@ -544,7 +605,9 @@ impl RecentItem {
     /// Frecency: opens decayed by age. Future timestamps (clock
     /// skew) clamp to age zero rather than inflating the score.
     pub fn score(&self, now_unix: i64) -> f64 {
-        let age = (now_unix - self.last_opened_unix).max(0) as f64;
+        // Saturating: a corrupt i64::MIN timestamp overflowed
+        // the subtraction (panic in debug, wrap in release).
+        let age = now_unix.saturating_sub(self.last_opened_unix).max(0) as f64;
         (self.opens.max(1) as f64) * 0.5f64.powf(age / RECENT_HALF_LIFE_SECS)
     }
 }
@@ -594,20 +657,32 @@ impl Recommended {
         }
     }
     pub fn dismiss(&mut self, id: &str) {
-        if clean_id(id).is_some() {
-            self.dismissed.insert(id.to_string());
+        // Store the canonical id record_open uses, and cap
+        // the set like blocked: unbounded dismissals grew
+        // memory and the serialized store without limit.
+        if let Some(id) = clean_id(id) {
+            if self.dismissed.contains(&id) || self.dismissed.len() < MAX_DISMISSED {
+                self.dismissed.insert(id);
+            }
         }
     }
+    pub fn dismissed_len(&self) -> usize {
+        self.dismissed.len()
+    }
     pub fn block(&mut self, id: &str) {
-        if clean_id(id).is_some() && self.blocked.len() < MAX_BLOCKED {
-            self.blocked.insert(id.to_string());
+        if let Some(id) = clean_id(id) {
+            if self.blocked.contains(&id) || self.blocked.len() < MAX_BLOCKED {
+                self.blocked.insert(id);
+            }
         }
     }
     pub fn unblock(&mut self, id: &str) {
-        self.blocked.remove(id);
+        if let Some(id) = clean_id(id) {
+            self.blocked.remove(&id);
+        }
     }
     pub fn is_blocked(&self, id: &str) -> bool {
-        self.blocked.contains(id)
+        clean_id(id).is_some_and(|id| self.blocked.contains(&id))
     }
     /// Top items for the Recommended section, best frecency first.
     /// `exclude` drops already-pinned apps so Start never shows the
@@ -663,12 +738,18 @@ impl Recommended {
     }
     pub fn from_text(text: &str) -> Recommended {
         let mut r = Recommended::new();
+        let mut seen_show = false;
         for line in text.lines().take(8192) {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["show", a, d] => {
-                    r.show_recent_apps = *a == "1";
-                    r.show_recent_documents = *d == "1";
+                    // First wins (proof21): an appended show
+                    // line must not re-enable recents.
+                    if !seen_show {
+                        seen_show = true;
+                        r.show_recent_apps = *a == "1";
+                        r.show_recent_documents = *d == "1";
+                    }
                 }
                 ["item", id, label, kind, last, opens] => {
                     if let (Some(id), Some(label), Some(kind), Ok(last), Ok(opens)) = (
@@ -703,9 +784,7 @@ impl Recommended {
         std::fs::write(path, self.to_text())
     }
     pub fn load_from(path: &Path) -> Recommended {
-        std::fs::read_to_string(path)
-            .map(|t| Recommended::from_text(&t))
-            .unwrap_or_else(|_| Recommended::new())
+        Recommended::from_text(&crate::core::read_text_bounded(path, 256 * 1024))
     }
 }
 
@@ -979,5 +1058,165 @@ mod tests {
         assert_eq!(ids, vec!["1", "2", "3", "4", "5"]);
         assert!(rank_start_search("  ", &apps, 10).is_empty());
         assert!(rank_start_search("zzz", &apps, 10).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn recent_score_extreme_timestamps_never_overflow() {
+        let item = RecentItem {
+            id: "a".into(),
+            label: "A".into(),
+            kind: RecentKind::App,
+            last_opened_unix: i64::MIN,
+            opens: 3,
+        };
+        assert_eq!(item.score(1_700_000_000), 0.0);
+        let future = RecentItem {
+            last_opened_unix: i64::MAX,
+            ..item.clone()
+        };
+        assert!(future.score(i64::MIN) > 0.0);
+    }
+    #[test]
+    fn folder_id_saturation_never_duplicates() {
+        let text = "crabby-start-pins\t1\npin\ta\tA\npin\tb\tB\npin\tc\tC\npin\td\tD\nfolder\tf4294967295\tOld\ta,b\norder\tfolder:f4294967295,c,d\n";
+        let mut s = StartPins::from_text(text);
+        // Grouping the remaining two must not reuse f4294967295.
+        match s.group("c", "d") {
+            Ok(id) => assert_ne!(id, "f4294967295"),
+            Err(_) => {} // refusing is also honest; duplicating is not
+        }
+        let ids: Vec<&str> = s.folders().iter().map(|f| f.id.as_str()).collect();
+        let mut dedup = ids.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(ids.len(), dedup.len(), "folder ids must be unique: {ids:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn folder_prefix_and_comma_app_ids_do_not_collide() {
+        let mut s = StartPins::new();
+        assert!(s.pin("folder:f1", "Evil").is_err());
+        s.pin("a,b", "Comma").unwrap();
+        s.pin("other", "Other").unwrap();
+        let back = StartPins::from_text(&s.to_text());
+        assert!(back.is_pinned("a,b"), "{:?}", back.pins());
+        assert_eq!(back.grid().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_pin_dismiss_canonical_ids_and_dismissed_cap() {
+        let mut pins = StartPins::new();
+        pins.pin(" files ", "Files").unwrap();
+        assert!(pins.is_pinned(" files "));
+        assert!(pins.unpin(" files ").is_ok());
+        let mut r = Recommended::new();
+        r.record_open("files", "Files", RecentKind::App, 100);
+        r.dismiss(" files ");
+        assert!(
+            r.top(100, 10, &BTreeSet::new()).is_empty(),
+            "padded dismiss missed"
+        );
+        for i in 0..(MAX_DISMISSED + 50) {
+            r.dismiss(&format!("app{i}"));
+        }
+        assert!(r.dismissed_len() <= MAX_DISMISSED);
+        r.block(" mail ");
+        assert!(r.is_blocked("mail") && r.is_blocked(" mail "));
+        r.unblock(" mail ");
+        assert!(!r.is_blocked("mail"));
+    }
+}
+
+#[cfg(test)]
+mod proof7c_tests {
+    use super::*;
+    #[test]
+    fn proof7_oversized_store_file_not_slurped() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pins.txt");
+        let mut pins = StartPins::new();
+        pins.pin("files", "Files").unwrap();
+        let mut text = pins.to_text();
+        text.push_str(&"x".repeat(2 * 1024 * 1024));
+        std::fs::write(&path, text).unwrap();
+        let loaded = StartPins::load_from(&path);
+        assert!(loaded.pins().is_empty(), "oversized file was parsed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_group_padded_id_canonical_single_place() {
+        let mut pins = StartPins::new();
+        pins.pin("files", "Files").unwrap();
+        pins.pin("mail", "Mail").unwrap();
+        pins.group(" files", "mail").unwrap();
+        let grid = pins.grid();
+        assert_eq!(grid.len(), 1, "padded id left a top-level cell: {grid:?}");
+        match &grid[0] {
+            GridCell::Folder(f) => {
+                assert_eq!(f.app_ids, vec!["mail".to_string(), "files".to_string()])
+            }
+            other => panic!("expected folder cell, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_folder_duplicate_app_ids_do_not_duplicate_grid() {
+        let text = "crabby-start-pins\t1\nlayout\tbalanced\npin\ta\tA\npin\tb\tB\nfolder\tf1\tF\ta,a,b\norder\tfolder:f1\n";
+        let mut s = StartPins::from_text(text);
+        assert_eq!(s.folders().len(), 1);
+        assert_eq!(
+            s.folders()[0].app_ids,
+            vec!["a".to_string(), "b".to_string()],
+            "duplicate folder member kept"
+        );
+        s.ungroup("f1").unwrap();
+        let grid = s.grid();
+        assert_eq!(grid.len(), 2, "ungroup duplicated a grid cell: {grid:?}");
+    }
+    #[test]
+    fn proof21_duplicate_singleton_lines_first_wins() {
+        let pins = StartPins::from_text(
+            "crabby-start-pins\t1\nlayout\tmore-pins\npin\ta\tA\npin\tb\tB\norder\tb,a\nlayout\tmore-recommendations\norder\ta,b\n",
+        );
+        assert_eq!(
+            pins.layout,
+            StartLayout::MorePins,
+            "appended layout flipped the store"
+        );
+        let grid = pins.grid();
+        assert!(
+            matches!(&grid[0], GridCell::App(p) if p.app_id == "b"),
+            "appended order flipped the grid: {grid:?}"
+        );
+        let rec = Recommended::from_text("crabby-start-recommended\t1\nshow\t0\t0\nshow\t1\t1\n");
+        assert!(
+            !rec.show_recent_apps && !rec.show_recent_documents,
+            "appended show line re-enabled recents"
+        );
     }
 }

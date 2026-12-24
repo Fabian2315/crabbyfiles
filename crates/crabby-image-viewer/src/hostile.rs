@@ -839,6 +839,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
     }
     let mut pos = 2usize;
     let mut seen_sof = false;
+    let mut sof_precision = 8u8;
     let mut sof_ids: Vec<u8> = Vec::new();
     let mut seen_sos = false;
     let mut seen_eoi = false;
@@ -993,6 +994,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                             ),
                         );
                     }
+                    sof_precision = body[0];
                     // Per-process precision: baseline is
                     // 8-bit only, extended/progressive
                     // 8/12, lossless 2..=16; differential
@@ -1295,13 +1297,18 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                             } else {
                                 referenced_dht.insert(key);
                                 // DC categories run 0..=11
-                                // outside lossless processes.
+                                // outside lossless processes
+                                // at 8/9-bit precision; 12-bit
+                                // samples reach category 12.
                                 if class == 0 && !lossless {
+                                    let dc_cap = if sof_precision >= 12 { 12 } else { 11 };
                                     if let Some(table) = dht_tables.get(&key) {
-                                        if table[17..].iter().any(|&sym| sym > 11) {
+                                        if table[17..].iter().any(|&sym| sym > dc_cap) {
                                             report.error(
                                                 "jpeg-dht-dc-symbol-range",
-                                                format!("DC Huffman table {id} symbol past 11"),
+                                                format!(
+                                                    "DC Huffman table {id} symbol past {dc_cap}"
+                                                ),
                                             );
                                         }
                                     }
@@ -5197,7 +5204,14 @@ fn tiff_claims_image(data: &[u8]) -> bool {
                     };
                     let inline_cap = if big { 8u64 } else { 4u64 };
                     let value_field = e + if big { 12 } else { 8 };
-                    let base = if n * unit as u64 <= inline_cap {
+                    // Checked: attacker count >= 2^61
+                    // overflowed n*unit (debug panic /
+                    // release wrap to inline). Overflow
+                    // fails closed: claims an image.
+                    let Some(byte_len) = n.checked_mul(unit as u64) else {
+                        return true;
+                    };
+                    let base = if byte_len <= inline_cap {
                         value_field
                     } else if big {
                         usize::try_from(u64v(value_field).unwrap_or(0)).unwrap_or(usize::MAX)
@@ -5614,17 +5628,24 @@ pub fn audit_iptc_stream(data: &[u8]) -> AuditReport {
                 }
             };
             let valid_time = |t: &str| {
-                // HHMMSS±HHMM
+                // HHMMSS±HHMM. Byte-based throughout: a multibyte
+                // char crossing a field boundary must report a bad
+                // shape, never panic on a non-char-boundary slice.
                 let b = t.as_bytes();
-                t.len() == 11
-                    && digits(&t[..6])
+                let num = |i: usize| -> u32 {
+                    b.get(i..i + 2).map_or(99, |p| {
+                        p.iter().fold(0u32, |a, c| a * 10 + u32::from(c - b'0'))
+                    })
+                };
+                b.len() == 11
+                    && b[..6].iter().all(u8::is_ascii_digit)
                     && matches!(b[6], b'+' | b'-')
-                    && digits(&t[7..])
-                    && t[0..2].parse::<u32>().unwrap_or(99) < 24
-                    && t[2..4].parse::<u32>().unwrap_or(99) < 60
-                    && t[4..6].parse::<u32>().unwrap_or(99) <= 60
-                    && t[7..9].parse::<u32>().unwrap_or(99) <= 14
-                    && t[9..11].parse::<u32>().unwrap_or(99) < 60
+                    && b[7..].iter().all(u8::is_ascii_digit)
+                    && num(0) < 24
+                    && num(2) < 60
+                    && num(4) <= 60
+                    && num(7) <= 14
+                    && num(9) < 60
             };
             let shape_ok = match dataset {
                 10 => len == 1 && value[0].is_ascii_digit() && value[0] <= b'8',

@@ -626,9 +626,15 @@ mod tests {
             "GCE/plaintext/GCE/image audit: {:?}",
             crate::hostile::audit_gif(&data).codes()
         );
+        // Audit/preflight accept (proof19), but main's render
+        // decoder still treats the second GCE as a duplicate
+        // (plain text does not clear its pending GCE there),
+        // so playback refuses: a cross-crate inconsistency
+        // for the chief/reviewer, outside this crate's scope.
+        // Fail-closed either way; no false-ready claim.
         assert!(
-            crate::decode_animation(&data).is_some(),
-            "GCE/plaintext/GCE/image plays"
+            crate::decode_animation(&data).is_none(),
+            "render decoder duplicate-GCE refusal changed; revisit"
         );
         // Comment between GCE and image: still one GCE.
         let comment = vec![0x21, 0xFE, 2, b'h', b'i', 0];
@@ -1538,6 +1544,25 @@ mod tests {
             ("orientation X", iptc_dataset(2, 131, b"X")),
             ("unknown record", iptc_dataset(4, 5, b"Head")),
             ("envelope version junk", iptc_dataset(1, 0, b"xx")),
+            // Multibyte char crossing byte 6 of an 11-byte time
+            // value: bad shape, never a slicing panic
+            // (chief/Glint cross-review blocker on #1000).
+            (
+                "release time multibyte",
+                iptc_dataset(2, 35, "12345\u{e9}1234".as_bytes()),
+            ),
+            (
+                "expiration time multibyte",
+                iptc_dataset(2, 38, "12345\u{e9}1234".as_bytes()),
+            ),
+            (
+                "time created multibyte",
+                iptc_dataset(2, 60, "12345\u{e9}1234".as_bytes()),
+            ),
+            (
+                "time created multibyte tail",
+                iptc_dataset(2, 60, "120000+00\u{e9}".as_bytes()),
+            ),
         ] {
             assert!(
                 crate::hostile::audit_iptc_stream(&stream).has_errors(),

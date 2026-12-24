@@ -179,14 +179,28 @@ impl DesktopLayout {
     }
 
     fn in_bounds(&self, cell: Cell) -> bool {
-        cell.col < self.cols && cell.row < self.rows
+        // Clamped dims, like the search helpers: forged pub
+        // cols/rows must not make far-offscreen cells "in
+        // bounds" for move_to/overflow_count.
+        let (cols, rows) = self.search_dims();
+        cell.col < cols && cell.row < rows
+    }
+
+    /// Grid dimensions as the search helpers may trust them.
+    /// `cols`/`rows` are pub, so a forged `u32::MAX` must not
+    /// turn a cell search into a near-endless loop; the
+    /// constructor and the parser both clamp to
+    /// `MAX_GRID_DIM`, and searches honour the same bound.
+    fn search_dims(&self) -> (u32, u32) {
+        (self.cols.min(MAX_GRID_DIM), self.rows.min(MAX_GRID_DIM))
     }
 
     /// First free cell in column-major order.
     pub fn first_free_cell(&self) -> Option<Cell> {
         let occupied: BTreeSet<Cell> = self.cells.values().copied().collect();
-        for col in 0..self.cols {
-            for row in 0..self.rows {
+        let (cols, rows) = self.search_dims();
+        for col in 0..cols {
+            for row in 0..rows {
                 let cell = Cell { col, row };
                 if !occupied.contains(&cell) {
                     return Some(cell);
@@ -202,14 +216,17 @@ impl DesktopLayout {
     /// unexpectedly.
     pub fn nearest_free_cell(&self, want: Cell) -> Option<Cell> {
         let occupied: BTreeSet<Cell> = self.cells.values().copied().collect();
-        let mut best: Option<(u32, Cell)> = None;
-        for col in 0..self.cols {
-            for row in 0..self.rows {
+        // u64 distance: a forged `want` at u32::MAX on both
+        // axes would overflow a u32 Manhattan sum.
+        let mut best: Option<(u64, Cell)> = None;
+        let (cols, rows) = self.search_dims();
+        for col in 0..cols {
+            for row in 0..rows {
                 let cell = Cell { col, row };
                 if occupied.contains(&cell) {
                     continue;
                 }
-                let dist = col.abs_diff(want.col) + row.abs_diff(want.row);
+                let dist = u64::from(col.abs_diff(want.col)) + u64::from(row.abs_diff(want.row));
                 if best.map_or(true, |(d, _)| dist < d) {
                     best = Some((dist, cell));
                 }
@@ -230,7 +247,16 @@ impl DesktopLayout {
         if self.cells.len() >= MAX_ICONS {
             return Err(LayoutError::CapacityFull);
         }
-        let cell = self.first_free_cell().ok_or(LayoutError::CapacityFull)?;
+        // Auto-arrange owns placement and repacks into
+        // overflow columns past the visible grid (reported by
+        // `overflow_count`), so a full visible grid is not a
+        // refusal there — only the MAX_ICONS cap above is.
+        // Snap/free modes still need a real free cell.
+        let cell = if self.mode == ArrangeMode::AutoArrange {
+            Cell { col: 0, row: 0 } // placeholder; repack assigns the real cell
+        } else {
+            self.first_free_cell().ok_or(LayoutError::CapacityFull)?
+        };
         self.meta.insert(meta.name.clone(), meta.clone());
         self.cells.insert(meta.name.clone(), cell);
         if self.mode == ArrangeMode::AutoArrange {
@@ -261,6 +287,11 @@ impl DesktopLayout {
         if let Some(mut m) = self.meta.remove(old) {
             m.name = new.to_string();
             self.meta.insert(new.to_string(), m);
+        }
+        // Auto-arrange owns placement (proof20): a rename
+        // changes sort order, so repack like add/remove.
+        if self.mode == ArrangeMode::AutoArrange {
+            self.repack();
         }
         Ok(())
     }
@@ -453,7 +484,9 @@ impl DesktopLayout {
     /// the icon name, or `None` at the edge (focus stays).
     pub fn navigate(&self, from: &str, dir: NavDir) -> Option<String> {
         let origin = self.cell_of(from)?;
-        let mut best: Option<(u32, u32, String)> = None;
+        // u64 score: forged pub dims can place cells near
+        // u32::MAX, where primary + perp * 4 overflows u32.
+        let mut best: Option<(u64, u32, String)> = None;
         for (name, cell) in &self.cells {
             if name == from {
                 continue;
@@ -475,7 +508,7 @@ impl DesktopLayout {
             };
             // Weight perpendicular drift heavily so Right stays
             // on the row when anything is there.
-            let score = primary + perp * 4;
+            let score = u64::from(primary) + u64::from(perp) * 4;
             if best.as_ref().map_or(true, |(s, _, _)| score < *s) {
                 best = Some((score, primary, name.clone()));
             }
@@ -509,7 +542,12 @@ impl DesktopLayout {
     pub fn deserialize(text: &str) -> DesktopLayout {
         let mut layout = DesktopLayout::new(8, 6);
         let mut pending: Vec<(String, Cell)> = Vec::new();
-        for line in text.lines().take(MAX_ICONS * 2 + 16) {
+        // Scan the whole text (linear in input the caller already
+        // holds) but cap icon lines processed: a junk-line prefix
+        // must not push real icons past a line-count cap and hide
+        // them, while icon-line work stays bounded.
+        let mut icon_lines = 0usize;
+        for line in text.lines() {
             let mut parts = line.split('\t');
             match parts.next() {
                 Some("grid") => {
@@ -531,9 +569,19 @@ impl DesktopLayout {
                     }
                 }
                 Some("show_icons") => {
-                    layout.show_icons = parts.next() != Some("0");
+                    // Only an explicit 0/1 counts; garbage or a
+                    // missing value must not flip icons back on.
+                    match parts.next() {
+                        Some("0") => layout.show_icons = false,
+                        Some("1") => layout.show_icons = true,
+                        _ => {}
+                    }
                 }
                 Some("icon") => {
+                    icon_lines += 1;
+                    if icon_lines > MAX_ICONS * 2 {
+                        continue;
+                    }
                     if let (Some(name), Some(c), Some(r)) =
                         (parts.next(), parts.next(), parts.next())
                     {
@@ -573,6 +621,11 @@ impl DesktopLayout {
                 },
             );
             layout.cells.insert(name, target);
+        }
+        if layout.mode == ArrangeMode::AutoArrange {
+            // The mode owns placement: a persisted scattered
+            // layout must come back packed, not stale.
+            layout.repack();
         }
         layout
     }
@@ -790,5 +843,149 @@ mod tests {
         small.add(meta("only")).unwrap();
         assert_eq!(small.add(meta("extra")), Err(LayoutError::CapacityFull));
         assert_eq!(small.first_free_cell(), None);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+    #[test]
+    fn proof5_auto_arrange_overflow_and_forged_dims() {
+        // Auto-arrange repacks into overflow columns, so a 1x1
+        // grid still accepts a second icon (reported overflow).
+        let mut l = DesktopLayout::new(1, 1);
+        l.set_mode(ArrangeMode::AutoArrange);
+        l.add(meta("a")).unwrap();
+        l.add(meta("b")).unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.overflow_count(), 1);
+        // Forged pub dimensions must not overflow distance math.
+        let mut l = DesktopLayout::new(2, 2);
+        l.cols = u32::MAX;
+        l.rows = u32::MAX;
+        let cell = l.nearest_free_cell(Cell {
+            col: u32::MAX,
+            row: u32::MAX,
+        });
+        assert!(cell.is_some());
+        assert!(l.first_free_cell().is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+    #[test]
+    fn proof7_navigate_forged_dims_no_overflow() {
+        let mut l = DesktopLayout::new(2, 2);
+        l.add(meta("a")).unwrap();
+        l.add(meta("b")).unwrap();
+        // Forged pub dims must not let move_to place an icon at
+        // the far corner (where navigate's score overflowed).
+        l.cols = u32::MAX;
+        l.rows = u32::MAX;
+        assert!(l
+            .move_to(
+                "b",
+                Cell {
+                    col: u32::MAX - 1,
+                    row: u32::MAX - 1
+                }
+            )
+            .is_err());
+        assert_eq!(l.navigate("a", NavDir::Down).as_deref(), Some("b"));
+    }
+    #[test]
+    fn proof7_deserialize_auto_arrange_repacks_and_show_icons_strict() {
+        // Persisted auto-arrange layout with scattered cells must
+        // come back packed (mode owns placement), not stale.
+        let text = "# crabby-desktop-layout v1\ngrid\t4\t2\nmode\tauto\nsort\tname\nshow_icons\t0\nicon\tb\t3\t1\nicon\ta\t2\t0\n";
+        let l = DesktopLayout::deserialize(text);
+        assert_eq!(l.mode, ArrangeMode::AutoArrange);
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 0 }));
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 0, row: 1 }));
+        assert!(!l.show_icons);
+        // Garbage/missing show_icons value must not turn icons ON
+        // when the file said off earlier / said nothing valid:
+        // last valid value wins, invalid lines are ignored.
+        let text2 = "show_icons\t0\nshow_icons\tgarbage\nshow_icons\nicon\ta\t0\t0\n";
+        let l2 = DesktopLayout::deserialize(text2);
+        assert!(!l2.show_icons, "garbage show_icons flipped icons on");
+    }
+    #[test]
+    fn proof7_deserialize_junk_prefix_does_not_hide_icons() {
+        let mut text = String::new();
+        for _ in 0..(MAX_ICONS * 2 + 100) {
+            text.push_str("junk line\n");
+        }
+        text.push_str("icon\treal\t0\t0\n");
+        let l = DesktopLayout::deserialize(&text);
+        assert_eq!(l.cell_of("real"), Some(Cell { col: 0, row: 0 }));
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_forged_dims_do_not_bypass_placement_bounds() {
+        let mut l = DesktopLayout::new(4, 4);
+        l.add(IconMeta {
+            name: "a".into(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        })
+        .unwrap();
+        l.cols = u32::MAX;
+        l.rows = u32::MAX;
+        assert!(l
+            .move_to(
+                "a",
+                Cell {
+                    col: 1_000_000,
+                    row: 1_000_000
+                }
+            )
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+    #[test]
+    fn proof20_desktop_rename_repacks_auto_arrange() {
+        let mut l = DesktopLayout::new(2, 2);
+        l.set_mode(ArrangeMode::AutoArrange);
+        l.add(meta("a")).unwrap();
+        l.add(meta("b")).unwrap();
+        l.rename("a", "z").unwrap();
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 0, row: 0 }));
+        assert_eq!(l.cell_of("z"), Some(Cell { col: 0, row: 1 }));
     }
 }

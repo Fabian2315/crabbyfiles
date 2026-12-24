@@ -120,6 +120,13 @@ pub(crate) fn trailer_dict_value(dict: &str, key: &str) -> Option<String> {
                 }
                 i += 1;
             }
+            b'%' => {
+                // Comment to end of line: a key spelled in a
+                // comment is not a trailer entry.
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
             b'/' if depth == 1 => {
                 let start = i + 1;
                 let mut end = start;
@@ -134,12 +141,18 @@ pub(crate) fn trailer_dict_value(dict: &str, key: &str) -> Option<String> {
                 }
                 if crate::scan::unescape_name(&dict[start..end]) == key {
                     let value = dict[end..].trim_start();
+                    // Any PDF delimiter ends the keyword:
+                    // null] / null%comment / null) are null.
                     let is_null = value == "null"
-                        || value.starts_with("null/")
-                        || value.starts_with("null>")
-                        || value
-                            .strip_prefix("null")
-                            .is_some_and(|r| r.starts_with(char::is_whitespace));
+                        || value.strip_prefix("null").is_some_and(|r| {
+                            r.starts_with(|c: char| {
+                                c.is_whitespace()
+                                    || matches!(
+                                        c,
+                                        '/' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '%'
+                                    )
+                            })
+                        });
                     if is_null {
                         if key != "Encrypt" {
                             found = None;
@@ -1418,5 +1431,24 @@ mod tests {
             vec![5, 6]
         );
         assert!(existing_annots("<< /Annots [] >>").unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_trailer_comment_and_null_delimiters() {
+        assert_eq!(
+            trailer_dict_value("<< /Root 1 0 R % /Encrypt 2 0 R\n >>", "Encrypt"),
+            None,
+            "commented-out key read as trailer entry"
+        );
+        assert_eq!(trailer_dict_value("<< /Encrypt null] >>", "Encrypt"), None);
+        assert_eq!(
+            trailer_dict_value("<< /Encrypt null%note\n >>", "Encrypt"),
+            None
+        );
+        assert!(trailer_dict_value("<< /Encrypt 2 0 R >>", "Encrypt").is_some());
     }
 }

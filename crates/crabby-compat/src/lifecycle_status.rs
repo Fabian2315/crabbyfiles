@@ -99,6 +99,35 @@ pub fn assess(
         );
     }
 
+    // Identity: another prefix's ledger entry or inspection
+    // agreeing with itself proves nothing about this prefix.
+    if let Some(entry) = entry {
+        if entry.prefix_id != managed.id {
+            push_unique(
+                &mut problems,
+                format!(
+                    "lifecycle entry belongs to prefix {} but this prefix is {}; \
+                     its recorded state is not evidence for this prefix",
+                    esc_display(&entry.prefix_id),
+                    esc_display(&managed.id)
+                ),
+            );
+        }
+    }
+    if let Some(insp) = usable {
+        if insp.path != managed.path {
+            push_unique(
+                &mut problems,
+                format!(
+                    "inspection is of {} but this prefix is registered at {}; \
+                     its health is not evidence for this prefix",
+                    esc_display(&insp.path.to_string_lossy()),
+                    esc_display(&managed.path.to_string_lossy())
+                ),
+            );
+        }
+    }
+
     if let (Some(entry), Some(insp)) = (entry, usable) {
         if let Some(drift) = entry.reconcile(insp).drift {
             push_unique(&mut problems, drift);
@@ -317,6 +346,28 @@ mod tests {
         assert_eq!(status.recorded, Some(LifecycleState::Ready));
         assert_eq!(status.observed, LifecycleState::Ready);
         assert_eq!(status.updated_unix, Some(800));
+    }
+
+    #[test]
+    fn proof20_other_prefix_evidence_is_not_consistent() {
+        // Ledger entry and inspection both belong to another
+        // prefix: their agreement proves nothing about `game`.
+        let mut other_entry = entry(LifecycleState::Ready, 800);
+        other_entry.prefix_id = "other".into();
+        let mut insp = inspection(PrefixHealth::Initialized);
+        insp.path = PathBuf::from("/home/u/.local/share/crabby/compat/other");
+        let status = assess(Some(&other_entry), &managed(), Some(&insp), false, NOW);
+        assert!(!status.consistent(), "{:?}", status.problems);
+        assert!(
+            status
+                .problems
+                .iter()
+                .any(|p| p.contains("other") && p.contains("game")),
+            "{:?}",
+            status.problems
+        );
+        let text = render(&status, &managed(), Some(&insp));
+        assert!(text.contains("status: attention needed\n"), "{text}");
     }
 
     #[test]

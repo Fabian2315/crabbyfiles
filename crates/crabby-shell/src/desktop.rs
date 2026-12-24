@@ -236,19 +236,48 @@ pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
 /// Parse `XDG_DESKTOP_DIR` out of `user-dirs.dirs` content,
 /// expanding a leading `$HOME`.
 pub fn parse_user_dirs_desktop(text: &str, home: &Path) -> Option<PathBuf> {
+    // Exact user-dirs grammar: one quoted value, `$HOME` only as
+    // a whole leading component, no traversal/dot/empty
+    // components. A malformed first line does not hide a later
+    // valid one; the first valid value wins over later dupes.
+    if !home.is_absolute() {
+        return None;
+    }
     for line in text.lines() {
-        let line = line.trim();
         let Some(rest) = line.strip_prefix("XDG_DESKTOP_DIR=") else {
             continue;
         };
-        let value = rest.trim().trim_matches('"');
-        if value.is_empty() {
-            return None;
+        let Some(value) = rest.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+            continue;
+        };
+        if value.is_empty() || value.contains('"') || value.chars().any(|c| c.is_control()) {
+            continue;
         }
-        if let Some(tail) = value.strip_prefix("$HOME") {
-            return Some(home.join(tail.trim_start_matches('/')));
+        let path = if value == "$HOME" {
+            home.to_path_buf()
+        } else if let Some(tail) = value.strip_prefix("$HOME/") {
+            if tail.is_empty() {
+                continue;
+            }
+            home.join(tail)
+        } else if value.starts_with('/') && !value.contains('$') {
+            PathBuf::from(value)
+        } else {
+            continue;
+        };
+        let rel = if value.starts_with("$HOME") {
+            value.strip_prefix("$HOME").unwrap_or("")
+        } else {
+            value
+        };
+        if rel.split('/').any(|c| {
+            c == ".." || c == "." || (c.is_empty() && rel.len() > 1 && !rel.starts_with('/'))
+        }) || rel.contains("//")
+            || (rel.len() > 1 && rel.ends_with('/'))
+        {
+            continue;
         }
-        return Some(PathBuf::from(value));
+        return Some(path);
     }
     None
 }
@@ -270,7 +299,8 @@ pub fn desktop_dir() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
-    if let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) {
+    let text = crate::core::read_text_bounded(&config.join("user-dirs.dirs"), 64 * 1024);
+    if !text.is_empty() {
         if let Some(dir) = parse_user_dirs_desktop(&text, &home) {
             return dir;
         }
@@ -286,29 +316,47 @@ pub fn unique_new_name(existing: &[String], base: &str, ext: &str) -> String {
     if !taken(&first) {
         return first;
     }
-    for i in 2..1000 {
+    // Search past 1000: returning a taken name let the
+    // caller overwrite the existing file. The existing list
+    // is finite, so a free suffix always exists.
+    let mut i = 2usize;
+    loop {
         let candidate = format!("{base} {i}{ext}");
         if !taken(&candidate) {
             return candidate;
         }
+        i += 1;
     }
-    format!("{base} 1000{ext}")
 }
 
 /// Freedesktop trash target for `path` inside `trash_files_dir`,
 /// de-duplicated (`name`, `name.2`, …) like gio/Nautilus.
 pub fn trash_target(trash_files_dir: &Path, file_name: &str) -> PathBuf {
+    // A single plain component only: a traversal or absolute
+    // name must never resolve outside the trash directory.
+    let file_name = if file_name.is_empty()
+        || matches!(file_name, "." | "..")
+        || file_name.contains(['/', '\\'])
+        || file_name.chars().any(|c| c.is_control())
+    {
+        "unnamed"
+    } else {
+        file_name
+    };
     let first = trash_files_dir.join(file_name);
     if !first.exists() {
         return first;
     }
-    for i in 2..1000 {
+    // Search past 1000: returning the taken `.1000` target
+    // overwrote an existing trashed file and its trashinfo.
+    let mut i = 2usize;
+    loop {
         let candidate = trash_files_dir.join(format!("{file_name}.{i}"));
         if !candidate.exists() {
             return candidate;
         }
+        i += 1;
     }
-    trash_files_dir.join(format!("{file_name}.1000"))
 }
 
 pub fn trash_dir() -> PathBuf {
@@ -319,6 +367,21 @@ pub fn trash_dir() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".local/share/Trash")
+}
+
+/// Percent-encode a path for the trashinfo `Path=` field
+/// (freedesktop spec): a newline or other special in the
+/// original path must not inject extra trashinfo fields.
+pub fn trashinfo_path_value(path: &Path) -> String {
+    let mut out = String::new();
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'~' | b'-') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Move `path` to the freedesktop trash (files + .trashinfo).
@@ -341,7 +404,7 @@ pub fn move_to_trash(path: &Path, now_unix: i64, tz_offset: i64) -> Result<PathB
     let (y, mo, d, hh, mm, ss) = crate::civil_from_unix(now_unix, tz_offset);
     let info_text = format!(
         "[Trash Info]\nPath={}\nDeletionDate={y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}\n",
-        path.display()
+        trashinfo_path_value(path)
     );
     std::fs::write(info.join(format!("{target_name}.trashinfo")), info_text)
         .map_err(|e| e.to_string())?;
@@ -852,5 +915,104 @@ mod tests {
         );
         assert_eq!(battery_label(None, "Discharging"), None);
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_trash_suffix_exhaustion_never_returns_taken_name() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof7-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("name"), "x").unwrap();
+        for i in 2..=1000 {
+            std::fs::write(dir.join(format!("name.{i}")), "x").unwrap();
+        }
+        let target = trash_target(&dir, "name");
+        assert!(!target.exists(), "returned taken target {target:?}");
+        let existing: Vec<String> = std::iter::once("New".to_string())
+            .chain((2..=1000).map(|i| format!("New {i}")))
+            .collect();
+        let name = unique_new_name(&existing, "New", "");
+        assert!(!existing.iter().any(|e| e.eq_ignore_ascii_case(&name)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof7_trashinfo_path_percent_encoded() {
+        let encoded = trashinfo_path_value(Path::new("/home/u/a\nDeletionDate=evil b.txt"));
+        assert!(
+            !encoded.contains('\n') && !encoded.contains(' '),
+            "{encoded}"
+        );
+        assert!(encoded.contains("%0A"), "{encoded}");
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_user_dirs_home_prefix_and_traversal() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n", home),
+            Some(PathBuf::from("/home/alice/Desktop"))
+        );
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"$HOME/../../etc\"\n", home),
+            None
+        );
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"$HOMEevil\"\n", home),
+            None
+        );
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"\"\"$HOME/Desktop\"\"\"\n", home),
+            None
+        );
+        // Empty/malformed first line must not hide a later valid one,
+        // and a duplicate later line must not override the first valid.
+        assert_eq!(
+            parse_user_dirs_desktop(
+                "XDG_DESKTOP_DIR=\"\"\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\n",
+                home
+            ),
+            Some(PathBuf::from("/home/alice/Desktop"))
+        );
+        assert_eq!(
+            parse_user_dirs_desktop(
+                "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DESKTOP_DIR=\"/etc\"\n",
+                home
+            ),
+            Some(PathBuf::from("/home/alice/Desktop"))
+        );
+        // Relative value is not an absolute desktop dir.
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"Desktop\"\n", home),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_trash_target_cannot_escape() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof12-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["../../etc/passwd", "/etc/passwd", "..", "a/b"] {
+            let target = trash_target(&dir, name);
+            assert_eq!(
+                target.parent(),
+                Some(dir.as_path()),
+                "{name:?} escaped to {target:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

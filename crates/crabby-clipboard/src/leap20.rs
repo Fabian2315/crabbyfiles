@@ -1300,16 +1300,43 @@ struct PartialVersion {
 }
 
 fn parse_partial(text: &str) -> Result<PartialVersion, String> {
-    let text = text.trim().trim_start_matches('v').trim_start_matches('=');
+    // At most one `v` and one `=` prefix, in either
+    // order (`v1.2.3`, `=1.2.3`, `=v1.2.3`): repeated
+    // prefixes (`vv1.2.3`, `==1.2.3`) are not versions.
+    let trimmed = text.trim();
+    let mut rest = trimmed;
+    let mut seen_v = false;
+    let mut seen_eq = false;
+    loop {
+        if let Some(tail) = rest.strip_prefix('v') {
+            if seen_v {
+                return Err("invalid version".into());
+            }
+            seen_v = true;
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix('=') {
+            if seen_eq {
+                return Err("invalid version".into());
+            }
+            seen_eq = true;
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    let text = rest;
     if text.is_empty() || text.len() > 160 {
         return Err("invalid version".into());
     }
     let (text, _build) = match text.split_once('+') {
         Some((head, build)) => {
+            // Build identifiers are dot-separated and
+            // non-empty (`+meta..x`, `+.meta`, `+meta.`
+            // are not versions).
             if build.is_empty()
-                || !build
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+                || build.split('.').any(|id| {
+                    id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
             {
                 return Err("invalid version".into());
             }
