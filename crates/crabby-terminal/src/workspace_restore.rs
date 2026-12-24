@@ -169,7 +169,9 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             state.active
         ));
     }
-    let immediate_cap = facts.immediate_cap.max(1);
+    // Cap 0 means spawn nothing immediately (proof 20);
+    // it was silently raised to 1.
+    let immediate_cap = facts.immediate_cap;
 
     // Spawn order: active first (the user is looking at it),
     // then the rest in saved order.
@@ -186,7 +188,8 @@ pub fn plan_restore(state: &SessionState, facts: &RestoreFacts) -> Result<Restor
             // Phase assignment: active always spawns now;
             // others spawn now only within cap and when not lazy.
             TabAction::SpawnNow { cwd } | TabAction::SpawnNowFallback { cwd }
-                if index != active && (facts.lazy || spawn_now >= immediate_cap) =>
+                if (index != active && (facts.lazy || spawn_now >= immediate_cap))
+                    || spawn_now >= immediate_cap =>
             {
                 let fallback = !facts.existing_dirs.contains(&tab.cwd);
                 TabAction::Defer { cwd, fallback }
@@ -345,11 +348,17 @@ fn decide(
         TabAction::SpawnNow {
             cwd: tab.cwd.clone(),
         }
-    } else if facts.fallback_dir.as_os_str().is_empty() {
+    } else if facts.fallback_dir.as_os_str().is_empty()
+        || !facts.fallback_dir.is_absolute()
+        || !facts.existing_dirs.contains(&facts.fallback_dir)
+    {
         // An empty fallback is not a directory: spawning
-        // there would silently use the process cwd.
+        // there would silently use the process cwd. A
+        // relative or not-known-to-exist fallback is the
+        // same false-ready spawn (proof 20): callers list
+        // the fallback in existing_dirs when it exists.
         TabAction::Skip {
-            reason: "saved directory is gone and no fallback directory is set".into(),
+            reason: "saved directory is gone and no existing fallback directory is set".into(),
         }
     } else {
         TabAction::SpawnNowFallback {
@@ -531,7 +540,8 @@ mod tests {
     #[test]
     fn missing_cwd_falls_back_with_warning() {
         let state = SessionState::new(vec![tab(ProfileKind::Bash, "/gone")], 0);
-        let plan = plan_restore(&state, &facts(&[])).expect("plan");
+        // The fallback must be known to exist (proof 20).
+        let plan = plan_restore(&state, &facts(&["/home/user"])).expect("plan");
         assert!(matches!(
             plan.tabs[0].action,
             TabAction::SpawnNowFallback { .. }

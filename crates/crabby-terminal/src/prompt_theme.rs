@@ -644,14 +644,42 @@ fn sanitize(field: &str) -> String {
 /// component truncation and fish abbreviation.
 pub fn shorten_dir(cwd: &str, home: &str, options: &RenderOptions) -> String {
     let cwd = sanitize(cwd);
+    // Normalise trailing slashes on both sides (root keeps
+    // its single slash). Home must be absolute and free of
+    // control/spoof characters to claim `~`: a relative or
+    // spoof-carrying home, and root home rewriting every
+    // absolute path as home-relative, were spoofing shapes
+    // (proof 20).
+    let norm = |s: &str| {
+        let trimmed = s.trim_end_matches('/');
+        if trimmed.is_empty() && s.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let cwd_norm = norm(&cwd);
+    let home_ok = home.starts_with('/')
+        && !home
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c));
+    let home_norm = if home_ok { norm(home) } else { String::new() };
     let mut path = cwd.clone();
-    if !home.is_empty() {
-        if cwd == home {
+    if !home_norm.is_empty() && cwd_norm.starts_with('/') {
+        if cwd_norm == home_norm {
             return "~".into();
         }
-        if let Some(rest) = cwd.strip_prefix(&format!("{}/", home.trim_end_matches('/'))) {
-            path = format!("~/{rest}");
+        // Root home: only "/" itself is ~ (handled above);
+        // everything else keeps its absolute spelling.
+        if home_norm != "/" {
+            if let Some(rest) = cwd_norm.strip_prefix(&format!("{home_norm}/")) {
+                path = format!("~/{rest}");
+            }
         }
+    } else if cwd == "~" || cwd.starts_with("~/") {
+        // A literal ~ path is not home; mark it relative so
+        // the display cannot claim otherwise (proof 20).
+        path = format!("./{cwd}");
     }
     let (prefix, body) = if let Some(rest) = path.strip_prefix("~/") {
         ("~/", rest.to_string())

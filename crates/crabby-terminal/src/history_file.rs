@@ -729,14 +729,46 @@ pub struct ExportPlan {
     pub estimated_bytes: u64,
 }
 
+/// Whether `serialise` can write this entry in `target`
+/// such that `parse` reads back the same command
+/// (proof 20). Marker-shaped commands (`#<ts>` in bash), a
+/// trailing continuation backslash or metafy-shaped char
+/// in zsh, and leading-whitespace commands/paths in fish
+/// reparsed as format metadata or a different command:
+/// they are skipped, never written in a form that lies.
+fn representable(entry: &HistoryEntry, target: HistoryFormat) -> bool {
+    let command = &entry.command;
+    if command.trim().is_empty() || command.ends_with(['\n', '\r']) {
+        return false;
+    }
+    match target {
+        HistoryFormat::Bash => !command.lines().any(|line| bash_timestamp(line).is_some()),
+        HistoryFormat::ZshPlain | HistoryFormat::ZshExtended => {
+            !command.contains('\u{83}')
+                && command.chars().rev().take_while(|c| *c == '\\').count() % 2 == 0
+        }
+        HistoryFormat::Fish => {
+            !command.starts_with(char::is_whitespace)
+                && entry
+                    .paths
+                    .iter()
+                    .take(16)
+                    .all(|p| !p.is_empty() && p.trim() == p)
+        }
+    }
+}
+
 pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPlan {
-    let mut plan = ExportPlan {
-        // The plan describes what serialise will write, which
-        // is capped at MAX_ENTRIES — not the forged length.
-        entries: entries.len().min(MAX_ENTRIES),
-        ..Default::default()
-    };
+    let mut plan = ExportPlan::default();
     for entry in entries.iter().take(MAX_ENTRIES) {
+        // The plan describes what serialise will write:
+        // capped at MAX_ENTRIES and excluding entries the
+        // target cannot represent (proof 20) — not the
+        // forged length.
+        if !representable(entry, target) {
+            continue;
+        }
+        plan.entries += 1;
         if entry.started_at.and_then(valid_timestamp).is_some() && !target.has_timestamps() {
             plan.timestamps_lost += 1;
         }
@@ -768,6 +800,9 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
 pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
     let mut out = String::new();
     for entry in entries.iter().take(MAX_ENTRIES) {
+        if !representable(entry, target) {
+            continue;
+        }
         // The byte cap binds before an entry is rendered
         // or appended (proof15): one forged mega-entry
         // previously serialised whole past the cap, and

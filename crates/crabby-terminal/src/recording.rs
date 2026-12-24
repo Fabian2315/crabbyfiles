@@ -155,6 +155,164 @@ fn sanitize_header(text: &str) -> String {
         .collect()
 }
 
+/// Normalise C1 OSC introducer/terminator spellings
+/// (U+009D / U+009C) to their ESC forms so the VT scanner
+/// classifies them: a clipboard payload in C1 spelling was
+/// recorded verbatim (proof 20). Only inside an OSC is
+/// U+009C a terminator; elsewhere it is plain text.
+fn normalise_c1_osc(text: &str) -> String {
+    if !text.contains(['\u{9d}', '\u{9c}']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_osc = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{9d}' => {
+                out.push_str("\u{1b}]");
+                in_osc = true;
+            }
+            '\u{9c}' if in_osc => {
+                out.push_str("\u{1b}\\");
+                in_osc = false;
+            }
+            '\u{1b}' => {
+                out.push(c);
+                match chars.peek() {
+                    Some(']') => {
+                        out.push(chars.next().unwrap());
+                        in_osc = true;
+                    }
+                    Some('\\') if in_osc => {
+                        out.push(chars.next().unwrap());
+                        in_osc = false;
+                    }
+                    _ => in_osc = false,
+                }
+            }
+            '\u{07}' if in_osc => {
+                out.push(c);
+                in_osc = false;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Scrub one window (bounded: the caller windows input at
+/// 64 KiB, so scan limits and the sequence list are bounded
+/// per window instead of scaling with the whole chunk,
+/// proof 20). Returns (scrubbed, unterminated tail held
+/// for the next window, still-dropping-clipboard flag).
+/// A clipboard tail past the hold cap is dropped
+/// incrementally: only the dropping state is carried, not
+/// its payload.
+fn scrub_partial(output: &str, final_chunk: bool, mut dropping: bool) -> (String, String, bool) {
+    const WINDOW: usize = 64 * 1024;
+    const HOLD_CAP: usize = 8192;
+    let mut out = String::new();
+    let mut pending = String::new();
+    let mut offset = 0usize;
+    while offset < output.len() || (offset == 0 && output.is_empty()) {
+        let mut end = (offset + WINDOW).min(output.len());
+        while end > offset && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == offset {
+            end = output.len();
+        }
+        let is_final_window = end == output.len();
+        let mut rest = &output[offset..end];
+        offset = end;
+        if dropping {
+            // Inside an over-cap clipboard string: discard
+            // until its terminator or an aborting sequence.
+            let bytes = rest.as_bytes();
+            let mut resume = None;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    0x07 => {
+                        resume = Some(i + 1);
+                        break;
+                    }
+                    0x1b => {
+                        if bytes.get(i + 1) == Some(&b'\\') {
+                            resume = Some(i + 2);
+                        } else {
+                            resume = Some(i);
+                        }
+                        break;
+                    }
+                    0x18 | 0x1a => {
+                        resume = Some(i);
+                        break;
+                    }
+                    0xc2 if bytes.get(i + 1) == Some(&0x9c) => {
+                        resume = Some(i + 2);
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            match resume {
+                Some(at) => {
+                    dropping = false;
+                    rest = &rest[at..];
+                }
+                None => {
+                    if is_final_window {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let combined = normalise_c1_osc(&format!("{pending}{rest}"));
+        pending = String::new();
+        let bytes = combined.as_bytes();
+        let report = crate::vt::scan_with_limits(
+            bytes,
+            crate::vt::ScanLimits {
+                max_input_bytes: bytes.len(),
+                max_string_bytes: bytes.len(),
+                max_csi_param_bytes: bytes.len(),
+                max_sequences: bytes.len().saturating_add(1),
+            },
+        );
+        for (index, sequence) in report.sequences.iter().enumerate() {
+            let is_last = index + 1 == report.sequences.len();
+            if is_last && sequence.truncated && sequence.end == bytes.len() {
+                let tail = &combined[sequence.start..];
+                if sequence.kind == crate::vt::SequenceKind::Clipboard {
+                    if tail.len() > HOLD_CAP && !(is_final_window && final_chunk) {
+                        dropping = true;
+                    } else if !(is_final_window && final_chunk) {
+                        pending = tail.to_string();
+                    }
+                    // Final chunk: unterminated clipboard is
+                    // dropped from its start.
+                } else if is_final_window && final_chunk {
+                    out.push_str(tail);
+                } else {
+                    pending = tail.to_string();
+                }
+                continue;
+            }
+            if sequence.kind == crate::vt::SequenceKind::Clipboard {
+                continue;
+            }
+            out.push_str(&String::from_utf8_lossy(sequence.bytes(bytes)));
+        }
+        if is_final_window {
+            break;
+        }
+    }
+    (out, pending, dropping)
+}
+
 /// Remove OSC 52 sequences (clipboard set/query) from output
 /// being recorded. Handles both ST (`ESC \\`) and BEL
 /// terminators; an unterminated OSC 52 at end of chunk is
@@ -163,56 +321,14 @@ fn sanitize_header(text: &str) -> String {
 /// Implemented on the `crate::vt` scanner rather than a byte
 /// pattern, so variants a pattern misses — `OSC 52` with no
 /// `;Pc;Pd` body, an OSC 52 aborted by a following sequence —
-/// are still recognised as clipboard access and dropped. Scan
-/// limits are raised to the chunk size: recording caps are
-/// enforced by [`Recorder`], and scrubbing must never silently
-/// drop a tail just for being long.
+/// are still recognised as clipboard access and dropped.
+/// The scan is windowed (64 KiB) with split sequences held
+/// across windows, so a hostile chunk cannot force a
+/// sequence list proportional to its whole length, and an
+/// over-cap clipboard payload is dropped incrementally
+/// rather than buffered (proof 20).
 pub fn scrub_osc52(output: &str) -> String {
-    let bytes = output.as_bytes();
-    let report = crate::vt::scan_with_limits(
-        bytes,
-        crate::vt::ScanLimits {
-            max_input_bytes: bytes.len(),
-            max_string_bytes: bytes.len(),
-            max_csi_param_bytes: bytes.len(),
-            max_sequences: bytes.len().saturating_add(1),
-        },
-    );
-    let mut out = String::with_capacity(output.len());
-    for sequence in &report.sequences {
-        if sequence.kind == crate::vt::SequenceKind::Clipboard {
-            continue;
-        }
-        // Sequence boundaries are byte offsets into a &str the
-        // scanner only splits at ASCII introducers/terminators or
-        // UTF-8 boundaries, so lossy conversion is exact here; it
-        // also keeps this total if that ever changes.
-        out.push_str(&String::from_utf8_lossy(sequence.bytes(bytes)));
-    }
-    out
-}
-
-/// Byte offset where an unterminated escape/string tail
-/// begins in `output`, if the chunk ends mid-sequence. The
-/// tail is held for the next chunk; everything before it is
-/// complete and safe to scrub/record now.
-fn unterminated_tail_start(output: &str) -> Option<usize> {
-    let bytes = output.as_bytes();
-    let report = crate::vt::scan_with_limits(
-        bytes,
-        crate::vt::ScanLimits {
-            max_input_bytes: bytes.len(),
-            max_string_bytes: bytes.len(),
-            max_csi_param_bytes: bytes.len(),
-            max_sequences: bytes.len().saturating_add(1),
-        },
-    );
-    let last = report.sequences.last()?;
-    if last.truncated && last.end == bytes.len() && last.start < bytes.len() {
-        Some(last.start)
-    } else {
-        None
-    }
+    scrub_partial(output, true, false).0
 }
 
 /// A bounded in-memory recorder. Times are caller-supplied
@@ -229,6 +345,9 @@ pub struct Recorder {
     /// chunks so a split OSC 52 cannot leak its payload tail
     /// as plain text in the next chunk (proof round 11).
     pending_output: String,
+    /// Inside an over-cap clipboard string whose payload is
+    /// being dropped incrementally (proof 20).
+    pending_clipboard_drop: bool,
     data_bytes: usize,
     last_time_ms: u64,
     pub truncated: bool,
@@ -287,6 +406,7 @@ impl Recorder {
             started_ms,
             events: Vec::new(),
             pending_output: String::new(),
+            pending_clipboard_drop: false,
             data_bytes: 0,
             last_time_ms: 0,
             truncated: false,
@@ -331,50 +451,56 @@ impl Recorder {
     /// Record program output. OSC 52 is scrubbed; empty output
     /// is not an event.
     pub fn record_output(&mut self, now_ms: u64, output: &str) -> bool {
-        if output.is_empty() && self.pending_output.is_empty() {
+        if output.is_empty() && self.pending_output.is_empty() && !self.pending_clipboard_drop {
             return false;
         }
-        // Length pre-check before combining/scanning/
-        // scrubbing the whole chunk (proof15): past the
-        // remaining budget the event cannot be recorded,
-        // however it scrubs. Already-truncated recorders
-        // refuse without touching the input at all.
-        if self.truncated
-            || self
-                .data_bytes
-                .saturating_add(self.pending_output.len())
-                .saturating_add(output.len())
-                > MAX_RECORDING_BYTES
-        {
-            if !self.truncated {
-                self.truncated = true;
-            }
+        if self.truncated {
             self.dropped_events = self.dropped_events.saturating_add(1);
             return false;
         }
-        // Reassemble a sequence split across chunks before
-        // scrubbing: chunk-local scrubbing dropped an
-        // unterminated OSC 52 head, then recorded its payload
-        // tail verbatim as text in the next chunk.
+        // Scrub first (windowed, proof 20), cap on what
+        // would actually be recorded: a huge chunk that
+        // scrubs to nothing previously latched truncation on
+        // its raw length and poisoned the rest of the cast.
+        // A split sequence is reassembled via the held tail
+        // so its payload cannot leak as text (proof 11).
         let mut combined = std::mem::take(&mut self.pending_output);
         combined.push_str(output);
-        let hold_from = unterminated_tail_start(&combined);
-        let (ready, tail) = match hold_from {
-            Some(start) => combined.split_at(start),
-            None => (combined.as_str(), ""),
-        };
+        let (scrubbed, tail, dropping) =
+            scrub_partial(&combined, false, self.pending_clipboard_drop);
+        self.pending_clipboard_drop = dropping;
         if tail.len() > 8192 {
-            // A string that never terminates cannot be held
-            // forever; stop recording rather than leak or
-            // grow. The cap also bounds the per-chunk rescan
-            // of the held tail, which was quadratic in the
-            // tail length at 1 MiB (proof 18).
+            // A non-clipboard string that never terminates
+            // cannot be held forever; stop recording rather
+            // than leak or grow — but keep the complete
+            // ready prefix already scrubbed (proof 20; it
+            // was discarded with the tail).
             self.truncated = true;
             self.dropped_events = self.dropped_events.saturating_add(1);
-            return false;
+            self.pending_output = String::new();
+            if scrubbed.is_empty() {
+                return false;
+            }
+            // push() refuses once truncated, so record the
+            // ready prefix directly under the byte cap.
+            if self.data_bytes.saturating_add(scrubbed.len()) > MAX_RECORDING_BYTES
+                || self.events.len() >= MAX_EVENTS
+            {
+                return false;
+            }
+            let offset = now_ms
+                .saturating_sub(self.started_ms)
+                .max(self.last_time_ms);
+            self.last_time_ms = offset;
+            self.data_bytes += scrubbed.len();
+            self.events.push(CastEvent {
+                time_ms: offset,
+                kind: EventKind::Output,
+                data: scrubbed,
+            });
+            return true;
         }
-        self.pending_output = tail.to_string();
-        let scrubbed = scrub_osc52(ready);
+        self.pending_output = tail;
         if scrubbed.is_empty() {
             return false;
         }

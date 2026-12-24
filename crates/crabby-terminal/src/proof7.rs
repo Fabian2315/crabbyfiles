@@ -239,13 +239,12 @@ mod tests {
             .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect();
         assert!(text.contains("\"a\nb\""), "newline arg unquoted: {text:?}");
+        // Embedded NUL refuses the whole line (proof 20
+        // supersedes strip-and-keep): a NUL-only line is
+        // rejected by the spawn instead of running a
+        // rewritten argv.
         let wide = crate::profiles::command_line_wide("prog", &["a\0b".into(), "c".into()]);
-        assert_eq!(
-            wide.iter().filter(|&&u| u == 0).count(),
-            1,
-            "embedded NUL truncates command line"
-        );
-        assert!(wide.contains(&('c' as u16)), "arg after NUL lost");
+        assert_eq!(wide, vec![0]);
     }
 
     #[test]

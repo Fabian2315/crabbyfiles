@@ -387,20 +387,24 @@ pub fn search_results(current: Option<usize>, total: usize) -> String {
 /// Background-tab bell/activity announcement.
 pub fn tab_activity(title: &str, bell: bool) -> (String, Politeness) {
     let stripped = bounded_strip(title);
-    // Leave room for the "Bell in tab " prefix (proof 19).
-    let title = sanitize_host_text(
-        &stripped,
-        MAX_ANNOUNCE_CHARS.saturating_sub("Bell in tab ".len()),
-    );
+    // Leave room for the actual prefix: the non-bell one
+    // is longer, and budgeting from the bell prefix let
+    // activity announcements exceed the cap (proof 20).
+    let prefix = if bell {
+        "Bell in tab "
+    } else {
+        "New output in tab "
+    };
+    let title = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS.saturating_sub(prefix.len()));
     let title = if title.is_empty() {
         "untitled".to_string()
     } else {
         title
     };
     if bell {
-        (format!("Bell in tab {title}"), Politeness::Assertive)
+        (format!("{prefix}{title}"), Politeness::Assertive)
     } else {
-        (format!("New output in tab {title}"), Politeness::Polite)
+        (format!("{prefix}{title}"), Politeness::Polite)
     }
 }
 

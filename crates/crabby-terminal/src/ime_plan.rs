@@ -634,7 +634,12 @@ impl ImeSession {
                     // from the previous one: plan_commit
                     // preferred the stale candidate over the
                     // actual preedit (proof 18).
-                    if self.preedit.as_ref().map(|old| &old.text) != Some(&p.text) {
+                    // Segmentation/focus changes invalidate
+                    // too: candidates supplied for one clause
+                    // were applied to another (proof 20).
+                    if self.preedit.as_ref().map(|old| (&old.text, &old.segments))
+                        != Some((&p.text, &p.segments))
+                    {
                         self.candidates = None;
                     }
                     self.preedit = Some(p);
