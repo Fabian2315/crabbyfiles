@@ -544,15 +544,40 @@ pub fn estimate_restore_cost(
         fact_map.entry(normalize_path(&f.path)).or_insert(f.size);
     }
     let mut cost = RestoreCost::default();
+    // plan_restore emits at most one action per desired tab
+    // (<= MAX_DESIRED_TABS); a forged plan must not make the
+    // estimator count one tab many times or re-normalise its
+    // path per duplicate (proof19). First action per tab
+    // wins, tabs at/past the cap (or past `desired`) are
+    // skipped, and an over-cap path contributes no file
+    // bytes (and is never normalised).
+    let mut seen_tabs = [false; MAX_DESIRED_TABS];
+    let mut seen_count = 0usize;
     for action in &plan.actions {
-        let tab = desired.get(action.tab());
-        let file_bytes = tab
-            .and_then(|t| fact_map.get(&normalize_path(&t.path)).copied())
-            .unwrap_or(0);
+        if seen_count >= desired.len().min(MAX_DESIRED_TABS) {
+            break;
+        }
+        let tab_index = action.tab();
+        if tab_index >= MAX_DESIRED_TABS || seen_tabs[tab_index] {
+            continue;
+        }
+        let Some(tab) = desired.get(tab_index) else {
+            continue;
+        };
+        seen_tabs[tab_index] = true;
+        seen_count += 1;
+        let file_bytes = if tab.path.len() > MAX_PATH_BYTES {
+            0
+        } else {
+            fact_map
+                .get(&normalize_path(&tab.path))
+                .copied()
+                .unwrap_or(0)
+        };
         // Recovery bytes held for the tab load with it
         // (proof17: untitled/conflict tabs undercounted —
         // only RecoverDirty charged recovery).
-        let held_recovery = tab.and_then(|t| t.recovery_bytes).unwrap_or(0);
+        let held_recovery = tab.recovery_bytes.unwrap_or(0);
         match action {
             RestoreAction::Open { .. } | RestoreAction::OpenUntitled { .. } => {
                 cost.eager_tabs += 1;

@@ -27,6 +27,17 @@ use std::collections::HashSet;
 
 use crate::{highlight, word_bounds, word_right, Document, EditKind, TokenKind};
 
+/// Most net bytes one indentation conversion may add to the
+/// converted span. Tabs-to-spaces at width 16 expands each
+/// tab to up to 16 spaces, so an uncapped conversion turned
+/// 10 MB of tabs into ~160 MB of spaces (proof19). 16 MiB
+/// matches the crate's other expansion budgets
+/// (`MAX_ALIGN_PAD_BYTES`, `MAX_ALIGN_OUTPUT_BYTES`); a
+/// conversion that would grow the span by more is refused
+/// whole. Shrinking/same-size conversions are never refused
+/// by this cap, however large the span already is.
+const MAX_CONVERT_INDENTATION_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+
 impl Document {
     /// Line span a line command acts on: the selected lines, or
     /// the whole document when nothing is selected, with the
@@ -373,13 +384,52 @@ impl Document {
     /// conversion cannot quietly strip a blank line's bytes.
     /// The visual column is preserved: a tab advances to the
     /// next multiple of `width`. Acts on the selected lines or
-    /// the whole document; returns lines changed.
+    /// the whole document; returns lines changed. A conversion
+    /// whose expanded output would grow the span by more than
+    /// `MAX_CONVERT_INDENTATION_EXPANSION_BYTES` is refused
+    /// whole (returns 0, text unchanged) rather than building
+    /// the expanded text first.
     pub fn convert_indentation(&mut self, to_tabs: bool, width: usize) -> usize {
         let width = width.clamp(1, 16);
         let (first, last) = self.transform_line_span();
+        let span_lines = self.line_span_texts(first, last);
+        // Measure the expanded output before building any new
+        // strings: total converted span size against the
+        // original span size plus the expansion budget.
+        let original_bytes: usize = span_lines
+            .iter()
+            .map(|line| line.len())
+            .fold(0usize, usize::saturating_add);
+        let output_cap = original_bytes.saturating_add(MAX_CONVERT_INDENTATION_EXPANSION_BYTES);
+        let mut output_bytes = 0usize;
+        for line in &span_lines {
+            let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+            let (indent, rest) = line.split_at(indent_len);
+            let new_len = if rest.is_empty() || indent.is_empty() {
+                line.len()
+            } else {
+                let mut col = 0usize;
+                for c in indent.chars() {
+                    col = if c == '\t' {
+                        (col / width + 1).saturating_mul(width)
+                    } else {
+                        col.saturating_add(1)
+                    };
+                }
+                let new_indent_len = if to_tabs {
+                    col / width + col % width
+                } else {
+                    col
+                };
+                rest.len().saturating_add(new_indent_len)
+            };
+            output_bytes = output_bytes.saturating_add(new_len);
+            if output_bytes > output_cap {
+                return 0;
+            }
+        }
         let mut changed = 0usize;
-        let lines: Vec<String> = self
-            .line_span_texts(first, last)
+        let lines: Vec<String> = span_lines
             .iter()
             .map(|line| {
                 let line = line.as_str();
@@ -391,9 +441,9 @@ impl Document {
                 let mut col = 0usize;
                 for c in indent.chars() {
                     col = if c == '\t' {
-                        (col / width + 1) * width
+                        (col / width + 1).saturating_mul(width)
                     } else {
-                        col + 1
+                        col.saturating_add(1)
                     };
                 }
                 let new_indent = if to_tabs {

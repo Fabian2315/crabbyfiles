@@ -46,10 +46,11 @@ pub const MAX_PATTERN_CHARS: usize = 4096;
 pub const MAX_INPUT_CHARS: usize = 65_536;
 pub const MAX_PROGRAM: usize = 20_000;
 pub const MAX_GROUPS: usize = 99;
-/// Total VM steps (epsilon-closure visits + character steps)
-/// allowed for one whole transform application, across all global
-/// matches. Generous for placeholder-sized inputs; a transform
-/// that would exceed it errors instead of spinning.
+/// Total VM steps (epsilon-closure visits + character steps,
+/// plus capture-vector clone slots and the per-search visited
+/// array) allowed for one whole transform application, across
+/// all global matches. Generous for placeholder-sized inputs;
+/// a transform that would exceed it errors instead of spinning.
 pub const MAX_STEPS: usize = 4_000_000;
 /// Cap on one transform's output. A format repeating a large
 /// capture (`$1` × 2000 over a 64k input) errors instead of
@@ -1074,7 +1075,17 @@ impl Regex {
         let slots = (self.groups + 1) * 2;
         // Thread lists hold (pc, captures). `visited` dedupes pcs
         // per list generation — the standard Pike VM cut that
-        // keeps epsilon loops (e.g. `(a*)*`) finite.
+        // keeps epsilon loops (e.g. `(a*)*`) finite. Zeroing it
+        // is O(prog.len()) per call and `find_from` is called
+        // once per global match, so charge that allocation to
+        // the budget instead of letting many matches over a
+        // large program zero it for free. (Reusing the array
+        // across calls would need interior-mutable scratch on
+        // the immutable `Regex`; charging keeps `find_from`
+        // stateless and `Regex` shareable.)
+        *budget = budget
+            .checked_sub(self.prog.len())
+            .ok_or_else(step_budget_error)?;
         let mut visited = vec![0u32; self.prog.len()];
         let mut generation = 1u32;
         let mut clist: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
@@ -1189,6 +1200,13 @@ impl Regex {
                 Inst::Jmp(target) => stack.push((*target, caps)),
                 Inst::Split(a, b) => {
                     let (a, b) = (*a, *b);
+                    // Cloning the capture vector copies every
+                    // slot; charge slots, not one step, or a
+                    // many-group alternation allocates capture
+                    // vectors far past what the budget allows.
+                    *budget = budget
+                        .checked_sub(caps.len())
+                        .ok_or_else(step_budget_error)?;
                     stack.push((b, caps.clone()));
                     stack.push((a, caps));
                 }

@@ -387,6 +387,11 @@ fn expand_template(
     }
     let chars: Vec<char> = template.chars().collect();
     let mut out = String::new();
+    // `${len}` char count, computed lazily on first use and
+    // reused for every later placeholder in this expansion:
+    // recounting per placeholder made a template full of
+    // `${len}` over a huge selection quadratic in effect.
+    let mut selected_len: Option<usize> = None;
     let mut i = 0usize;
     let number = options
         .start
@@ -460,7 +465,10 @@ fn expand_template(
                             }
                         }
                     }
-                    "len" => push_capped(&mut out, &selected.chars().count().to_string(), budget)?,
+                    "len" => {
+                        let len = *selected_len.get_or_insert_with(|| selected.chars().count());
+                        push_capped(&mut out, &len.to_string(), budget)?;
+                    }
                     "alpha" => push_capped(&mut out, &alpha_label(index), budget)?,
                     "ALPHA" => push_capped(&mut out, &alpha_label(index).to_uppercase(), budget)?,
                     "roman" => push_capped(

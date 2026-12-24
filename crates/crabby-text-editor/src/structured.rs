@@ -533,33 +533,54 @@ impl JsonValue {
                 return false;
             }
             match work {
-                Work::Comma => out.push(','),
-                Work::Key(k) => {
-                    if k.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                Work::Comma => {
+                    if !push_capped(out, ",") {
                         return false;
                     }
-                    write_json_string(out, k);
-                    out.push(':');
-                    if indent.is_some() {
-                        out.push(' ');
+                }
+                Work::Key(k) => {
+                    // Escaped length is what counts against the
+                    // cap, so stream-escape with a budget check
+                    // instead of comparing the raw key length
+                    // (proof19: control chars escape 6x).
+                    if !write_json_string(out, k) || !push_capped(out, ":") {
+                        return false;
+                    }
+                    if indent.is_some() && !push_capped(out, " ") {
+                        return false;
                     }
                 }
                 Work::Close(ch, level) => {
                     if let Some(ind) = indent {
                         let pad = ind.saturating_mul(level);
-                        if pad > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                        // Charge the newline and closing bracket
+                        // too, not just the pad.
+                        let extra = 1 + usize::from(ch != '\0');
+                        if pad.saturating_add(extra)
+                            > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len())
+                        {
                             return false;
                         }
                         out.push('\n');
                         out.extend(std::iter::repeat_n(' ', pad));
+                    } else if ch != '\0' && !push_capped(out, &ch.to_string()) {
+                        return false;
                     }
-                    if ch != '\0' {
+                    if indent.is_some() && ch != '\0' {
                         out.push(ch);
                     }
                 }
                 Work::Value(v, level) => match v {
-                    JsonValue::Null => out.push_str("null"),
-                    JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                    JsonValue::Null => {
+                        if !push_capped(out, "null") {
+                            return false;
+                        }
+                    }
+                    JsonValue::Bool(b) => {
+                        if !push_capped(out, if *b { "true" } else { "false" }) {
+                            return false;
+                        }
+                    }
                     JsonValue::Number(n) => {
                         // Never render a forged lexeme verbatim
                         // (proof9: `1,2` injected structure,
@@ -578,17 +599,20 @@ impl JsonValue {
                         out.push_str(rendered);
                     }
                     JsonValue::String(s) => {
-                        if s.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                        if !write_json_string(out, s) {
                             return false;
                         }
-                        write_json_string(out, s);
                     }
                     JsonValue::Array(items) => {
                         if items.is_empty() {
-                            out.push_str("[]");
+                            if !push_capped(out, "[]") {
+                                return false;
+                            }
                             continue;
                         }
-                        out.push('[');
+                        if !push_capped(out, "[") {
+                            return false;
+                        }
                         stack.push(Work::Close(']', level));
                         for (i, item) in items.iter().enumerate().rev() {
                             stack.push(Work::Value(item, level + 1));
@@ -604,10 +628,14 @@ impl JsonValue {
                     }
                     JsonValue::Object(entries) => {
                         if entries.is_empty() {
-                            out.push_str("{}");
+                            if !push_capped(out, "{}") {
+                                return false;
+                            }
                             continue;
                         }
-                        out.push('{');
+                        if !push_capped(out, "{") {
+                            return false;
+                        }
                         stack.push(Work::Close('}', level));
                         for (i, (k, item)) in entries.iter().enumerate().rev() {
                             stack.push(Work::Value(item, level + 1));
@@ -688,24 +716,69 @@ fn collect_dupes(root: &JsonValue, out: &mut Vec<String>) -> usize {
     total
 }
 
-fn write_json_string(out: &mut String, s: &str) {
-    out.push('"');
+/// Append `s` only if it fits within the render cap; false
+/// (and nothing appended) when it would cross it. Keeps the
+/// partial render at or under [`MAX_STRUCTURED_OUTPUT`], so
+/// the truncation marker is the only overage.
+fn push_capped(out: &mut String, s: &str) -> bool {
+    if s.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+        return false;
+    }
+    out.push_str(s);
+    true
+}
+
+/// Stream-escape a JSON string into `out`, charging the
+/// escaped length against the render cap piece by piece.
+/// Returns false as soon as the next piece would cross the
+/// cap (partial output stays within it); comparing the raw
+/// length instead let control characters render ~6x past
+/// the cap (proof19).
+fn write_json_string(out: &mut String, s: &str) -> bool {
+    if !push_capped(out, "\"") {
+        return false;
+    }
     for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
+        let escaped: &str = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '\u{08}' => "\\b",
+            '\u{0c}' => "\\f",
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                // `\u00XX` without allocating per character.
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let v = c as u32;
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[((v >> 4) & 0xf) as usize],
+                    HEX[(v & 0xf) as usize],
+                ];
+                // ASCII by construction.
+                let piece = std::str::from_utf8(&buf).unwrap_or("");
+                if !push_capped(out, piece) {
+                    return false;
+                }
+                continue;
             }
-            c => out.push(c),
+            c => {
+                if c.len_utf8() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                    return false;
+                }
+                out.push(c);
+                continue;
+            }
+        };
+        if !push_capped(out, escaped) {
+            return false;
         }
     }
-    out.push('"');
+    push_capped(out, "\"")
 }
 
 struct JsonParser<'a> {

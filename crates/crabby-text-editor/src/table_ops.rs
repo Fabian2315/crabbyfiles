@@ -1106,21 +1106,184 @@ fn tokenize(formula: &str) -> Result<Vec<Tok>, String> {
             }
             other => return Err(format!("unexpected character {other:?} in formula")),
         }
-        if toks.len() > 2_048 {
+        // Aligned with MAX_FORMULA_CHARS: every token is at
+        // least one char, so a formula within the char cap
+        // can legitimately hold this many tokens (proof19:
+        // a 2.6KB nested-IF formula has ~2,539 tokens and
+        // was refused by the old 2,048 cap before evaluation
+        // even started). Evaluation work stays bounded by
+        // the char cap, the depth cap and the range budgets.
+        if toks.len() > MAX_FORMULA_CHARS {
             return Err("formula has too many tokens".to_string());
         }
     }
     Ok(toks)
 }
 
+/// Precomputed branch span of one `IF(...)` call: token
+/// indices where the then/else branches start and where
+/// evaluation resumes after the closing paren.
+#[derive(Clone, Copy)]
+struct IfSpan {
+    then_start: usize,
+    else_start: usize,
+    end: usize,
+}
+
+/// Compute every IF call's branch span in one O(tokens)
+/// pass (matching parens + the commas directly inside each
+/// paren pair), once per formula instead of re-skipping
+/// both branches on every evaluation. Proof19: 60 nested
+/// IFs over a 1,000-term branch re-scanned ~120k tokens
+/// per row over 10,000 rows, uncharged; with spans, the
+/// untaken branch is an O(1) jump and per-row work is
+/// just the tokens actually evaluated. An IF whose shape
+/// is not exactly `IF(cond, then, else)` (wrong comma
+/// count, unbalanced parens) gets `None` and evaluation
+/// falls back to the token-skipping path, preserving its
+/// original errors.
+fn if_spans(toks: &[Tok]) -> Vec<Option<IfSpan>> {
+    let mut spans: Vec<Option<IfSpan>> = vec![None; toks.len()];
+    // Matching close paren per open paren, and the commas
+    // directly inside each paren pair.
+    let mut matching: Vec<Option<usize>> = vec![None; toks.len()];
+    let mut direct_commas: Vec<Vec<usize>> = vec![Vec::new(); toks.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::LParen => stack.push(i),
+            Tok::RParen => {
+                if let Some(open) = stack.pop() {
+                    matching[open] = Some(i);
+                }
+            }
+            Tok::Comma => {
+                if let Some(&open) = stack.last() {
+                    direct_commas[open].push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (i, tok) in toks.iter().enumerate() {
+        if !matches!(tok, Tok::Ident(name) if name == "IF") {
+            continue;
+        }
+        let open = i + 1;
+        if toks.get(open) != Some(&Tok::LParen) {
+            continue;
+        }
+        if let Some(close) = matching[open] {
+            let commas = &direct_commas[open];
+            if commas.len() == 2 {
+                spans[i] = Some(IfSpan {
+                    then_start: commas[0] + 1,
+                    else_start: commas[1] + 1,
+                    end: close + 1,
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// Multiply-rotate hasher for the numeric-cell cache: the
+/// default SipHash cost ~1us per lookup in debug builds,
+/// and a range aggregate does one lookup per cell per row
+/// (proof19 error-budget case: ~4M lookups before the
+/// aggregate cap trips). Keys are (row, col) packed into
+/// one u64 — both are bounded by the table's actual
+/// dimensions, far below u32 — so hash quality demands
+/// are minimal and no hostile key control exists (the
+/// table author would need billions of rows to craft
+/// collisions).
+#[derive(Default)]
+struct FastHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash =
+                (self.hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+/// Numeric-cell and range-values caches shared across the
+/// rows of one computed column (or one `eval_formula`).
+///
+/// Cells: a dense `Vec<f64>` when the table is small
+/// enough (proof19: the aggregate budget allows ~4M cell
+/// visits before tripping, and ~4M hash-map lookups in a
+/// debug build took ~10s on their own — the budget was
+/// nominally bounded but not usefully so). `NaN` means
+/// uncached and `INFINITY` means non-numeric; parsed cell
+/// numbers are always finite, so neither sentinel can be
+/// a real value. Larger tables fall back to the hash map.
+///
+/// Ranges: the numeric values of an absolute range
+/// `(r_lo, c_lo, r_hi, c_hi)`, memoised so a `$-locked`
+/// range re-evaluated for every row is scanned once.
+/// Distinct cached ranges are bounded by the range cells
+/// charged to the aggregate budget, since a range is only
+/// cached after being charged.
+struct CellCache {
+    cols: usize,
+    dense: std::cell::RefCell<Vec<f64>>,
+    sparse: std::cell::RefCell<
+        std::collections::HashMap<u64, Option<f64>, std::hash::BuildHasherDefault<FastHasher>>,
+    >,
+    ranges: std::cell::RefCell<
+        std::collections::HashMap<
+            (usize, usize, usize, usize),
+            std::rc::Rc<Vec<f64>>,
+            std::hash::BuildHasherDefault<FastHasher>,
+        >,
+    >,
+}
+
+impl CellCache {
+    fn new(table: &Table, formula_has_range: bool) -> Self {
+        let cols = table.col_count();
+        let cells = table.row_count().checked_mul(cols).unwrap_or(usize::MAX);
+        // 4M f64 = 32 MiB worst case, allocated only when
+        // the formula actually contains a range.
+        let dense = if formula_has_range && cells <= MAX_COMPUTED_RANGE_CELLS {
+            vec![f64::NAN; cells]
+        } else {
+            Vec::new()
+        };
+        CellCache {
+            cols,
+            dense: std::cell::RefCell::new(dense),
+            sparse: Default::default(),
+            ranges: Default::default(),
+        }
+    }
+}
+
 struct Parser<'a> {
     toks: &'a [Tok],
+    /// IF branch spans parallel to `toks` (see [`if_spans`]),
+    /// computed once per formula and shared across rows.
+    if_spans: &'a [Option<IfSpan>],
     pos: usize,
     table: &'a Table,
     /// Parsed numeric cells, shared across computed-column
     /// rows so a range aggregate does not re-parse every
     /// cell for every row.
-    cache: &'a std::cell::RefCell<std::collections::HashMap<(usize, usize), Option<f64>>>,
+    cache: &'a CellCache,
     /// Row the formula was written for / row being computed;
     /// unlocked refs shift by the difference.
     base_row: usize,
@@ -1152,11 +1315,31 @@ impl Parser<'_> {
     }
 
     fn numeric_cell(&self, row: usize, col: usize) -> Option<f64> {
-        if let Some(v) = self.cache.borrow().get(&(row, col)) {
+        if !self.cache.dense.borrow().is_empty() {
+            let idx = row
+                .checked_mul(self.cache.cols)
+                .and_then(|i| i.checked_add(col))
+                .unwrap_or(usize::MAX);
+            let cached = self.cache.dense.borrow().get(idx).copied();
+            match cached {
+                Some(v) if v.is_nan() => {
+                    let v = self.table.cell(row, col).and_then(parse_cell_number);
+                    self.cache.dense.borrow_mut()[idx] = v.unwrap_or(f64::INFINITY);
+                    return v;
+                }
+                Some(v) if v.is_infinite() => return None,
+                Some(v) => return Some(v),
+                None => {}
+            }
+        }
+        // Callers only ask about cells inside the table, so
+        // row/col fit u32 with enormous headroom.
+        let key = ((row as u64) << 32) | (col as u64);
+        if let Some(v) = self.cache.sparse.borrow().get(&key) {
             return *v;
         }
         let v = self.table.cell(row, col).and_then(parse_cell_number);
-        self.cache.borrow_mut().insert((row, col), v);
+        self.cache.sparse.borrow_mut().insert(key, v);
         v
     }
 
@@ -1189,7 +1372,50 @@ impl Parser<'_> {
     }
 
     fn expr(&mut self) -> Result<f64, String> {
-        let mut v = self.term()?;
+        // Fast path for a run of numeric literals joined by
+        // + or - (`1+1+1+...`): fold it in a tight loop
+        // instead of recursing term/factor/unary/atom per
+        // literal on every computed-column row. A literal
+        // followed by * / % or ^ belongs to a term, so the
+        // run stops before it and the general loop below
+        // handles the rest; per-addition finiteness checks
+        // match the general path exactly.
+        let mut v = match self.toks.get(self.pos) {
+            Some(Tok::Num(first))
+                if matches!(self.toks.get(self.pos + 1), Some(Tok::Plus | Tok::Minus))
+                    && matches!(self.toks.get(self.pos + 2), Some(Tok::Num(_)))
+                    && !matches!(
+                        self.toks.get(self.pos + 3),
+                        Some(Tok::Star | Tok::Slash | Tok::Percent | Tok::Caret)
+                    ) =>
+            {
+                let mut v = *first;
+                self.pos += 1;
+                while let (Some(op), Some(Tok::Num(n))) =
+                    (self.toks.get(self.pos), self.toks.get(self.pos + 1))
+                {
+                    if !matches!(op, Tok::Plus | Tok::Minus)
+                        || matches!(
+                            self.toks.get(self.pos + 2),
+                            Some(Tok::Star | Tok::Slash | Tok::Percent | Tok::Caret)
+                        )
+                    {
+                        break;
+                    }
+                    if matches!(op, Tok::Plus) {
+                        v += n;
+                    } else {
+                        v -= n;
+                    }
+                    self.pos += 2;
+                    if !v.is_finite() {
+                        return Err("formula result is not finite".to_string());
+                    }
+                }
+                v
+            }
+            _ => self.term()?,
+        };
         loop {
             match self.peek() {
                 Some(Tok::Plus) => {
@@ -1345,7 +1571,15 @@ impl Parser<'_> {
                         cell_ref_name(c_hi, r_hi)
                     ));
                 }
-                let mut values = Vec::new();
+                // Memoised by absolute range: a $-locked
+                // range is the same range for every row, so
+                // scan it once (the cells are still charged
+                // to the budgets above on every row).
+                let range_key = (r_lo, c_lo, r_hi, c_hi);
+                if let Some(values) = self.cache.ranges.borrow().get(&range_key) {
+                    return Ok(values.as_ref().clone());
+                }
+                let mut values = Vec::with_capacity(cells);
                 for r in r_lo..=r_hi {
                     for c in c_lo..=c_hi {
                         // Empty/non-numeric cells inside a range
@@ -1356,6 +1590,10 @@ impl Parser<'_> {
                         }
                     }
                 }
+                self.cache
+                    .ranges
+                    .borrow_mut()
+                    .insert(range_key, std::rc::Rc::new(values.clone()));
                 return Ok(values);
             }
         }
@@ -1383,18 +1621,18 @@ impl Parser<'_> {
         }
     }
 
-    fn call(&mut self, name: &str) -> Result<f64, String> {
+    fn call(&mut self, name: &str, ident_pos: usize) -> Result<f64, String> {
         self.expect(&Tok::LParen)?;
         self.depth += 1;
         if self.depth > MAX_FORMULA_DEPTH {
             return Err("formula nested too deeply".to_string());
         }
-        let result = self.call_inner(name);
+        let result = self.call_inner(name, ident_pos);
         self.depth -= 1;
         result
     }
 
-    fn call_inner(&mut self, name: &str) -> Result<f64, String> {
+    fn call_inner(&mut self, name: &str, ident_pos: usize) -> Result<f64, String> {
         match name {
             "SUM" | "AVG" | "AVERAGE" | "MIN" | "MAX" | "COUNT" => {
                 let mut values: Vec<f64> = Vec::new();
@@ -1477,15 +1715,25 @@ impl Parser<'_> {
                     _ => return Err("IF condition must be a comparison".to_string()),
                 };
                 self.expect(&Tok::Comma)?;
-                // Lazy branches: skip both, evaluate only the
-                // taken one (IF(1>0, 1, 1/0) must not error).
-                let then_start = self.pos;
-                self.skip_expr()?;
-                self.expect(&Tok::Comma)?;
-                let else_start = self.pos;
-                self.skip_expr()?;
-                self.expect(&Tok::RParen)?;
-                let end = self.pos;
+                // Lazy branches: evaluate only the taken one
+                // (IF(1>0, 1, 1/0) must not error). The
+                // precomputed span makes reaching it O(1);
+                // without one (malformed shape) fall back to
+                // skipping both branches token by token,
+                // which reproduces the original errors.
+                let (then_start, else_start, end) =
+                    match self.if_spans.get(ident_pos).copied().flatten() {
+                        Some(span) => (span.then_start, span.else_start, span.end),
+                        None => {
+                            let then_start = self.pos;
+                            self.skip_expr()?;
+                            self.expect(&Tok::Comma)?;
+                            let else_start = self.pos;
+                            self.skip_expr()?;
+                            self.expect(&Tok::RParen)?;
+                            (then_start, else_start, self.pos)
+                        }
+                    };
                 self.pos = if cond { then_start } else { else_start };
                 let v = self.expr()?;
                 self.pos = end;
@@ -1496,6 +1744,7 @@ impl Parser<'_> {
     }
 
     fn atom(&mut self) -> Result<f64, String> {
+        let ident_pos = self.pos;
         match self.bump() {
             Some(Tok::Num(v)) => Ok(v),
             Some(Tok::Ref {
@@ -1509,7 +1758,7 @@ impl Parser<'_> {
                 }
                 self.cell_value(col, row, row_locked)
             }
-            Some(Tok::Ident(name)) => self.call(&name),
+            Some(Tok::Ident(name)) => self.call(&name, ident_pos),
             Some(Tok::LParen) => {
                 self.depth += 1;
                 if self.depth > MAX_FORMULA_DEPTH {
@@ -1545,19 +1794,29 @@ pub fn eval_formula(
         return Err("empty formula".to_string());
     }
     let toks = tokenize(formula)?;
-    let cache = Default::default();
-    eval_tokens(table, &toks, base_row, target_row, &cache).map(|(v, _)| v)
+    let spans = if_spans(&toks);
+    let cache = CellCache::new(table, toks.iter().any(|t| matches!(t, Tok::Colon)));
+    eval_tokens(table, &toks, &spans, base_row, target_row, &cache).0
 }
 
+/// Evaluate pre-tokenised formula tokens. The range cells
+/// visited are returned alongside the result *whether or
+/// not evaluation succeeded*: the work was done either
+/// way, and computed_column charges it to the aggregate
+/// budget on both paths (proof19: `SUM(10k range)/0` per
+/// row charged nothing, did 50M lookups and reported
+/// success with a column of #ERR).
 fn eval_tokens(
     table: &Table,
     toks: &[Tok],
+    spans: &[Option<IfSpan>],
     base_row: usize,
     target_row: usize,
-    cache: &std::cell::RefCell<std::collections::HashMap<(usize, usize), Option<f64>>>,
-) -> Result<(f64, usize), String> {
+    cache: &CellCache,
+) -> (Result<f64, String>, usize) {
     let mut parser = Parser {
         toks,
+        if_spans: spans,
         pos: 0,
         table,
         cache,
@@ -1566,14 +1825,16 @@ fn eval_tokens(
         depth: 0,
         range_cells: 0,
     };
-    let v = parser.expr()?;
-    if parser.pos != toks.len() {
-        return Err("trailing tokens after formula".to_string());
-    }
-    if !v.is_finite() {
-        return Err("formula result is not finite".to_string());
-    }
-    Ok((v, parser.range_cells))
+    let result = parser.expr().and_then(|v| {
+        if parser.pos != toks.len() {
+            Err("trailing tokens after formula".to_string())
+        } else if !v.is_finite() {
+            Err("formula result is not finite".to_string())
+        } else {
+            Ok(v)
+        }
+    });
+    (result, parser.range_cells)
 }
 
 /// Append a computed column: `formula` is written for the
@@ -1605,7 +1866,30 @@ pub fn computed_column(
         return Err(format!("formula exceeds {MAX_FORMULA_CHARS} chars"));
     }
     let toks = tokenize(formula)?;
-    let cache = Default::default();
+    // IF branch spans computed once for the whole column,
+    // not re-skipped per row.
+    let spans = if_spans(&toks);
+    let cache = CellCache::new(&source, toks.iter().any(|t| matches!(t, Tok::Colon)));
+    // A formula with no cell references is row-independent:
+    // evaluate it once and reuse the outcome for every row
+    // instead of re-running (potentially thousands of
+    // tokens) per row. It reads no cells and visits no
+    // ranges, so output, error count and budget charging
+    // are identical to per-row evaluation. (Formulas with
+    // only $-locked refs are *not* shortcut: their range
+    // work is charged per row against the aggregate cap,
+    // as before.)
+    let constant: Option<Result<String, ()>> = if toks.iter().any(|t| matches!(t, Tok::Ref { .. }))
+    {
+        None
+    } else {
+        Some(
+            eval_tokens(&source, &toks, &spans, start, start, &cache)
+                .0
+                .map(|v| format_number(v))
+                .map_err(|_| ()),
+        )
+    };
     let mut errors = 0usize;
     // Total range work across rows is budgeted too: a
     // per-row cap times the row cap was still tens of
@@ -1616,16 +1900,28 @@ pub fn computed_column(
             row.push(name.to_string());
             continue;
         }
-        match eval_tokens(&source, &toks, start, i, &cache) {
-            Ok((v, cells)) => {
-                range_cells_total = range_cells_total.saturating_add(cells);
-                if range_cells_total > MAX_COMPUTED_RANGE_CELLS {
-                    return Err(format!(
-                        "computed column ranges exceed {MAX_COMPUTED_RANGE_CELLS} cells in total"
-                    ));
+        if let Some(constant) = &constant {
+            match constant {
+                Ok(text) => row.push(text.clone()),
+                Err(()) => {
+                    errors += 1;
+                    row.push("#ERR".to_string());
                 }
-                row.push(format_number(v))
             }
+            continue;
+        }
+        let (result, cells) = eval_tokens(&source, &toks, &spans, start, i, &cache);
+        // Charged on the error path too: a formula that
+        // scans a range and then fails (e.g. divides by
+        // zero) did the range work for every row.
+        range_cells_total = range_cells_total.saturating_add(cells);
+        if range_cells_total > MAX_COMPUTED_RANGE_CELLS {
+            return Err(format!(
+                "computed column ranges exceed {MAX_COMPUTED_RANGE_CELLS} cells in total"
+            ));
+        }
+        match result {
+            Ok(v) => row.push(format_number(v)),
             Err(_) => {
                 errors += 1;
                 row.push("#ERR".to_string());
