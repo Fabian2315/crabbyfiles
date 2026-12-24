@@ -43,11 +43,22 @@
 //! are refused with reasons, never panics.
 
 use crate::bundle::fnv1a64;
-use crate::model::History;
+use crate::model::{History, MAX_ENTRY_BYTES};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Entries in one manifest.
 pub const MAX_MANIFEST_ENTRIES: usize = 5_000;
+/// Largest byte count one manifest entry may declare.
+/// Manifest counts are not held to the model entry cap:
+/// delta planning deliberately batches an oversize entry
+/// travelling alone, and a hash-equal pair whose declared
+/// sizes diverge is a conflict to surface, not a manifest
+/// to refuse unseen. But an unbounded count (`u64::MAX`)
+/// is forged — no clipboard payload this crate moves
+/// exceeds the 16 MiB interchange cap — so counts past
+/// it refuse in `Manifest::new` and re-validation alike,
+/// tombstones and sensitive entries included.
+pub const MAX_MANIFEST_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes in a manifest key.
 pub const MAX_SYNC_KEY_BYTES: usize = 128;
 /// Devices tracked in one vector clock.
@@ -122,14 +133,24 @@ impl VectorClock {
             ));
         }
         let mut clock = VectorClock::new();
+        let mut seen = HashSet::new();
         for (device, count) in pairs {
             validate_device_id(device)?;
-            if *count == 0 {
-                continue;
-            }
-            if clock.counters.insert(device.to_string(), *count).is_some() {
+            // A duplicate is a duplicate even when one copy
+            // is zero: pruning the zero first let
+            // `a:0,a:5` (and `a:5,a:0`) through, so two
+            // spellings of a forged clock disagreed about
+            // whether it was well-formed at all.
+            if !seen.insert(*device) {
                 return Err(format!("duplicate device {device} in vector clock"));
             }
+            if *count == 0 {
+                // Non-canonical: a zero counter renders
+                // back as absence, so two spellings of one
+                // clock would disagree. Refuse it.
+                return Err(format!("zero counter for device {device} in vector clock"));
+            }
+            clock.counters.insert(device.to_string(), *count);
         }
         Ok(clock)
     }
@@ -280,6 +301,16 @@ fn validate_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_entry_bytes(entry: &ManifestEntry) -> Result<(), String> {
+    if entry.bytes > MAX_MANIFEST_ENTRY_BYTES {
+        return Err(format!(
+            "manifest entry {} declares {} bytes, over the {MAX_MANIFEST_ENTRY_BYTES}-byte cap",
+            entry.key, entry.bytes
+        ));
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn new(
         device: &str,
@@ -296,6 +327,7 @@ impl Manifest {
         let mut seen = HashSet::new();
         for entry in &entries {
             validate_key(&entry.key)?;
+            validate_entry_bytes(entry)?;
             if !seen.insert(entry.key.clone()) {
                 return Err(format!("duplicate sync key {}", entry.key));
             }
@@ -306,6 +338,30 @@ impl Manifest {
             entries,
         })
     }
+}
+
+/// Re-validate a (possibly hand-built) manifest: fields
+/// are public, so `Manifest::new`'s duplicate/key/device
+/// checks cannot be trusted. A duplicate key whose first
+/// copy is sensitive and second is not previously planned
+/// a push of the sensitive entry (last-wins map).
+fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+    validate_device_id(&manifest.device)?;
+    if manifest.entries.len() > MAX_MANIFEST_ENTRIES {
+        return Err(format!(
+            "manifest has {} entries, cap is {MAX_MANIFEST_ENTRIES}",
+            manifest.entries.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    for entry in &manifest.entries {
+        validate_key(&entry.key)?;
+        validate_entry_bytes(entry)?;
+        if !seen.insert(entry.key.as_str()) {
+            return Err(format!("duplicate sync key {}", entry.key));
+        }
+    }
+    Ok(())
 }
 
 /// Build a manifest from history. Sensitive entries are
@@ -320,13 +376,50 @@ pub fn manifest_from_history(
     now_unix: i64,
 ) -> Result<Manifest, String> {
     validate_device_id(device)?;
+    // A history far past any legitimate size (count cap
+    // plus pins) is refused from its length alone rather
+    // than sensitivity-scanned whole.
+    const MAX_MANIFEST_EXAMINED: usize = 20_000;
+    if history.entries.len() > MAX_MANIFEST_EXAMINED {
+        return Err(format!(
+            "history holds {} entries, over the {MAX_MANIFEST_EXAMINED}-entry examination cap; refusing the manifest whole",
+            history.entries.len()
+        ));
+    }
+    // Forged-history invariants first, from lengths and
+    // ids alone: an entry past the model cap must be
+    // refused whole rather than sensitivity-scanned and
+    // hashed unbounded, and duplicate ids would mint
+    // duplicate manifest keys (`e<id>`) whose last-wins
+    // reading could shadow a sensitive copy.
+    let mut seen_ids = HashSet::new();
+    for entry in &history.entries {
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "entry {} is {} bytes, over the {MAX_ENTRY_BYTES}-byte model cap; refusing the manifest whole",
+                entry.id,
+                entry.text.len()
+            ));
+        }
+        if !seen_ids.insert(entry.id) {
+            return Err(format!(
+                "duplicate entry id {} in history; refusing the manifest whole",
+                entry.id
+            ));
+        }
+    }
+    // Refuse rather than truncate: a truncated manifest
+    // makes the missing tail look deleted remotely, so
+    // the delta planner would plan pull-deletes for
+    // entries that still exist. One pass: counting first
+    // sensitivity-scanned the whole history twice.
     let mut entries = Vec::new();
-    for entry in history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_MANIFEST_ENTRIES)
-    {
+    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
+        if entries.len() >= MAX_MANIFEST_ENTRIES {
+            return Err(format!(
+                "history has more than {MAX_MANIFEST_ENTRIES} syncable entries, manifest cap is {MAX_MANIFEST_ENTRIES}; refusing a truncated manifest"
+            ));
+        }
         let mut version = VectorClock::new();
         // tick in bulk: set the counter directly.
         version
@@ -543,7 +636,7 @@ fn classify_pair(
                             (DeltaAction::PushDelete, 0, "local deletion is newer")
                         } else {
                             (
-                                DeltaAction::Pull,
+                                DeltaAction::Push,
                                 l.bytes,
                                 "local edit postdates remote deletion",
                             )
@@ -566,8 +659,17 @@ fn classify_pair(
                         "same version, one side deleted",
                     ),
                 }
-            } else if l.hash == r.hash {
+            } else if l.hash == r.hash && l.bytes == r.bytes {
                 (DeltaAction::UpToDate, 0, "identical content hash")
+            } else if l.hash == r.hash {
+                // Same hash, different size: the manifest
+                // pair is internally inconsistent (forged or
+                // corrupt); never call it up-to-date.
+                (
+                    DeltaAction::Conflict,
+                    0,
+                    "identical content hash, divergent size",
+                )
             } else {
                 match l.version.compare(&r.version) {
                     ClockOrder::After => (DeltaAction::Push, l.bytes, "local version dominates"),
@@ -612,6 +714,8 @@ pub fn plan_delta(
     if config.tombstone_gc_after_secs < 0 {
         return Err("tombstone GC horizon must not be negative".into());
     }
+    validate_manifest(local)?;
+    validate_manifest(remote)?;
     let skew = assess_clock_skew(
         local.generated_unix,
         remote.generated_unix,
@@ -663,16 +767,16 @@ pub fn plan_delta(
             reason: reason.to_string(),
         });
     }
+    // Manifest byte counts are caller-supplied and
+    // unchecked, so totals saturate rather than overflow.
     let push_bytes: u64 = steps
         .iter()
         .filter(|s| s.action == DeltaAction::Push)
-        .map(|s| s.payload_bytes)
-        .sum();
+        .fold(0u64, |acc, s| acc.saturating_add(s.payload_bytes));
     let pull_bytes: u64 = steps
         .iter()
         .filter(|s| s.action == DeltaAction::Pull)
-        .map(|s| s.payload_bytes)
-        .sum();
+        .fold(0u64, |acc, s| acc.saturating_add(s.payload_bytes));
     let conflicts = steps
         .iter()
         .filter(|s| matches!(s.action, DeltaAction::Conflict | DeltaAction::DeleteVsEdit))
@@ -719,7 +823,9 @@ pub fn plan_delta(
         current.push(step);
     }
     flush(&mut batches, &mut current, current_payload);
-    let wire_bytes: u64 = batches.iter().map(|b| b.wire_bytes).sum();
+    let wire_bytes: u64 = batches
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.wire_bytes));
     Ok(DeltaPlan {
         steps,
         batches,
@@ -789,23 +895,83 @@ pub fn plan_conflict_resolutions(
     remote: &Manifest,
     strategy: ConflictStrategy,
 ) -> Vec<ConflictResolution> {
+    // Hand-built manifests/plan: a duplicated key is
+    // ambiguous (and may shadow a sensitive copy), so it
+    // gets no resolution rather than a last-wins one.
+    fn dup_keys<'a>(m: &'a Manifest) -> HashSet<&'a str> {
+        let mut seen = HashSet::new();
+        let mut dups = HashSet::new();
+        for e in &m.entries {
+            if !seen.insert(e.key.as_str()) {
+                dups.insert(e.key.as_str());
+            }
+        }
+        dups
+    }
+    // Forged manifests past the manifest cap get no
+    // resolutions at all rather than unbounded maps.
+    if local.entries.len() > MAX_MANIFEST_ENTRIES || remote.entries.len() > MAX_MANIFEST_ENTRIES {
+        return Vec::new();
+    }
+    // Sanity-ceiling before hashing/cloning any key: a
+    // manifest or plan step carrying a key orders of
+    // magnitude past the sync-key cap is forged input,
+    // and planning resolutions over megabyte keys is the
+    // unbounded work the caps exist to prevent. No
+    // resolutions is the safe answer, as with the cap
+    // above. (A key merely past the cap still resolves:
+    // the keep-both rename truncates it to the cap, the
+    // round-5 contract.)
+    const MAX_RESOLUTION_KEY_BYTES: usize = MAX_SYNC_KEY_BYTES * 8;
+    let forged_key = |key: &str| {
+        key.len() > MAX_RESOLUTION_KEY_BYTES || key.bytes().any(|b| b.is_ascii_control())
+    };
+    if local.entries.iter().any(|e| forged_key(&e.key))
+        || remote.entries.iter().any(|e| forged_key(&e.key))
+        || plan
+            .steps
+            .iter()
+            .take(MAX_MANIFEST_ENTRIES * 2)
+            .any(|step| forged_key(&step.key))
+    {
+        return Vec::new();
+    }
+    let dups = dup_keys(local)
+        .union(&dup_keys(remote))
+        .copied()
+        .collect::<HashSet<_>>();
     let local_by_key: HashMap<&str, &ManifestEntry> =
         local.entries.iter().map(|e| (e.key.as_str(), e)).collect();
     let remote_by_key: HashMap<&str, &ManifestEntry> =
         remote.entries.iter().map(|e| (e.key.as_str(), e)).collect();
+    let existing_keys: HashSet<&str> = local
+        .entries
+        .iter()
+        .chain(remote.entries.iter())
+        .map(|e| e.key.as_str())
+        .collect();
+    let mut renamed_keys: HashSet<String> = HashSet::new();
+    let mut resolved_keys: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
+    // A forged plan may repeat one conflict step without
+    // bound: examine at most two manifests' worth of
+    // steps and resolve each key once.
     for step in plan
         .steps
         .iter()
+        .take(MAX_MANIFEST_ENTRIES * 2)
         .filter(|s| matches!(s.action, DeltaAction::Conflict | DeltaAction::DeleteVsEdit))
     {
+        if !resolved_keys.insert(step.key.as_str()) {
+            continue;
+        }
         let (Some(l), Some(r)) = (
             local_by_key.get(step.key.as_str()).copied(),
             remote_by_key.get(step.key.as_str()).copied(),
         ) else {
             continue;
         };
-        if l.sensitive || r.sensitive {
+        if l.sensitive || r.sensitive || dups.contains(step.key.as_str()) {
             continue;
         }
         let resolution = match strategy {
@@ -832,12 +998,48 @@ pub fn plan_conflict_resolutions(
                     } else {
                         &remote.device
                     };
-                    let renamed = format!("{}-from-{loser_device}", step.key);
-                    let renamed = if renamed.len() > MAX_SYNC_KEY_BYTES {
-                        renamed[..MAX_SYNC_KEY_BYTES].to_string()
-                    } else {
-                        renamed
-                    };
+                    // Truncate the key part on a char
+                    // boundary so the device suffix fits:
+                    // slicing at the byte cap panicked when
+                    // a multibyte character straddled it.
+                    // A forged device id can be arbitrarily
+                    // long; the renamed key must still fit
+                    // the sync-key cap, so the device part
+                    // is truncated to the device-id cap on a
+                    // char boundary.
+                    let mut device_end = loser_device.len().min(MAX_DEVICE_ID_BYTES);
+                    while device_end > 0 && !loser_device.is_char_boundary(device_end) {
+                        device_end -= 1;
+                    }
+                    let suffix = format!("-from-{}", &loser_device[..device_end]);
+                    let mut budget = MAX_SYNC_KEY_BYTES.saturating_sub(suffix.len());
+                    while budget > 0 && !step.key.is_char_boundary(budget) {
+                        budget -= 1;
+                    }
+                    let head = &step.key[..budget.min(step.key.len())];
+                    // The renamed key must not collide with
+                    // an existing key on either side (or a
+                    // rename already planned): applying it
+                    // would shadow that entry. Append a
+                    // counter until it is free, keeping the
+                    // byte cap.
+                    let mut renamed = format!("{head}{suffix}");
+                    let mut counter = 2usize;
+                    while existing_keys.contains(renamed.as_str())
+                        || renamed_keys.contains(&renamed)
+                    {
+                        let counter_suffix = format!("{suffix}-{counter}");
+                        let mut budget = MAX_SYNC_KEY_BYTES.saturating_sub(counter_suffix.len());
+                        while budget > 0 && !step.key.is_char_boundary(budget) {
+                            budget -= 1;
+                        }
+                        renamed = format!(
+                            "{}{counter_suffix}",
+                            &step.key[..budget.min(step.key.len())]
+                        );
+                        counter += 1;
+                    }
+                    renamed_keys.insert(renamed.clone());
                     ConflictResolution {
                         key: step.key.clone(),
                         winner: "both",
@@ -899,7 +1101,11 @@ pub fn backoff_schedule(
     let mut state = seed ^ 0xa076_1d64_78bd_642f;
     for i in 0..attempts {
         let shift = (i as u32).min(40);
-        let grown = base_ms.checked_shl(shift).unwrap_or(u64::MAX);
+        // Saturating multiplication, not a shift:
+        // `checked_shl` only validates the shift amount,
+        // so a huge base shifted left silently wraps to a
+        // small (even zero) delay and a retry storm.
+        let grown = base_ms.saturating_mul(1u64 << shift);
         let delay = grown.min(cap_ms);
         // xorshift64* for jitter; deterministic in seed.
         state ^= state >> 12;

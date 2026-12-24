@@ -120,13 +120,15 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ui::{
     ContextMenu, HoverMap, MenuEntry, MenuIcon, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw,
-    TextField, Theme,
+    TextField, Theme, MAX_TABS,
 };
 
 mod a11y;
 mod archive_ui;
 mod cleanup_ui;
+mod compare_depth;
 mod crash;
+mod depth_ui;
 mod explorer_depth;
 mod features;
 mod folder_tools;
@@ -135,6 +137,8 @@ mod i18n;
 mod i18n_dialogs;
 mod i18n_extra;
 mod icons;
+mod index_ui;
+mod journal_depth;
 mod migration;
 mod nearby_net;
 mod network;
@@ -143,10 +147,12 @@ mod ops_ui;
 mod organize;
 mod plugins;
 mod properties;
+mod saved_search_ui;
 mod settings;
 mod shell_integration;
 mod speedtest;
 mod terminal;
+mod tools_depth;
 mod trash_ui;
 mod update_ui;
 mod views;
@@ -155,9 +161,13 @@ mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
 use cleanup_ui::CleanupDlg;
+use compare_depth::{CompareDlg, NameAuditDlg};
+use depth_ui::{ClipDlg, KbDragDlg};
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
-use folder_tools::{CompareDlg, OrganizeDlg};
+use folder_tools::OrganizeDlg;
+use index_ui::IndexDlg;
+use journal_depth::{JournalDlg, JournalService};
 use migration::WizardDlg;
 use nearby_net::NearbyNet;
 use network::NetworkState;
@@ -165,9 +175,11 @@ use open_with_ui::OpenWithDlg;
 use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
 use properties::PropertiesDlg;
+use saved_search_ui::SavedSearchDlg;
 use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
+use tools_depth::{LinksDlg, StorageDlg};
 use trash_ui::TrashDlg;
 use views::Column;
 use volumes_ui::VolumesDlg;
@@ -595,6 +607,15 @@ enum Focus {
     Rename,
 }
 
+/// Persisted scroll offset: finite, non-negative pixels.
+pub(crate) fn scroll_px_of(scroll: f32) -> u32 {
+    if scroll.is_finite() && scroll > 0.0 {
+        scroll.min((1 << 30) as f32) as u32
+    } else {
+        0
+    }
+}
+
 struct TabState {
     current: PathBuf,
     history: Vec<PathBuf>,
@@ -691,12 +712,37 @@ pub(crate) enum ThumbJob {
     Film(Entry),
     Gallery(Entry),
     Preview(Entry),
+    /// Decode a folder's custom icon (desktop.ini / .directory)
+    /// off the UI thread; the core loader enforces the
+    /// relative-inside-folder trust rule.
+    FolderIcon(PathBuf, crabby_core::folder_custom::IconRef),
 }
 
 pub(crate) enum ThumbResult {
     Film(ThumbKey, Option<render::Image>),
     Gallery(PathBuf, Option<render::Image>),
     Preview(Box<PreviewData>),
+    FolderIcon(PathBuf, Option<render::Image>),
+}
+
+/// Decode one folder custom icon to a draw-ready image (at most
+/// 96x96). `None` for every refusal (leaving-folder reference,
+/// missing/corrupt/oversize file, PE resource, theme name): the
+/// listing keeps the kind icon plus badge, never a fake image.
+pub(crate) fn decode_folder_icon_image(
+    folder: &Path,
+    icon: &crabby_core::folder_custom::IconRef,
+) -> Option<render::Image> {
+    use crabby_core::folder_icon::{load_folder_icon, FolderIconData};
+    let loaded = load_folder_icon(folder, icon, 64).ok()?;
+    let img = match loaded.data {
+        FolderIconData::Pixels { argb } => render::Image::new(loaded.width, loaded.height, argb),
+        FolderIconData::Encoded { bytes, .. } => render::image::decode_image(&bytes).ok()?,
+    };
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    Some(img.thumbnail(96, 96))
 }
 
 fn spawn_thumb_workers() -> (
@@ -730,6 +776,10 @@ fn spawn_thumb_workers() -> (
                 }
                 ThumbJob::Preview(entry) => {
                     ThumbResult::Preview(Box::new(App::build_preview(&entry)))
+                }
+                ThumbJob::FolderIcon(folder, icon) => {
+                    let img = decode_folder_icon_image(&folder, &icon);
+                    ThumbResult::FolderIcon(folder, img)
                 }
             };
             if res_tx.send(result).is_err() {
@@ -797,6 +847,26 @@ struct App {
     address_history_path: PathBuf,
     completion_cycle: Option<crabby_core::CompletionCycle>,
     properties: Option<PropertiesDlg>,
+    /// Folder customization (desktop.ini / .directory) for
+    /// child folders of recently loaded listings, keyed by
+    /// folder path: listing display names + custom-icon
+    /// badge. Bounded core scan on load completion; the real
+    /// folder name stays authoritative for operations, sort,
+    /// search, and rename.
+    folder_custom_cache:
+        std::collections::HashMap<PathBuf, crabby_core::folder_custom::FolderCustomization>,
+    /// Parents already scanned into `folder_custom_cache`
+    /// (listing loads + column ancestors), so column syncs do
+    /// not re-stat customization files every frame. Reloading
+    /// a folder as the current listing rescans it.
+    folder_custom_scanned: std::collections::HashSet<PathBuf>,
+    /// Decoded folder custom icons keyed by folder path (`None`
+    /// = refused/undecodable, cached so a hostile or broken icon
+    /// is not re-read every frame). Bounded; invalidated with
+    /// `folder_custom_cache` when a listing rescans.
+    folder_icon_cache: RefCell<std::collections::HashMap<PathBuf, Option<render::Image>>>,
+    /// Folder icons with a decode in flight.
+    folder_icon_pending: RefCell<std::collections::HashSet<PathBuf>>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
     /// Eased hover highlights keyed by surface (rows, buttons,
@@ -845,6 +915,16 @@ struct App {
     index: Option<crabby_core::FileIndex>,
     index_status: String,
     index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
+    /// Cooperative cancel for the running index build (startup,
+    /// watch-triggered, or dialog update/rebuild alike).
+    index_cancel: Option<std::sync::Arc<AtomicBool>>,
+    index_dlg: Option<IndexDlg>,
+    saved_dlg: Option<SavedSearchDlg>,
+    /// Clipboard inspector + keyboard-drag dialogs (depth_ui),
+    /// and the session's last file clipboard they inspect.
+    clip_dlg: Option<ClipDlg>,
+    kb_drag: Option<KbDragDlg>,
+    last_clipboard: Option<(Vec<PathBuf>, crabby_core::ClipboardEffect)>,
     global: Option<GlobalSearch>,
     dup_view: Option<Vec<crabby_core::DuplicateGroup>>,
     /// Cleanup plan preview for `dup_view` (Leap-9): keep rule,
@@ -856,6 +936,12 @@ struct App {
     /// plan is shown as a confirmation prompt and a second Enter
     /// executes it. Any rule change or Esc disarms it.
     dup_confirm: bool,
+    /// Worker duplicate scan (cancel/progress) and the core
+    /// detection plan over the confirmed groups (keeper policy,
+    /// name grouping, safety gates, confirmed reclaim).
+    dup_job: Option<crate::features::DupJob>,
+    dup_detect: Option<crabby_core::dup_detect::DuplicateDetectPlan>,
+    dup_name_grouping: crabby_core::dup_detect::NameGrouping,
     treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
     overlay_scroll: f32,
     settings: AppSettings,
@@ -913,7 +999,14 @@ struct App {
     crash_prompt: Option<crash::CrashPrompt>,
     wizard: Option<WizardDlg>,
     compare: Option<CompareDlg>,
+    name_audit: Option<NameAuditDlg>,
     organize: Option<OrganizeDlg>,
+    storage_dlg: Option<StorageDlg>,
+    links_dlg: Option<LinksDlg>,
+    /// Persistent operation journal (core opjournal): loaded at
+    /// startup, written on every journaled mutation.
+    journal: JournalService,
+    journal_dlg: Option<JournalDlg>,
     /// Last known window width (for RTL sidebar geometry in
     /// helpers that don't receive `w`).
     win_w: f32,
@@ -977,7 +1070,10 @@ impl App {
             show_hidden: settings.show_hidden,
             view: settings.view,
             columns: Vec::new(),
-            film_thumbs: RefCell::new(ThumbCache::with_defaults()),
+            film_thumbs: RefCell::new(ThumbCache::new(
+                (settings.thumb_budget_mb.clamp(1, 256) as usize) * 1024 * 1024,
+                crabby_core::thumb_cache::DEFAULT_THUMB_MAX_ENTRIES,
+            )),
             gallery_image: RefCell::new(None),
             thumb_tx,
             thumb_rx,
@@ -1009,6 +1105,10 @@ impl App {
             address_history_path: settings::address_history_path(),
             completion_cycle: None,
             properties: None,
+            folder_custom_cache: std::collections::HashMap::new(),
+            folder_custom_scanned: std::collections::HashSet::new(),
+            folder_icon_cache: RefCell::new(std::collections::HashMap::new()),
+            folder_icon_pending: RefCell::new(std::collections::HashSet::new()),
             last_click: None,
             hover: Point::ZERO,
             hover_anim: RefCell::new(HoverMap::new(settings.reduce_motion)),
@@ -1047,11 +1147,20 @@ impl App {
             index: None,
             index_status: String::new(),
             index_rx: None,
+            index_cancel: None,
+            index_dlg: None,
+            saved_dlg: None,
+            clip_dlg: None,
+            kb_drag: None,
+            last_clipboard: None,
             global: None,
             dup_view: None,
             dup_rule: crabby_core::KeepRule::default(),
             dup_plan: None,
             dup_confirm: false,
+            dup_job: None,
+            dup_detect: None,
+            dup_name_grouping: crabby_core::dup_detect::NameGrouping::default(),
             treemap: None,
             overlay_scroll: 0.0,
             settings,
@@ -1115,7 +1224,12 @@ impl App {
             crash_prompt: None,
             wizard: None,
             compare: None,
+            name_audit: None,
             organize: None,
+            storage_dlg: None,
+            links_dlg: None,
+            journal: JournalService::load(),
+            journal_dlg: None,
             win_w: 1180.0,
             composition: None,
             candidates: None,
@@ -1157,6 +1271,19 @@ impl App {
             .is_some_and(|v| matches!(v, "0" | "false" | "no" | "off"));
         if force || (!suppress && app.settings.first_run && !app.settings.wizard_done) {
             app.open_wizard();
+        }
+        // Interrupted journal transactions (crash mid-batch)
+        // surface immediately; recovery itself is explicit in
+        // the journal dialog, never automatic.
+        let recovery = app.journal.needs_recovery();
+        if recovery > 0 {
+            app.tab().status = i18n::tf(
+                "jrnl.recovery_notice",
+                &[("count", &i18n::fmt_int(recovery as i64))],
+            );
+        } else if let Some(error) = &app.journal.load_error {
+            let error = error.clone();
+            app.tab().status = i18n::tf("jrnl.load_failed", &[("error", &error)]);
         }
         app
     }
@@ -1423,9 +1550,131 @@ impl App {
                         changed = true;
                     }
                 }
+                ThumbResult::FolderIcon(folder, img) => {
+                    self.folder_icon_pending.borrow_mut().remove(&folder);
+                    let mut cache = self.folder_icon_cache.borrow_mut();
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(folder, img);
+                    changed = true;
+                }
             }
         }
         changed
+    }
+
+    /// Refresh the folder-customization cache for one loaded
+    /// listing: drop stale children of `parent`, insert the
+    /// bounded core scan of its child folders.
+    pub(crate) fn refresh_folder_custom_cache(&mut self, parent: &Path, child_dirs: &[PathBuf]) {
+        self.folder_custom_scanned.insert(parent.to_path_buf());
+        self.folder_custom_cache
+            .retain(|path, _| path.parent() != Some(parent));
+        self.folder_icon_cache
+            .borrow_mut()
+            .retain(|path, _| path.parent() != Some(parent));
+        for (path, custom) in crabby_core::folder_custom::scan_listing_customizations(child_dirs) {
+            self.folder_custom_cache.insert(path, custom);
+        }
+    }
+
+    /// Listing label for an entry: the folder's customized
+    /// display name (localized for the UI locale) when it has
+    /// a usable literal one, else the real name. Resource
+    /// references are never faked into a label.
+    pub(crate) fn entry_display_name(&self, entry: &Entry) -> String {
+        if entry.is_dir {
+            if let Some(custom) = self.folder_custom_cache.get(&entry.path) {
+                if let Some(name) = custom.resolved_display_name(&i18n::locale().tag()) {
+                    return name.to_string();
+                }
+            }
+        }
+        entry.name.clone()
+    }
+
+    /// Whether the folder carries a custom icon reference.
+    pub(crate) fn entry_has_custom_icon(&self, entry: &Entry) -> bool {
+        entry.is_dir
+            && self
+                .folder_custom_cache
+                .get(&entry.path)
+                .is_some_and(|custom| custom.icon.is_some())
+    }
+
+    /// Small accent dot marking a custom icon reference whose
+    /// image could not be loaded (leaving-folder reference, PE
+    /// resource, theme name, missing/corrupt file), drawn at the
+    /// icon's lower-right corner. A loaded custom icon replaces
+    /// the kind icon outright and needs no badge.
+    pub(crate) fn draw_custom_icon_badge(&self, p: &mut Painter, entry: &Entry, cx: f32, cy: f32) {
+        if self.entry_has_custom_icon(entry) && !self.folder_icon_loaded(entry) {
+            p.circle(Point::new(cx, cy), 4.0, self.theme.accent);
+            p.circle(Point::new(cx, cy), 1.8, self.theme.accent_text);
+        }
+    }
+
+    fn folder_icon_loaded(&self, entry: &Entry) -> bool {
+        self.folder_icon_cache
+            .borrow()
+            .get(&entry.path)
+            .is_some_and(|img| img.is_some())
+    }
+
+    /// Decoded custom icon for `folder`, enqueueing a worker
+    /// decode on first sight. `None` while decoding and for
+    /// every refusal (cached, so it is not retried per frame).
+    pub(crate) fn folder_icon_image(
+        &self,
+        folder: &Path,
+        icon: &crabby_core::folder_custom::IconRef,
+    ) -> Option<render::Image> {
+        {
+            let cache = self.folder_icon_cache.borrow();
+            if let Some(hit) = cache.get(folder) {
+                return hit.clone();
+            }
+        }
+        let mut pending = self.folder_icon_pending.borrow_mut();
+        if pending.len() < 256 && pending.insert(folder.to_path_buf()) {
+            let _ = self
+                .thumb_tx
+                .send(ThumbJob::FolderIcon(folder.to_path_buf(), icon.clone()));
+        }
+        None
+    }
+
+    /// Draw `entry`'s icon into `rect`: the folder's decoded
+    /// custom icon when it has a loadable one (enqueued on the
+    /// thumbnail workers on first sight, kind icon until it
+    /// lands), else the kind icon. Aspect is preserved and the
+    /// image is centered, so rows do not jump when it arrives.
+    pub(crate) fn draw_entry_icon(&self, p: &mut Painter, rect: Rect, entry: &Entry) {
+        if entry.is_dir {
+            if let Some(icon) = self
+                .folder_custom_cache
+                .get(&entry.path)
+                .and_then(|custom| custom.icon.clone())
+            {
+                if let Some(img) = self.folder_icon_image(&entry.path, &icon) {
+                    let scale =
+                        (rect.width() / img.width as f32).min(rect.height() / img.height as f32);
+                    let dw = img.width as f32 * scale;
+                    let dh = img.height as f32 * scale;
+                    Self::blit(
+                        p,
+                        &img,
+                        rect.center().x - dw / 2.0,
+                        rect.center().y - dh / 2.0,
+                        dw,
+                        dh,
+                    );
+                    return;
+                }
+            }
+        }
+        icons::entry(p, rect, entry.kind, entry.is_dir, &self.theme);
     }
 
     /// Queue an async streaming load of the active tab/pane folder.
@@ -1512,6 +1761,13 @@ impl App {
                     let _ = total;
                     state.load_error = None;
                     state.status = String::new();
+                    let child_dirs: Vec<PathBuf> = state
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                        .collect();
+                    self.refresh_folder_custom_cache(&path, &child_dirs);
                     self.load_done = true;
                     changed = true;
                     if is_active {
@@ -1754,6 +2010,18 @@ impl App {
     }
 
     pub(crate) fn navigate(&mut self, path: PathBuf) {
+        // A locked tab keeps its folder: navigating away opens
+        // the target in a new tab instead (the locked tab's
+        // history/selection/scroll are untouched).
+        if self
+            .tabs
+            .active_id()
+            .is_some_and(|id| self.tabs.is_locked(id))
+            && self.tab_ref().current != path
+        {
+            self.new_tab_at(path);
+            return;
+        }
         self.remember_current_folder_view();
         self.network.session = None;
         self.network.confirm_delete = None;
@@ -1768,11 +2036,11 @@ impl App {
         self.drag = None;
         {
             let tab = self.tab();
-            if tab.current != path {
-                tab.history.truncate(tab.hist_idx + 1);
-                tab.history.push(path.clone());
-                tab.hist_idx = tab.history.len() - 1;
-            }
+            // Shared core history model: branch truncation,
+            // same-folder dedupe, and the SESSION_HISTORY_CAP
+            // bound live in one place (the live history used to
+            // grow without bound in a long session).
+            crabby_core::history_navigate(&mut tab.history, &mut tab.hist_idx, path.clone());
             tab.current = path;
             tab.selected.clear();
             tab.anchor = None;
@@ -1799,12 +2067,11 @@ impl App {
         self.remember_current_folder_view();
         let target = {
             let tab = self.tab();
-            let next = tab.hist_idx as isize + delta;
-            if next < 0 || next as usize >= tab.history.len() {
+            let Some(landed) = crabby_core::history_step(&tab.history, &mut tab.hist_idx, delta)
+            else {
                 return;
-            }
-            tab.hist_idx = next as usize;
-            tab.current = tab.history[tab.hist_idx].clone();
+            };
+            tab.current = landed;
             tab.selected.clear();
             tab.anchor = None;
             tab.scroll = 0.0;
@@ -1933,6 +2200,7 @@ impl App {
             .collect();
         window.set_primary_text(plain.join("\n"));
         window.set_clipboard_files(&offer.paths, cut);
+        self.last_clipboard = Some((offer.paths.clone(), offer.effect));
         self.tab().status = i18n::tf(
             if cut {
                 "main.cut_items"
@@ -1952,6 +2220,9 @@ impl App {
         if self.archive_prompt_text(text) {
             return;
         }
+        if self.archive_search_text(text) {
+            return;
+        }
         if self.network_paste(text) {
             return;
         }
@@ -1962,6 +2233,7 @@ impl App {
         let Some(clip) = crabby_core::parse_clipboard_text(text) else {
             return;
         };
+        self.last_clipboard = Some((clip.paths.clone(), clip.effect));
         let sources: Vec<PathBuf> = clip
             .paths
             .into_iter()
@@ -2038,10 +2310,20 @@ impl App {
     fn undo_op(&mut self) {
         match self.undo_stack.undo() {
             Ok(Some(action)) => {
+                self.journal_mark_undone(&action);
                 self.reload();
                 self.tab().status = i18n::tf("main.undid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = i18n::t("main.nothing_undo"),
+            // In-memory stack empty (e.g. after restart): the
+            // persistent journal still knows the last action.
+            Ok(None) => match self.journal_undo() {
+                Some(Ok(what)) => {
+                    self.reload();
+                    self.tab().status = i18n::tf("main.undid", &[("action", &what)]);
+                }
+                Some(Err(e)) => self.tab().status = i18n::tf("main.undo_failed", &[("error", &e)]),
+                None => self.tab().status = i18n::t("main.nothing_undo"),
+            },
             Err(e) => {
                 self.tab().status = i18n::tf("main.undo_failed", &[("error", &e.to_string())])
             }
@@ -2050,10 +2332,18 @@ impl App {
     fn redo_op(&mut self) {
         match self.undo_stack.redo() {
             Ok(Some(action)) => {
+                self.journal_mark_redone(&action);
                 self.reload();
                 self.tab().status = i18n::tf("main.redid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = i18n::t("main.nothing_redo"),
+            Ok(None) => match self.journal_redo() {
+                Some(Ok(what)) => {
+                    self.reload();
+                    self.tab().status = i18n::tf("main.redid", &[("action", &what)]);
+                }
+                Some(Err(e)) => self.tab().status = i18n::tf("main.redo_failed", &[("error", &e)]),
+                None => self.tab().status = i18n::t("main.nothing_redo"),
+            },
             Err(e) => {
                 self.tab().status = i18n::tf("main.redo_failed", &[("error", &e.to_string())])
             }
@@ -2073,6 +2363,14 @@ impl App {
         }
         match std::fs::create_dir(&candidate) {
             Ok(()) => {
+                self.journal_record(
+                    &format!("Create folder {}", candidate.display()),
+                    vec![crabby_core::opjournal::JournalStep::done(
+                        crabby_core::opjournal::JournalStepKind::CreateDir {
+                            path: candidate.clone(),
+                        },
+                    )],
+                );
                 self.reload();
                 self.tab().selected = HashSet::from([candidate.clone()]);
                 self.start_rename(candidate);
@@ -2101,7 +2399,7 @@ impl App {
                 Ok(new_path) => {
                     self.library.rename_path(&path, &new_path);
                     self.save_library();
-                    self.undo_stack.push(ops::UndoAction::Rename {
+                    self.push_undo(ops::UndoAction::Rename {
                         from: path,
                         to: new_path.clone(),
                     });
@@ -3262,18 +3560,22 @@ impl App {
                 );
             }
             let icon_x = if rtl { w - 40.0 } else { list_x + 16.0 };
-            icons::entry(
+            self.draw_entry_icon(
                 p,
                 Rect::new(icon_x, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
-                entry.kind,
-                entry.is_dir,
-                t,
+                entry,
+            );
+            self.draw_custom_icon_badge(
+                p,
+                entry,
+                icon_x + 22.0,
+                y + (self.row_h() - 24.0) / 2.0 + 22.0,
             );
             let spans = self.column_spans(list_x, w, rtl);
             let name_span = spans[0];
             // Keep the name clear of the next column.
             let name_avail = (name_span.width - 64.0).max(40.0);
-            let fitted_name = text.fit(&entry.name, t.font_size, name_avail);
+            let fitted_name = text.fit(&self.entry_display_name(entry), t.font_size, name_avail);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
                 let fx = if rtl { w - 48.0 - 340.0 } else { list_x + 48.0 };
@@ -3531,7 +3833,7 @@ impl App {
                 };
                 if !drew_thumb {
                     let icon = thumb_rect.height().min(52.0);
-                    icons::entry(
+                    self.draw_entry_icon(
                         p,
                         Rect::new(
                             cell.center().x - icon / 2.0,
@@ -3539,11 +3841,15 @@ impl App {
                             icon,
                             icon,
                         ),
-                        entry.kind,
-                        entry.is_dir,
-                        t,
+                        entry,
                     );
                 }
+                self.draw_custom_icon_badge(
+                    p,
+                    entry,
+                    thumb_rect.right() - 6.0,
+                    thumb_rect.bottom() - 6.0,
+                );
                 let name_y = thumb_rect.bottom() + 16.0;
                 if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                     let field = &self.rename.as_ref().unwrap().1;
@@ -3555,7 +3861,11 @@ impl App {
                         true,
                     );
                 } else {
-                    let name = text.fit(&entry.name, t.font_size - 1.5, CELL_W - 18.0);
+                    let name = text.fit(
+                        &self.entry_display_name(entry),
+                        t.font_size - 1.5,
+                        CELL_W - 18.0,
+                    );
                     let tw = text.width(&name, t.font_size - 1.5);
                     text.draw(p, &name, cell.center().x - tw / 2.0, name_y, 12.5, t.text);
                     if name_y + 12.0 <= cell.bottom() + 4.0 {
@@ -3585,6 +3895,20 @@ fn hidden_rect(right: f32, list_x: f32) -> Rect {
 
 /// Icon for a menu/command id, shared by the entry, background,
 /// and archive context menus.
+/// Background-menu label for a per-algorithm checksum-create
+/// item: names the manifest file and labels weak algorithms.
+pub(crate) fn checksum_menu_label(alg: crabby_core::ChecksumAlg) -> String {
+    let mut text = i18n::tf(
+        "menu.checksum_create_alg",
+        &[("name", alg.manifest_name()), ("algorithm", alg.label())],
+    );
+    if alg.is_weak() {
+        text.push(' ');
+        text.push_str(&i18n::t("checksum.weak_note"));
+    }
+    text
+}
+
 pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
     Some(match id {
         "open" | "arc-open" | "open-with" => MenuIcon::Open,
@@ -3626,6 +3950,7 @@ pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
         "migration" => MenuIcon::Migration,
         "arc-up" => MenuIcon::Up,
         "arc-close" => MenuIcon::Close,
+        "journal" => MenuIcon::List,
         _ => return None,
     })
 }
@@ -3856,6 +4181,7 @@ impl App {
             // Refresh/Settings live in the background menu, toolbar,
             // and top bar; omitting them here keeps the entry menu
             // inside a 760px window without scrolling.
+            v.push(item("links", i18n::t("menu.links"), ""));
             v.push(item("properties", i18n::t("menu.properties"), "Alt+Enter"));
             v
         } else {
@@ -3877,9 +4203,52 @@ impl App {
                 item("treemap", i18n::t("menu.treemap"), ""),
                 item("name-audit", i18n::t("menu.name_audit"), ""),
                 item("checksum-create", i18n::t("menu.checksum_create"), ""),
+                item(
+                    "checksum-create-sha512",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha512),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha384",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha384),
+                    "",
+                ),
+                item(
+                    "checksum-create-blake2b512",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Blake2b512),
+                    "",
+                ),
+                item(
+                    "checksum-create-blake2s256",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Blake2s256),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha224",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha224),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha1",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha1),
+                    "",
+                ),
+                item(
+                    "checksum-create-md5",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Md5),
+                    "",
+                ),
+                item(
+                    "checksum-create-crc32",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Crc32),
+                    "",
+                ),
                 item("checksum-verify", i18n::t("menu.checksum_verify"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize_this"), ""),
+                item("storage", i18n::t("menu.storage"), ""),
+                item("links", i18n::t("menu.links"), ""),
+                item("journal", i18n::t("menu.journal"), ""),
                 item("pin", i18n::t("main.menu_pin_this"), ""),
                 item("toggle-shelf", i18n::t("menu.shelf"), "Ctrl+Shift+D"),
                 item("nearby", i18n::t("menu.nearby"), ""),
@@ -4011,6 +4380,9 @@ impl App {
             "pin" => self.toggle_pin_selected(),
             "compare" => self.open_compare(),
             "organize" => self.open_organize(),
+            "storage" => self.open_storage(),
+            "links" => self.open_links(),
+            "journal" => self.open_journal(),
             "migration" => self.open_wizard(),
             "add-shelf" => self.add_selected_to_shelf(),
             "toggle-shelf" => self.toggle_shelf(),
@@ -4081,12 +4453,38 @@ impl App {
             "arc-extract-folder" => self.archive_extract(false, true),
             "arc-extract-all" => self.archive_extract(true, false),
             "arc-extract-all-folder" => self.archive_extract(true, true),
+            "arc-search" => self.archive_search_start(),
+            "arc-search-clear" => self.archive_search_clear(),
+            "arc-go-parent" => {
+                let idx = self.archive.session.as_ref().and_then(|s| {
+                    s.anchor
+                        .or_else(|| s.rows.iter().position(|r| s.selected.contains(&r.full)))
+                });
+                if let Some(idx) = idx {
+                    self.archive_go_parent(idx);
+                }
+            }
             "arc-up" => {
                 self.archive_key(Key::Backspace, Modifiers::NONE);
             }
             "arc-close" => self.archive_close(),
-            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" | "name-audit"
-            | "checksum-create" | "checksum-verify" | "speed-test" => self.run_command(id, window),
+            "quick-look"
+            | "batch-rename"
+            | "nearby"
+            | "duplicates"
+            | "treemap"
+            | "name-audit"
+            | "checksum-create"
+            | "checksum-create-sha512"
+            | "checksum-create-sha384"
+            | "checksum-create-blake2b512"
+            | "checksum-create-blake2s256"
+            | "checksum-create-sha224"
+            | "checksum-create-sha1"
+            | "checksum-create-md5"
+            | "checksum-create-crc32"
+            | "checksum-verify"
+            | "speed-test" => self.run_command(id, window),
             _ => {}
         }
     }
@@ -4474,7 +4872,45 @@ impl App {
         self.sync_address();
         self.focus = Focus::None;
     }
+    /// Open `path` in a fresh tab (locked-tab navigation).
+    fn new_tab_at(&mut self, path: PathBuf) {
+        if self.tabs.tabs().len() >= MAX_TABS {
+            self.tab().status = "Tab limit reached — close a tab first".to_string();
+            return;
+        }
+        self.remember_current_folder_view();
+        // Same session cleanup as navigate(): leaving the
+        // locked folder's context abandons its network/archive
+        // sessions and drag state.
+        self.network.session = None;
+        self.network.confirm_delete = None;
+        if let Some(dlg) = &mut self.network.job {
+            dlg.abandoned = true;
+        }
+        self.archive.session = None;
+        self.tag_filter = None;
+        self.drag = None;
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let id = self.tabs.open(title);
+        self.states.insert(id, TabState::new(path.clone()));
+        self.apply_folder_view(&path);
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+        self.focus = Focus::None;
+        let here = path.display().to_string();
+        self.announce(here.clone(), false);
+        self.address_history.push(here);
+        let _ = self.address_history.save_to(&self.address_history_path);
+    }
     fn close_tab(&mut self, id: u64) {
+        if self.tabs.is_locked(id) {
+            self.tab().status = "Tab is locked — unlock it to close it".to_string();
+            return;
+        }
         if self.tabs.tabs().len() <= 1 {
             return;
         }
@@ -4486,7 +4922,12 @@ impl App {
             closed.history = state.history.clone();
             closed.hist_idx = state.hist_idx;
             closed.pinned = tab.map(|t| t.pinned).unwrap_or(false);
+            closed.locked = tab.map(|t| t.locked).unwrap_or(false);
             closed.title = tab.map(|t| t.title.clone());
+            closed.view_state.scroll_px = scroll_px_of(state.scroll);
+            let mut selected: Vec<PathBuf> = state.selected.iter().cloned().collect();
+            selected.sort();
+            closed.view_state.selected = selected;
             closed.normalize();
             self.closed_tabs.push(closed);
             if self.closed_tabs.len() > crabby_core::SESSION_CLOSED_CAP {
@@ -5149,20 +5590,22 @@ fn describe_undo(action: &ops::UndoAction) -> String {
                 ("to", &to.file_name().unwrap_or_default().to_string_lossy()),
             ],
         ),
-        ops::UndoAction::Move { from, to } => i18n::tf(
+        ops::UndoAction::Move { from, to, .. } => i18n::tf(
             "ops.undo_move",
             &[
                 ("from", &from.display().to_string()),
                 ("to", &to.display().to_string()),
             ],
         ),
-        ops::UndoAction::Copy { from, to } => i18n::tf(
-            "ops.undo_copy",
-            &[
-                ("from", &from.display().to_string()),
-                ("to", &to.display().to_string()),
-            ],
-        ),
+        ops::UndoAction::Copy { from, to, .. } | ops::UndoAction::CopyMerge { from, to, .. } => {
+            i18n::tf(
+                "ops.undo_copy",
+                &[
+                    ("from", &from.display().to_string()),
+                    ("to", &to.display().to_string()),
+                ],
+            )
+        }
         ops::UndoAction::Trash { original, .. } => i18n::tf(
             "ops.undo_delete",
             &[("path", &original.display().to_string())],
@@ -5178,6 +5621,10 @@ fn describe_undo(action: &ops::UndoAction) -> String {
         ops::UndoAction::ChmodBatch { changes } => i18n::tf(
             "ops.undo_chmod_batch",
             &[("count", &i18n::fmt_int(changes.len() as i64))],
+        ),
+        ops::UndoAction::RenameBatch { renames } => i18n::tf(
+            "ops.undo_rename_batch",
+            &[("count", &i18n::fmt_int(renames.len() as i64))],
         ),
     }
 }
@@ -5433,6 +5880,18 @@ fn main() {
     }
     if std::env::var_os("CRABBY_ORGANIZE").is_some() {
         app.open_organize();
+    }
+    if std::env::var_os("CRABBY_STORAGE").is_some() {
+        app.open_storage();
+    }
+    if std::env::var_os("CRABBY_LINKS").is_some() {
+        app.open_links();
+    }
+    if std::env::var_os("CRABBY_JOURNAL").is_some() {
+        app.open_journal();
+    }
+    if std::env::var_os("CRABBY_DUPLICATES").is_some() {
+        app.open_duplicates();
     }
     if let Some(query) = std::env::var_os("CRABBY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));
@@ -5840,6 +6299,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_ops() {
+            dirty = true;
+        }
+        if app.poll_compare() || app.poll_tools() || app.poll_organize() || app.poll_duplicates() {
             dirty = true;
         }
         if app.poll_properties() {

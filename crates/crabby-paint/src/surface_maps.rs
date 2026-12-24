@@ -38,6 +38,10 @@ use crate::imaging::is_consistent_canvas;
 pub const MAX_SURFACE_PIXELS: u64 = 16_777_216;
 /// Horizon samples per direction for AO (bounded work).
 pub const MAX_AO_RADIUS: u32 = 64;
+/// Total horizon samples one AO pass may march
+/// (pixels x 8 directions x radius): a product budget, so a
+/// max-size field at max radius is refused, not marched.
+pub const MAX_AO_WORK: u64 = 67_108_864;
 
 /// Which channel becomes height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,10 +87,9 @@ pub fn height_field(
     invert: bool,
     gamma: f32,
 ) -> Option<Vec<f32>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !(0.1..=10.0).contains(&gamma) {
         return None;
     }
-    let gamma = sane(gamma, 0.1, 10.0, 1.0);
     Some(
         canvas
             .pixels
@@ -111,10 +114,13 @@ pub fn height_to_canvas(field: &[f32], width: u32, height: u32) -> Option<Canvas
     {
         return None;
     }
+    if field.iter().any(|&h| !(0.0..=1.0).contains(&h)) {
+        return None;
+    }
     let pixels: Vec<u32> = field
         .iter()
         .map(|&h| {
-            let v = (sane(h, 0.0, 1.0, 0.0) * 255.0).round() as u32;
+            let v = (h * 255.0).round() as u32;
             0xff00_0000 | (v << 16) | (v << 8) | v
         })
         .collect();
@@ -122,16 +128,20 @@ pub fn height_to_canvas(field: &[f32], width: u32, height: u32) -> Option<Canvas
 }
 
 fn field_ok(field: &[f32], width: u32, height: u32) -> bool {
+    // Height fields are 0..=1 by construction; forged
+    // non-finite/out-of-range samples are refused whole
+    // instead of sanitising to flat/open (proof18).
     width >= 1
         && height >= 1
         && width as u64 * height as u64 <= MAX_SURFACE_PIXELS
         && field.len() as u64 == width as u64 * height as u64
+        && field.iter().all(|&h| (0.0..=1.0).contains(&h))
 }
 
 fn sample(field: &[f32], width: u32, height: u32, x: i32, y: i32) -> f32 {
     let sx = x.clamp(0, width as i32 - 1) as usize;
     let sy = y.clamp(0, height as i32 - 1) as usize;
-    sane(field[sy * width as usize + sx], -4.0, 4.0, 0.0)
+    field[sy * width as usize + sx]
 }
 
 /// Sobel gradient of a height field at one pixel.
@@ -160,10 +170,13 @@ pub fn normal_at(
     y: u32,
     strength: f32,
 ) -> Option<(f32, f32, f32)> {
-    if !field_ok(field, width, height) || x >= width || y >= height {
+    if !field_ok(field, width, height)
+        || x >= width
+        || y >= height
+        || !(0.0..=64.0).contains(&strength)
+    {
         return None;
     }
-    let strength = sane(strength, 0.0, 64.0, 1.0);
     let (gx, gy) = gradient(field, width, height, x as i32, y as i32);
     let n = (-gx * strength, gy * strength, 1.0);
     // Note: image y grows downward; tangent-space convention
@@ -181,13 +194,18 @@ pub fn normal_field(
     height: u32,
     strength: f32,
 ) -> Option<Vec<(f32, f32, f32)>> {
-    if !field_ok(field, width, height) {
+    if !field_ok(field, width, height) || !(0.0..=64.0).contains(&strength) {
         return None;
     }
+    // Validate once, then compute directly: routing through
+    // normal_at re-validated the whole field per pixel.
     let mut out = Vec::with_capacity(field.len());
     for y in 0..height {
         for x in 0..width {
-            out.push(normal_at(field, width, height, x, y, strength)?);
+            let (gx, gy) = gradient(field, width, height, x as i32, y as i32);
+            let n = (-gx * strength, gy * strength, 1.0);
+            let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt().max(1e-9);
+            out.push((n.0 / len, n.1 / len, n.2 / len));
         }
     }
     Some(out)
@@ -197,17 +215,38 @@ pub fn normal_field(
 /// `flip_green` selects the DirectX convention (green = -Y)
 /// instead of OpenGL (green = +Y).
 pub fn encode_normal(normal: (f32, f32, f32), flip_green: bool) -> u32 {
+    // Normalise first (proof18): componentwise clamping
+    // distorted forged non-unit normals, and the zero /
+    // non-finite normal encoded as a diagonal instead of
+    // flat.
+    let len = (normal.0 as f64)
+        .hypot(normal.1 as f64)
+        .hypot(normal.2 as f64);
+    let n = if len.is_finite() && len > 1e-9 {
+        (
+            (normal.0 as f64 / len) as f32,
+            (normal.1 as f64 / len) as f32,
+            (normal.2 as f64 / len) as f32,
+        )
+    } else {
+        (0.0, 0.0, 1.0)
+    };
     let enc = |v: f32| -> u32 {
-        ((sane(v, -1.0, 1.0, 0.0) * 0.5 + 0.5) * 255.0)
+        ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0)
             .round()
             .clamp(0.0, 255.0) as u32
     };
-    let y = if flip_green { -normal.1 } else { normal.1 };
-    0xff00_0000 | (enc(normal.0) << 16) | (enc(y) << 8) | enc(normal.2)
+    let y = if flip_green { -n.1 } else { n.1 };
+    0xff00_0000 | (enc(n.0) << 16) | (enc(y) << 8) | enc(n.2)
 }
 
 /// Decode a tangent-space normal pixel back to a unit vector.
 pub fn decode_normal(px: u32, flip_green: bool) -> (f32, f32, f32) {
+    // Encoded normals are opaque; a non-opaque pixel's
+    // stored RGB must not drive the direction (proof18).
+    if px >> 24 != 0xff {
+        return (0.0, 0.0, 1.0);
+    }
     let dec = |shift: u32| -> f32 { ((px >> shift) & 0xff) as f32 / 255.0 * 2.0 - 1.0 };
     let mut n = (dec(16), dec(8), dec(0));
     if flip_green {
@@ -279,6 +318,15 @@ impl Default for LightSpec {
 }
 
 impl LightSpec {
+    fn valid(&self) -> bool {
+        (-12.57..=12.57).contains(&self.azimuth)
+            && (0.0..=std::f32::consts::FRAC_PI_2).contains(&self.elevation)
+            && (0.0..=4.0).contains(&self.intensity)
+            && (0.0..=1.0).contains(&self.ambient)
+            && (0.0..=1.0).contains(&self.specular)
+            && (1.0..=512.0).contains(&self.shininess)
+    }
+
     /// Unit vector toward the light (x right, y up-screen,
     /// z out of the surface).
     pub fn direction(&self) -> (f32, f32, f32) {
@@ -300,13 +348,18 @@ pub fn relight(
     strength: f32,
     light: &LightSpec,
 ) -> Option<Canvas> {
+    if !light.valid() {
+        return None;
+    }
     let field = height_field(canvas, source, false, 1.0)?;
     let normals = normal_field(&field, canvas.width, canvas.height, strength)?;
     let l = light.direction();
-    let intensity = sane(light.intensity, 0.0, 4.0, 1.0);
-    let ambient = sane(light.ambient, 0.0, 1.0, 0.15);
-    let specular = sane(light.specular, 0.0, 1.0, 0.0);
-    let shininess = sane(light.shininess, 1.0, 512.0, 32.0);
+    let (intensity, ambient, specular, shininess) = (
+        light.intensity,
+        light.ambient,
+        light.specular,
+        light.shininess,
+    );
     // Half-vector between light and view (0,0,1).
     let h = (l.0, l.1, l.2 + 1.0);
     let h_len = (h.0 * h.0 + h.1 * h.1 + h.2 * h.2).sqrt().max(1e-9);
@@ -321,7 +374,13 @@ pub fn relight(
             let c = ((px >> shift) & 0xff) as f32 / 255.0;
             ((c * shade + spec) * 255.0).round().clamp(0.0, 255.0) as u32
         };
-        pixels.push((px & 0xff00_0000) | (chan(16) << 16) | (chan(8) << 8) | chan(0));
+        // Transparent stays canonical transparent black:
+        // specular must not resurrect stored RGB (proof18).
+        if px >> 24 == 0 {
+            pixels.push(0);
+        } else {
+            pixels.push((px & 0xff00_0000) | (chan(16) << 16) | (chan(8) << 8) | chan(0));
+        }
     }
     Canvas::from_pixels(canvas.width, canvas.height, pixels)
 }
@@ -330,9 +389,9 @@ pub fn relight(
 /// for 8 compass directions, march up to `radius` pixels and
 /// record the highest horizon angle; occlusion is how much
 /// of the hemisphere those horizons block. Output `0..1`
-/// (1 = fully open). Work is capped: radius clamps to
-/// [`MAX_AO_RADIUS`] and total samples are bounded by the
-/// pixel cap.
+/// (1 = fully open). Work is capped as a product: radius
+/// clamps to [`MAX_AO_RADIUS`] and pixels x directions x
+/// radius must fit [`MAX_AO_WORK`], else `None`.
 pub fn ambient_occlusion(
     field: &[f32],
     width: u32,
@@ -340,11 +399,20 @@ pub fn ambient_occlusion(
     radius: u32,
     strength: f32,
 ) -> Option<Vec<f32>> {
-    if !field_ok(field, width, height) {
+    if !field_ok(field, width, height)
+        || !(1..=MAX_AO_RADIUS).contains(&radius)
+        || !(0.0..=16.0).contains(&strength)
+    {
         return None;
     }
-    let radius = radius.clamp(1, MAX_AO_RADIUS) as i32;
-    let strength = sane(strength, 0.0, 16.0, 1.0);
+    let radius = radius as i32;
+    if (field.len() as u64)
+        .checked_mul(8)
+        .and_then(|w| w.checked_mul(radius as u64))
+        .map_or(true, |w| w > MAX_AO_WORK)
+    {
+        return None;
+    }
     const DIRS: [(i32, i32); 8] = [
         (1, 0),
         (1, 1),
@@ -389,10 +457,9 @@ pub fn ambient_occlusion(
 /// where dirt/wear collects), above is convex (peaks/edges).
 /// `gain` amplifies (sanitised 0..=64).
 pub fn curvature_field(field: &[f32], width: u32, height: u32, gain: f32) -> Option<Vec<f32>> {
-    if !field_ok(field, width, height) {
+    if !field_ok(field, width, height) || !(0.0..=64.0).contains(&gain) {
         return None;
     }
-    let gain = sane(gain, 0.0, 64.0, 1.0);
     let mut out = Vec::with_capacity(field.len());
     for y in 0..height as i32 {
         for x in 0..width as i32 {
@@ -468,8 +535,32 @@ pub fn surface_report(
             steep += 1;
         }
     }
-    let ao = ambient_occlusion(&field, canvas.width, canvas.height, 8, 1.0)?;
-    let mean_occlusion = ao.iter().sum::<f32>() / ao.len().max(1) as f32;
+    // Mean occlusion is sampled: above ~1M pixels the
+    // radius-8 AO product budget refused the whole report
+    // despite the 16.7M-pixel surface cap (proof18).
+    // Downsample the field by stride to at most ~1024x1024
+    // before marching horizons.
+    let mean_occlusion = {
+        let (w, h) = (canvas.width, canvas.height);
+        let stride = ((w.max(h) as f64 / 1024.0).ceil() as u32).max(1);
+        if stride == 1 {
+            let ao = ambient_occlusion(&field, w, h, 8, 1.0)?;
+            ao.iter().sum::<f32>() / ao.len().max(1) as f32
+        } else {
+            let sw = w.div_ceil(stride);
+            let sh = h.div_ceil(stride);
+            let mut sub = Vec::with_capacity((sw * sh) as usize);
+            for sy in 0..sh {
+                for sx in 0..sw {
+                    let x = (sx * stride).min(w - 1);
+                    let y = (sy * stride).min(h - 1);
+                    sub.push(field[(y * w + x) as usize]);
+                }
+            }
+            let ao = ambient_occlusion(&sub, sw, sh, 8, 1.0)?;
+            ao.iter().sum::<f32>() / ao.len().max(1) as f32
+        }
+    };
     Some(SurfaceReport {
         width: canvas.width,
         height: canvas.height,
@@ -630,10 +721,10 @@ mod tests {
         assert!(normal_at(&[0.0; 4], 2, 2, 5, 0, 1.0).is_none());
         assert!(normal_field(&[0.0; 3], 2, 2, 1.0).is_none());
         assert!(height_to_canvas(&[0.0; 3], 2, 2).is_none());
-        // NaN field samples do not panic.
+        // NaN field samples / parameters refuse (proof18).
         let nan_field = vec![f32::NAN; 16];
-        assert!(normal_map(&nan_field, 4, 4, f32::NAN, false).is_some());
-        assert!(ambient_occlusion(&nan_field, 4, 4, 10_000, f32::INFINITY).is_some());
+        assert!(normal_map(&nan_field, 4, 4, f32::NAN, false).is_none());
+        assert!(ambient_occlusion(&nan_field, 4, 4, 10_000, f32::INFINITY).is_none());
     }
 
     #[test]

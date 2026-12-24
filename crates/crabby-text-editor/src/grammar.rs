@@ -154,7 +154,9 @@ impl GrammarReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        // A truncated scan never examined the tail, so it
+        // cannot claim the document is clean (proof13).
+        !self.truncated && self.findings.is_empty()
     }
 }
 
@@ -229,22 +231,29 @@ fn in_ranges(ranges: &[(usize, usize)], pos: usize) -> bool {
 fn tokenize(text: &str, ranges: &[(usize, usize)]) -> Vec<Word> {
     let mut words = Vec::new();
     let mut line = 0usize;
-    let mut line_start = 0usize;
+    // Column tracked incrementally: recounting chars from
+    // line start per word was quadratic on a long line
+    // inside the scan cap.
+    let mut col = 0usize;
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if c == '\n' {
             line += 1;
-            line_start = i + 1;
+            col = 0;
             continue;
         }
         if !c.is_alphabetic() || in_ranges(ranges, i) {
+            col += 1;
             continue;
         }
         let start = i;
+        let word_col = col;
+        col += 1;
         let mut end = i + c.len_utf8();
         while let Some(&(j, next)) = chars.peek() {
             if next.is_alphabetic() {
                 end = j + next.len_utf8();
+                col += 1;
                 chars.next();
             } else if next == '\'' || next == '\u{2019}' {
                 // Internal apostrophe only (`don't`, not
@@ -254,6 +263,7 @@ fn tokenize(text: &str, ranges: &[(usize, usize)]) -> Vec<Word> {
                 match lookahead.next() {
                     Some((_, after)) if after.is_alphabetic() => {
                         end = j + next.len_utf8();
+                        col += 1;
                         chars.next();
                     }
                     _ => break,
@@ -268,7 +278,7 @@ fn tokenize(text: &str, ranges: &[(usize, usize)]) -> Vec<Word> {
             start,
             end,
             line,
-            col: text[line_start..start].chars().count(),
+            col: word_col,
         });
     }
     words
@@ -474,6 +484,16 @@ fn is_participle(word: &str) -> bool {
         && (IRREGULAR_PARTICIPLES.contains(&word) || (word.len() > 3 && word.ends_with("ed")))
 }
 
+/// Two words are adjacent for pair rules when only
+/// whitespace (at most one line break) separates them.
+fn adjacent(scanned: &str, a: &Word, b: &Word) -> bool {
+    let gap = &scanned[a.end..b.start];
+    !gap.is_empty()
+        && gap.chars().all(|c| c.is_whitespace())
+        && gap.matches('\n').count() <= 1
+        && gap.chars().count() <= 4
+}
+
 /// Check `text` for the grammar patterns above.
 pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
     let max_findings = options.max_findings.clamp(1, MAX_GRAMMAR_FINDINGS);
@@ -567,10 +587,11 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
 
         let Some(next) = next else { continue };
         let n = next.lower.as_str();
-        // Pair rules only within a sentence-ish gap: the
-        // next word must be close (no paragraph break).
-        let gap = &scanned[word.end..next.start];
-        if gap.contains("\n\n") || gap.chars().count() > 4 {
+        // Pair rules only across a whitespace gap within a
+        // sentence: "a. Apple" / "could. Of" flagged across
+        // the full stop because the gap was merely short
+        // (proof14).
+        if !adjacent(scanned, word, next) {
             continue;
         }
 
@@ -640,7 +661,10 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
             }
             ("amount", "of") => words
                 .get(idx + 2)
-                .filter(|third| COUNTABLE_PLURALS.contains(&third.lower.as_str()))
+                .filter(|third| {
+                    COUNTABLE_PLURALS.contains(&third.lower.as_str())
+                        && adjacent(scanned, next, third)
+                })
                 .map(|_| {
                     (
                         "number",
@@ -685,7 +709,7 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
             } else if n.ends_with("ly") {
                 words
                     .get(idx + 2)
-                    .filter(|third| is_participle(&third.lower))
+                    .filter(|third| is_participle(&third.lower) && adjacent(scanned, next, third))
             } else {
                 None
             };
@@ -719,6 +743,9 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
                     .iter()
                     .zip(phrase.iter())
                     .all(|(word, want)| word.lower == *want)
+                    && window
+                        .windows(2)
+                        .all(|pair| adjacent(scanned, &pair[0], &pair[1]))
                 {
                     let first = &window[0];
                     let last = &window[window.len() - 1];
@@ -792,7 +819,7 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
 
     // Repeated terminal punctuation and unbalanced quotes,
     // per paragraph (blank-line separated), code skipped.
-    let mut quote_positions: Vec<usize> = Vec::new();
+    let mut quote_positions: Vec<(usize, usize, usize)> = Vec::new();
     let mut line_no = 0usize;
     let mut line_start = 0usize;
     for line in scanned.split_inclusive('\n') {
@@ -800,25 +827,28 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
         if line.trim().is_empty() {
             if quote_positions.len() % 2 == 1 {
                 if let Some(&pos) = quote_positions.last() {
-                    push_quote_finding(&mut report, scanned, pos, &mut push);
+                    push_quote_finding(&mut report, pos, &mut push);
                 }
             }
             quote_positions.clear();
         } else {
             if !in_ranges(&ranges, line_start) {
-                for (j, c) in line.char_indices() {
+                for (col, (j, c)) in line.char_indices().enumerate() {
                     let pos = line_start + j;
                     if in_ranges(&ranges, pos) {
                         continue;
                     }
                     if c == '"' {
-                        quote_positions.push(pos);
+                        quote_positions.push((pos, line_no, col));
                     }
                 }
                 // Repeated punctuation runs: !! ?? ,, and
                 // .. (but not the ellipsis ...).
                 let bytes = line.as_bytes();
                 let mut j = 0usize;
+                // Char column tracked incrementally (recount
+                // from line start per run was quadratic).
+                let mut col = 0usize;
                 while j < bytes.len() {
                     let b = bytes[j];
                     if matches!(b, b'!' | b'?' | b',' | b'.') {
@@ -841,14 +871,18 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
                                     start: pos,
                                     end: line_start + k,
                                     line: line_no,
-                                    col: line[..j].chars().count(),
+                                    col,
                                     message: format!("repeated punctuation \"{}\"", &line[j..k]),
                                     suggestion: Some((b as char).to_string()),
                                 },
                             );
                         }
+                        col += run;
                         j = k;
                     } else {
+                        if b & 0xC0 != 0x80 {
+                            col += 1;
+                        }
                         j += 1;
                     }
                 }
@@ -859,7 +893,7 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
     }
     if quote_positions.len() % 2 == 1 {
         if let Some(&pos) = quote_positions.last() {
-            push_quote_finding(&mut report, scanned, pos, &mut push);
+            push_quote_finding(&mut report, pos, &mut push);
         }
     }
 
@@ -901,17 +935,12 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
 
 fn push_quote_finding(
     report: &mut GrammarReport,
-    text: &str,
-    pos: usize,
+    (pos, line, col): (usize, usize, usize),
     push: &mut dyn FnMut(&mut GrammarReport, GrammarFinding),
 ) {
-    let before = &text[..pos];
-    let line = before.matches('\n').count();
-    let col = before
-        .rsplit('\n')
-        .next()
-        .map(|l| l.chars().count())
-        .unwrap_or(0);
+    // Line/col were recorded when the quote was seen;
+    // rescanning the whole prefix per paragraph was
+    // quadratic on quote floods.
     push(
         report,
         GrammarFinding {
@@ -1039,5 +1068,56 @@ mod tests {
         let report = check("\0\u{202e} they was \u{1f600} dont");
         assert!(report.words_checked >= 3);
         assert!(check("").is_clean());
+    }
+
+    #[test]
+    fn proof6_grammar_long_line_and_quote_floods_linear() {
+        // Column recount per word / prefix rescan per
+        // paragraph made capped 1 MiB inputs quadratic.
+        let report = check(&"a ".repeat(200_000));
+        assert_eq!(report.words_checked, 200_000);
+        let report = check(&"\"x\n\n".repeat(50_000));
+        assert!(report.findings.iter().all(|f| f.col <= 1));
+        let report = check(&"!! ".repeat(100_000));
+        assert!(report.truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_truncated_report_not_clean() {
+        let text = format!("{}a apple.", "Clean. ".repeat(200_000));
+        let report = check_grammar(&text, &GrammarOptions::default());
+        assert!(report.truncated);
+        assert!(!report.is_clean(), "unscanned tail claimed clean");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_pair_rules_do_not_cross_boundaries() {
+        for text in [
+            "a. Apple fell.",
+            "could. Of course.",
+            "due to\n\nthe fact that x",
+        ] {
+            let report = check_grammar(text, &GrammarOptions::default());
+            assert!(
+                report.findings.iter().all(|f| !matches!(
+                    f.rule,
+                    GrammarRule::ArticleAgreement | GrammarRule::CouldOf | GrammarRule::Wordiness
+                )),
+                "{text:?}: {:?}",
+                report.findings
+            );
+        }
+        // Same-sentence forms still flag.
+        let report = check_grammar("a apple and could of", &GrammarOptions::default());
+        assert!(report.count(GrammarRule::ArticleAgreement) >= 1);
+        assert!(report.count(GrammarRule::CouldOf) >= 1);
     }
 }

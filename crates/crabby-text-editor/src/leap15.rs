@@ -77,6 +77,17 @@ pub const MAX_INDEX_WORDS: usize = 200_000;
 pub const MAX_INDEX_WORD_CHARS: usize = 32;
 /// Cap on hits stored by one spell-index search.
 pub const MAX_INDEX_HITS: usize = 1_000;
+/// Cap on total (variant -> word) entries in one
+/// [`DeleteIndex`]: the per-word variant cap times the word
+/// cap was an unbounded product (200k 32-char words at depth
+/// 3 would store ~800M entries).
+pub const MAX_INDEX_ENTRIES: usize = 1_000_000;
+/// Cap on bytes one [`AhoCorasick::replace_all`] may emit:
+/// match count times replacement length was unbounded.
+pub const MAX_AC_REPLACE_BYTES: usize = 16 * 1024 * 1024;
+/// Cap on total bytes [`align_columns_width`] may emit by
+/// padding; column widths are scaled down past it.
+pub const MAX_ALIGN_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 fn snap_down(text: &str, mut offset: usize) -> usize {
     offset = offset.min(text.len());
@@ -988,17 +999,77 @@ pub fn to_nfkd(text: &str) -> String {
 }
 
 pub fn is_normalized(text: &str, form: NormForm) -> bool {
-    normalize(text, form) == text
+    // Over the cap normalize() returns its input unchanged,
+    // so every over-cap string claimed to be normalized in
+    // every form. Fail closed (proof14).
+    text.chars().take(MAX_LEAP15_CHARS + 1).count() <= MAX_LEAP15_CHARS
+        && normalize(text, form) == text
+}
+
+/// Streaming decomposed-normal-form comparison (proof16):
+/// `normalize` returns over-cap input unchanged, so
+/// equivalence of long strings compared the raw forms and
+/// reported canonically identical text as different.
+/// Decompose segment by segment instead — a segment is a
+/// starter plus its following combining marks, and
+/// canonical ordering never moves marks across a starter,
+/// so segment-wise decomposition equals whole-string NFD/
+/// NFKD without materialising either side.
+fn decomposed_equivalent(a: &str, b: &str, compat: bool) -> bool {
+    struct Stream<'a> {
+        chars: std::iter::Peekable<std::str::Chars<'a>>,
+        buffer: std::collections::VecDeque<char>,
+        compat: bool,
+    }
+    impl Stream<'_> {
+        fn next_char(&mut self) -> Option<char> {
+            while self.buffer.is_empty() {
+                let first = self.chars.next()?;
+                let mut segment = vec![first];
+                while let Some(&c) = self.chars.peek() {
+                    if combining_class(c) == 0 {
+                        break;
+                    }
+                    segment.push(c);
+                    self.chars.next();
+                }
+                let mut decomposed = Vec::new();
+                for c in segment {
+                    decompose_char(c, self.compat, &mut decomposed, 0);
+                }
+                canonical_order(&mut decomposed);
+                self.buffer.extend(decomposed);
+            }
+            self.buffer.pop_front()
+        }
+    }
+    let mut sa = Stream {
+        chars: a.chars().peekable(),
+        buffer: Default::default(),
+        compat,
+    };
+    let mut sb = Stream {
+        chars: b.chars().peekable(),
+        buffer: Default::default(),
+        compat,
+    };
+    loop {
+        match (sa.next_char(), sb.next_char()) {
+            (None, None) => return true,
+            (x, y) if x == y && x.is_some() => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Canonically equivalent (same NFD) within the bounded table.
 pub fn canonically_equivalent(a: &str, b: &str) -> bool {
-    a == b || to_nfd(a) == to_nfd(b)
+    a == b || decomposed_equivalent(a, b, false)
 }
 
 /// Compatibility equivalent (same NFKD) within the bounded table.
 pub fn compatibly_equivalent(a: &str, b: &str) -> bool {
-    a == b || to_nfkd(a) == to_nfkd(b)
+    a == b || decomposed_equivalent(a, b, true)
 }
 
 /// Counts-only normalization audit of a text.
@@ -1861,36 +1932,47 @@ pub fn width_with_tabs(text: &str, tab_width: usize, ambiguous: AmbiguousWidth) 
     widest.max(col)
 }
 
-/// Expand tabs to spaces at tab stops. Output capped; input
-/// beyond the cap is copied verbatim so text is never lost.
-pub fn expand_tabs(text: &str, tab_width: usize, ambiguous: AmbiguousWidth) -> String {
+/// Expand tabs to spaces at tab stops. Refuses when the
+/// expansion would exceed [`MAX_LEAP15_CHARS`] bytes
+/// (proof18: the documented output cap did not exist, so
+/// 1M tabs at width 64 produced 64 MB).
+pub fn expand_tabs(
+    text: &str,
+    tab_width: usize,
+    ambiguous: AmbiguousWidth,
+) -> Result<String, String> {
     let tab = tab_width.clamp(1, 64);
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(MAX_LEAP15_CHARS));
     let mut col = 0usize;
-    for (i, c) in text.chars().enumerate() {
-        if i >= MAX_LEAP15_CHARS {
-            out.push(c);
-            continue;
-        }
+    for c in text.chars() {
         match c {
             '\t' => {
                 let n = tab - (col % tab);
+                if out.len().saturating_add(n) > MAX_LEAP15_CHARS {
+                    return Err("expanded text exceeds cap".to_string());
+                }
                 for _ in 0..n {
                     out.push(' ');
                 }
                 col = col.saturating_add(n);
             }
             '\n' | '\r' => {
+                if out.len() >= MAX_LEAP15_CHARS {
+                    return Err("expanded text exceeds cap".to_string());
+                }
                 out.push(c);
                 col = 0;
             }
             _ => {
+                if out.len().saturating_add(c.len_utf8()) > MAX_LEAP15_CHARS {
+                    return Err("expanded text exceeds cap".to_string());
+                }
                 out.push(c);
                 col = col.saturating_add(display_char_width(c, ambiguous));
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Truncate to at most `max_width` columns, appending
@@ -1905,10 +1987,24 @@ pub fn truncate_to_width(
     ellipsis: &str,
     ambiguous: AmbiguousWidth,
 ) -> String {
-    if string_width(text, ambiguous) <= max_width {
+    // Exact width up to the limit (proof16: string_width's
+    // capped scan hid wide chars past 1M zero-width marks,
+    // returning over-limit text untruncated). Stops as
+    // soon as the limit is exceeded.
+    let width_up_to = |s: &str, limit: usize| {
+        let mut w = 0usize;
+        for c in s.chars() {
+            w = w.saturating_add(display_char_width(c, ambiguous));
+            if w > limit {
+                break;
+            }
+        }
+        w
+    };
+    if width_up_to(text, max_width) <= max_width {
         return text.to_string();
     }
-    let ell_w = string_width(ellipsis, ambiguous);
+    let ell_w = width_up_to(ellipsis, max_width);
     if ell_w > max_width {
         // Fit a prefix of the ellipsis itself.
         let mut out = String::new();
@@ -1939,6 +2035,12 @@ pub fn truncate_to_width(
         if w.saturating_add(cw) > budget {
             break;
         }
+        // Zero-width bloat guard: a hostile run of marks
+        // is one huge cluster of width 0; copying it made
+        // the "truncated" output as large as the input.
+        if out.len() + (next - off) > budget.saturating_mul(8) + 8192 {
+            break;
+        }
         out.push_str(&text[off..next]);
         w += cw;
         off = next;
@@ -1958,6 +2060,9 @@ pub enum Align {
 /// Pad `text` with `fill` (assumed width 1; a wide/zero fill is
 /// replaced by space) to exactly `width` columns. Text already
 /// at/over width is returned unchanged (never truncated here).
+/// `width` is clamped to [`MAX_LEAP15_CHARS`]: an unclamped
+/// hostile width overflowed the capacity arithmetic and then
+/// allocated without bound.
 pub fn pad_to_width(
     text: &str,
     width: usize,
@@ -1965,6 +2070,7 @@ pub fn pad_to_width(
     fill: char,
     ambiguous: AmbiguousWidth,
 ) -> String {
+    let width = width.min(MAX_LEAP15_CHARS);
     let w = string_width(text, ambiguous);
     if w >= width {
         return text.to_string();
@@ -2006,6 +2112,32 @@ pub fn align_columns_width(
     for row in rows {
         for (i, cell) in row.iter().take(cols).enumerate() {
             widths[i] = widths[i].max(string_width(cell, ambiguous));
+        }
+    }
+    // Padding budget: one hostile wide cell otherwise pads
+    // every missing/short cell in its column for every row
+    // (rows x cols x width output from a small input). Cap
+    // each column's pad width so total padded output stays
+    // bounded; cells themselves are never truncated. The
+    // separator gets the other half of the budget
+    // (proof16: rows x cols joins of a huge separator
+    // amplified a tiny input past the cap unchecked).
+    let mut separator = separator;
+    if !rows.is_empty() && cols > 0 {
+        let per_col = (MAX_ALIGN_OUTPUT_BYTES / 2 / rows.len() / cols).max(1);
+        for w in &mut widths {
+            *w = (*w).min(per_col);
+        }
+        if cols > 1 {
+            let joins = rows.len().saturating_mul(cols - 1);
+            let per_join = MAX_ALIGN_OUTPUT_BYTES / 2 / joins.max(1);
+            if separator.len() > per_join {
+                let mut end = per_join;
+                while end > 0 && !separator.is_char_boundary(end) {
+                    end -= 1;
+                }
+                separator = &separator[..end];
+            }
         }
     }
     rows.iter()
@@ -2124,6 +2256,7 @@ impl AcReport {
 struct AcNode {
     next: HashMap<char, usize>,
     fail: usize,
+    depth: usize,
     /// Pattern ids ending exactly at this node.
     out: Vec<usize>,
     /// Nearest fail-ancestor with non-empty `out`.
@@ -2139,6 +2272,11 @@ pub struct AhoCorasick {
     /// duplicates; duplicates are counted, not re-inserted).
     patterns: Vec<String>,
     pattern_char_lens: Vec<usize>,
+    /// Node where each pattern ends (proof18 aggregated
+    /// counting via fail-link visit propagation).
+    pattern_nodes: Vec<usize>,
+    /// Node indices by depth, deepest first.
+    nodes_by_depth_desc: Vec<usize>,
     options: AcOptions,
     pub duplicates_skipped: usize,
 }
@@ -2169,6 +2307,8 @@ impl AhoCorasick {
             nodes: vec![AcNode::default()],
             patterns: Vec::new(),
             pattern_char_lens: Vec::new(),
+            pattern_nodes: Vec::new(),
+            nodes_by_depth_desc: Vec::new(),
             options,
             duplicates_skipped: 0,
         };
@@ -2194,7 +2334,11 @@ impl AhoCorasick {
                     Some(&n) => n,
                     None => {
                         let n = ac.nodes.len();
-                        ac.nodes.push(AcNode::default());
+                        let depth = ac.nodes[node].depth + 1;
+                        ac.nodes.push(AcNode {
+                            depth,
+                            ..AcNode::default()
+                        });
                         ac.nodes[node].next.insert(c, n);
                         n
                     }
@@ -2202,8 +2346,12 @@ impl AhoCorasick {
                 node = next;
             }
             ac.nodes[node].out.push(id);
+            ac.pattern_nodes.push(node);
         }
         ac.build_fail_links();
+        ac.nodes_by_depth_desc = (0..ac.nodes.len()).collect();
+        ac.nodes_by_depth_desc
+            .sort_by_key(|&n| std::cmp::Reverse(ac.nodes[n].depth));
         Ok(ac)
     }
 
@@ -2288,45 +2436,97 @@ impl AhoCorasick {
             }
             byte_offsets.push(off);
         }
-        for (i, &raw) in chars.iter().enumerate() {
-            let c = fold_char(raw, insensitive);
-            loop {
-                if let Some(&n) = self.nodes[state].next.get(&c) {
-                    state = n;
-                    break;
+        if self.options.whole_word {
+            for (i, &raw) in chars.iter().enumerate() {
+                let c = fold_char(raw, insensitive);
+                loop {
+                    if let Some(&n) = self.nodes[state].next.get(&c) {
+                        state = n;
+                        break;
+                    }
+                    if state == 0 {
+                        break;
+                    }
+                    state = self.nodes[state].fail;
                 }
-                if state == 0 {
-                    break;
-                }
-                state = self.nodes[state].fail;
-            }
-            // Emit outputs at state and via dict links.
-            let mut node = Some(state);
-            while let Some(n) = node {
-                for &pid in &self.nodes[n].out {
-                    let plen = self.pattern_char_lens[pid];
-                    let start_char = i + 1 - plen;
-                    if self.options.whole_word {
+                let mut node = Some(state);
+                while let Some(n) = node {
+                    for &pid in &self.nodes[n].out {
+                        let plen = self.pattern_char_lens[pid];
+                        let start_char = i + 1 - plen;
                         let before_ok =
                             start_char == 0 || !Self::is_word_char(chars[start_char - 1]);
                         let after_ok = i + 1 >= chars.len() || !Self::is_word_char(chars[i + 1]);
                         if !before_ok || !after_ok {
                             continue;
                         }
+                        report.total += 1;
+                        report.per_pattern[pid] += 1;
+                        if report.matches.len() < MAX_AC_MATCHES {
+                            report.matches.push(AcMatch {
+                                pattern: pid,
+                                start: byte_offsets[start_char],
+                                end: byte_offsets[i + 1],
+                            });
+                        } else {
+                            report.truncated = true;
+                        }
                     }
-                    report.total += 1;
-                    report.per_pattern[pid] += 1;
-                    if report.matches.len() < MAX_AC_MATCHES {
-                        report.matches.push(AcMatch {
-                            pattern: pid,
-                            start: byte_offsets[start_char],
-                            end: byte_offsets[i + 1],
-                        });
-                    } else {
-                        report.truncated = true;
+                    node = self.nodes[n].dict_link;
+                }
+            }
+        } else {
+            // Aggregated counting (proof18): enumerating
+            // every output-link match to count them was
+            // matches x patterns on suffix-pattern floods.
+            // Count state visits, propagate them down fail
+            // links deepest-first, and read per-pattern
+            // totals off pattern nodes. Stored matches are
+            // enumerated only until the cap fills.
+            let mut visits = vec![0usize; self.nodes.len()];
+            for (i, &raw) in chars.iter().enumerate() {
+                let c = fold_char(raw, insensitive);
+                loop {
+                    if let Some(&n) = self.nodes[state].next.get(&c) {
+                        state = n;
+                        break;
+                    }
+                    if state == 0 {
+                        break;
+                    }
+                    state = self.nodes[state].fail;
+                }
+                visits[state] += 1;
+                if report.matches.len() < MAX_AC_MATCHES {
+                    let mut node = Some(state);
+                    while let Some(n) = node {
+                        for &pid in &self.nodes[n].out {
+                            if report.matches.len() >= MAX_AC_MATCHES {
+                                break;
+                            }
+                            let plen = self.pattern_char_lens[pid];
+                            report.matches.push(AcMatch {
+                                pattern: pid,
+                                start: byte_offsets[i + 1 - plen],
+                                end: byte_offsets[i + 1],
+                            });
+                        }
+                        node = self.nodes[n].dict_link;
                     }
                 }
-                node = self.nodes[n].dict_link;
+            }
+            for &n in &self.nodes_by_depth_desc {
+                if n != 0 {
+                    let fail = self.nodes[n].fail;
+                    visits[fail] += visits[n];
+                }
+            }
+            for (pid, &node) in self.pattern_nodes.iter().enumerate() {
+                report.per_pattern[pid] = visits[node];
+            }
+            report.total = report.per_pattern.iter().sum();
+            if report.total > report.matches.len() {
+                report.truncated = true;
             }
         }
         report.matches.sort_by(|a, b| {
@@ -2360,6 +2560,28 @@ impl AhoCorasick {
             return Err("text too large for multi-pattern replace".to_string());
         }
         let report = self.search(text);
+        if report.truncated {
+            // Stored matches are capped; replacing only those
+            // would return Ok with the tail silently
+            // unreplaced.
+            return Err(
+                "too many matches for multi-pattern replace; narrow the patterns".to_string(),
+            );
+        }
+        // Budget the output before building it: matches x
+        // replacement length was an unbounded allocation.
+        let mut cursor = 0usize;
+        let mut budget = text.len();
+        for m in &report.matches {
+            if m.start < cursor {
+                continue;
+            }
+            budget = budget.saturating_add(replacements[m.pattern].len());
+            if budget > MAX_AC_REPLACE_BYTES {
+                return Err("multi-pattern replace output exceeds cap".to_string());
+            }
+            cursor = m.end;
+        }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         let mut made = 0usize;
@@ -2606,6 +2828,15 @@ pub fn idna_encode_label(label: &str) -> Result<String, String> {
     if normalized.starts_with('-') || normalized.ends_with('-') {
         return Err("label must not start or end with '-'".to_string());
     }
+    // Basic (ASCII) chars are copied verbatim into the
+    // A-label by punycode, so they must be LDH themselves
+    // (proof16: "a bé" encoded to an A-label with a space).
+    if normalized
+        .chars()
+        .any(|c| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '-'))
+    {
+        return Err("label contains non-LDH characters".to_string());
+    }
     let encoded = format!("xn--{}", punycode_encode(&normalized)?);
     if encoded.len() > 63 {
         return Err("encoded label exceeds 63 bytes".to_string());
@@ -2630,7 +2861,13 @@ fn validate_ldh_label(label: &str) -> Result<(), String> {
 /// round-trip, catching forged/non-canonical forms); other
 /// labels pass through after LDH validation.
 pub fn idna_decode_label(label: &str) -> Result<String, String> {
-    if let Some(rest) = label.strip_prefix("xn--") {
+    // DNS is case-insensitive: `XN--…` is the same A-label
+    // (proof16: it passed through undecoded).
+    let rest = label
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+        .map(|_| &label[4..]);
+    if let Some(rest) = rest {
         let decoded = punycode_decode(rest)?;
         if decoded.is_ascii() {
             return Err("xn-- label decodes to plain ASCII".to_string());
@@ -2670,6 +2907,14 @@ pub fn idna_encode_domain(domain: &str) -> Result<String, String> {
 }
 
 pub fn idna_decode_domain(domain: &str) -> Result<String, String> {
+    // Same 253-byte total cap as encode (proof16: decode
+    // returned over-long domains Ok). Checked up front so
+    // a hostile domain is refused before label work; the
+    // decoded form is no longer than the encoded form for
+    // A-labels, and plain labels pass through unchanged.
+    if domain.len() > 253 {
+        return Err("domain exceeds 253 bytes".to_string());
+    }
     let (body, root_dot) = match domain.strip_suffix('.') {
         Some(b) if !b.is_empty() => (b, "."),
         _ => (domain, ""),
@@ -2681,7 +2926,11 @@ pub fn idna_decode_domain(domain: &str) -> Result<String, String> {
     for label in body.split('.') {
         parts.push(idna_decode_label(label)?);
     }
-    Ok(format!("{}{}", parts.join("."), root_dot))
+    let out = format!("{}{}", parts.join("."), root_dot);
+    if out.len() > 253 {
+        return Err("domain exceeds 253 bytes".to_string());
+    }
+    Ok(out)
 }
 
 // ---- Percent-encoding ----------------------------------------------
@@ -2724,16 +2973,22 @@ fn percent_allowed(c: u8, set: PercentSet) -> bool {
 }
 
 /// Percent-encode the UTF-8 bytes of `text` (uppercase hex).
-pub fn percent_encode(text: &str, set: PercentSet) -> String {
+/// Refuses input past [`MAX_CODEC_BYTES`] (proof17: silently
+/// truncating at the cap emitted valid-looking corrupt data,
+/// and could split a UTF-8 scalar).
+pub fn percent_encode(text: &str, set: PercentSet) -> Result<String, String> {
+    if text.len() > MAX_CODEC_BYTES {
+        return Err("input too large".to_string());
+    }
     let mut out = String::with_capacity(text.len());
-    for &b in text.as_bytes().iter().take(MAX_CODEC_BYTES) {
+    for &b in text.as_bytes() {
         if percent_allowed(b, set) {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
     }
-    out
+    Ok(out)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -2795,9 +3050,11 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 /// Base64-encode. `url_safe` selects `-_`; `padding` controls
 /// trailing `=` (URL-safe tokens usually omit it).
-pub fn base64_encode(data: &[u8], url_safe: bool, padding: bool) -> String {
+pub fn base64_encode(data: &[u8], url_safe: bool, padding: bool) -> Result<String, String> {
+    if data.len() > MAX_CODEC_BYTES {
+        return Err("input too large".to_string());
+    }
     let alphabet = if url_safe { B64_URL } else { B64_STD };
-    let data = &data[..data.len().min(MAX_CODEC_BYTES)];
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -2817,7 +3074,7 @@ pub fn base64_encode(data: &[u8], url_safe: bool, padding: bool) -> String {
             out.push('=');
         }
     }
-    out
+    Ok(out)
 }
 
 fn b64_val(b: u8, url_safe: bool) -> Option<u32> {
@@ -2902,16 +3159,19 @@ pub fn base64_decode(text: &str, url_safe: bool) -> Result<Vec<u8>, String> {
 
 // ---- Hex ------------------------------------------------------------
 
-pub fn hex_encode(data: &[u8], uppercase: bool) -> String {
-    let mut out = String::with_capacity(data.len().min(MAX_CODEC_BYTES) * 2);
-    for &b in data.iter().take(MAX_CODEC_BYTES) {
+pub fn hex_encode(data: &[u8], uppercase: bool) -> Result<String, String> {
+    if data.len() > MAX_CODEC_BYTES {
+        return Err("input too large".to_string());
+    }
+    let mut out = String::with_capacity(data.len() * 2);
+    for &b in data {
         out.push_str(&if uppercase {
             format!("{b:02X}")
         } else {
             format!("{b:02x}")
         });
     }
-    out
+    Ok(out)
 }
 
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
@@ -3150,8 +3410,19 @@ impl BkTree {
 
 /// All strings obtained by deleting up to `depth` chars from
 /// `word` (including `word` itself at depth 0), deduplicated
-/// and sorted. Capped: depth clamped to 3, results to 4,096.
+/// and sorted. Capped: depth clamped to 3, results to 8,192
+/// (enough for every word/query the delete index accepts at
+/// depth 3: a 35-char query has 7,176 variants; the old 4,096
+/// cap silently dropped variants and broke the index's
+/// no-false-negatives guarantee, proof14).
+/// Words over 64 chars return only themselves: generating
+/// thousands of near-copies of a huge word was an unbounded
+/// allocation, and the indexes reject words over
+/// [`MAX_INDEX_WORD_CHARS`] anyway.
 pub fn deletion_variants(word: &str, depth: usize) -> Vec<String> {
+    if word.chars().take(65).count() > 64 {
+        return vec![word.to_string()];
+    }
     let depth = depth.min(3);
     let mut seen: HashSet<String> = HashSet::new();
     let mut frontier: Vec<String> = vec![word.to_string()];
@@ -3164,12 +3435,12 @@ pub fn deletion_variants(word: &str, depth: usize) -> Vec<String> {
                 let variant: String = chars[..i].iter().chain(&chars[i + 1..]).collect();
                 if seen.insert(variant.clone()) {
                     next.push(variant);
-                    if seen.len() >= 4_096 {
+                    if seen.len() >= 8_192 {
                         break;
                     }
                 }
             }
-            if seen.len() >= 4_096 {
+            if seen.len() >= 8_192 {
                 break;
             }
         }
@@ -3209,6 +3480,7 @@ impl DeleteIndex {
             max_depth,
         };
         let mut stats = IndexBuildStats::default();
+        let mut entries = 0usize;
         for word in words {
             if word.is_empty() {
                 stats.skipped_empty += 1;
@@ -3226,10 +3498,33 @@ impl DeleteIndex {
                 stats.skipped_over_cap += 1;
                 continue;
             }
+            // Estimate the variant count first (sum of
+            // binomial terms, capped like the generator) so
+            // over-budget words are skipped without paying
+            // to generate thousands of strings.
+            let n = word.chars().count();
+            let mut estimate = 1usize;
+            let mut term = 1usize;
+            for k in 1..=max_depth {
+                term = term * (n + 1 - k) / k;
+                estimate = estimate.saturating_add(term).min(8_192);
+            }
+            if entries.saturating_add(estimate) > MAX_INDEX_ENTRIES {
+                stats.skipped_over_cap += 1;
+                continue;
+            }
+            let variants = deletion_variants(word, max_depth);
+            if entries.saturating_add(variants.len()) > MAX_INDEX_ENTRIES {
+                // Aggregate entry budget (see the constant):
+                // reported as over-cap, never silently stored.
+                stats.skipped_over_cap += 1;
+                continue;
+            }
+            entries += variants.len();
             let id = index.words.len();
             index.words.push(word.to_string());
             index.word_set.insert(word.to_string());
-            for variant in deletion_variants(word, max_depth) {
+            for variant in variants {
                 index.map.entry(variant).or_default().push(id);
             }
             stats.inserted += 1;
@@ -3537,8 +3832,11 @@ mod tests {
         assert_eq!(width_with_tabs("a\tb", 4, Narrow), 5);
         assert_eq!(width_with_tabs("ab\nabcd", 4, Narrow), 4);
         assert_eq!(width_with_tabs("\t", 8, Narrow), 8);
-        assert_eq!(expand_tabs("a\tb", 4, Narrow), "a   b");
-        assert_eq!(expand_tabs("\u{3042}\tb", 4, Narrow), "\u{3042}  b");
+        assert_eq!(expand_tabs("a\tb", 4, Narrow).unwrap(), "a   b");
+        assert_eq!(
+            expand_tabs("\u{3042}\tb", 4, Narrow).unwrap(),
+            "\u{3042}  b"
+        );
         // tab_width 0 clamps instead of dividing by zero.
         assert_eq!(width_with_tabs("a\tb", 0, Narrow), 3);
         let r = width_report("\u{3042}\u{3044}\nabc\t", 4);
@@ -3758,15 +4056,18 @@ mod tests {
     #[test]
     fn percent_codec() {
         assert_eq!(
-            percent_encode("a b/c?d", PercentSet::Unreserved),
+            percent_encode("a b/c?d", PercentSet::Unreserved).unwrap(),
             "a%20b%2Fc%3Fd"
         );
         assert_eq!(
-            percent_encode("caf\u{00E9}", PercentSet::Unreserved),
+            percent_encode("caf\u{00E9}", PercentSet::Unreserved).unwrap(),
             "caf%C3%A9"
         );
-        assert_eq!(percent_encode("a!b", PercentSet::Component), "a!b");
-        assert_eq!(percent_encode("a!b", PercentSet::Unreserved), "a%21b");
+        assert_eq!(percent_encode("a!b", PercentSet::Component).unwrap(), "a!b");
+        assert_eq!(
+            percent_encode("a!b", PercentSet::Unreserved).unwrap(),
+            "a%21b"
+        );
         assert_eq!(percent_decode("%41%42").unwrap(), b"AB");
         assert_eq!(percent_decode_utf8("caf%C3%A9").unwrap(), "caf\u{00E9}");
         assert_eq!(percent_decode("a+b").unwrap(), b"a+b");
@@ -3788,12 +4089,12 @@ mod tests {
             ("fooba", "Zm9vYmE="),
             ("foobar", "Zm9vYmFy"),
         ] {
-            assert_eq!(base64_encode(raw.as_bytes(), false, true), enc);
+            assert_eq!(base64_encode(raw.as_bytes(), false, true).unwrap(), enc);
             assert_eq!(base64_decode(enc, false).unwrap(), raw.as_bytes());
         }
-        assert_eq!(base64_encode(&[0xFB, 0xFF], false, true), "+/8=");
-        assert_eq!(base64_encode(&[0xFB, 0xFF], true, true), "-_8=");
-        assert_eq!(base64_encode(b"f", true, false), "Zg");
+        assert_eq!(base64_encode(&[0xFB, 0xFF], false, true).unwrap(), "+/8=");
+        assert_eq!(base64_encode(&[0xFB, 0xFF], true, true).unwrap(), "-_8=");
+        assert_eq!(base64_encode(b"f", true, false).unwrap(), "Zg");
         assert_eq!(base64_decode("Zg", false).unwrap(), b"f");
         assert!(base64_decode("Zg=", false).is_err()); // wrong padding
         assert!(base64_decode("Z===", false).is_err());
@@ -3804,14 +4105,17 @@ mod tests {
         assert_eq!(base64_decode("-_8=", true).unwrap(), vec![0xFB, 0xFF]);
         // Binary round-trip.
         let data: Vec<u8> = (0..=255u8).collect();
-        let enc = base64_encode(&data, true, false);
+        let enc = base64_encode(&data, true, false).unwrap();
         assert_eq!(base64_decode(&enc, true).unwrap(), data);
     }
 
     #[test]
     fn hex_codec() {
-        assert_eq!(hex_encode(&[0xDE, 0xAD, 0xBE, 0xEF], false), "deadbeef");
-        assert_eq!(hex_encode(&[0xDE, 0xAD], true), "DEAD");
+        assert_eq!(
+            hex_encode(&[0xDE, 0xAD, 0xBE, 0xEF], false).unwrap(),
+            "deadbeef"
+        );
+        assert_eq!(hex_encode(&[0xDE, 0xAD], true).unwrap(), "DEAD");
         assert_eq!(
             hex_decode("deadBEEF").unwrap(),
             vec![0xDE, 0xAD, 0xBE, 0xEF]
@@ -3947,5 +4251,77 @@ mod tests {
         assert!(!width_report(secret, 4).summary().contains(secret));
         let ac = AhoCorasick::build(&[secret], AcOptions::default()).unwrap();
         assert!(!ac.search(secret).summary().contains(secret));
+    }
+
+    #[test]
+    fn proof6_pad_align_and_index_amplification_bounded() {
+        // Width arithmetic overflowed / allocated without cap.
+        let padded = pad_to_width("é", usize::MAX, Align::Left, ' ', AmbiguousWidth::Narrow);
+        assert_eq!(padded.chars().count(), MAX_LEAP15_CHARS);
+        // Missing cells were padded to a hostile column width
+        // for every row: output amplification.
+        let mut rows: Vec<Vec<String>> = vec![vec!["a".repeat(50_000); 64]];
+        rows.extend((0..19).map(|_| Vec::new()));
+        let out = align_columns_width(&rows, &[], " ", AmbiguousWidth::Narrow);
+        let total: usize = out.iter().map(|r| r.len()).sum();
+        assert!(total < 20 * 1024 * 1024, "aligned output {total} bytes");
+        // Deletion variants of a huge word copied it thousands
+        // of times; overlong words now return only themselves.
+        let huge = "a".repeat(100_000);
+        assert_eq!(deletion_variants(&huge, 3), vec![huge]);
+        // Index build had no aggregate entry budget: 300
+        // distinct 32-char words at depth 3 stored ~1.2M entries.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (b'a' + (state % 26) as u8) as char
+        };
+        let words: Vec<String> = (0..300)
+            .map(|_| (0..32).map(|_| next()).collect())
+            .collect();
+        let (index, stats) = DeleteIndex::build(words.iter().map(|w| w.as_str()), 3);
+        assert!(
+            index.entry_count() <= MAX_INDEX_ENTRIES,
+            "{}",
+            index.entry_count()
+        );
+        assert!(stats.skipped_over_cap > 0);
+    }
+
+    #[test]
+    fn proof6_ac_replace_all_not_silently_partial() {
+        // Past the stored-match cap the old code returned Ok
+        // with the tail unreplaced.
+        let ac = AhoCorasick::build(&["a"], AcOptions::default()).unwrap();
+        assert!(ac.replace_all(&"a".repeat(200_000), &["b"]).is_err());
+        // Replacement amplification had no output budget.
+        assert!(ac
+            .replace_all(&"a".repeat(1_000), &[&"x".repeat(20_000)])
+            .is_err());
+        let ok = ac.replace_all("aaa", &["b"]).unwrap();
+        assert_eq!(ok.output, "bbb");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_delete_index_radius3_no_false_negative() {
+        let word = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        let (index, stats) = DeleteIndex::build([word], 3);
+        assert_eq!(stats.inserted, 1);
+        let report = index.search("abcdefghijklmnopqrstuvwxyzABC", 3);
+        assert_eq!(report.total, 1, "hits {:?}", report.hits);
+        assert_eq!(report.hits[0].distance, 3);
+    }
+    #[test]
+    fn proof14_is_normalized_over_cap_fails_closed() {
+        let text = "e\u{301}".repeat(600_000);
+        assert!(!is_normalized(&text, NormForm::Nfc));
+        let text = "a".repeat(MAX_LEAP15_CHARS + 1);
+        assert!(!is_normalized(&text, NormForm::Nfc));
     }
 }

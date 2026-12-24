@@ -662,6 +662,7 @@ impl App {
                     self.navigate(path);
                 }
             }
+
             _ => return false,
         }
         true
@@ -780,20 +781,35 @@ impl App {
     /// Reopen the most recently closed tab (Ctrl+Shift+T),
     /// restoring its folder, history, pin, and title.
     pub(crate) fn reopen_closed_tab(&mut self) {
+        if self.tabs.tabs().len() >= MAX_TABS {
+            // TabBar::open at the cap returns the active id;
+            // inserting state for it would clobber that tab.
+            self.tab().status = "Tab limit reached — close a tab first".to_string();
+            return;
+        }
         let Some(mut closed) = self.closed_tabs.pop() else {
             self.tab().status = crate::i18n::t("tab.no_closed");
             return;
         };
         closed.normalize();
+        // The folder may have been deleted since the tab was
+        // closed (possibly in a previous run): prune dead
+        // history instead of reopening into a dead folder.
+        let fallback = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        closed.prune_missing(|p| p.is_dir(), &fallback);
         let title = closed
             .title
             .clone()
             .unwrap_or_else(|| closed.path.display().to_string());
         let id = self.tabs.open(&title);
         self.tabs.set_pinned(id, closed.pinned);
+        self.tabs.set_locked(id, closed.locked);
         let mut state = TabState::new(closed.path.clone());
-        state.history = closed.history;
+        state.history = closed.history.clone();
         state.hist_idx = closed.hist_idx;
+        state.current = closed.path.clone();
+        state.scroll = closed.view_state.scroll_px as f32;
+        state.selected = closed.view_state.selected.iter().cloned().collect();
         self.states.insert(id, state);
         self.search.set_text("");
         self.reload();
@@ -3299,6 +3315,38 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 prompt: None,
             });
         }
+        "archive-search" => {
+            // Whole-archive search results over a seeded
+            // listing: ranked hits with full in-archive paths,
+            // the folder underneath untouched.
+            let entry = |name: &str, size: u64| crabby_core::archive::ArchiveEntry {
+                name: name.to_string(),
+                size,
+                is_dir: false,
+                modified_unix: Some(1_700_000_000),
+                mode: None,
+                encrypted: false,
+                decryptable: true,
+            };
+            app.open_archive_session(
+                root.join("Projects.zip"),
+                "Projects.zip".to_string(),
+                "ZIP",
+                std::sync::Arc::from(&[][..]),
+                vec![
+                    entry("docs/2026-report.pdf", 48_000),
+                    entry("docs/2025-report.pdf", 39_000),
+                    entry("reports/summary.txt", 2_400),
+                    entry("img/report-cover.png", 812_000),
+                    entry("src/main.rs", 12_000),
+                ],
+                None,
+                false,
+            );
+            app.archive_search_start();
+            app.archive_search_text("report");
+            app.archive_key(Key::Enter, Modifiers::NONE);
+        }
         "network-job" => {
             // Network download progress dialog over the FTP
             // listing snapshot: seeded worker state (no thread)
@@ -3610,22 +3658,26 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             // the render harness): two items, one whose
             // original spot is occupied again.
             let entry = |name: &str, original: &str, bytes: u64, date: &str, occupied: bool| {
-                crabby_core::TrashEntry {
-                    item: crabby_core::TrashItem {
-                        name: name.to_string(),
-                        trashed_path: root.join("Trash/files").join(name),
-                        original_path: PathBuf::from(original),
-                        deletion_date: date.to_string(),
-                        is_dir: false,
+                crabby_core::RootedTrashEntry {
+                    root: crabby_core::TrashRootRef::home(root.join("Trash")),
+                    entry: crabby_core::TrashEntry {
+                        item: crabby_core::TrashItem {
+                            name: name.to_string(),
+                            name_os: std::ffi::OsString::from(name),
+                            trashed_path: root.join("Trash/files").join(name),
+                            original_path: PathBuf::from(original),
+                            deletion_date: date.to_string(),
+                            is_dir: false,
+                        },
+                        size: crabby_core::TrashSize {
+                            bytes,
+                            files: 1,
+                            dirs: 0,
+                            truncated: false,
+                        },
+                        deleted_unix: crabby_core::parse_deletion_date(date),
+                        original_occupied: occupied,
                     },
-                    size: crabby_core::TrashSize {
-                        bytes,
-                        files: 1,
-                        dirs: 0,
-                        truncated: false,
-                    },
-                    deleted_unix: crabby_core::parse_deletion_date(date),
-                    original_occupied: occupied,
                 }
             };
             app.trash_dlg = Some(crate::trash_ui::TrashDlg::new(vec![
@@ -3645,8 +3697,435 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 ),
             ]));
             if let Some(dlg) = &mut app.trash_dlg {
-                dlg.checked.insert("report.pdf".to_string());
+                dlg.checked.insert(crabby_core::TrashEntryKey {
+                    root: root.join("Trash"),
+                    name: "report.pdf".to_string(),
+                    name_os: std::ffi::OsString::from("report.pdf"),
+                });
             }
+        }
+        "properties-metadata" => {
+            // Metadata tab over a seeded PNG with text chunks
+            // (core tag editor format), fields loaded for real.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-meta-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            // Minimal PNG: signature + IHDR + tEXt Title/Author + IEND.
+            fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+                let mut out = Vec::new();
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                let mut crc_data = kind.to_vec();
+                crc_data.extend_from_slice(data);
+                out.extend_from_slice(&crabby_core::crc32(&crc_data).to_be_bytes());
+                out
+            }
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+            png.extend(chunk(b"tEXt", b"Title\0Harbour at dusk"));
+            png.extend(chunk(b"tEXt", b"Author\0Ada Lovelace"));
+            png.extend(chunk(b"tEXt", b"Comment\0Shot on the pier"));
+            png.extend(chunk(b"IEND", &[]));
+            let photo = dir.join("harbour.png");
+            let _ = std::fs::write(&photo, &png);
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_properties(vec![photo], 4);
+            app.tab().status.clear();
+        }
+        "properties-customize" => {
+            // Customize tab over a seeded folder carrying a real
+            // desktop.ini (display name, info tip, icon, type).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-cust-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let folder = dir.join("IMG_2026");
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(
+                folder.join("desktop.ini"),
+                "[.ShellClassInfo]\nLocalizedResourceName=Summer 2026\nInfoTip=Family trip photos\nIconResource=icons\\trip.ico,0\n[ViewState]\nFolderType=Pictures\n",
+            );
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_properties(vec![folder], 5);
+            app.tab().status.clear();
+        }
+        "clipboard-inspector" => {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-clip-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("report.pdf"), b"%PDF demo");
+            let _ = std::fs::write(dir.join("notes.txt"), b"notes");
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.last_clipboard = Some((
+                vec![
+                    dir.join("report.pdf"),
+                    dir.join("notes.txt"),
+                    dir.join("gone.txt"),
+                ],
+                crabby_core::ClipboardEffect::Move,
+            ));
+            app.open_clipboard_inspector();
+            app.tab().status.clear();
+        }
+        "keyboard-drag" => {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-kbdrag-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Documents"));
+            let _ = std::fs::create_dir_all(dir.join("Pictures"));
+            let _ = std::fs::write(dir.join("report.pdf"), b"%PDF demo");
+            let _ = std::fs::write(dir.join("budget.xlsx"), b"sheet");
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.tab().selected = [dir.join("report.pdf"), dir.join("budget.xlsx")]
+                .into_iter()
+                .collect();
+            app.open_keyboard_drag();
+            app.tab().status.clear();
+        }
+        "transfer-queue" => {
+            // Queue with a real copy job (preflight line) plus
+            // the empty-state chrome; job may finish during
+            // render, either state shows the depth surface.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-queue-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let dest = dir.join("Archive");
+            let _ = std::fs::create_dir_all(&dest);
+            let _ = std::fs::write(dir.join("report.pdf"), vec![7u8; 4096]);
+            let _ = std::fs::write(dest.join("report.pdf"), vec![7u8; 4096]);
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.submit_op(crabby_core::OpJob::new(
+                crabby_core::JobKind::Copy,
+                vec![dir.join("report.pdf")],
+                dest,
+            ));
+            app.tab().status.clear();
+        }
+        "index-cache" => {
+            // Index/cache manager over the seeded index (the
+            // harness waits for it above), with a few decoded +
+            // negative thumbnails so occupancy/stats are real.
+            for i in 0..24u64 {
+                let key = crabby_core::thumb_cache::ThumbKey::new(
+                    root.join(format!("Pictures/photo-{i}.jpg")),
+                    100_000 + i,
+                    1_766_000_000,
+                    180,
+                    140,
+                );
+                if i % 8 == 7 {
+                    app.film_thumbs.borrow_mut().insert_negative(key);
+                } else {
+                    let img = render::Image {
+                        width: 180,
+                        height: 140,
+                        pixels: vec![0xFF80_8080; 180 * 140],
+                    };
+                    app.film_thumbs.borrow_mut().insert(key, img, 180 * 140 * 4);
+                }
+            }
+            app.open_index_dialog();
+        }
+        "saved-searches" => {
+            // Saved-search manager seeded with three collections
+            // (result counts read the seeded index).
+            app.library.collections = vec![
+                crabby_core::Collection::new("Quarterly reports", "ext:pdf size:>10kb", Vec::new()),
+                crabby_core::Collection::new("Photos", "ext:jpg;png", Vec::new()),
+                crabby_core::Collection::new(
+                    "Recent documents",
+                    "ext:docx;md dm:week",
+                    vec![root.join("Documents")],
+                ),
+            ];
+            app.open_saved_search_manager();
+        }
+        "compare-sync" => {
+            // Compare/sync dialog over two seeded trees with a
+            // real worker comparison + mirror plan (delete badge,
+            // type conflict, case collision).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-compare-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let left = dir.join("Left");
+            let right = dir.join("Right");
+            let _ = std::fs::create_dir_all(left.join("Photos"));
+            let _ = std::fs::create_dir_all(&right);
+            let _ = std::fs::write(left.join("report.pdf"), vec![7u8; 4096]);
+            let _ = std::fs::write(right.join("report.pdf"), vec![7u8; 4096]);
+            let _ = std::fs::write(left.join("budget.xlsx"), vec![3u8; 2048]);
+            let _ = std::fs::write(right.join("budget.xlsx"), vec![9u8; 1024]);
+            let _ = std::fs::write(left.join("Photos/harbour.jpg"), vec![5u8; 8192]);
+            let _ = std::fs::write(right.join("old-notes.txt"), b"extra on right");
+            let _ = std::fs::write(left.join("Readme.md"), b"left readme");
+            let _ = std::fs::write(left.join("README.md"), b"colliding readme");
+            let _ = std::fs::create_dir_all(right.join("conflict"));
+            let _ = std::fs::write(left.join("conflict"), b"file on left");
+            app.navigate(left.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            std::env::set_var(
+                "CRABBY_COMPARE",
+                format!("{}|{}", left.display(), right.display()),
+            );
+            app.open_compare();
+            std::env::remove_var("CRABBY_COMPARE");
+            if let Some(dlg) = &mut app.compare {
+                dlg.mode = crabby_core::folder_compare::FolderSyncMode::MirrorLeftToRight;
+            }
+            app.compare_run();
+            for _ in 0..500 {
+                app.poll_compare();
+                if app.compare.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "name-audit" => {
+            // Filename portability dialog over seeded problem
+            // names (reserved, invalid char, trailing, collision).
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-render-nameaudit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Exports"));
+            let _ = std::fs::write(dir.join("CON.txt"), b"x");
+            let _ = std::fs::write(dir.join("Exports/invoice:2026.pdf"), b"x");
+            let _ = std::fs::write(dir.join("notes. "), b"x");
+            let _ = std::fs::write(dir.join("Readme.md"), b"x");
+            let _ = std::fs::write(dir.join("README.md"), b"x");
+            let _ = std::fs::write(dir.join("fine.txt"), b"x");
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_name_audit();
+            for _ in 0..500 {
+                app.poll_compare();
+                if app.name_audit.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "storage-analyzer" => {
+            // Storage analyzer over a seeded tree with a real
+            // worker scan (categories tab).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-storage-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Photos"));
+            let _ = std::fs::create_dir_all(dir.join("Videos"));
+            let _ = std::fs::create_dir_all(dir.join("Documents"));
+            let _ = std::fs::write(dir.join("Photos/harbour.jpg"), vec![5u8; 240_000]);
+            let _ = std::fs::write(dir.join("Photos/peak.png"), vec![6u8; 120_000]);
+            let _ = std::fs::write(dir.join("Videos/trip.mp4"), vec![7u8; 900_000]);
+            let _ = std::fs::write(dir.join("Documents/report.pdf"), vec![3u8; 80_000]);
+            let _ = std::fs::write(dir.join("Documents/budget.xlsx"), vec![4u8; 40_000]);
+            let _ = std::fs::write(dir.join("backup.zip"), vec![8u8; 300_000]);
+            let _ = std::fs::write(dir.join("notes.txt"), vec![9u8; 2_000]);
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_storage();
+            app.storage_scan();
+            for _ in 0..500 {
+                app.poll_tools();
+                if app.storage_dlg.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "links" => {
+            // Links dialog, broken-link scan over a seeded tree.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-links-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Docs"));
+            let _ = std::fs::write(dir.join("Docs/report.pdf"), vec![3u8; 4096]);
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(
+                    dir.join("Docs/report.pdf"),
+                    dir.join("report-link.pdf"),
+                );
+                let _ = std::os::unix::fs::symlink(
+                    dir.join("Docs/missing.pdf"),
+                    dir.join("old-report.pdf"),
+                );
+                let _ = std::os::unix::fs::symlink(dir.join("loop-b"), dir.join("loop-a"));
+                let _ = std::os::unix::fs::symlink(dir.join("loop-a"), dir.join("loop-b"));
+            }
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            std::env::set_var("CRABBY_LINKS_MODE", "scan");
+            app.open_links();
+            std::env::remove_var("CRABBY_LINKS_MODE");
+            app.links_primary();
+            for _ in 0..500 {
+                app.poll_tools();
+                if app.links_dlg.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "organize-rules" => {
+            // Organize rules dialog with a real planner preview.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-organize-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("harbour.jpg"), vec![5u8; 8192]);
+            let _ = std::fs::write(dir.join("report.pdf"), vec![3u8; 4096]);
+            let _ = std::fs::write(dir.join("song.mp3"), vec![4u8; 2048]);
+            let _ = std::fs::write(dir.join("clip.mp4"), vec![7u8; 16384]);
+            let _ = std::fs::write(dir.join("backup.zip"), vec![8u8; 1024]);
+            let _ = std::fs::write(dir.join("Screenshot 2026.png"), vec![6u8; 512]);
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_organize();
+            // Preview through the same path the button uses.
+            if let Some(dlg) = &mut app.organize {
+                dlg.status.clear();
+            }
+            app.organize_preview();
+            for _ in 0..500 {
+                app.poll_organize();
+                if app.organize.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "operation-journal" => {
+            // Journal browser over seeded transactions: committed
+            // rename batch + transfer + trash, one interrupted
+            // batch awaiting recovery (accent state + verdicts).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-journal-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Documents"));
+            let _ = std::fs::write(dir.join("Documents/report-2026.pdf"), vec![3u8; 4096]);
+            let _ = std::fs::write(dir.join("Documents/budget-2026.xlsx"), vec![4u8; 2048]);
+            let _ = std::fs::write(dir.join("harbour.jpg"), vec![5u8; 8192]);
+            // Interrupted batch state: first rename landed,
+            // second never ran.
+            let _ = std::fs::write(dir.join("notes-2026.txt"), b"notes");
+            let _ = std::fs::write(dir.join("todo.txt"), b"todo");
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.journal =
+                crate::journal_depth::JournalService::at(dir.join("operation-journal.txt"));
+            use crabby_core::opjournal::{JournalStep, JournalStepKind, TransactionState};
+            let now = 1_797_728_400;
+            let _ = app.journal.journal.record_committed_steps(
+                "Batch rename 2 items",
+                vec![
+                    JournalStep::done(JournalStepKind::Rename {
+                        from: dir.join("Documents/report.pdf"),
+                        to: dir.join("Documents/report-2026.pdf"),
+                    }),
+                    JournalStep::done(JournalStepKind::Rename {
+                        from: dir.join("Documents/budget.xlsx"),
+                        to: dir.join("Documents/budget-2026.xlsx"),
+                    }),
+                ],
+                now - 3600,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Copy harbour.jpg to Pictures",
+                vec![JournalStep::done(JournalStepKind::Copy {
+                    from: dir.join("harbour.jpg"),
+                    to: dir.join("Pictures/harbour.jpg"),
+                })],
+                now - 1800,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Move invoice.pdf to Documents",
+                vec![JournalStep::done(JournalStepKind::Move {
+                    from: dir.join("invoice.pdf"),
+                    to: dir.join("Documents/invoice.pdf"),
+                })],
+                now - 1500,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Duplicate cleanup 2 items",
+                vec![
+                    JournalStep::done(JournalStepKind::Trash {
+                        original: dir.join("Copies/report.pdf"),
+                        trashed: dir.join(".trash/report.pdf"),
+                    }),
+                    JournalStep::done(JournalStepKind::Trash {
+                        original: dir.join("Copies/photo.jpg"),
+                        trashed: dir.join(".trash/photo.jpg"),
+                    }),
+                ],
+                now - 1200,
+            );
+            let _ = app.journal.journal.record_committed_steps(
+                "Create folder Documents",
+                vec![JournalStep::done(JournalStepKind::CreateDir {
+                    path: dir.join("Documents"),
+                })],
+                now - 900,
+            );
+            if let Ok(id) = app.journal.journal.begin(
+                "Batch rename 2 items",
+                vec![
+                    JournalStep::done(JournalStepKind::Rename {
+                        from: dir.join("notes.txt"),
+                        to: dir.join("notes-2026.txt"),
+                    }),
+                    JournalStep::new(JournalStepKind::Rename {
+                        from: dir.join("todo.txt"),
+                        to: dir.join("todo-2026.txt"),
+                    }),
+                ],
+                now - 600,
+            ) {
+                let _ = app
+                    .journal
+                    .journal
+                    .transition(id, TransactionState::InProgress);
+            }
+            app.journal.save();
+            app.open_journal();
+            app.tab().status.clear();
+        }
+        "duplicate-finder" => {
+            // Duplicate finder with confirmed groups + detection
+            // plan header.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-dup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Copies"));
+            let _ = std::fs::write(dir.join("report.pdf"), vec![7u8; 8192]);
+            let _ = std::fs::write(dir.join("Copies/report.pdf"), vec![7u8; 8192]);
+            let _ = std::fs::write(dir.join("report (1).pdf"), vec![7u8; 8192]);
+            let _ = std::fs::write(dir.join("photo.jpg"), vec![5u8; 4096]);
+            let _ = std::fs::write(dir.join("Copies/photo.jpg"), vec![5u8; 4096]);
+            let _ = std::fs::write(dir.join("unique.txt"), b"only one");
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_duplicates();
+            for _ in 0..500 {
+                app.poll_duplicates();
+                if app.dup_job.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
         }
         _ => return false,
     }
