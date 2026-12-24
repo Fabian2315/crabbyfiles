@@ -199,6 +199,19 @@ fn resolve_lexical(p: &Path) -> PathBuf {
 /// `.env ` and `.ssh ` are the credential names there,
 /// and invisible-format characters do not launder them.
 fn sensitive_name(name: &str) -> bool {
+    // Trailing dot/space/Unicode-space noise does not
+    // launder a credential name either: `.npmrc.bak ` and
+    // `#.npmrc# ` are the same files on Windows and in
+    // every trim-happy reader.
+    let name = name.trim_end_matches(|c: char| {
+        c == '.'
+            || c == ' '
+            || matches!(
+                c,
+                '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                    ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            )
+    });
     // Backup/temp suffixes do not launder a credential
     // name: `.npmrc.bak` carries the same secrets.
     // Editor autosave wrapper (`#name#`) likewise.
@@ -240,6 +253,10 @@ fn sensitive_name(name: &str) -> bool {
         ".7z",
         ".rar",
         ".tgz",
+        ".disabled",
+        ".inactive",
+        ".enc",
+        ".txt",
         "~",
     ] {
         if lower_name.ends_with(suffix) && name.len() > suffix.len() {
@@ -254,6 +271,17 @@ fn sensitive_name(name: &str) -> bool {
         && sensitive_name(&name[..name.len() - 2])
     {
         return true;
+    }
+    // Multi-digit rotation suffixes (`.12`, `.20261223`)
+    // likewise.
+    if let Some((head, digits)) = lower_name.rsplit_once('.') {
+        if !head.is_empty()
+            && digits.len() >= 2
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && sensitive_name(&name[..head.len()])
+        {
+            return true;
+        }
     }
     // Unicode spaces (NBSP and friends) around a component
     // and fullwidth dots are the trailing-dot/space
@@ -349,6 +377,21 @@ fn sensitive_name(name: &str) -> bool {
         ".mylogin.cnf",
         "adbkey",
         ".envrc",
+        "wpa_supplicant.conf",
+        ".wpa_supplicant.conf",
+        ".sops.yaml",
+        "sops.yaml",
+        ".sops.yml",
+        "sops.yml",
+        ".consul-token",
+        ".nomad-token",
+        "access-token",
+        "refresh-token",
+        "auth-token.txt",
+        "api-token.txt",
+        ".github_token",
+        "github_token",
+        ".gitlab-token",
     ];
     let folded_lower = folded.to_ascii_lowercase();
     // Hyphen spellings of the underscore credential names,
@@ -363,6 +406,9 @@ fn sensitive_name(name: &str) -> bool {
                 | "private_key"
                 | "secret_key.txt"
         )
+        || folded_lower.ends_with(".nmconnection")
+        || folded_lower.ends_with(".age")
+        || folded_lower.ends_with(".agekey")
         || folded_lower.ends_with(".kubeconfig")
         || folded_lower.ends_with(".tfstate")
         || folded_lower.ends_with(".har")
@@ -418,10 +464,17 @@ fn sensitive_component(rel: &Path) -> Option<String> {
     // (`.docker/`, `.git/`) do not launder the pair.
     fn pair_part(part: &str) -> String {
         let mut part = part.trim_end_matches(['.', ' ']).to_string();
+        // Editor autosave wrapper (`#hosts.yml#`) likewise.
+        if part.len() > 2 && part.starts_with('#') && part.ends_with('#') {
+            part = part[1..part.len() - 1].to_string();
+        }
         loop {
             let lower = part.to_ascii_lowercase();
             let mut stripped = false;
-            for suffix in [".bak", ".old", ".orig", ".save", ".swp", ".tmp", "~"] {
+            for suffix in [
+                ".bak", ".old", ".orig", ".save", ".swp", ".swo", ".swx", ".tmp", ".temp", ".copy",
+                ".gz", ".zip", ".xz", ".bz2", ".zst", ".7z", ".rar", ".tgz", "~",
+            ] {
                 if lower.ends_with(suffix) && part.len() > suffix.len() {
                     part.truncate(part.len() - suffix.len());
                     part = part.trim_end_matches(['.', ' ']).to_string();
@@ -448,7 +501,9 @@ fn sensitive_component(rel: &Path) -> Option<String> {
             || (parent == "cargo" && matches!(leaf.as_str(), "credentials" | "credentials.toml"))
             || (parent == "composer" && leaf == "auth.json")
             || (parent == "gem" && leaf == "credentials")
-            || (parent == "m2" && leaf == "settings.xml")
+            || (parent == "m2" && matches!(leaf.as_str(), "settings.xml" | "settings-security.xml"))
+            || (matches!(parent.as_str(), "sbt" | "ivy2") && leaf == ".credentials")
+            || (parent == "fly" && leaf == "config.yml")
         {
             return Some(pair[1].to_string());
         }

@@ -1103,11 +1103,12 @@ fn proof24_converted_leading_dash_and_double_ext() {
 fn proof24_prefs_canonical_form_fail_closed() {
     // Shapes the serializer never emits and a save would
     // silently drop or rewrite: duplicate header, blank
-    // lines, a BOM, and a missing final newline.
+    // lines, and a missing final newline. (A BOM stays
+    // accepted per proof2: a Windows editor's mark is not
+    // corruption, and it carries no setting to lose.)
     for text in [
         "# Crabby Archive preferences\n# Crabby Archive preferences\nformat=tar\n",
         "format=tar\n\nlevel=fast\n",
-        "\u{feff}format=tar\n",
         "format=tar",
         "# Crabby Archive preferences",
     ] {
