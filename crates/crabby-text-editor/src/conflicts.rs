@@ -55,7 +55,11 @@ impl Conflict {
         self.ours == self.theirs
     }
     pub fn line_count(&self) -> usize {
-        self.end_line - self.start_line + 1
+        // Fields are pub; a forged inverted range must not
+        // underflow.
+        self.end_line
+            .checked_sub(self.start_line)
+            .map_or(0, |n| n.saturating_add(1))
     }
 }
 
@@ -77,7 +81,7 @@ pub struct ConflictReport {
 
 impl ConflictReport {
     pub fn is_clean(&self) -> bool {
-        self.total_conflicts == 0 && self.malformed.is_empty()
+        !self.truncated && self.total_conflicts == 0 && self.malformed.is_empty()
     }
     pub fn has_malformed(&self) -> bool {
         !self.malformed.is_empty()
@@ -129,8 +133,12 @@ enum Marker {
     Close,
 }
 
-/// `(kind, label)` when `line` is a conflict marker.
-fn marker(line: &str) -> Option<(Marker, String)> {
+/// `(kind, label, run)` when `line` is a conflict marker.
+/// Inside a block, only markers whose run length matches the
+/// opening marker are structural; shorter/longer
+/// marker-shaped lines are content (merge3 emits a longer
+/// run when the content itself contains marker lines).
+fn marker(line: &str) -> Option<(Marker, String, usize)> {
     let bytes = line.as_bytes();
     if bytes.len() < 7 {
         return None;
@@ -149,7 +157,7 @@ fn marker(line: &str) -> Option<(Marker, String)> {
     // label; a labelled ======= is prose, not a marker.
     if ch == b'=' {
         return if rest.trim().is_empty() {
-            Some((Marker::Separator, String::new()))
+            Some((Marker::Separator, String::new(), run))
         } else {
             None
         };
@@ -163,12 +171,16 @@ fn marker(line: &str) -> Option<(Marker, String)> {
         b'>' => Marker::Close,
         _ => Marker::Base,
     };
-    Some((kind, label))
+    Some((kind, label, run))
 }
 
-fn split_lines(text: &str) -> (Vec<String>, bool) {
+/// Split into lines without endings, plus a per-line flag
+/// for CRLF endings, so resolving preserves the file's
+/// original line endings byte-exactly instead of silently
+/// converting CRLF to LF everywhere.
+fn split_lines(text: &str) -> (Vec<String>, Vec<bool>, bool) {
     if text.is_empty() {
-        return (Vec::new(), false);
+        return (Vec::new(), Vec::new(), false);
     }
     let trailing = text.ends_with('\n');
     let body = if trailing {
@@ -176,25 +188,58 @@ fn split_lines(text: &str) -> (Vec<String>, bool) {
     } else {
         text
     };
-    (
-        body.split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-            .collect(),
-        trailing,
-    )
+    let mut lines = Vec::new();
+    let mut crlf = Vec::new();
+    let parts: Vec<&str> = body.split('\n').collect();
+    for (i, line) in parts.iter().enumerate() {
+        // A lone trailing '\r' with no '\n' is content, not
+        // an ending; only terminated lines can be CRLF.
+        let terminated = trailing || i + 1 < parts.len();
+        match if terminated {
+            line.strip_suffix('\r')
+        } else {
+            None
+        } {
+            Some(stripped) => {
+                lines.push(stripped.to_string());
+                crlf.push(true);
+            }
+            None => {
+                lines.push(line.to_string());
+                crlf.push(false);
+            }
+        }
+    }
+    (lines, crlf, trailing)
 }
 
-fn join_lines(lines: &[String], trailing: bool) -> String {
-    let mut out = lines.join("\n");
-    if trailing && !lines.is_empty() {
-        out.push('\n');
+fn join_lines(lines: &[String], crlf: &[bool], trailing: bool) -> String {
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if i + 1 < lines.len() || trailing {
+            if crlf.get(i).copied().unwrap_or(false) {
+                out.push('\r');
+            }
+            out.push('\n');
+        }
     }
     out
 }
 
+fn push_malformed(report: &mut ConflictReport, marker: MalformedMarker) {
+    // Cap stored malformed markers like conflicts: a flood
+    // of stray closers allocated one entry per line.
+    if report.malformed.len() < MAX_CONFLICTS {
+        report.malformed.push(marker);
+    } else {
+        report.truncated = true;
+    }
+}
+
 /// Scan `text` for conflict blocks and malformed markers.
 pub fn conflict_report(text: &str) -> ConflictReport {
-    let (lines, _) = split_lines(text);
+    let (lines, _, _) = split_lines(text);
     let mut report = ConflictReport::default();
     #[derive(PartialEq)]
     enum State {
@@ -204,6 +249,7 @@ pub fn conflict_report(text: &str) -> ConflictReport {
         Theirs,
     }
     let mut state = State::Outside;
+    let mut open_run = 0usize;
     let mut start_line = 0usize;
     let mut ours_label = String::new();
     let mut base_label: Option<String> = None;
@@ -212,10 +258,16 @@ pub fn conflict_report(text: &str) -> ConflictReport {
     let mut theirs: Vec<String> = Vec::new();
 
     for (idx, line) in lines.iter().enumerate() {
-        let found = marker(line);
+        let found = marker(line).filter(|(_, _, run)| {
+            // Inside a block, non-opening markers must match
+            // the opening run length; marker-shaped content of
+            // another length is just content.
+            state == State::Outside || *run == open_run
+        });
         match (&state, &found) {
-            (State::Outside, Some((Marker::Open, label))) => {
+            (State::Outside, Some((Marker::Open, label, run))) => {
                 state = State::Ours;
+                open_run = *run;
                 start_line = idx;
                 ours_label = label.clone();
                 base_label = None;
@@ -223,31 +275,37 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                 base = None;
                 theirs = Vec::new();
             }
-            (State::Outside, Some((Marker::Close, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "closing marker with no open conflict",
-                });
+            (State::Outside, Some((Marker::Close, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "closing marker with no open conflict",
+                    },
+                );
             }
-            (State::Outside, Some((Marker::Base, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "base marker with no open conflict",
-                });
+            (State::Outside, Some((Marker::Base, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "base marker with no open conflict",
+                    },
+                );
             }
             (State::Outside, _) => {}
-            (State::Ours, Some((Marker::Base, label))) => {
+            (State::Ours, Some((Marker::Base, label, _))) => {
                 state = State::Base;
                 base_label = Some(label.clone());
                 base = Some(Vec::new());
             }
-            (State::Ours, Some((Marker::Separator, _))) => {
+            (State::Ours, Some((Marker::Separator, _, _))) => {
                 state = State::Theirs;
             }
-            (State::Base, Some((Marker::Separator, _))) => {
+            (State::Base, Some((Marker::Separator, _, _))) => {
                 state = State::Theirs;
             }
-            (State::Theirs, Some((Marker::Close, label))) => {
+            (State::Theirs, Some((Marker::Close, label, _))) => {
                 report.total_conflicts += 1;
                 if report.conflicts.len() < MAX_CONFLICTS {
                     report.conflicts.push(Conflict {
@@ -270,11 +328,14 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                 }
                 state = State::Outside;
             }
-            (_, Some((Marker::Open, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "nested opening marker inside a conflict",
-                });
+            (_, Some((Marker::Open, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "nested opening marker inside a conflict",
+                    },
+                );
                 // Keep scanning the outer block; the nested
                 // line is content for resolution purposes, but
                 // resolution will refuse on the malformed flag.
@@ -285,39 +346,54 @@ pub fn conflict_report(text: &str) -> ConflictReport {
                     State::Outside => unreachable!(),
                 }
             }
-            (State::Ours, Some((Marker::Close, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "closing marker before the ======= separator",
-                });
+            (State::Ours, Some((Marker::Close, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "closing marker before the ======= separator",
+                    },
+                );
                 ours.push(line.clone());
             }
-            (State::Base, Some((Marker::Close, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "closing marker before the ======= separator",
-                });
+            (State::Base, Some((Marker::Close, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "closing marker before the ======= separator",
+                    },
+                );
                 base.as_mut().expect("base state").push(line.clone());
             }
-            (State::Theirs, Some((Marker::Separator, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "second ======= separator inside a conflict",
-                });
+            (State::Theirs, Some((Marker::Separator, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "second ======= separator inside a conflict",
+                    },
+                );
                 theirs.push(line.clone());
             }
-            (State::Theirs, Some((Marker::Base, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "base marker after the ======= separator",
-                });
+            (State::Theirs, Some((Marker::Base, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "base marker after the ======= separator",
+                    },
+                );
                 theirs.push(line.clone());
             }
-            (State::Base, Some((Marker::Base, _))) => {
-                report.malformed.push(MalformedMarker {
-                    line: idx,
-                    reason: "second base marker inside a conflict",
-                });
+            (State::Base, Some((Marker::Base, _, _))) => {
+                push_malformed(
+                    &mut report,
+                    MalformedMarker {
+                        line: idx,
+                        reason: "second base marker inside a conflict",
+                    },
+                );
                 base.as_mut().expect("base state").push(line.clone());
             }
             (State::Ours, _) => ours.push(line.clone()),
@@ -326,10 +402,13 @@ pub fn conflict_report(text: &str) -> ConflictReport {
         }
     }
     if state != State::Outside {
-        report.malformed.push(MalformedMarker {
-            line: start_line,
-            reason: "conflict opened here is never closed",
-        });
+        push_malformed(
+            &mut report,
+            MalformedMarker {
+                line: start_line,
+                reason: "conflict opened here is never closed",
+            },
+        );
     }
     report
 }
@@ -402,9 +481,12 @@ pub fn resolve_conflict(
         .get(index)
         .ok_or_else(|| format!("no conflict at index {index}"))?;
     let replacement = resolved_lines(conflict, resolution)?;
-    let (mut lines, trailing) = split_lines(text);
+    let (mut lines, mut crlf, trailing) = split_lines(text);
+    let flag = crlf.get(conflict.start_line).copied().unwrap_or(false);
+    let flags = vec![flag; replacement.len()];
     lines.splice(conflict.start_line..=conflict.end_line, replacement);
-    Ok(join_lines(&lines, trailing))
+    crlf.splice(conflict.start_line..=conflict.end_line, flags);
+    Ok(join_lines(&lines, &crlf, trailing))
 }
 
 /// Resolve every conflict the same way. Returns the new text
@@ -429,13 +511,27 @@ pub fn resolve_all_conflicts(
     if resolution == Resolution::Base && report.conflicts.iter().any(|c| c.base.is_none()) {
         return Err("some conflicts have no base section (not diff3 style)".into());
     }
-    let (mut lines, trailing) = split_lines(text);
-    // Back to front so earlier line numbers stay valid.
-    for conflict in report.conflicts.iter().rev() {
+    let (lines, crlf, trailing) = split_lines(text);
+    // Single rebuild pass: splicing per conflict shifted the
+    // whole tail each time (quadratic at the conflict cap).
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out_crlf: Vec<bool> = Vec::with_capacity(lines.len());
+    let mut cursor = 0usize;
+    for conflict in &report.conflicts {
+        out.extend_from_slice(&lines[cursor..conflict.start_line]);
+        out_crlf.extend_from_slice(&crlf[cursor..conflict.start_line]);
         let replacement = resolved_lines(conflict, resolution)?;
-        lines.splice(conflict.start_line..=conflict.end_line, replacement);
+        let flag = crlf.get(conflict.start_line).copied().unwrap_or(false);
+        out_crlf.extend(std::iter::repeat_n(flag, replacement.len()));
+        out.extend(replacement);
+        cursor = conflict.end_line + 1;
     }
-    Ok((join_lines(&lines, trailing), report.conflicts.len()))
+    out.extend_from_slice(&lines[cursor..]);
+    out_crlf.extend_from_slice(&crlf[cursor..]);
+    Ok((
+        join_lines(&out, &out_crlf, trailing),
+        report.conflicts.len(),
+    ))
 }
 
 impl Document {
@@ -634,5 +730,37 @@ theirs
         }
         assert!(Resolution::from_name("yolo").is_none());
         assert_eq!(Resolution::BothOursFirst.name(), "both_ours_first");
+    }
+    #[test]
+    fn proof4_crlf_preserved_and_hostile_line_count() {
+        let (out, n) = resolve_all_conflicts("a\r\nb\r\n", Resolution::Ours).unwrap();
+        assert_eq!((out.as_str(), n), ("a\r\nb\r\n", 0));
+        let text = "x\r\n<<<<<<< HEAD\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> y\r\nz\r\n";
+        let (out, n) = resolve_all_conflicts(text, Resolution::Theirs).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(out, "x\r\ntheirs\r\nz\r\n");
+        let forged = Conflict {
+            start_line: 10,
+            end_line: 0,
+            style: ConflictStyle::Merge,
+            ours_label: String::new(),
+            base_label: None,
+            theirs_label: String::new(),
+            ours: Vec::new(),
+            base: None,
+            theirs: Vec::new(),
+        };
+        assert_eq!(forged.line_count(), 0);
+    }
+    #[test]
+    fn proof12_malformed_markers_capped() {
+        let report = conflict_report(&">>>>>>> x\n".repeat(20_000));
+        assert!(
+            report.malformed.len() <= MAX_CONFLICTS,
+            "{}",
+            report.malformed.len()
+        );
+        assert!(report.truncated);
+        assert!(!report.is_clean());
     }
 }

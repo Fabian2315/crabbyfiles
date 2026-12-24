@@ -66,6 +66,11 @@ pub enum FolderState {
     /// absence (`ENOTDIR` through a file component, `EACCES`,
     /// ...) — never masked as merely missing.
     HostRefused,
+    /// The same mount tag appears on more than one folder:
+    /// spec validation rejects that outright, and for virtiofs
+    /// both folders would derive one daemon socket path.
+    /// Neither folder is ready under a duplicated tag.
+    DuplicateTagRefused,
 }
 
 impl FolderState {
@@ -79,6 +84,7 @@ impl FolderState {
             Self::SocketAbsent => "socket-absent",
             Self::SocketRefused => "socket-refused",
             Self::HostRefused => "host-refused",
+            Self::DuplicateTagRefused => "duplicate-tag-refused",
         }
     }
 }
@@ -220,20 +226,30 @@ pub fn folder_statuses(spec: &VmSpec) -> Vec<FolderStatus> {
     spec.shared_folders
         .iter()
         .map(|folder| {
+            let duplicated = spec
+                .shared_folders
+                .iter()
+                .filter(|other| other.tag == folder.tag)
+                .count()
+                > 1;
             let socket = match folder.backend {
                 // Never derive a socket path from an invalid tag:
                 // `../x` would escape the socket directory.
-                SharedFolderBackend::Virtiofs if valid_shared_tag(&folder.tag) => {
+                SharedFolderBackend::Virtiofs if valid_shared_tag(&folder.tag) && !duplicated => {
                     Some(virtiofs_socket_path(&folder.tag))
                 }
                 _ => None,
             };
-            let state = match host_problem(folder) {
-                Some(problem) => problem,
-                None => match &socket {
-                    Some(socket) => socket_state(socket),
-                    None => FolderState::Ready,
-                },
+            let state = if duplicated {
+                FolderState::DuplicateTagRefused
+            } else {
+                match host_problem(folder) {
+                    Some(problem) => problem,
+                    None => match &socket {
+                        Some(socket) => socket_state(socket),
+                        None => FolderState::Ready,
+                    },
+                }
             };
             FolderStatus {
                 tag: folder.tag.clone(),
@@ -275,7 +291,16 @@ pub fn daemon_argvs(spec: &VmSpec) -> Vec<Vec<String>> {
     spec.shared_folders
         .iter()
         .filter(|folder| {
-            folder.backend == SharedFolderBackend::Virtiofs && valid_shared_tag(&folder.tag)
+            folder.backend == SharedFolderBackend::Virtiofs
+                && valid_shared_tag(&folder.tag)
+                // A duplicated tag derives one socket path for
+                // two daemons; emit neither argv.
+                && spec
+                    .shared_folders
+                    .iter()
+                    .filter(|other| other.tag == folder.tag)
+                    .count()
+                    == 1
         })
         .map(daemon_argv)
         .collect()
@@ -400,6 +425,11 @@ pub fn all_ready(statuses: &[FolderStatus]) -> bool {
         && statuses
             .iter()
             .all(|status| status.state == FolderState::Ready)
+        // One tag twice is never all-ready, even in a
+        // hand-built status list that skipped folder_statuses.
+        && statuses.iter().enumerate().all(|(i, status)| {
+            !statuses[..i].iter().any(|earlier| earlier.tag == status.tag)
+        })
 }
 
 #[cfg(test)]
@@ -422,10 +452,9 @@ mod tests {
     impl Fixture {
         fn new(name: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
-                "crabby-vm-shared-test-{}-{name}-{n}",
-                std::process::id()
-            ));
+            // Short prefix: macOS SUN_LEN is 104, temp prefix ~49.
+            let dir =
+                std::env::temp_dir().join(format!("cb-vmsh-{}-{name}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self {
@@ -784,6 +813,47 @@ mod tests {
             status("b", FolderState::SocketAbsent),
         ]));
         assert!(!all_ready(&[status("a", FolderState::HostMissing)]));
+    }
+
+    #[test]
+    fn proof20_duplicate_tags_never_ready_or_daemon() {
+        let fx = Fixture::new("dup-tag");
+        let a = fx.dir.join("a");
+        let b = fx.dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // 9p: spec validation rejects duplicate tags, so status
+        // must not report both ready.
+        let spec = spec_with(vec![
+            folder(a.clone(), "data", true, SharedFolderBackend::NineP),
+            folder(b.clone(), "data", true, SharedFolderBackend::NineP),
+        ]);
+        let statuses = folder_statuses(&spec);
+        assert!(
+            statuses.iter().all(|s| s.state != FolderState::Ready),
+            "{statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .all(|s| s.state.label().contains("duplicate")),
+            "{statuses:?}"
+        );
+        assert!(!all_ready(&statuses));
+        // Hand-built ready statuses with one tag twice are not
+        // all-ready either.
+        assert!(!all_ready(&[
+            status("data", FolderState::Ready),
+            status("data", FolderState::Ready),
+        ]));
+        // Virtiofs duplicates would derive one socket path for
+        // two daemons: emit neither argv.
+        let spec = spec_with(vec![
+            folder(a, "data", true, SharedFolderBackend::Virtiofs),
+            folder(b, "data", false, SharedFolderBackend::Virtiofs),
+        ]);
+        assert!(daemon_argvs(&spec).is_empty(), "{:?}", daemon_argvs(&spec));
+        assert!(!all_ready(&folder_statuses(&spec)));
     }
 
     #[test]

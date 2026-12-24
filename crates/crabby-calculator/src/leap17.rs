@@ -828,17 +828,30 @@ fn valid_policy(mdp: &Mdp, policy: &[usize]) -> bool {
     policy.len() == mdp.num_states && policy.iter().all(|&a| a < mdp.num_actions)
 }
 
-/// Renormalised transition probability. Rows are accepted
-/// within 1e-9 of stochastic; using them raw let the
-/// effective discount factor exceed 1 (discount 1 - 1e-12
-/// with rows summing to 1 + 8e-10), flipping the sign of
-/// every value. Renormalising makes the operator a true
-/// contraction again.
-fn transition_prob(mdp: &Mdp, state: usize, action: usize, next: usize) -> f64 {
-    let row = &mdp.transitions[state][action];
-    let sum: f64 = row.iter().map(|p| p.max(0.0)).sum();
-    if sum > 0.0 {
-        row[next].max(0.0) / sum
+/// Row sum for renormalised transition probabilities.
+/// Rows are accepted within 1e-9 of stochastic; using them
+/// raw let the effective discount factor exceed 1
+/// (discount 1 - 1e-12 with rows summing to 1 + 8e-10),
+/// flipping the sign of every value. Renormalising makes
+/// the operator a true contraction again.
+///
+/// The sum is hoisted out of the per-entry probability:
+/// recomputing it per entry made every solver quadratic
+/// in the state count at the admitted cap shape (S = 256,
+/// A = 15: ~252M row-sum operations for one `mdp_q_values`
+/// whose work cap charges ~1M entries). Callers compute it
+/// once per (state, action) row they walk and pass it to
+/// [`transition_prob`]; the summation order is unchanged,
+/// so the renormalised probabilities are bit-identical.
+fn transition_row_sum(row: &[f64]) -> f64 {
+    row.iter().map(|p| p.max(0.0)).sum()
+}
+
+/// Renormalised probability of `row[next]`, given the row
+/// sum from [`transition_row_sum`].
+fn transition_prob(row: &[f64], row_sum: f64, next: usize) -> f64 {
+    if row_sum > 0.0 {
+        row[next].max(0.0) / row_sum
     } else {
         0.0
     }
@@ -848,9 +861,11 @@ fn q_values_unchecked(mdp: &Mdp, values: &[f64]) -> Option<Vec<Vec<f64>>> {
     let mut out = vec![vec![0.0; mdp.num_actions]; mdp.num_states];
     for s in 0..mdp.num_states {
         for a in 0..mdp.num_actions {
+            let row = &mdp.transitions[s][a];
+            let row_sum = transition_row_sum(row);
             let mut expect = 0.0;
             for next in 0..mdp.num_states {
-                let p = transition_prob(mdp, s, a, next);
+                let p = transition_prob(row, row_sum, next);
                 if p != 0.0 {
                     expect += p * values[next];
                     if !expect.is_finite() {
@@ -920,8 +935,10 @@ pub fn mdp_policy_evaluation(mdp: &Mdp, policy: &[usize]) -> Option<Vec<f64>> {
     let mut rhs = vec![0.0; n];
     for s in 0..n {
         rhs[s] = mdp.rewards[s][policy[s]];
+        let row = &mdp.transitions[s][policy[s]];
+        let row_sum = transition_row_sum(row);
         for next in 0..n {
-            a[s][next] -= mdp.discount * transition_prob(mdp, s, policy[s], next);
+            a[s][next] -= mdp.discount * transition_prob(row, row_sum, next);
         }
     }
     vec_solve(&a, &rhs)
@@ -1119,8 +1136,10 @@ pub fn mdp_discounted_occupancy(
     let n = mdp.num_states;
     let mut a = identity(n);
     for s in 0..n {
+        let row = &mdp.transitions[s][policy[s]];
+        let row_sum = transition_row_sum(row);
         for next in 0..n {
-            a[next][s] -= mdp.discount * transition_prob(mdp, s, policy[s], next);
+            a[next][s] -= mdp.discount * transition_prob(row, row_sum, next);
         }
     }
     let rhs: Vec<f64> = initial_distribution
@@ -1180,10 +1199,12 @@ pub fn mdp_simulate(
         }
         discount_pow *= mdp.discount;
         let u = rng.next_f64();
+        let row = &mdp.transitions[state][action];
+        let row_sum = transition_row_sum(row);
         let mut cumulative = 0.0;
         let mut next = mdp.num_states - 1;
         for candidate in 0..mdp.num_states {
-            cumulative += transition_prob(mdp, state, action, candidate);
+            cumulative += transition_prob(row, row_sum, candidate);
             if u < cumulative {
                 next = candidate;
                 break;

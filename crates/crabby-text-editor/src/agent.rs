@@ -395,14 +395,16 @@ impl AgentApi {
         let doc = &self.editor.tabs[tab];
         let title = audit_title(&doc.title());
         // Bound the clone: 500 lines of a hostile document can
-        // still be one enormous line each.
-        let total_bytes: usize = (start..start.saturating_add(count.min(MAX_LINES)))
-            .take_while(|&i| i < doc.line_count())
-            .map(|i| {
-                let (a, b) = doc.line_range(i);
-                b - a
-            })
-            .sum();
+        // still be one enormous line each. One forward pass:
+        // line_count/line_range/line_text each rescanned from
+        // byte 0 per line, quadratic near the end of a big doc.
+        let wanted: Vec<&str> = doc
+            .text
+            .split('\n')
+            .skip(start)
+            .take(count.min(MAX_LINES))
+            .collect();
+        let total_bytes: usize = wanted.iter().map(|l| l.len()).sum();
         if total_bytes > MAX_DOCUMENT_BYTES {
             self.log(
                 now,
@@ -415,10 +417,7 @@ impl AgentApi {
                 "requested lines too large for agent read (max {MAX_DOCUMENT_BYTES} bytes)"
             ));
         }
-        let lines: Vec<String> = (start..start.saturating_add(count.min(MAX_LINES)))
-            .take_while(|&i| i < doc.line_count())
-            .map(|i| doc.line_text(i).to_string())
-            .collect();
+        let lines: Vec<String> = wanted.iter().map(|l| l.to_string()).collect();
         self.log(
             now,
             "read_lines",
@@ -487,13 +486,29 @@ impl AgentApi {
                     starts.len() <= MAX_MATCHES - out.len()
                 },
             );
+            // Starts ascend: resolve line/col/line-text in one
+            // forward walk instead of line_col + line_text
+            // rescanning from byte 0 per match.
+            let (mut cursor, mut line, mut line_start, mut col) = (0usize, 0usize, 0usize, 0usize);
             for start in starts {
                 if out.len() >= MAX_MATCHES {
                     capped = true;
                     break;
                 }
-                let (line, col) = doc.line_col(start);
-                let line_text: String = doc.line_text(line).chars().take(200).collect();
+                let segment = &doc.text[cursor..start];
+                if let Some(rel) = segment.rfind('\n') {
+                    line += segment.bytes().filter(|&b| b == b'\n').count();
+                    line_start = cursor + rel + 1;
+                    col = segment[rel + 1..].chars().count();
+                } else {
+                    col += segment.chars().count();
+                }
+                cursor = start;
+                let line_text: String = doc.text[line_start..]
+                    .chars()
+                    .take_while(|&c| c != '\n')
+                    .take(200)
+                    .collect();
                 out.push(SearchMatch {
                     tab: t,
                     line,
@@ -2027,7 +2042,7 @@ impl AgentApi {
     ) -> Result<usize, String> {
         self.gate("adjust_number", confirmed, now)?;
         self.doc_or_err("adjust_number", tab, now)?;
-        if delta == 0 || delta.abs() > 1000 {
+        if delta == 0 || delta.unsigned_abs() > 1000 {
             self.log(
                 now,
                 "adjust_number",
@@ -3270,8 +3285,9 @@ impl AgentApi {
         self.doc_or_err("phonetic_suggestions_tab", tab, now)?;
         let text = &self.editor.tabs[tab].text;
         let mut vocab: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for w in text.split(|c: char| !c.is_ascii_alphabetic()) {
-            if w.len() >= 2 && vocab.len() < 20_000 && !vocab.contains(&w) {
+            if w.len() >= 2 && vocab.len() < 20_000 && seen.insert(w) {
                 vocab.push(w);
             }
         }
@@ -3791,59 +3807,84 @@ fn for_each_match(
                     .map_or(true, |c| !is_word_char(c)))
     };
     if case_sensitive {
-        let mut pos = 0usize;
-        while pos < text.len() {
-            let Some(rel) = text[pos..].find(query) else {
-                return;
-            };
-            let start = pos + rel;
+        // KMP candidate stream: restarting find() after each
+        // whole-word rejection re-preprocessed a long needle
+        // per candidate (quadratic on near-match floods).
+        // Accepted matches still skip to their end; rejected
+        // candidates still allow the next overlapping match.
+        let mut allowed_from = 0usize;
+        let mut stopped = false;
+        crate::for_each_kmp_match(text, query, &mut |start| {
+            if stopped || start < allowed_from {
+                return !stopped;
+            }
             let end = start + query.len();
             if word_ok(start, end) {
+                allowed_from = end;
                 if !visit(start, end) {
-                    return;
+                    stopped = true;
+                    return false;
                 }
-                pos = end;
             } else {
-                // Advance one char past this candidate, exactly
-                // like find_all, so an overlapping later match
-                // is still found.
-                pos = start + text[start..].chars().next().map_or(1, |c| c.len_utf8());
+                allowed_from = start + text[start..].chars().next().map_or(1, |c| c.len_utf8());
             }
-        }
+            true
+        });
         return;
     }
-    // Case-insensitive: rolling char window, comparing
-    // per-char lowercase like find_all.
+    // Case-insensitive: KMP over chars (equivalence classes
+    // are lowercase forms, as in Document::find_all). The
+    // old rolling window compared the whole needle at every
+    // position: needle x document quadratic at the query and
+    // document caps, with no matches to trip the early stop.
     let needle: Vec<char> = query.chars().collect();
-    let mut window: std::collections::VecDeque<(usize, char)> = std::collections::VecDeque::new();
-    let mut before: Option<char> = None;
+    let eq = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let mut pi = vec![0usize; needle.len()];
+    let mut j = 0usize;
+    for i in 1..needle.len() {
+        while j > 0 && !eq(needle[i], needle[j]) {
+            j = pi[j - 1];
+        }
+        if eq(needle[i], needle[j]) {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    // Ring of the last needle.len()+1 (byte, char) pairs, to
+    // recover the match start and the char before it.
+    let mut ring: std::collections::VecDeque<(usize, char)> = std::collections::VecDeque::new();
+    let mut j = 0usize;
     let mut iter = text.char_indices().peekable();
     while let Some((byte, ch)) = iter.next() {
-        window.push_back((byte, ch));
-        if window.len() < needle.len() {
-            continue;
+        ring.push_back((byte, ch));
+        if ring.len() > needle.len() + 1 {
+            ring.pop_front();
         }
-        if window.len() > needle.len() {
-            before = window.pop_front().map(|(_, c)| c);
+        while j > 0 && !eq(ch, needle[j]) {
+            j = pi[j - 1];
         }
-        let matches = window
-            .iter()
-            .zip(&needle)
-            .all(|((_, a), b)| a.to_lowercase().eq(b.to_lowercase()));
-        if !matches {
-            continue;
+        if eq(ch, needle[j]) {
+            j += 1;
         }
-        let next_ch = iter.peek().map(|&(_, c)| c);
-        let ok = !whole_word
-            || (before.map_or(true, |c| !is_word_char(c))
-                && next_ch.map_or(true, |c| !is_word_char(c)));
-        if ok {
-            let start = window.front().map_or(byte, |&(b, _)| b);
-            if !visit(start, byte + ch.len_utf8()) {
-                return;
+        if j == needle.len() {
+            let start = ring[ring.len() - needle.len()].0;
+            let before = if ring.len() > needle.len() {
+                Some(ring[ring.len() - needle.len() - 1].1)
+            } else {
+                None
+            };
+            let next_ch = iter.peek().map(|&(_, c)| c);
+            let ok = !whole_word
+                || (before.map_or(true, |c| !is_word_char(c))
+                    && next_ch.map_or(true, |c| !is_word_char(c)));
+            if ok {
+                if !visit(start, byte + ch.len_utf8()) {
+                    return;
+                }
+                j = 0;
+            } else {
+                j = pi[j - 1];
             }
-            before = Some(ch);
-            window.clear();
         }
     }
 }
@@ -3868,7 +3909,10 @@ pub(crate) fn valid_basename(name: &str) -> bool {
         && name != ".."
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            // Format chars spoof the displayed name/extension
+            // (report<RTLO>cod.exe); controls alone missed them.
+            crate::unicode_audit::is_display_hostile(c)
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
 }
 
@@ -4347,6 +4391,10 @@ mod tests {
         assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
         assert!(api.adjust_number(0, 0, true, now).is_err());
         assert!(api.adjust_number(0, 100_000, true, now).is_err());
+        // i64::MIN must refuse, not panic/wrap past the bound.
+        assert!(api.adjust_number(0, i64::MIN, true, now).is_err());
+        assert!(api.adjust_number(0, i64::MAX, true, now).is_err());
+        assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
         // Reverse + transpose, each one undo step.
         assert!(api.reverse_lines(0, true, now).unwrap());
         assert_eq!(api.editor.tabs[0].text, "y\n\tx = 42\n");
@@ -4771,7 +4819,9 @@ mod leap9_agent_tests {
             can_read_body: true,
             ..Default::default()
         };
-        let mut api = AgentApi::new(editor_with(&text), perms);
+        let mut editor = Editor::new();
+        editor.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), text.clone());
+        let mut api = AgentApi::new(editor, perms);
         assert!(api.rope_stats_tab(0, now).is_err());
         assert!(api.audit().iter().any(|e| !e.ok));
     }
@@ -5109,5 +5159,77 @@ mod leap16_agent_tests {
             assert!(names.contains(&name), "{name}");
         }
         assert_eq!(names.len(), 78);
+    }
+
+    #[test]
+    fn proof6_case_insensitive_search_is_linear() {
+        // Rolling-window compare was needle x document: this
+        // shape (2k needle, 2M doc, no match) was ~4B char
+        // comparisons.
+        let text = "a".repeat(2_000_000);
+        let query = format!("{}b", "a".repeat(2_047));
+        let mut count = 0usize;
+        for_each_match(&text, &query, false, false, &mut |_, _| {
+            count += 1;
+            true
+        });
+        assert_eq!(count, 0);
+        // Semantics preserved incl. whole-word fallback.
+        let mut spans = Vec::new();
+        for_each_match("Aa aA aa", "aa", false, true, &mut |s, e| {
+            spans.push((s, e));
+            true
+        });
+        assert_eq!(spans, vec![(0, 2), (3, 5), (6, 8)]);
+    }
+    #[test]
+    fn proof7b_read_search_tail_and_whole_word_flood() {
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        // 20k lines; read/search at the tail must be one pass.
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("line {i} filler\n"));
+        }
+        text.push_str("needle here\n");
+        let mut editor = Editor::new();
+        editor.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), text.clone());
+        let mut api = AgentApi::new(editor, perms);
+        let now = 1_700_000_100;
+        let lines = api.read_lines(0, 19_999, 2, now).unwrap();
+        assert_eq!(
+            lines,
+            vec!["line 19999 filler".to_string(), "needle here".to_string()]
+        );
+        let hits = api.search(Some(0), "needle", true, true, now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 20_000);
+        assert_eq!(hits[0].col, 0);
+        // Whole-word near-match flood: long needle, every
+        // candidate rejected by the following word char.
+        let flood = format!("{}b", "a".repeat(200_000));
+        let mut editor2 = Editor::new();
+        editor2.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), flood);
+        let mut api2 = AgentApi::new(editor2, perms);
+        let query = "a".repeat(2_000);
+        let hits = api2.search(Some(0), &query, true, true, now).unwrap();
+        assert!(hits.is_empty());
+    }
+    #[test]
+    fn proof9_basename_rejects_format_spoofing() {
+        for name in [
+            "report\u{202e}cod.exe",
+            "a\u{e0041}.txt",
+            "a\u{13430}.txt",
+            "a\u{2060}.txt",
+            "a\u{fdd0}.txt",
+            "a\u{fff9}.txt",
+            "a\u{00ad}.txt",
+        ] {
+            assert!(!valid_basename(name), "{name:?} accepted");
+        }
+        assert!(valid_basename("résumé.txt"));
     }
 }

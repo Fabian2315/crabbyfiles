@@ -246,16 +246,17 @@ fn prepare_words(
     text: &str,
     opts: &WrapOptions,
     advance: &dyn Fn(char) -> f32,
-) -> Vec<(Vec<Word>, bool)> {
-    // (words, is_last_paragraph) per paragraph; empty
-    // paragraphs yield an empty word list (a blank line).
+) -> Vec<(Vec<Word>, bool, usize)> {
+    // (words, is_last_paragraph, base_char) per paragraph;
+    // empty paragraphs yield an empty word list (a blank
+    // line whose start_char is still its source offset).
     let capped: String = text.chars().take(MAX_LAYOUT_CHARS).collect();
     let mut paragraphs = Vec::new();
     let mut base = 0usize;
     let parts: Vec<&str> = capped.split('\n').collect();
     let last = parts.len() - 1;
-    for (pi, part) in parts.into_iter().enumerate() {
-        let part = part.strip_suffix('\r').unwrap_or(part);
+    for (pi, raw_part) in parts.into_iter().enumerate() {
+        let part = raw_part.strip_suffix('\r').unwrap_or(raw_part);
         let words = paragraph_words(part, base, advance, opts.letter_spacing);
         let mut expanded = Vec::new();
         for word in words {
@@ -270,14 +271,18 @@ fn prepare_words(
                 expanded.push(word);
             }
         }
-        paragraphs.push((expanded, pi == last));
-        base += part.chars().count() + 1;
+        paragraphs.push((expanded, pi == last, base));
+        // Advance past the unstripped part: CRLF is two chars.
+        base += raw_part.chars().count() + 1;
     }
     paragraphs
 }
 
 fn space_width(opts: &WrapOptions, advance: &dyn Fn(char) -> f32) -> f32 {
-    (advance_of(advance, ' ') + opts.word_spacing).max(0.0)
+    // measure_text charges letter-spacing on both sides of a
+    // space; the wrap width must agree or lines overflow
+    // their measure while reporting a smaller width.
+    (advance_of(advance, ' ') + opts.word_spacing + 2.0 * opts.letter_spacing).max(0.0)
 }
 
 fn join_line(words: &[Word], opts: &WrapOptions, advance: &dyn Fn(char) -> f32) -> (String, f32) {
@@ -299,69 +304,94 @@ fn join_line(words: &[Word], opts: &WrapOptions, advance: &dyn Fn(char) -> f32) 
 /// words as fit. Fast, and what most simple editors do;
 /// compare [`wrap_optimal`] for evenness.
 pub fn wrap_greedy(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32) -> Vec<LineBox> {
+    wrap_greedy_limit(text, opts, advance, MAX_LAYOUT_LINES)
+}
+
+fn wrap_greedy_limit(
+    text: &str,
+    opts: WrapOptions,
+    advance: &dyn Fn(char) -> f32,
+    limit: usize,
+) -> Vec<LineBox> {
     let opts = opts.sanitised();
-    let space = space_width(&opts, advance);
     let mut lines = Vec::new();
-    for (words, _is_last) in prepare_words(text, &opts, advance) {
+    for (words, _is_last, base) in prepare_words(text, &opts, advance) {
         if words.is_empty() {
             lines.push(LineBox {
                 text: String::new(),
                 width: 0.0,
-                start_char: 0,
+                start_char: base,
                 paragraph_end: true,
                 split_fragment: false,
             });
             continue;
         }
-        let mut current: Vec<&Word> = Vec::new();
-        let mut current_width = 0f32;
-        let flush = |lines: &mut Vec<LineBox>, current: &mut Vec<&Word>, paragraph_end: bool| {
-            if current.is_empty() {
-                return;
-            }
-            let owned: Vec<Word> = current
-                .iter()
-                .map(|w| Word {
-                    text: w.text.clone(),
-                    width: w.width,
-                    start_char: w.start_char,
-                    split: w.split,
-                })
-                .collect();
-            let (text, width) = join_line(&owned, &opts, advance);
-            lines.push(LineBox {
-                text,
-                width,
-                start_char: owned[0].start_char,
-                paragraph_end,
-                split_fragment: owned.iter().any(|w| w.split),
-            });
-            current.clear();
-        };
-        for word in &words {
-            let added = if current.is_empty() {
-                word.width
-            } else {
-                space + word.width
-            };
-            if !current.is_empty() && current_width + added > opts.max_width {
-                flush(&mut lines, &mut current, false);
-                current_width = word.width;
-            } else {
-                current_width += added;
-            }
-            current.push(word);
-            if lines.len() >= MAX_LAYOUT_LINES {
-                return lines;
-            }
-        }
-        flush(&mut lines, &mut current, true);
-        if lines.len() >= MAX_LAYOUT_LINES {
+        greedy_words(&words, &opts, advance, limit, &mut lines);
+        if lines.len() >= limit {
             break;
         }
     }
-    lines.truncate(MAX_LAYOUT_LINES);
+    lines.truncate(limit);
     lines
+}
+
+/// Greedy-wrap one paragraph's prepared words, preserving
+/// each word's source `start_char` and split flag. Shared
+/// by [`wrap_greedy`] and the over-cap fallback in
+/// [`wrap_optimal`]: re-joining the words into a fresh
+/// string for the fallback restarted offsets at 0 and
+/// invented spaces between split-word fragments.
+fn greedy_words(
+    words: &[Word],
+    opts: &WrapOptions,
+    advance: &dyn Fn(char) -> f32,
+    limit: usize,
+    lines: &mut Vec<LineBox>,
+) {
+    let space = space_width(opts, advance);
+    let mut current: Vec<&Word> = Vec::new();
+    let mut current_width = 0f32;
+    let flush = |lines: &mut Vec<LineBox>, current: &mut Vec<&Word>, paragraph_end: bool| {
+        if current.is_empty() {
+            return;
+        }
+        let owned: Vec<Word> = current
+            .iter()
+            .map(|w| Word {
+                text: w.text.clone(),
+                width: w.width,
+                start_char: w.start_char,
+                split: w.split,
+            })
+            .collect();
+        let (text, width) = join_line(&owned, opts, advance);
+        lines.push(LineBox {
+            text,
+            width,
+            start_char: owned[0].start_char,
+            paragraph_end,
+            split_fragment: owned.iter().any(|w| w.split),
+        });
+        current.clear();
+    };
+    for word in words {
+        let added = if current.is_empty() {
+            word.width
+        } else {
+            space + word.width
+        };
+        if !current.is_empty() && current_width + added > opts.max_width {
+            flush(lines, &mut current, false);
+            current_width = word.width;
+        } else {
+            current_width += added;
+        }
+        current.push(word);
+        if lines.len() >= limit {
+            return;
+        }
+    }
+    flush(lines, &mut current, true);
 }
 
 /// Optimal word wrap: dynamic programming minimising the
@@ -373,28 +403,37 @@ pub fn wrap_greedy(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32)
 /// fall back to greedy for the overflow — documented, and
 /// the cap is generous for a paint text block).
 pub fn wrap_optimal(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32) -> Vec<LineBox> {
+    wrap_optimal_limit(text, opts, advance, MAX_LAYOUT_LINES)
+}
+
+fn wrap_optimal_limit(
+    text: &str,
+    opts: WrapOptions,
+    advance: &dyn Fn(char) -> f32,
+    limit: usize,
+) -> Vec<LineBox> {
     let opts = opts.sanitised();
     let space = space_width(&opts, advance);
     let mut lines = Vec::new();
-    for (words, _is_last) in prepare_words(text, &opts, advance) {
+    for (words, _is_last, base) in prepare_words(text, &opts, advance) {
         if words.is_empty() {
             lines.push(LineBox {
                 text: String::new(),
                 width: 0.0,
-                start_char: 0,
+                start_char: base,
                 paragraph_end: true,
                 split_fragment: false,
             });
             continue;
         }
         if words.len() > MAX_LAYOUT_WORDS {
-            // Greedy fallback for the whole paragraph.
-            let joined = words
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            lines.extend(wrap_greedy(&joined, opts, advance));
+            // Greedy fallback for the whole paragraph, over
+            // the prepared words so source offsets and
+            // split fragments survive.
+            greedy_words(&words, &opts, advance, limit, &mut lines);
+            if lines.len() >= limit {
+                break;
+            }
             continue;
         }
         let n = words.len();
@@ -439,7 +478,7 @@ pub fn wrap_optimal(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32
             }
         }
         let mut i = 0usize;
-        while i < n && lines.len() < MAX_LAYOUT_LINES {
+        while i < n && lines.len() < limit {
             let j = next[i].max(i + 1).min(n);
             let (text, width) = join_line(&words[i..j], &opts, advance);
             lines.push(LineBox {
@@ -451,11 +490,11 @@ pub fn wrap_optimal(text: &str, opts: WrapOptions, advance: &dyn Fn(char) -> f32
             });
             i = j;
         }
-        if lines.len() >= MAX_LAYOUT_LINES {
+        if lines.len() >= limit {
             break;
         }
     }
-    lines.truncate(MAX_LAYOUT_LINES);
+    lines.truncate(limit);
     lines
 }
 
@@ -574,7 +613,8 @@ pub struct BlockLayout {
     /// Total height (lines × line height).
     pub height: f32,
     pub line_height: f32,
-    /// True when `max_lines` cut the block short.
+    /// True when `max_lines` or the layout char cap cut
+    /// the block short.
     pub truncated: bool,
 }
 
@@ -587,17 +627,24 @@ pub fn layout_block(text: &str, spec: BlockSpec, advance: &dyn Fn(char) -> f32) 
     let factor = sane(spec.line_height_factor, 0.5, 4.0, 1.25);
     let line_height = font_size * factor;
     let opts = WrapOptions::new(max_width);
+    // Fetch one line past the cap as a sentinel: the public
+    // wrappers truncate at MAX_LAYOUT_LINES themselves, so
+    // without it `truncated` could never fire at that cap.
     let wrapped = if spec.optimal {
-        wrap_optimal(text, opts, advance)
+        wrap_optimal_limit(text, opts, advance, MAX_LAYOUT_LINES + 1)
     } else {
-        wrap_greedy(text, opts, advance)
+        wrap_greedy_limit(text, opts, advance, MAX_LAYOUT_LINES + 1)
     };
     let cap = if spec.max_lines == 0 {
         MAX_LAYOUT_LINES
     } else {
         spec.max_lines.min(MAX_LAYOUT_LINES)
     };
-    let truncated = wrapped.len() > cap;
+    // The char cap in prepare_words drops text before
+    // wrapping; that drop must set truncated too, or a
+    // 120k-char block reported complete (proof 11).
+    let truncated =
+        wrapped.len() > cap || text.chars().take(MAX_LAYOUT_CHARS + 1).count() > MAX_LAYOUT_CHARS;
     let mut lines = Vec::new();
     let mut width = 0f32;
     for (i, line) in wrapped.into_iter().take(cap).enumerate() {
@@ -750,7 +797,7 @@ pub fn hit_test(layout: &BlockLayout, x: f32, y: f32, advance: &dyn Fn(char) -> 
             return index;
         }
         cursor += w;
-        index += 1;
+        index = index.saturating_add(1);
     }
     index
 }

@@ -150,7 +150,7 @@ Name: "shell"; Description: "Crabby Shell layer: taskbar/control center plus lau
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "folderassoc"; Description: "Open folders with CrabbyFiles (directory context menu)"; GroupDescription: "Shell integration:"; Flags: unchecked
-Name: "fileassoc"; Description: "List Crabby apps in \"Open with\" and Default apps (never changes existing defaults)"; GroupDescription: "Shell integration:"; Flags: unchecked
+Name: "fileassoc"; Description: "List Crabby apps in ""Open with"" and Default apps (never changes existing defaults)"; GroupDescription: "Shell integration:"; Flags: unchecked
 
 [Files]
 Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion; Components: core
