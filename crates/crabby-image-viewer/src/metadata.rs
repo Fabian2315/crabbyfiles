@@ -13,7 +13,7 @@
 //! shared while the original stays untouched.
 //!
 //! This is a bounded, tolerant extractor, not an XML parser:
-//! input is capped, fields are length-capped, entities are
+//! input is capped, over-cap fields void, entities are
 //! decoded, and malformed packets yield whatever parsed (or
 //! nothing), never a panic. GPS is deliberately not read here —
 //! location stays behind the EXIF location grant.
@@ -492,6 +492,7 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
     }
     let (mut w, mut h) = (0u64, 0u64);
     let (mut strips, mut strip_bytes, mut tiles, mut tile_bytes) = (false, false, false, false);
+    let mut seen_geometry: Vec<u16> = Vec::new();
     for i in 0..count {
         let at = ifd + header + i * entry_size;
         let (Some(tag), Some(typ)) = (u16v(at), u16v(at + 2)) else {
@@ -505,11 +506,25 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
         if n == 0 {
             continue;
         }
-        // Inline scalar value (SHORT/LONG, count 1).
+        // Duplicate geometry/strip tags are ambiguous:
+        // entry order decided the gate (first width 0,
+        // second 1 claimed an image audit rejects).
+        if matches!(tag, 256 | 257 | 273 | 279 | 324 | 325) {
+            if seen_geometry.contains(&tag) {
+                return false;
+            }
+            seen_geometry.push(tag);
+        }
+        // Inline scalar value (SHORT/LONG/LONG8, count 1).
+        // BigTIFF LONG8 geometry is legal and the decoder
+        // reads it; the gate read it as zero and reported
+        // a real image's metadata as empty.
         let scalar = if n == 1 && typ == 3 {
             u16v(at + if big { 12 } else { 8 }).unwrap_or(0) as u64
         } else if n == 1 && typ == 4 {
             u32v(at + if big { 12 } else { 8 }).unwrap_or(0) as u64
+        } else if n == 1 && typ == 16 && big {
+            u64v(at + 12).unwrap_or(0)
         } else {
             0 // array form: no inline scalar to trust
         };
@@ -520,9 +535,9 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
             // file; byte counts must be nonzero. Array
             // forms carry their values out of line, so
             // presence is all that can be claimed here.
-            273 => strips = n > 1 || (scalar > 0 && (scalar as usize) < data.len()),
+            273 => strips = n > 1 || (scalar > 0 && scalar < data.len() as u64),
             279 => strip_bytes = n > 1 || scalar > 0,
-            324 => tiles = n > 1 || (scalar > 0 && (scalar as usize) < data.len()),
+            324 => tiles = n > 1 || (scalar > 0 && scalar < data.len() as u64),
             325 => tile_bytes = n > 1 || scalar > 0,
             _ => {}
         }
@@ -534,25 +549,92 @@ pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
         && ((strips && strip_bytes) || (tiles && tile_bytes))
 }
 
+/// XMP carrier inside the EXIF TIFF blob (tag 700), as
+/// IPTC tags 33723/34377 already are: `Some(Some(packet))`
+/// one readable carrier, `Some(None)` a carrier present
+/// but unreadable/ambiguous (duplicate tag or duplicate
+/// EXIF blocks hiding one), `None` no carrier.
+fn exif_xmp_carrier(data: &[u8]) -> Option<Option<Vec<u8>>> {
+    if is_tiff_container(data) {
+        return None; // tag 700 is the primary carrier there
+    }
+    if let Some(blob) = crate::exif::tiff_blob(data) {
+        return match tiff_tag_count(blob, 700) {
+            0 => None,
+            1 => Some(tiff_tag_bytes(blob, 700, MAX_XMP_BYTES)),
+            _ => Some(None),
+        };
+    }
+    // No single readable EXIF blob: duplicate EXIF blocks
+    // could hide a tag-700 carrier beside the primary
+    // packet, so their presence is itself ambiguity.
+    let mut blocks = 0usize;
+    if data.starts_with(&[0xFF, 0xD8]) {
+        walk_jpeg_segments_pub(data, &mut |marker, seg| {
+            if marker == 0xE1 && seg.starts_with(b"Exif\0\0") {
+                blocks += 1;
+            }
+        });
+    } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        let mut pos = 8usize;
+        while pos + 8 <= data.len() {
+            let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            if &data[pos + 4..pos + 8] == b"eXIf" {
+                blocks += 1;
+            }
+            match pos.checked_add(12 + len) {
+                Some(next) if next > pos => pos = next,
+                _ => break,
+            }
+        }
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        if let Some(end) = webp_exact_end(data) {
+            let mut pos = 12usize;
+            while pos + 8 <= end {
+                let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                if &data[pos..pos + 4] == b"EXIF" {
+                    blocks += 1;
+                }
+                match pos.checked_add(8 + len + (len & 1)) {
+                    Some(next) if next > pos => pos = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+    (blocks > 1).then_some(None)
+}
+
 pub fn extract_xmp(data: &[u8]) -> Option<String> {
     if !container_has_image(data) {
         return None;
     }
-    let packet: std::borrow::Cow<'_, [u8]> = if data.starts_with(&[0xFF, 0xD8]) {
-        jpeg_xmp(data)?.into()
+    let primary: Option<std::borrow::Cow<'_, [u8]>> = if data.starts_with(&[0xFF, 0xD8]) {
+        jpeg_xmp(data).map(Into::into)
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        png_xmp(data)?.into()
+        png_xmp(data).map(Into::into)
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        webp_xmp(data)?.into()
+        webp_xmp(data).map(Into::into)
     } else if is_tiff_container(data) {
         if !tiff_has_image(data) {
             return None;
         }
-        tiff_tag_bytes(data, 700, MAX_XMP_BYTES)?.into()
+        tiff_tag_bytes(data, 700, MAX_XMP_BYTES).map(Into::into)
     } else if data.starts_with(b"<?xpacket") || data.starts_with(b"<x:xmpmeta") {
-        data.into()
+        Some(data.into())
     } else {
-        return None;
+        None
+    };
+    // Tag 700 inside the EXIF blob is a second carrier:
+    // beside a primary packet it is ambiguous (not
+    // first-wins), alone it is the packet. It was
+    // invisible while embed preserved it beside a new
+    // packet claiming replaced_existing=false.
+    let packet: std::borrow::Cow<'_, [u8]> = match (primary, exif_xmp_carrier(data)) {
+        (Some(_), Some(_)) => return None,
+        (Some(packet), None) => packet,
+        (None, Some(Some(packet))) => packet.into(),
+        _ => return None,
     };
     // Over-cap packet: refuse whole rather than report
     // the first MiB's fields as the whole story (the TIFF
@@ -1531,6 +1613,11 @@ fn creator_value(xml: &str) -> Option<String> {
             let mut seen_names = std::collections::HashSet::new();
             let mut joined_len = 0usize;
             for (_, text) in entries {
+                if text.is_empty() {
+                    // Empty repeatable entry voids the
+                    // field, as in IPTC.
+                    return None;
+                }
                 if seen_names.insert(text.clone()) {
                     joined_len += text.len() + 2;
                     // Joined creator bounded like the IPTC
@@ -1750,7 +1837,13 @@ pub fn xmp_metadata(data: &[u8]) -> XmpMetadata {
 fn clean(raw: &str) -> Option<String> {
     // Bound the work: fields cap at MAX_FIELD_CHARS, so only a
     // bounded prefix (entities are <=10 bytes/char) can matter.
-    let raw = raw.trim_start();
+    let raw = raw.trim();
+    if raw.len() > MAX_FIELD_CHARS * 16 {
+        // Past the bounded prefix the tail was never
+        // examined; claiming the prefix as the value
+        // hid whatever followed it.
+        return None;
+    }
     let mut cap = raw.len().min(MAX_FIELD_CHARS * 16);
     while cap > 0 && !raw.is_char_boundary(cap) {
         cap -= 1;
@@ -1767,7 +1860,13 @@ fn clean(raw: &str) -> Option<String> {
         })
         .collect();
     let text = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text: String = text.chars().take(MAX_FIELD_CHARS).collect();
+    // Over the field cap the value voids instead of
+    // truncating (IPTC caption / creator precedent):
+    // truncation manufactured agreement between values
+    // differing only past the cap.
+    if text.chars().count() > MAX_FIELD_CHARS {
+        return None;
+    }
     if text.is_empty() {
         None
     } else {
@@ -1780,6 +1879,11 @@ fn clean(raw: &str) -> Option<String> {
 /// element body (repeatedly, for nested rdf:li opens
 /// sharing one close) was quadratic work for 512 chars.
 fn clean_markup(s: &str) -> Option<String> {
+    if s.trim().len() > MAX_FIELD_CHARS * 32 {
+        // Unexamined tail past the bounded prefix: the
+        // prefix alone is not the field value.
+        return None;
+    }
     let mut cap = s.len().min(MAX_FIELD_CHARS * 32);
     while cap > 0 && !s.is_char_boundary(cap) {
         cap -= 1;
@@ -1921,9 +2025,8 @@ fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(Option<&'a str>, &
     let mut rest = xml;
     loop {
         // A lookalike (`<dc:titlex>`) before the real element
-        // must not veto the search, and a self-closing real
-        // element must not hide a later valued one. Markup
-        // inside a quoted attribute value is not an element.
+        // must not veto the search. Markup inside a quoted
+        // attribute value is not an element.
         let start = find_outside_quotes(rest, &open)? + open.len();
         let after = &rest[start..];
         // Next char must end the tag name (space, '>' or '/').
@@ -1938,8 +2041,10 @@ fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(Option<&'a str>, &
             return None;
         };
         if after[..gt].ends_with('/') {
-            rest = &after[gt + 1..];
-            continue;
+            // A self-closing element is a stated empty
+            // value, like <tag></tag> and attr="": it
+            // must void a valued sibling, not hide.
+            return Some((Some(""), &after[gt + 1..]));
         }
         let body = &after[gt + 1..];
         let (end, close_end) = find_close_tag(body, tag)?;
@@ -2011,20 +2116,23 @@ fn li_entries_limited(inner: &str, limit: usize) -> Vec<(Option<String>, String)
         }
         let Some(gt) = tag_end(after) else { break };
         let attrs = &after[..gt];
-        if attrs.ends_with('/') {
-            rest = &after[gt + 1..];
-            continue;
-        }
         // Quote-aware: `xml:lang='x-default'` inside a
         // note value is not the li's language.
         let lang = attr_values_in_tag(attrs, "xml:lang").into_iter().next();
+        if attrs.ends_with('/') {
+            // Self-closing li: a stated empty entry.
+            out.push((lang, String::new()));
+            rest = &after[gt + 1..];
+            continue;
+        }
         let body = &after[gt + 1..];
         let Some((end, close_end)) = find_close_tag(body, "rdf:li") else {
             break;
         };
-        if let Some(text) = clean_markup(&body[..end]) {
-            out.push((lang, text));
-        }
+        // Empty entries are stated empty values, not
+        // absent ones: skipping them hid an empty
+        // x-default/keyword/creator beside valued ones.
+        out.push((lang, clean_markup(&body[..end]).unwrap_or_default()));
         rest = &body[close_end..];
     }
     out
@@ -2045,6 +2153,11 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
         let Some(inner) = inner else {
             return Vec::new();
         };
+        if inner.trim().is_empty() {
+            // Empty occurrence beside a valued one voids
+            // the repeatable field (empty-duplicate rule).
+            return Vec::new();
+        }
         // Dedupe before the keyword cap: 64 copies of one
         // keyword crowded a distinct one out. Scan wider
         // (bounded) and cap unique results. Past the
@@ -2053,6 +2166,9 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
         // return none (unless the unique cap already
         // filled, where truncation changes nothing).
         let entries = li_entries_limited(inner, 4097);
+        if entries.iter().any(|(_, text)| text.is_empty()) {
+            return Vec::new();
+        }
         if entries.len() > 4096 && out.len() < MAX_KEYWORDS {
             // Still scan the capped prefix: it may fill
             // the unique cap, making the list complete.
@@ -2068,6 +2184,9 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
             }
         }
         for (_, text) in entries.into_iter().take(4096) {
+            if text.is_empty() {
+                return Vec::new();
+            }
             if out.len() >= MAX_KEYWORDS {
                 return out;
             }
@@ -4785,10 +4904,22 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                     | b"PLTE"
                     | b"pHYs"
                     | b"cICP"
+                    | b"mDCv"
+                    | b"cLLI"
+                    | b"sPLT"
+                    | b"oFFs"
+                    | b"pCAL"
+                    | b"sCAL"
             ))
             // Colour chunks after PLTE are out of spec
-            // order (audit errors); strip kept gAMA there.
-            || (seen_plte && matches!(kind, b"gAMA" | b"cHRM" | b"sRGB" | b"sBIT" | b"cICP"));
+            // order (audit errors); strip kept gAMA (and
+            // mDCv/cLLI/pCAL) there.
+            || (seen_plte
+                && matches!(
+                    kind,
+                    b"gAMA" | b"cHRM" | b"sRGB" | b"sBIT" | b"cICP" | b"mDCv" | b"cLLI"
+                        | b"pCAL"
+                ));
         // A palette image whose only PLTE is late would
         // strip to a colour-type-3 PNG with no PLTE, which
         // own audit/decoder reject: refuse, as embed does.
@@ -5023,6 +5154,11 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             .and_then(|v| v.checked_add(padded))
             .filter(|&e| e <= end_limit)
             .ok_or("strip metadata: truncated WebP chunk")?;
+        if kind == b"ANIM" && seen_anmf {
+            // ANIM must precede the frames; preserving
+            // ANMF->ANIM certified an order audit rejects.
+            return Err("strip metadata: WebP ANIM chunk after ANMF".into());
+        }
         if kind == b"ANIM" {
             seen_anim = true;
         }
@@ -5410,6 +5546,13 @@ pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
 /// is a named error. Returns the new bytes plus a report.
 pub fn embed_xmp(data: &[u8], meta: &XmpMetadata) -> Result<(Vec<u8>, EmbedReport), String> {
     let packet = build_xmp_packet(meta)?;
+    // An EXIF-blob tag-700 packet would survive beside
+    // the new primary packet as a second carrier; embed
+    // cannot rewrite the EXIF blob, so refuse rather
+    // than certify both (strip drops EXIF whole).
+    if matches!(exif_xmp_carrier(data), Some(Some(_))) {
+        return Err("embed XMP: EXIF tag 700 carries an XMP packet embed cannot replace".into());
+    }
     if data.starts_with(&[0xFF, 0xD8]) {
         embed_jpeg(data, &packet)
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
@@ -5947,6 +6090,20 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         if kind == b"iCCP" && (palette_entries.is_some() || seen_idat) {
             return Err("embed XMP: PNG iCCP chunk after PLTE/IDAT".into());
         }
+        // Colour chunks after PLTE are audit errors strip
+        // drops; embed certified them verbatim (only iCCP
+        // placement was checked).
+        if palette_entries.is_some()
+            && matches!(
+                kind,
+                b"gAMA" | b"cHRM" | b"sRGB" | b"sBIT" | b"cICP" | b"mDCv" | b"cLLI" | b"pCAL"
+            )
+        {
+            return Err(format!(
+                "embed XMP: PNG {} chunk after PLTE",
+                String::from_utf8_lossy(kind)
+            ));
+        }
         if matches!(kind, b"tRNS" | b"bKGD") && palette_entries.is_none() {
             trns_bkgd_before_plte = true;
         }
@@ -5987,6 +6144,12 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
                     | b"pHYs"
                     | b"iCCP"
                     | b"cICP"
+                    | b"mDCv"
+                    | b"cLLI"
+                    | b"sPLT"
+                    | b"oFFs"
+                    | b"pCAL"
+                    | b"sCAL"
             )
         {
             return Err(format!(
@@ -6148,6 +6311,9 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         }
         if kind == b"ANMF" && metadata_after_anmf {
             return Err("embed XMP: WebP EXIF/XMP chunk between ANMF frames".into());
+        }
+        if kind == b"ANIM" && seen_anmf {
+            return Err("embed XMP: WebP ANIM chunk after ANMF".into());
         }
         if kind == b"ANIM" {
             seen_anim = true;
@@ -6662,7 +6828,9 @@ mod tests {
     fn hostile_packets_are_bounded() {
         let long_title = format!("<dc:title>{}</dc:title>", "x".repeat(10_000));
         let m = parse_xmp(&long_title);
-        assert_eq!(m.title.unwrap().chars().count(), MAX_FIELD_CHARS);
+        // Proof24: over-cap fields void rather than
+        // truncate (truncation manufactured agreement).
+        assert_eq!(m.title, None);
         let many = format!(
             "<dc:subject>{}</dc:subject>",
             (0..500)
