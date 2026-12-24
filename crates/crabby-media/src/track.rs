@@ -1449,6 +1449,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut smin_values, mut smax_values) = (None::<Vec<f64>>, None::<Vec<f64>>);
         let (mut ycbcr_tag, mut refbw_tag, mut gray_tag) = (false, false, false);
         let mut ccitt_tag = false;
+        let (mut bad_fax_lines, mut clean_fax_data, mut consecutive_bad_fax_lines) =
+            (None::<u32>, None::<u16>, None::<u32>);
         let (mut white_point, mut primaries) = (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
@@ -2072,21 +2074,32 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // ordering stays unpinned).
                 0x0141 => ty == 3 && n == 2,
                 // BadFaxLines/ConsecutiveBadFaxLines:
-                // one LONG fax line count each (the
-                // counts against each other stay
-                // unpinned). CleanFaxData: one SHORT
-                // stating 0 no bad lines, 1 bad lines
-                // regenerated, or 2 bad lines
-                // uncorrected. All three state the
-                // CCITT fax encoding, so agreement
+                // one LONG fax line count each, the
+                // consecutive run among the bad lines.
+                // CleanFaxData: one SHORT stating 0 no
+                // bad lines, 1 bad lines regenerated,
+                // or 2 bad lines uncorrected. Stated
+                // together they do not contradict each
+                // other, checked below. All three state
+                // the CCITT fax encoding, so agreement
                 // with a stated Compression is checked
                 // below, as the option words are.
                 0x0146 | 0x0148 => {
                     ccitt_tag = true;
+                    if ty == 4 && n == 1 {
+                        if tag == 0x0146 {
+                            bad_fax_lines = Some(longs(value)[0]);
+                        } else {
+                            consecutive_bad_fax_lines = Some(longs(value)[0]);
+                        }
+                    }
                     ty == 4 && n == 1
                 }
                 0x0147 => {
                     ccitt_tag = true;
+                    if ty == 3 && n == 1 {
+                        clean_fax_data = Some(short1(value));
+                    }
                     ty == 3 && n == 1 && short1(value) <= 2
                 }
                 // InkSet: the ink set, 1 CMYK or 2 not
@@ -2830,6 +2843,28 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // as the photometric-gated tags do.
         if ccitt_tag && compression.is_some() {
             return false;
+        }
+        // The fax line tags state one reception: a
+        // consecutive run is among the bad lines and
+        // is zero exactly when they are, and the
+        // clean-data state (0 no bad lines, 1/2 bad
+        // lines regenerated/uncorrected) agrees with
+        // a stated count being zero or not. Any one
+        // alone states as before.
+        if let (Some(bad), Some(consec)) = (bad_fax_lines, consecutive_bad_fax_lines) {
+            if consec > bad || (consec == 0) != (bad == 0) {
+                return false;
+            }
+        }
+        if let Some(clean) = clean_fax_data {
+            let counts = [bad_fax_lines, consecutive_bad_fax_lines];
+            if counts
+                .iter()
+                .flatten()
+                .any(|count| (clean == 0) != (*count == 0))
+            {
+                return false;
+            }
         }
         // WhitePoint is the chromaticity of the white
         // the three primaries mix to: a non-negative
@@ -5652,7 +5687,9 @@ fn icc_tag_element_exact(
 /// bytes. A tag table follows: a bounded count of
 /// distinct tag signatures naming the required `desc`
 /// and `cprt` tags (and `wtpt`, except device-link; a
-/// v4-or-later non-D50 `wtpt` also requires `chad`),
+/// v4-or-later non-D50 `wtpt` also requires `chad`,
+/// and a `chad` at an exact D50 `wtpt` is the
+/// identity adaptation),
 /// each element
 /// lying whole after the table at a four-byte offset,
 /// its type signature matching the tag where the type
@@ -5899,7 +5936,11 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     // A stated chad maps the media white point onto
     // the D50 PCS white (within s15Fixed16 rounding);
     // a matrix taking it elsewhere states no such
-    // adaptation. Without a wtpt (device link) there
+    // adaptation. When the stated white is D50
+    // itself the adaptation is from D50 to D50, so
+    // the matrix is the identity within that
+    // rounding, not a shear merely fixing the D50
+    // vector. Without a wtpt (device link) there
     // is no white to check against.
     if let (Some((_, wtpt_at, _)), Some((_, chad_at, _))) = (
         tags.iter().find(|(s, ..)| s == b"wtpt"),
@@ -5932,6 +5973,19 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
             if (mapped - d50[row] * 65_536).abs() > 256 * 65_536 {
                 return None;
             }
+        }
+        if white == d50
+            && (0..9).any(|i| {
+                let entry = i32::from_be_bytes(
+                    profile[chad_at + 8 + 4 * i..chad_at + 12 + 4 * i]
+                        .try_into()
+                        .unwrap(),
+                );
+                let identity = if i % 4 == 0 { 0x1_0000 } else { 0 };
+                (entry - identity).abs() > 256
+            })
+        {
+            return None;
         }
     }
     // The luminance tag states the same absolute Y
