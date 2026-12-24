@@ -11,6 +11,7 @@
 //! hand-off to the existing Outbox queue — mail is never shown
 //! as sent before the server accepts it.
 
+use crate::search_index::SearchIndex;
 use crate::{MailStore, Message, MessageId, SearchQuery};
 
 const DAY: i64 = 86_400;
@@ -190,18 +191,53 @@ impl SavedSearch {
     }
 
     pub fn results<'a>(&self, store: &'a MailStore) -> Vec<&'a Message> {
-        store.search(&self.query)
+        let text = self.query.text.trim();
+        let operator_query = text.contains(':')
+            || text.contains('"')
+            || text
+                .split_whitespace()
+                .any(|token| token == "OR" || token.starts_with('-'));
+        if !operator_query {
+            return store.search(&self.query);
+        }
+        // Leap-25: a saved operator search keeps operator
+        // semantics when reopened. Structured constraints
+        // (folder/unread/flagged/attachment/from/date) first
+        // narrow the base set; the inverted index then ranks
+        // operator matches inside it. A malformed operator
+        // query falls back to the plain structured search.
+        let mut base_query = self.query.clone();
+        base_query.text.clear();
+        base_query.limit = None;
+        base_query.offset = 0;
+        let base = store.search(&base_query);
+        let index = SearchIndex::build(&base.iter().map(|m| (*m).clone()).collect::<Vec<_>>());
+        let Ok(hits) = index.search_text(text, 1000) else {
+            return store.search(&self.query);
+        };
+        let by_id: std::collections::HashMap<&str, &Message> =
+            base.iter().map(|m| (m.id.as_str(), *m)).collect();
+        let mut ranked: Vec<&Message> = hits
+            .into_iter()
+            .filter_map(|hit| by_id.get(hit.message_id.as_str()).copied())
+            .collect();
+        if self.query.offset > 0 {
+            ranked = ranked.into_iter().skip(self.query.offset).collect();
+        }
+        if let Some(limit) = self.query.limit {
+            ranked.truncate(limit);
+        }
+        ranked
     }
 
     pub fn count(&self, store: &MailStore) -> usize {
-        store.search(&self.query).len()
+        self.results(store).len()
     }
 
     /// Results excluding messages snoozed past `now_unix`
     /// (hidden until they wake).
     pub fn results_at<'a>(&self, store: &'a MailStore, now_unix: i64) -> Vec<&'a Message> {
-        store
-            .search(&self.query)
+        self.results(store)
             .into_iter()
             .filter(|m| !store.snoozed.is_snoozed(&m.id, now_unix))
             .collect()
@@ -271,6 +307,114 @@ impl SavedSearch {
         } else {
             parts.join(", ")
         }
+    }
+}
+
+/// Cap on user-saved searches (smart panel shows them all).
+pub const MAX_SAVED_SEARCHES: usize = 4;
+
+impl SavedSearch {
+    /// Leap-25 persistence for user-saved searches:
+    /// versioned strict line format, one search per line
+    /// (name, text, from, flags, dates), tab-separated with
+    /// backslash escaping. Unknown lines are an error.
+    pub fn list_to_text(list: &[SavedSearch]) -> String {
+        fn esc(v: &str) -> String {
+            v.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+        }
+        let mut out = String::from("crabby-saved-searches 1\n");
+        for search in list.iter().take(MAX_SAVED_SEARCHES) {
+            let q = &search.query;
+            out.push_str(&format!(
+                "search\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                esc(&search.name),
+                esc(&q.text),
+                esc(q.from_contains.as_deref().unwrap_or("")),
+                if q.unread_only { 1 } else { 0 },
+                if q.flagged_only { 1 } else { 0 },
+                if q.has_attachment { 1 } else { 0 },
+                q.after_unix
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                q.before_unix
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ));
+        }
+        out
+    }
+
+    pub fn list_from_text(text: &str) -> Result<Vec<SavedSearch>, String> {
+        fn unesc(v: &str) -> Result<String, String> {
+            let mut out = String::new();
+            let mut chars = v.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('\\') => out.push('\\'),
+                        Some('t') => out.push('\t'),
+                        Some('n') => out.push('\n'),
+                        other => return Err(format!("bad escape in saved searches: {other:?}")),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            Ok(out)
+        }
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("crabby-saved-searches 1") => {}
+            other => return Err(format!("bad saved-searches header: {other:?}")),
+        }
+        let mut out = Vec::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if out.len() >= MAX_SAVED_SEARCHES {
+                return Err("too many saved searches".into());
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() != 9 || f[0] != "search" {
+                return Err("bad saved-search line".into());
+            }
+            let flag = |v: &str| match v {
+                "0" => Ok(false),
+                "1" => Ok(true),
+                _ => Err("bad saved-search flag".to_string()),
+            };
+            let date = |v: &str| -> Result<Option<i64>, String> {
+                if v == "-" {
+                    Ok(None)
+                } else {
+                    v.parse::<i64>()
+                        .map(Some)
+                        .map_err(|_| "bad saved-search date".to_string())
+                }
+            };
+            let name = unesc(f[1])?;
+            if name.trim().is_empty() || name.chars().count() > 80 {
+                return Err("saved search with empty or overlong name".into());
+            }
+            let from = unesc(f[3])?;
+            out.push(SavedSearch::new(
+                &name,
+                SearchQuery {
+                    text: unesc(f[2])?,
+                    from_contains: if from.is_empty() { None } else { Some(from) },
+                    unread_only: flag(f[4])?,
+                    flagged_only: flag(f[5])?,
+                    has_attachment: flag(f[6])?,
+                    after_unix: date(f[7])?,
+                    before_unix: date(f[8])?,
+                    ..Default::default()
+                },
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -550,5 +694,36 @@ mod tests {
         assert!(!q.cancel("draft-2", 2000), "expired undo must fail");
         assert_eq!(q.drain_committed(2000), vec!["draft-2".to_string()]);
         assert!(q.pending().is_empty());
+    }
+
+    #[test]
+    fn saved_search_text_round_trips_and_operator_semantics_survive() {
+        let search = SavedSearch::new(
+            "Invoices from Maya",
+            SearchQuery {
+                text: "from:maya subject:invoice".into(),
+                unread_only: true,
+                ..Default::default()
+            },
+        );
+        let restored =
+            SavedSearch::list_from_text(&SavedSearch::list_to_text(&[search.clone()])).unwrap();
+        assert_eq!(restored, vec![search]);
+        assert!(SavedSearch::list_from_text("crabby-saved-searches 1\nwat\n").is_err());
+
+        let store = demo_mailbox(WED_NOON_UTC);
+        let operator = SavedSearch::new(
+            "Operator",
+            SearchQuery {
+                text: "subject:invoice OR subject:receipt".into(),
+                ..Default::default()
+            },
+        );
+        let hits = operator.results(&store);
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|m| {
+            let subject = m.subject.to_ascii_lowercase();
+            subject.contains("invoice") || subject.contains("receipt")
+        }));
     }
 }

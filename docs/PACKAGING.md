@@ -227,12 +227,12 @@ unsigned `.app` per selected suite app (`package-zip.sh --suite`
 zips them as `crabby-suite-macos-<arch>.zip`); there is no signed
 `.pkg` with a component-choice page yet, so users drag the
 bundles they want to `/Applications` — see
-`packaging/macos/INSTALL-MACOS.md`. The v0.2.0 release zips for
-all three OSes (`crabbyfiles-0.2.0-windows-x64.zip`,
-`crabbyfiles-linux-x86_64.zip`, `crabbyfiles-macos-arm64.zip`,
-plus `crabbyfiles-0.2.0-setup.exe` only if the full-installer run
-succeeds) are planned, not yet published — latest published
-release is v0.1.3. When they publish on GitHub Releases, verify
+`packaging/macos/INSTALL-MACOS.md`. The published v0.2.0
+pre-release (2026-12-19) ships suite zips
+(`crabby-suite-0.2.0-windows-x64.zip`,
+`crabby-suite-0.2.0-linux-x86_64.zip`) plus per-app zips;
+macOS is not in v0.2.0 (the planned
+`crabbyfiles-macos-arm64.zip` is unpublished). Verify
 each download against its line in the release `SHA256SUMS.txt`
 before running it: `Get-FileHash .\<asset> -Algorithm SHA256` in
 PowerShell on Windows, `sha256sum <asset>` on Linux,

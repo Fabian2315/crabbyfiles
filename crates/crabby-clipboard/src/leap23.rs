@@ -1148,6 +1148,11 @@ struct K8sDocDraft {
     has_tls: bool,
     is_ingress: bool,
     saw_content: bool,
+    /// Non-placeholder literal under data/stringData,
+    /// recorded regardless of key order; the Secret
+    /// refusal is applied at document finish, once
+    /// `kind` is known.
+    has_literal_data: bool,
 }
 
 /// Parse one image reference into (basename, tag,
@@ -1205,6 +1210,9 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
     // literal `value:` can be checked against it.
     let mut env_name: Option<String> = None;
     let mut env_indent = 0usize;
+    // Literal env value seen before its `name:` key
+    // (YAML mapping order is arbitrary).
+    let mut env_pending_literal = false;
 
     // Finish the in-progress container, if any.
     macro_rules! finish_container {
@@ -1274,6 +1282,9 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
 
     macro_rules! finish_doc {
         () => {
+            if doc.kind.as_deref() == Some("Secret") && doc.has_literal_data {
+                return Err("Secret manifest with literal data is refused".into());
+            }
             finish_container!();
             if doc.saw_content {
                 if documents.len() >= MAX_K8S_DOCUMENTS {
@@ -1347,6 +1358,7 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
             doc = K8sDocDraft::default();
             stack.clear();
             env_name = None;
+            env_pending_literal = false;
         };
     }
 
@@ -1425,6 +1437,7 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
         }
         if is_item && effective_indent <= env_indent {
             env_name = None;
+            env_pending_literal = false;
         }
 
         let in_container_list = matches!(
@@ -1452,8 +1465,11 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
         // Secret / ConfigMap data: values are never stored;
         // a Secret carrying literal data refuses the input.
         if matches!(parent, "data" | "stringData") && effective_indent > 0 {
-            if doc.kind.as_deref() == Some("Secret") && !is_placeholder_value(value) {
-                return Err("Secret manifest with literal data is refused".into());
+            if !is_placeholder_value(value) && !value.is_empty() {
+                doc.has_literal_data = true;
+                if doc.kind.as_deref() == Some("Secret") {
+                    return Err("Secret manifest with literal data is refused".into());
+                }
             }
             if secret_shaped_key(&key) && !is_placeholder_value(value) {
                 return Err("secret-shaped key with a literal value is refused".into());
@@ -1559,6 +1575,9 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
 
         // Env entries: name first, then value/valueFrom.
         if parent == "env" && key == "name" {
+            if env_pending_literal && secret_shaped_key(value) {
+                return Err("secret-shaped env var with a literal value is refused".into());
+            }
             env_name = Some(value.chars().take(80).collect());
             env_indent = effective_indent;
             if let Some(label) = structural_label(value, 80) {
@@ -1570,6 +1589,10 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
         }
         if parent == "env" && key == "value" {
             bump_finding(&mut findings, F::EnvLiteralValue);
+            if !is_placeholder_value(value) && !value.is_empty() {
+                env_pending_literal = true;
+                env_indent = effective_indent;
+            }
             if let Some(name) = env_name.as_deref() {
                 if secret_shaped_key(name) && !is_placeholder_value(value) {
                     return Err("secret-shaped env var with a literal value is refused".into());

@@ -61,12 +61,20 @@ pub fn parse_posix_locale(value: &str) -> Option<String> {
     };
     match script {
         Some(script) => {
-            let mut parts = tag.splitn(2, '-');
-            let primary = parts.next().unwrap_or(&tag);
-            match parts.next() {
-                Some(rest) => Some(format!("{primary}-{script}-{rest}")),
-                None => Some(format!("{primary}-{script}")),
+            let mut parts: Vec<&str> = tag.split('-').collect();
+            // A script subtag is four letters in second
+            // place (sr-Latn-RS): the explicit modifier
+            // replaces it instead of stacking a second
+            // script (sr-Latn-Latn-RS / sr-Latn-Cyrl-RS).
+            let has_script = parts
+                .get(1)
+                .is_some_and(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphabetic()));
+            if has_script {
+                parts[1] = script;
+            } else {
+                parts.insert(1, script);
             }
+            Some(parts.join("-"))
         }
         None => Some(tag),
     }
@@ -84,8 +92,20 @@ pub fn detect_os_locale_from(get: impl Fn(&str) -> Option<String>) -> Option<Str
         // never a fallthrough to LANG.
         return parse_posix_locale(&lc_all);
     }
-    let effective = present("LC_MESSAGES").or_else(|| present("LANG"));
-    let effective_tag = effective.as_deref().and_then(parse_posix_locale);
+    // A malformed LC_MESSAGES is not an explicit C locale:
+    // it must not block the LANG fallback (or LANGUAGE).
+    // An explicit C/POSIX LC_MESSAGES still blocks both.
+    let is_c = |v: &str| {
+        let base = v.trim().split(['@', '.']).next().unwrap_or("");
+        base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX")
+    };
+    let effective_tag = match present("LC_MESSAGES") {
+        Some(v) if is_c(&v) => None,
+        Some(v) => {
+            parse_posix_locale(&v).or_else(|| present("LANG").and_then(|l| parse_posix_locale(&l)))
+        }
+        None => present("LANG").and_then(|l| parse_posix_locale(&l)),
+    };
     if let Some(language) = present("LANGUAGE") {
         // gettext ignores LANGUAGE under the C locale; an
         // unset effective locale is C, so it is ignored too.
@@ -205,5 +225,49 @@ mod tests {
             detect_os_locale_from(env(&[("LC_ALL", ""), ("LANG", "it_IT.UTF-8")])).as_deref(),
             Some("it-IT")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_script_modifier_does_not_duplicate_script() {
+        assert_eq!(
+            parse_posix_locale("sr_Latn_RS@latin").as_deref(),
+            Some("sr-Latn-RS")
+        );
+        // An explicit modifier replaces a conflicting
+        // script subtag instead of stacking both.
+        assert_eq!(
+            parse_posix_locale("sr_Cyrl_RS@latin").as_deref(),
+            Some("sr-Latn-RS")
+        );
+        assert_eq!(
+            parse_posix_locale("sr_RS@latin").as_deref(),
+            Some("sr-Latn-RS")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_malformed_lc_messages_falls_back_to_lang() {
+        let get = |name: &str| match name {
+            "LC_MESSAGES" => Some("not a locale".to_string()),
+            "LANG" => Some("fr_FR.UTF-8".to_string()),
+            "LANGUAGE" => Some("de_DE".to_string()),
+            _ => None,
+        };
+        assert_eq!(detect_os_locale_from(get).as_deref(), Some("de-DE"));
+        // An explicit C LC_MESSAGES still blocks fallback.
+        let get_c = |name: &str| match name {
+            "LC_MESSAGES" => Some("C.UTF-8".to_string()),
+            "LANG" => Some("fr_FR.UTF-8".to_string()),
+            _ => None,
+        };
+        assert_eq!(detect_os_locale_from(get_c), None);
     }
 }

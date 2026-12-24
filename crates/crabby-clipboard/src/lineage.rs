@@ -28,7 +28,7 @@
 //! kind that by construction carries no original content.
 //! Summaries and plans carry ids and counts only.
 
-use crate::model::{Entry, History};
+use crate::model::{looks_sensitive, Entry, History};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Nodes in one lineage graph.
@@ -122,6 +122,18 @@ pub struct Lineage {
 }
 
 fn sanitize_label(label: &str) -> Option<String> {
+    // A label that itself looks sensitive is dropped
+    // whole, whatever the node's flag says: labels are
+    // free text that ends up in summaries and logs, so
+    // `add_node(id, Some("password: …"), false)` must not
+    // become a secret-storage path. Checked on the
+    // retained prefix (labels are capped at
+    // MAX_LABEL_CHARS, so scan only what could be kept,
+    // plus a margin for a credential straddling the cap).
+    let scan: String = label.chars().take(MAX_LABEL_CHARS * 4).collect();
+    if looks_sensitive(&scan) {
+        return None;
+    }
     let cleaned: String = label
         .chars()
         .map(|c| {
@@ -171,11 +183,20 @@ impl Lineage {
         sensitive: bool,
     ) -> Result<(), String> {
         if let Some(existing) = self.nodes.iter_mut().find(|n| n.id == id) {
+            let was_sensitive = existing.sensitive;
             existing.sensitive = existing.sensitive || sensitive;
             if existing.sensitive {
                 existing.label = None;
             } else if existing.label.is_none() {
                 existing.label = label.and_then(sanitize_label);
+            }
+            if existing.sensitive && !was_sensitive {
+                // Sensitivity upgrade: pre-existing
+                // non-redacted derivations from this node
+                // would bypass the redacted-copy-only rule
+                // by operation ordering. Drop them.
+                self.edges
+                    .retain(|e| e.parent != id || e.kind == DerivationKind::RedactedCopy);
             }
             return Ok(());
         }
@@ -201,8 +222,26 @@ impl Lineage {
         self.add_node(entry.id, label, entry.is_sensitive())
     }
 
+    fn children_map(&self) -> std::collections::HashMap<u64, Vec<u64>> {
+        let mut map: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        for edge in &self.edges {
+            map.entry(edge.parent).or_default().push(edge.child);
+        }
+        map
+    }
+
+    fn parents_map(&self) -> std::collections::HashMap<u64, Vec<u64>> {
+        let mut map: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        for edge in &self.edges {
+            map.entry(edge.child).or_default().push(edge.parent);
+        }
+        map
+    }
+
     fn reaches(&self, from: u64, target: u64) -> bool {
-        // Bounded BFS over parent->child edges.
+        // Bounded BFS over an adjacency map built once
+        // (scanning every edge per node is quadratic).
+        let children = self.children_map();
         let mut seen: HashSet<u64> = HashSet::new();
         let mut queue: VecDeque<u64> = VecDeque::from([from]);
         while let Some(current) = queue.pop_front() {
@@ -212,10 +251,8 @@ impl Lineage {
             if !seen.insert(current) || seen.len() > MAX_LINEAGE_NODES {
                 continue;
             }
-            for edge in &self.edges {
-                if edge.parent == current {
-                    queue.push_back(edge.child);
-                }
+            if let Some(next) = children.get(&current) {
+                queue.extend(next.iter().copied());
             }
         }
         false
@@ -288,12 +325,19 @@ impl Lineage {
     }
 
     fn walk(&self, id: u64, parents: bool) -> Vec<u64> {
+        let adjacency = if parents {
+            self.parents_map()
+        } else {
+            self.children_map()
+        };
         let mut seen: HashSet<u64> = HashSet::new();
         let mut queue: VecDeque<u64> = VecDeque::from([id]);
         while let Some(current) = queue.pop_front() {
-            for next in self.neighbours(current, parents) {
-                if seen.insert(next) && seen.len() <= MAX_LINEAGE_NODES {
-                    queue.push_back(next);
+            if let Some(nexts) = adjacency.get(&current) {
+                for &next in nexts {
+                    if seen.insert(next) && seen.len() <= MAX_LINEAGE_NODES {
+                        queue.push_back(next);
+                    }
                 }
             }
         }
@@ -322,22 +366,24 @@ impl Lineage {
 
     /// Nodes with no parents / no children, sorted.
     pub fn roots(&self) -> Vec<u64> {
+        let has_parent: HashSet<u64> = self.edges.iter().map(|e| e.child).collect();
         let mut out: Vec<u64> = self
             .nodes
             .iter()
             .map(|n| n.id)
-            .filter(|id| self.parents_of(*id).is_empty())
+            .filter(|id| !has_parent.contains(id))
             .collect();
         out.sort_unstable();
         out
     }
 
     pub fn leaves(&self) -> Vec<u64> {
+        let has_child: HashSet<u64> = self.edges.iter().map(|e| e.parent).collect();
         let mut out: Vec<u64> = self
             .nodes
             .iter()
             .map(|n| n.id)
-            .filter(|id| self.children_of(*id).is_empty())
+            .filter(|id| !has_child.contains(id))
             .collect();
         out.sort_unstable();
         out
@@ -346,23 +392,52 @@ impl Lineage {
     /// Longest derivation chain ending at `id` (0 for a
     /// root or unknown id).
     pub fn depth(&self, id: u64) -> usize {
-        fn go(lineage: &Lineage, id: u64, memo: &mut HashMap<u64, usize>, guard: usize) -> usize {
-            if guard == 0 {
-                return 0;
+        self.depths().get(&id).copied().unwrap_or(0)
+    }
+
+    /// Depth of every node in one topological pass over
+    /// an adjacency map: per-node recursion with edge
+    /// scans made `summary()` cubic at the node cap and
+    /// recursed once per chain link.
+    fn depths(&self) -> HashMap<u64, usize> {
+        let parents = self.parents_map();
+        let mut memo: HashMap<u64, usize> = HashMap::new();
+        for node in &self.nodes {
+            // Iterative post-order from this node.
+            let mut stack: Vec<(u64, bool)> = vec![(node.id, false)];
+            let mut guard = 0usize;
+            while let Some((current, expanded)) = stack.pop() {
+                guard += 1;
+                if guard > MAX_LINEAGE_NODES * 4 {
+                    break;
+                }
+                if memo.contains_key(&current) {
+                    continue;
+                }
+                if expanded {
+                    let depth = parents
+                        .get(&current)
+                        .map(|ps| {
+                            ps.iter()
+                                .map(|p| memo.get(p).copied().unwrap_or(0) + 1)
+                                .max()
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
+                    memo.insert(current, depth);
+                } else {
+                    stack.push((current, true));
+                    if let Some(ps) = parents.get(&current) {
+                        for &parent in ps {
+                            if !memo.contains_key(&parent) {
+                                stack.push((parent, false));
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(depth) = memo.get(&id) {
-                return *depth;
-            }
-            let depth = lineage
-                .parents_of(id)
-                .iter()
-                .map(|parent| go(lineage, *parent, memo, guard - 1) + 1)
-                .max()
-                .unwrap_or(0);
-            memo.insert(id, depth);
-            depth
         }
-        go(self, id, &mut HashMap::new(), MAX_LINEAGE_NODES)
+        memo
     }
 
     /// Shortest derivation path from `from` to `to`
@@ -400,8 +475,12 @@ impl Lineage {
     /// children; smallest ready id first).
     pub fn topological_order(&self) -> Vec<u64> {
         let mut indegree: HashMap<u64, usize> = self.nodes.iter().map(|n| (n.id, 0)).collect();
-        for edge in &self.edges {
-            if let Some(count) = indegree.get_mut(&edge.child) {
+        // Distinct parent->child pairs: parallel edges of
+        // different kinds decrement once via children_of,
+        // so counting raw edges stranded the child.
+        let pairs: HashSet<(u64, u64)> = self.edges.iter().map(|e| (e.parent, e.child)).collect();
+        for (_, child) in &pairs {
+            if let Some(count) = indegree.get_mut(child) {
                 *count += 1;
             }
         }
@@ -479,6 +558,11 @@ impl Lineage {
     /// are refused and counted.
     pub fn merge(&mut self, other: &Lineage) -> MergeReport {
         let mut report = MergeReport::default();
+        // A sensitivity upgrade during the node merge
+        // drops pre-existing non-redacted edges; count
+        // them as refused so the report never reads
+        // clean for a graph that lost provenance.
+        let edges_before = self.edges.len();
         for node in &other.nodes {
             match self.node(node.id) {
                 None => {
@@ -499,6 +583,7 @@ impl Lineage {
                 }
             }
         }
+        report.edges_refused += edges_before.saturating_sub(self.edges.len());
         for edge in &other.edges {
             match self.add_edge(edge.parent, edge.child, edge.kind, edge.at_unix) {
                 Ok(()) => report.edges_added += 1,
@@ -527,12 +612,7 @@ impl Lineage {
             roots: self.roots().len(),
             leaves: self.leaves().len(),
             sensitive_nodes: self.nodes.iter().filter(|n| n.sensitive).count(),
-            max_depth: self
-                .nodes
-                .iter()
-                .map(|n| self.depth(n.id))
-                .max()
-                .unwrap_or(0),
+            max_depth: self.depths().values().copied().max().unwrap_or(0),
             edges_by_kind,
         }
     }

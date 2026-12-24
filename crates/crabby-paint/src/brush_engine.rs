@@ -15,6 +15,7 @@
 //! the texture, it does not squash the stamp into an ellipse);
 //! hue jitter goes through HSV, so greys stay grey.
 
+use crate::canonical::{is_invisible_name_char, parse_canonical_f32, parse_canonical_u64};
 use crate::canvas::{blend_over, clamp_or, hsv_to_argb, rgb_to_hsv, Canvas};
 
 /// Largest brush radius (pixels) a preset may carry.
@@ -27,6 +28,11 @@ pub const MAX_PATH_POINTS: usize = 8_192;
 pub const MAX_PRESET_BYTES: usize = 8_192;
 /// Longest preset name kept (chars).
 pub const MAX_PRESET_NAME_CHARS: usize = 64;
+/// Work budget for one [`apply_stamps`] batch: summed
+/// clipped stamp-bbox area. Stamps (65,536) and radius
+/// (1,024 after clamping) were capped separately, but
+/// their product was ~68B pixel visits on a large canvas.
+pub const MAX_BRUSH_WORK: u64 = 536_870_912;
 
 /// Procedural texture mask applied inside a stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,12 +59,15 @@ impl TextureKind {
         }
     }
 
+    /// Exact label spelling only (proof round 10): the
+    /// preset format writes `label()`, so a case/alias
+    /// variant is a spelling no encoder emitted.
     pub fn from_label(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "none" => Some(TextureKind::None),
             "checker" => Some(TextureKind::Checker),
             "hatch" => Some(TextureKind::Hatch),
-            "cross-hatch" | "crosshatch" => Some(TextureKind::CrossHatch),
+            "cross-hatch" => Some(TextureKind::CrossHatch),
             "dots" => Some(TextureKind::Dots),
             "noise" => Some(TextureKind::Noise),
             "rings" => Some(TextureKind::Rings),
@@ -91,9 +100,12 @@ impl TextureKind {
         match self {
             TextureKind::None => 1.0,
             TextureKind::Checker => {
-                let cx = (x / s).floor() as i64;
-                let cy = (y / s).floor() as i64;
-                if (cx + cy).rem_euclid(2) == 0 {
+                // Reduce mod 2 before adding: extreme
+                // finite coordinates saturate both casts to
+                // i64::MAX and cx + cy overflowed.
+                let cx = ((x / s).floor() as i64).rem_euclid(2);
+                let cy = ((y / s).floor() as i64).rem_euclid(2);
+                if (cx + cy) % 2 == 0 {
                     1.0
                 } else {
                     0.0
@@ -322,7 +334,25 @@ impl BrushPreset {
             return Err(format!("preset text over {MAX_PRESET_BYTES} bytes"));
         }
         let mut p = BrushPreset::default();
+        let mut seen_keys: Vec<&str> = Vec::new();
         for (i, raw) in text.lines().enumerate() {
+            // A '#' glued to the name value is not a
+            // comment: the parser truncated `A#B` to `A`
+            // while the sanitiser deletes '#' on encode
+            // (`AB`) — one name, two presets (proof 11).
+            // `name=Ink # comment` stays legal.
+            if let Some((k, v)) = raw.split_once('=') {
+                if k.trim() == "name" {
+                    if let Some(pos) = v.find('#') {
+                        if pos == 0 || !v[..pos].ends_with(char::is_whitespace) {
+                            return Err(format!(
+                                "line {}: '#' in preset name is not a comment here",
+                                i + 1
+                            ));
+                        }
+                    }
+                }
+            }
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
@@ -331,31 +361,92 @@ impl BrushPreset {
                 .split_once('=')
                 .ok_or_else(|| format!("line {}: expected key=value", i + 1))?;
             let (key, value) = (key.trim(), value.trim());
+            // Canonical spelling only (proof round 9):
+            // `+5`, `05`, `5.`, `.5`, `5e0`, `-0`, `NaN`
+            // and `inf` are spellings `to_text` never
+            // emits; refuse instead of reinterpreting.
             let num = |v: &str| -> Result<f32, String> {
-                v.parse::<f32>()
-                    .map_err(|_| format!("line {}: bad number {v:?}", i + 1))
+                parse_canonical_f32(v).ok_or_else(|| format!("line {}: bad number {v:?}", i + 1))
             };
+            // Values the sanitiser would clamp are refused,
+            // not repaired into a different brush than the
+            // file displays (proof round 11).
+            let ranged = |v: &str, lo: f32, hi: f32| -> Result<f32, String> {
+                let x = num(v)?;
+                if (lo..=hi).contains(&x) {
+                    Ok(x)
+                } else {
+                    Err(format!("line {}: value {v:?} outside {lo}..={hi}", i + 1))
+                }
+            };
+            // Duplicate known keys refuse instead of silently
+            // taking the last value (a preset could display
+            // one radius and apply another); unknown keys
+            // stay ignored for forward compatibility.
+            const KNOWN_KEYS: [&str; 14] = [
+                "name",
+                "radius",
+                "hardness",
+                "opacity",
+                "spacing",
+                "size_jitter",
+                "opacity_jitter",
+                "hue_jitter",
+                "scatter",
+                "angle_jitter",
+                "texture",
+                "texture_scale",
+                "texture_strength",
+                "seed",
+            ];
+            if KNOWN_KEYS.contains(&key) {
+                if seen_keys.contains(&key) {
+                    return Err(format!("line {}: duplicate key {key:?}", i + 1));
+                }
+                seen_keys.push(key);
+            } else if KNOWN_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key.trim_start_matches('\u{feff}')))
+            {
+                // A case/BOM variant of a known key looks
+                // authoritative but would be ignored as
+                // unknown, leaving the default in place
+                // (proof round 10). Genuinely unknown keys
+                // stay forward-compatible.
+                return Err(format!(
+                    "line {}: key {key:?} is not the canonical spelling",
+                    i + 1
+                ));
+            }
             match key {
-                "name" => p.name = value.to_string(),
-                "radius" => p.radius = num(value)?,
-                "hardness" => p.hardness = num(value)?,
-                "opacity" => p.opacity = num(value)?,
-                "spacing" => p.spacing_frac = num(value)?,
-                "size_jitter" => p.size_jitter = num(value)?,
-                "opacity_jitter" => p.opacity_jitter = num(value)?,
-                "hue_jitter" => p.hue_jitter_deg = num(value)?,
-                "scatter" => p.scatter_px = num(value)?,
-                "angle_jitter" => p.angle_jitter_deg = num(value)?,
+                "name" => {
+                    // A name the sanitiser would rewrite
+                    // (empty, over-long, invisible/control
+                    // characters) refuses instead of
+                    // importing under a different name.
+                    if sanitize_preset_name(value) != value {
+                        return Err(format!("line {}: name {value:?} is not sanitised", i + 1));
+                    }
+                    p.name = value.to_string();
+                }
+                "radius" => p.radius = ranged(value, 0.5, MAX_BRUSH_RADIUS)?,
+                "hardness" => p.hardness = ranged(value, 0.0, 1.0)?,
+                "opacity" => p.opacity = ranged(value, 0.0, 1.0)?,
+                "spacing" => p.spacing_frac = ranged(value, 0.02, 2.0)?,
+                "size_jitter" => p.size_jitter = ranged(value, 0.0, 1.0)?,
+                "opacity_jitter" => p.opacity_jitter = ranged(value, 0.0, 1.0)?,
+                "hue_jitter" => p.hue_jitter_deg = ranged(value, 0.0, 180.0)?,
+                "scatter" => p.scatter_px = ranged(value, 0.0, MAX_BRUSH_RADIUS)?,
+                "angle_jitter" => p.angle_jitter_deg = ranged(value, 0.0, 180.0)?,
                 "texture" => {
                     p.texture = TextureKind::from_label(value)
                         .ok_or_else(|| format!("line {}: unknown texture {value:?}", i + 1))?
                 }
-                "texture_scale" => p.texture_scale = num(value)?,
-                "texture_strength" => p.texture_strength = num(value)?,
+                "texture_scale" => p.texture_scale = ranged(value, 1.0, 256.0)?,
+                "texture_strength" => p.texture_strength = ranged(value, 0.0, 1.0)?,
                 "seed" => {
-                    p.seed = value
-                        .parse::<u64>()
-                        .map_err(|_| format!("line {}: bad seed {value:?}", i + 1))?
+                    p.seed = parse_canonical_u64(value)
+                        .ok_or_else(|| format!("line {}: bad seed {value:?}", i + 1))?
                 }
                 _ => {} // unknown key: ignore for forward compat
             }
@@ -369,7 +460,10 @@ impl BrushPreset {
 pub fn sanitize_preset_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|c| !c.is_control())
+        // '#' starts a comment in the preset text format, so
+        // it cannot survive a round-trip; drop it here rather
+        // than truncating the name at parse time.
+        .filter(|c| !c.is_control() && !is_invisible_name_char(*c) && *c != '#')
         .take(MAX_PRESET_NAME_CHARS)
         .collect();
     let trimmed = cleaned.trim();
@@ -419,6 +513,10 @@ impl Rng {
 }
 
 fn hue_shifted(color: u32, deg: f32) -> u32 {
+    if color >> 24 == 0 {
+        // Transparent: stored RGB is not a colour to shift.
+        return 0;
+    }
     if deg == 0.0 {
         return color;
     }
@@ -434,6 +532,11 @@ fn hue_shifted(color: u32, deg: f32) -> u32 {
 fn with_alpha_scale(color: u32, scale: f32) -> u32 {
     let a = ((color >> 24) & 0xff) as f32;
     let scaled = (a * clamp_or(scale, 0.0, 1.0, 0.0)).round() as u32;
+    if scaled == 0 {
+        // Alpha-0 stamps carry no colour: canonicalise
+        // instead of leaking the hidden RGB into the plan.
+        return 0;
+    }
     (scaled.min(255) << 24) | (color & 0x00ff_ffff)
 }
 
@@ -487,6 +590,14 @@ pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -
             Some((px, py)) => {
                 let (dx, dy) = (x - px, y - py);
                 let seg = (dx * dx + dy * dy).sqrt();
+                if !seg.is_finite() {
+                    // Extreme finite endpoints overflowed the
+                    // segment length; break the polyline here
+                    // instead of flooding stamps at t=0.
+                    prev = Some((x, y));
+                    carry = 0.0;
+                    continue;
+                }
                 if seg > 0.0 {
                     let mut travelled = spacing - carry;
                     while travelled <= seg {
@@ -510,14 +621,50 @@ pub fn plan_stroke(preset: &BrushPreset, path: &[(f32, f32)], base_color: u32) -
 /// hardness/texture. Returns the number of pixels whose value
 /// actually changed. Stamp bounding boxes are intersected
 /// with the canvas, so off-canvas/huge stamps stay cheap.
+/// The summed clipped bbox area is charged against
+/// [`MAX_BRUSH_WORK`] before painting: an over-budget batch
+/// refuses whole and unmutated rather than drawing a prefix.
 pub fn apply_stamps(canvas: &mut Canvas, preset: &BrushPreset, stamps: &[Stamp]) -> usize {
     let p = preset.clone().sanitized();
     if canvas.pixels.len() as u64 != canvas.width as u64 * canvas.height as u64 {
         return 0;
     }
+    // Work budget (proof round 8): stamps x bbox area was
+    // uncharged. Only stamps that would actually paint are
+    // charged, at their canvas-clipped bbox area.
+    {
+        let mut work: u64 = 0;
+        for stamp in stamps.iter().take(MAX_PLANNED_STAMPS) {
+            if !stamp.x.is_finite()
+                || !stamp.y.is_finite()
+                || !stamp.radius.is_finite()
+                || !stamp.angle_deg.is_finite()
+                || stamp.color >> 24 == 0
+            {
+                continue;
+            }
+            let r = stamp.radius.clamp(0.5, MAX_BRUSH_RADIUS * 2.0);
+            let x0 = ((stamp.x - r - 1.0).floor() as i64).max(0);
+            let x1 = ((stamp.x + r + 1.0).ceil() as i64).min(canvas.width as i64 - 1);
+            let y0 = ((stamp.y - r - 1.0).floor() as i64).max(0);
+            let y1 = ((stamp.y + r + 1.0).ceil() as i64).min(canvas.height as i64 - 1);
+            if x0 > x1 || y0 > y1 {
+                continue;
+            }
+            let area = ((x1 - x0 + 1) as u64).saturating_mul((y1 - y0 + 1) as u64);
+            work = work.saturating_add(area);
+            if work > MAX_BRUSH_WORK {
+                return 0;
+            }
+        }
+    }
     let mut changed = 0usize;
     for stamp in stamps.iter().take(MAX_PLANNED_STAMPS) {
-        if !stamp.x.is_finite() || !stamp.y.is_finite() || !stamp.radius.is_finite() {
+        if !stamp.x.is_finite()
+            || !stamp.y.is_finite()
+            || !stamp.radius.is_finite()
+            || !stamp.angle_deg.is_finite()
+        {
             continue;
         }
         let r = stamp.radius.clamp(0.5, MAX_BRUSH_RADIUS * 2.0);

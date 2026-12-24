@@ -53,15 +53,26 @@ class Discovery(context: Context) {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(info: NsdServiceInfo) {
                         val txt = info.attributes
-                        fun attr(key: String) = txt[key]?.toString(Charsets.UTF_8) ?: ""
+                        fun attr(key: String): String? =
+                            txt[key]?.let { runCatching { Protocol.strictUtf8(it) }.getOrNull() }
                         if (attr("v") != Protocol.PROTOCOL_VERSION.toString()) return
+                        // TXT is unauthenticated display data: spoofing
+                        // names/fingerprints and bogus ports refuse
+                        // instead of reaching the pairing UI.
+                        val name = attr("name")?.takeIf { it.isNotEmpty() } ?: info.serviceName
+                        val platform = attr("platform") ?: return
+                        val fingerprint = attr("fp") ?: return
+                        if (!Protocol.validDisplayField(name, 128)) return
+                        if (!Protocol.validDisplayField(platform, 64)) return
+                        if (!Protocol.validFingerprint(fingerprint)) return
+                        if (info.port !in 1..65535) return
                         @Suppress("DEPRECATION")
                         val host = info.host ?: return
                         onFound(
                             DiscoveredDevice(
-                                name = attr("name").ifEmpty { info.serviceName },
-                                platform = attr("platform"),
-                                fingerprint = attr("fp"),
+                                name = name,
+                                platform = platform,
+                                fingerprint = fingerprint,
                                 host = host,
                                 port = info.port,
                             )
@@ -81,6 +92,8 @@ class Discovery(context: Context) {
 
     /** Announce this device while receiving (visibility permitting). */
     fun startAdvertising(identity: DeviceIdentity, port: Int) {
+        require(port in 1..65535) { "bad port" }
+        identity.encode() // refuse advertising a spoofing identity
         acquireMulticastLock()
         val info = NsdServiceInfo().apply {
             serviceName = identity.name.replace('.', '-')

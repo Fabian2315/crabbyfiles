@@ -505,7 +505,7 @@ pub fn invoke(request: &HelperRequest, mut inv: HelperInvocation) -> Result<Help
             }
         }
     }
-    if !inv.helper_path.is_absolute() {
+    if !inv.helper_path.has_root() {
         return Err(format!(
             "helper path {} is not absolute; refusing to let PATH choose a privileged binary",
             inv.helper_path.display()
@@ -533,7 +533,7 @@ pub fn invoke(request: &HelperRequest, mut inv: HelperInvocation) -> Result<Help
             .collect::<Vec<_>>()
             .join("; ")
     })?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         // Pin the exact file pkexec will run: canonical path,
         // root-owned, not group/world-writable. Direct
@@ -544,14 +544,14 @@ pub fn invoke(request: &HelperRequest, mut inv: HelperInvocation) -> Result<Help
         }
         unix::invoke(request, inv)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (request, inv);
-        Err("helper invocation requires Unix sockets and polkit".into())
+        Err("helper invocation requires Linux Unix sockets and polkit".into())
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod unix {
     use super::*;
     use std::io::{Read, Write};
@@ -1545,7 +1545,7 @@ mod tests {
         assert!(err.contains("audit log"), "{err}");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     mod unix_tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
