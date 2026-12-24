@@ -143,11 +143,14 @@ fn is_login_shell(shell: &str) -> bool {
     }
     let mut base = "";
     for component in shell.split('/').skip(1) {
+        // Suffixed builds are the same wrapper (proof24,
+        // mirroring crabby-login): env.static is env.
+        let check = component.strip_suffix(".static").unwrap_or(component);
         if component.is_empty()
             || component == "."
             || component == ".."
             || matches!(
-                component,
+                check,
                 "nologin"
                     | "false"
                     | "true"
@@ -612,18 +615,23 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         // System/Unknown are system batteries: "device" or
         // garbage scope is a peripheral/forged entry and
         // must not shadow the real battery (proof19).
-        if let Ok(scope) = read_bounded(&dir.join("scope"), 4096) {
-            if !matches!(scope.trim(), "System" | "Unknown") {
-                continue;
-            }
+        // Only a *missing* scope/present file is allowed
+        // (older kernels, proof24): a present-but-unreadable
+        // file (oversize, non-UTF8, fifo) is garbage evidence,
+        // not absence, and must not claim a system battery.
+        match read_bounded(&dir.join("scope"), 4096) {
+            Ok(scope) if !matches!(scope.trim(), "System" | "Unknown") => continue,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
         }
         // A readable present file must say exactly "1"
         // (proof23): garbage/2/01 is not a present battery.
-        // A missing file stays allowed (older kernels).
-        if let Ok(present) = read_bounded(&dir.join("present"), 4096) {
-            if present.trim() != "1" {
-                continue;
-            }
+        match read_bounded(&dir.join("present"), 4096) {
+            Ok(present) if present.trim() != "1" => continue,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
         }
         let name = dir
             .file_name()
@@ -717,7 +725,16 @@ pub fn parse_default_route(content: &str) -> Option<String> {
         // Destination 0 with a non-zero mask is not a default
         // route, and a present-but-non-canonical metric is not
         // metric 0 and must not win lowest-metric selection.
-        if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 && is_valid_iface(f[0]) {
+        // RTF_REJECT (0x0200) actively refuses traffic and
+        // RTF_HOST (0x0004) is a host route: neither is a
+        // usable default route (proof24), however low its
+        // metric.
+        if f[1] == "00000000"
+            && f[7] == "00000000"
+            && flags & 0x1 != 0
+            && flags & 0x0204 == 0
+            && is_valid_iface(f[0])
+        {
             // Every present kernel field must be canonical
             // (proof23): garbage RefCnt/Use/MTU/Window/IRTT
             // is not a route row the kernel wrote.
@@ -1095,7 +1112,26 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
                 }
             }
         }
+        // Any malformed duplicate of a shown id fails closed
+        // (proof24): whichever field rejected it, its content
+        // could not be classified, so the shown twin is
+        // sensitive. The id is read leniently (digits only,
+        // leading zeros alias the same id) for this marking.
+        let alias_id = if !f[0].is_empty() && f[0].bytes().all(|b| b.is_ascii_digit()) {
+            f[0].parse::<u64>().ok()
+        } else {
+            None
+        };
+        let mut mark_malformed = |malformed: &mut HashSet<u64>, out: &mut Vec<LockNotification>| {
+            if let Some(id) = alias_id {
+                malformed.insert(id);
+                if let Some(&slot) = out_index.get(&id) {
+                    out[slot].sensitive = true;
+                }
+            }
+        };
         if line.len() > 16384 || f.len() != 11 {
+            mark_malformed(&mut malformed_ids, &mut out);
             continue;
         }
         // Strict flag fields: urgency 0..=2, read/resident
@@ -1106,6 +1142,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             || !matches!(f[3], "0" | "1")
             || !matches!(f[4], "0" | "1")
         {
+            mark_malformed(&mut malformed_ids, &mut out);
             continue;
         }
         // Canonical spellings only: `+1`/`01` are not ids/times
@@ -1117,6 +1154,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
                 && !(v.len() > 1 && v.starts_with('0'))
         };
         if !canonical(f[0]) || !canonical(f[1]) {
+            mark_malformed(&mut malformed_ids, &mut out);
             continue;
         }
         let (Ok(id), Ok(created)) = (f[0].parse::<u64>(), f[1].parse::<i64>()) else {
@@ -1124,6 +1162,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         };
         // Created must be a plausible, not future-dated time.
         if created < 0 || created > now_unix.saturating_add(300) {
+            mark_malformed(&mut malformed_ids, &mut out);
             continue;
         }
         // A read row claims its id before field validation: an
@@ -1159,6 +1198,9 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         let title = sanitize_display_text(&title, 120);
         let body = sanitize_display_text(&body, 240);
         if title.is_empty() && body.is_empty() {
+            // A blank twin still carries an unclassifiable
+            // category/app (proof24): fail closed.
+            mark_malformed(&mut malformed_ids, &mut out);
             continue; // nothing to show; a blank row is not a notification
         }
         // Sensitivity is judged on the content with the shared

@@ -33,7 +33,10 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::model::{Board, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize};
+use crate::model::{
+    Board, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize, MAX_WIDGETS,
+    MAX_WIDGET_ID,
+};
 
 pub const FORMAT_TAG: &str = "crabby-widgets-board";
 pub const FORMAT_VERSION: u64 = 1;
@@ -121,6 +124,30 @@ fn escape_json_string(s: &str, out: &mut String) {
 }
 
 pub fn serialize_board(board: &Board) -> String {
+    // Canonicalise forged boards (proof24): the serializer
+    // must never emit a store its own loader rejects or
+    // silently changes. First id wins, out-of-range ids and
+    // over-cap widgets drop, configs sanitise, next_id is
+    // brought back into range ahead of every live id.
+    let mut seen: Vec<u64> = Vec::new();
+    let mut widgets: Vec<WidgetInstance> = Vec::new();
+    for w in &board.widgets {
+        if widgets.len() >= MAX_WIDGETS || w.id == 0 || w.id > MAX_WIDGET_ID || seen.contains(&w.id)
+        {
+            continue;
+        }
+        seen.push(w.id);
+        let mut w = w.clone();
+        w.config = w.config.sanitised_for_kind(w.kind);
+        widgets.push(w);
+    }
+    let max_id = widgets.iter().map(|w| w.id).max().unwrap_or(0);
+    let next_id = if board.next_id > max_id && board.next_id <= MAX_WIDGET_ID + 1 {
+        board.next_id
+    } else {
+        max_id + 1
+    };
+    let board = &Board { widgets, next_id };
     let mut out = String::new();
     out.push_str("{\n  \"format\": ");
     escape_json_string(FORMAT_TAG, &mut out);

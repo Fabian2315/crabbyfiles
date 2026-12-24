@@ -1426,7 +1426,14 @@ impl Wm {
         {
             let w = self.window_mut(id).expect("checked above");
             match (w.state, target) {
-                (cur, t) if cur == t => return Ok(()),
+                // Same-state is not a no-op success on forged
+                // state (proof24): repair geometry here and
+                // focus below, then retile.
+                (cur, t) if cur == t => match t {
+                    WindowState::Maximized => w.rect = area,
+                    WindowState::Fullscreen => w.rect = full,
+                    _ => {}
+                },
                 (WindowState::Fullscreen, WindowState::Minimized) => {
                     return Err("exit fullscreen before minimizing".into());
                 }
@@ -1653,10 +1660,15 @@ impl Wm {
     /// excluded. Cursor starts on the previous window (index 1)
     /// so a quick Alt-Tab toggles, like every desktop.
     pub fn alt_tab_begin(&self, current_workspace_only: bool) -> AltTabSession {
+        // Dedupe forged MRU (proof24), mirroring
+        // alt_tab_filter/snap layout: [a, a, b] must not
+        // make quick Alt-Tab select a again.
+        let mut seen = std::collections::HashSet::new();
         let order: Vec<u64> = self
             .mru
             .iter()
             .copied()
+            .filter(|id| seen.insert(*id))
             .filter(|id| {
                 self.window(*id).is_some_and(|w| {
                     !current_workspace_only

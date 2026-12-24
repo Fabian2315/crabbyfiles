@@ -406,23 +406,59 @@ impl LockPrefs {
                     }
                     _ => false,
                 };
-                if valid_duplicate
-                    && !conflicted.contains(&key)
-                    && first_raw.iter().any(|(k, v)| *k == key && *v != raw)
-                {
+                if valid_duplicate && first_raw.iter().any(|(k, v)| *k == key && *v != raw) {
                     conflicted.push(key);
-                    let d = LockPrefs::default();
+                    // Conflicting evidence resolves to the
+                    // stricter value (proof24), never to a
+                    // default weaker than the strictest row:
+                    // an appended duplicate must not re-enable
+                    // media/switching, downgrade privacy, or
+                    // lengthen idle/grace.
                     match key {
-                        "idle" => prefs.policy.idle_minutes = d.policy.idle_minutes,
-                        "suspend" => prefs.policy.lock_on_suspend = d.policy.lock_on_suspend,
-                        "lid" => prefs.policy.lock_on_lid_close = d.policy.lock_on_lid_close,
-                        "grace" => prefs.policy.grace_secs = d.policy.grace_secs,
-                        "privacy" => prefs.policy.privacy = d.policy.privacy,
-                        "media" => prefs.policy.show_media_controls = d.policy.show_media_controls,
-                        "switching" => {
-                            prefs.policy.allow_user_switching = d.policy.allow_user_switching
+                        "idle" => {
+                            let dup = if parts[1] == "never" {
+                                None
+                            } else {
+                                canonical_u32(parts[1]).map(|m| m.clamp(1, 480))
+                            };
+                            let rank = |v: Option<u32>| v.map(u64::from).unwrap_or(u64::MAX);
+                            if rank(dup) < rank(prefs.policy.idle_minutes) {
+                                prefs.policy.idle_minutes = dup;
+                            }
                         }
-                        "a11y" => prefs.accessibility = d.accessibility,
+                        "suspend" => {
+                            prefs.policy.lock_on_suspend |= parse_flag(parts[1]).unwrap_or(true)
+                        }
+                        "lid" => {
+                            prefs.policy.lock_on_lid_close |= parse_flag(parts[1]).unwrap_or(true)
+                        }
+                        "grace" => {
+                            if let Some(g) = canonical_i64(parts[1]) {
+                                prefs.policy.grace_secs =
+                                    prefs.policy.grace_secs.min(g.clamp(0, 300));
+                            }
+                        }
+                        "privacy" => {
+                            let rank = |p: NotificationPrivacy| match p {
+                                NotificationPrivacy::ShowAll => 0,
+                                NotificationPrivacy::HideBody => 1,
+                                NotificationPrivacy::HideAll => 2,
+                            };
+                            if let Some(dup) = parse_privacy(parts[1]) {
+                                if rank(dup) > rank(prefs.policy.privacy) {
+                                    prefs.policy.privacy = dup;
+                                }
+                            }
+                        }
+                        "media" => {
+                            prefs.policy.show_media_controls &=
+                                parse_flag(parts[1]).unwrap_or(false)
+                        }
+                        "switching" => {
+                            prefs.policy.allow_user_switching &=
+                                parse_flag(parts[1]).unwrap_or(false)
+                        }
+                        "a11y" => prefs.accessibility = LockPrefs::default().accessibility,
                         _ => {}
                     }
                 }
@@ -875,11 +911,11 @@ mod hostile_tests {
         assert!(prefs.policy.lock_on_lid_close);
         assert_eq!(prefs.policy.grace_secs, 0);
         // Explicit values still apply; conflicting duplicates
-        // fall back to safe defaults (proof14).
+        // resolve to the stricter value (proof24).
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tnever\nidle\t1\nsuspend\t0\nsuspend\t1\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(5));
+        assert_eq!(prefs.policy.idle_minutes, Some(1));
         assert!(prefs.policy.lock_on_suspend);
         // Garbage a11y keeps defaults whole.
         let prefs = LockPrefs::deserialize("crabby-lock\t1\na11y\t1\t1\t1\tgarbage\t1\n");
@@ -1257,11 +1293,14 @@ mod proof14_tests {
     fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
         let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
         let d = LockPrefs::default();
+        // Proof24: stricter of the conflicting rows wins,
+        // which is stricter than the old safe default.
+        assert_eq!(prefs.policy.idle_minutes, Some(1), "weaker idle won");
         assert_eq!(
-            prefs.policy.idle_minutes, d.policy.idle_minutes,
-            "weaker idle won"
+            prefs.policy.privacy,
+            NotificationPrivacy::HideAll,
+            "weaker privacy won"
         );
-        assert_eq!(prefs.policy.privacy, d.policy.privacy, "weaker privacy won");
         assert_eq!(
             prefs.policy.lock_on_suspend, d.policy.lock_on_suspend,
             "weaker suspend won"

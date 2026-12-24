@@ -423,7 +423,9 @@ pub fn parse_battery(
     {
         return None;
     }
-    if percent == 0 && status == "Full" {
+    // "Full" below 90% is incoherent (proof24, mirroring
+    // quicksettings): not a full battery.
+    if percent < 90 && status == "Full" {
         return None;
     }
     Some(BatteryInfo {
@@ -812,7 +814,7 @@ mod proof16_tests {
             parse_battery("../BAT\u{202e}0", "Battery", "50", "Discharging").is_none(),
             "path/bidi battery name accepted"
         );
-        assert!(parse_battery("BAT0", "Battery", "50", "Full").is_some());
+        assert!(parse_battery("BAT0", "Battery", "99", "Full").is_some());
     }
 }
 

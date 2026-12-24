@@ -555,9 +555,9 @@ pub struct FirewallProbe {
 
 pub fn parse_ufw_status(text: &str) -> Option<bool> {
     let first = text.lines().next()?.trim().to_ascii_lowercase();
-    if first.starts_with("status: active") {
+    if first == "status: active" {
         Some(true)
-    } else if first.starts_with("status: inactive") {
+    } else if first == "status: inactive" {
         Some(false)
     } else {
         None

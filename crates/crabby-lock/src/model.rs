@@ -553,6 +553,13 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "passkeys",
         "otps",
         "logins",
+        // Same-claim forms (proof24): hyphenated/spaced
+        // "log-in" splits to log+in, and plural/derived
+        // payment/banking/approval/reset leaked.
+        "payments",
+        "banking",
+        "approvals",
+        "resets",
     ];
     if words.iter().any(|w| WORD_TERMS.contains(&w.as_str())) {
         return true;
@@ -572,6 +579,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "onetime",
         "twofactor",
         "signin",
+        "login",
         "credential",
         "passkey",
         "securitycode",
@@ -1311,6 +1319,12 @@ impl LockController {
     /// counted and discarded; with it, it enters the secure
     /// buffer and only its length reaches the UI mirror.
     pub fn entry_push(&mut self, c: char) -> bool {
+        // Entry only while locked with a user to authenticate
+        // (proof24): after unlock, or with nobody selected,
+        // a typed secret must not park in the buffer.
+        if self.phase != LockPhase::Locked || self.users.is_empty() {
+            return false;
+        }
         match &mut self.secure_entry {
             Some(secure) => {
                 if !secure.push(self.entry.kind, c) {
@@ -1783,19 +1797,23 @@ impl AutoLockPolicy {
         // to the 5-minute default.
         let rank = |p: Option<u32>| p.map(i64::from).unwrap_or(i64::MAX);
         let current = rank(self.idle_minutes);
+        // No wrap at either end (proof24): stepping down from
+        // the 1-minute minimum must not land on Never (that
+        // disables auto-lock), and stepping up from Never
+        // stays Never.
         self.idle_minutes = if forward {
             PRESETS
                 .iter()
                 .copied()
                 .find(|p| rank(*p) > current)
-                .unwrap_or(PRESETS[0])
+                .unwrap_or(self.idle_minutes)
         } else {
             PRESETS
                 .iter()
                 .copied()
                 .rev()
                 .find(|p| rank(*p) < current)
-                .unwrap_or(PRESETS[PRESETS.len() - 1])
+                .unwrap_or(PRESETS[0])
         };
     }
     pub fn cycle_grace(&mut self) {

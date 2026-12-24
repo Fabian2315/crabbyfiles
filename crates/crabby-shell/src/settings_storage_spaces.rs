@@ -200,28 +200,43 @@ impl StoragePool {
 
     /// Bytes already promised to existing spaces, expressed in
     /// raw pool consumption for each space's resiliency.
-    pub fn allocated_raw_bytes(&self) -> u64 {
+    fn raw_of(&self, s: &Space) -> u64 {
         let n = self.disks.len().max(1) as u64;
+        match s.resiliency {
+            Resiliency::Simple => s.provisioned_bytes,
+            Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
+            Resiliency::Parity => {
+                if n > 1 {
+                    // Round up (proof24): truncated parity
+                    // under-reported raw consumption.
+                    s.provisioned_bytes.saturating_mul(n).saturating_add(n - 2) / (n - 1)
+                } else {
+                    s.provisioned_bytes
+                }
+            }
+        }
+    }
+
+    /// Raw capacity the smallest-disk stripe can actually
+    /// back (proof24): the excess of a larger disk cannot
+    /// back a mirrored/striped promise.
+    fn striped_raw_bytes(&self) -> u64 {
+        let n = self.disks.len() as u64;
+        let smallest = self.disks.iter().map(|d| d.bytes).min().unwrap_or(0);
+        smallest.saturating_mul(n)
+    }
+
+    pub fn allocated_raw_bytes(&self) -> u64 {
         self.spaces
             .iter()
-            .map(|s| match s.resiliency {
-                Resiliency::Simple => s.provisioned_bytes,
-                Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
-                Resiliency::Parity => {
-                    if n > 1 {
-                        s.provisioned_bytes.saturating_mul(n) / (n - 1)
-                    } else {
-                        s.provisioned_bytes
-                    }
-                }
-            })
+            .map(|s| self.raw_of(s))
             .fold(0u64, |acc, v| acc.saturating_add(v))
     }
 
     /// Thin spaces promise more than the pool can back today.
     /// Honest warning surface, never silently accepted as fine.
     pub fn overcommitted(&self) -> bool {
-        self.allocated_raw_bytes() > self.raw_bytes()
+        self.allocated_raw_bytes() > self.striped_raw_bytes()
     }
 
     pub fn health(&self) -> DiskHealth {
@@ -334,26 +349,13 @@ impl StoragePool {
         // overcommit but the model flags it.
         if !space.thin {
             let usable = self.usable_bytes(space.resiliency);
-            let n = self.disks.len().max(1) as u64;
-            let raw_of = |s: &Space| match s.resiliency {
-                Resiliency::Simple => s.provisioned_bytes,
-                Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
-                Resiliency::Parity => {
-                    if n > 1 {
-                        s.provisioned_bytes.saturating_mul(n) / (n - 1)
-                    } else {
-                        s.provisioned_bytes
-                    }
-                }
-            };
-            let fixed_raw = self
-                .spaces
-                .iter()
-                .filter(|s| !s.thin)
-                .map(raw_of)
-                .fold(0u64, |acc, v| acc.saturating_add(v));
+            // Thin promises count too (proof24): a fixed
+            // space must not be created on capacity already
+            // promised thin, and capacity is the striped
+            // smallest-disk raw, not the raw sum.
+            let promised_raw = self.allocated_raw_bytes();
             if space.provisioned_bytes > usable
-                || fixed_raw.saturating_add(raw_of(&space)) > self.raw_bytes()
+                || promised_raw.saturating_add(self.raw_of(&space)) > self.striped_raw_bytes()
             {
                 return Err(SpacesError::ExceedsUsable {
                     want: space.provisioned_bytes,

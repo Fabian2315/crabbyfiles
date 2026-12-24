@@ -940,6 +940,11 @@ impl GreeterController {
     /// Route one typed character: counted-and-discarded normally,
     /// into the secure buffer (length mirror only) in greetd mode.
     pub fn entry_push(&mut self, c: char) -> bool {
+        // Entry only at the greeter with a user selected
+        // (proof24), mirroring crabby-lock.
+        if self.phase != GreeterPhase::Greeter || self.users.is_empty() {
+            return false;
+        }
         match &mut self.secure_entry {
             Some(secure) => {
                 if !secure.push(self.entry.kind, c) {

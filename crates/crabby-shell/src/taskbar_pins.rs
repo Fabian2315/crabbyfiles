@@ -504,7 +504,20 @@ impl JumpLists {
         // the tail of the file and drop its head.
         for line in &lines {
             let p: Vec<&str> = line.split('\t').collect();
-            if (p.len() == 4 && p[0] == "task") || (p.len() == 3 && p[0] == "recent") {
+            // Only lines that would produce a valid entry
+            // claim a cap slot (proof24).
+            let valid = match p.as_slice() {
+                ["task", app, id, label] => {
+                    clean_id(&unesc(app)).is_some()
+                        && clean_id(&unesc(id)).is_some()
+                        && clean_label(&unesc(label), 60).is_some()
+                }
+                ["recent", app, item] => {
+                    clean_id(&unesc(app)).is_some() && clean_recent(&unesc(item)).is_some()
+                }
+                _ => false,
+            };
+            if valid {
                 let _ = lists.entry(&unesc(p[1]));
             }
         }
@@ -512,7 +525,12 @@ impl JumpLists {
             let p: Vec<&str> = line.split('\t').collect();
             if p.len() == 4 && p[0] == "task" {
                 if let Some(list) = lists.entry(&unesc(p[1])) {
-                    let _ = list.add_task(&unesc(p[2]), &unesc(p[3]));
+                    // Persisted duplicates are first-wins
+                    // (proof24), unlike live add_task refresh.
+                    let id = unesc(p[2]);
+                    if !list.tasks.iter().any(|t| t.id == id) {
+                        let _ = list.add_task(&id, &unesc(p[3]));
+                    }
                 }
             }
         }
@@ -619,7 +637,15 @@ impl TaskbarGroup {
     /// windows -> focus the most recent, then cycle on repeat
     /// clicks while one of the group stays focused.
     pub fn primary_click(&self) -> ClickAction {
-        match self.windows.as_slice() {
+        // Dedupe forged windows; foreign focus focuses the
+        // first window instead of cycling (proof24).
+        let mut windows: Vec<u64> = Vec::new();
+        for w in &self.windows {
+            if !windows.contains(w) {
+                windows.push(*w);
+            }
+        }
+        match windows.as_slice() {
             [] => ClickAction::Launch,
             [only] => {
                 if self.focused_window == Some(*only) {
@@ -629,11 +655,11 @@ impl TaskbarGroup {
                 }
             }
             many => match self.focused_window {
-                None => ClickAction::Focus(many[0]),
-                Some(focused) => {
+                Some(focused) if many.contains(&focused) => {
                     let pos = many.iter().position(|w| *w == focused).unwrap_or(0);
                     ClickAction::CycleTo(many[(pos + 1) % many.len()])
                 }
+                _ => ClickAction::Focus(many[0]),
             },
         }
     }

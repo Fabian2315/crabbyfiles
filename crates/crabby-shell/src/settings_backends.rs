@@ -794,12 +794,29 @@ pub fn parse_rfkill(text: &str) -> RadioState {
 
 /// `ip -brief addr` -> (interface, state) pairs, loopback excluded.
 pub fn parse_ip_brief(text: &str) -> Vec<(String, String)> {
+    // Loopback aliases (lo0, lo:0) excluded and duplicate
+    // interfaces first-wins (proof24).
+    let is_loopback = |name: &str| {
+        if name == "lo" {
+            return true;
+        }
+        let Some(rest) = name.strip_prefix("lo") else {
+            return false;
+        };
+        let digits = rest.strip_prefix(':').unwrap_or(rest);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut seen: Vec<String> = Vec::new();
     text.lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let name = f.next()?.split('@').next()?.to_string();
             let state = f.next()?.to_string();
-            (name != "lo").then_some((name, state))
+            if is_loopback(&name) || seen.contains(&name) {
+                return None;
+            }
+            seen.push(name.clone());
+            Some((name, state))
         })
         .collect()
 }

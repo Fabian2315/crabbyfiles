@@ -280,13 +280,16 @@ fn unique_dest(dir: &Path, unix_secs: i64, offset_secs: i64, ext: &str) -> PathB
         } else {
             dir.join(format!("{stem}-{n}.{ext}"))
         };
-        if !p.exists() {
+        // symlink_metadata, not exists (proof24): a dangling
+        // symlink is occupied; returning it would make the
+        // copy follow the link.
+        if p.symlink_metadata().is_err() {
             return p;
         }
     }
     for n in 0..100_000 {
         let p = dir.join(format!("{stem}-overflow-{}-{n}.{ext}", std::process::id()));
-        if !p.exists() {
+        if p.symlink_metadata().is_err() {
             return p;
         }
     }

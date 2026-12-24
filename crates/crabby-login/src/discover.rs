@@ -358,7 +358,8 @@ fn tryexec_present(value: &str) -> bool {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode();
-            mode & 0o111 != 0 && mode & 0o002 == 0
+            // Setuid/setgid never proves startable (proof24).
+            mode & 0o111 != 0 && mode & 0o002 == 0 && mode & 0o6000 == 0
         }
         #[cfg(not(unix))]
         {

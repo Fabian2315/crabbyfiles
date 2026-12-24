@@ -206,10 +206,12 @@ impl FamilySessionWatcher {
     /// transition on the next tick; `None` clears the
     /// identity and stops claiming an allowed-apps check.
     pub fn set_app(&mut self, app: Option<&str>) {
-        self.app = app.map(str::to_string);
-        if self.app.is_none() {
+        // Any identity change clears the stale decision
+        // (proof24), not only clearing to None.
+        if self.app.as_deref() != app {
             self.last_launch_decision = None;
         }
+        self.app = app.map(str::to_string);
     }
 
     /// Most recently computed launch decision, when an app

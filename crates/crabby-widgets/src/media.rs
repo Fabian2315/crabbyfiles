@@ -699,9 +699,15 @@ pub fn session_from_properties(
     let duration_secs = prop_micros(&metadata, "mpris:length")
         .filter(|m| *m > 0)
         .map(micros_to_secs);
-    let position_secs = prop_micros(&props, "Position")
-        .or(position_override.filter(|m| (0..=MAX_TRACK_MICROS).contains(m)))
-        .map(micros_to_secs);
+    // Present-but-malformed Position is evidence, not an
+    // omission (proof24): the override only fills a truly
+    // absent Position.
+    let position_secs = if prop(&props, "Position").is_some() {
+        prop_micros(&props, "Position")
+    } else {
+        position_override.filter(|m| (0..=MAX_TRACK_MICROS).contains(m))
+    }
+    .map(micros_to_secs);
     // A position past the duration (stale metadata) is
     // dropped, not displayed as fact.
     let position_secs = match (position_secs, duration_secs) {
@@ -711,7 +717,11 @@ pub fn session_from_properties(
     // Never sanitise a track id into a different object path:
     // it is either already a strict object path or absent.
     let track_id = prop_string(&metadata, "mpris:trackid").filter(|t| valid_track_id(t));
+    // Duplicate Identity is ambiguous attribution
+    // (proof24): serve no claimed identity, fall back to
+    // the bus-name suffix.
     let identity = root_props
+        .filter(|r| !has_duplicate_key(r, &["Identity"]))
         .map(|r| dict_entries(r, MAX_PROPERTIES))
         .and_then(|root| prop_string(&root, "Identity"))
         .map(|i| sanitize_media_text(&i, MAX_IDENTITY_CHARS))

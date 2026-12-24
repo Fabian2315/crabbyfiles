@@ -833,6 +833,21 @@ pub fn apply_to_window(
             w.placement = Placement::Floating;
         }
     }
+    // Initial state first (proof24): restoring a minimized
+    // window to Normal is what makes the snap below
+    // possible; snapping first silently dropped it.
+    if let Some(state) = resolved.initial_state {
+        // Minimized + focus/follow is contradictory;
+        // validation flags it, apply drops both requests.
+        if state == WindowState::Minimized {
+            report.want_focus = false;
+            report.want_follow = false;
+        }
+        if wm.set_state(window_id, state).is_err() {
+            report.want_focus = false;
+            report.want_follow = false;
+        }
+    }
     if let Some(zone) = resolved.snap {
         if wm.snap(window_id, zone).is_err() {
             // Placement did not happen (e.g. minimized): do
@@ -851,18 +866,6 @@ pub fn apply_to_window(
     // followed to.
     if report.workspace_missing || resolved.workspace.is_none() {
         report.want_follow = false;
-    }
-    if let Some(state) = resolved.initial_state {
-        // Minimized + focus/follow is contradictory;
-        // validation flags it, apply drops both requests.
-        if state == WindowState::Minimized {
-            report.want_focus = false;
-            report.want_follow = false;
-        }
-        if wm.set_state(window_id, state).is_err() {
-            report.want_focus = false;
-            report.want_follow = false;
-        }
     }
     // Clamp an explicit rect into the final monitor work
     // area, unless a fullscreen/maximized state owns the

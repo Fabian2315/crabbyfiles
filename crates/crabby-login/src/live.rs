@@ -444,7 +444,10 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
 /// the session command). Outside system dirs, own-group
 /// writable (umask 002) is ordinary.
 fn program_trusted(path: &Path, mode: u32, uid: u32) -> bool {
-    if mode & 0o111 == 0 || mode & 0o002 != 0 {
+    // Setuid/setgid is a privilege wrapper whatever its name
+    // (proof24): greetd would run it as the user, so a
+    // setuid-root session program elevates.
+    if mode & 0o111 == 0 || mode & 0o002 != 0 || mode & 0o6000 != 0 {
         return false;
     }
     if path.starts_with("/usr") || path.starts_with("/bin") || path.starts_with("/etc") {

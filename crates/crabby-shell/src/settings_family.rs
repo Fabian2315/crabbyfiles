@@ -83,7 +83,13 @@ impl BedtimeWindow {
     /// handling the overnight wrap. An out-of-range hour is
     /// never inside.
     pub fn is_within(&self, hour: u8) -> bool {
-        if hour > 23 || self.start_hour == self.end_hour {
+        // Forged invalid hours never match (proof24): the
+        // wrap branch made {200,201} always-bedtime.
+        if hour > 23
+            || self.start_hour > 23
+            || self.end_hour > 23
+            || self.start_hour == self.end_hour
+        {
             return false;
         }
         if self.start_hour < self.end_hour {
@@ -140,13 +146,9 @@ impl std::error::Error for FamilyError {}
 /// than the one matched, so the restriction never fires
 /// (proof19).
 pub(crate) fn is_format_spoof(c: char) -> bool {
-    matches!(c,
-        '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}'
-        | '\u{180b}'..='\u{180e}'
-        | '\u{fe00}'..='\u{fe0f}'
-        | '\u{061c}' | '\u{00ad}' | '\u{feff}')
+    // Bundle-wide set (proof24): U+034F, interlinear
+    // annotation and tag characters included.
+    crate::settings_bundle::is_bidi_or_zero_width(c)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -246,7 +248,7 @@ impl ChildProfile {
     /// over-limit usage reports zero remaining.
     pub fn remaining_minutes(&self, used_mins: u32) -> Option<u32> {
         self.screen_time_daily_limit_mins
-            .map(|limit| limit.saturating_sub(used_mins))
+            .map(|limit| limit.min(MAX_SCREEN_TIME_MINS).saturating_sub(used_mins))
     }
 
     /// Whether `hour` (0..=23) is inside this child's
@@ -259,10 +261,17 @@ impl ChildProfile {
         // Case-insensitive: a category recorded as "Gambling"
         // still blocks the lowercase spelling a store/backend
         // reports (a case miss would unblock it).
-        let category = category.trim().to_lowercase();
-        self.blocked_categories
-            .iter()
-            .any(|c| c.trim().to_lowercase() == category)
+        // Spoof chars stripped both sides (proof24):
+        // "gambling\u{034f}" is gambling.
+        let strip = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !is_format_spoof(*c))
+                .collect::<String>()
+                .trim()
+                .to_lowercase()
+        };
+        let category = strip(category);
+        !category.is_empty() && self.blocked_categories.iter().any(|c| strip(c) == category)
     }
 
     /// Whether `app` may launch for this child. An empty

@@ -4093,8 +4093,10 @@ fn radio_apply(
     if let Ok(out) = run_argv(runner, attempted, &["nmcli", "radio", what]) {
         if out.success {
             let reported = out.stdout.trim().to_ascii_lowercase();
-            let enabled = reported.starts_with("enabled") || reported == "on";
-            let disabled = reported.starts_with("disabled") || reported == "off";
+            // Exact vocabulary only (proof24): "enabled-ish"
+            // or "enabled\njunk" is not evidence.
+            let enabled = matches!(reported.as_str(), "enabled" | "on");
+            let disabled = matches!(reported.as_str(), "disabled" | "off");
             if (on && disabled) || (!on && enabled) {
                 return BackendOutcome::new(
                     BackendStatus::Failed,
@@ -4111,6 +4113,15 @@ fn radio_apply(
                     attempted.clone(),
                 );
             }
+            // Successful probe, garbage answer: fail closed
+            // rather than Applied with no read-back.
+            return BackendOutcome::new(
+                BackendStatus::Failed,
+                format!(
+                    "radio {what} {state} ran but read-back was unrecognised ({reported:?}); not claiming success"
+                ),
+                attempted.clone(),
+            );
         }
     }
     BackendOutcome::new(

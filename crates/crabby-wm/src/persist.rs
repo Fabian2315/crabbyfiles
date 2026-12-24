@@ -1016,6 +1016,11 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
 pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
     // Cap the query: typeahead never needs more than a title.
     let q: String = sanitize_display_text(query, MAX_TITLE_CHARS).to_lowercase();
+    // A non-empty raw query that sanitises empty (spoof-only)
+    // matches nothing (proof24), not the full MRU.
+    if q.is_empty() && !query.trim().is_empty() {
+        return Vec::new();
+    }
     // Forged MRU duplicates/dangling ids are one/no window
     // (proof23), and matching is against the sanitised
     // label the user actually sees.

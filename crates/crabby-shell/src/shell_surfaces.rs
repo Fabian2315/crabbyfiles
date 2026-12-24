@@ -1903,20 +1903,30 @@ impl DesktopSurface {
             data_dir: Some(data_dir.to_path_buf()),
         };
         if let Ok(text) = std::fs::read_to_string(desktop_prefs_path(data_dir)) {
+            // First row wins per key; show is exact 0/1
+            // (proof24): garbage must not enable icons.
+            let mut seen: Vec<&str> = Vec::new();
             for line in text.lines().take(16) {
                 let mut parts = line.split('\t');
-                match (parts.next(), parts.next()) {
-                    (Some("mode"), Some(v)) => {
+                let (key, value) = (parts.next(), parts.next());
+                let Some(key) = key else { continue };
+                if !matches!(key, "mode" | "sort" | "show") || seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                match (key, value) {
+                    ("mode", Some(v)) => {
                         if let Some(m) = ArrangeMode::from_token(v) {
                             surface.mode = m;
                         }
                     }
-                    (Some("sort"), Some(v)) => {
+                    ("sort", Some(v)) => {
                         if let Some(s) = SortKey::from_token(v) {
                             surface.sort = s;
                         }
                     }
-                    (Some("show"), Some(v)) => surface.show_icons = v != "0",
+                    ("show", Some("1")) => surface.show_icons = true,
+                    ("show", Some("0")) => surface.show_icons = false,
                     _ => {}
                 }
             }

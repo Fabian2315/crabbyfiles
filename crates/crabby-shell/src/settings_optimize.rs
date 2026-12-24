@@ -186,7 +186,24 @@ pub enum DueDecision {
 
 /// Scheduled-optimization decision for one drive on `today`
 /// (days since epoch).
+fn drive_valid(drive: &Drive) -> bool {
+    valid_drive_id(&drive.id)
+        && valid_drive_label(&drive.label)
+        && drive.size_bytes > 0
+        && drive.fragmentation_pct.is_none_or(|p| p <= 100)
+        && drive
+            .last_optimized_day
+            .is_none_or(|d| (-1_000_000..=1_000_000).contains(&d))
+}
+
 pub fn due_decision(drive: &Drive, schedule: &OptimizeSchedule, today: i64) -> DueDecision {
+    // Revalidate forged public fields (proof24).
+    if !drive_valid(drive)
+        || schedule.defrag_min_fragmentation_pct > 100
+        || !(-1_000_000..=1_000_000).contains(&today)
+    {
+        return DueDecision::NotDue("drive or schedule data is invalid");
+    }
     if !schedule.enabled {
         return DueDecision::NotDue("scheduled optimization is off");
     }
@@ -241,8 +258,18 @@ impl OptimizeSettings {
     /// The scheduled plan for `today`: only drives that are due,
     /// with the action each would get.
     pub fn plan(&self, today: i64) -> Vec<(&Drive, OptimizeAction)> {
+        let mut seen: Vec<&str> = Vec::new();
         self.drives
             .iter()
+            .filter(|d| {
+                // Duplicate ids plan once, first wins.
+                if seen.contains(&d.id.as_str()) {
+                    false
+                } else {
+                    seen.push(&d.id);
+                    true
+                }
+            })
             .filter_map(|d| match due_decision(d, &self.schedule, today) {
                 DueDecision::Due(action) => Some((d, action)),
                 DueDecision::NotDue(_) => None,
@@ -254,11 +281,12 @@ impl OptimizeSettings {
         // Entries with an invalid drive id are dropped, not
         // stored: they could never match a drive and would
         // poison the serialized history.
-        if !valid_drive_id(&entry.drive_id) {
+        if !valid_drive_id(&entry.drive_id) || !(-1_000_000..=1_000_000).contains(&entry.day) {
             return;
         }
         if entry.success {
-            if let Some(d) = self.drives.iter_mut().find(|d| d.id == entry.drive_id) {
+            // All duplicate twins update (proof24).
+            for d in self.drives.iter_mut().filter(|d| d.id == entry.drive_id) {
                 // Only the media-appropriate action, not stale
                 // (proof14): a Defrag/None success on an SSD, or
                 // an older entry, rewrote readiness/fragmentation.

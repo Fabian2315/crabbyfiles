@@ -373,7 +373,11 @@ impl QuickState {
     fn plan_inner(&self, change: Change, force: bool) -> Option<MutationPlan> {
         let (title, summary, steps, command, reversible) = match &change {
             Change::Toggle(t, on) => {
-                if self.get(*t) == *on && !force {
+                // No no-op success from incoherent state
+                // (proof24): airplane on with a radio on is
+                // not "already set" for that radio.
+                let incoherent = self.airplane && (self.wifi || self.bluetooth);
+                if self.get(*t) == *on && !force && !incoherent {
                     return None;
                 }
                 let verb = if *on { "Turn on" } else { "Turn off" };
@@ -429,8 +433,13 @@ impl QuickState {
             }
             Change::Slider(s, v) => {
                 let v = s.clamp(*v as i32);
-                if self.slider(*s) == v && !(*s == Slider::Volume && self.muted && v > 0) && !force
-                {
+                // Raw forged percent (>100) clamps for display
+                // but is not "already set" (proof24).
+                let raw = match s {
+                    Slider::Brightness => self.brightness,
+                    Slider::Volume => self.volume,
+                };
+                if raw == v && !(*s == Slider::Volume && self.muted && v > 0) && !force {
                     return None;
                 }
                 let (steps, command) = match s {

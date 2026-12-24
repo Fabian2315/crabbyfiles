@@ -128,9 +128,12 @@ impl std::error::Error for FontsError {}
 fn valid_family(family: &str) -> bool {
     !family.is_empty()
         && family.len() <= MAX_FAMILY_LEN
-        && family
-            .chars()
-            .all(|c| !c.is_control() && c != '=' && c != ':')
+        && family.chars().all(|c| {
+            !c.is_control()
+                && c != '='
+                && c != ':'
+                && !crate::settings_bundle::is_bidi_or_zero_width(c)
+        })
         && !family.starts_with(' ')
         && !family.ends_with(' ')
 }
@@ -190,23 +193,32 @@ impl FontInventory {
     }
 
     pub fn remove(&mut self, family: &str, style: &str) -> Result<FontFace, FontsError> {
-        let idx = self
-            .faces
-            .iter()
-            .position(|f| {
-                f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style)
-            })
-            .ok_or_else(|| FontsError::UnknownFace {
-                family: family.into(),
-                style: style.into(),
-            })?;
-        if self.faces[idx].source == FontSource::System {
-            return Err(FontsError::SystemFaceProtected {
+        // Remove every matching non-system twin (proof24);
+        // a system twin stays and does not shield user
+        // twins behind it. Only-system is protected.
+        let matches = |f: &FontFace| {
+            f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style)
+        };
+        if !self.faces.iter().any(&matches) {
+            return Err(FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
             });
         }
-        Ok(self.faces.remove(idx))
+        let Some(idx) = self
+            .faces
+            .iter()
+            .position(|f| matches(f) && f.source != FontSource::System)
+        else {
+            return Err(FontsError::SystemFaceProtected {
+                family: family.into(),
+                style: style.into(),
+            });
+        };
+        let removed = self.faces.remove(idx);
+        self.faces
+            .retain(|f| !(matches(f) && f.source != FontSource::System));
+        Ok(removed)
     }
 
     pub fn set_enabled(
@@ -215,15 +227,20 @@ impl FontInventory {
         style: &str,
         enabled: bool,
     ) -> Result<(), FontsError> {
-        let face = self
-            .faces
-            .iter_mut()
-            .find(|f| f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style))
-            .ok_or_else(|| FontsError::UnknownFace {
+        let mut found = false;
+        for face in self.faces.iter_mut().filter(|f| {
+            f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style)
+        }) {
+            // All twins (proof24), not just the first.
+            face.enabled = enabled;
+            found = true;
+        }
+        if !found {
+            return Err(FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
-            })?;
-        face.enabled = enabled;
+            });
+        }
         Ok(())
     }
 
@@ -258,8 +275,27 @@ impl FontInventory {
     }
 
     pub fn to_text(&self) -> String {
+        // Canonical export (proof24): valid faces only,
+        // first twin wins, capped.
+        let mut seen: Vec<(String, String)> = Vec::new();
         self.faces
             .iter()
+            .filter(|f| {
+                if seen.len() >= MAX_FACES
+                    || !valid_family(&f.family)
+                    || !valid_family(&f.style)
+                    || !(100..=900).contains(&f.weight)
+                    || f.weight % 100 != 0
+                {
+                    return false;
+                }
+                let key = (f.family.to_lowercase(), f.style.to_lowercase());
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                true
+            })
             .map(|f| {
                 format!(
                     "font.{}:{}={}:{}:{}:{}",
@@ -365,8 +401,17 @@ impl FontsSettings {
     }
 
     pub fn to_text(&self) -> String {
+        // Invalid forged preview exports as the default
+        // (proof24), never control text the loader counts.
+        let preview = if self.preview_text.len() > MAX_PREVIEW_LEN
+            || self.preview_text.chars().any(|c| c.is_control())
+        {
+            FontsSettings::default().preview_text
+        } else {
+            self.preview_text.clone()
+        };
         let mut lines = vec![
-            format!("fonts.preview={}", esc(&self.preview_text)),
+            format!("fonts.preview={}", esc(&preview)),
             format!("fonts.show_hidden={}", self.show_hidden),
         ];
         let inv = self.inventory.to_text();

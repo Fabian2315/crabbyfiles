@@ -222,6 +222,11 @@ pub(crate) fn valid_tray_bus_name(name: &str) -> bool {
             (Some(a), Some(b), None)
                 if !a.is_empty()
                     && !b.is_empty()
+                    // Canonical numeric components only
+                    // (proof24): ":01.42" is an alias of
+                    // ":1.42", not a second identity.
+                    && !(a.len() > 1 && a.starts_with('0'))
+                    && !(b.len() > 1 && b.starts_with('0'))
                     && a.bytes().all(|c| c.is_ascii_digit())
                     && b.bytes().all(|c| c.is_ascii_digit())
         );

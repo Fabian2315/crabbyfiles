@@ -492,17 +492,33 @@ impl Board {
 
     pub fn remove(&mut self, id: u64) -> Result<WidgetInstance, String> {
         match self.index_of(id) {
-            Some(pos) => Ok(self.widgets.remove(pos)),
+            Some(pos) => {
+                let removed = self.widgets.remove(pos);
+                // Consume forged duplicate twins too
+                // (proof24): success must mean the id is gone.
+                self.widgets.retain(|w| w.id != id);
+                Ok(removed)
+            }
             None => Err(format!("no widget with id {id}")),
+        }
+    }
+
+    /// Duplicate ids are ambiguous: id-addressed mutations
+    /// other than remove refuse rather than acting on the
+    /// first twin and reporting success (proof24).
+    fn unique_index(&self, id: u64) -> Result<usize, String> {
+        let mut found = self.widgets.iter().enumerate().filter(|(_, w)| w.id == id);
+        match (found.next(), found.next()) {
+            (Some((pos, _)), None) => Ok(pos),
+            (Some(_), Some(_)) => Err(format!("duplicate widget id {id}")),
+            _ => Err(format!("no widget with id {id}")),
         }
     }
 
     /// Move a widget `delta` places in board order (negative =
     /// earlier). Clamped at both ends; returns the new index.
     pub fn move_by(&mut self, id: u64, delta: i64) -> Result<usize, String> {
-        let from = self
-            .index_of(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let from = self.unique_index(id)?;
         // Saturating: delta may be i64::MIN/MAX from an agent.
         let to = (from as i64)
             .saturating_add(delta)
@@ -514,9 +530,7 @@ impl Board {
 
     /// Move a widget to an absolute board-order index (clamped).
     pub fn move_to(&mut self, id: u64, index: usize) -> Result<usize, String> {
-        let from = self
-            .index_of(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let from = self.unique_index(id)?;
         let to = index.min(self.widgets.len() - 1);
         let w = self.widgets.remove(from);
         self.widgets.insert(to, w);
@@ -524,9 +538,8 @@ impl Board {
     }
 
     pub fn resize(&mut self, id: u64, size: WidgetSize) -> Result<WidgetSize, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
+        let w = &mut self.widgets[pos];
         let before = w.size;
         w.size = size;
         Ok(before)
@@ -535,9 +548,8 @@ impl Board {
     /// Replace a widget's configuration (sanitised on the way
     /// in). Returns the previous configuration for undo notes.
     pub fn configure(&mut self, id: u64, config: WidgetConfig) -> Result<WidgetConfig, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
+        let w = &mut self.widgets[pos];
         let kind = w.kind;
         let before = std::mem::replace(&mut w.config, config.sanitised_for_kind(kind));
         Ok(before)
@@ -551,9 +563,7 @@ impl Board {
         if self.widgets.len() >= MAX_WIDGETS {
             return Err(format!("board is full ({MAX_WIDGETS} widgets)"));
         }
-        let pos = self
-            .index_of(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
         let mut copy = self.widgets[pos].clone();
         copy.id = self.alloc_id()?;
         // Sanitise the copy (proof17): a forged spoof title
@@ -619,9 +629,8 @@ impl Board {
     }
 
     fn notes_mut(&mut self, id: u64) -> Result<&mut WidgetInstance, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let pos = self.unique_index(id)?;
+        let w = &mut self.widgets[pos];
         if w.kind != WidgetKind::Notes {
             return Err(format!("widget {id} is not a notes widget"));
         }
