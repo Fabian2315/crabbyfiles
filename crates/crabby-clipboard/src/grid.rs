@@ -17,7 +17,9 @@
 //! content-free apart from header names the caller supplied.
 
 use crate::model::{looks_sensitive, Entry};
-use crate::structured::{parse_table, Table, MAX_STRUCTURED_OUTPUT_BYTES, MAX_TABLE_COLUMNS};
+use crate::structured::{
+    parse_table, Table, MAX_STRUCTURED_OUTPUT_BYTES, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS,
+};
 
 /// Rendered output cap (shared with `structured`).
 pub const MAX_GRID_OUTPUT_BYTES: usize = MAX_STRUCTURED_OUTPUT_BYTES;
@@ -98,6 +100,22 @@ fn validate_grid(table: &Table) -> Result<(), String> {
     if table.header.len() > MAX_TABLE_COLUMNS {
         return Err(format!("table exceeds {MAX_TABLE_COLUMNS} columns"));
     }
+    // Hand-built tables bypass the parser's caps: bound
+    // rows and total cell bytes before any rendering
+    // allocates (the output cap alone was checked only
+    // after the full escaped string existed).
+    if table.rows.len() + 1 > MAX_TABLE_ROWS {
+        return Err(format!("table exceeds {MAX_TABLE_ROWS} rows"));
+    }
+    let mut cell_bytes = 0usize;
+    for cell in table.header.iter().chain(table.rows.iter().flatten()) {
+        cell_bytes = cell_bytes.saturating_add(cell.len());
+        if cell_bytes > MAX_GRID_OUTPUT_BYTES {
+            return Err(format!(
+                "table cells exceed {MAX_GRID_OUTPUT_BYTES} bytes in total"
+            ));
+        }
+    }
     for (i, row) in table.rows.iter().enumerate() {
         if row.len() != table.header.len() {
             return Err(format!(
@@ -161,7 +179,15 @@ pub fn grid_to_aligned_text(table: &Table) -> Result<String, String> {
         let flat: String = text
             .chars()
             .map(|c| {
-                if matches!(c, '\n' | '\r' | '\t') {
+                // Terminal/bidi controls never ride into
+                // aligned text meant for terminals and logs.
+                if c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}' | '\u{61c}' | '\u{feff}'
+                    )
+                {
                     ' '
                 } else {
                     c
@@ -255,14 +281,27 @@ fn json_string(text: &str) -> String {
     out
 }
 
-/// JSON array of objects keyed by header, with duplicate or
-/// empty headers made unique instead of silently overwriting
-/// a column. Values stay strings: typing is the consumer's
+/// JSON array of objects keyed by header. Duplicate or
+/// empty headers refuse (as in `structured::table_to_json`)
+/// instead of being silently renamed to `a_2`/`column_3`:
+/// the consumer would key on names that were never in the
+/// source. Values stay strings: typing is the consumer's
 /// decision, and a leading-zero code must not become a
 /// number by accident.
 pub fn grid_to_json_records(table: &Table) -> Result<String, String> {
     validate_grid(table)?;
-    let keys = unique_keys(&table.header);
+    let mut seen: Vec<&str> = Vec::with_capacity(table.header.len());
+    for header in &table.header {
+        let key = header.trim();
+        if key.is_empty() {
+            return Err("grid JSON records need non-empty headers".into());
+        }
+        if seen.contains(&key) {
+            return Err(format!("duplicate column name {key:?}"));
+        }
+        seen.push(key);
+    }
+    let keys: Vec<String> = table.header.iter().map(|h| h.trim().to_string()).collect();
     let mut out = String::from("[\n");
     for (r, row) in table.rows.iter().enumerate() {
         out.push_str("  {");
@@ -309,6 +348,26 @@ pub fn parse_grid_number(cell: &str) -> Option<f64> {
     let t = cell.trim().trim_end_matches('%').trim();
     if t.is_empty() || t.len() > 40 {
         return None;
+    }
+    // Commas are thousands separators only, in strict
+    // 1-3/3/3 grouping in the integer part. `1,00`,
+    // `12,34` and `1.000,5` are ambiguous (decimal comma
+    // in much of the world) and must not be silently
+    // reinterpreted as 100 / 1234 / 1.0005.
+    if t.contains(',') {
+        let unsigned = t.strip_prefix(['-', '+']).unwrap_or(t);
+        let int_part = unsigned.split(['.', 'e', 'E']).next().unwrap_or(unsigned);
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let grouping_ok = groups.len() >= 2
+            && (1..=3).contains(&groups[0].len())
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            && !unsigned[int_part.len()..].contains(',');
+        if !grouping_ok {
+            return None;
+        }
     }
     let cleaned: String = t.chars().filter(|c| *c != ',').collect();
     let body = cleaned
@@ -414,7 +473,22 @@ fn is_date_like(t: &str) -> bool {
                 } else {
                     continue;
                 };
-                if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                // The day must exist in that month/year:
+                // 2026-02-31 is not a date.
+                let year = if parts[0].len() == 4 {
+                    nums[0]
+                } else {
+                    nums[2]
+                };
+                let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+                let days_in_month = match month {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 if leap => 29,
+                    2 => 28,
+                    _ => 0,
+                };
+                if (1..=12).contains(&month) && day >= 1 && day <= days_in_month {
                     return true;
                 }
             }
@@ -461,7 +535,7 @@ pub fn profile_grid(table: &Table) -> Vec<GridColumnProfile> {
     let mut profiles = Vec::with_capacity(table.header.len());
     for (col, name) in table.header.iter().enumerate() {
         let mut kinds: Vec<GridColumnType> = Vec::new();
-        let mut distinct: Vec<String> = Vec::new();
+        let mut distinct: std::collections::HashSet<String> = std::collections::HashSet::new();
         let (mut non_empty, mut empty, mut max_cell_chars) = (0usize, 0usize, 0usize);
         let (mut min, mut max, mut sum) = (None::<f64>, None::<f64>, 0.0f64);
         let mut numeric_cells = 0usize;
@@ -477,9 +551,8 @@ pub fn profile_grid(table: &Table) -> Vec<GridColumnProfile> {
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
-            let key = cell.trim().to_string();
-            if distinct.len() < 1_024 && !distinct.contains(&key) {
-                distinct.push(key);
+            if distinct.len() < 1_024 {
+                distinct.insert(cell.trim().to_string());
             }
             if matches!(kind, GridColumnType::Integer | GridColumnType::Decimal) {
                 if let Some(value) = parse_grid_number(cell) {
@@ -516,7 +589,14 @@ pub fn profile_grid(table: &Table) -> Vec<GridColumnProfile> {
             max_cell_chars,
             numeric_min: if numeric { min } else { None },
             numeric_max: if numeric { max } else { None },
-            numeric_sum: if numeric { Some(sum) } else { None },
+            // Finite cells can still overflow the sum to
+            // inf/NaN; report no sum rather than a
+            // non-finite one.
+            numeric_sum: if numeric && sum.is_finite() {
+                Some(sum)
+            } else {
+                None
+            },
         });
     }
     profiles
@@ -571,14 +651,12 @@ pub fn sort_grid(table: &Table, column: usize, ascending: bool) -> Result<Table,
 /// Drop exact duplicate rows, keeping first occurrences.
 /// Returns the new table and how many rows were removed.
 pub fn dedupe_grid(table: &Table) -> (Table, usize) {
-    let mut seen: Vec<&Vec<String>> = Vec::new();
+    let mut seen: std::collections::HashSet<&Vec<String>> = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for row in &table.rows {
-        if seen.contains(&row) {
-            continue;
+        if seen.insert(row) {
+            rows.push(row.clone());
         }
-        seen.push(row);
-        rows.push(row.clone());
     }
     let removed = table.rows.len() - rows.len();
     (
@@ -628,14 +706,19 @@ pub fn select_grid_columns(table: &Table, names: &[&str]) -> Result<Table, Strin
             "too many columns selected; the limit is {MAX_TABLE_COLUMNS}"
         ));
     }
-    let mut indexes = Vec::new();
+    let mut indexes: Vec<usize> = Vec::new();
     for name in names {
         match table
             .header
             .iter()
             .position(|h| h.eq_ignore_ascii_case(name.trim()))
         {
-            Some(i) => indexes.push(i),
+            Some(i) => {
+                if indexes.contains(&i) {
+                    return Err(format!("column {name:?} selected twice"));
+                }
+                indexes.push(i)
+            }
             None => return Err(format!("no column named {name:?}")),
         }
     }
@@ -651,7 +734,23 @@ pub fn select_grid_columns(table: &Table, names: &[&str]) -> Result<Table, Strin
 
 /// Result of converting one entry's table, with profiles and
 /// warnings a UI should surface alongside the output.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for GridConversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GridConversion")
+            .field("output_bytes", &self.output.len())
+            .field("format", &self.format)
+            .field("rows", &self.rows)
+            .field("columns", &self.columns)
+            .field("delimiter_label", &self.delimiter_label)
+            .field("profiles", &self.profiles.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct GridConversion {
     pub output: String,
     pub format: GridFormat,
@@ -688,7 +787,9 @@ pub fn convert_entry_grid(entry: &Entry, format: GridFormat) -> Result<GridConve
     if table.rows.is_empty() {
         warnings.push("no data rows; header only".into());
     }
-    if unique_keys(&table.header).len() != table.header.len() {
+    // unique_keys always yields one key per header, so a
+    // length comparison can never fire; compare content.
+    if unique_keys(&table.header) != table.header {
         warnings.push("duplicate or empty headers were made unique".into());
     }
     let empty_columns = profile_grid(&table)
@@ -757,9 +858,7 @@ mod tests {
             header: vec!["a".into(), "a".into(), "".into()],
             rows: vec![vec!["1".into(), "2".into(), "3".into()]],
         };
-        let json = grid_to_json_records(&dup).unwrap();
-        assert!(json.contains("\"a_2\": \"2\""));
-        assert!(json.contains("\"column_3\": \"3\""));
+        assert!(grid_to_json_records(&dup).is_err());
     }
 
     #[test]

@@ -191,7 +191,9 @@ pub fn format_rfc3339(unix_secs: i64, offset_min: i32, z_for_utc: bool) -> Optio
 /// Parse an RFC 3339 timestamp: `YYYY-MM-DD[Tt ]HH:MM:SS`
 /// with optional fractional seconds and a mandatory zone
 /// (`Z`/`z` or `±HH:MM`). Leap second `:60` is rejected,
-/// matching the rest of the crate.
+/// matching the rest of the crate. `-00:00` is rejected too:
+/// RFC 3339 defines it as "local offset unknown", so reading
+/// it as UTC would fabricate an instant.
 pub fn parse_rfc3339(text: &str) -> Option<Rfc3339> {
     let text = text.trim();
     if text.len() > MAX_TIMESTAMP_CHARS || text.len() < 20 {
@@ -258,6 +260,9 @@ pub fn parse_rfc3339(text: &str) -> Option<Rfc3339> {
             }
             idx += 6;
             let total = (oh * 60 + om) as i32;
+            if *sign == b'-' && total == 0 {
+                return None; // -00:00 = unknown offset, not UTC
+            }
             if *sign == b'-' {
                 -total
             } else {
@@ -314,18 +319,35 @@ pub fn format_rfc2822(unix_secs: i64, offset_min: i32) -> Option<String> {
 
 /// Parse an RFC 2822 date-time. Accepts an optional weekday
 /// prefix (not cross-checked, per RFC 2822 receiver
-/// guidance), 2-digit years (00–49 → 2000s, 50–99 → 1900s),
+/// guidance), 2-digit years (00-49 -> 2000s, 50-99 -> 1900s),
 /// optional seconds, numeric zones and the named zones
-/// UT/GMT/Z and the US zone abbreviations. Comments and
-/// folding whitespace are not supported.
+/// UT/GMT/Z and the US zone abbreviations. Month, weekday
+/// and zone names are case-insensitive (RFC 5322). Field
+/// shapes are strict: signed or over-long numbers
+/// (`-001` as a year, `+15` as a day, `00015`) are refused
+/// instead of being read as plausible dates, and `-0000`
+/// (RFC 5322: local offset unknown) is refused rather than
+/// read as UTC. Comments and folding whitespace are not
+/// supported.
 pub fn parse_rfc2822(text: &str) -> Option<Rfc3339> {
     let text = text.trim();
     if text.len() > MAX_TIMESTAMP_CHARS {
         return None;
     }
+    // Unsigned decimal field of 1..=max_len digits, no sign.
+    let digits = |field: &str, max_len: usize| -> Option<u32> {
+        if field.is_empty() || field.len() > max_len || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    };
     let body = match text.split_once(',') {
         Some((weekday, rest)) => {
-            if !WEEKDAYS_SHORT.contains(&weekday.trim()) {
+            let weekday = weekday.trim();
+            if !WEEKDAYS_SHORT
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(weekday))
+            {
                 return None;
             }
             rest.trim()
@@ -336,28 +358,31 @@ pub fn parse_rfc2822(text: &str) -> Option<Rfc3339> {
     if parts.len() != 5 {
         return None;
     }
-    let day: u32 = parts[0].parse().ok()?;
-    let month = MONTHS.iter().position(|m| &m[..3] == parts[1])? as u32 + 1;
-    let year_raw: i64 = parts[2].parse().ok()?;
-    let year = if parts[2].len() == 2 {
-        if year_raw <= 49 {
-            2000 + year_raw
-        } else {
-            1900 + year_raw
+    let day = digits(parts[0], 2)?;
+    let month = MONTHS
+        .iter()
+        .position(|m| m[..3].eq_ignore_ascii_case(parts[1]))? as u32
+        + 1;
+    let year = match parts[2].len() {
+        2 => {
+            let y = digits(parts[2], 2)? as i64;
+            if y <= 49 {
+                2000 + y
+            } else {
+                1900 + y
+            }
         }
-    } else if parts[2].len() == 4 {
-        year_raw
-    } else {
-        return None;
+        4 => digits(parts[2], 4)? as i64,
+        _ => return None,
     };
     let time: Vec<&str> = parts[3].split(':').collect();
     if time.len() != 2 && time.len() != 3 {
         return None;
     }
-    let hour: u32 = time[0].parse().ok()?;
-    let minute: u32 = time[1].parse().ok()?;
-    let second: u32 = if time.len() == 3 {
-        time[2].parse().ok()?
+    let hour = digits(time[0], 2)?;
+    let minute = digits(time[1], 2)?;
+    let second = if time.len() == 3 {
+        digits(time[2], 2)?
     } else {
         0
     };
@@ -369,6 +394,9 @@ pub fn parse_rfc2822(text: &str) -> Option<Rfc3339> {
         && (zone.starts_with('+') || zone.starts_with('-'))
         && zone[1..].bytes().all(|b| b.is_ascii_digit())
     {
+        if zone == "-0000" {
+            return None; // unknown local offset, not UTC
+        }
         let oh: i32 = zone[1..3].parse().ok()?;
         let om: i32 = zone[3..5].parse().ok()?;
         if oh > 23 || om > 59 {
@@ -381,7 +409,7 @@ pub fn parse_rfc2822(text: &str) -> Option<Rfc3339> {
             total
         }
     } else {
-        match zone {
+        match zone.to_ascii_uppercase().as_str() {
             "UT" | "GMT" | "Z" => 0,
             "EST" => -5 * 60,
             "EDT" => -4 * 60,
@@ -459,8 +487,16 @@ impl IsoDuration {
             .checked_add(self.hours.checked_mul(3600)?)?
             .checked_add(self.minutes.checked_mul(60)?)?
             .checked_add(self.seconds)?;
-        let secs = i64::try_from(secs).ok()?;
-        Some(if self.negative { -secs } else { secs })
+        if self.negative {
+            // Magnitude 2^63 is representable only as i64::MIN;
+            // format_iso_duration(i64::MIN) must parse back.
+            if secs == (i64::MAX as u64) + 1 {
+                return Some(i64::MIN);
+            }
+            i64::try_from(secs).ok().map(|v| -v)
+        } else {
+            i64::try_from(secs).ok()
+        }
     }
 
     /// Canonical form: weeks are folded into days (ISO 8601
@@ -531,6 +567,8 @@ pub fn parse_iso_duration(text: &str) -> Option<IsoDuration> {
         ..Default::default()
     };
     let mut seen_any = false;
+    let mut seen_weeks = false;
+    let mut seen_days = false;
     // Date part: W then D, in order.
     let mut last_rank = 0u8;
     let mut chars = date_part.char_indices().peekable();
@@ -554,8 +592,14 @@ pub fn parse_iso_duration(text: &str) -> Option<IsoDuration> {
         }
         last_rank = rank;
         match ch {
-            'W' => dur.weeks = value,
-            _ => dur.days = value,
+            'W' => {
+                dur.weeks = value;
+                seen_weeks = true;
+            }
+            _ => {
+                dur.days = value;
+                seen_days = true;
+            }
         }
         seen_any = true;
     }
@@ -595,9 +639,14 @@ pub fn parse_iso_duration(text: &str) -> Option<IsoDuration> {
             return None;
         }
     }
-    // Weeks must stand alone (ISO 8601).
-    if dur.weeks > 0 && (dur.days > 0 || time_part.is_some()) {
+    // Weeks must stand alone (ISO 8601), even when either
+    // component is zero: `P0W1D`, `P1W0D` and `P0WT1H`
+    // all mix forms. Presence, not value, decides.
+    if seen_weeks && (seen_days || time_part.is_some()) {
         return None;
+    }
+    if dur.total_seconds() == Some(0) {
+        dur.negative = false; // no negative zero
     }
     seen_any.then_some(dur)
 }
@@ -626,8 +675,12 @@ const MONTH_NAMES: [&str; 12] = [
 const DOW_NAMES: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
 fn cron_value(text: &str, names: Option<&[&str]>, name_base: u32) -> Option<u32> {
-    if let Ok(v) = text.parse::<u32>() {
-        return Some(v);
+    // Digits only: `+5` is not a cron value.
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(v) = text.parse::<u32>() {
+            return Some(v);
+        }
+        return None;
     }
     let upper = text.to_ascii_uppercase();
     names?
@@ -655,7 +708,12 @@ fn parse_cron_field(
             return None;
         }
         let (range, step) = match part.split_once('/') {
-            Some((r, s)) => (r, s.parse::<u32>().ok()?),
+            Some((r, s)) => {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (r, s.parse::<u32>().ok()?)
+            }
             None => (part, 1),
         };
         if step == 0 || step > 1000 {
@@ -686,6 +744,20 @@ fn parse_cron_field(
         }
     }
     Some(mask)
+}
+
+fn cron_field_is_star(field: &str) -> bool {
+    if field == "*" {
+        return true;
+    }
+    match field.strip_prefix("*/") {
+        Some(step) => {
+            !step.is_empty()
+                && step.bytes().all(|b| b.is_ascii_digit())
+                && step.parse::<u32>().map_or(false, |v| v == 1)
+        }
+        None => false,
+    }
 }
 
 /// Parse a five-field cron expression. Day-of-week accepts
@@ -723,8 +795,12 @@ pub fn parse_cron(text: &str) -> Option<CronExpr> {
         days_of_month,
         months,
         days_of_week: dow_mask as u8,
-        dom_restricted: fields[2] != "*",
-        dow_restricted: fields[4] != "*",
+        // `*/1` selects every value and, like Vixie cron's
+        // star flag, does not restrict the field; treating
+        // it as restricted would flip the DOM/DOW OR rule
+        // (`0 0 */1 * MON` must fire Mondays, not daily).
+        dom_restricted: !cron_field_is_star(fields[2]),
+        dow_restricted: !cron_field_is_star(fields[4]),
     })
 }
 
@@ -732,6 +808,22 @@ impl CronExpr {
     /// Does this expression fire at the given local civil
     /// minute? Seconds are ignored (cron fires at :00).
     pub fn matches(&self, civil: &Civil) -> bool {
+        // A hand-built civil with out-of-range fields (or a
+        // weekday that disagrees with the date) never
+        // matches; shifting a mask by minute 64 / hour 32 /
+        // weekday 8 would panic in debug and wrap in release.
+        if civil.minute > 59
+            || civil.hour > 23
+            || !crate::time::is_valid_date(civil.year, civil.month, civil.day)
+            || civil.weekday
+                != crate::time::weekday_from_days(crate::time::days_from_civil(
+                    civil.year,
+                    civil.month,
+                    civil.day,
+                ))
+        {
+            return false;
+        }
         if self.minutes & (1u64 << civil.minute) == 0
             || self.hours & (1u32 << civil.hour) == 0
             || self.months & (1u16 << civil.month) == 0
@@ -779,12 +871,16 @@ impl CronExpr {
                 (false, true) => dow_ok,
                 (false, false) => true,
             };
-            if !month_ok || !day_ok {
+            let advance = if !month_ok || !day_ok {
                 let secs_into_day =
                     civil.hour as i64 * 3600 + civil.minute as i64 * 60 + civil.second as i64;
-                candidate += 86_400 - secs_into_day;
+                86_400 - secs_into_day
             } else {
-                candidate += 60;
+                60
+            };
+            match candidate.checked_add(advance) {
+                Some(next) => candidate = next,
+                None => return None,
             }
         }
         None
@@ -864,7 +960,7 @@ pub fn folded_offset_shift_min(from_offset_min: i32, to_offset_min: i32) -> Opti
         return None;
     }
     let raw = to_offset_min - from_offset_min;
-    Some(((raw + 720).rem_euclid(1440)) - 720)
+    Some(((raw + 719).rem_euclid(1440)) - 719)
 }
 
 /// Jet-lag adjustment plan for travelling between fixed
@@ -943,8 +1039,10 @@ pub fn chronotype_from_mid_sleep(mid_sleep_min: i32) -> Option<Chronotype> {
     if !(0..2880).contains(&mid_sleep_min) {
         return None;
     }
-    // Normalise to a signed distance from midnight.
-    let signed = if mid_sleep_min > 720 {
+    // Only the after-midnight representation (>= 1440)
+    // wraps: a daytime mid-sleep (721 = 12:01) is Late,
+    // not Early via a signed-distance wrap (proof 13).
+    let signed = if mid_sleep_min >= 1440 {
         mid_sleep_min - 1440
     } else {
         mid_sleep_min
@@ -973,12 +1071,15 @@ pub fn mid_sleep_min(onset_min: i32, wake_min: i32) -> Option<i32> {
 }
 
 /// Social jetlag: absolute difference between mid-sleep on
-/// work days and free days, minutes.
+/// work days and free days, minutes. Circular: the same
+/// clock time in different day representations (180 vs
+/// 1620, both 03:00) is zero, not a full day (proof 13).
 pub fn social_jetlag_min(work_mid_sleep: i32, free_mid_sleep: i32) -> Option<i32> {
     if !(0..2880).contains(&work_mid_sleep) || !(0..2880).contains(&free_mid_sleep) {
         return None;
     }
-    Some((work_mid_sleep - free_mid_sleep).unsigned_abs() as i32)
+    let diff = (work_mid_sleep % 1440 - free_mid_sleep % 1440).unsigned_abs() as i32;
+    Some(diff.min(1440 - diff))
 }
 
 /// Sleep debt over a week: `need` per night minus actual
@@ -1025,7 +1126,7 @@ pub fn expand_roster(
     days: usize,
 ) -> Option<Vec<RosterDay>> {
     let symbols: Vec<char> = pattern.chars().collect();
-    if symbols.is_empty() || symbols.len() > 64 || days > MAX_ROSTER_DAYS {
+    if symbols.is_empty() || symbols.len() > 64 || days > MAX_ROSTER_DAYS || !start.is_valid() {
         return None;
     }
     if shifts.len() > 32
@@ -1076,12 +1177,13 @@ pub fn min_rest_between_shifts(roster: &[RosterDay]) -> Option<i64> {
     min_rest
 }
 
-/// Total rostered work minutes.
+/// Total rostered work minutes. Forged inverted shifts
+/// contribute nothing rather than underflowing.
 pub fn roster_work_minutes(roster: &[RosterDay]) -> u64 {
     roster
         .iter()
         .filter_map(|d| d.shift_min)
-        .map(|(s, e)| (e - s) as u64)
+        .map(|(s, e)| u64::from(e.saturating_sub(s)))
         .sum()
 }
 
@@ -1340,8 +1442,11 @@ pub fn fuzzy_time(hour: u32, minute: u32) -> Option<String> {
         "twelve", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
         "eleven",
     ];
-    let rounded = ((minute + 2) / 5 * 5) % 60;
-    let hour12 = (hour % 12) as usize;
+    let rounded_total = (minute + 2) / 5 * 5;
+    let rounded = rounded_total % 60;
+    // Rounding 58..=59 up to :00 belongs to the next hour
+    // (11:58 is "twelve o'clock", not eleven; proof 13).
+    let hour12 = ((hour + rounded_total / 60) % 12) as usize;
     let next_hour = (hour12 + 1) % 12;
     Some(match rounded {
         0 => format!("{} o'clock", HOUR_WORDS[hour12]),
@@ -1462,6 +1567,15 @@ pub fn tide_extrema(
         .map(|c| c.period_hours)
         .fold(f64::INFINITY, f64::min);
     let step = (shortest / 40.0).min(0.25);
+    // A step that underflows to zero, cannot advance t at
+    // the window's magnitude, or needs an unbounded scan
+    // is refused: the loop below used to spin forever.
+    if !(step > 0.0)
+        || start_hours + step == start_hours
+        || (end_hours - start_hours) / step > 1_000_000.0
+    {
+        return None;
+    }
     let height = |t: f64| tide_height(constituents, mean_level, t).unwrap_or(0.0);
     let mut out = Vec::new();
     let mut t = start_hours;

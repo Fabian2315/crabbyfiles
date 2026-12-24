@@ -68,6 +68,96 @@ pub fn has_backend(module: &str) -> bool {
     APPLET_BACKEND_MODULES.contains(&module)
 }
 
+/// Whole-surface modules (shell-next17: sound, power,
+/// notifications/focus, devices) that persist through the same
+/// guarded state files as the applet modules but are NOT
+/// registry-override modules: their ext rows keep their existing
+/// dispatch, and only the shared surface (Settings card / CLI /
+/// agent verbs) writes this state. `has_backend` therefore stays
+/// applet-only so registry override sync never merges row keys
+/// into these models.
+pub const SURFACE_BACKEND_MODULES: &[&str] = &[
+    "sound",
+    "power",
+    "notifications",
+    "devices",
+    // Shell-next18: update/recovery, apps/defaults,
+    // display/graphics, accounts/sign-in.
+    "update",
+    "apps",
+    "display",
+    "accounts",
+    // Shell-next19: personalization, network/internet,
+    // time/language, privacy/security.
+    "personalization",
+    "network",
+    "time_language",
+    "privacy_security",
+    // Shell-next20: gaming, accessibility, multitasking, input.
+    "gaming",
+    "accessibility",
+    "multitasking",
+    "input",
+    // Shell-next21: storage model plus the six grouped-surface
+    // extras files (fonts/colour/speech/remote/storage/
+    // advanced). The grouped applet models themselves keep
+    // their existing applet backend files above.
+    "storage",
+    "fonts_text",
+    "colour_effects",
+    "speech_typing",
+    "remote_casting",
+    "storage_maintenance",
+    "advanced_system",
+    // Shell-next22 non-Settings panels: widgets board,
+    // clipboard history, emoji picker, snipping tool.
+    "widgets_board",
+    "clipboard_panel",
+    "emoji_picker",
+    "snip_tool",
+    // Shell-next23 dedicated panels: task-view overview,
+    // quick-settings tile edit, share sheet, lock greeter.
+    "taskview_overview",
+    "quickedit_tiles",
+    "share_sheet",
+    "lock_greeter",
+    // Shell-next24 depth panels: print queue, flyout,
+    // desktop context-menu/arrangement, OOBE first-run.
+    "print_queue_depth",
+    "flyout_depth",
+    "desktop_menu_depth",
+    "oobe_depth",
+    // Shell-next25 depth panels: Start recommendations,
+    // taskbar overflow, notification grouping, search providers.
+    "start_recommendations_depth",
+    "tray_overflow_depth",
+    "notification_grouping_depth",
+    "search_provider_depth",
+    // Shell-next26 panels.
+    "session_power_depth",
+    "window_rules_depth",
+    "input_method_depth",
+    "shell_layout_backup",
+    "kiosk_assigned_access",
+    "shell_diagnostics_depth",
+    "accessibility_shortcuts_depth",
+    // Shell-next27 panels.
+    "shell_extension_host",
+    "host_leg_executor",
+    "shell_state_repair",
+    "shell_consistency_audit",
+    "shell_perf_budget",
+    "guest_session_depth",
+];
+
+pub fn has_surface_backend(module: &str) -> bool {
+    SURFACE_BACKEND_MODULES.contains(&module)
+}
+
+fn has_state_backend(module: &str) -> bool {
+    has_backend(module) || has_surface_backend(module)
+}
+
 /// Where backend files live. Injectable so tests never touch
 /// the real config home.
 #[derive(Clone, Debug)]
@@ -211,7 +301,7 @@ pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String
 /// Atomic owner-only write: parent components must be plain
 /// directories, an existing symlink target is refused, the temp
 /// file is `create_new` 0600 beside the target, then renamed.
-pub(crate) fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
+pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     refuse_symlinked_components(dir)?;
@@ -357,6 +447,152 @@ fn default_text(module: &str) -> Option<String> {
         "family" => settings_family::FamilySettings::default().to_text(),
         "explorer_options" => settings_explorer_options::ExplorerSettings::default().to_text(),
         "speech" => settings_speech::SpeechSettings::default().to_text(),
+        "sound" => settings_sound::SoundSettings::default().to_config_text(),
+        "power" => settings_power::PowerSettings::default().to_text(),
+        "notifications" => {
+            settings_notifications::NotificationsSettings::default().to_config_text()
+        }
+        "devices" => settings_devices::DevicesConfig::default().to_text(),
+        "update" => crate::shell_surfaces::UpdateState::default().to_text(),
+        "apps" => crate::shell_surfaces::AppsState::default().to_text(),
+        "display" => crate::shell_surfaces::DisplayState::default().to_text(),
+        "accounts" => crate::shell_surfaces::AccountsState::default().to_text(),
+        "personalization" => crate::shell_surfaces::PersonalizationState::default().to_text(),
+        "network" => crate::shell_surfaces::NetworkState::default().to_text(),
+        "time_language" => crate::shell_surfaces::TimeLanguageState::default().to_text(),
+        "privacy_security" => crate::shell_surfaces::PrivacyState::default().to_text(),
+        "gaming" => crate::shell_surfaces::GamingState::default().to_text(),
+        "accessibility" => crate::shell_surfaces::AccessibilityState::default().to_text(),
+        "multitasking" => crate::shell_surfaces::MultitaskingState::default().to_text(),
+        "input" => crate::shell_surfaces::InputState::default().to_text(),
+        "storage" => {
+            crate::settings_storage::StorageSettings::defaults_for_home(&settings::home_dir())
+                .to_text()
+        }
+        "fonts_text" => crate::shell_surfaces::FontsTextState::default().to_text(),
+        "colour_effects" => crate::shell_surfaces::ColourState::default().to_text(),
+        "speech_typing" => crate::shell_surfaces::SpeechTypingState::default().to_text(),
+        "remote_casting" => crate::shell_surfaces::RemoteCastingState::default().to_text(),
+        "storage_maintenance" => {
+            crate::shell_surfaces::StorageMaintenanceState::default().to_text()
+        }
+        "advanced_system" => crate::shell_surfaces::AdvancedSystemState::default().to_text(),
+        "widgets_board" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Widgets)
+                .to_text_for(crate::shell_panels::PanelKind::Widgets)
+        }
+        "clipboard_panel" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Clipboard)
+                .to_text_for(crate::shell_panels::PanelKind::Clipboard)
+        }
+        "emoji_picker" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Emoji)
+                .to_text_for(crate::shell_panels::PanelKind::Emoji)
+        }
+        "snip_tool" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Snip)
+                .to_text_for(crate::shell_panels::PanelKind::Snip)
+        }
+        "taskview_overview" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::TaskView)
+                .to_text_for(crate::shell_panels::PanelKind::TaskView)
+        }
+        "quickedit_tiles" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::QuickEdit)
+                .to_text_for(crate::shell_panels::PanelKind::QuickEdit)
+        }
+        "share_sheet" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Share)
+                .to_text_for(crate::shell_panels::PanelKind::Share)
+        }
+        "lock_greeter" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Greeter)
+                .to_text_for(crate::shell_panels::PanelKind::Greeter)
+        }
+        "print_queue_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::PrintQueue)
+                .to_text_for(crate::shell_panels::PanelKind::PrintQueue)
+        }
+        "flyout_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Flyout)
+                .to_text_for(crate::shell_panels::PanelKind::Flyout)
+        }
+        "desktop_menu_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::DesktopMenu,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::DesktopMenu),
+        "oobe_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Oobe)
+                .to_text_for(crate::shell_panels::PanelKind::Oobe)
+        }
+        "start_recommendations_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::StartRecs)
+                .to_text_for(crate::shell_panels::PanelKind::StartRecs)
+        }
+        "tray_overflow_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::TrayOverflow,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::TrayOverflow),
+        "notification_grouping_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::NotifGroups,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::NotifGroups),
+        "search_provider_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::SearchProviders,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::SearchProviders),
+        "session_power_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::SessionPower,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::SessionPower),
+        "window_rules_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::WindowRules,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::WindowRules),
+        "input_method_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::InputMethod,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::InputMethod),
+        "shell_layout_backup" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::LayoutBackup,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::LayoutBackup),
+        "kiosk_assigned_access" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Kiosk)
+                .to_text_for(crate::shell_panels::PanelKind::Kiosk)
+        }
+        "shell_diagnostics_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Diagnostics,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Diagnostics),
+        "accessibility_shortcuts_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::A11yShortcuts,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::A11yShortcuts),
+        "shell_extension_host" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Extensions)
+                .to_text_for(crate::shell_panels::PanelKind::Extensions)
+        }
+        "host_leg_executor" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::HostLegs)
+                .to_text_for(crate::shell_panels::PanelKind::HostLegs)
+        }
+        "shell_state_repair" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::StateRepair,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::StateRepair),
+        "shell_consistency_audit" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Consistency,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Consistency),
+        "shell_perf_budget" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::PerfBudget)
+                .to_text_for(crate::shell_panels::PanelKind::PerfBudget)
+        }
+        "guest_session_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::GuestSession,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::GuestSession),
         _ => return None,
     })
 }
@@ -397,6 +633,387 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         "family" => counted!(settings_family::FamilySettings),
         "explorer_options" => counted!(settings_explorer_options::ExplorerSettings),
         "speech" => counted!(settings_speech::SpeechSettings),
+        // Shell-next17 surfaces: strict parsers, validation
+        // errors refuse (bounds never silently clamp on write).
+        "sound" => {
+            let s = settings_sound::SoundSettings::from_config_text(text)
+                .map_err(|errs| format!("sound state refused: {errs:?}"))?;
+            let errors = s.validate(&[]);
+            if !errors.is_empty() {
+                return Err(format!("sound state refused: {errors:?}"));
+            }
+            (s.to_config_text(), 0)
+        }
+        "power" => {
+            // PowerSettings::parse is lenient (hand-edited files
+            // fall back); the backend is strict: every line must
+            // be a known key=value and validation errors refuse,
+            // so corrupt state is never silently reset.
+            let s = settings_power::PowerSettings::parse(text);
+            let canonical = s.to_text();
+            let known: std::collections::BTreeSet<&str> = canonical
+                .lines()
+                .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+                .collect();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some((key, _)) = line.split_once('=') else {
+                    return Err(format!("power state refused: malformed line {line:?}"));
+                };
+                // Repeated wake_timer / app_policy rows are in
+                // the canonical key set whenever they parse.
+                let key = key.trim();
+                if !known.contains(key) {
+                    return Err(format!("power state refused: unknown key {key:?}"));
+                }
+            }
+            if s.has_errors() {
+                let errors: Vec<String> = s
+                    .validate()
+                    .into_iter()
+                    .filter(|i| i.severity == settings_power::IssueSeverity::Error)
+                    .map(|i| format!("{}: {}", i.field, i.message))
+                    .collect();
+                return Err(format!("power state refused: {}", errors.join("; ")));
+            }
+            (canonical, 0)
+        }
+        "notifications" => {
+            let s = settings_notifications::NotificationsSettings::from_config_text(text)
+                .map_err(|errs| format!("notifications state refused: {errs:?}"))?;
+            let errors = s.validate();
+            if !errors.is_empty() {
+                return Err(format!("notifications state refused: {errors:?}"));
+            }
+            (s.to_config_text(), 0)
+        }
+        "devices" => {
+            let s = settings_devices::DevicesConfig::parse_checked(text)
+                .map_err(|errs| format!("devices state refused: {errs:?}"))?;
+            let report = s.validate();
+            if !report.is_valid() {
+                return Err(format!("devices state refused: {:?}", report.errors));
+            }
+            (s.to_text(), 0)
+        }
+        // Shell-next18 surfaces: strict shared-state parsers;
+        // bounds and credential-shaped keys refuse.
+        "update" => (
+            crate::shell_surfaces::UpdateState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "apps" => (
+            crate::shell_surfaces::AppsState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "display" => (
+            crate::shell_surfaces::DisplayState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "accounts" => (
+            crate::shell_surfaces::AccountsState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next19 surfaces: strict shared-state parsers;
+        // bounds and credential-shaped keys refuse.
+        "personalization" => (
+            crate::shell_surfaces::PersonalizationState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "network" => (
+            crate::shell_surfaces::NetworkState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "time_language" => (
+            crate::shell_surfaces::TimeLanguageState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "privacy_security" => (
+            crate::shell_surfaces::PrivacyState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next20 surfaces: strict shared-state parsers;
+        // bounds and credential-shaped keys refuse.
+        "gaming" => (
+            crate::shell_surfaces::GamingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "accessibility" => (
+            crate::shell_surfaces::AccessibilityState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "multitasking" => (
+            crate::shell_surfaces::MultitaskingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "input" => (
+            crate::shell_surfaces::InputState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next21: storage model (strict shared parser in
+        // shell_surfaces) plus grouped-surface extras files.
+        "storage" => (crate::shell_surfaces::storage_canon21(text)?, 0),
+        "fonts_text" => (
+            crate::shell_surfaces::FontsTextState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "colour_effects" => (
+            crate::shell_surfaces::ColourState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "speech_typing" => (
+            crate::shell_surfaces::SpeechTypingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "remote_casting" => (
+            crate::shell_surfaces::RemoteCastingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "storage_maintenance" => (
+            crate::shell_surfaces::StorageMaintenanceState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "advanced_system" => (
+            crate::shell_surfaces::AdvancedSystemState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next22 panels: strict shared-state parsers.
+        "widgets_board" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Widgets,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Widgets),
+            0,
+        ),
+        "clipboard_panel" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Clipboard,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Clipboard),
+            0,
+        ),
+        "emoji_picker" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Emoji,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Emoji),
+            0,
+        ),
+        "snip_tool" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Snip,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Snip),
+            0,
+        ),
+        // Shell-next23 panels: strict shared-state parsers.
+        "taskview_overview" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::TaskView,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::TaskView),
+            0,
+        ),
+        "quickedit_tiles" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::QuickEdit,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::QuickEdit),
+            0,
+        ),
+        "share_sheet" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Share,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Share),
+            0,
+        ),
+        "lock_greeter" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Greeter,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Greeter),
+            0,
+        ),
+        "print_queue_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::PrintQueue,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::PrintQueue),
+            0,
+        ),
+        "flyout_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Flyout,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Flyout),
+            0,
+        ),
+        "desktop_menu_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::DesktopMenu,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::DesktopMenu),
+            0,
+        ),
+        "oobe_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Oobe,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Oobe),
+            0,
+        ),
+        "start_recommendations_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::StartRecs,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::StartRecs),
+            0,
+        ),
+        "tray_overflow_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::TrayOverflow,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::TrayOverflow),
+            0,
+        ),
+        "notification_grouping_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::NotifGroups,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::NotifGroups),
+            0,
+        ),
+        "search_provider_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::SearchProviders,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::SearchProviders),
+            0,
+        ),
+        "session_power_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::SessionPower,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::SessionPower),
+            0,
+        ),
+        "window_rules_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::WindowRules,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::WindowRules),
+            0,
+        ),
+        "input_method_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::InputMethod,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::InputMethod),
+            0,
+        ),
+        "shell_layout_backup" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::LayoutBackup,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::LayoutBackup),
+            0,
+        ),
+        "kiosk_assigned_access" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Kiosk,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Kiosk),
+            0,
+        ),
+        "shell_diagnostics_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Diagnostics,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Diagnostics),
+            0,
+        ),
+        "accessibility_shortcuts_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::A11yShortcuts,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::A11yShortcuts),
+            0,
+        ),
+        "shell_extension_host" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Extensions,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Extensions),
+            0,
+        ),
+        "host_leg_executor" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::HostLegs,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::HostLegs),
+            0,
+        ),
+        "shell_state_repair" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::StateRepair,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::StateRepair),
+            0,
+        ),
+        "shell_consistency_audit" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Consistency,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Consistency),
+            0,
+        ),
+        "shell_perf_budget" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::PerfBudget,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::PerfBudget),
+            0,
+        ),
+        "guest_session_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::GuestSession,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::GuestSession),
+            0,
+        ),
         _ => return Err(format!("{module} has no applet backend")),
     })
 }
@@ -428,8 +1045,11 @@ pub enum StateLoad {
     Corrupt(String),
 }
 
+/// Covers applet and whole-surface state backends alike
+/// (`has_state_backend`); registry sync stays applet-only
+/// via its own `has_backend` gate.
 pub fn load_state(roots: &BackendRoots, module: &str) -> StateLoad {
-    if !has_backend(module) {
+    if !has_state_backend(module) {
         return StateLoad::Corrupt(format!("{module} has no applet backend"));
     }
     match read_bounded_regular(&state_file(roots, module)) {
@@ -451,6 +1071,55 @@ pub fn load_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
         StateLoad::Present { canonical, .. } => Some(canonical),
         StateLoad::Missing | StateLoad::Corrupt(_) => None,
     }
+}
+
+/// Persist a whole module state text through the same guarded
+/// path as `sync_module`: canonicalize through the module
+/// parser (corrupt input refuses, never overwrites), atomic
+/// 0600 write, then external-consumer sync. Shared surfaces
+/// (family/policy) that edit structured state use this instead
+/// of key-merge overrides, which cannot remove entries.
+pub fn write_state_text(
+    roots: &BackendRoots,
+    module: &str,
+    text: &str,
+) -> Result<SyncReport, String> {
+    if !has_state_backend(module) {
+        return Err(format!("{module} has no applet backend"));
+    }
+    let (canonical, skipped) = canonical_text(module, text)?;
+    // Partially-dropped input refuses before writing
+    // (proof18), matching sync_module/clear_module_keys:
+    // dropped lines can be security-relevant and must not
+    // overwrite good state under a clean success report.
+    if skipped > 0 {
+        return Err(format!(
+            "{module} state text has {skipped} dropped line(s); refusing to overwrite"
+        ));
+    }
+    let mut report = SyncReport {
+        state_file: state_file(roots, module),
+        merged: 1,
+        unmerged: 0,
+        skipped_lines: skipped,
+        ..Default::default()
+    };
+    write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
+    match module {
+        "advanced" => sync_env(roots, &canonical, &mut report)?,
+        "fonts" => sync_fonts(roots, &canonical, &mut report)?,
+        "scheduler" => sync_scheduler(roots, &canonical, &mut report)?,
+        "color" => report
+            .notes
+            .push("color assignments persist in backend state; colord is not driven".into()),
+        _ => crate::settings_applet_consumers::sync_consumers(
+            roots,
+            module,
+            &canonical,
+            &mut report,
+        )?,
+    }
+    Ok(report)
 }
 
 /// Scalar `key=value` pairs from the canonical backend state,
@@ -2160,6 +2829,26 @@ mod tests {
         }
         assert!(!has_backend("graphics_diag"));
         assert!(!has_backend("display"));
+        // Shell-next17 surface modules round-trip the same way
+        // but stay out of the registry-override backend list.
+        for module in SURFACE_BACKEND_MODULES {
+            assert!(!has_backend(module), "{module} must not join registry sync");
+            assert!(has_surface_backend(module));
+            let text = default_text(module).expect("default text");
+            let (canonical, _) = canonical_text(module, &text).expect("canonical");
+            let (again, _) = canonical_text(module, &canonical).expect("re-canonical");
+            assert_eq!(canonical, again, "{module} canonical form must be stable");
+        }
+        // Corrupt surface state refuses instead of resetting.
+        assert!(canonical_text("sound", "master_volume_percent=999\n").is_err());
+        assert!(canonical_text("power", "bogus.key=1\n").is_err());
+        assert!(canonical_text("power", "not a line\n").is_err());
+        assert!(canonical_text("notifications", "global.enabled=maybe\n").is_err());
+        assert!(canonical_text("devices", "devices.bluetooth_scan_timeout_secs=9999\n").is_err());
+        assert!(canonical_text("update", "update.check_interval_hours=999\n").is_err());
+        assert!(canonical_text("apps", "slot.browser=ghost.app\n").is_err());
+        assert!(canonical_text("display", "surface.text_size_pct=999\n").is_err());
+        assert!(canonical_text("accounts", "signin.password=hunter2\n").is_err());
     }
 
     #[test]
@@ -3056,5 +3745,31 @@ mod integrity_tests {
             out.message
         );
         assert!(out.total_legs > 1, "{}", out.message);
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_write_state_text_refuses_partially_dropped_input() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-shell-proof18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let roots = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        let file = state_file(&roots, "remote");
+        std::fs::write(&file, "sentinel\n").unwrap();
+        let result = write_state_text(&roots, "remote", "garbage-line\n");
+        assert!(
+            result.is_err(),
+            "partially dropped input applied: {result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "sentinel\n");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

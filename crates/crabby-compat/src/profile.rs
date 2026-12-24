@@ -16,7 +16,9 @@
 
 use crate::launch::{DesktopSpec, LaunchRequest, RuntimeChoice};
 use crate::learning::program_key;
-use crate::textfmt::{esc, open_store_file, parse_tri, refuse_symlinked_store_parent, tri, unesc};
+use crate::textfmt::{
+    esc, open_store_file, parse_tri, refuse_symlinked_store_parent, tri, unesc_strict,
+};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,8 +227,19 @@ impl CompatSettings {
             self.fsync = over.fsync;
         }
         for o in &over.dll_overrides {
-            match self.dll_overrides.iter_mut().find(|d| d.dll == o.dll) {
-                Some(existing) => existing.mode = o.mode,
+            // DLL names are case-insensitive (apply drops
+            // case-variant duplicates): a profile override for
+            // GDLL0 must replace the global gdll0, not ride
+            // behind it and be dropped as the duplicate.
+            match self
+                .dll_overrides
+                .iter_mut()
+                .find(|d| d.dll.eq_ignore_ascii_case(&o.dll))
+            {
+                Some(existing) => {
+                    existing.dll = o.dll.clone();
+                    existing.mode = o.mode;
+                }
                 None => self.dll_overrides.push(o.clone()),
             }
         }
@@ -237,6 +250,36 @@ impl CompatSettings {
             }
         }
         self.args.extend(over.args.iter().cloned());
+        // Each layer validates alone, but the resolved union
+        // can exceed the caps apply enforces: trim here,
+        // dropping earliest global entries, so the specific
+        // profile entries survive instead of being truncated
+        // behind global ones at apply time.
+        while self.env.len() > MAX_PROFILE_ENV {
+            let pos = self
+                .env
+                .iter()
+                .position(|(k, _)| !over.env.iter().any(|(ok, _)| ok == k))
+                .unwrap_or(0);
+            self.env.remove(pos);
+        }
+        while self.dll_overrides.len() > MAX_PROFILE_DLL_OVERRIDES {
+            let pos = self
+                .dll_overrides
+                .iter()
+                .position(|d| {
+                    !over
+                        .dll_overrides
+                        .iter()
+                        .any(|o| o.dll.eq_ignore_ascii_case(&d.dll))
+                })
+                .unwrap_or(0);
+            self.dll_overrides.remove(pos);
+        }
+        if self.args.len() > MAX_PROFILE_ARGS {
+            let excess = self.args.len() - MAX_PROFILE_ARGS;
+            self.args.drain(..excess);
+        }
         if over.windows_version.is_some() {
             self.windows_version = over.windows_version;
         }
@@ -301,6 +344,32 @@ pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
             "{} DLL overrides, cap is {MAX_PROFILE_DLL_OVERRIDES}",
             settings.dll_overrides.len()
         ));
+    }
+    // Duplicate DLL/env keys are warning-level (copy/status
+    // layers report them; apply drops later duplicates), but
+    // an empty/control pinned-prefix or runtime id can never
+    // resolve and is a validation error.
+    // Ids are identifiers (`pfx-1`, `proton:Proton 9.0`),
+    // never paths: separators or format characters can
+    // never resolve and only spoof status output.
+    let id_bad = |id: &str| {
+        id.is_empty()
+            || id.len() > 128
+            || id.chars().any(|c| {
+                c.is_control() || matches!(c, '/' | '\\') || crate::textfmt::is_format_char(c)
+            })
+    };
+    if let Some(id) = &settings.prefix_id {
+        if id_bad(id) {
+            errors.push(
+                "pinned prefix id must be 1..=128 bytes without separators or controls".into(),
+            );
+        }
+    }
+    if let Some(ProfileRuntime::ById(id)) = &settings.runtime {
+        if id_bad(id) {
+            errors.push("runtime id must be 1..=128 bytes without separators or controls".into());
+        }
     }
     for o in &settings.dll_overrides {
         if !dll_name_allowed(&o.dll) {
@@ -367,10 +436,35 @@ fn profile_header_error(profile: &AppProfile) -> Option<String> {
     let pattern = match &profile.matcher {
         ProfileMatch::ExactPath(s) | ProfileMatch::FileName(s) | ProfileMatch::Extension(s) => s,
     };
-    if profile.id.is_empty() || profile.id.len() > 128 {
-        Some("profile id must be 1..=128 bytes".into())
-    } else if profile.name.len() > 256 {
-        Some(format!("profile {:?} name exceeds 256 bytes", profile.id))
+    // Matcher shapes that can never match are dead profiles:
+    // an extension pattern is the bare extension (no dot, no
+    // separator), a file-name pattern is one base name.
+    let matcher_bad = match &profile.matcher {
+        ProfileMatch::Extension(ext) => {
+            ext.is_empty()
+                || !ext
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        }
+        // A separator in a file-name pattern is warning-level
+        // (status layer); "."/".." can never be a program name.
+        ProfileMatch::FileName(name) => name.is_empty() || name == "." || name == "..",
+        ProfileMatch::ExactPath(_) => false,
+    };
+    // Id/name may carry spaces/tabs/newlines by design (the
+    // store escapes them, display layers escape them), but
+    // bidi/format characters only spoof identity in every
+    // rendering, including Debug/provenance lines.
+    if profile.id.is_empty()
+        || profile.id.len() > 128
+        || profile.id.chars().any(crate::textfmt::is_format_char)
+    {
+        Some("profile id must be 1..=128 bytes without bidi/format characters".into())
+    } else if profile.name.len() > 256 || profile.name.chars().any(crate::textfmt::is_format_char) {
+        Some(format!(
+            "profile {:?} name exceeds 256 bytes or contains bidi/format characters",
+            profile.id
+        ))
     } else if pattern.is_empty() || pattern.len() > 4096 {
         Some(format!(
             "profile {:?} match pattern must be 1..=4096 bytes",
@@ -378,6 +472,11 @@ fn profile_header_error(profile: &AppProfile) -> Option<String> {
         ))
     } else if profile.notes.len() > 4096 {
         Some(format!("profile {:?} notes exceed 4096 bytes", profile.id))
+    } else if matcher_bad {
+        Some(format!(
+            "profile {:?} match pattern can never match a program",
+            profile.id
+        ))
     } else {
         None
     }
@@ -542,6 +641,11 @@ impl ProfileStore {
         let mut skipped = 0usize;
         let mut current = Section::None;
         let mut seen_global = false;
+        // Scalar/keyed lines already seen in the current
+        // section: a duplicate K/D/E line is corruption counted
+        // as skipped (first value wins), never a silent
+        // last-wins overwrite of runtime/prefix/DLL/env.
+        let mut seen_keys: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
             if line.is_empty() || line.starts_with('#') {
@@ -550,6 +654,7 @@ impl ProfileStore {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 ["G"] => {
+                    seen_keys.clear();
                     if seen_global {
                         // A second global section is corruption,
                         // not a silent overwrite/append.
@@ -561,19 +666,28 @@ impl ProfileStore {
                     }
                 }
                 ["A", id, name, kind, pattern, notes] => {
-                    let matcher = match *kind {
-                        "path" => Some(ProfileMatch::ExactPath(unesc(pattern))),
-                        "name" => Some(ProfileMatch::FileName(unesc(pattern))),
-                        "ext" => Some(ProfileMatch::Extension(unesc(pattern))),
+                    seen_keys.clear();
+                    let matcher = match (*kind, unesc_strict(pattern)) {
+                        ("path", Some(pattern)) => Some(ProfileMatch::ExactPath(pattern)),
+                        ("name", Some(pattern)) => Some(ProfileMatch::FileName(pattern)),
+                        ("ext", Some(pattern)) => Some(ProfileMatch::Extension(pattern)),
                         _ => None,
                     };
-                    let profile = matcher.map(|matcher| AppProfile {
-                        id: unesc(id),
-                        name: unesc(name),
+                    let profile = match (
                         matcher,
-                        settings: CompatSettings::default(),
-                        notes: unesc(notes),
-                    });
+                        unesc_strict(id),
+                        unesc_strict(name),
+                        unesc_strict(notes),
+                    ) {
+                        (Some(matcher), Some(id), Some(name), Some(notes)) => Some(AppProfile {
+                            id,
+                            name,
+                            matcher,
+                            settings: CompatSettings::default(),
+                            notes,
+                        }),
+                        _ => None,
+                    };
                     match profile {
                         Some(profile)
                             if store.profiles.len() < MAX_PROFILES
@@ -590,6 +704,30 @@ impl ProfileStore {
                     }
                 }
                 ["K", key, value] | ["D", key, value] | ["E", key, value] => {
+                    // DLL and env keys are case-insensitive on
+                    // Windows; scalar keys are exact.
+                    // A D/E key with a non-canonical escape is
+                    // corrupt: skip without consuming the
+                    // duplicate slot a later valid line needs.
+                    let decoded_key = if f[0] == "K" {
+                        Some((*key).to_string())
+                    } else {
+                        unesc_strict(key)
+                    };
+                    let Some(decoded_key) = decoded_key else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let identity = if f[0] == "K" {
+                        format!("K\t{key}")
+                    } else {
+                        format!("{}\t{}", f[0], decoded_key.to_ascii_lowercase())
+                    };
+                    if seen_keys.contains(&identity) {
+                        skipped += 1;
+                        continue;
+                    }
+                    seen_keys.push(identity);
                     let settings = match current {
                         Section::Global => &mut store.global,
                         Section::Profile(i) => &mut store.profiles[i].settings,
@@ -612,13 +750,17 @@ impl ProfileStore {
                         continue;
                     }
                     let ok = match (f[0], *key) {
-                        ("K", "runtime") => ProfileRuntime::from_text(&unesc(value))
+                        ("K", "runtime") => unesc_strict(value)
+                            .and_then(|v| ProfileRuntime::from_text(&v))
                             .map(|r| settings.runtime = Some(r))
                             .is_some(),
-                        ("K", "prefix") => {
-                            settings.prefix_id = Some(unesc(value));
-                            true
-                        }
+                        ("K", "prefix") => match unesc_strict(value) {
+                            Some(prefix_id) => {
+                                settings.prefix_id = Some(prefix_id);
+                                true
+                            }
+                            None => false,
+                        },
                         ("K", "dxvk") => parse_tri(value).map(|v| settings.dxvk = v).is_some(),
                         ("K", "vkd3d") => parse_tri(value).map(|v| settings.vkd3d = v).is_some(),
                         ("K", "esync") => parse_tri(value).map(|v| settings.esync = v).is_some(),
@@ -636,18 +778,21 @@ impl ProfileStore {
                             },
                             None => false,
                         },
-                        ("D", dll) => DllMode::from_token(value)
+                        ("D", _) => DllMode::from_token(value)
                             .map(|mode| {
                                 settings.dll_overrides.push(DllOverride {
-                                    dll: unesc(dll),
+                                    dll: decoded_key.clone(),
                                     mode,
                                 })
                             })
                             .is_some(),
-                        ("E", env_key) => {
-                            settings.env.push((unesc(env_key), unesc(value)));
-                            true
-                        }
+                        ("E", _) => match unesc_strict(value) {
+                            Some(env_value) => {
+                                settings.env.push((decoded_key.clone(), env_value));
+                                true
+                            }
+                            None => false,
+                        },
                         _ => false,
                     };
                     if !ok {
@@ -663,10 +808,11 @@ impl ProfileStore {
                             continue;
                         }
                     };
-                    if settings.args.len() >= MAX_PROFILE_ARGS {
-                        skipped += 1;
-                    } else {
-                        settings.args.push(unesc(arg));
+                    match unesc_strict(arg) {
+                        Some(arg) if settings.args.len() < MAX_PROFILE_ARGS => {
+                            settings.args.push(arg);
+                        }
+                        _ => skipped += 1,
                     }
                 }
                 _ => skipped += 1,
@@ -690,7 +836,14 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
     let s = &resolved.settings;
     let mut notes = Vec::new();
     if let Some(runtime) = &s.runtime {
-        req.choice = runtime.to_choice();
+        match runtime {
+            ProfileRuntime::ById(id)
+                if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) =>
+            {
+                notes.push("dropped profile runtime with invalid id".into());
+            }
+            _ => req.choice = runtime.to_choice(),
+        }
     }
     if let Some(v) = s.dxvk {
         req.dxvk = v;
@@ -714,7 +867,15 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
             ));
             break;
         }
-        if dll_name_allowed(&o.dll) {
+        if dll_name_allowed(&o.dll)
+            && overrides.iter().any(|r: &String| {
+                r.split('=')
+                    .next()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&o.dll))
+            })
+        {
+            notes.push(format!("dropped duplicate DLL override {:?}", o.dll));
+        } else if dll_name_allowed(&o.dll) {
             overrides.push(format!("{}={}", o.dll, o.mode.token()));
         } else {
             // Counted, not noted per item: a hand-built store
@@ -757,6 +918,8 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
             if first_dropped_env.is_none() {
                 first_dropped_env = Some(k.chars().take(64).collect());
             }
+        } else if req.extra_env.iter().any(|(ek, _)| ek == k) {
+            notes.push(format!("dropped duplicate profile env key {k:?}"));
         } else {
             req.extra_env.push((k.clone(), v.clone()));
             env_applied += 1;
@@ -819,10 +982,15 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
         ));
     }
     if let Some(prefix_id) = &s.prefix_id {
-        notes.push(format!(
-            "profile pins managed prefix {prefix_id:?}; caller must \
-             resolve it to a path via the prefix registry"
-        ));
+        if prefix_id.is_empty() || prefix_id.len() > 128 || prefix_id.chars().any(char::is_control)
+        {
+            notes.push("dropped profile pinned prefix with invalid id".into());
+        } else {
+            notes.push(format!(
+                "profile pins managed prefix {prefix_id:?}; caller must \
+                 resolve it to a path via the prefix registry"
+            ));
+        }
     }
     notes
 }
@@ -1375,5 +1543,233 @@ mod tests {
         let errors = validate_settings(&settings);
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(errors.iter().all(|e| e.contains("cap")), "{errors:?}");
+    }
+
+    #[test]
+    fn proof7_matcher_shape_and_settings_duplicates() {
+        let profile = |matcher: ProfileMatch| AppProfile {
+            id: "p".into(),
+            name: "P".into(),
+            matcher,
+            settings: CompatSettings::default(),
+            notes: String::new(),
+        };
+        // Matchers that can never match (dotted extension, path
+        // as file name) and control-char labels are dead/forged
+        // profiles, refused at add/parse/save alike.
+        for matcher in [
+            ProfileMatch::Extension(".exe".into()),
+            ProfileMatch::Extension("tar.gz".into()),
+            ProfileMatch::Extension("e xe".into()),
+            ProfileMatch::FileName("..".into()),
+        ] {
+            let mut store = ProfileStore::new();
+            assert!(store.add(profile(matcher)).is_err());
+        }
+        // Duplicate DLL/env keys (case-insensitive for DLLs) and
+        // empty/control prefix or runtime ids fail validation.
+        let settings = CompatSettings {
+            dll_overrides: vec![
+                DllOverride {
+                    dll: "d3d11".into(),
+                    mode: DllMode::Native,
+                },
+                DllOverride {
+                    dll: "D3D11".into(),
+                    mode: DllMode::Builtin,
+                },
+            ],
+            env: vec![
+                ("DXVK_HUD".into(), "fps".into()),
+                ("DXVK_HUD".into(), "full".into()),
+            ],
+            prefix_id: Some(String::new()),
+            runtime: Some(ProfileRuntime::ById("bad\u{7}id".into())),
+            ..Default::default()
+        };
+        let errors = validate_settings(&settings);
+        assert!(errors.len() >= 2, "{errors:?}");
+        // Apply drops the second duplicate instead of rendering
+        // an ambiguous WINEDLLOVERRIDES / duplicate env entry.
+        let resolved = ResolvedProfile {
+            profile_id: None,
+            settings,
+            provenance: Vec::new(),
+        };
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/x.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/x"),
+        );
+        let notes = apply_to_request(&resolved, &mut req);
+        assert_eq!(
+            req.extra_env
+                .iter()
+                .filter(|(k, _)| k == "WINEDLLOVERRIDES")
+                .count(),
+            1
+        );
+        assert_eq!(
+            req.extra_env
+                .iter()
+                .filter(|(k, _)| k == "DXVK_HUD")
+                .count(),
+            1
+        );
+        assert!(notes.iter().any(|n| n.contains("duplicate")), "{notes:?}");
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_overlay_caps_keep_profile_entries() {
+        // Global and profile each validate alone, but the
+        // resolved union exceeds every cap: profile entries
+        // (the specific ones) must survive, not be truncated
+        // behind global entries at apply time.
+        let mut store = ProfileStore::new();
+        store.global.env = (0..MAX_PROFILE_ENV)
+            .map(|i| (format!("GLOBAL_KEY_{i}"), "g".into()))
+            .collect();
+        store.global.dll_overrides = (0..MAX_PROFILE_DLL_OVERRIDES)
+            .map(|i| DllOverride {
+                dll: format!("gdll{i}"),
+                mode: DllMode::Builtin,
+            })
+            .collect();
+        store.global.args = (0..MAX_PROFILE_ARGS)
+            .map(|i| format!("--global-{i}"))
+            .collect();
+        store
+            .add(AppProfile {
+                id: "game".into(),
+                name: "Game".into(),
+                matcher: ProfileMatch::FileName("game.exe".into()),
+                settings: CompatSettings {
+                    env: vec![("PROFILE_KEY".into(), "p".into())],
+                    dll_overrides: vec![
+                        DllOverride {
+                            dll: "pdll".into(),
+                            mode: DllMode::Native,
+                        },
+                        // Case-variant of a global override: the
+                        // profile mode must win, not be dropped
+                        // as a duplicate at apply time.
+                        DllOverride {
+                            dll: "GDLL0".into(),
+                            mode: DllMode::Native,
+                        },
+                    ],
+                    args: vec!["--profile-arg".into()],
+                    ..Default::default()
+                },
+                notes: String::new(),
+            })
+            .unwrap();
+        let resolved = store.resolve(Path::new("/games/game.exe"));
+        assert!(resolved.settings.env.len() <= MAX_PROFILE_ENV);
+        assert!(resolved
+            .settings
+            .env
+            .iter()
+            .any(|(k, _)| k == "PROFILE_KEY"));
+        assert!(resolved.settings.dll_overrides.len() <= MAX_PROFILE_DLL_OVERRIDES);
+        assert!(resolved
+            .settings
+            .dll_overrides
+            .iter()
+            .any(|d| d.dll.eq_ignore_ascii_case("pdll")));
+        let gdll0: Vec<_> = resolved
+            .settings
+            .dll_overrides
+            .iter()
+            .filter(|d| d.dll.eq_ignore_ascii_case("gdll0"))
+            .collect();
+        assert_eq!(gdll0.len(), 1);
+        assert_eq!(gdll0[0].mode, DllMode::Native);
+        assert!(resolved.settings.args.len() <= MAX_PROFILE_ARGS);
+        assert!(resolved.settings.args.iter().any(|a| a == "--profile-arg"));
+    }
+
+    #[test]
+    fn proof12_duplicate_scalar_and_keyed_lines_counted() {
+        let text = "G\nK\truntime\twine\nK\truntime\tproton\nK\tprefix\tsafe\nK\tprefix\tother\nD\td3d11\tn\nD\tD3D11\tb\nE\tFOO\t1\nE\tfoo\t2\n";
+        let (store, skipped) = ProfileStore::parse(text);
+        assert_eq!(skipped, 4, "duplicate lines not counted");
+        assert_eq!(store.global.prefix_id.as_deref(), Some("safe"));
+        assert_eq!(store.global.dll_overrides.len(), 1);
+        assert_eq!(store.global.env.len(), 1);
+    }
+    #[test]
+    fn proof31_unknown_escapes_skip_header_and_settings() {
+        // Header with \q in notes: whole profile dead, its
+        // settings must not leak. Setting lines with \q in
+        // prefix/env/arg values skip individually.
+        let text = "G\n\
+                    K\tprefix\tpfx\\q1\n\
+                    E\tGOOD\tva\\ql\n\
+                    R\t--bad\\qarg\n\
+                    A\tp1\tName\tname\tgame.exe\tnotes\\qhere\n\
+                    K\tprefix\tleaked\n\
+                    A\tp2\tName\tname\tgame2.exe\tfine\n";
+        let (store, skipped) = ProfileStore::parse(text);
+        assert_eq!(skipped, 5, "{store:?}");
+        assert!(store.global.prefix_id.is_none());
+        assert!(store.global.env.is_empty());
+        assert!(store.global.args.is_empty());
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.profiles[0].id, "p2");
+        assert!(store.profiles[0].settings.prefix_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_settings_ids_and_profile_header_strictness() {
+        for id in ["../x", "a/b", "a\\b", "evil\u{202e}id"] {
+            let s = CompatSettings {
+                prefix_id: Some(id.into()),
+                ..Default::default()
+            };
+            assert!(
+                !validate_settings(&s).is_empty(),
+                "prefix id {id:?} accepted"
+            );
+            let s = CompatSettings {
+                runtime: Some(ProfileRuntime::ById(id.into())),
+                ..Default::default()
+            };
+            assert!(
+                !validate_settings(&s).is_empty(),
+                "runtime id {id:?} accepted"
+            );
+        }
+        let ok = CompatSettings {
+            prefix_id: Some("pfx-1".into()),
+            runtime: Some(ProfileRuntime::ById("proton:GE-Proton9-20".into())),
+            ..Default::default()
+        };
+        assert!(
+            validate_settings(&ok).is_empty(),
+            "{:?}",
+            validate_settings(&ok)
+        );
+        let mut store = ProfileStore::new();
+        let evil = AppProfile {
+            id: "p1".into(),
+            name: "Evil\u{202e}Name".into(),
+            matcher: ProfileMatch::FileName("game.exe".into()),
+            settings: CompatSettings::default(),
+            notes: String::new(),
+        };
+        assert!(store.add(evil).is_err());
+        let evil2 = AppProfile {
+            id: "bad\u{2060}id".into(),
+            name: "Name".into(),
+            matcher: ProfileMatch::FileName("game.exe".into()),
+            settings: CompatSettings::default(),
+            notes: String::new(),
+        };
+        assert!(store.add(evil2).is_err());
     }
 }

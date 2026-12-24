@@ -79,6 +79,49 @@ pub struct SearchOptions {
     pub regex: bool,
 }
 
+/// Max plain-query characters examined; longer queries
+/// match nothing instead of allocating an unbounded
+/// needle/KMP table (proof14 late audit).
+pub const MAX_QUERY_CHARS: usize = 4096;
+/// Max characters examined per line; matches past this
+/// are not found by materialising a hostile line whole.
+pub const MAX_LINE_CHARS: usize = 100_000;
+/// Max lines examined in one find.
+pub const MAX_SEARCH_LINES: usize = 200_000;
+/// Aggregate examined-characters budget per find (proof
+/// 17: 200k lines x 100k chars caps multiplied to 20B
+/// examined chars when nothing matched).
+pub const MAX_EXAMINED_CHARS: usize = 16_777_216;
+
+/// A find result with honest truncation signalling (proof
+/// 17: match/line/query caps were silent, so "100,000
+/// matches" and "0 matches" could both be lies). The
+/// legacy Vec-returning wrappers are lossy; the find bar
+/// should use this.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchReport {
+    pub matches: Vec<SearchMatch>,
+    /// Any cap below cut the search short.
+    pub truncated: bool,
+    pub match_cap_hit: bool,
+    pub lines_dropped: usize,
+    pub lines_truncated: usize,
+    pub query_too_long: bool,
+    /// The aggregate examined-chars budget ran out.
+    pub examined_truncated: bool,
+}
+
+impl SearchReport {
+    fn finish(mut self) -> Self {
+        self.truncated = self.match_cap_hit
+            || self.lines_dropped > 0
+            || self.lines_truncated > 0
+            || self.query_too_long
+            || self.examined_truncated;
+        self
+    }
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -104,70 +147,159 @@ pub fn find_matches_with(
     query: &str,
     options: SearchOptions,
 ) -> Vec<SearchMatch> {
+    // Legacy lossy wrapper; see SearchReport.
+    find_matches_reported(lines, query, options)
+        .map(|report| report.matches)
+        .unwrap_or_default()
+}
+
+/// [`find_matches_with`] with truncation signalling and
+/// regex pattern errors.
+pub fn find_matches_reported(
+    lines: &[String],
+    query: &str,
+    options: SearchOptions,
+) -> Result<SearchReport, crate::regex::RegexError> {
     if options.regex {
-        // Legacy wrapper: pattern errors collapse to no matches.
-        // The find bar uses `find_matches_checked` so it can
-        // show the error instead.
-        return find_matches_checked(lines, query, options).unwrap_or_default();
+        return regex_matches_reported(lines, query, options);
+    }
+    Ok(plain_matches_reported(lines, query, options))
+}
+
+fn plain_matches_reported(lines: &[String], query: &str, options: SearchOptions) -> SearchReport {
+    let mut report = SearchReport {
+        lines_dropped: lines.len().saturating_sub(MAX_SEARCH_LINES),
+        ..SearchReport::default()
+    };
+    if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
+        report.query_too_long = true;
+        return report.finish();
     }
     if query.trim().is_empty() {
-        return Vec::new();
+        return report.finish();
     }
     let sensitive = options.case.sensitive(query);
     let needle: Vec<char> = query.chars().flat_map(|c| fold(c, sensitive)).collect();
-    let qlen = query.chars().count();
+    let qchars: Vec<char> = query.chars().collect();
+    // KMP failure table: plain find was O(n*m) on
+    // a^100k-style queries, and whole-word re-collected the
+    // query per hit (proof 12).
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
     let mut out = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
-        // Folded char stream plus, for each folded char, the cell
-        // column it came from (lowercasing can expand a char).
-        let mut hay: Vec<char> = Vec::new();
-        let mut cols: Vec<usize> = Vec::new();
-        for (col, c) in line.chars().enumerate() {
-            for f in fold(c, sensitive) {
-                hay.push(f);
+    // Buffers reused across lines; fold inlined (a Vec per
+    // char even when case-sensitive was ~100k allocations
+    // per hostile line, proof 17).
+    let mut hay: Vec<char> = Vec::new();
+    let mut cols: Vec<usize> = Vec::new();
+    let mut cells: Vec<char> = Vec::new();
+    let mut examined = 0usize;
+    let batch = lines.len().min(MAX_SEARCH_LINES);
+    for (line_idx, line) in lines.iter().take(MAX_SEARCH_LINES).enumerate() {
+        if out.len() >= MAX_PLAIN_MATCHES {
+            report.match_cap_hit = true;
+            break;
+        }
+        cells.clear();
+        cells.extend(line.chars().take(MAX_LINE_CHARS + 1));
+        let line_truncated = cells.len() > MAX_LINE_CHARS;
+        cells.truncate(MAX_LINE_CHARS);
+        if examined.saturating_add(cells.len()) > MAX_EXAMINED_CHARS {
+            report.examined_truncated = true;
+            report.lines_dropped += batch - line_idx;
+            break;
+        }
+        examined += cells.len();
+        if line_truncated {
+            report.lines_truncated += 1;
+        }
+        hay.clear();
+        cols.clear();
+        for (col, c) in cells.iter().enumerate() {
+            if sensitive {
+                hay.push(*c);
                 cols.push(col);
+            } else {
+                for f in c.to_lowercase() {
+                    hay.push(f);
+                    cols.push(col);
+                }
             }
         }
-        let cells: Vec<char> = line.chars().collect();
-        let whole_word_ok = |col: usize| -> bool {
+        // Whole-word uses the match's actual end cell: case
+        // folding can expand one cell to several folded
+        // chars (İ -> i + combining dot), so col + qlen is
+        // not the end (proof14 late audit).
+        let whole_word_ok = |col: usize, end_col: usize| -> bool {
             if !options.whole_word {
                 return true;
             }
-            let q: Vec<char> = query.chars().collect();
-            let before_ok = !is_word_char(q[0]) || col == 0 || !is_word_char(cells[col - 1]);
-            let end = col + qlen;
-            let after_ok =
-                !is_word_char(q[q.len() - 1]) || end >= cells.len() || !is_word_char(cells[end]);
+            let before_word = is_word_char(qchars[0]) || is_word_char(cells[col]);
+            let after_word =
+                is_word_char(qchars[qchars.len() - 1]) || is_word_char(cells[end_col - 1]);
+            let before_ok = !before_word || col == 0 || !is_word_char(cells[col - 1]);
+            let after_ok = !after_word
+                || (end_col < cells.len() && !is_word_char(cells[end_col]))
+                || (end_col >= cells.len() && !line_truncated);
             before_ok && after_ok
         };
+        let mut matched = 0usize; // needle prefix length
         let mut i = 0usize;
-        while i + needle.len() <= hay.len() {
-            if hay[i..i + needle.len()] == needle[..] && whole_word_ok(cols[i]) {
-                out.push(SearchMatch {
-                    line: line_idx,
-                    col: cols[i],
-                    len: qlen,
-                });
-                // Resume after this match's cells, not after the
-                // folded needle, so expansions cannot re-match
-                // inside the same cells.
-                let end_col = cols[i] + qlen;
-                while i < hay.len() && cols[i] < end_col {
-                    i += 1;
+        while i < hay.len() && out.len() < MAX_PLAIN_MATCHES {
+            while matched > 0 && hay[i] != needle[matched] {
+                matched = fail[matched - 1];
+            }
+            if hay[i] == needle[matched] {
+                matched += 1;
+            }
+            i += 1;
+            if matched == needle.len() {
+                let start = i - needle.len();
+                let starts_at_cell = start == 0 || cols[start] != cols[start - 1];
+                let ends_at_cell = i >= hay.len() || cols[i] != cols[i - 1];
+                let col = cols[start];
+                let end_col = cols[i - 1] + 1;
+                if starts_at_cell && ends_at_cell && whole_word_ok(col, end_col) {
+                    out.push(SearchMatch {
+                        line: line_idx,
+                        col,
+                        len: end_col - col,
+                    });
+                    while i < hay.len() && cols[i] < end_col {
+                        i += 1;
+                    }
+                    matched = 0;
+                } else {
+                    matched = fail[matched - 1];
                 }
-            } else {
-                i += 1;
             }
         }
+        if out.len() >= MAX_PLAIN_MATCHES
+            && (i < hay.len() || line_idx + 1 < batch || line_truncated)
+        {
+            report.match_cap_hit = true;
+        }
     }
-    out
+    report.matches = out;
+    report.finish()
 }
 
 /// Match cap for regex find. Scrollback is bounded (2,000
 /// lines of grid width), so this only bites on a pattern like
-/// `.` over a huge grid; plain find keeps its historical
-/// uncapped behaviour.
+/// `.` over a huge grid.
 pub const MAX_REGEX_MATCHES: usize = 100_000;
+/// Match cap for plain find (proof 12): a one-char query over
+/// hostile scrollback must not mint unbounded matches.
+pub const MAX_PLAIN_MATCHES: usize = 100_000;
 
 /// [`find_matches_with`] that reports a regex pattern error
 /// instead of returning no matches, so the find bar can show
@@ -178,11 +310,21 @@ pub fn find_matches_checked(
     query: &str,
     options: SearchOptions,
 ) -> Result<Vec<SearchMatch>, crate::regex::RegexError> {
-    if !options.regex {
-        return Ok(find_matches_with(lines, query, options));
-    }
+    // Legacy lossy wrapper; see SearchReport.
+    Ok(find_matches_reported(lines, query, options)?.matches)
+}
+
+fn regex_matches_reported(
+    lines: &[String],
+    query: &str,
+    options: SearchOptions,
+) -> Result<SearchReport, crate::regex::RegexError> {
+    let mut report = SearchReport {
+        lines_dropped: lines.len().saturating_sub(MAX_SEARCH_LINES),
+        ..SearchReport::default()
+    };
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(report.finish());
     }
     let sensitive = match options.case {
         CaseMode::Smart => crate::regex::has_uppercase_literal(query),
@@ -191,13 +333,44 @@ pub fn find_matches_checked(
     };
     let re = crate::regex::Regex::new(query, !sensitive)?;
     let mut out = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
-        let cells: Vec<char> = line.chars().collect();
+    let mut examined = 0usize;
+    let batch = lines.len().min(MAX_SEARCH_LINES);
+    for (line_idx, line) in lines.iter().take(MAX_SEARCH_LINES).enumerate() {
+        let mut cells: Vec<char> = line.chars().take(MAX_LINE_CHARS + 1).collect();
+        // A match ending at the examined cap may be
+        // anchored (`$`, whole-word) on a boundary that
+        // is not the line's: refuse it (proof 16).
+        let line_truncated = cells.len() > MAX_LINE_CHARS;
+        cells.truncate(MAX_LINE_CHARS);
+        if examined.saturating_add(cells.len()) > MAX_EXAMINED_CHARS {
+            report.examined_truncated = true;
+            report.lines_dropped += batch - line_idx;
+            break;
+        }
+        examined += cells.len();
+        if line_truncated {
+            report.lines_truncated += 1;
+        }
         let mut from = 0usize;
-        while from <= cells.len() && out.len() < MAX_REGEX_MATCHES {
+        // proof21: rejected matches resumed at start+1 and
+        // rescanned the line each time (quadratic). Charge
+        // each search's span against a per-line work budget;
+        // past it the search is honestly truncated.
+        let mut work = 0usize;
+        let work_budget = cells.len().saturating_mul(8).saturating_add(4096);
+        // Keep searching one match past the cap: exactly
+        // cap-many matches is a complete search, not a
+        // truncated one (proof 18; plain find already
+        // guards this).
+        while from <= cells.len() {
             let Some((start, end)) = re.search_from(&cells, from) else {
                 break;
             };
+            work = work.saturating_add(end.saturating_sub(from).max(1));
+            if work > work_budget {
+                report.examined_truncated = true;
+                break;
+            }
             if start == end {
                 // Empty match: nothing to highlight; step past
                 // it so a pattern like `a*` still finds the
@@ -205,9 +378,33 @@ pub fn find_matches_checked(
                 from = end + 1;
                 continue;
             }
-            if options.whole_word && !regex_whole_word_ok(&cells, start, end) {
+            if line_truncated && end >= cells.len() {
                 from = start + 1;
                 continue;
+            }
+            if options.whole_word && !regex_whole_word_ok(&cells, start, end) {
+                // proof21: when the match starts inside a word,
+                // every later start whose first char and
+                // preceding char are both word chars fails the
+                // same way; resume at the first start that
+                // could pass instead of start+1 (a long a+ run
+                // after a word char was quadratic).
+                let before_bad =
+                    is_word_char(cells[start]) && start > 0 && is_word_char(cells[start - 1]);
+                if before_bad {
+                    let mut p = start + 1;
+                    while p < end && is_word_char(cells[p]) && is_word_char(cells[p - 1]) {
+                        p += 1;
+                    }
+                    from = p;
+                } else {
+                    from = start + 1;
+                }
+                continue;
+            }
+            if out.len() >= MAX_REGEX_MATCHES {
+                report.match_cap_hit = true;
+                break;
             }
             out.push(SearchMatch {
                 line: line_idx,
@@ -216,11 +413,12 @@ pub fn find_matches_checked(
             });
             from = end;
         }
-        if out.len() >= MAX_REGEX_MATCHES {
+        if report.match_cap_hit {
             break;
         }
     }
-    Ok(out)
+    report.matches = out;
+    Ok(report.finish())
 }
 
 /// Whole-word test for a regex match span: a word-char match
@@ -239,6 +437,12 @@ pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> O
     if matches.is_empty() {
         return None;
     }
+    // A forged/stale `current` past the end refuses
+    // instead of clamping into wrong navigation
+    // (proof16 supplement; supersedes proof9 clamp).
+    if current.is_some_and(|i| i >= matches.len()) {
+        return None;
+    }
     Some(match (current, forward) {
         (None, true) => 0,
         (None, false) => matches.len() - 1,
@@ -251,10 +455,19 @@ pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> O
 /// the match nearest the live screen when find opens), wrapping
 /// to the first match when none is at/after it.
 pub fn first_at_or_after(matches: &[SearchMatch], line: usize) -> Option<usize> {
-    if matches.is_empty() {
+    // Examined cap like the siblings (proof 19): a forged
+    // slice was scanned whole. Legit find output is
+    // already capped at MAX_PLAIN_MATCHES; past the cap
+    // the answer is unknown, not a wrapped guess.
+    let examined = &matches[..matches.len().min(MAX_PLAIN_MATCHES)];
+    if examined.is_empty() {
         return None;
     }
-    Some(matches.iter().position(|m| m.line >= line).unwrap_or(0))
+    match examined.iter().position(|m| m.line >= line) {
+        Some(i) => Some(i),
+        None if matches.len() > MAX_PLAIN_MATCHES => None,
+        None => Some(0),
+    }
 }
 
 /// One painted highlight run on one line: cells `[start, end)`.
@@ -276,14 +489,18 @@ pub struct HighlightSpan {
 /// paint nothing and are dropped. Output is sorted by
 /// (line, start) so the painter can walk it once.
 pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<HighlightSpan> {
+    // Forged matches: examined count, column and length
+    // capped to the searched-line domain so no unbounded
+    // paint range is minted (proof16 supplement).
     let mut spans: Vec<HighlightSpan> = matches
         .iter()
+        .take(MAX_PLAIN_MATCHES)
         .enumerate()
-        .filter(|(_, m)| m.len > 0)
+        .filter(|(_, m)| m.len > 0 && m.col <= MAX_LINE_CHARS)
         .map(|(i, m)| HighlightSpan {
             line: m.line,
             start: m.col,
-            end: m.col.saturating_add(m.len),
+            end: m.col.saturating_add(m.len.min(MAX_LINE_CHARS)),
             current: current == Some(i),
         })
         .collect();
@@ -305,12 +522,26 @@ pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<H
 /// needs, via binary search over [`highlight_spans`] output
 /// (which is sorted by line).
 pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
-    let lo = spans.partition_point(|s| s.line < line);
-    let hi = spans.partition_point(|s| s.line <= line);
-    if lo >= hi {
-        &[]
+    // Examined cap like the siblings (proof 19): legit
+    // highlight_spans output is already bounded, a forged
+    // slice was scanned and returned whole.
+    let spans = &spans[..spans.len().min(MAX_PLAIN_MATCHES)];
+    // Sorted input (highlight_spans output) takes the
+    // binary-search path. Unsorted forged input cannot be
+    // represented by a slice return without silently
+    // omitting later spans on the line, so it refuses
+    // with empty (proof 19, superseding the proof16
+    // first-contiguous-run fallback).
+    if spans.windows(2).all(|w| w[0].line <= w[1].line) {
+        let lo = spans.partition_point(|s| s.line < line);
+        let hi = spans.partition_point(|s| s.line <= line);
+        if lo >= hi {
+            &[]
+        } else {
+            &spans[lo..hi]
+        }
     } else {
-        &spans[lo..hi]
+        &[]
     }
 }
 
@@ -321,6 +552,7 @@ pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
 pub fn match_at(matches: &[SearchMatch], line: usize, col: usize) -> Option<usize> {
     matches
         .iter()
+        .take(MAX_PLAIN_MATCHES)
         .position(|m| m.line == line && col >= m.col && col < m.col.saturating_add(m.len))
 }
 
@@ -329,7 +561,13 @@ pub fn match_at(matches: &[SearchMatch], line: usize, col: usize) -> Option<usiz
 /// without painting every match. Only lines with matches
 /// appear.
 pub fn match_density(matches: &[SearchMatch]) -> Vec<(usize, usize)> {
-    let mut sorted: Vec<usize> = matches.iter().map(|m| m.line).collect();
+    // Examined cap like highlight_spans: a forged slice
+    // was collected and sorted whole (proof 17).
+    let mut sorted: Vec<usize> = matches
+        .iter()
+        .take(MAX_PLAIN_MATCHES)
+        .map(|m| m.line)
+        .collect();
     sorted.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::new();
     for line in sorted {
