@@ -1306,7 +1306,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// overlapping no live range or other free block;
 /// Predictor states 1..=3 (3, the floating-point
 /// predictor, contradicting a SampleFormat stating
-/// no floating-point sample), TransferRange states
+/// any non-floating-point sample, mixed formats
+/// included; 2, horizontal differencing,
+/// contradicting a floating-point sample),
+/// TransferRange states
 /// three SHORT black/white pairs (black below
 /// white), SampleFormat states an
 /// assigned format per sample (a floating-point
@@ -2438,14 +2441,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
         }) {
             return false;
         }
-        // Predictor 3 is the floating-point predictor;
-        // it contradicts a SampleFormat stating no
+        // Predictor 3 is the floating-point predictor,
+        // defined on float samples; it contradicts a
+        // SampleFormat stating any sample that is not
         // floating-point (3) or complex-floating-point
-        // (6) sample.
+        // (6), mixed formats included. Predictor 2 is
+        // horizontal differencing, defined on integer
+        // samples; it contradicts a floating-point
+        // sample.
         if predictor_value == Some(3)
             && sample_format_values
                 .as_ref()
-                .is_some_and(|format| !format.iter().any(|v| matches!(v, 3 | 6)))
+                .is_some_and(|format| format.iter().any(|v| !matches!(v, 3 | 6)))
+        {
+            return false;
+        }
+        if predictor_value == Some(2)
+            && sample_format_values
+                .as_ref()
+                .is_some_and(|format| format.iter().any(|v| *v == 3))
         {
             return false;
         }
@@ -4082,8 +4096,11 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// whole, every stated string past the record
 /// table inside the element; name/value strings
 /// are UTF-16BE on a four-byte boundary, each
-/// name unique, and a stated display pair is an
-/// exact mluc structure likewise), `ps2i` a
+/// name unique, a stated display pair is an
+/// exact mluc structure likewise, stated ranges
+/// overlap only as exact aliases, and bytes past
+/// the record table outside them are zero
+/// padding), `ps2i` a
 /// `sig` element stating a rendering intent
 /// (`perc`/`relc`/`sat `/`absc`), `clro` a
 /// permutation of every channel, and
@@ -5033,6 +5050,10 @@ fn icc_tag_element_exact(
             // and size zero) or states an exact mluc
             // structure whole on a four-byte boundary
             // (signature and reserved bytes included).
+            // Stated ranges overlap only as exact
+            // aliases, as mluc strings do, and bytes
+            // past the record table outside every
+            // stated range are zero padding.
             if kind != b"dict" || element.len() < 16 {
                 return false;
             }
@@ -5080,11 +5101,38 @@ fn icc_tag_element_exact(
                         .map(|end| &element[offset..end])
                 })
                 .collect();
+            let ranges: Vec<(usize, usize)> = (0..count)
+                .flat_map(|i| {
+                    let at = 16 + i * record_size;
+                    (0..record_size / 8).filter_map(move |pair| {
+                        let offset = u32_at(at + 8 * pair) as usize;
+                        let size = u32_at(at + 8 * pair + 4) as usize;
+                        if pair >= 2 && offset == 0 && size == 0 {
+                            return None;
+                        }
+                        offset
+                            .checked_add(size)
+                            .filter(|end| *end <= element.len())
+                            .map(|end| (offset, end))
+                    })
+                })
+                .collect();
             names.len() == count
                 && names
                     .iter()
                     .enumerate()
                     .all(|(i, name)| !names[i + 1..].contains(name))
+                && ranges.iter().enumerate().all(|(i, a)| {
+                    ranges[i + 1..]
+                        .iter()
+                        .all(|b| a == b || a.1 <= b.0 || b.1 <= a.0)
+                })
+                && (table_end..element.len()).all(|at| {
+                    element[at] == 0
+                        || ranges
+                            .iter()
+                            .any(|(start, stop)| (*start..*stop).contains(&at))
+                })
                 && (0..count).all(|i| {
                     let at = 16 + i * record_size;
                     (0..record_size / 8).all(|pair| {
@@ -30480,6 +30528,361 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf Predictor/complex cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof263_heif_icc_meta_string_ranges() {
+        // A meta dict's stated strings (name/value
+        // and display mluc alike) lie in the element
+        // as the mluc strings and profile elements
+        // do: ranges overlap only as exact aliases,
+        // never partially or by containment, and
+        // bytes past the record table outside every
+        // stated string are zero padding. resp/devs/
+        // bfd internals stay unpinned: no confirmable
+        // layout for them is stated in this repo.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"meta");
+            tags.push((b"meta", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let dict = |records: &[&[(u32, u32)]], record_size: u32, tail: &[u8]| {
+            let mut e = b"dict".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(records.len() as u32).to_be_bytes());
+            e.extend_from_slice(&record_size.to_be_bytes());
+            for record in records {
+                for (offset, size) in *record {
+                    e.extend_from_slice(&offset.to_be_bytes());
+                    e.extend_from_slice(&size.to_be_bytes());
+                }
+            }
+            e.extend_from_slice(tail);
+            e
+        };
+        let mluc = p234_mluc();
+        // One 16-byte record: table ends at 32.
+        add(
+            &extra(dict(&[&[(32, 4), (36, 4)]], 16, b"namevalu")),
+            true,
+            "pin: meta strings disjoint",
+        );
+        add(
+            &extra(dict(&[&[(32, 4), (32, 4)]], 16, b"name")),
+            true,
+            "pin: meta value exact alias of name",
+        );
+        // Two records sharing one value exactly;
+        // table ends at 48, strings at 48/52/56.
+        add(
+            &extra(dict(
+                &[&[(48, 4), (56, 4)], &[(52, 4), (56, 4)]],
+                16,
+                b"one=two=shar",
+            )),
+            true,
+            "pin: meta values exact alias across records",
+        );
+        add(
+            &extra(dict(&[&[(32, 4), (40, 4)]], 16, b"name\0\0\0\0valu")),
+            true,
+            "pin: meta zero padding between strings",
+        );
+        add(
+            &extra(dict(&[&[(32, 4), (36, 4)]], 16, b"namevalu\0\0\0\0")),
+            true,
+            "pin: meta zero padding past strings",
+        );
+        // A 24-byte record with a display mluc whole
+        // past name/value; table ends at 40.
+        let mut tail = b"namevalu".to_vec();
+        tail.extend_from_slice(&mluc);
+        add(
+            &extra(dict(&[&[(40, 4), (44, 4), (48, 32)]], 24, &tail)),
+            true,
+            "pin: meta display mluc disjoint",
+        );
+        for (element, label) in [
+            (
+                dict(&[&[(32, 6), (36, 4)]], 16, b"abcdefgh"),
+                "meta name/value partial overlap",
+            ),
+            (
+                dict(&[&[(32, 8), (36, 4)]], 16, b"abcdefgh"),
+                "meta value contained in name",
+            ),
+            (
+                dict(
+                    &[&[(48, 4), (52, 6)], &[(56, 4), (60, 4)]],
+                    16,
+                    b"one=abcdefghij==",
+                ),
+                "meta value overlaps next name",
+            ),
+            (
+                dict(
+                    &[&[(48, 4), (52, 4)], &[(56, 4), (52, 8)]],
+                    16,
+                    b"one=two=three=",
+                ),
+                "meta second value partial overlap",
+            ),
+            (
+                dict(&[&[(32, 4), (40, 4)]], 16, b"namejunkvalu"),
+                "meta nonzero bytes between strings",
+            ),
+            (
+                dict(&[&[(36, 4), (40, 4)]], 16, b"junknamevalu"),
+                "meta nonzero bytes before first string",
+            ),
+            (
+                dict(&[&[(32, 4), (36, 4)]], 16, b"namevaluX\0\0\0"),
+                "meta nonzero bytes past last string",
+            ),
+        ] {
+            add(&extra(element), false, label);
+        }
+        // The value range lies inside the display
+        // mluc structure (its signature bytes).
+        let mut tail = b"name".to_vec();
+        tail.extend_from_slice(&mluc);
+        add(
+            &extra(dict(&[&[(40, 4), (44, 4), (44, 32)]], 24, &tail)),
+            false,
+            "meta value contained in display mluc",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC meta string-range cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof263_png_exif_predictor_mixed_format() {
+        // Predictor 3 is the floating-point predictor
+        // (proof255/262), defined on float samples, so
+        // a SampleFormat mixing a floating-point sample
+        // (3, or complex floating point 6 as in
+        // proof262) with any non-floating sample states
+        // no such predictor. Predictor 2 is horizontal
+        // differencing, defined on integer samples, so
+        // it contradicts a floating-point sample (3).
+        // Predictor 2 over complex floating point (6)
+        // and Predictor 3 over unequal BitsPerSample
+        // stay unpinned: no confirmable rule for them
+        // is stated here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let count = value.len() as u32 / 2;
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            rgb(exif(ifd(&built, 0), &extra))
+        };
+        let sh = |tag: u16, values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            (tag, 3u16, d)
+        };
+        // Tag-sorted: BitsPerSample, Predictor,
+        // SampleFormat.
+        let case = |bps: &[u16], predictor: u16, format: &[u16]| {
+            main_entries(&[
+                sh(0x0102, bps),
+                sh(0x013D, &[predictor]),
+                sh(0x0153, format),
+            ])
+        };
+        for (bps, predictor, format, label) in [
+            (
+                &[32u16, 32][..],
+                3,
+                &[3u16, 6][..],
+                "pin: Predictor 3 float/complex-float",
+            ),
+            (
+                &[32u16, 32][..],
+                3,
+                &[6u16, 3][..],
+                "pin: Predictor 3 complex-float/float",
+            ),
+            (
+                &[8u16, 16][..],
+                2,
+                &[1u16, 2][..],
+                "pin: Predictor 2 unsigned/signed",
+            ),
+            (
+                &[16u16][..],
+                2,
+                &[5u16][..],
+                "pin: Predictor 2 complex integer",
+            ),
+            (
+                &[16u16, 8][..],
+                1,
+                &[3u16, 1][..],
+                "pin: Predictor 1 mixed float/integer",
+            ),
+        ] {
+            add(&case(bps, predictor, format), true, label);
+        }
+        for (bps, predictor, format, label) in [
+            (
+                &[16u16, 8][..],
+                3,
+                &[3u16, 1][..],
+                "Predictor 3 float/unsigned mix",
+            ),
+            (
+                &[8u16, 16][..],
+                3,
+                &[1u16, 3][..],
+                "Predictor 3 unsigned/float mix",
+            ),
+            (
+                &[32u16, 16][..],
+                3,
+                &[6u16, 2][..],
+                "Predictor 3 complex-float/signed mix",
+            ),
+            (
+                &[16u16, 8][..],
+                3,
+                &[3u16, 4][..],
+                "Predictor 3 float/undefined mix",
+            ),
+            (
+                &[32u16, 32][..],
+                3,
+                &[6u16, 5][..],
+                "Predictor 3 complex-float/complex-integer mix",
+            ),
+            (
+                &[16u16, 16, 8][..],
+                3,
+                &[3u16, 3, 1][..],
+                "Predictor 3 float/float/unsigned mix",
+            ),
+            (
+                &[16u16][..],
+                2,
+                &[3u16][..],
+                "Predictor 2 float SampleFormat",
+            ),
+            (
+                &[8u16, 16][..],
+                2,
+                &[1u16, 3][..],
+                "Predictor 2 unsigned/float mix",
+            ),
+            (
+                &[16u16, 8][..],
+                2,
+                &[3u16, 1][..],
+                "Predictor 2 float/unsigned mix",
+            ),
+            (
+                &[16u16, 16][..],
+                2,
+                &[2u16, 3][..],
+                "Predictor 2 signed/float mix",
+            ),
+        ] {
+            add(&case(bps, predictor, format), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf Predictor mixed-format cases wrong: {bad:?}"
         );
     }
 }
