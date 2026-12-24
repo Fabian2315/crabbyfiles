@@ -502,6 +502,13 @@ impl ColorGamut {
 /// D65 white point (chromaticity is undefined at zero
 /// luminance; white is the least surprising answer).
 pub fn chromaticity(color: u32) -> (f32, f32) {
+    // Only an opaque colour has a definite chromaticity
+    // (proof25): alpha-1 red answered with the red
+    // primary as if opaque. Non-opaque reads as the D65
+    // white point, like transparent/black.
+    if color >> 24 != 0xff {
+        return (0.3127, 0.3290);
+    }
     let (_, srgb) = channels(canonical(color));
     let (r, g, b) = (
         srgb_to_linear(srgb[0]),
@@ -540,7 +547,7 @@ fn point_in_triangle(p: (f32, f32), tri: [(f32, f32); 3]) -> bool {
 pub fn in_gamut(color: u32, gamut: ColorGamut) -> bool {
     // A transparent colour has no chromaticity to be inside
     // a gamut; stored RGB must not answer for it (proof18).
-    if color >> 24 == 0 {
+    if color >> 24 != 0xff {
         return false;
     }
     point_in_triangle(chromaticity(color), gamut.primaries())

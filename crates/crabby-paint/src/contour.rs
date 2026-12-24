@@ -52,14 +52,29 @@ pub struct Contour {
 impl Contour {
     /// Polyline length (closing segment included when closed).
     pub fn length(&self) -> f32 {
-        let mut total = 0.0f32;
+        // f64 accumulation (proof25): huge finite points
+        // overflowed f32 segment differences to inf. A
+        // length past f32, or any non-finite point, is NaN
+        // rather than an infinite/partial length.
+        if self
+            .points
+            .iter()
+            .any(|p| !p.0.is_finite() || !p.1.is_finite())
+        {
+            return f32::NAN;
+        }
+        let mut total = 0.0f64;
         for pair in self.points.windows(2) {
-            total += dist(pair[0], pair[1]);
+            total += dist(pair[0], pair[1]) as f64;
         }
         if self.closed && self.points.len() > 2 {
-            total += dist(self.points[self.points.len() - 1], self.points[0]);
+            total += dist(self.points[self.points.len() - 1], self.points[0]) as f64;
         }
-        total
+        if total > f32::MAX as f64 {
+            f32::NAN
+        } else {
+            total as f32
+        }
     }
 
     /// Signed enclosed area (shoelace); 0 for open contours.
@@ -73,38 +88,58 @@ impl Contour {
 
     /// Vertex centroid (mean of points), if any.
     pub fn centroid(&self) -> Option<(f32, f32)> {
-        if self.points.is_empty() {
+        if self.points.is_empty()
+            || self
+                .points
+                .iter()
+                .any(|p| !p.0.is_finite() || !p.1.is_finite())
+        {
             return None;
         }
-        let n = self.points.len() as f32;
+        // f64 sums: two points at 3e38 overflowed the f32
+        // sum to an infinite centroid (proof25).
+        let n = self.points.len() as f64;
         Some((
-            self.points.iter().map(|p| p.0).sum::<f32>() / n,
-            self.points.iter().map(|p| p.1).sum::<f32>() / n,
+            (self.points.iter().map(|p| p.0 as f64).sum::<f64>() / n) as f32,
+            (self.points.iter().map(|p| p.1 as f64).sum::<f64>() / n) as f32,
         ))
     }
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
-    (a.0 - b.0).hypot(a.1 - b.1)
+    ((a.0 as f64 - b.0 as f64).hypot(a.1 as f64 - b.1 as f64)) as f32
 }
 
 /// Shoelace signed area of a polygon.
 pub fn polygon_signed_area(points: &[(f32, f32)]) -> f32 {
+    // A non-finite vertex voids the polygon (proof25):
+    // skipping its edges reported the area of a different
+    // polygon. An area past f32 is NaN, not inf.
+    if points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        return f32::NAN;
+    }
     let mut sum = 0.0f64;
     for i in 0..points.len() {
         let (x0, y0) = points[i];
         let (x1, y1) = points[(i + 1) % points.len()];
-        if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
-            sum += x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64;
-        }
+        sum += x0 as f64 * y1 as f64 - x1 as f64 * y0 as f64;
     }
-    (sum * 0.5) as f32
+    let area = sum * 0.5;
+    if area.abs() > f32::MAX as f64 {
+        f32::NAN
+    } else {
+        area as f32
+    }
 }
 
 /// Even-odd point-in-polygon test (ray casting). Non-finite
 /// input is outside.
 pub fn point_in_polygon(point: (f32, f32), polygon: &[(f32, f32)]) -> bool {
-    if !point.0.is_finite() || !point.1.is_finite() || polygon.len() < 3 {
+    if !point.0.is_finite()
+        || !point.1.is_finite()
+        || polygon.len() < 3
+        || polygon.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+    {
         return false;
     }
     let mut inside = false;
@@ -112,14 +147,10 @@ pub fn point_in_polygon(point: (f32, f32), polygon: &[(f32, f32)]) -> bool {
     for i in 0..polygon.len() {
         let (xi, yi) = polygon[i];
         let (xj, yj) = polygon[j];
-        if xi.is_finite()
-            && yi.is_finite()
-            && xj.is_finite()
-            && yj.is_finite()
-            && (yi > point.1) != (yj > point.1)
-        {
-            let x_cross = xi + (point.1 - yi) / (yj - yi) * (xj - xi);
-            if point.0 < x_cross {
+        if (yi > point.1) != (yj > point.1) {
+            let x_cross = xi as f64
+                + (point.1 as f64 - yi as f64) / (yj as f64 - yi as f64) * (xj as f64 - xi as f64);
+            if (point.0 as f64) < x_cross {
                 inside = !inside;
             }
         }

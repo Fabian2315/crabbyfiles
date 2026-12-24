@@ -540,6 +540,11 @@ pub fn liquify(
     if !mesh.valid()
         || width < 2
         || height < 2
+        // Past the canvas cap the mesh coordinates are for
+        // a canvas that cannot exist; displacements then
+        // clamped into a different warp (proof25).
+        || width > crate::canvas::MAX_CANVAS_DIM
+        || height > crate::canvas::MAX_CANVAS_DIM
         || !(-1.0e6..=1.0e6).contains(&cx)
         || !(-1.0e6..=1.0e6).contains(&cy)
         || !(radius > 0.0 && radius <= 8192.0)

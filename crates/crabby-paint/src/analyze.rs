@@ -916,8 +916,12 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
                     max_width,
                     max_height,
                 } => {
-                    if *max_width == 0 || *max_height == 0 {
-                        error = Some("resize-fit box has a zero side".into());
+                    if *max_width == 0
+                        || *max_height == 0
+                        || *max_width > MAX_CANVAS_DIM
+                        || *max_height > MAX_CANVAS_DIM
+                    {
+                        error = Some("resize-fit box is outside the canvas cap".into());
                         break;
                     }
                     let scale = (*max_width as f32 / w as f32).min(*max_height as f32 / h as f32);
@@ -959,8 +963,14 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
                     h = nh as u32;
                 }
                 BatchOp::Convert { format } => {
-                    let f = format.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if f.is_empty() || f.len() > 8 || !f.chars().all(|c| c.is_alphanumeric()) {
+                    // Exact spelling (proof25): optional
+                    // single leading dot plus an ASCII
+                    // extension. Trimming/stripping repaired
+                    // "..png", " png" into a different plan.
+                    let bare = format.strip_prefix('.').unwrap_or(format);
+                    let f = bare.to_ascii_lowercase();
+                    if f.is_empty() || f.len() > 8 || !f.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
                         error = Some(format!("bad output format {format:?}"));
                         break;
                     }
@@ -1058,11 +1068,16 @@ fn render_template(
             "ext" => out.push_str(ext),
             _ => {
                 if let Some(pad) = key.strip_prefix("index:0") {
-                    let width: usize = pad
-                        .parse()
-                        .ok()
-                        .filter(|&n| (1..=9).contains(&n))
-                        .ok_or_else(|| format!("bad template placeholder {{{key}}}"))?;
+                    // Canonical single digit only (proof25):
+                    // {index:003} is not {index:03}.
+                    let width: usize = if pad.len() == 1 {
+                        pad.parse()
+                            .ok()
+                            .filter(|&n| (1..=9).contains(&n))
+                            .ok_or_else(|| format!("bad template placeholder {{{key}}}"))?
+                    } else {
+                        return Err(format!("bad template placeholder {{{key}}}"));
+                    };
                     out.push_str(&format!("{index:0width$}"));
                 } else {
                     return Err(format!("unknown template placeholder {{{key}}}"));

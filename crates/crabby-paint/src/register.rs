@@ -297,6 +297,18 @@ pub fn subpixel_offset(neighbourhood: &[f32; 9], higher_is_better: bool) -> (f32
         return (f32::NAN, f32::NAN);
     }
     let centre = neighbourhood[4];
+    // The centre must actually be the extremum it claims
+    // to be (proof25): fitting a parabola through a
+    // non-peak centre reported a sub-pixel peak offset
+    // for a peak that is a neighbour.
+    let extremum = if higher_is_better {
+        neighbourhood.iter().all(|&v| centre >= v)
+    } else {
+        neighbourhood.iter().all(|&v| centre <= v)
+    };
+    if !extremum {
+        return (f32::NAN, f32::NAN);
+    }
     let sign = if higher_is_better { 1.0 } else { -1.0 };
     let axis = |minus: f32, plus: f32| -> f32 {
         let (m, c, p) = (sign * minus, sign * centre, sign * plus);
@@ -615,8 +627,10 @@ pub fn difference_stats(a: &Canvas, b: &Canvas) -> Option<DiffStats> {
 }
 
 /// Amplified absolute-difference image: per-channel
-/// `|a - b| * gain` clamped, opaque. Identical images give
-/// black. `None` on inconsistent/differently-sized input.
+/// premultiplied `|a - b| * gain` plus the alpha
+/// difference in every channel, clamped, opaque.
+/// Identical images give black. `None` on
+/// inconsistent/differently-sized input.
 pub fn difference_canvas(a: &Canvas, b: &Canvas, gain: f32) -> Option<Canvas> {
     if !is_consistent_canvas(a)
         || !is_consistent_canvas(b)
@@ -634,8 +648,13 @@ pub fn difference_canvas(a: &Canvas, b: &Canvas, gain: f32) -> Option<Canvas> {
     let mut out = Canvas::new(a.width, a.height, 0xff00_0000);
     for (i, (&pa, &pb)) in a.pixels.iter().zip(b.pixels.iter()).enumerate() {
         let mut px = 0xff00_0000u32;
+        // Alpha is a channel too (proof25): opaque black
+        // vs transparent black differed only in alpha and
+        // rendered identical. The alpha difference adds to
+        // every channel of the opaque difference view.
+        let alpha_d = ((pa >> 24) as f32 - (pb >> 24) as f32).abs();
         for shift in [16u32, 8, 0] {
-            let d = (premul(pa, shift) - premul(pb, shift)).abs();
+            let d = (premul(pa, shift) - premul(pb, shift)).abs() + alpha_d;
             let v = ((d * gain).round() as u32).min(255);
             px |= v << shift;
         }

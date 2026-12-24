@@ -259,6 +259,10 @@ fn sample_bilinear(canvas: &Canvas, u: f32, v: f32) -> [f32; 4] {
 pub fn sample_mip(chain: &[Canvas], u: f32, v: f32, level: f32) -> Option<[f32; 4]> {
     if chain.is_empty()
         || chain.len() > MAX_PYRAMID_LEVELS
+        // 1x1 halves to 1x1, so repeated 1x1 levels passed
+        // the halving check; a real chain is at most
+        // max_levels long (proof25).
+        || chain.len() > max_levels(chain[0].width, chain[0].height)
         || chain.iter().any(|c| !usable(c))
         || chain.windows(2).any(|pair| {
             pair[1].width != pair[0].width.div_ceil(2)
@@ -369,6 +373,15 @@ pub fn reconstruct_laplacian(levels: &[LapLevel]) -> Option<Canvas> {
         {
             return None;
         }
+    }
+    // The residual (last level) is a premultiplied plane,
+    // not a band (proof25): alpha in 0..=255 and no RGB
+    // channel past alpha. Bands stay unbounded here —
+    // detail_boost legitimately scales them.
+    if levels.last().unwrap().planes.iter().any(|c| {
+        !(0.0..=255.0).contains(&c[0]) || c[1..].iter().any(|&v| v < -0.01 || v > c[0] + 0.01)
+    }) {
+        return None;
     }
     let last = levels.last().unwrap();
     let (mut planes, mut w, mut h) = (
