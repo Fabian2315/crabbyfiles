@@ -132,9 +132,17 @@ pub fn valid_path(path: &str) -> bool {
 }
 
 pub fn is_protected(path: &str) -> bool {
-    PROTECTED_PREFIXES
-        .iter()
-        .any(|p| path == p.trim_end_matches('.') || path.starts_with(p))
+    // Segment boundary: the exact root or a dotted child.
+    // A sibling segment that merely shares the spelling
+    // (`agent.permissionsx`, `agent.permissions-extra`) is a
+    // different subtree and stays editable.
+    PROTECTED_PREFIXES.iter().any(|p| {
+        let root = p.trim_end_matches('.');
+        path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 fn validate_value(value: &ConfigValue) -> Result<(), ConfigError> {
@@ -469,6 +477,42 @@ impl ConfigEditorSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chief1341_protected_prefix_segment_boundary() {
+        // Exact roots and dotted children stay protected.
+        for p in [
+            "system",
+            "system.version",
+            "security",
+            "security.lock",
+            "agent.permissions",
+            "agent.permissions.files",
+        ] {
+            assert!(is_protected(p), "{p} must stay protected");
+        }
+        // Sibling segments that merely share the spelling are
+        // different subtrees, not protected ones.
+        for p in [
+            "systemx",
+            "systemx.version",
+            "security2",
+            "agent.permissionsx",
+            "agent.permissions2",
+            "agent.permissions-extra",
+            "agent.permissions_extra.files",
+        ] {
+            assert!(!is_protected(p), "{p} must not be protected");
+        }
+        // And such a sibling key is editable end to end.
+        let mut tree = ConfigTree::default();
+        tree.set("agent.permissionsx.theme", ConfigValue::Str("dark".into()))
+            .unwrap();
+        assert_eq!(
+            tree.get("agent.permissionsx.theme"),
+            Some(&ConfigValue::Str("dark".into()))
+        );
+    }
+
     #[test]
     fn proof8_remove_protected_subtree_empty_still_refused() {
         let mut tree = ConfigTree::default();
