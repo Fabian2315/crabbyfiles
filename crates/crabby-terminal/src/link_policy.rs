@@ -238,9 +238,36 @@ impl LinkPlan {
     /// scheme (proof 17).
     pub fn effective_verdict(&self) -> Verdict {
         let risks = self.deduped_risks();
-        let scheme_refuses = self.parsed.as_ref().is_some_and(|parsed| {
-            !OPENABLE_SCHEMES.contains(&parsed.scheme.to_ascii_lowercase().as_str())
-        });
+        // No parsed URI, or parsed fields no parser would
+        // emit (empty https host, port 0, a display host
+        // that is not the real host), is not an Open plan
+        // however the stored verdict reads (proof 18).
+        let Some(parsed) = &self.parsed else {
+            return Verdict::Refuse;
+        };
+        let scheme = parsed.scheme.as_str();
+        let parsed_ok = OPENABLE_SCHEMES.contains(&scheme)
+            && parsed.port != Some(0)
+            && match scheme {
+                "http" | "https" => valid_host(&parsed.host),
+                "file" => parsed.host.is_empty() || valid_host(&parsed.host),
+                "mailto" => parsed.host.is_empty() && parsed.port.is_none(),
+                _ => false,
+            }
+            && self.display_host
+                == parsed
+                    .host
+                    .chars()
+                    .filter(|c| {
+                        !c.is_control()
+                            && !c.is_whitespace()
+                            && !crate::proof2::is_hidden_format(*c)
+                    })
+                    .collect::<String>();
+        if !parsed_ok {
+            return Verdict::Refuse;
+        }
+        let scheme_refuses = false;
         if scheme_refuses || risks.iter().any(|r| r.is_refusing()) {
             Verdict::Refuse
         } else if risks.is_empty() && self.verdict == Verdict::Open {
@@ -258,10 +285,16 @@ impl LinkPlan {
     /// exist; a forged vec must not make summaries or
     /// confirm dialogs unbounded).
     fn deduped_risks(&self) -> Vec<Risk> {
+        // Scan the whole forged vec (16 variants exist, so
+        // the contains check is tiny): taking the first
+        // 1024 let a refusing risk hide behind duplicates.
         let mut out: Vec<Risk> = Vec::new();
-        for risk in self.risks.iter().take(1024) {
+        for risk in &self.risks {
             if !out.contains(risk) {
                 out.push(*risk);
+                if out.len() >= 16 {
+                    break;
+                }
             }
         }
         out
@@ -747,17 +780,21 @@ pub fn visible_text_host(text: &str) -> Option<String> {
         .map(|(_, h)| h)
         .unwrap_or(host_part);
     let host = host.split(':').next().unwrap_or("");
-    // A trailing dot is the same host (`bank.example.`):
-    // refusing to name it hid the mismatch (proof round 6).
-    let host = host.strip_suffix('.').unwrap_or(host);
+    // Trailing dots are the same host (`bank.example.`):
+    // refusing to name it hid the mismatch (proof round 6;
+    // a double dot hid it again, proof 18). Raw Unicode
+    // labels name a host too: ASCII-only bare-host matching
+    // let a Cyrillic lookalike visible host pass unnamed.
+    let host = host.trim_end_matches('.');
     if host.contains('.')
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
-        && !host.starts_with('.')
-        && !host.ends_with('.')
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.'))
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
     {
-        return Some(host.to_ascii_lowercase());
+        return Some(host.to_lowercase());
     }
     None
 }
@@ -852,7 +889,11 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
             let net_host = rest.split('/').next().unwrap_or("");
             !net_host.is_empty() && net_host != "localhost"
         });
-        if EXECUTABLE_EXTS.contains(&ext) || unc_authority || unc_path {
+        // A decoded NUL truncates the path for C-string
+        // openers: `setup.exe%00.txt` opens the .exe
+        // (proof 18).
+        if EXECUTABLE_EXTS.contains(&ext) || unc_authority || unc_path || normalised.contains('\0')
+        {
             push(Risk::FileExecutableOrNetwork, &mut risks);
         }
     }
@@ -861,7 +902,9 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
     }
     // Token-like parameters anywhere after the first ? or #.
     if let Some(idx) = uri.find(['?', '#']) {
-        if token_like(&uri[idx..]) {
+        // Percent-decoded once: `access_token%3d…` is the
+        // same parameter to the receiving server (proof 18).
+        if token_like(&percent_decode_once(&uri[idx..])) {
             push(Risk::TokenLikeParameter, &mut risks);
         }
     }

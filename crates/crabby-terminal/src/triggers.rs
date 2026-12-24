@@ -178,6 +178,16 @@ impl TriggerRule {
         if name.contains('|') {
             return Err("trigger name must not contain '|'".to_string());
         }
+        // A `#`-leading name serialises into a comment line
+        // and the rule silently vanishes on reload; edge
+        // whitespace in the pattern is trimmed by the text
+        // format, changing what the rule matches (proof 18).
+        if name.starts_with('#') {
+            return Err("trigger name must not start with '#'".to_string());
+        }
+        if pattern.trim() != pattern {
+            return Err("trigger pattern must not have leading/trailing whitespace".to_string());
+        }
         if pattern.contains(['\n', '\r']) {
             return Err("trigger pattern must not contain a newline".to_string());
         }
@@ -201,7 +211,16 @@ impl TriggerRule {
             .map_err(|e| format!("invalid pattern: {}", e.message))?;
         // A pattern that matches the empty string fires on
         // every line; that is never what the user meant.
-        if compiled.search_from(&[], 0).is_some() {
+        // Probe contexts, not just empty input: `\b|error`
+        // matches empty at a word boundary but not on empty
+        // input, and then hid the real match forever
+        // (proof 18).
+        let probes: [&[char]; 5] = [&[], &['a'], &[' '], &['a', ' '], &[' ', 'a']];
+        if probes.iter().any(|probe| {
+            compiled
+                .search_from(probe, 0)
+                .is_some_and(|(start, end)| start == end)
+        }) {
             return Err("pattern matches the empty string (would fire on every line)".to_string());
         }
         Ok(Self {
@@ -278,12 +297,31 @@ impl TriggerRule {
             _ => return None,
         }
         let compiled = self.compiled.as_ref()?;
+        let truncated = line.len() > MAX_LINE_CHARS;
         let line = &line[..line.len().min(MAX_LINE_CHARS)];
-        let (start, end) = compiled.search_from(line, 0)?;
-        if start == end {
-            None // empty match: not a firing
-        } else {
-            Some((start, end))
+        // Search past empty matches (an empty-matching
+        // alternative hid the real match behind it) and
+        // refuse a match ending at the truncation boundary,
+        // where `$`/word-boundary anchors see a fake line
+        // end (proof 18; search.rs fixed this in proof 16).
+        let mut from = 0usize;
+        loop {
+            let (start, end) = compiled.search_from(line, from)?;
+            if start == end {
+                if end >= line.len() {
+                    return None;
+                }
+                from = end + 1;
+                continue;
+            }
+            if truncated && end >= line.len() {
+                if start + 1 > line.len() {
+                    return None;
+                }
+                from = start + 1;
+                continue;
+            }
+            return Some((start, end));
         }
     }
 }
@@ -476,7 +514,9 @@ impl TriggerSet {
             if truncated {
                 report.lines_truncated += 1;
             }
-            chars.truncate(MAX_LINE_CHARS);
+            // Keep the +1 sentinel char: match_line detects
+            // truncation from the length and refuses matches
+            // anchored at the fake boundary (proof 18).
             for rule in &mut self.rules {
                 if !rule.enabled {
                     continue;

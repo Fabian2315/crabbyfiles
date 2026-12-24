@@ -1140,6 +1140,10 @@ fn validate_kitty_operands(
                 !parsed || (seen_keys.contains(&'x') && seen_keys.contains(&'y')),
                 "kitty delete by cell/rect without x=/y=",
             )?,
+            Some(KittyDelete::ByZ) => need(
+                !parsed || seen_keys.contains(&'z'),
+                "kitty delete by z without z=",
+            )?,
             Some(KittyDelete::ByAnimation) => need(
                 cmd.image_id.is_some(),
                 "kitty delete by animation without i=",
@@ -1544,6 +1548,14 @@ impl ImageStore {
         if cmd.action != KittyAction::Delete {
             return 0;
         }
+        // Lowercase specs delete placements only; uppercase
+        // also frees image data. This store holds data, not
+        // placements, so a placement-only delete removes
+        // nothing here (proof 18: d=a/d=i destroyed data).
+        let frees = cmd.delete_frees || cmd.delete == Some(KittyDelete::AllFree);
+        if !frees {
+            return 0;
+        }
         let before = self.images.len();
         match cmd.delete {
             Some(KittyDelete::All) | Some(KittyDelete::AllFree) => self.images.clear(),
@@ -1738,7 +1750,12 @@ mod tests {
         assert_eq!(store.len(), 2);
         let del_z = parse_kitty(b"Ga=d,d=z,z=-1").unwrap();
         assert_eq!(store.delete(&del_z), 0); // z=-1 already evicted
-        let del_all = parse_kitty(b"Ga=d,d=a").unwrap();
+                                             // Lowercase d=a deletes placements only; d=A frees
+                                             // the data this store holds (proof 18).
+        let del_placements = parse_kitty(b"Ga=d,d=a").unwrap();
+        assert_eq!(store.delete(&del_placements), 0);
+        assert_eq!(store.len(), 2);
+        let del_all = parse_kitty(b"Ga=d,d=A").unwrap();
         assert_eq!(store.delete(&del_all), 2);
         assert!(store.is_empty());
     }

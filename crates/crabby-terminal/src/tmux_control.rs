@@ -437,6 +437,24 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
             _ => Err(format!("{head}: expected session id")),
         }
     };
+    // Fixed-arity notifications refuse trailing fields and
+    // missing name payloads (proof 18): extra junk was
+    // silently ignored, a second spelling of the same
+    // state change.
+    let exact_parts = |n: usize| -> Result<(), String> {
+        if parts.len() == n {
+            Ok(())
+        } else {
+            Err(format!("{head}: expected {n} field(s)"))
+        }
+    };
+    let name_rest = |fields: usize| -> Result<String, String> {
+        let (_, tail) = exact_fields(fields)?;
+        if tail.is_empty() {
+            return Err(format!("{head}: missing name"));
+        }
+        Ok(clean_name(tail))
+    };
     Ok(match head {
         "%begin" | "%end" | "%error" => {
             let all: Vec<&str> = std::iter::once(head).chain(parts.iter().copied()).collect();
@@ -492,68 +510,133 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
                 truncated,
             }
         }
-        "%window-add" => Notification::WindowAdd {
-            window: need_window(0)?,
-        },
-        "%window-close" => Notification::WindowClose {
-            window: need_window(0)?,
-        },
+        "%window-add" => {
+            exact_parts(1)?;
+            Notification::WindowAdd {
+                window: need_window(0)?,
+            }
+        }
+        "%window-close" => {
+            exact_parts(1)?;
+            Notification::WindowClose {
+                window: need_window(0)?,
+            }
+        }
         "%window-renamed" => Notification::WindowRenamed {
             window: need_window(0)?,
-            name: clean_name(exact_fields(1)?.1),
+            name: name_rest(1)?,
         },
-        "%unlinked-window-add" => Notification::UnlinkedWindowAdd {
-            window: need_window(0)?,
-        },
-        "%unlinked-window-close" => Notification::UnlinkedWindowClose {
-            window: need_window(0)?,
-        },
+        "%unlinked-window-add" => {
+            exact_parts(1)?;
+            Notification::UnlinkedWindowAdd {
+                window: need_window(0)?,
+            }
+        }
+        "%unlinked-window-close" => {
+            exact_parts(1)?;
+            Notification::UnlinkedWindowClose {
+                window: need_window(0)?,
+            }
+        }
         "%unlinked-window-renamed" => Notification::UnlinkedWindowRenamed {
             window: need_window(0)?,
-            name: clean_name(exact_fields(1)?.1),
+            name: name_rest(1)?,
         },
-        "%layout-change" => Notification::LayoutChange {
-            window: need_window(0)?,
-            // Layout string is the next field; flags/panes follow.
-            layout: exact_fields(2)?.0[1].chars().take(4096).collect(),
-        },
+        "%layout-change" => {
+            let window = need_window(0)?;
+            // Layout string is the next field; flags/panes
+            // follow. Over the retained cap it was truncated
+            // into a different layout, reported Ok.
+            let layout = exact_fields(2)?.0[1];
+            if layout.chars().take(4097).count() > 4096 {
+                return Err("%layout-change: layout field too long".to_string());
+            }
+            Notification::LayoutChange {
+                window,
+                layout: layout.to_string(),
+            }
+        }
         "%session-changed" => Notification::SessionChanged {
             session: need_session(0)?,
-            name: clean_name(exact_fields(1)?.1),
+            name: name_rest(1)?,
         },
-        "%session-renamed" => Notification::SessionRenamed {
-            name: clean_name(rest),
-        },
-        "%sessions-changed" => Notification::SessionsChanged,
+        "%session-renamed" => {
+            if rest.is_empty() {
+                return Err("%session-renamed: missing name".to_string());
+            }
+            Notification::SessionRenamed {
+                name: clean_name(rest),
+            }
+        }
+        "%sessions-changed" => {
+            exact_parts(0)?;
+            Notification::SessionsChanged
+        }
         "%client-session-changed" => Notification::ClientSessionChanged {
             client: clean_name(exact_fields(2)?.0[0]),
             session: need_session(1)?,
-            name: clean_name(exact_fields(2)?.1),
+            name: name_rest(2)?,
         },
-        "%client-detached" => Notification::ClientDetached {
-            client: clean_name(exact_fields(1)?.0[0]),
-        },
-        "%pane-mode-changed" => Notification::PaneModeChanged {
-            pane: need_pane(0)?,
-        },
-        "%pause" => Notification::Pause {
-            pane: need_pane(0)?,
-        },
-        "%continue" => Notification::Continue {
-            pane: need_pane(0)?,
-        },
-        "%subscription-changed" => Notification::SubscriptionChanged {
-            name: clean_name(exact_fields(1)?.0[0]),
-        },
-        "%message" => Notification::Message {
-            text: clean_name(rest),
-        },
+        "%client-detached" => {
+            exact_parts(1)?;
+            Notification::ClientDetached {
+                client: clean_name(parts[0]),
+            }
+        }
+        "%pane-mode-changed" => {
+            exact_parts(1)?;
+            Notification::PaneModeChanged {
+                pane: need_pane(0)?,
+            }
+        }
+        "%pause" => {
+            exact_parts(1)?;
+            Notification::Pause {
+                pane: need_pane(0)?,
+            }
+        }
+        "%continue" => {
+            exact_parts(1)?;
+            Notification::Continue {
+                pane: need_pane(0)?,
+            }
+        }
+        "%subscription-changed" => {
+            exact_parts(1)?;
+            Notification::SubscriptionChanged {
+                name: clean_name(parts[0]),
+            }
+        }
+        "%message" => {
+            if rest.is_empty() {
+                return Err("%message: missing text".to_string());
+            }
+            Notification::Message {
+                text: clean_name(rest),
+            }
+        }
         "%exit" => Notification::Exit {
             reason: (!rest.is_empty()).then(|| clean_name(rest)),
         },
-        other => Notification::Unknown {
-            name: other.trim_start_matches('%').chars().take(64).collect(),
-        },
+        other => {
+            // An unknown notification still has a name shape:
+            // `%` alone and `%%evil` are malformed, not
+            // unknowns with empty/stripped names.
+            let name = &other[1..];
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                return Err(format!(
+                    "malformed notification name ({} bytes)",
+                    other.len()
+                ));
+            }
+            Notification::Unknown {
+                name: name.chars().take(64).collect(),
+            }
+        }
     })
 }
 
@@ -729,7 +812,14 @@ impl ControlState {
                 // Forged output revalidates (proof15):
                 // pane must be a pane id, and counted
                 // bytes stay within the parser cap.
-                if !matches!(pane, Id::Pane(_)) || data.len() > MAX_OUTPUT_BYTES {
+                // Wrong-kind output is a violation only: it
+                // also counted as output events/bytes
+                // (proof 18).
+                if !matches!(pane, Id::Pane(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                    return None;
+                }
+                if data.len() > MAX_OUTPUT_BYTES {
                     self.violations = self.violations.saturating_add(1);
                 }
                 self.output_events = self.output_events.saturating_add(1);
@@ -797,6 +887,39 @@ impl ControlState {
                 self.unknown_notifications = self.unknown_notifications.saturating_add(1);
                 None
             }
+            // Wrong-kind forged notifications fell into the
+            // ignore arm with no violation (proof 18).
+            Notification::WindowRenamed { window, .. }
+            | Notification::UnlinkedWindowRenamed { window, .. }
+            | Notification::LayoutChange { window, .. } => {
+                if !matches!(window, Id::Window(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
+                None
+            }
+            Notification::ClientSessionChanged { session, name, .. } => {
+                if !matches!(session, Id::Session(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                } else {
+                    self.session = Some((session, clean_name(&name)));
+                }
+                None
+            }
+            Notification::SessionRenamed { name } => {
+                match &mut self.session {
+                    Some((_, current)) => *current = clean_name(&name),
+                    None => {
+                        self.violations = self.violations.saturating_add(1);
+                    }
+                }
+                None
+            }
+            Notification::PaneModeChanged { pane } => {
+                if !matches!(pane, Id::Pane(_)) {
+                    self.violations = self.violations.saturating_add(1);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -820,7 +943,8 @@ pub enum PlannedCommand {
 
 impl PlannedCommand {
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim() {
+        // Exact command names, not trimmed spellings.
+        match text {
             "list-windows" => Some(PlannedCommand::ListWindows),
             "list-panes" => Some(PlannedCommand::ListPanes),
             "capture-pane" => Some(PlannedCommand::CapturePane),
@@ -867,8 +991,10 @@ pub fn quote_arg(arg: &str) -> Result<String, String> {
     if !arg.is_empty()
         && !arg.starts_with('-')
         && arg.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '_' | '-' | '.' | '/' | ':' | '%' | '@' | '$' | '+' | '=')
+            // `$VAR`, `%pane`, `@win`, `a=b`, `a:b` are not
+            // bare-safe: tmux expands formats/ids and parses
+            // assignments in command position (proof 18).
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+')
         })
     {
         return Ok(arg.to_string());
@@ -935,7 +1061,9 @@ pub fn plan_command(
                 return Err("resize-pane needs width and height".into());
             }
             for (flag, value) in [("-x", args[0]), ("-y", args[1])] {
-                let n: u32 = value.parse().map_err(|_| "size is not a number")?;
+                let n = parse_canonical_u64(value)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("size is not a canonical number")?;
                 if n == 0 || n > 4096 {
                     return Err("size out of range 1..=4096".into());
                 }
@@ -955,8 +1083,12 @@ pub fn plan_command(
         PlannedCommand::RefreshClient => {
             // args: [width, height] → -C width,height
             if args.len() == 2 {
-                let w: u32 = args[0].parse().map_err(|_| "width is not a number")?;
-                let h: u32 = args[1].parse().map_err(|_| "height is not a number")?;
+                let w = parse_canonical_u64(args[0])
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("width is not a canonical number")?;
+                let h = parse_canonical_u64(args[1])
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("height is not a canonical number")?;
                 if w == 0 || h == 0 || w > 4096 || h > 4096 {
                     return Err("size out of range 1..=4096".into());
                 }

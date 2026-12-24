@@ -352,7 +352,11 @@ fn regex_matches_reported(
             report.lines_truncated += 1;
         }
         let mut from = 0usize;
-        while from <= cells.len() && out.len() < MAX_REGEX_MATCHES {
+        // Keep searching one match past the cap: exactly
+        // cap-many matches is a complete search, not a
+        // truncated one (proof 18; plain find already
+        // guards this).
+        while from <= cells.len() {
             let Some((start, end)) = re.search_from(&cells, from) else {
                 break;
             };
@@ -371,6 +375,10 @@ fn regex_matches_reported(
                 from = start + 1;
                 continue;
             }
+            if out.len() >= MAX_REGEX_MATCHES {
+                report.match_cap_hit = true;
+                break;
+            }
             out.push(SearchMatch {
                 line: line_idx,
                 col: start,
@@ -378,8 +386,7 @@ fn regex_matches_reported(
             });
             from = end;
         }
-        if out.len() >= MAX_REGEX_MATCHES {
-            report.match_cap_hit = true;
+        if report.match_cap_hit {
             break;
         }
     }

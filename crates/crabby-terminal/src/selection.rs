@@ -373,11 +373,11 @@ impl Selection {
                 *truncated = true;
             }
             let take = width.min(MAX_EXTRACT_COLS);
-            // Skip is bounded by the line itself; examined
-            // counts the skipped prefix up to the extract
-            // cap so a far-right block over huge lines
-            // still trips the aggregate budget.
-            let examined = first_col.min(MAX_EXTRACT_COLS) + take;
+            // Charge the real skip: charging
+            // min(first_col, cap) undercounted the iterated
+            // prefix ~6x and the aggregate budget never
+            // tripped (proof 18).
+            let examined = first_col.saturating_add(take);
             let row: String = line.chars().skip(first_col).take(take).collect();
             return (row.trim_end().to_string(), examined);
         }
