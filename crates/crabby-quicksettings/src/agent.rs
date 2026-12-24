@@ -144,9 +144,7 @@ impl AgentApi {
             raw.chars()
                 .take(max.saturating_mul(4).saturating_add(64))
                 .map(|c| {
-                    if c.is_control()
-                        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                    {
+                    if crate::tray::is_format_spoof(c) {
                         ' '
                     } else {
                         c
@@ -468,7 +466,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read quick settings".into());
         }
-        Ok(self.tray.ordered().into_iter().cloned().collect())
+        // Icon dimensions only: pixel bytes never cross the
+        // agent boundary.
+        Ok(self
+            .tray
+            .ordered()
+            .into_iter()
+            .map(|i| i.without_pixels())
+            .collect())
     }
 
     /// Bar-visible vs overflow tray items for `capacity`
@@ -479,8 +484,8 @@ impl AgentApi {
         }
         let (visible, overflow) = self.tray.split_visible(capacity);
         Ok((
-            visible.into_iter().cloned().collect(),
-            overflow.into_iter().cloned().collect(),
+            visible.into_iter().map(|i| i.without_pixels()).collect(),
+            overflow.into_iter().map(|i| i.without_pixels()).collect(),
         ))
     }
 
@@ -830,6 +835,7 @@ mod proof5_tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod proof7_tests {
     use super::*;
     use crate::tray::demo_registry;
@@ -1001,5 +1007,57 @@ mod proof18_tests {
         assert_eq!(snap.battery_percent, None);
         let label = snap.battery_label.unwrap_or_default();
         assert!(!label.contains("100%"), "battery label clamped: {label}");
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_snapshot_and_audit_coherence() {
+        let mut state = QuickState::default();
+        state.brightness = 200;
+        state.volume = 200;
+        state.battery = Some(crate::model::Battery {
+            percent: 200,
+            charging: false,
+            plugged: false,
+            minutes_left: None,
+            source: "x".into(),
+        });
+        let mut a = AgentApi::new(
+            state,
+            TrayRegistry::new(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let snap = a.get_state().unwrap();
+        // Proof18 contract supersedes proof82 clamping: forged
+        // percents are unknown (None), never a plausible 100.
+        assert_eq!(
+            (snap.brightness, snap.volume, snap.battery_percent),
+            (None, None, None)
+        );
+        // Audit text strips the full invisible-format set, not
+        // only bidi controls.
+        assert!(a
+            .set_tray_pinned(
+                0,
+                "org\u{200b}.example\u{fe0f}.App",
+                "/StatusNotifierItem",
+                true
+            )
+            .is_err());
+        assert!(
+            !a.audit()[0]
+                .detail
+                .chars()
+                .any(|c| matches!(c, '\u{200b}' | '\u{fe0f}')),
+            "{:?}",
+            a.audit()[0].detail
+        );
     }
 }

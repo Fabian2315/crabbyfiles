@@ -1145,6 +1145,11 @@ impl AgentApi {
                 pinned: pinned_ids.iter().any(|p| p == &s.id),
                 locked: false,
                 verified: None,
+                // list_snapshots only lists snapshots with a
+                // whole, parseable manifest; partial runs are
+                // the retention_integrity discard path, never
+                // listed here.
+                complete: true,
                 parent_id: s.manifest.parent_id.clone(),
             })
             .collect();
@@ -2663,14 +2668,14 @@ impl AgentApi {
             ),
             mk(
                 "transfer_window_assess",
-                "Bandwidth + schedule-window assessment for a job (throttle, allowed hours, metered/battery policy, ETA); assessment only, daemon does not enforce yet",
+                "Bandwidth + schedule-window assessment for a job (throttle, allowed hours, metered/battery policy, ETA); the stated-zone daemon tick enforces the gate and runs are paced",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
             ),
             mk(
                 "set_transfer_window",
-                "Record the per-job bandwidth + schedule-window policy (rate/start/end/metered/battery spec); assessment only, daemon does not enforce yet",
+                "Record the per-job bandwidth + schedule-window policy (rate/start/end/metered/battery spec); enforced by the stated-zone daemon tick gate and run pacing",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
@@ -2761,7 +2766,7 @@ impl AgentApi {
             ),
             mk(
                 "job_hooks_plan",
-                "Recorded job hook run-order plan for a job directory (pre/post/on-failure, timeouts, failure policies); plan only, nothing is executed and the daemon does not run hooks yet",
+                "Recorded job hook run-order plan for a job directory (pre/post/on-failure, timeouts, failure policies); plan only, executes nothing (job_hooks_run executes; the daemon does not run hooks automatically yet)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2769,6 +2774,13 @@ impl AgentApi {
             mk(
                 "job_hooks_record",
                 "Record one job hook (id|phase|program|timeout|abort|continue|enabled|env-names) in the job directory; shell metacharacters and secret material refuse, nothing is executed",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_hooks_run",
+                "Execute one phase (pre|post|on-failure) of enabled recorded job hooks for real: no shell, absolute program path, env-name allowlist from the caller environment, timeout kill, abort/continue policy; reports per-hook status and bounded output",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
@@ -2803,14 +2815,14 @@ impl AgentApi {
             ),
             mk(
                 "restore_tags_plan",
-                "Recorded restore points with tags and pins plus retention plan for a job directory; recorded points only, nothing pinned or deleted on any backend",
+                "Recorded restore points with tags and pins plus retention plan for a job directory; pinned real snapshots are never pruned by retention, nothing deleted",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
             ),
             mk(
                 "restore_tags_record",
-                "Record one restore point (point|day|size-mb|tags|pinned|note) or pin/unpin/tag step in the job directory; duplicates and illegal repeats refuse, nothing is pinned or deleted",
+                "Record one restore point (point|day|size-mb|tags|pinned|note) or pin/unpin/tag step in the job directory; pin:<snapshot-id> pins a real snapshot against retention pruning; duplicates and illegal repeats refuse, nothing is deleted",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
@@ -2871,8 +2883,12 @@ impl AgentApi {
                 self.permissions.require_confirmation,
                 control_reason.clone(),
             ),
-            mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; recorded only, no catalog searched or restored", self.permissions.can_read, false, read_reason.clone()),
-            mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step in the job directory; duplicates refuse, nothing searched or restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
+            mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; counts refresh from real manifests via catalog_search_record refresh; nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_search_all", "Search one pattern across every job's snapshot manifests: distinct (job, path, kind) matches with newest snapshot, deleted-since marking, exact totals and bounded hits; malformed or spliced manifests refuse, nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("partial_snapshots", "Interrupted-backup / bundle-import partial snapshots for a job, with checkpoint/resumable state; bounded rows, exact total; read-only, nothing discarded", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_check", "Whole-catalog consistency for a job: chain issues/warnings, partials, unparseable snapshot dirs and non-directory entries named; bounded rows, exact totals; read-only, nothing repaired or deleted", self.permissions.can_read, false, read_reason.clone()),
+            mk("envelope_inspect", "Header report for a .crabenc encrypted export (v2 envelope or v1: format, payload kind, plaintext size/digest, recovery-slot presence, authenticated metadata); no credential is accepted and nothing is decrypted", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step, or refresh to recompute all counts from the job snapshot manifests, in the job directory; duplicates refuse, nothing restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
             mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
@@ -3173,6 +3189,17 @@ impl AgentApi {
                 self.permissions.require_confirmation,
                 if !self.permissions.can_prune {
                     "permission denied: shared-store GC needs can_prune".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            mk(
+                "discard_partials",
+                "Explicitly discard interrupted partial snapshots (deletes partial directories under the job lock; needs can_prune; symlinks/malformed names refuse by name, chunks stay in the store)",
+                self.permissions.can_control && self.permissions.can_prune,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_prune {
+                    "permission denied: discarding partials needs can_prune".into()
                 } else {
                     control_reason.clone()
                 },
@@ -3818,8 +3845,51 @@ impl AgentApi {
         Ok(vec![
             format!("Recorded {line}"),
             book.summary(),
-            "Plan only: nothing was executed and the daemon does not run hooks yet.".into(),
+            "Recorded only: nothing was executed; job_hooks_run executes a phase explicitly (the daemon does not run hooks automatically yet).".into(),
         ])
+    }
+
+    /// Execute one phase of enabled recorded job hooks
+    /// (Leap-40; control + confirmation). No shell;
+    /// absolute program path, env-name allowlist from this
+    /// process environment, timeout kill, abort/continue
+    /// policy. A phase with any failed/timed-out/refused
+    /// hook returns Err carrying the full report lines.
+    pub fn job_hooks_run(
+        &mut self,
+        job_id: &str,
+        phase: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_hooks_run", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
+        let report = book.execute_phase(phase, Some(&job.job_dir()), &|name| {
+            std::env::var(name).ok()
+        })?;
+        let lines = report.lines();
+        self.log(
+            now,
+            "job_hooks_run",
+            format!(
+                "ran {} hooks for job {job_id}: {} executed, aborted={}",
+                report.phase.key(),
+                report.outcomes.len(),
+                report.aborted
+            ),
+            report.success(),
+            if report.success() {
+                "all enabled hooks succeeded"
+            } else {
+                "a hook failed, timed out, or was refused"
+            },
+        );
+        if report.success() {
+            Ok(lines)
+        } else {
+            Err(lines.join("\n"))
+        }
     }
 
     /// Media rotation next-media plan (Leap-40).
@@ -3949,7 +4019,7 @@ impl AgentApi {
             "restore_tags_plan",
             format!("read restore tags for job {job_id}"),
             true,
-            "recorded points only; nothing pinned or deleted",
+            "pinned real snapshots are kept by retention; nothing deleted",
         );
         Ok(lines)
     }
@@ -3965,6 +4035,39 @@ impl AgentApi {
     ) -> Result<Vec<String>, String> {
         self.gate("restore_tags_record", confirmed, now)?;
         let job = self.job(job_id)?.clone();
+        // pin:<id> / unpin:<id> go through the backend pin
+        // path when the id names a real snapshot (recorded
+        // or not), so the protection retention enforces is
+        // exactly what was asked for; other specs are
+        // recorded-point steps as before.
+        if let Some(id) = entry_spec.strip_prefix("pin:") {
+            let line = crate::pin_snapshot(&job, id).map_err(|e| e.to_string())?;
+            self.log(
+                now,
+                "restore_tags_record",
+                format!("pinned snapshot {id} for job {job_id}"),
+                true,
+                "pinned against retention pruning; nothing deleted",
+            );
+            return Ok(vec![
+                line,
+                format!("Retention will never prune snapshot {id:?} while pinned."),
+            ]);
+        }
+        if let Some(id) = entry_spec.strip_prefix("unpin:") {
+            let line = crate::unpin_snapshot(&job, id).map_err(|e| e.to_string())?;
+            self.log(
+                now,
+                "restore_tags_record",
+                format!("unpinned snapshot {id} for job {job_id}"),
+                true,
+                "pin removed; nothing deleted",
+            );
+            return Ok(vec![
+                line,
+                format!("Retention may prune snapshot {id:?} again."),
+            ]);
+        }
         let mut book = crate::load_restore_tags(&job.job_dir())?.unwrap_or_default();
         let lines = book.apply_record(entry_spec)?;
         crate::save_restore_tags(&job.job_dir(), &book)
@@ -3974,7 +4077,7 @@ impl AgentApi {
             "restore_tags_record",
             format!("recorded restore point for job {job_id}"),
             true,
-            "recorded points only; nothing pinned or deleted",
+            "recorded point; pinned real snapshots are kept by retention, nothing deleted",
         );
         Ok(lines)
     }
@@ -4171,6 +4274,142 @@ impl AgentApi {
         );
         Ok(lines)
     }
+    pub fn catalog_search_all(
+        &mut self,
+        pattern: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_search_all", now)?;
+        let report = crate::search_across_jobs(&self.jobs, pattern, limit)?;
+        let lines = report.lines();
+        self.log(
+            now,
+            "catalog_search_all",
+            format!(
+                "searched {:?} across {} job(s): {} match(es)",
+                pattern, report.jobs_searched, report.total_matches
+            ),
+            true,
+            "manifests only; nothing restored",
+        );
+        Ok(lines)
+    }
+    /// Credential-free `.crabenc` header report (Leap-49).
+    /// No password or recovery key ever passes through this
+    /// facade; sealing/opening stays a CLI act with the
+    /// credential sourced from the operator's environment
+    /// or file.
+    pub fn envelope_inspect(&mut self, path: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("envelope_inspect", now)?;
+        let lines = crate::envelope_inspect_lines(Path::new(path)).map_err(|e| e.to_string())?;
+        let name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        self.log(
+            now,
+            "envelope_inspect",
+            format!("inspected encrypted export {name}"),
+            true,
+            "header only; nothing decrypted",
+        );
+        Ok(lines)
+    }
+    /// Interrupted partial snapshots for a job (Leap-48
+    /// surfaces). Read-only; discarding is the separate
+    /// prune-gated verb below.
+    pub fn partial_snapshots(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("partial_snapshots", now)?;
+        let job = self.job(job_id)?.clone();
+        let lines = crate::partial_report_lines(&job);
+        self.log(
+            now,
+            "partial_snapshots",
+            format!("listed partial snapshots for job {job_id}"),
+            true,
+            "read-only; nothing discarded",
+        );
+        Ok(lines)
+    }
+
+    /// Whole-catalog consistency report for a job.
+    /// Read-only; repairs and deletes nothing.
+    pub fn catalog_check(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_check", now)?;
+        let job = self.job(job_id)?.clone();
+        let report = crate::catalog_consistency(&job);
+        let lines = crate::catalog_report_lines(&job);
+        self.log(
+            now,
+            "catalog_check",
+            format!("catalog check for job {job_id}: {}", report.summary()),
+            true,
+            "read-only; nothing repaired or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Explicitly discard interrupted partial snapshots.
+    /// Deletes directories: needs `can_prune` + control +
+    /// confirmation, runs under the job lock, and refuses
+    /// symlinks/malformed names by name. Ingested chunks
+    /// stay in the store for the resumed run.
+    pub fn discard_partials(
+        &mut self,
+        job_id: &str,
+        min_age_secs: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("discard_partials", confirmed, now)?;
+        if !self.permissions.can_prune {
+            self.log(
+                now,
+                "discard_partials",
+                "refused: can_prune not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: discarding partials needs can_prune".into());
+        }
+        let job = match self.job(job_id) {
+            Ok(j) => j.clone(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match crate::discard_partial_snapshots(&job, now.max(0) as u64, min_age_secs) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    format!("{job_id}: {}", report.summary()),
+                    report.refused.is_empty(),
+                    "discarded partials cannot be resumed; chunks stay in the store",
+                );
+                Ok(crate::discard_report_lines(&report))
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "discard_partials",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "some partials may already have been discarded",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn catalog_search_record(
         &mut self,
         job_id: &str,
@@ -4181,7 +4420,16 @@ impl AgentApi {
         self.gate("catalog_search_record", confirmed, now)?;
         let job = self.job(job_id)?.clone();
         let mut book = crate::load_catalog_search(&job.job_dir())?.unwrap_or_default();
-        let lines = book.apply_record(entry_spec)?;
+        // `refresh` derives counts from the job's real snapshot
+        // manifests (read-only over manifests; the refreshed
+        // book is the only write). Any other spec records.
+        let refreshed = entry_spec == "refresh";
+        let lines = if refreshed {
+            let timeline = self.timeline(job_id)?;
+            book.refresh_from_timeline(&timeline)?
+        } else {
+            book.apply_record(entry_spec)?
+        };
         crate::save_catalog_search(&job.job_dir(), &book)
             .map_err(|e| format!("could not save catalog search: {e}"))?;
         self.log(
@@ -4189,7 +4437,11 @@ impl AgentApi {
             "catalog_search_record",
             format!("recorded catalog search for job {job_id}"),
             true,
-            "recorded only; nothing searched or restored",
+            if refreshed {
+                "counts refreshed from snapshot manifests; nothing restored"
+            } else {
+                "recorded only; nothing searched or restored"
+            },
         );
         Ok(lines)
     }
@@ -5363,5 +5615,69 @@ mod tests {
         assert!(blind.restore_point_verify_plan(&id, None, 1).is_err());
         assert!(blind.restore_point_prune_guard(&id, &[], 1).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn partial_and_catalog_verbs_are_gated() {
+        let (root, job) = setup("partial-catalog");
+        let id = job.id.clone();
+        let snapshots = job.snapshots_dir();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api.run_backup(&id, true, 1_700_000_000).unwrap();
+        std::fs::create_dir_all(snapshots.join(".partial-20231114-221320")).unwrap();
+        let lines = api.partial_snapshots(&id, 1_700_000_100).unwrap();
+        assert!(lines[0].contains("1 partial snapshot(s)"), "{lines:?}");
+        let lines = api.catalog_check(&id, 1_700_000_101).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("partial .partial-20231114-221320")),
+            "{lines:?}"
+        );
+        // Discard needs can_prune on top of control+confirm.
+        assert!(api.discard_partials(&id, 0, true, 1_700_000_102).is_err());
+        assert!(snapshots.join(".partial-20231114-221320").exists());
+        // Catalog advertises the three verbs with honest gates.
+        let actions = api.actions();
+        for name in ["partial_snapshots", "catalog_check", "discard_partials"] {
+            assert!(actions.iter().any(|a| a.name == name), "{name} missing");
+        }
+        let discard = actions
+            .iter()
+            .find(|a| a.name == "discard_partials")
+            .unwrap();
+        assert!(
+            !discard.allowed,
+            "no can_prune, discard must not be allowed"
+        );
+        // With can_prune the discard runs and is audited.
+        let (root2, job2) = setup("partial-catalog-prune");
+        let id2 = job2.id.clone();
+        let snapshots2 = job2.snapshots_dir();
+        let mut api2 = AgentApi::new(
+            vec![job2],
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                can_prune: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api2.run_backup(&id2, true, 1_700_000_000).unwrap();
+        std::fs::create_dir_all(snapshots2.join(".partial-20231114-221320")).unwrap();
+        let lines = api2.discard_partials(&id2, 0, true, 1_700_000_200).unwrap();
+        assert!(
+            lines[0].contains("1 partial snapshot(s) discarded"),
+            "{lines:?}"
+        );
+        assert!(!snapshots2.join(".partial-20231114-221320").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

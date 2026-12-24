@@ -332,6 +332,28 @@ pub struct Player {
     rng: Rng,
 }
 
+/// Queue bound, matching the persistence cap: a queue past
+/// it would silently lose its tail on save, so play/restore
+/// window around the start/current track (as the agent
+/// already did) and enqueue refuses past it.
+pub const MAX_QUEUE_ENTRIES: usize = crate::persist::MAX_QUEUE_ENTRIES;
+
+/// Window `ids` to the queue cap around `focus` (clamped),
+/// returning the window and the adjusted focus index.
+fn window_queue(ids: Vec<u64>, focus: usize) -> (Vec<u64>, usize) {
+    if ids.len() <= MAX_QUEUE_ENTRIES {
+        return (ids, focus);
+    }
+    let focus = focus.min(ids.len() - 1);
+    let begin = focus
+        .saturating_sub(MAX_QUEUE_ENTRIES / 2)
+        .min(ids.len() - MAX_QUEUE_ENTRIES);
+    (
+        ids[begin..begin + MAX_QUEUE_ENTRIES].to_vec(),
+        focus - begin,
+    )
+}
+
 /// Play-history bound: previous-track walking needs recent
 /// entries, not an ever-growing Vec over a long session
 /// (repeat-all overnight pushed one entry per track forever).
@@ -435,6 +457,7 @@ impl Player {
         recent: &mut RecentlyPlayed,
         now_secs: u64,
     ) {
+        let (ids, start_index) = window_queue(ids, start_index);
         self.queue = ids;
         self.rebuild_order(start_index);
         self.cursor = if self.order.is_empty() { None } else { Some(0) };
@@ -442,18 +465,24 @@ impl Player {
         self.start_current(library, recent, now_secs);
     }
 
-    /// Append to the queue ("Play next" inserts after current).
-    pub fn enqueue(&mut self, id: u64, play_next: bool) {
+    /// Append to the queue ("Play next" inserts after
+    /// current). Returns false at the queue cap instead of
+    /// growing state a save would silently drop.
+    pub fn enqueue(&mut self, id: u64, play_next: bool) -> bool {
+        if self.queue.len() >= MAX_QUEUE_ENTRIES {
+            return false;
+        }
         self.queue.push(id);
         let qi = self.queue.len() - 1;
         if play_next {
             if let Some(cursor) = self.cursor {
                 self.order
                     .insert(cursor.saturating_add(1).min(self.order.len()), qi);
-                return;
+                return true;
             }
         }
         self.order.push(qi);
+        true
     }
 
     /// Restore a previously snapshotted queue (agent undo):
@@ -462,10 +491,11 @@ impl Player {
     /// the user with sound. Position resets to the track start.
     pub fn restore_queue(&mut self, library: &Library, ids: Vec<u64>, current_id: Option<u64>) {
         self.stop();
-        self.queue = ids;
-        let start = current_id
-            .and_then(|id| self.queue.iter().position(|q| *q == id))
+        let focus = current_id
+            .and_then(|id| ids.iter().position(|q| *q == id))
             .unwrap_or(0);
+        let (ids, start) = window_queue(ids, focus);
+        self.queue = ids;
         self.order = (0..self.queue.len()).collect();
         if start > 0 && start < self.queue.len() {
             self.order.rotate_left(start);
@@ -658,7 +688,13 @@ impl Player {
             self.push_history(track.id);
             recent.record(track.id, now_secs);
         }
-        self.position_secs = self.output.position_secs().unwrap_or(0.0);
+        // A forged backend position must not poison the
+        // transport (progress/seek would lie or stall).
+        self.position_secs = self
+            .output
+            .position_secs()
+            .filter(|p| p.is_finite() && *p >= 0.0)
+            .unwrap_or(0.0);
         self.arm_next(library);
         true
     }
@@ -876,7 +912,15 @@ impl Player {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return false;
         }
-        self.position_secs += dt_secs * f64::from(self.settings.playback_speed);
+        // Settings are a public field: a forged NaN/negative
+        // speed bypassing validated() turned position NaN
+        // (instant end-of-track skip) or rewound it. Tick
+        // with the validated speed and a sanitised position.
+        if !self.position_secs.is_finite() || self.position_secs < 0.0 {
+            self.position_secs = 0.0;
+        }
+        let speed = self.settings.clone().validated().playback_speed;
+        self.position_secs += dt_secs * f64::from(speed);
         if let Some((a, b)) = self.ab_loop {
             if self.position_secs >= b {
                 self.seek(library, a);
@@ -1267,5 +1311,65 @@ mod proof15_tests {
         let cur = p.current_id();
         assert!(p.previous(&lib, &mut recent, 9999));
         assert_ne!(p.current_id(), cur);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn lib_n(n: usize) -> (Library, Vec<u64>) {
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/{i}.mp3")), 1).unwrap();
+            t.duration_secs = Some(60.0);
+            ids.push(lib.insert(t));
+        }
+        (lib, ids)
+    }
+    #[test]
+    fn proof24_queue_is_capped_windowed_and_enqueue_refuses() {
+        let (lib, ids) = lib_n(3);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        // A queue far past the persistence cap windows around
+        // the start track instead of retaining (then silently
+        // losing on save) the whole list.
+        let big: Vec<u64> = (0..50_000u64).collect();
+        p.play_queue(&lib, big, 49_999, &mut recent, 0);
+        assert!(p.queue.len() <= 10_000, "queue {}", p.queue.len());
+        assert!(p.queue.contains(&49_999), "start track windowed out");
+        // Restore likewise, keeping the current track.
+        let big: Vec<u64> = (0..50_000u64).collect();
+        p.restore_queue(&lib, big, Some(49_999));
+        assert!(p.queue.len() <= 10_000, "restored {}", p.queue.len());
+        assert_eq!(p.current_id(), Some(49_999));
+        // Enqueue at the cap refuses instead of growing past it.
+        p.queue = vec![ids[0]; 10_000];
+        p.order = (0..10_000).collect();
+        p.cursor = Some(0);
+        assert!(!p.enqueue(ids[1], false), "enqueue past cap claimed ok");
+        assert_eq!(p.queue.len(), 10_000);
+    }
+    #[test]
+    fn proof24_tick_forged_speed_and_position_do_not_poison() {
+        let (lib, ids) = lib_n(2);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.play_queue(&lib, ids, 0, &mut recent, 0);
+        // Public settings field bypasses validated(): a NaN
+        // speed must not turn position NaN and stall forever.
+        p.settings.playback_speed = f32::NAN;
+        p.tick(&lib, 1.0, &mut recent, 1);
+        assert!(p.position_secs.is_finite(), "position {}", p.position_secs);
+        assert!(p.position_secs > 0.0);
+        p.settings.playback_speed = -5.0;
+        let before = p.position_secs;
+        p.tick(&lib, 1.0, &mut recent, 2);
+        assert!(p.position_secs >= before, "negative speed rewound");
+        p.position_secs = f64::NAN;
+        p.tick(&lib, 1.0, &mut recent, 3);
+        assert!(p.position_secs.is_finite());
     }
 }

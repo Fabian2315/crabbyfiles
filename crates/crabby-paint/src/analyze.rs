@@ -35,6 +35,7 @@
 //! parameters clamped/sanitised, allocations bounded by
 //! the canvas caps, no panics, deterministic (no RNG).
 
+use crate::canonical::is_format_control;
 use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 
@@ -42,6 +43,15 @@ use crate::imaging::is_consistent_canvas;
 pub const MAX_BATCH_ITEMS: usize = 4096;
 /// Longest batch name template.
 pub const MAX_TEMPLATE_CHARS: usize = 256;
+/// Largest canvas analysis will process (Canny holds
+/// several float planes; 8192x8192 would be >1 GB).
+pub const MAX_ANALYZE_PIXELS: usize = 16_777_216;
+/// Most operations in one batch plan.
+pub const MAX_BATCH_OPS: usize = 64;
+
+fn usable(canvas: &Canvas) -> bool {
+    is_consistent_canvas(canvas) && canvas.pixels.len() <= MAX_ANALYZE_PIXELS
+}
 
 fn luma(px: u32) -> f32 {
     let r = ((px >> 16) & 0xff) as f32;
@@ -80,7 +90,7 @@ fn luma_grid(canvas: &Canvas, w: usize, h: usize) -> Vec<f32> {
 
 /// 64-bit average hash: 8x8 luma cells vs their mean.
 pub fn average_hash(canvas: &Canvas) -> Option<u64> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let grid = luma_grid(canvas, 8, 8);
@@ -97,7 +107,7 @@ pub fn average_hash(canvas: &Canvas) -> Option<u64> {
 /// 64-bit difference hash: horizontal gradients of a 9x8
 /// luma grid (robust to brightness/contrast shifts).
 pub fn difference_hash(canvas: &Canvas) -> Option<u64> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let grid = luma_grid(canvas, 9, 8);
@@ -118,7 +128,7 @@ pub fn difference_hash(canvas: &Canvas) -> Option<u64> {
 /// 8x8 low frequencies (DC excluded from the median, as
 /// usual) thresholded at their median.
 pub fn perceptual_hash(canvas: &Canvas) -> Option<u64> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let grid = luma_grid(canvas, 32, 32);
@@ -188,7 +198,7 @@ pub fn hash_similarity(a: u64, b: u64) -> Similarity {
 /// per-channel scale so hue is preserved (grey in = grey
 /// out). Alpha untouched. Flat images are returned as-is.
 pub fn equalize_histogram(canvas: &Canvas) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let mut hist = [0u64; 256];
@@ -198,12 +208,24 @@ pub fn equalize_histogram(canvas: &Canvas) -> Option<Canvas> {
         }
     }
     let total: u64 = hist.iter().sum();
+    // Early returns canonicalise alpha-0 like the main
+    // path: cloning verbatim preserved invisible stored
+    // RGB into exports/filters (proof round 11).
+    let canonical_clone = |canvas: &Canvas| Canvas {
+        width: canvas.width,
+        height: canvas.height,
+        pixels: canvas
+            .pixels
+            .iter()
+            .map(|&px| if px >> 24 == 0 { 0 } else { px })
+            .collect(),
+    };
     if total == 0 {
-        return Some(canvas.clone());
+        return Some(canonical_clone(canvas));
     }
     let cdf_min = hist.iter().find(|&&c| c > 0).copied().unwrap_or(0);
     if cdf_min == total {
-        return Some(canvas.clone()); // single luma value
+        return Some(canonical_clone(canvas)); // single luma value
     }
     let mut lut = [0u8; 256];
     let mut cdf = 0u64;
@@ -220,6 +242,9 @@ fn map_luma_lut(canvas: &Canvas, lut: &[u8; 256]) -> Canvas {
         .pixels
         .iter()
         .map(|&px| {
+            if px >> 24 == 0 {
+                return 0; // canonical transparent
+            }
             let old = luma(px);
             let new = lut[old.round().clamp(0.0, 255.0) as usize] as f32;
             scale_color(px, old, new)
@@ -255,7 +280,7 @@ fn scale_color(px: u32, old_luma: f32, new_luma: f32) -> u32 {
 /// 1..=64, NaN = 4) with excess redistributed evenly.
 /// Tile mappings are bilinearly blended to hide seams.
 pub fn clahe(canvas: &Canvas, tiles: u32, clip_limit: f32) -> Option<Canvas> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let tiles = tiles.clamp(1, 32).min(canvas.width).min(canvas.height) as usize;
@@ -314,7 +339,7 @@ pub fn clahe(canvas: &Canvas, tiles: u32, clip_limit: f32) -> Option<Canvas> {
         for x in 0..w {
             let px = canvas.pixels[y * w + x];
             if px >> 24 == 0 {
-                pixels.push(px);
+                pixels.push(0);
                 continue;
             }
             let old = luma(px);
@@ -350,7 +375,15 @@ pub struct EdgeMap {
 
 impl EdgeMap {
     /// Render as a black-on-white canvas (or inverted).
-    pub fn to_canvas(&self, invert: bool) -> Canvas {
+    pub fn to_canvas(&self, invert: bool) -> Option<Canvas> {
+        // Hand-built maps may disagree with their geometry;
+        // never hand back an inconsistent canvas as success.
+        if self.width > MAX_CANVAS_DIM
+            || self.height > MAX_CANVAS_DIM
+            || self.edges.len() > MAX_ANALYZE_PIXELS
+        {
+            return None;
+        }
         let pixels = self
             .edges
             .iter()
@@ -362,11 +395,7 @@ impl EdgeMap {
                 }
             })
             .collect();
-        Canvas {
-            width: self.width,
-            height: self.height,
-            pixels,
-        }
+        Canvas::from_pixels(self.width, self.height, pixels)
     }
 }
 
@@ -375,7 +404,7 @@ impl EdgeMap {
 /// `low`/`high` are clamped to 0..=2040 and ordered.
 /// Images smaller than 3x3 yield an empty map.
 pub fn canny_edges(canvas: &Canvas, low: f32, high: f32) -> Option<EdgeMap> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let (w, h) = (canvas.width as usize, canvas.height as usize);
@@ -508,7 +537,7 @@ pub fn canny_edges(canvas: &Canvas, low: f32, high: f32) -> Option<EdgeMap> {
 /// Laplacian zero-crossing-ish edges: |4-neighbour Laplacian|
 /// above `threshold` (0..=1020, NaN = 60).
 pub fn laplacian_edges(canvas: &Canvas, threshold: f32) -> Option<EdgeMap> {
-    if !is_consistent_canvas(canvas) {
+    if !usable(canvas) {
         return None;
     }
     let threshold = if threshold.is_nan() {
@@ -651,7 +680,16 @@ pub fn plan_print(
         }
         PrintFit::Stretch => (printable, (0, 0)),
     };
-    let dpi = (iw / (image_mm.0 / 25.4), ih / (image_mm.1 / 25.4));
+    // Fill crops: effective DPI is visible pixels over
+    // printable size (uniform both axes), not full image
+    // pixels over the printable box.
+    let dpi = if fit == PrintFit::Fill {
+        let scale = (printable.0 / iw).max(printable.1 / ih);
+        let d = 25.4 / scale;
+        (d, d)
+    } else {
+        (iw / (image_mm.0 / 25.4), ih / (image_mm.1 / 25.4))
+    };
     let min_dpi = dpi.0.min(dpi.1);
     let quality = if min_dpi >= 300.0 {
         "excellent"
@@ -726,8 +764,13 @@ pub fn plan_poster(
             1 + ((target - printable) / (printable - overlap)).ceil() as u32
         }
     };
-    let cols = sheets_for(target_width_mm, printable.0).min(100);
-    let rows = sheets_for(target_height_mm, printable.1).min(100);
+    let cols = sheets_for(target_width_mm, printable.0);
+    let rows = sheets_for(target_height_mm, printable.1);
+    if cols > 100 || rows > 100 {
+        // A clamped plan would claim the target size at
+        // the target DPI while covering a fraction of it.
+        return None;
+    }
     Some(PosterPlan {
         cols,
         rows,
@@ -803,6 +846,17 @@ fn sanitize_stem(name: &str) -> String {
     }
 }
 
+/// Windows reserved device names: `CON.png` is not a
+/// plain file there, whatever the extension.
+pub(crate) fn is_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+}
+
 /// Validate + plan a batch. Template placeholders: `{name}`
 /// (sanitised stem), `{index}` (1-based), `{index:03}`
 /// (zero-padded, width 1..=9), `{w}`/`{h}` (output size),
@@ -810,24 +864,52 @@ fn sanitize_stem(name: &str) -> String {
 /// per-item error, not a panic. Ops apply in order; the
 /// last Convert wins for the extension.
 pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> BatchPlan {
+    // Caps refuse/report, never silently truncate (proof
+    // round 10): dropped inputs count as failed, over-cap
+    // ops/template are per-item errors. A plan that covers
+    // 4096 of 4097 inputs must not read as complete.
+    let dropped_inputs = inputs.len().saturating_sub(MAX_BATCH_ITEMS);
     let inputs = &inputs[..inputs.len().min(MAX_BATCH_ITEMS)];
+    let ops_over_cap = ops.len() > MAX_BATCH_OPS;
+    let ops = &ops[..ops.len().min(MAX_BATCH_OPS)];
+    let template_over_cap = template.chars().count() > MAX_TEMPLATE_CHARS;
     let template: String = template.chars().take(MAX_TEMPLATE_CHARS).collect();
     let mut items = Vec::with_capacity(inputs.len());
     let mut seen: Vec<String> = Vec::new();
     let mut collisions = Vec::new();
-    let (mut ok, mut failed, mut total) = (0usize, 0usize, 0u64);
+    let (mut ok, mut failed, mut total) = (0usize, dropped_inputs, 0u64);
     for (index, input) in inputs.iter().enumerate() {
         let mut error: Option<String> = None;
+        if ops_over_cap {
+            error = Some(format!("more than {MAX_BATCH_OPS} batch ops"));
+        } else if template_over_cap {
+            error = Some(format!("template exceeds {MAX_TEMPLATE_CHARS} characters"));
+        }
         let (mut w, mut h) = (input.width, input.height);
         if w == 0 || h == 0 || w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
             error = Some(format!("input size {w}x{h} is outside the canvas cap"));
         }
-        let mut ext = input
-            .name
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_alphanumeric()))
-            .unwrap_or_else(|| "png".to_string());
+        // An extension that is present but invalid (spaces,
+        // over-long, trailing dot, format chars) is a
+        // per-item error, not a silent relabel to .png
+        // (proof round 12); only a name with no extension
+        // at all takes the png default. A leading-dot
+        // hidden name (".png") has no extension.
+        let base = input.name.rsplit(['/', '\\']).next().unwrap_or(&input.name);
+        let mut ext = match base.rsplit_once('.') {
+            Some((stem, e)) if !stem.is_empty() => {
+                let lower = e.to_ascii_lowercase();
+                if e.is_empty() || e.len() > 8 || !e.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    if error.is_none() {
+                        error = Some(format!("bad input extension in {:?}", input.name));
+                    }
+                    "png".to_string()
+                } else {
+                    lower
+                }
+            }
+            _ => "png".to_string(),
+        };
         for op in ops {
             if error.is_some() {
                 break;
@@ -890,7 +972,25 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
                 format!("{stem}.{ext}")
             }
         };
-        if seen.contains(&output_name) {
+        // Collisions are filesystem-real: case-insensitive
+        // filesystems cannot hold `A.png` and `a.png`, and
+        // Windows strips trailing dots/spaces. Reserved
+        // device names are not plain files either.
+        // Unicode case folding, not ASCII-only: Ä.png and
+        // ä.png collide on case-insensitive filesystems
+        // too (proof round 12).
+        let collision_key = output_name.trim_end_matches(['.', ' ']).to_lowercase();
+        let stem = output_name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' ']);
+        if is_reserved_device_name(stem) && error.is_none() {
+            error = Some(format!(
+                "output name {output_name} is a reserved device name"
+            ));
+        }
+        if seen.contains(&collision_key) {
             collisions.push(output_name.clone());
             if error.is_none() {
                 error = Some(format!(
@@ -898,7 +998,7 @@ pub fn plan_batch(inputs: &[BatchInput], ops: &[BatchOp], template: &str) -> Bat
                 ));
             }
         } else {
-            seen.push(output_name.clone());
+            seen.push(collision_key);
         }
         let estimated = w as u64 * h as u64 * 4;
         if error.is_none() {
@@ -973,7 +1073,22 @@ fn render_template(
         out.push_str(&suffix);
     }
     // No path separators in output names, ever.
-    Ok(out.replace(['/', '\\'], "_"))
+    let out = out.replace(['/', '\\'], "_");
+    // Template literal text is caller-controlled: control
+    // or format characters, a dot/space-only stem, or a
+    // name past the 255-byte filesystem limit must be a
+    // per-item error, not a planned ok (proof round 12).
+    if out.chars().any(|c| c.is_control() || is_format_control(c)) {
+        return Err("template output contains control/format characters".into());
+    }
+    if out.len() > 255 {
+        return Err("template output exceeds 255 bytes".into());
+    }
+    let stem = out.split('.').next().unwrap_or("");
+    if stem.trim_matches(['.', ' ']).is_empty() {
+        return Err("template output has no file stem".into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

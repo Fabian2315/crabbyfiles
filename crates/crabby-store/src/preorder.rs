@@ -31,7 +31,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("preorder {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("preorder {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -66,6 +69,11 @@ pub fn valid_date(text: &str) -> Result<(), String> {
         return Err(format!("preorder date {text:?} wants YYYY-MM-DD; refusing"));
     }
     let num = |i: usize| -> Result<u32, String> {
+        // Fixed-width fields are digits only: a signed field
+        // ("2027-+3-15") is a second spelling of the date.
+        if !parts[i].bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("preorder date {text:?} is not numeric; refusing"));
+        }
         parts[i]
             .parse()
             .map_err(|_| format!("preorder date {text:?} is not numeric; refusing"))
@@ -171,10 +179,8 @@ impl Offer {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("preorder {what} wants cents, got {:?}", parts[i]))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("preorder {what} wants canonical cents, got {:?}", parts[i]))
         };
         let offer = Offer {
             app_id: parts[0].trim().to_string(),
@@ -583,9 +589,8 @@ impl PreorderBook {
                     return Err(format!("preorder record {line:?} is malformed"));
                 }
                 let num = |i: usize| -> Result<u64, String> {
-                    parts[i]
-                        .parse()
-                        .map_err(|_| "preorder amount is malformed".to_string())
+                    crate::parse_canonical_u64(parts[i])
+                        .ok_or_else(|| "preorder amount is malformed".to_string())
                 };
                 book.record_offer(Offer {
                     app_id: unesc(parts[0])?,
@@ -633,27 +638,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of preorder file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in preorder file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in preorder file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "preorder file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 
 pub fn preorder_path(dir: &Path) -> PathBuf {

@@ -65,9 +65,20 @@ pub fn code_from_payload(payload: &str) -> Result<String, String> {
 /// (last group only) — the full code is never returned,
 /// stored or logged by callers of this module.
 pub fn validate_code(code: &str) -> Result<String, String> {
-    let trimmed = code.trim().to_ascii_uppercase();
+    // ASCII case is the only typed-code leniency: padded or
+    // format-spoofed codes are refused, not trim-repaired
+    // into a valid-looking code.
+    if code
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || crate::is_format_char(c))
+    {
+        return Err(
+            "gift code must look like CRAB-XXXX-XXXX-XXXX; refusing (format check only)".into(),
+        );
+    }
+    let trimmed = code.to_ascii_uppercase();
     let parts: Vec<&str> = trimmed.split('-').collect();
-    if parts.len() != 4 || parts[0] != "CRAB" {
+    if parts.len() != 4 || parts[0] != "CRAB" || parts[1..].iter().any(|g| g.len() != 4) {
         return Err(
             "gift code must look like CRAB-XXXX-XXXX-XXXX; refusing (format check only)".into(),
         );
@@ -160,7 +171,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "gift plan {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("gift plan {what} holds control characters"));
     }
     Ok(())
@@ -267,6 +281,12 @@ impl GiftPlans {
     }
 
     pub fn decode(text: &str) -> Result<GiftPlans, String> {
+        // Writer grammar only: LF line endings and a final LF.
+        // CRLF / missing-final-LF files were not written by
+        // encode() and are refused, not repaired.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("gift plans file is not in writer grammar".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-gift-plans v1") {
             return Err("gift plans file has an unknown header".into());
@@ -304,8 +324,28 @@ impl GiftPlans {
                     .parse()
                     .map_err(|_| format!("gift plan record {line:?} has a bad time"))?,
             };
+            if plan.at_unix.to_string() != parts[4] {
+                return Err(format!("gift plan record {line:?} has a bad time"));
+            }
+            // The id is deterministic (masked with x for *,
+            // plus the time); anything else is a record plan()
+            // could not have minted.
+            if plan.id != format!("{}#{}", plan.masked.replace('*', "x"), plan.at_unix) {
+                return Err(format!("gift plan record {line:?} has a spoofed id"));
+            }
             if plans.entries.iter().any(|p| p.id == plan.id) {
                 return Err(format!("gift plans file duplicates {:?}", plan.id));
+            }
+            if plan.state == RedeemState::Planned
+                && plans
+                    .entries
+                    .iter()
+                    .any(|p| p.masked == plan.masked && p.state == RedeemState::Planned)
+            {
+                return Err(format!(
+                    "gift plans file repeats a planned redeem for {}",
+                    plan.masked
+                ));
             }
             plans.entries.push(plan);
         }
@@ -321,19 +361,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| format!("bad escape %{hex} in gift plans file"))?;
-            out.push(byte as char);
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
+    crate::unesc_canonical(text, false)
 }
 
 pub fn gift_path(home: &Path) -> PathBuf {
@@ -367,6 +395,14 @@ pub fn load_gift_plans(home: &Path) -> Result<Option<GiftPlans>, String> {
 }
 
 pub fn save_gift_plans(home: &Path, plans: &GiftPlans) -> Result<PathBuf, String> {
+    // Never persist what decode would refuse — above all a
+    // full (unmasked) code in the masked field.
+    let encoded = plans.encode();
+    match GiftPlans::decode(&encoded) {
+        Ok(round_trip) if round_trip == *plans => {}
+        Ok(_) => return Err("gift plans do not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("gift plans are invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = gift_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -393,8 +429,7 @@ pub fn save_gift_plans(home: &Path, plans: &GiftPlans) -> Result<PathBuf, String
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(plans.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -449,6 +484,50 @@ mod tests {
         // A file holding a full code is refused outright.
         let smuggled = format!("crabby-store-gift-plans v1\nplan: x|{code}|25 USD|planned|1\n");
         assert!(GiftPlans::decode(&smuggled).is_err());
+    }
+
+    #[test]
+    fn proof51_code_grouping_and_decode_identity_are_strict() {
+        // Groups must be 4-4-4, not merely 12 body chars in
+        // any grouping with a valid checksum.
+        let code = code_from_payload("00000000000").unwrap();
+        let body: String = code.chars().filter(|c| *c != '-').collect();
+        let regrouped = format!("CRAB-{}-{}-{}", &body[4..5], &body[5..9], &body[9..16]);
+        assert!(validate_code(&regrouped).is_err(), "{regrouped}");
+        // Decode: two planned records for one masked code, and
+        // an id that is not the deterministic masked#time id
+        // plan() mints, are states plan() can never produce.
+        let dup = "crabby-store-gift-plans v1\n\
+                   plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|planned|1\n\
+                   plan: CRAB-xxxx-xxxx-AB12#2|CRAB-****-****-AB12|10 USD|planned|2\n";
+        assert!(GiftPlans::decode(dup).is_err());
+        let spoofed_id = "crabby-store-gift-plans v1\n\
+                          plan: anything|CRAB-****-****-AB12|10 USD|planned|1\n";
+        assert!(GiftPlans::decode(spoofed_id).is_err());
+        // Non-canonical time spelling.
+        let bad_time = "crabby-store-gift-plans v1\n\
+                        plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|planned|+001\n";
+        assert!(GiftPlans::decode(bad_time).is_err());
+    }
+
+    #[test]
+    fn proof51_save_refuses_full_code_instead_of_persisting_it() {
+        let home = std::env::temp_dir().join(format!("crabby-store-gift51-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let code = code_from_payload("AB12CD34EF5").unwrap();
+        let plans = GiftPlans {
+            entries: vec![RedeemPlan {
+                id: "x".into(),
+                masked: code.clone(),
+                denomination: "10 USD".into(),
+                state: RedeemState::Planned,
+                at_unix: 1,
+            }],
+        };
+        assert!(save_gift_plans(&home, &plans).is_err());
+        assert!(!gift_path(&home).exists());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

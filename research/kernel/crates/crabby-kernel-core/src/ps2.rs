@@ -68,9 +68,18 @@ impl ScancodeDecoder {
     pub fn feed(&mut self, byte: u8) -> Option<KeyEvent> {
         // Pause sends E1 1D 45 E1 9D C5; without swallowing it,
         // the inner bytes decode as phantom Ctrl/NumLock keys.
+        // Swallow only the exact continuation: a byte that is
+        // not the expected next Pause byte means the sequence
+        // was truncated/forged, so resync and process that byte
+        // normally instead of eating real keys (or the error
+        // byte that resets held modifiers).
         if self.pause_remaining > 0 {
-            self.pause_remaining -= 1;
-            return None;
+            const PAUSE_TAIL: [u8; 5] = [0x1D, 0x45, 0xE1, 0x9D, 0xC5];
+            if byte == PAUSE_TAIL[5 - self.pause_remaining as usize] {
+                self.pause_remaining -= 1;
+                return None;
+            }
+            self.pause_remaining = 0;
         }
         if byte == 0xE1 {
             self.pause_remaining = 5;
@@ -171,14 +180,27 @@ impl ScancodeDecoder {
         let ascii = if pressed && (alt || meta || (ctrl && extended)) {
             None
         } else if pressed && ctrl && !extended {
-            // Ctrl+letter is a control code, not the plain letter.
-            decode_ascii(code, false, false).and_then(|c| {
-                if c.is_ascii_alphabetic() {
-                    Some(c & 0x1F)
-                } else {
-                    None
-                }
-            })
+            // Ctrl+letter is a control code, not the plain
+            // letter; Ctrl+punctuation/space/enter/backspace/
+            // tab likewise (ESC, FS/GS/RS/US, NUL, LF, DEL).
+            match code {
+                0x01 | 0x1A => Some(0x1B), // Esc / Ctrl+[
+                0x1B => Some(0x1D),        // Ctrl+]
+                0x2B => Some(0x1C),        // Ctrl+\
+                0x07 => Some(0x1E),        // Ctrl+6 / Ctrl+^
+                0x0C | 0x35 => Some(0x1F), // Ctrl+- / Ctrl+/
+                0x39 => Some(0x00),        // Ctrl+Space
+                0x1C => Some(b'\n'),       // Ctrl+Enter
+                0x0E => Some(0x7F),        // Ctrl+Backspace
+                0x0F => Some(b'\t'),       // Ctrl+Tab
+                _ => decode_ascii(code, false, false).and_then(|c| {
+                    if c.is_ascii_alphabetic() {
+                        Some(c & 0x1F)
+                    } else {
+                        None
+                    }
+                }),
+            }
         } else if pressed && extended {
             // Extended Enter / keypad slash.
             match code {
@@ -610,5 +632,58 @@ mod proof14_tests {
         assert_eq!(d.feed(0x47).unwrap().ascii, Some(b'7'));
         d.feed(0x2A); // Shift inverts: navigation, no ASCII
         assert_eq!(d.feed(0x47).unwrap().ascii, None);
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_pause_sequence_resyncs_on_mismatch() {
+        // Legit Pause sequence is swallowed whole.
+        let mut d = ScancodeDecoder::new();
+        for b in [0xE1u8, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(d.feed(b), None);
+        }
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+        // A truncated/forged Pause prefix must not swallow the
+        // next real keys: a byte that is not the expected Pause
+        // continuation resyncs and is processed normally.
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0xE1), None);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+        assert_eq!(d.feed(0x30).unwrap().ascii, Some(b'b'));
+        // An error byte inside the sequence still resets held
+        // modifiers instead of being swallowed as Pause payload.
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x2A); // shift make
+        assert_eq!(d.feed(0xE1), None);
+        assert_eq!(d.feed(0xFF), None);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_ctrl_chords_emit_control_codes() {
+        // Ctrl+letter emitted a control code, but Ctrl+[/]/\/
+        // space/enter/backspace/tab emitted nothing: a shell
+        // consumer trusting ascii could never receive ESC,
+        // NUL, or DEL from the keyboard.
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x1D); // LCtrl down
+        assert_eq!(d.feed(0x1A).unwrap().ascii, Some(0x1B)); // Ctrl+[
+        assert_eq!(d.feed(0x1B).unwrap().ascii, Some(0x1D)); // Ctrl+]
+        assert_eq!(d.feed(0x2B).unwrap().ascii, Some(0x1C)); // Ctrl+\
+        assert_eq!(d.feed(0x39).unwrap().ascii, Some(0x00)); // Ctrl+Space
+        assert_eq!(d.feed(0x1C).unwrap().ascii, Some(b'\n')); // Ctrl+Enter
+        assert_eq!(d.feed(0x0E).unwrap().ascii, Some(0x7F)); // Ctrl+Backspace
+        assert_eq!(d.feed(0x0F).unwrap().ascii, Some(b'\t')); // Ctrl+Tab
+        assert_eq!(d.feed(0x35).unwrap().ascii, Some(0x1F)); // Ctrl+/ (Ctrl+?)
+        d.feed(0x9D); // LCtrl up
+        assert_eq!(d.feed(0x1A).unwrap().ascii, Some(b'['));
     }
 }

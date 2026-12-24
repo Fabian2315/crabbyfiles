@@ -1049,8 +1049,14 @@ impl Session {
     }
 
     pub fn deserialize(text: &str) -> Option<Session> {
-        // Bound the input itself before splitting lines.
-        let text = &text[..text.len().min(16 * 1024 * 1024)];
+        // Bound the input itself before splitting lines, on a
+        // char boundary: a multi-byte char straddling the cap
+        // in a hostile profile must not panic the restore.
+        let mut end = text.len().min(16 * 1024 * 1024);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &text[..end];
         let mut session = Session {
             tabs: Vec::new(),
             active: 0,
@@ -1209,12 +1215,39 @@ impl Session {
 /// javascript:/vbscript: tab in a tampered profile becomes
 /// the start page instead of a click-to-run restore.
 fn restored_entry(url: &str, title: &str) -> NavEntry {
-    let title: String = title.chars().take(512).collect();
+    // Strip control/bidi-format characters (the profile
+    // escape layer already makes tab/newline round-trip
+    // safely, so those stay) and cap like live titles.
+    let title: String = title
+        .chars()
+        .filter(|c| {
+            (!c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                && !matches!(
+                    c,
+                    '\u{ad}'
+                        | '\u{61c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .take(512)
+        .collect();
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("data:text/html") || lower.starts_with("data:text/plain") {
-        if url.len() <= 64 * 1024 {
-            return NavEntry::new(url.to_string(), title);
-        }
+    // Exact mime, not a prefix: data:text/htmlfoo is not a
+    // renderable data page, and a data URL needs its comma.
+    let data_mime_ok = ["data:text/html", "data:text/plain"].iter().any(|mime| {
+        lower
+            .strip_prefix(mime)
+            .is_some_and(|rest| rest.starts_with(';') || rest.starts_with(','))
+    });
+    if data_mime_ok && lower.contains(',') && url.len() <= 64 * 1024 {
+        return NavEntry::new(url.to_string(), title);
     }
     match crate::library::storable_url(url, true) {
         Some(normalized) => NavEntry::new(normalized, title),
@@ -1297,16 +1330,43 @@ impl SiteZoom {
         &self.entries
     }
     pub fn restore(&mut self, entries: Vec<(String, f32)>) {
+        // Canonicalize keys exactly as host_key produces them
+        // (lowercase, no root dot, IPv6 unbracketed) and drop
+        // spellings that could never match a live lookup
+        // (port/userinfo/space forms): a restored entry that
+        // can never fire is false-ready state. First wins.
         let mut seen = std::collections::HashSet::new();
         self.entries = entries
             .into_iter()
-            .filter(|(h, z)| {
-                !h.is_empty()
-                    && h.len() <= 253
-                    && (0.25..=5.0).contains(z)
-                    && seen.insert(h.to_ascii_lowercase())
+            .filter_map(|(h, z)| {
+                if !(0.25..=5.0).contains(&z) || (z - 1.0).abs() <= 0.001 || h.len() > 255 {
+                    return None;
+                }
+                let bare = h
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|x| x.strip_suffix(']'))
+                    .unwrap_or_else(|| h.trim());
+                // Port/userinfo/path spellings are dropped,
+                // not canonicalized into a host entry they
+                // never named; a colon means an IPv6 literal
+                // and must parse as one exactly.
+                if bare.is_empty()
+                    || bare
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || "@/?#".contains(c))
+                    || (bare.contains(':') && bare.parse::<std::net::Ipv6Addr>().is_err())
+                {
+                    return None;
+                }
+                let probe = if bare.contains(':') {
+                    format!("https://[{bare}]/")
+                } else {
+                    format!("https://{bare}/")
+                };
+                let host = crate::url::parse_absolute(&probe)?.host;
+                seen.insert(host.clone()).then_some((host, z))
             })
-            .map(|(h, z)| (h.to_ascii_lowercase(), z))
             .take(500)
             .collect();
     }
@@ -1718,5 +1778,47 @@ mod tests {
         assert_eq!(GroupColor::from_name(" BLUE "), Some(GroupColor::Blue));
         assert_eq!(GroupColor::from_name("orange"), None);
         assert_eq!(GroupColor::Cyan.next(), GroupColor::Grey);
+    }
+
+    #[test]
+    fn chief0025_session_hostile_profile() {
+        // Oversize profile text truncates on a char boundary:
+        // a multi-byte char straddling the 16 MiB cap must
+        // not panic the restore.
+        let mut big = "a".repeat(16 * 1024 * 1024 - 1);
+        big.push('\u{e9}');
+        big.push_str(&"b".repeat(64));
+        assert!(Session::deserialize(&big).is_none());
+        // A restored tab whose data: mime only prefix-matches
+        // (text/htmlfoo) is not a renderable data page; it
+        // falls back to start, and its title is cleaned of
+        // control/bidi characters like live titles.
+        let text = "tab\t1\t0\t1.00\t0\tdata:text/htmlfoo,<h1>x</h1>\tTi\u{202e}tle\u{7}\t0\n\
+                    tab\t0\t0\t1.00\t0\tdata:text/html;base64,SGk=\tData\t0\n";
+        let s = Session::deserialize(text).unwrap();
+        assert_eq!(s.tabs()[0].current.url, "crabby://start");
+        assert_eq!(s.tabs()[0].current.title, "Title");
+        assert_eq!(s.tabs()[1].current.url, "data:text/html;base64,SGk=");
+        // Site-zoom restore canonicalizes host keys the way
+        // host_key produces them (lowercase, no root dot,
+        // IPv6 unbracketed) and drops keys that can never
+        // match (port/userinfo/space spellings), deduping
+        // after canonicalization with the first entry winning.
+        let mut z = SiteZoom::new();
+        z.restore(vec![
+            ("EXAMPLE.com.".to_string(), 2.0),
+            ("example.com".to_string(), 1.5),
+            ("[::1]".to_string(), 2.0),
+            ("evil.example:8080".to_string(), 2.0),
+            ("user@evil.example".to_string(), 2.0),
+            ("exa mple.example".to_string(), 2.0),
+            ("zoom.example".to_string(), 1.0),
+        ]);
+        assert_eq!(
+            z.entries(),
+            &[("example.com".to_string(), 2.0), ("::1".to_string(), 2.0)]
+        );
+        assert_eq!(z.get("https://example.com/"), Some(2.0));
+        assert_eq!(z.get("http://[::1]/"), Some(2.0));
     }
 }

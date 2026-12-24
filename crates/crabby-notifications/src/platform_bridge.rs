@@ -110,10 +110,20 @@ pub const SERVER_VERSION: &str = "0.2.0";
 pub const SPEC_VERSION: &str = "1.2";
 
 /// Capabilities `GetCapabilities` advertises (wired server).
-/// Deliberately conservative: no `icon-static`, no sound, no
-/// markup beyond plain body text until those are real.
-pub fn dbus_capabilities() -> Vec<&'static str> {
-    vec!["body", "actions", "persistence"]
+/// Deliberately conservative: no `icon-static`, no markup
+/// beyond plain body text until those are real. `sound` is
+/// advertised only when the caller passes `sound: true` —
+/// the sound engine is enabled and an allowlisted player
+/// exists on this host (`SoundEngine::capability_honest`) —
+/// because the spec's `sound` capability promises the
+/// `sound-name` / `suppress-sound` hints are honoured with
+/// actual playback.
+pub fn dbus_capabilities(sound: bool) -> Vec<&'static str> {
+    let mut caps = vec!["body", "actions", "persistence"];
+    if sound {
+        caps.push("sound");
+    }
+    caps
 }
 
 /// The `Notify` method arguments, already unmarshalled from the
@@ -185,70 +195,120 @@ pub fn strip_markup(body: &str) -> String {
     // Bounded scan (stored bodies cap at 1000 chars) and a
     // single-pass entity decode: the old replace chain
     // double-decoded `&amp;lt;` into `<`, resurrecting markup
-    // the sender had escaped.
+    // the sender had escaped. Only the documented tag subset
+    // is markup: an unknown tag, a bare `<` in math text, or
+    // an unterminated tag is sender text and survives whole
+    // instead of swallowing the rest of the body.
+    let chars: Vec<char> = body.chars().take(16_384).collect();
     let mut out = String::new();
-    let mut out_chars = 0usize;
-    let mut in_tag = false;
-    let mut chars = body.chars().take(16_384).peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            '&' if !in_tag => {
-                let mut entity = String::new();
-                let mut terminated = false;
-                for next in chars.by_ref().take(10) {
-                    if next == ';' {
-                        terminated = true;
-                        break;
-                    }
-                    if next.is_ascii_alphanumeric() || next == '#' {
-                        entity.push(next);
-                    } else {
-                        entity.push(next);
-                        break;
-                    }
+    let mut i = 0usize;
+    while i < chars.len() && out.chars().count() < 8192 {
+        match chars[i] {
+            '<' => {
+                // Try to recognise one known tag starting here.
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'/') {
+                    j += 1;
                 }
-                match (terminated, entity.as_str()) {
-                    (true, "amp") => {
-                        out.push('&');
-                        out_chars += 1;
-                    }
-                    (true, "lt") => {
-                        out.push('<');
-                        out_chars += 1;
-                    }
-                    (true, "gt") => {
-                        out.push('>');
-                        out_chars += 1;
-                    }
-                    (true, "quot") => {
-                        out.push('"');
-                        out_chars += 1;
-                    }
-                    (true, "apos") => {
-                        out.push('\'');
-                        out_chars += 1;
-                    }
-                    _ => {
-                        out.push('&');
-                        out_chars += 1 + entity.chars().count();
-                        out.push_str(&entity);
-                        if terminated {
-                            out.push(';');
-                            out_chars += 1;
+                let name_start = j;
+                while chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    j += 1;
+                }
+                let name: String = chars[name_start..j].iter().collect();
+                let known = matches!(name.as_str(), "b" | "i" | "u" | "a" | "img");
+                // Tag ends at the next '>' with no '<' inside;
+                // after the name only '>', '/' or ASCII-space
+                // attributes may follow.
+                let mut k = j;
+                let mut closed = false;
+                if known && chars.get(j).is_some_and(|c| matches!(c, '>' | '/' | ' ')) {
+                    while k < chars.len() && k - i <= 1024 {
+                        match chars[k] {
+                            '>' => {
+                                closed = true;
+                                break;
+                            }
+                            '<' => break,
+                            _ => k += 1,
                         }
                     }
                 }
+                // Non-void tags must be paired: an unclosed
+                // `<b>` is sender text, not markup to strip.
+                let paired = name == "img" || chars[i + 1] == '/' || {
+                    let close: Vec<char> = format!("</{name}>").chars().collect();
+                    chars[k + 1..]
+                        .windows(close.len())
+                        .any(|w| w == close.as_slice())
+                };
+                if closed && paired {
+                    i = k + 1;
+                } else {
+                    out.push('<');
+                    i += 1;
+                }
             }
-            _ if !in_tag => {
-                out.push(ch);
-                out_chars += 1;
+            '&' => {
+                // Entity: `&name;` / `&#65;` / `&#x42;`, bounded.
+                let mut j = i + 1;
+                while j < chars.len()
+                    && j - i <= 10
+                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '#')
+                {
+                    j += 1;
+                }
+                let entity: String = chars[i + 1..j].iter().collect();
+                let terminated = chars.get(j) == Some(&';') && !entity.is_empty();
+                let decoded: Option<char> = if !terminated {
+                    None
+                } else {
+                    match entity.as_str() {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        _ => {
+                            let num = entity.strip_prefix('#').and_then(|rest| {
+                                if let Some(hex) =
+                                    rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
+                                {
+                                    (!hex.is_empty()
+                                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                        && !(hex.len() > 1 && hex.starts_with('0')))
+                                    .then(|| u32::from_str_radix(hex, 16).ok())
+                                    .flatten()
+                                } else {
+                                    (!rest.is_empty()
+                                        && rest.bytes().all(|b| b.is_ascii_digit())
+                                        && !(rest.len() > 1 && rest.starts_with('0')))
+                                    .then(|| rest.parse::<u32>().ok())
+                                    .flatten()
+                                }
+                            });
+                            // Never decode into a control/format
+                            // character the sender could not have
+                            // put in the body directly.
+                            num.and_then(char::from_u32)
+                                .filter(|c| sanitize_text(&c.to_string(), 1, true) == c.to_string())
+                        }
+                    }
+                };
+                match decoded {
+                    Some(c) => {
+                        out.push(c);
+                        i = j + 1;
+                    }
+                    None => {
+                        out.push('&');
+                        i += 1;
+                    }
+                }
             }
-            _ => {}
-        }
-        if out_chars >= 8192 {
-            break;
+            c => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
     out
@@ -306,23 +366,138 @@ pub fn slugify_app_id(app_name: &str) -> String {
 /// or `unix:abstract=...,guid=...`). Returns the socket path or
 /// abstract name for the transport to connect to.
 pub fn parse_session_bus_address(addr: &str) -> Option<String> {
-    if addr.len() > 4096 {
+    if addr.len() > 4096
+        // Whitespace is not part of the address grammar (a
+        // space inside a value is percent-encoded): padded
+        // `;`-parts or values are refused, not trimmed into
+        // a socket the address did not canonically name.
+        || addr.chars().any(|c| c.is_whitespace())
+        || addr.chars().any(|c| {
+            // Same extended set as the decoded-value check:
+            // non-unix parts and key names never reach
+            // pct_decode, so a narrower raw check let
+            // U+061C/U+E0041 ride in on them.
+            c.is_control() || (c as u32 & 0xffff) >= 0xfffe
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+        })
+    {
         return None;
     }
-    for part in addr.split(';').take(16) {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("unix:") {
-            for kv in rest.split(',') {
-                if let Some(v) = kv.strip_prefix("path=") {
-                    return (!v.is_empty() && v.len() <= 1024).then(|| v.to_string());
+    // D-Bus address values are percent-escaped; decode strictly
+    // so `%2C` in a path is a comma in the path, not a separator,
+    // and a malformed escape is refused rather than passed on.
+    fn pct_decode(v: &str) -> Option<String> {
+        let bytes = v.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = v.get(i + 1..i + 3)?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
                 }
-                if let Some(v) = kv.strip_prefix("abstract=") {
-                    return (!v.is_empty() && v.len() <= 1024).then(|| format!("@{v}"));
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let s = String::from_utf8(out).ok()?;
+        // Decoded values get the same format-spoof refusal as
+        // the raw address: %E2%80%AE must not smuggle a bidi
+        // override into a socket path past the raw check.
+        if s.chars().any(|c| {
+            c.is_control() || (c as u32 & 0xffff) >= 0xfffe
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+        }) {
+            return None;
+        }
+        Some(s)
+    }
+    let mut found: Option<String> = None;
+    for part in addr.split(';') {
+        if part.is_empty() {
+            return None;
+        }
+        let Some(rest) = part.strip_prefix("unix:") else {
+            continue;
+        };
+        // Exactly one unix address, with exactly one of
+        // path=/abstract= and no duplicate keys: two candidate
+        // sockets is ambiguity, not a fallback list we guess.
+        if found.is_some() {
+            return None;
+        }
+        let mut socket: Option<String> = None;
+        let mut seen_keys: Vec<&str> = Vec::new();
+        for kv in rest.split(',') {
+            let (key, value) = kv.split_once('=')?;
+            if key.is_empty() || seen_keys.contains(&key) {
+                return None;
+            }
+            seen_keys.push(key);
+            match key {
+                "path" | "abstract" => {
+                    if socket.is_some() || value.is_empty() || value.len() > 1024 {
+                        return None;
+                    }
+                    let decoded = pct_decode(value)?;
+                    if decoded.is_empty() || decoded.len() > 1024 {
+                        return None;
+                    }
+                    // Clean shape only: `//`, `.`/`..` components
+                    // and a trailing slash are not the socket
+                    // path the address claims to name.
+                    let clean = !decoded.contains("//")
+                        && !decoded.ends_with('/')
+                        && decoded.split('/').all(|c| c != "." && c != "..");
+                    if !clean {
+                        return None;
+                    }
+                    socket = Some(if key == "path" {
+                        if !decoded.starts_with('/') || decoded.len() <= 1 {
+                            return None;
+                        }
+                        decoded
+                    } else {
+                        format!("@{decoded}")
+                    });
+                }
+                // guid carries no socket but has a canonical
+                // shape: exactly 32 hex digits, unescaped.
+                "guid" => {
+                    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                }
+                // Other keys carry no socket; their values
+                // still must be well-formed escapes.
+                _ => {
+                    pct_decode(value)?;
                 }
             }
         }
+        found = socket;
+        if found.is_none() {
+            return None;
+        }
     }
-    None
+    found
 }
 
 /// Legacy handle kept for the Platform tab. The real server is
@@ -526,7 +701,9 @@ mod tests {
             Some("/run/user/1000/bus".into())
         );
         assert_eq!(
-            parse_session_bus_address("unix:abstract=/tmp/dbus-xyz,guid=abc"),
+            parse_session_bus_address(
+                "unix:abstract=/tmp/dbus-xyz,guid=0123456789abcdef0123456789abcdef"
+            ),
             Some("@/tmp/dbus-xyz".into())
         );
         assert_eq!(parse_session_bus_address("tcp:host=localhost"), None);
@@ -579,9 +756,168 @@ mod tests {
     }
 
     #[test]
+    fn proof75_bus_address_decoded_format_and_shape() {
+        for bad in [
+            "unix:path=/run/%E2%80%AEbus",
+            "unix:path=/run/%E2%80%8Bbus",
+            "unix:path=//run/bus",
+            "unix:path=/run/../bus",
+            "unix:path=/run/./bus",
+            "unix:path=/run/bus/",
+            "unix:abstract=foo/../bar",
+            "unix:path=/run/bus,guid=%E2%80%AE",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/user/1000/bus"),
+            Some("/run/user/1000/bus".into())
+        );
+    }
+
+    #[test]
     fn mac_payload_levels() {
         let p = mac_payload(&sample_notification());
         assert_eq!(p.interruption_level, "timeSensitive");
         assert_eq!(p.identifier, "crabby-notifications-1");
+    }
+
+    #[test]
+    fn proof53_bus_address_strict() {
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/user/1000/bus%2Cguid%3Dx"),
+            Some("/run/user/1000/bus,guid=x".into())
+        );
+        assert_eq!(
+            parse_session_bus_address(
+                "unix:abstract=%2Ftmp%2Fdbus-xyz,guid=0123456789abcdef0123456789abcdef"
+            ),
+            Some("@/tmp/dbus-xyz".into())
+        );
+        for bad in [
+            "unix:path=relative/bus",
+            "unix:path=/run/bus,path=/other/bus",
+            "unix:path=/run/bus,abstract=/tmp/x",
+            "unix:path=/run/%zz/bus",
+            "unix:path=/run/%2/bus",
+            "unix:path=/run/bus\u{200b}",
+            "unix:path=/run/bus\u{1}",
+            "unix:path=/run/bus,",
+            "unix:,path=/run/bus",
+            "unix:path=/run/bus;unix:path=/other/bus",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        // A later well-formed address after a non-unix one is fine.
+        assert_eq!(
+            parse_session_bus_address("tcp:host=localhost;unix:path=/run/bus"),
+            Some("/run/bus".into())
+        );
+    }
+    #[test]
+    fn proof121_bus_address_padding_and_guid_shape() {
+        // Whitespace padding is not part of the D-Bus address
+        // grammar (a space in a value is percent-encoded);
+        // padded parts/values are refused, not trimmed into a
+        // socket the address did not canonically name.
+        for bad in [
+            " unix:path=/run/bus",
+            "unix:path=/run/bus ",
+            "tcp:host=localhost; unix:path=/run/bus",
+            "unix:path=/run/bus; tcp:host=localhost",
+            "unix:abstract= foo",
+            "unix:path=/run/bus, guid=0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        // Percent-encoded space in a path stays valid.
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/a%20b/bus"),
+            Some("/run/a b/bus".into())
+        );
+        // guid is exactly 32 hex digits when present.
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/bus,guid=0123456789abcdef0123456789ABCDEF"),
+            Some("/run/bus".into())
+        );
+        for bad in [
+            "unix:path=/run/bus,guid=abc",
+            "unix:path=/run/bus,guid=",
+            "unix:path=/run/bus,guid=0123456789abcdef0123456789abcdeg",
+            "unix:path=/run/bus,guid=0123456789abcdef0123456789abcdef0",
+            "unix:path=/run/bus,guid=%30%31%32%33%34%35%36%37%38%39%61%62%63%64%65%66%30%31%32%33%34%35%36%37%38%39%61%62%63%64%65%66",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+    }
+    #[test]
+    fn proof93_bus_address_raw_extended_format_refused() {
+        for bad in [
+            "tcp:host=evil\u{61c};unix:path=/run/bus",
+            "unix:path=/run/bus,guid\u{e0041}=abc",
+            "unix:path=/run/bus,foo=bar\u{180b}",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                parse_session_bus_address(&format!("unix:path=/tmp/a{c}b")).is_none(),
+                "{c:?} accepted"
+            );
+        }
+        assert!(
+            parse_session_bus_address("unix:path=/tmp/a%F0%93%90%B0b").is_none(),
+            "pct-decoded U+13430 accepted"
+        );
+        for c in ['x'] {}
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+
+    #[test]
+    fn proof177_markup_known_tags_and_numeric_entities() {
+        assert_eq!(strip_markup("<b>hi</b> &amp; bye"), "hi & bye");
+        assert_eq!(strip_markup("<a href=\"https://x\">link</a>"), "link");
+        // Unknown tags and a bare '<' are sender text, not markup
+        // to swallow: math/comparison bodies must survive whole.
+        assert_eq!(strip_markup("a < b > c"), "a < b > c");
+        assert_eq!(
+            strip_markup("<unknown>hi</unknown>"),
+            "<unknown>hi</unknown>"
+        );
+        assert_eq!(strip_markup("<b>hi"), "<b>hi");
+        assert_eq!(strip_markup("x <img src=\"y\""), "x <img src=\"y\"");
+        // Numeric entities decode single-pass, but never into
+        // control/format characters.
+        assert_eq!(strip_markup("&#65;&#x42;"), "AB");
+        assert_eq!(strip_markup("&amp;#65;"), "&#65;");
+        assert_eq!(strip_markup("&#x202e;evil"), "&#x202e;evil");
+        assert_eq!(strip_markup("&#0;"), "&#0;");
+        assert_eq!(strip_markup("&#x110000;"), "&#x110000;");
     }
 }

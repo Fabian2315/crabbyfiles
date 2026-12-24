@@ -808,7 +808,11 @@ pub fn organize_pages(data: &[u8], plan: &PagePlan) -> Result<OrganizeOutcome> {
                 let base_rotate = inherited_value(page_obj, &objects, "Rotate")
                     .and_then(|v| v.trim().parse::<i32>().ok())
                     .unwrap_or(0);
-                let rot = normalize_rotation(base_rotate + rotate_delta);
+                // i64 math: a hostile /Rotate near i32::MAX
+                // plus a delta overflowed i32 (panic/wrap).
+                let rot = normalize_rotation(
+                    (base_rotate as i64 + rotate_delta as i64).rem_euclid(360) as i32,
+                );
                 new_dict = dict_set(&new_dict, "Parent", &format!("{pages_root} 0 R"))?;
                 new_dict = if rot == 0 {
                     dict_remove(&new_dict, "Rotate")?.0

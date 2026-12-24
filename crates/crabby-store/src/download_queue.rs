@@ -148,11 +148,9 @@ pub struct DownloadQueue {
 }
 
 fn valid_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= 32
-        && version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    // Canonical manifest version only: "..", "+", "01.0.0"
+    // are not versions a verified manifest can carry.
+    crate::Version::parse(version).is_some_and(|v| v.raw == version)
 }
 
 impl DownloadQueue {
@@ -357,7 +355,9 @@ impl DownloadQueue {
     pub fn fail(&mut self, app_id: &str, reason: &str) -> Result<QueueEntry, String> {
         if reason.trim().is_empty()
             || reason.chars().count() > 200
-            || reason.chars().any(|c| c.is_control())
+            || reason
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
         {
             return Err("failure reason must be 1..=200 chars, no control characters".into());
         }
@@ -387,6 +387,15 @@ impl DownloadQueue {
                 entry.state.token()
             ));
         }
+        if entry.downloaded_bytes != entry.total_bytes || entry.integrity != IntegrityState::SizeOk
+        {
+            return Err(format!(
+                "{app_id} is not size-complete ({}/{} bytes, integrity {}); refusing to verify",
+                entry.downloaded_bytes,
+                entry.total_bytes,
+                entry.integrity.token()
+            ));
+        }
         if hash_ok {
             entry.integrity = IntegrityState::HashOk;
             entry.state = QueueState::Ready;
@@ -414,9 +423,8 @@ impl DownloadQueue {
                 if parts.len() != 3 {
                     return Err("enqueue needs enqueue:<app-id>:<version>:<bytes>".into());
                 }
-                let bytes: u64 = parts[2]
-                    .parse()
-                    .map_err(|_| format!("enqueue bytes {:?} is not a count", parts[2]))?;
+                let bytes: u64 = crate::parse_canonical_u64(parts[2])
+                    .ok_or_else(|| format!("enqueue bytes {:?} is not a count", parts[2]))?;
                 self.enqueue(parts[0], parts[1], bytes, 0, 3, at_unix)
             }
             "start" => self.start(rest, 2),
@@ -427,9 +435,8 @@ impl DownloadQueue {
                 let (app, bytes) = rest
                     .rsplit_once(':')
                     .ok_or("progress needs progress:<app-id>:<bytes>")?;
-                let bytes: u64 = bytes
-                    .parse()
-                    .map_err(|_| format!("progress bytes {bytes:?} is not a count"))?;
+                let bytes: u64 = crate::parse_canonical_u64(bytes)
+                    .ok_or_else(|| format!("progress bytes {bytes:?} is not a count"))?;
                 self.progress(app, bytes)
             }
             "fail" => {
@@ -452,7 +459,7 @@ impl DownloadQueue {
             .iter()
             .filter(|e| !e.state.is_terminal())
             .map(|e| e.remaining_bytes())
-            .sum();
+            .fold(0u64, u64::saturating_add);
         format!(
             "{} queue entr(ies), {} active, {} byte(s) remaining (state only; nothing downloads here)",
             self.entries.len(),
@@ -471,7 +478,7 @@ impl DownloadQueue {
             .iter()
             .filter(|e| !e.state.is_terminal() && e.state != QueueState::Failed)
             .map(|e| e.remaining_bytes())
-            .sum();
+            .fold(0u64, u64::saturating_add);
         Ok(remaining.div_ceil(bytes_per_sec))
     }
 
@@ -535,10 +542,18 @@ impl DownloadQueue {
                 return Err("download-queue file exceeds the entry bound".into());
             }
             let num = |i: usize| -> Result<u64, String> {
-                parts[i]
+                let value: u64 = parts[i]
                     .parse()
-                    .map_err(|_| format!("queue record {line:?} has a bad number"))
+                    .map_err(|_| format!("queue record {line:?} has a bad number"))?;
+                if value.to_string() != parts[i] {
+                    return Err(format!("queue record {line:?} has a bad number"));
+                }
+                Ok(value)
             };
+            let attempts = u32::try_from(num(6)?)
+                .map_err(|_| format!("queue record {line:?} has a bad number"))?;
+            let max_attempts = u32::try_from(num(7)?)
+                .map_err(|_| format!("queue record {line:?} has a bad number"))?;
             let entry = QueueEntry {
                 app_id: parts[0].to_string(),
                 version: parts[1].to_string(),
@@ -546,14 +561,15 @@ impl DownloadQueue {
                 downloaded_bytes: num(3)?,
                 state: QueueState::parse(parts[4])?,
                 integrity: IntegrityState::parse(parts[5])?,
-                attempts: num(6)? as u32,
-                max_attempts: num(7)? as u32,
+                attempts,
+                max_attempts,
                 priority: parts[8]
                     .parse()
                     .map_err(|_| format!("queue record {line:?} has a bad priority"))?,
                 enqueued_at: num(9)?,
                 last_error: parts[10].replace("%7C", "|").replace("%25", "%"),
             };
+            let complete = entry.downloaded_bytes == entry.total_bytes;
             if !crate::state::valid_app_id(&entry.app_id)
                 || !valid_version(&entry.version)
                 || entry.total_bytes == 0
@@ -561,9 +577,34 @@ impl DownloadQueue {
                 || entry.max_attempts == 0
                 || entry.max_attempts > MAX_ATTEMPTS_CAP
                 || entry.attempts > entry.max_attempts
-                || (entry.state == QueueState::Ready && entry.integrity != IntegrityState::HashOk)
+                || !(-100..=100).contains(&entry.priority)
+                || entry.priority.to_string() != parts[8]
+                || entry.last_error.chars().count() > 200
+                || entry
+                    .last_error
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+                // Ready means size AND hash verified; Verifying
+                // means size-complete awaiting the hash verdict.
+                || (entry.state == QueueState::Ready
+                    && (!complete || entry.integrity != IntegrityState::HashOk))
+                || (entry.state == QueueState::Verifying
+                    && (!complete || entry.integrity != IntegrityState::SizeOk))
+                || (entry.integrity == IntegrityState::HashOk
+                    && entry.state != QueueState::Ready)
             {
                 return Err(format!("queue record {line:?} is invalid"));
+            }
+            if !entry.state.is_terminal()
+                && queue
+                    .entries
+                    .iter()
+                    .any(|e| e.app_id.eq_ignore_ascii_case(&entry.app_id) && !e.state.is_terminal())
+            {
+                return Err(format!(
+                    "download-queue file repeats a non-terminal entry for {:?}",
+                    entry.app_id
+                ));
             }
             queue.entries.push(entry);
         }
@@ -605,6 +646,12 @@ pub fn load_queue(home: &Path) -> Result<Option<DownloadQueue>, String> {
 }
 
 pub fn save_queue(home: &Path, queue: &DownloadQueue) -> Result<PathBuf, String> {
+    let encoded = queue.encode();
+    match DownloadQueue::decode(&encoded) {
+        Ok(round_trip) if round_trip == *queue => {}
+        Ok(_) => return Err("download queue does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("download queue is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = queue_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -631,8 +678,7 @@ pub fn save_queue(home: &Path, queue: &DownloadQueue) -> Result<PathBuf, String>
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(queue.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -688,6 +734,32 @@ mod tests {
         assert_eq!(q.entries[1].downloaded_bytes, 0);
         assert!(q.eta_secs(0).is_err());
         assert!(q.eta_secs(1000).unwrap() >= 2);
+    }
+
+    #[test]
+    fn proof51_ready_requires_complete_and_decode_bounds_are_real() {
+        // Ready/Verifying with zero of 100 bytes is not ready:
+        // size and hash must both be recorded complete.
+        for state in ["ready|hash-ok", "verifying|size-ok", "verifying|unknown"] {
+            let text = format!(
+                "crabby-store-download-queue v1\nentry: com.example.app|1.0.0|100|0|{state}|1|3|0|0|\n"
+            );
+            assert!(DownloadQueue::decode(&text).is_err(), "{state}");
+        }
+        // Attempts must not wrap through u32, priority keeps
+        // the enqueue bound, duplicate non-terminal entries
+        // and junk versions refuse.
+        for bad in [
+            "entry: com.example.app|1.0.0|100|0|queued|unknown|4294967297|4294967297|0|0|",
+            "entry: com.example.app|1.0.0|100|0|queued|unknown|0|3|2147483647|0|",
+            "entry: com.example.app|..|100|0|queued|unknown|0|3|0|0|",
+            "entry: com.example.app|01.0.0|100|0|queued|unknown|0|3|0|0|",
+        ] {
+            let text = format!("crabby-store-download-queue v1\n{bad}\n");
+            assert!(DownloadQueue::decode(&text).is_err(), "{bad}");
+        }
+        let dup = "crabby-store-download-queue v1\n                   entry: com.example.app|1.0.0|100|0|queued|unknown|0|3|0|0|\n                   entry: com.example.app|1.0.0|100|0|active|unknown|1|3|0|0|\n";
+        assert!(DownloadQueue::decode(dup).is_err());
     }
 
     #[test]

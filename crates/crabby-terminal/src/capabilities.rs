@@ -206,7 +206,11 @@ impl Support {
     pub fn merge(self, other: Support) -> Support {
         match (self, other) {
             (Support::Confirmed, _) | (_, Support::Confirmed) => Support::Confirmed,
-            (Support::No, Support::Advertised) | (Support::Advertised, Support::No) => Support::No,
+            // A proven `No` beats advertisement *and* absence of
+            // evidence: merging in `Unknown` (e.g. an
+            // unrecognised DECRQM status) must not resurrect a
+            // feature the terminal disowned (proof round 10).
+            (Support::No, _) | (_, Support::No) => Support::No,
             (a, b) => a.max(b),
         }
     }
@@ -218,9 +222,13 @@ impl Support {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     support: Vec<(Feature, Support)>,
-    /// `TERM` value or XTVERSION name, when known. Bounded and
-    /// control-free (sanitised on construction).
+    /// Terminal program name (`TERM_PROGRAM` / XTVERSION),
+    /// when known. Bounded and control-free.
     pub terminal_name: Option<String>,
+    /// The `TERM` value itself, kept separate from
+    /// `terminal_name`: conflating them exported
+    /// `TERM=WezTerm` to children (proof round 4).
+    pub term: Option<String>,
     /// Version string from XTVERSION / `TERM_PROGRAM_VERSION`.
     pub terminal_version: Option<String>,
     /// Colour depth implied by the strongest colour feature:
@@ -236,6 +244,7 @@ impl Default for Capabilities {
                 .map(|&f| (f, Support::Unknown))
                 .collect(),
             terminal_name: None,
+            term: None,
             terminal_version: None,
             color_depth_bits: 0,
         }
@@ -307,7 +316,7 @@ impl Capabilities {
     /// Values are bounded and control-free by construction.
     pub fn child_env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
-        let term = match &self.terminal_name {
+        let term = match &self.term {
             Some(name) if is_sane_term(name) => name.clone(),
             _ if self.usable(Feature::Palette256) || self.usable(Feature::TrueColor) => {
                 "xterm-256color".to_string()
@@ -344,7 +353,7 @@ pub fn is_sane_term(value: &str) -> bool {
 pub fn sanitize_terminal_text(value: &str) -> String {
     let mut out: String = value
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(128)
         .collect();
     out = out.trim().to_string();
@@ -357,11 +366,35 @@ pub fn sanitize_terminal_text(value: &str) -> String {
 /// conventions. Unknown terminals yield `Unknown`, not `No` —
 /// absence of evidence is not evidence of absence.
 pub fn from_env(env: &[(String, String)]) -> Capabilities {
-    let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    // Duplicate keys with different values are ambiguous
+    // evidence (TERM=xterm-kitty + TERM=dumb): the key is
+    // treated as absent rather than first-wins.
+    let get = |key: &str| {
+        let mut values = env
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str());
+        let first = values.next()?;
+        if values.any(|v| v != first) {
+            None
+        } else {
+            Some(first)
+        }
+    };
     let mut caps = Capabilities::default();
+    let term_ambiguous = {
+        let mut values = env
+            .iter()
+            .filter(|(k, _)| k == "TERM")
+            .map(|(_, v)| v.as_str());
+        match values.next() {
+            Some(first) => values.any(|v| v != first),
+            None => false,
+        }
+    };
     let term = get("TERM").unwrap_or("");
     if is_sane_term(term) {
-        caps.terminal_name = Some(term.to_string());
+        caps.term = Some(term.to_string());
     }
     if let Some(program) = get("TERM_PROGRAM") {
         let clean = sanitize_terminal_text(program);
@@ -376,8 +409,22 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
         }
     }
 
-    let term_lower = term.to_ascii_lowercase();
-    let family = |needle: &str| term_lower.contains(needle);
+    // Family inference only from a sane TERM: an insane value
+    // (controls/metachars) with a kitty-shaped component must
+    // not advertise kitty graphics/OSC 52.
+    let term_lower = if is_sane_term(term) {
+        term.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    // Family detection is component-wise, never substring:
+    // `notkitty` / `xterm-kittyevil` must not advertise kitty
+    // graphics or OSC 52 clipboard (proof round 10).
+    let family = |needle: &str| {
+        term_lower
+            .split('-')
+            .any(|component| component == needle || (needle == "iterm" && component == "iterm2"))
+    };
 
     if family("256color")
         || family("kitty")
@@ -469,7 +516,7 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
             caps.observe(Feature::Dim, Support::Advertised);
         }
     }
-    if family("dumb") || term.is_empty() {
+    if family("dumb") || (term.is_empty() && !term_ambiguous) {
         // A dumb terminal is a positive statement: no colour, no
         // modes. Record No so negotiation picks fallbacks instead
         // of trying and garbling.
@@ -502,12 +549,24 @@ pub struct DeviceAttributes {
 /// and log replay). Returns `None` when the shape is not a DA
 /// response at all. Bounded: at most 64 feature codes.
 pub fn parse_da1(input: &[u8]) -> Option<DeviceAttributes> {
-    let params = csi_response_params(input, b'c', Some(b'?'))?;
+    let params = csi_response_params(input, b'c', b'?')?;
+    if params.len() > 65 {
+        // Over-cap feature lists refuse whole; truncating to
+        // 64 silently dropped the tail of the response.
+        return None;
+    }
     let mut iter = params.into_iter();
-    let conformance = iter.next().flatten();
-    let features: Vec<u32> = iter.flatten().take(64).collect();
+    let conformance = iter.next()?;
+    let features: Vec<u32> = iter.collect();
+    let mut seen: Vec<u32> = Vec::new();
+    for feature in &features {
+        if seen.contains(feature) {
+            return None;
+        }
+        seen.push(*feature);
+    }
     Some(DeviceAttributes {
-        conformance,
+        conformance: Some(conformance),
         features,
     })
 }
@@ -524,11 +583,16 @@ pub struct SecondaryDa {
 }
 
 pub fn parse_da2(input: &[u8]) -> Option<SecondaryDa> {
-    let params = csi_response_params(input, b'c', Some(b'>'))?;
+    let params = csi_response_params(input, b'c', b'>')?;
+    if params.len() > 3 {
+        // DA2 is exactly type;version;extra — extra fields are
+        // a different (or hostile) response, not padding.
+        return None;
+    }
     Some(SecondaryDa {
-        terminal_type: params.first().copied().flatten(),
-        version: params.get(1).copied().flatten(),
-        extra: params.get(2).copied().flatten(),
+        terminal_type: params.first().copied(),
+        version: params.get(1).copied(),
+        extra: params.get(2).copied(),
     })
 }
 
@@ -566,7 +630,9 @@ pub enum ModeStatus {
 impl ModeStatus {
     pub fn support(self) -> Support {
         match self {
-            ModeStatus::NotRecognised => Support::No,
+            // Permanently reset can never be set: it is a
+            // proven No, not a confirmation (proof 14).
+            ModeStatus::NotRecognised | ModeStatus::PermanentlyReset => Support::No,
             ModeStatus::Other(_) => Support::Unknown,
             _ => Support::Confirmed,
         }
@@ -585,8 +651,24 @@ pub fn parse_decrqm(input: &[u8]) -> Option<(u32, ModeStatus)> {
     let body = body.strip_suffix("$y")?;
     let body = body.strip_prefix('?').unwrap_or(body);
     let mut parts = body.split(';');
-    let mode: u32 = parts.next()?.parse().ok()?;
-    let status: u32 = parts.next()?.parse().ok()?;
+    // Canonical decimal only, mode in the registry domain:
+    // `+2026`, `02026` and mode 100000 are not DECRQM replies
+    // any terminal sends (proof round 10).
+    let canonical = |raw: &str| -> Option<u32> {
+        if raw.is_empty()
+            || raw.len() > 5
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+            || (raw.len() > 1 && raw.starts_with('0'))
+        {
+            return None;
+        }
+        raw.parse().ok()
+    };
+    let mode: u32 = canonical(parts.next()?)?;
+    if mode > crate::mode_report::MAX_MODE_NUMBER {
+        return None;
+    }
+    let status: u32 = canonical(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -607,7 +689,14 @@ pub fn parse_decrqm(input: &[u8]) -> Option<(u32, ModeStatus)> {
 /// map. Unknown modes are ignored (not an error).
 pub fn apply_decrqm(caps: &mut Capabilities, mode: u32, status: ModeStatus) {
     if let Some(feature) = Feature::from_dec_mode(mode) {
-        caps.observe(feature, status.support());
+        // A query answer of not-recognised / permanently
+        // reset is authoritative: merging let a stale
+        // Confirmed beat it (proof 14).
+        if status.support() == Support::No {
+            caps.set(feature, Support::No);
+        } else {
+            caps.observe(feature, status.support());
+        }
     }
 }
 
@@ -616,14 +705,15 @@ pub fn apply_decrqm(caps: &mut Capabilities, mode: u32, status: ModeStatus) {
 /// `(name, version)`; either may be empty-string-free `None`.
 pub fn parse_xtversion(input: &[u8]) -> Option<(String, Option<String>)> {
     let text = String::from_utf8_lossy(input);
+    // The DCS introducer and ST terminator are part of the
+    // response: bare text is not an XTVERSION reply, however
+    // name-shaped it looks (proof round 10).
     let body = text
         .strip_prefix("\x1bP>|")
-        .or_else(|| text.strip_prefix("\x1bP> |"))
-        .unwrap_or(&text);
+        .or_else(|| text.strip_prefix("\x1bP> |"))?;
     let body = body
         .strip_suffix("\x1b\\")
-        .or_else(|| body.strip_suffix('\u{9c}'))
-        .unwrap_or(body);
+        .or_else(|| body.strip_suffix('\u{9c}'))?;
     let body = sanitize_terminal_text(body);
     if body.is_empty() {
         return None;
@@ -652,52 +742,47 @@ pub fn parse_xtversion(input: &[u8]) -> Option<(String, Option<String>)> {
     Some((body, None))
 }
 
-/// Extract CSI parameters from a response of the given final byte
-/// and private marker, tolerating a missing introducer. Reuses the
-/// `vt` scanner so caps and saturation match the rest of the
-/// crate.
-fn csi_response_params(
-    input: &[u8],
-    final_byte: u8,
-    marker: Option<u8>,
-) -> Option<Vec<Option<u32>>> {
-    let report = crate::vt::scan(input);
-    for sequence in &report.sequences {
-        if sequence.final_byte == Some(final_byte)
-            && (marker.is_none() || sequence.private_marker == marker)
-        {
-            return Some(sequence.csi_params(input));
-        }
-    }
-    // Bare parameter list, e.g. "?62;4;22" from a log.
-    let text = std::str::from_utf8(input).ok()?.trim();
-    let text = match marker {
-        Some(b'?') => text.strip_prefix('?')?,
-        Some(b'>') => text.strip_prefix('>')?,
-        _ => text,
+/// Extract CSI parameters from a response of the given final
+/// byte and private marker. The input must be exactly one
+/// response — full `ESC [ … c`, C1 `0x9B … c`, or the bare
+/// marker+parameters log form — with canonical decimal fields
+/// in range. Embedded/trailing junk, empty or colon fields,
+/// leading zeros and saturating values refuse: scanning for
+/// a DA-shaped sequence inside arbitrary text let surrounding
+/// output forge a capability response.
+fn csi_response_params(input: &[u8], final_byte: u8, marker: u8) -> Option<Vec<u32>> {
+    let params: &[u8] = if let Some(rest) = input.strip_prefix(&[0x1b, b'[']) {
+        let rest = rest.strip_suffix(&[final_byte])?;
+        rest.strip_prefix(&[marker])?
+    } else if let Some(rest) = input.strip_prefix(&[0x9b]) {
+        let rest = rest.strip_suffix(&[final_byte])?;
+        rest.strip_prefix(&[marker])?
+    } else {
+        // Bare parameter list, e.g. "?62;4;22" from a log.
+        input.strip_prefix(&[marker])?
     };
-    if text.is_empty()
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b';' || b == b':')
-    {
+    if params.is_empty() || params.len() > 512 {
         return None;
     }
-    Some(
-        text.split(';')
-            .take(65)
-            .map(|field| {
-                if field.is_empty() {
-                    None
-                } else {
-                    field
-                        .parse::<u32>()
-                        .ok()
-                        .map(|v| v.min(crate::vt::MAX_PARAM_VALUE))
-                }
-            })
-            .collect(),
-    )
+    let mut out = Vec::new();
+    for field in params.split(|b| *b == b';') {
+        if field.is_empty()
+            || field.len() > 5
+            || !field.iter().all(|b| b.is_ascii_digit())
+            || (field.len() > 1 && field[0] == b'0')
+        {
+            return None;
+        }
+        let value: u32 = std::str::from_utf8(field).ok()?.parse().ok()?;
+        if value > crate::vt::MAX_PARAM_VALUE {
+            return None;
+        }
+        out.push(value);
+        if out.len() > 65 {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// What a caller wants, and what to do without it. Negotiation is
@@ -729,9 +814,16 @@ pub fn negotiate(caps: &Capabilities, requirements: &[Requirement]) -> Negotiati
         if caps.usable(requirement.feature) {
             continue;
         }
-        if requirement.fallback.is_empty() {
-            unsupported.push(requirement.feature);
-        } else {
+        // A whitespace-only fallback is no fallback, and a
+        // feature listed twice is still one missing feature.
+        if requirement.fallback.trim().is_empty() {
+            degraded.retain(|(f, _)| *f != requirement.feature);
+            if !unsupported.contains(&requirement.feature) {
+                unsupported.push(requirement.feature);
+            }
+        } else if !unsupported.contains(&requirement.feature)
+            && !degraded.iter().any(|(f, _)| *f == requirement.feature)
+        {
             degraded.push((requirement.feature, requirement.fallback));
         }
     }

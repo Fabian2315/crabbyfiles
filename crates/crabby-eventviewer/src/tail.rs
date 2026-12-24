@@ -15,7 +15,9 @@ pub struct TailWatcher {
     source_id: String,
     offset: u64,
     inode: Option<u64>,
-    partial: String,
+    // Held as bytes: a multi-byte UTF-8 sequence split across
+    // polls must decode whole, never as replacement chars.
+    partial: Vec<u8>,
     next_id: u64,
 }
 
@@ -56,7 +58,7 @@ impl TailWatcher {
             source_id: source_id.to_string(),
             offset: if from_start { 0 } else { meta.len() },
             inode: inode_of(path),
-            partial: String::new(),
+            partial: Vec::new(),
             next_id: 1,
         })
     }
@@ -101,7 +103,14 @@ impl TailWatcher {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0o4000); // O_NONBLOCK
+            // O_NONBLOCK raw value (no libc dep): Linux/Android
+            // 0o4000, macOS/BSD 0x0004. The Linux value is
+            // O_EXCL on macOS, so a FIFO would block the open.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let nonblock = 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let nonblock = 0x0004;
+            opts.custom_flags(nonblock);
         }
         let mut f = opts
             .open(&self.path)
@@ -139,25 +148,28 @@ impl TailWatcher {
             .read_to_end(&mut buf)
             .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
         self.offset += buf.len() as u64;
-        let text = format!("{}{}", self.partial, String::from_utf8_lossy(&buf));
-        let (mut complete, mut rest) = match text.rfind('\n') {
-            Some(i) => (text[..=i].to_string(), text[i + 1..].to_string()),
-            None => (String::new(), text),
+        let mut data = std::mem::take(&mut self.partial);
+        data.extend_from_slice(&buf);
+        let (complete_bytes, mut rest) = match data.iter().rposition(|b| *b == b'\n') {
+            Some(i) => (data[..=i].to_vec(), data[i + 1..].to_vec()),
+            None => (Vec::new(), data),
         };
+        let mut complete = String::from_utf8_lossy(&complete_bytes).into_owned();
         // A never-terminated line must not grow without bound across
         // polls: flush MAX_PARTIAL-sized chunks as events and retain
-        // at most MAX_PARTIAL bytes of partial line.
+        // at most MAX_PARTIAL bytes of partial line. Cuts back off
+        // UTF-8 continuation bytes so a sequence is never split.
         while rest.len() > MAX_PARTIAL {
             let mut cut = MAX_PARTIAL;
-            while cut > 0 && !rest.is_char_boundary(cut) {
+            while cut > 0 && (rest[cut] & 0xc0) == 0x80 {
                 cut -= 1;
             }
             if cut == 0 {
                 break;
             }
-            complete.push_str(&rest[..cut]);
+            complete.push_str(&String::from_utf8_lossy(&rest[..cut]));
             complete.push('\n');
-            rest = rest[cut..].to_string();
+            rest = rest[cut..].to_vec();
         }
         self.partial = rest;
         let mut events = parse_log_text(&complete, &self.source_id);
@@ -272,6 +284,43 @@ mod chunk3_tail_tests {
         drop(f);
         let _ = w.poll().unwrap();
         assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod proof132_tail_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn proof132_utf8_split_across_polls() {
+        let p =
+            std::env::temp_dir().join(format!("crabby-ev-tail-utf8-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, b"").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        // 'é' = 0xC3 0xA9 split across two polls must decode as é,
+        // never as replacement chars minted from half a sequence.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"caf\xc3").unwrap();
+        drop(f);
+        assert!(w.poll().unwrap().events.is_empty());
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"\xa9 open\n").unwrap();
+        drop(f);
+        let b = w.poll().unwrap();
+        assert_eq!(b.events.len(), 1);
+        assert!(
+            b.events[0].message.contains("café open"),
+            "{}",
+            b.events[0].message
+        );
+        assert!(
+            !b.events[0].message.contains('\u{fffd}'),
+            "{}",
+            b.events[0].message
+        );
         let _ = std::fs::remove_file(&p);
     }
 }

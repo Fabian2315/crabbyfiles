@@ -19,6 +19,8 @@
 
 pub mod agent;
 pub mod attachments;
+pub mod date_picker;
+pub mod dedup;
 pub mod editing;
 pub mod enex;
 pub mod i18n;
@@ -31,6 +33,8 @@ pub mod links;
 pub mod markdown;
 pub mod model;
 pub mod persist;
+pub mod prefs;
+pub mod reminder_daemon;
 pub mod transport;
 pub use crabby_suite_ui::png;
 pub mod search;
@@ -43,6 +47,12 @@ pub use agent::{
 pub use attachments::{
     audit as audit_attachments, embed_markdown, referenced_paths, safe_file_name, sha256_hex,
     verify as verify_attachment, AttachmentReport, Integrity,
+};
+pub use date_picker::{DatePicker, PickerDay, MONTH_NAMES, WEEKDAY_HEADERS};
+pub use dedup::{
+    apply_merge as apply_dedup_merge, find_duplicates, normalize_tokens,
+    plan_merge as plan_dedup_merge, DedupReport, MergePlan, MergeReport, NearPair,
+    DEFAULT_THRESHOLD_MILLI as DEDUP_DEFAULT_THRESHOLD_MILLI,
 };
 pub use editing::EditorBuffer;
 pub use enex::{
@@ -57,7 +67,9 @@ pub use links::{
     rewrite_inbound_links, rewrite_link_target, Backlink, RelatedNote, RenameReport, RenameSkip,
     Resolution, ResolvedLink, RestoreReport, WikiLink,
 };
-pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
+pub use markdown::{
+    blocks_to_markdown, is_safe_link_target, parse_inline, parse_markdown, Align, Block, Span,
+};
 pub use model::{
     demo_store, diff_bodies, valid_reminder_at, Attachment, Id, LibraryStats, Note, NoteRevision,
     NoteTemplate, Notebook, Reminder, ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff,
@@ -73,6 +85,19 @@ pub use persist::{
     ImportedAttachment, ImportedNote, StoreError,
 };
 pub use png::encode_png_argb;
+pub use prefs::{
+    load_prefs, prefs_path_for, save_prefs, NotesPrefs, PanelPref, ThemePref, WindowSize,
+    MAX_LIST_SCROLL, MAX_PREFS_BYTES, MAX_WINDOW_DIMENSION, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
+pub use reminder_daemon::{
+    default_notify_store, ledger_path_for as reminder_ledger_path, load_ledger,
+    lock_path_for as reminder_lock_path, notification_text, overdue_label, plan_tick,
+    run_daemon as run_reminder_daemon, run_tick as run_reminder_tick, save_ledger, DaemonLock,
+    DeliveryKind, DueReminder, FireRecord, LedgerEntry, LedgerOutcome, NotificationsStoreSink,
+    ReminderDaemonConfig, ReminderLedger, ReminderSink, TickPlan, TickReport,
+    DEFAULT_CATCH_UP_SECS, DEFAULT_MAX_PER_TICK, MAX_CATCH_UP_SECS, MAX_INTERVAL_SECS,
+    MAX_LEDGER_BYTES, MAX_LEDGER_ENTRIES, MAX_PER_TICK, MIN_INTERVAL_SECS,
+};
 pub use search::{
     normalize_notebook_name, parse_query, phrase_occurrences, FieldFilter, FilterContext, Hit,
     ParsedQuery, SearchIndex, WordCmp,

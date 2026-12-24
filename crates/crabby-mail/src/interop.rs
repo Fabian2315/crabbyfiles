@@ -16,8 +16,9 @@
 //! user reviews and queues it like any other mail.
 
 use crate::{
-    base64_encode, format_date_full, parse_mime_message, Address, Attachment, ComposeDraft, Flags,
-    MailStore, Message,
+    base64_encode, encode_quoted_printable, format_date_full, mime_filename_param,
+    parse_mime_message, sanitize_attachment_filename, text_body_needs_quoted_printable, Address,
+    Attachment, ComposeDraft, Flags, MailStore, Message,
 };
 
 /// Largest mbox/.eml import accepted in one call (hostile-file
@@ -40,38 +41,69 @@ fn header_safe(value: &str) -> String {
 
 fn encode_header_value(value: &str) -> String {
     let value = header_safe(value);
-    if value.is_ascii() {
+    // ASCII with no encoded-word lookalike and no unfoldable
+    // token goes out raw; anything else is RFC 2047 B-encoded
+    // in <=45-byte chunks split on scalar boundaries (a chunk
+    // boundary inside a UTF-8 sequence would decode to
+    // replacement characters in every reader).
+    if value.is_ascii() && !value.contains("=?") && value.split(' ').all(|w| w.len() <= 70) {
         return value;
     }
-    // RFC 2047 B-encoding, chunked so lines stay short.
-    let bytes = value.as_bytes();
-    let mut words = Vec::new();
-    for chunk in bytes.chunks(36) {
-        // Never split a UTF-8 sequence across encoded-words:
-        // back the chunk end up to a char boundary.
-        let mut end = chunk.len();
-        while end > 0 && std::str::from_utf8(&chunk[..end]).is_err() {
-            end -= 1;
+    let mut words: Vec<String> = Vec::new();
+    let mut chunk = String::new();
+    for c in value.chars() {
+        if chunk.len() + c.len_utf8() > 45 && !chunk.is_empty() {
+            words.push(format!("=?UTF-8?B?{}?=", base64_encode(chunk.as_bytes())));
+            chunk = String::new();
         }
-        if end == 0 {
-            end = chunk.len();
-        }
-        words.push(format!("=?UTF-8?B?{}?=", base64_encode(&chunk[..end])));
-        if end < chunk.len() {
-            words.push(format!("=?UTF-8?B?{}?=", base64_encode(&chunk[end..])));
-        }
+        chunk.push(c);
+    }
+    if !chunk.is_empty() || words.is_empty() {
+        words.push(format!("=?UTF-8?B?{}?=", base64_encode(chunk.as_bytes())));
     }
     words.join("\r\n ")
+}
+
+/// A stored Message-ID reduced to the one id that may be
+/// re-emitted inside `<...>`: first token only, no brackets,
+/// whitespace, or controls (`a@x> <spoof@x` exports as `a@x`).
+fn export_message_id(value: &str) -> String {
+    header_safe(value)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['<', '>'])
+        .to_string()
 }
 
 fn address_header(addrs: &[Address]) -> String {
     addrs
         .iter()
-        .map(|a| match &a.name {
-            Some(name) if !name.trim().is_empty() => {
-                format!("{} <{}>", encode_header_value(name), header_safe(&a.email))
+        .map(|a| {
+            // A stored email with list syntax in it must not
+            // become extra recipients on re-import.
+            let email: String = header_safe(&a.email)
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '<' | '>' | ',' | ';'))
+                .collect();
+            match &a.name {
+                Some(name) if !name.trim().is_empty() => {
+                    let name = header_safe(name);
+                    // ASCII specials are quoted (`Doe, John`);
+                    // non-ASCII / lookalikes encode instead.
+                    let display = if name.is_ascii()
+                        && !name.contains("=?")
+                        && name.split(' ').all(|w| w.len() <= 70)
+                        && name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c))
+                    {
+                        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                    } else {
+                        encode_header_value(&name)
+                    };
+                    format!("{display} <{email}>")
+                }
+                _ => email,
             }
-            _ => header_safe(&a.email),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -86,6 +118,25 @@ fn base64_lines(data: &[u8]) -> String {
         out.push_str("\r\n");
     }
     out
+}
+
+/// One text part (headers + blank line + body, no trailing
+/// CRLF added): 8bit normally, quoted-printable when a line
+/// is over-long or carries trailing WSP/controls that raw
+/// export would corrupt.
+fn text_part(ctype: &str, body: &str) -> String {
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    if text_body_needs_quoted_printable(&body) {
+        format!(
+            "Content-Type: {ctype}; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{}",
+            encode_quoted_printable(&body)
+        )
+    } else {
+        format!(
+            "Content-Type: {ctype}; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}",
+            body.replace('\n', "\r\n")
+        )
+    }
 }
 
 /// Serialize a stored message as an RFC 5322 `.eml` document
@@ -104,17 +155,17 @@ pub fn message_to_eml(msg: &Message) -> String {
     push("Subject", encode_header_value(&msg.subject));
     push("Date", rfc2822_date(msg.date_unix));
     if let Some(id) = &msg.message_id_header {
-        push("Message-ID", format!("<{}>", header_safe(id)));
+        push("Message-ID", format!("<{}>", export_message_id(id)));
     }
     if let Some(id) = &msg.in_reply_to {
-        push("In-Reply-To", format!("<{}>", header_safe(id)));
+        push("In-Reply-To", format!("<{}>", export_message_id(id)));
     }
     if !msg.references.is_empty() {
         push(
             "References",
             msg.references
                 .iter()
-                .map(|r| format!("<{}>", header_safe(r)))
+                .map(|r| format!("<{}>", export_message_id(r)))
                 .collect::<Vec<_>>()
                 .join(" "),
         );
@@ -173,13 +224,15 @@ pub fn message_to_eml(msg: &Message) -> String {
             .body_html
             .as_deref()
             .is_some_and(|h| h.contains(&boundary))
+        || msg
+            .attachments
+            .iter()
+            .any(|a| a.filename.contains(&boundary))
     {
         boundary.push_str("-x");
     }
     if msg.attachments.is_empty() && !has_html {
-        out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-        out.push_str(&msg.body_text.replace('\n', "\r\n"));
+        out.push_str(&text_part("text/plain", &msg.body_text));
         if !out.ends_with("\r\n") {
             out.push_str("\r\n");
         }
@@ -194,37 +247,61 @@ pub fn message_to_eml(msg: &Message) -> String {
         out.push_str(&format!(
             "--{boundary}\r\nContent-Type: multipart/alternative; boundary=\"{alt}\"\r\n\r\n"
         ));
-        out.push_str(&format!(
-            "--{alt}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n",
-            msg.body_text.replace('\n', "\r\n")
+        out.push_str(&format!("--{alt}\r\n"));
+        out.push_str(&text_part("text/plain", &msg.body_text));
+        out.push_str("\r\n");
+        out.push_str(&format!("--{alt}\r\n"));
+        out.push_str(&text_part(
+            "text/html",
+            msg.body_html.as_deref().unwrap_or(""),
         ));
-        out.push_str(&format!(
-            "--{alt}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n",
-            msg.body_html.as_deref().unwrap_or("").replace('\n', "\r\n")
-        ));
+        out.push_str("\r\n");
         out.push_str(&format!("--{alt}--\r\n"));
     } else {
-        out.push_str(&format!(
-            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n",
-            msg.body_text.replace('\n', "\r\n")
-        ));
+        out.push_str(&format!("--{boundary}\r\n"));
+        out.push_str(&text_part("text/plain", &msg.body_text));
+        out.push_str("\r\n");
     }
     for att in &msg.attachments {
-        let name = header_safe(&att.filename).replace('"', "'");
-        out.push_str(&format!(
-            "--{boundary}\r\nContent-Type: {}; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n",
-            header_safe(&att.content_type)
-        ));
+        let name = sanitize_attachment_filename(&att.filename);
+        // A stored content type with parameter syntax in it
+        // must not smuggle parameters (or a second type) into
+        // the export; anything but token/token is octet-stream.
+        let ctype = {
+            let raw = header_safe(&att.content_type).to_ascii_lowercase();
+            let token = |x: &str| {
+                !x.is_empty()
+                    && x.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+                    })
+            };
+            match raw.split_once('/') {
+                Some((t, sub)) if token(t.trim()) && token(sub.trim()) => {
+                    format!("{}/{}", t.trim(), sub.trim())
+                }
+                _ => "application/octet-stream".to_string(),
+            }
+        };
         if att.has_data() {
+            out.push_str(&format!(
+                "--{boundary}\r\nContent-Type: {ctype}; {}\r\nContent-Disposition: attachment; {}\r\n",
+                mime_filename_param("name", &name),
+                mime_filename_param("filename", &name)
+            ));
             out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
             out.push_str(&base64_lines(&att.data));
         } else {
             // Metadata only locally: say so in the part instead
-            // of inventing bytes.
-            out.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+            // of inventing bytes. Exactly one Content-Type:
+            // the placeholder is text, not the original type.
             out.push_str(&format!(
-                "[Crabby Mail export: attachment {name} ({}, {} bytes) was metadata-only in the local store; its bytes were not exported.]\r\n",
-                att.content_type, att.size_bytes
+                "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; {}\r\n\r\n",
+                mime_filename_param("filename", &name)
+            ));
+            out.push_str(&format!(
+                "[Crabby Mail export: attachment {name} ({ctype}, {} bytes) was metadata-only in the local store; its bytes were not exported.]\r\n",
+                att.size_bytes
             ));
         }
     }

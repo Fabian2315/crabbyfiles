@@ -48,17 +48,27 @@ pub const MAX_KMEANS_ITERATIONS: usize = 100;
 /// Most pixels one quality/index pass processes.
 pub const MAX_QUANT_PIXELS: usize = 16_777_216;
 
+/// Palette colours are opaque; transparent entries have
+/// no colour and canonicalise to black, semi-transparent
+/// entries composite over white (display colour).
+fn opaque_swatch(c: u32) -> u32 {
+    crate::canvas::blend_over(0xffff_ffff, c)
+}
+
 fn samples(canvas: &Canvas) -> Option<Vec<[f32; 3]>> {
     if !is_consistent_canvas(canvas) {
         return None;
     }
     let total = canvas.pixels.len();
-    let stride = (total / MAX_QUANT_SAMPLES).max(1);
+    let stride = total.div_ceil(MAX_QUANT_SAMPLES).max(1);
     let mut out = Vec::new();
     let mut i = 0;
     while i < total {
         let px = canvas.pixels[i];
         if (px >> 24) & 0xff >= 128 {
+            // Display colour (over white), not straight RGB:
+            // alpha-128 red is pink, not opaque red.
+            let px = opaque_swatch(px);
             out.push([
                 ((px >> 16) & 0xff) as f32,
                 ((px >> 8) & 0xff) as f32,
@@ -251,6 +261,17 @@ pub fn kmeans_palette(
         .filter(|(_, &n)| n > 0)
         .map(|(&c, &n)| (to_argb(c), n))
         .collect();
+    // Distinct centres can round to the same ARGB; merge.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut merged: Vec<(u32, usize)> = Vec::new();
+    for e in entries {
+        if let Some(last) = merged.last_mut().filter(|l| l.0 == e.0) {
+            last.1 += e.1;
+        } else {
+            merged.push(e);
+        }
+    }
+    let mut entries = merged;
     entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Some(KMeansResult {
         palette: entries.iter().map(|e| e.0).collect(),
@@ -355,8 +376,19 @@ pub fn octree_palette(canvas: &Canvas, max_colors: usize) -> Option<Vec<u32>> {
             (0xff00_0000 | (ch(0) << 16) | (ch(1) << 8) | ch(2), n.count)
         })
         .collect();
+    // Dedup by colour wherever it sits in count order
+    // (adjacent-only dedup kept separated duplicates).
+    colours.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut merged: Vec<(u32, u64)> = Vec::new();
+    for e in colours {
+        if let Some(last) = merged.last_mut().filter(|l| l.0 == e.0) {
+            last.1 += e.1;
+        } else {
+            merged.push(e);
+        }
+    }
+    let mut colours = merged;
     colours.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    colours.dedup_by(|a, b| a.0 == b.0);
     if colours.is_empty() {
         None
     } else {
@@ -453,7 +485,11 @@ pub struct PaletteQuality {
 /// opaque pixels.
 pub fn palette_quality(canvas: &Canvas, palette: &[u32]) -> Option<PaletteQuality> {
     let data = samples(canvas)?;
-    let palette: Vec<u32> = palette.iter().take(MAX_QUANT_COLORS).copied().collect();
+    let palette: Vec<u32> = palette
+        .iter()
+        .take(MAX_QUANT_COLORS)
+        .map(|&c| opaque_swatch(c))
+        .collect();
     if palette.is_empty() {
         return None;
     }
@@ -515,7 +551,8 @@ pub fn index_map(canvas: &Canvas, palette: &[u32]) -> Option<(Vec<u16>, u32, u32
     let palette: Vec<[f32; 3]> = palette
         .iter()
         .take(MAX_QUANT_COLORS)
-        .map(|&c| {
+        .map(|&c| opaque_swatch(c))
+        .map(|c| {
             [
                 ((c >> 16) & 0xff) as f32,
                 ((c >> 8) & 0xff) as f32,
@@ -534,6 +571,9 @@ pub fn index_map(canvas: &Canvas, palette: &[u32]) -> Option<(Vec<u16>, u32, u32
         .pixels
         .iter()
         .map(|&px| {
+            // Transparent pixels index by display colour
+            // (white), never by hidden RGB.
+            let px = opaque_swatch(px);
             let rgb = [
                 ((px >> 16) & 0xff) as f32,
                 ((px >> 8) & 0xff) as f32,
@@ -566,7 +606,8 @@ pub fn merge_close_colors(palette: &[u32], threshold: f32) -> Vec<u32> {
     };
     let mut kept: Vec<u32> = Vec::new();
     let mut kept_lab = Vec::new();
-    for &colour in palette.iter().take(1024) {
+    for &raw in palette.iter().take(1024) {
+        let colour = opaque_swatch(raw);
         let lab = argb_to_lab(colour);
         let close = kept_lab
             .iter()
@@ -615,7 +656,11 @@ impl PaletteSort {
 /// Sorted copy of `palette` (input capped at 4096 entries,
 /// duplicates kept).
 pub fn sort_palette(palette: &[u32], sort: PaletteSort) -> Vec<u32> {
-    let mut out: Vec<u32> = palette.iter().take(4096).copied().collect();
+    let mut out: Vec<u32> = palette
+        .iter()
+        .take(4096)
+        .map(|&c| opaque_swatch(c))
+        .collect();
     let luma = |c: u32| {
         0.299 * ((c >> 16) & 0xff) as f32
             + 0.587 * ((c >> 8) & 0xff) as f32

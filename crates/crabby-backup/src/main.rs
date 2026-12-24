@@ -55,6 +55,18 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+
+/// Canonical GUI action index (chief0025): action ids are
+/// generated as `job:<n>` with plain decimal, so `job:+1` /
+/// `job:01` are second spellings of one action and refuse,
+/// matching the canonical numerics everywhere else.
+fn parse_action_index(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
 const GREEN: Color = Color::rgb(0x1e, 0x9e, 0x63);
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -441,6 +453,16 @@ struct BackupTask {
 
 /// Status suffix naming the auto-sign key (Leap-25), empty
 /// when the job does not auto-sign.
+fn resumed_suffix(report: &RunReport) -> String {
+    match &report.resumed_from_snapshot_id {
+        Some(id) => format!(
+            "; resumed interrupted backup {id}: {} file(s) ({} bytes) reused from checkpoint",
+            report.resumed_files, report.resumed_bytes
+        ),
+        None => String::new(),
+    }
+}
+
 fn signed_suffix(report: &RunReport) -> String {
     match &report.signed_key_id {
         Some(id) => format!("; manifest signed (key {id})"),
@@ -2595,7 +2617,7 @@ impl App {
                 self.pending_focus = Some("timeline-open".into());
             }
             _ if id.starts_with("timeline-pick:") => {
-                if let Ok(i) = id["timeline-pick:".len()..].parse::<usize>() {
+                if let Some(i) = parse_action_index(&id["timeline-pick:".len()..]) {
                     let (candidates, _) = self.timeline_candidates();
                     if let Some(path) = candidates.get(i) {
                         self.timeline_file = path.clone();
@@ -2699,7 +2721,7 @@ impl App {
                     };
                     self.pal = palette_from(self.a11y.palette(kind), kind);
                 } else if let Some(n) = id.strip_prefix("job:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         self.select_job(i);
                     }
                 } else if let Some(tab) = id.strip_prefix("manage-tab:") {
@@ -2715,11 +2737,11 @@ impl App {
                         self.pending_focus = Some("manage-path".into());
                     }
                 } else if let Some(n) = id.strip_prefix("manage-action:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         self.manage_action(i);
                     }
                 } else if let Some(n) = id.strip_prefix("policy:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         if let Some(policy) = POLICIES.get(i) {
                             self.policy = *policy;
                         }
@@ -2747,7 +2769,7 @@ impl App {
         self.a11y
             .focused_id()
             .and_then(|id| id.strip_prefix("job:"))
-            .and_then(|n| n.parse().ok())
+            .and_then(parse_action_index)
     }
 
     /// Keyboard routing. Returns true when consumed; Escape with
@@ -4835,7 +4857,12 @@ impl App {
                 return;
             }
         };
-        let destination = job.destination.display().to_string();
+        // Canonical forward-slash form: a Windows destination
+        // recorded verbatim would never prefix-match its own
+        // recorded sources in the plan.
+        let destination =
+            restore_remap_normalise_path(&job.destination.display().to_string(), "destination")
+                .unwrap_or_else(|_| job.destination.display().to_string());
         let plan = RestoreRemapPlan {
             name: format!("{} alternate", job.name),
             snapshot: "latest recorded".into(),
@@ -4848,7 +4875,8 @@ impl App {
                 .sources
                 .iter()
                 .map(|s| RestoreFile {
-                    path: s.display().to_string(),
+                    path: restore_remap_normalise_path(&s.display().to_string(), "source")
+                        .unwrap_or_else(|_| s.display().to_string()),
                     bytes: 0,
                 })
                 .collect(),
@@ -4985,7 +5013,7 @@ impl App {
             match load_hooks(&job.job_dir()) {
                 Ok(Some(book)) => lines.push(book.summary()),
                 Ok(None) => lines.push(format!(
-                    "No job hooks recorded for job {} yet; recording stores a plan only and executes nothing.",
+                    "No job hooks recorded for job {} yet; recording stores the hook and executes nothing (run a phase explicitly with --hook-run).",
                     job.id
                 )),
                 Err(e) => lines.push(format!("Job-hooks file refused ({e}); not overwriting it.")),
@@ -5028,7 +5056,7 @@ impl App {
         if !self.hooks_pending {
             self.hooks_pending = true;
             self.hooks_note = format!(
-                "Review: record pre-job hook {:?} ({}) for job {:?} (plan only, executes nothing). Then confirm.",
+                "Review: record pre-job hook {:?} ({}) for job {:?} (recording executes nothing; --hook-run runs a phase). Then confirm.",
                 hook.id, hook.program, job.name
             );
             self.status = self.hooks_note.clone();
@@ -5040,7 +5068,8 @@ impl App {
             .and_then(|line| save_hooks(&job.job_dir(), &book).map(|_| line))
         {
             Ok(line) => {
-                self.hooks_note = format!("Recorded {line} (plan only; nothing executes)");
+                self.hooks_note =
+                    format!("Recorded {line} (nothing executed; --hook-run runs a phase)");
                 self.status = self.hooks_note.clone();
             }
             Err(e) => {
@@ -10423,6 +10452,24 @@ fn main() {
         }
         return;
     }
+    if envelope_command_requested(&args) {
+        // Leap-49 encrypted exports: credentials come from
+        // the named environment variables or files only,
+        // never argv; report lines may carry a generated
+        // recovery key exactly once.
+        match run_envelope_cli(&args, &|name| std::env::var(name).ok()) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.exclude_check {
         // Pattern check only: no jobs file, no disk access.
         // Exit 1 when a checked path is excluded or a pattern
@@ -10526,12 +10573,13 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}{}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
                 report.diff.summary(),
+                resumed_suffix(&report),
                 signed_suffix(&report),
                 compression_suffix_en(&report)
             ),
@@ -11777,6 +11825,37 @@ fn main() {
                 }
             }
         }
+        if let Some(spec) = &args.template_instantiate_apply {
+            // Leap-37 execution: materialize into a real
+            // (disabled) job in --jobs; refusals write
+            // nothing.
+            let (template, new_job) = spec.split_once('=').unwrap_or((spec, ""));
+            let Some(jobs) = &args.jobs else {
+                eprintln!("crabby-backup: --template-instantiate-apply needs --jobs <path>");
+                std::process::exit(2);
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match instantiate_template_to_jobs_file(
+                &book,
+                template,
+                new_job,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
         for line in book.lines(50) {
             println!("{line}");
         }
@@ -11894,7 +11973,7 @@ fn main() {
 
     if let Some(dir) = &args.job_hooks {
         // Leap-40: recorded job hooks list / add / run-order
-        // plan / enable flip (executes nothing).
+        // plan / enable flip / explicit phase execution.
         let dir = std::path::Path::new(dir);
         let mut book = match load_hooks(dir) {
             Ok(book) => book.unwrap_or_default(),
@@ -11941,6 +12020,25 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        if let Some(phase) = &args.hook_run {
+            // Leap-40 execution: run this phase's enabled
+            // hooks for real (no shell; see hooks.rs).
+            match book.execute_phase(phase, Some(dir), &|name| std::env::var(name).ok()) {
+                Ok(report) => {
+                    for line in report.lines() {
+                        println!("{line}");
+                    }
+                    if !report.success() {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
         }
         if let Some(phase) = &args.hook_plan {
             match book.run_plan(phase) {
@@ -12078,8 +12176,28 @@ fn main() {
 
     if let Some(dir) = &args.restore_tags {
         // Leap-42: recorded restore points list / add /
-        // as-of findings + retention plan (records only).
+        // as-of findings + retention plan; --tags-pin /
+        // --tags-unpin pin/unpin a real snapshot of the
+        // job in <dir> against retention pruning.
         let dir = std::path::Path::new(dir);
+        if let Some(id) = &args.tags_pin {
+            match pin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention will never prune snapshot {id:?})"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(id) = &args.tags_unpin {
+            match unpin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention may prune snapshot {id:?} again)"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         let mut book = match load_restore_tags(dir) {
             Ok(book) => book.unwrap_or_default(),
             Err(e) => {
@@ -12276,6 +12394,94 @@ fn main() {
         return;
     }
 
+    if let Some(pattern) = &args.catalog_search_all {
+        let Some(jobs_path) = args
+            .jobs
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(default_jobs_path)
+        else {
+            eprintln!("crabby-backup: no jobs file known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(&jobs_path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let limit = usize::try_from(args.catalog_limit.unwrap_or(100)).unwrap_or(usize::MAX);
+        match search_across_jobs(&jobs, pattern, limit) {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
+    if args.partials.is_some() || args.catalog_check.is_some() || args.discard_partials.is_some() {
+        // Leap-48 surfaces: partial listing, whole-catalog
+        // consistency, explicit lock-held discard. The job
+        // directory is validated as a real directory with a
+        // real snapshots/ tree before anything is read or
+        // removed; symlinks are refused, never followed.
+        let dir = args
+            .partials
+            .as_deref()
+            .or(args.catalog_check.as_deref())
+            .or(args.discard_partials.as_deref())
+            .expect("one partial/catalog mode is set");
+        let job = match job_shell_from_dir(std::path::Path::new(dir)) {
+            Ok(job) => job,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if args.partials.is_some() {
+            let partials = list_partial_snapshots(&job);
+            for line in partial_report_lines(&job) {
+                println!("{line}");
+            }
+            if !partials.is_empty() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        if args.catalog_check.is_some() {
+            let report = catalog_consistency(&job);
+            for line in catalog_report_lines(&job) {
+                println!("{line}");
+            }
+            if !report.is_sound() || report.has_partials() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        match discard_partial_snapshots(&job, now_unix(), args.min_age_secs.unwrap_or(0)) {
+            Ok(report) => {
+                for line in discard_report_lines(&report) {
+                    println!("{line}");
+                }
+                if !report.refused.is_empty() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     if let Some(dir) = &args.catalog_search {
         let dir = std::path::Path::new(dir);
         let mut book = match load_catalog_search(dir) {
@@ -12285,6 +12491,26 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        if args.catalog_refresh {
+            match book.refresh_from_job_dir(dir) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_catalog_search(dir, &book) {
+                Ok(path) => println!("refreshed catalog search at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Some(spec) = &args.catalog_add {
             match book.apply_record(spec) {
                 Ok(lines) => {
@@ -12339,6 +12565,37 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        if let Some(name) = &args.set_apply {
+            // Leap-38 execution: materialize a recorded set
+            // into real (disabled) jobs in --jobs,
+            // all-or-nothing under --set-strategy.
+            let Some(set) = book.get(name).cloned() else {
+                fail(format!("no backup set {name:?} recorded"));
+            };
+            let strategy =
+                ConflictStrategy::parse(args.set_strategy.as_deref().unwrap_or("refuse"))
+                    .unwrap_or_else(|e| fail(e));
+            let Some(jobs) = &args.jobs else {
+                fail("--set-apply needs --jobs <path>".to_string());
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match apply_set_to_jobs_file(
+                &set,
+                strategy,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
         }
         if let Some(name) = &args.set_export {
             let Some(set) = book.get(name) else {
@@ -12764,7 +13021,7 @@ fn main() {
         // three, e.g. CRABBY_BACKUP_RENDER_JOB=4 with 7 jobs.
         if let Some(index) = std::env::var("CRABBY_BACKUP_RENDER_JOB")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| parse_action_index(&v))
         {
             if !app.jobs.is_empty() {
                 app.selected = index.min(app.jobs.len() - 1);
@@ -14471,5 +14728,22 @@ mod gui_wiring_tests {
             parse_render_state("recovery-kit"),
             Some(RenderState::RecoveryKit)
         );
+    }
+    #[test]
+    fn chief0025_action_id_numerics_canonical_only() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        assert!(app.jobs.len() > 1, "demo jobs {}", app.jobs.len());
+        for bad in ["job:+1", "job:01", "job: 1", "job:1 ", "job:1_0"] {
+            app.selected = 0;
+            app.activate(bad);
+            assert_eq!(app.selected, 0, "{bad}");
+        }
+        app.activate("job:1");
+        assert_eq!(app.selected, 1);
+        let before = app.policy;
+        app.activate("policy:+1");
+        assert_eq!(app.policy, before);
+        app.activate("policy:01");
+        assert_eq!(app.policy, before);
     }
 }

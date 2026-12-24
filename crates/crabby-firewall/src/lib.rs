@@ -160,7 +160,7 @@ impl Protocol {
             "tcp" => Some(Protocol::Tcp),
             "udp" => Some(Protocol::Udp),
             "tcp+udp" | "tcp/udp" | "both" => Some(Protocol::TcpUdp),
-            "icmp" | "icmpv6" | "ipv6-icmp" => Some(Protocol::Icmp),
+            "icmp" | "icmpv4" | "icmpv6" | "ipv6-icmp" => Some(Protocol::Icmp),
             "any" | "all" => Some(Protocol::Any),
             _ => None,
         }
@@ -266,6 +266,9 @@ impl Rule {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
         let name = self.name.trim();
+        if self.name != name {
+            errs.push("Rule name must not have leading/trailing whitespace".into());
+        }
         if name.is_empty() {
             errs.push("Rule name must not be empty".into());
         }
@@ -307,6 +310,8 @@ impl Rule {
             // as a backend option (socketfilterfw --blockapp <app>).
             if app.contains('"')
                 || app.chars().any(|c| c.is_control())
+                || has_identity_format_char(app)
+                || app.trim() != app.as_str()
                 || app.trim_start().starts_with('-')
             {
                 errs.push("Application path contains illegal characters".into());
@@ -343,7 +348,13 @@ impl Rule {
         // not suppress the exposure warning.
         let anywhere = match &self.remote {
             None => true,
-            Some(r) => r == "0.0.0.0/0" || r == "::/0",
+            // Any /0 spelling (`0.0.0.1/0`, `0::/0`) canonicalises
+            // to the anywhere network; exact-string matching let
+            // those suppress the exposure warning.
+            Some(r) => matches!(
+                analysis::canonical_remote(r).as_deref(),
+                Some("0.0.0.0/0" | "::/0")
+            ),
         };
         if self.action == Action::Allow && self.direction == Direction::Inbound && anywhere {
             if let Some((a, b)) = self.ports {
@@ -399,6 +410,25 @@ impl Rule {
         .to_ascii_lowercase();
         q.split_whitespace().take(32).all(|term| hay.contains(term))
     }
+}
+
+/// Bidi/format characters that can disguise an identity (rule name
+/// or app path) in confirmation dialogs and backend listings.
+/// Canonical extended set (proof93/94 parity): a narrower list let
+/// Mongolian separators, Hangul/braille fillers, deprecated
+/// formats, tag chars and variation-selector supplement spoof a
+/// rule identity past validate/delete/sanitize.
+pub(crate) fn has_identity_format_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        (c as u32 & 0xffff) >= 0xfffe || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    })
 }
 
 pub fn valid_remote(s: &str) -> bool {
@@ -520,6 +550,22 @@ fn strict_port(s: &str) -> Option<u16> {
     }
 }
 
+/// Canonical unsigned spelling for backend identities (ufw rule
+/// numbers, nft handles): digits only, no sign, no leading zeros,
+/// no padding. (`u64::from_str` alone accepts `+7` and `07`, which
+/// no backend prints; accepting them mints a delete identity from
+/// garbled evidence.)
+fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// Hard caps for backend-output parsing. Capture is already bounded
 /// (4 MiB in `run_capture`), but the parsers are public and may be fed
 /// imported/pasted text: unbounded input, lines, rule counts and
@@ -597,6 +643,19 @@ fn action_word(w: &str) -> Option<Action> {
     }
 }
 
+/// Exact ufw action column tokens. `action_word` stays lenient
+/// for nft/iptables/pf, whose real vocabularies are lowercase;
+/// ufw prints ALLOW/DENY/LIMIT/LOG/REJECT uppercase only.
+fn ufw_action_word(w: &str) -> Option<Action> {
+    match w {
+        "ALLOW" => Some(Action::Allow),
+        "DENY" | "REJECT" => Some(Action::Block),
+        "LIMIT" => Some(Action::Limit),
+        "LOG" => Some(Action::Log),
+        _ => None,
+    }
+}
+
 /// Parse `ufw status numbered` (also accepts plain `ufw status verbose`).
 /// Real sample lines:
 ///   Status: active
@@ -624,7 +683,7 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
     let mut seen_status = false;
     let mut seen_default = false;
     let mut capped = false;
-    for raw_line in text.lines() {
+    for raw_line in text.split('\n') {
         if raw_line.len() > MAX_BACKEND_LINE_BYTES {
             warn(
                 &mut snap,
@@ -633,7 +692,13 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             );
             continue;
         }
-        let line = raw_line.trim();
+        // ufw columns are ASCII-space separated and lines are
+        // LF-terminated: tab/NBSP/CR spellings are foreign text,
+        // never trim/split-repaired into a verdict or rule.
+        if raw_line.chars().any(|c| c.is_whitespace() && c != ' ') {
+            continue;
+        }
+        let line = raw_line.trim_end_matches(' ');
         if let Some(rest) = line.strip_prefix("Status:") {
             if seen_status {
                 warn(
@@ -646,9 +711,9 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             seen_status = true;
             snap.status.available = true;
             snap.status.detail = "Read from ufw".into();
-            snap.status.enabled = match rest.trim().to_ascii_lowercase().as_str() {
-                "active" => Some(true),
-                "inactive" => Some(false),
+            snap.status.enabled = match rest {
+                " active" => Some(true),
+                " inactive" => Some(false),
                 _ => {
                     warn(
                         &mut snap,
@@ -670,14 +735,60 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
                 continue;
             }
             seen_default = true;
-            for part in rest.split(',') {
-                let part = part.trim();
-                if part.contains("(incoming)") {
-                    snap.status.default_inbound =
-                        action_word(part.split_whitespace().next().unwrap_or(""));
-                } else if part.contains("(outgoing)") {
-                    snap.status.default_outbound =
-                        action_word(part.split_whitespace().next().unwrap_or(""));
+            // A direction named twice with different actions in
+            // one Default line is a conflict (unknown), never
+            // last-wins widening of the default policy.
+            let (mut in_seen, mut out_seen) = (false, false);
+            for (i, part) in rest.split(',').enumerate() {
+                // Exact `Default: deny (incoming), allow (outgoing)`
+                // grammar: one space after the colon/comma, exact
+                // lowercase action, exact parenthesised direction.
+                let part = if i == 0 {
+                    part.strip_prefix(' ')
+                } else {
+                    part.strip_prefix(' ')
+                };
+                let Some(part) = part else { continue };
+                let (word, dir) = match part.split_once(' ') {
+                    Some((w, d)) => (w, d),
+                    None => continue,
+                };
+                if dir.contains(' ') {
+                    continue;
+                }
+                let act = match word {
+                    "allow" => Some(Action::Allow),
+                    "deny" | "reject" => Some(Action::Block),
+                    "limit" => Some(Action::Limit),
+                    "log" => Some(Action::Log),
+                    "disabled" => None,
+                    _ => continue,
+                };
+                let part = dir;
+                if part == "(incoming)" {
+                    if in_seen && snap.status.default_inbound != act {
+                        snap.status.default_inbound = None;
+                        warn(
+                            &mut snap,
+                            &mut suppressed,
+                            "ufw Default line names incoming twice with different actions; default inbound unknown".into(),
+                        );
+                    } else if !in_seen {
+                        snap.status.default_inbound = act;
+                    }
+                    in_seen = true;
+                } else if part == "(outgoing)" {
+                    if out_seen && snap.status.default_outbound != act {
+                        snap.status.default_outbound = None;
+                        warn(
+                            &mut snap,
+                            &mut suppressed,
+                            "ufw Default line names outgoing twice with different actions; default outbound unknown".into(),
+                        );
+                    } else if !out_seen {
+                        snap.status.default_outbound = act;
+                    }
+                    out_seen = true;
                 }
             }
             continue;
@@ -702,23 +813,68 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             }
             continue;
         }
-        let number: Option<u32> = line[1..close].trim().parse::<u32>().ok().filter(|n| *n > 0);
-        let body = line[close + 1..].trim();
-        let cols: Vec<&str> = body.split_whitespace().collect();
-        // Find the action column; everything before it is "To".
-        let Some(ai) = cols.iter().position(|c| action_word(c).is_some()) else {
+        // ufw pads single digits to width 2 (`[ 1]`, `[10]`): one
+        // optional pad space, then canonical digits only.
+        let number: Option<u32> =
+            canonical_u64(line[1..close].strip_prefix(' ').unwrap_or(&line[1..close]))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0);
+        let Some(body) = line[close + 1..].strip_prefix(' ') else {
             continue;
         };
-        let action = action_word(cols[ai]).unwrap();
+        if body.starts_with(' ') || body.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = body.split(' ').filter(|c| !c.is_empty()).collect();
+        // Find the action column; everything before it is "To".
+        let Some(ai) = cols.iter().position(|c| ufw_action_word(c).is_some()) else {
+            continue;
+        };
+        let action = ufw_action_word(cols[ai]).unwrap();
         // A truncated line (no IN/OUT column) is skipped, never
         // sliced past the end and never guessed as inbound.
         let direction = match cols.get(ai + 1) {
-            Some(d) if d.eq_ignore_ascii_case("out") => Direction::Outbound,
-            Some(d) if d.eq_ignore_ascii_case("in") => Direction::Inbound,
+            Some(&"OUT") => Direction::Outbound,
+            Some(&"IN") => Direction::Inbound,
             _ => continue,
         };
-        let to = cols[..ai].join(" ");
-        let from = cols.get(ai + 2..).map(|c| c.join(" ")).unwrap_or_default();
+        // ufw marks IPv6 rows with a trailing `(v6)` on both the
+        // To and From columns (`22/tcp (v6) ALLOW IN Anywhere
+        // (v6)`). It is a family marker, not part of the target:
+        // leaving it in turned every v6 rule into a fake app rule
+        // with garbage remote, invisible to exposure analysis.
+        let to_raw = cols[..ai].join(" ");
+        let from_raw = cols.get(ai + 2..).map(|c| c.join(" ")).unwrap_or_default();
+        // An empty To column is not an app rule, and a missing
+        // From column is not "Anywhere": truncated rows are
+        // skipped with a warning, never widened.
+        if to_raw.is_empty() || from_raw.is_empty() {
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "ufw rule row is truncated (missing To/From column); row skipped".into(),
+            );
+            continue;
+        }
+        let strip_v6 = |v: &str| -> (String, bool) {
+            match v.strip_suffix(" (v6)") {
+                Some(base) => (base.trim_end().to_string(), true),
+                None => (v.to_string(), false),
+            }
+        };
+        let (to, to_v6) = strip_v6(&to_raw);
+        let (from, from_v6) = strip_v6(&from_raw);
+        // ufw marks both columns or neither; a one-sided marker
+        // is garbled evidence, not a v4/v6 rule to guess at.
+        if to_v6 != from_v6 {
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "ufw rule row has a one-sided (v6) marker; row skipped".into(),
+            );
+            continue;
+        }
+        let is_v6 = to_v6;
         let (ports, protocol, app, lossy) = parse_ufw_target(&to);
         if lossy {
             warn(
@@ -730,7 +886,18 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
                 ),
             );
         }
-        let remote = if from.is_empty() || from.eq_ignore_ascii_case("anywhere") {
+        // From is exactly `Anywhere` or an IP/CIDR: a case
+        // variant or garbage word is not a scoped remote to
+        // present (nor Anywhere to widen to).
+        if from != "Anywhere" && !valid_remote(&from) {
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "ufw rule row From column is not Anywhere or an IP/CIDR; row skipped".into(),
+            );
+            continue;
+        }
+        let remote = if from == "Anywhere" {
             None
         } else {
             Some(from.clone())
@@ -744,8 +911,9 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
         // Exact semantic duplicates under different numbers inflate
         // the rule count and make delete-by-number pick a copy the
         // user may not mean: flag them.
-        let semantic =
-            format!("{action:?}/{direction:?}/{protocol:?}/{ports:?}/{app:?}/{remote:?}");
+        let semantic = format!(
+            "{action:?}/{direction:?}/{protocol:?}/{ports:?}/{app:?}/{remote:?}/v6={is_v6}"
+        );
         if !seen_semantic.insert(semantic) {
             warn(
                 &mut snap,
@@ -816,7 +984,8 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
 fn parse_ufw_target(to: &str) -> (Option<(u16, u16)>, Protocol, Option<String>, bool) {
     let to = to.trim();
     let (spec, proto) = match to.rsplit_once('/') {
-        Some((s, p)) if Protocol::parse(p).is_some() => (s, Protocol::parse(p).unwrap()),
+        Some((s, "tcp")) => (s, Protocol::Tcp),
+        Some((s, "udp")) => (s, Protocol::Udp),
         _ => (to, Protocol::TcpUdp),
     };
     let mut lossy = false;
@@ -855,12 +1024,23 @@ fn parse_ufw_target(to: &str) -> (Option<(u16, u16)>, Protocol, Option<String>, 
             _ => None,
         }
     } else {
-        strict_port(spec).map(|p| (p, p))
+        match strict_port(spec) {
+            Some(p) => Some((p, p)),
+            None => {
+                // A digit-led spec that is not a strict port
+                // (99999, 0, 022, 80-90) is a lossy numeric
+                // target, never an application profile name.
+                if spec.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
+                    lossy = true;
+                }
+                None
+            }
+        }
     };
     match ports {
         Some(p) => (Some(p), proto, None, lossy),
         None => {
-            if to.eq_ignore_ascii_case("anywhere") {
+            if to == "Anywhere" {
                 (None, Protocol::Any, None, lossy)
             } else if lossy && spec.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
                 // A numeric spec that did not parse (incl. list-cap)
@@ -1138,15 +1318,51 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             line
         };
         let words: Vec<&str> = line.split_whitespace().collect();
+        // Negated scope (`saddr != ...`, `dport != ...`) cannot
+        // be represented as its positive opposite or as
+        // anywhere/any-port: the rule is not listed and the
+        // ruleset verdict is partial/unknown, never clean.
+        if words.contains(&"!=") {
+            partial = true;
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "nft rule: negated scope is not represented; rule not listed, ruleset is partial"
+                    .into(),
+            );
+            continue;
+        }
         // `jump dropchain` / `goto accept` name a chain; the word
         // after jump/goto is not a verdict.
-        let action = words.iter().enumerate().find_map(|(i, w)| {
-            if i > 0 && matches!(words[i - 1], "jump" | "goto") {
-                None
-            } else {
-                action_word(w)
+        // `log`/`limit` are non-terminal statements, not verdicts:
+        // `tcp dport 22 log drop` drops. The verdict is the first
+        // terminal word (Allow/Block); only a rule with no terminal
+        // word is a bare Log/Limit rule.
+        let mut first_nonterminal: Option<Action> = None;
+        let mut action: Option<Action> = None;
+        for (i, w) in words.iter().enumerate() {
+            // Nothing after a comment marker is a verdict, quoted
+            // or not ("comment drop" must not mint a Block rule).
+            if *w == "comment" {
+                break;
             }
-        });
+            if i > 0 && matches!(words[i - 1], "jump" | "goto") {
+                continue;
+            }
+            match action_word(w) {
+                Some(a @ (Action::Allow | Action::Block)) => {
+                    action = Some(a);
+                    break;
+                }
+                Some(a) => {
+                    if first_nonterminal.is_none() {
+                        first_nonterminal = Some(a);
+                    }
+                }
+                None => {}
+            }
+        }
+        let action = action.or(first_nonterminal);
         if words
             .iter()
             .any(|w| matches!(*w, "jump" | "goto" | "return" | "continue" | "queue"))
@@ -1222,12 +1438,28 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             );
         }
         // Handle lives after the comment, so parse it from the
-        // original line, not the comment-stripped one.
-        let handle = orig_line
-            .rsplit("# handle ")
-            .next()
-            .and_then(|h| h.trim().parse::<u64>().ok())
-            .filter(|_| orig_line.contains("# handle "));
+        // original line, not the comment-stripped one. It must be
+        // the trailing ` # handle <canonical>` outside any quoted
+        // comment: a handle spelled inside `comment "# handle 99"`
+        // is comment text, and minting it would aim
+        // delete-by-handle at an unrelated rule.
+        let handle = orig_line.rfind(" # handle ").and_then(|pos| {
+            let mut in_quote = false;
+            let mut chars = orig_line[..pos].chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if in_quote => {
+                        chars.next();
+                    }
+                    '"' => in_quote = !in_quote,
+                    _ => {}
+                }
+            }
+            if in_quote {
+                return None;
+            }
+            canonical_u64(&orig_line[pos + " # handle ".len()..])
+        });
         let chain_name = chain.name.clone();
         if action == Action::Block {
             chain.has_block = true;
@@ -1479,7 +1711,10 @@ fn nft_remote(line: &str) -> Option<String> {
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
-                .trim_matches(|c| c == '{' || c == '}' || c == ',');
+                // A set remote ("{ 10.0.0.0/8, ... }") is not its
+                // first element: only trailing ,/} are trimmed, so
+                // a leading '{' fails validation and warns.
+                .trim_end_matches(|c| c == '}' || c == ',');
             if valid_remote(tok) {
                 return Some(tok.to_string());
             }
@@ -1657,8 +1892,45 @@ pub fn parse_iptables_s(text: &str) -> Snapshot {
                 .position(|w| *w == flag)
                 .and_then(|i| words.get(i + 1).copied())
         };
+        // Ambiguous/unrepresentable scope must not be read as
+        // the first, positive, or any scope: negation, equals-form
+        // or multiport flags, conflicting duplicate scope flags,
+        // both -s and -d, and unknown/numeric protocols make the
+        // rule a non-terminal Log row and the verdict partial.
+        let flag_values = |flag: &str| -> Vec<&str> {
+            words
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| **w == flag)
+                .filter_map(|(i, _)| words.get(i + 1).copied())
+                .collect()
+        };
+        let conflicting = ["-p", "--dport", "--sport", "-s", "-d"].iter().any(|flag| {
+            let vals = flag_values(flag);
+            vals.iter().any(|v| Some(v) != vals.first())
+        });
+        let ambiguous_scope = words.contains(&"!")
+            || words.iter().any(|w| {
+                w.starts_with("--dport=")
+                    || w.starts_with("--sport=")
+                    || *w == "--dports"
+                    || *w == "--sports"
+            })
+            || conflicting
+            || (arg("-s").is_some() && arg("-d").is_some())
+            || arg("-p").is_some_and(|v| Protocol::parse(v).is_none());
+        if ambiguous_scope {
+            partial = true;
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "iptables rule: negated/duplicate/equals-form or unknown-protocol scope is not represented; shown as Log, ruleset is partial".into(),
+            );
+        }
         let jumps = words.iter().filter(|w| **w == "-j" || **w == "-g").count();
-        let action = if jumps > 1 {
+        let action = if ambiguous_scope {
+            Action::Log
+        } else if jumps > 1 {
             warn(
                 &mut snap,
                 &mut suppressed,
@@ -1839,17 +2111,37 @@ pub fn parse_pf_rules(text: &str) -> Snapshot {
             }
             continue;
         }
-        let direction = if words.contains(&"out") {
+        // Both directions or neither is not a plain inbound
+        // rule; a garbage protocol is not Any. Such rows are
+        // listed disabled with a warning, never as in effect.
+        let (has_in, has_out) = (words.contains(&"in"), words.contains(&"out"));
+        let direction = if has_out && !has_in {
             Direction::Outbound
         } else {
             Direction::Inbound
         };
-        let protocol = words
+        let mut represented = true;
+        if has_in == has_out {
+            represented = false;
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "pf rule: direction is both/neither in/out and is not represented; rule shown disabled".into(),
+            );
+        }
+        let proto_tok = words
             .iter()
             .position(|w| *w == "proto")
-            .and_then(|i| words.get(i + 1))
-            .and_then(|p| Protocol::parse(p))
-            .unwrap_or(Protocol::Any);
+            .and_then(|i| words.get(i + 1).copied());
+        let protocol = proto_tok.and_then(Protocol::parse).unwrap_or(Protocol::Any);
+        if proto_tok.is_some() && proto_tok.and_then(Protocol::parse).is_none() {
+            represented = false;
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "pf rule: protocol is not understood and is not 'any'; rule shown disabled".into(),
+            );
+        }
         let port_tok = words
             .iter()
             .position(|w| *w == "port")
@@ -1873,6 +2165,15 @@ pub fn parse_pf_rules(text: &str) -> Snapshot {
                     .into(),
             );
         }
+        if words.iter().any(|w| *w == "to")
+            && !words.windows(2).any(|w| w[0] == "to" && w[1] == "any")
+        {
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "pf rule: destination scope is not represented; it is NOT 'anywhere' — see raw line".into(),
+            );
+        }
         let idx = snap.rules.len();
         snap.rules.push(Rule {
             id: format!("pf:{idx}"),
@@ -1880,7 +2181,7 @@ pub fn parse_pf_rules(text: &str) -> Snapshot {
                 Some((a, _)) => format!("pf port {a}"),
                 None => "pf rule".into(),
             },
-            enabled: true,
+            enabled: represented,
             action,
             direction,
             protocol,
@@ -1914,12 +2215,16 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     if text.lines().any(|l| l.len() > MAX_BACKEND_LINE_BYTES) {
         return None;
     }
+    // Exact netsh grammar: field labels at column 0 with exact
+    // case, values column-aligned with ASCII spaces only. A
+    // padded/lowercase label or an NBSP/tab-padded value is not
+    // a netsh line and must not be repaired into a field.
     let get_all = |key: &str| -> Vec<String> {
         text.lines()
             .filter_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                if k.trim().eq_ignore_ascii_case(key) {
-                    Some(v.trim().to_string())
+                if k == key {
+                    Some(v.trim_start_matches(' ').to_string())
                 } else {
                     None
                 }
@@ -1929,65 +2234,194 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     let get = |key: &str| -> Option<String> { get_all(key).into_iter().next() };
     // Conflicting duplicate fields are spoofing: refuse the record
     // rather than letting whichever copy is read first win silently.
-    for key in ["Rule Name", "Action", "Direction", "Enabled"] {
+    for key in [
+        "Rule Name",
+        "Action",
+        "Direction",
+        "Enabled",
+        "Protocol",
+        "LocalPort",
+        "RemotePort",
+        "LocalIP",
+        "RemoteIP",
+        "Program",
+        "Profiles",
+        "InterfaceTypes",
+        "Service",
+        "Security",
+        "Edge traversal",
+    ] {
         let values = get_all(key);
-        if values.iter().any(|v| !v.eq_ignore_ascii_case(&values[0])) {
+        if values.iter().any(|v| v != &values[0]) {
             return None;
         }
     }
     let name = get("Rule Name")?;
-    if name.is_empty() || name.chars().count() > 512 {
+    if name.is_empty() || name.trim() != name.as_str() || name.chars().count() > 512 {
         return None;
     }
     // Missing/garbage Action or Direction: refuse the record rather
     // than inventing Block/Inbound.
-    let action = get("Action").and_then(|a| action_word(&a))?;
-    let direction = match get("Direction").as_deref() {
-        Some(d) if d.eq_ignore_ascii_case("Out") => Direction::Outbound,
-        Some(d) if d.eq_ignore_ascii_case("In") => Direction::Inbound,
+    // netsh actions are Allow/Block only, exact case; aliases
+    // (accept/allow) and Limit/Log here are spoofed or foreign
+    // records, not Defender rules.
+    let action = match get("Action").as_deref() {
+        Some("Allow") => Action::Allow,
+        Some("Block") => Action::Block,
         _ => return None,
     };
-    let protocol = get("Protocol")
-        .and_then(|p| Protocol::parse(&p))
-        .unwrap_or(Protocol::Any);
-    let ports = get("LocalPort").and_then(|p| {
-        if let Some((a, b)) = p.split_once('-') {
-            match (strict_port(a.trim()), strict_port(b.trim())) {
-                (Some(a), Some(b)) if a <= b => Some((a, b)),
-                _ => None,
-            }
-        } else {
-            strict_port(p.trim()).map(|p| (p, p))
-        }
-    });
-    let app = get("Program").filter(|p| !p.eq_ignore_ascii_case("Any"));
-    let profile = match get("Profiles").as_deref() {
-        Some(p)
-            if p.to_ascii_lowercase().contains("public")
-                && !p.to_ascii_lowercase().contains("private") =>
-        {
-            Profile::Public
-        }
-        Some(p)
-            if p.to_ascii_lowercase().contains("private")
-                && !p.to_ascii_lowercase().contains("public") =>
-        {
-            Profile::Home
-        }
-        _ => Profile::All,
+    let direction = match get("Direction").as_deref() {
+        Some("Out") => Direction::Outbound,
+        Some("In") => Direction::Inbound,
+        _ => return None,
     };
+    // Scope fields the model cannot represent must refuse the
+    // record, never widen it: a port list is not "any port", a
+    // specific LocalIP is not "any local address", garbage protocol
+    // is not Any, an address range is not a CIDR remote.
+    // Exact netsh protocol tokens only: Protocol::parse
+    // leniency (lowercase, all/both/icmp aliases) is for
+    // backend tokens elsewhere, not this record shape -- an
+    // "all" here must not widen the rule to Any.
+    let protocol = match get("Protocol").as_deref() {
+        None | Some("Any") => Protocol::Any,
+        Some("TCP") => Protocol::Tcp,
+        Some("UDP") => Protocol::Udp,
+        Some("ICMPv4" | "ICMPv6") => Protocol::Icmp,
+        Some(_) => return None,
+    };
+    if get("LocalIP").is_some_and(|v| v != "Any") {
+        return None;
+    }
+    // Ok(None) = absent/Any; Err = present but unrepresentable.
+    let port_field = |key: &str| -> Result<Option<(u16, u16)>, ()> {
+        match get(key) {
+            None => Ok(None),
+            Some(v) if v == "Any" => Ok(None),
+            Some(v) => {
+                if let Some((a, b)) = v.split_once('-') {
+                    match (strict_port(a), strict_port(b)) {
+                        (Some(a), Some(b)) if a <= b => Ok(Some((a, b))),
+                        _ => Err(()),
+                    }
+                } else {
+                    strict_port(&v).map(|p| Some((p, p))).ok_or(())
+                }
+            }
+        }
+    };
+    let local_port = port_field("LocalPort").ok()?;
+    let remote_port = port_field("RemotePort").ok()?;
+    // The model scopes the destination port: LocalPort inbound,
+    // RemotePort outbound. A specific source-port scope on the
+    // other field cannot be represented alongside it.
+    let ports = match direction {
+        Direction::Inbound => {
+            if remote_port.is_some() {
+                return None;
+            }
+            local_port
+        }
+        Direction::Outbound => {
+            if local_port.is_some() {
+                return None;
+            }
+            remote_port
+        }
+        Direction::Forward => return None,
+    };
+    // Scope fields the model cannot represent refuse the record
+    // unless they carry their default (any/none) value: a
+    // Wireless-only or service-scoped rule is not an any rule.
+    for (key, defaults) in [
+        ("InterfaceTypes", &["Any"][..]),
+        ("Service", &["Any"][..]),
+        ("Security", &["NotRequired"][..]),
+        (
+            "Edge traversal",
+            &["No", "Defer to user", "Defer to application"][..],
+        ),
+    ] {
+        if let Some(v) = get(key) {
+            let ok = defaults.iter().any(|d| v == *d);
+            if !ok {
+                return None;
+            }
+        }
+    }
+    if protocol == Protocol::Icmp && ports.is_some() {
+        return None; // ICMP has no ports
+    }
+    // A present-but-empty Program is incoherent, not "any app".
+    if get("Program").is_some_and(|p| p.is_empty()) {
+        return None;
+    }
+    let app = get("Program").filter(|p| p != "Any");
+    if app.is_some() && ports.is_some() {
+        return None; // app+port scope is not representable
+    }
+    if let Some(app) = &app {
+        if app.trim() != app.as_str()
+            || app.chars().any(|c| c.is_control() || c == '"')
+            || has_identity_format_char(app)
+        {
+            return None;
+        }
+    }
+    let remote = match get("RemoteIP") {
+        None => None,
+        Some(v) if v == "Any" => None,
+        Some(v) if valid_remote(&v) => Some(analysis::canonical_remote(&v).unwrap_or(v)),
+        Some(_) => return None,
+    };
+    let profile = match get("Profiles") {
+        None => Profile::All,
+        Some(p) => {
+            let (mut home, mut public) = (false, false);
+            let mut seen: Vec<&str> = Vec::new();
+            for tok in p.split(',') {
+                // Exact comma-joined tokens: a padded or
+                // lowercase segment ("Public, private") must
+                // not widen the profile, and a duplicated
+                // token is not a netsh list.
+                if seen.contains(&tok) {
+                    return None;
+                }
+                seen.push(tok);
+                match tok {
+                    // Domain is the managed variant of Private.
+                    "Domain" | "Private" => home = true,
+                    "Public" => public = true,
+                    _ => return None,
+                }
+            }
+            match (home, public) {
+                (true, true) => Profile::All,
+                (true, false) => Profile::Home,
+                (false, true) => Profile::Public,
+                (false, false) => return None,
+            }
+        }
+    };
+    let enabled = match get("Enabled").as_deref() {
+        None => false,
+        Some("Yes") => true,
+        Some("No") => false,
+        Some(_) => return None,
+    };
+    if has_identity_format_char(&name) || name.chars().any(|c| c.is_control() || c == '"') {
+        return None;
+    }
     Some(Rule {
         id: format!("windows:{name}"),
         name,
-        enabled: get("Enabled")
-            .map(|e| e.eq_ignore_ascii_case("Yes"))
-            .unwrap_or(false),
+        enabled,
         action,
         direction,
         protocol,
         ports,
         app,
-        remote: get("RemoteIP").filter(|r| !r.eq_ignore_ascii_case("Any")),
+        remote,
         profile,
         backend: Backend::WindowsDefender,
         handle: None,
@@ -2031,19 +2465,52 @@ pub fn is_privileged() -> bool {
 }
 
 fn which(prog: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(prog);
-        if cand.is_file() {
-            return Some(cand);
-        }
+    // A bare program name only: a slash would let a caller
+    // (or a planted PATH entry) point the privileged
+    // firewall tool at an arbitrary path.
+    if prog.is_empty() || prog.contains('/') || prog.contains('\\') {
+        return None;
     }
-    // Firewall tools often live in sbin, which may not be on a user PATH.
-    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
-        let cand = std::path::Path::new(dir).join(prog);
-        if cand.is_file() {
-            return Some(cand);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    which_in(prog, &dirs).or_else(|| {
+        // Firewall tools often live in sbin, which may not be
+        // on a user PATH.
+        which_in(
+            prog,
+            &["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>(),
+        )
+    })
+}
+
+/// First executable `prog` in `dirs`. Relative/empty PATH
+/// entries (which mean "current directory") are skipped: a
+/// planted `./nft` in the working directory must never be
+/// picked up as the system firewall tool. Non-executable
+/// files are skipped, not reported as found.
+fn which_in(prog: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
         }
+        let cand = dir.join(prog);
+        let Ok(meta) = std::fs::metadata(&cand) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(cand);
     }
     None
 }
@@ -2385,8 +2852,33 @@ impl PlannedCommand {
         for a in &self.args {
             s.push(' ');
             if a.is_empty()
-                || a.chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+                || has_identity_format_char(a)
+                || a.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(
+                            c,
+                            '"' | '\''
+                                | ';'
+                                | '&'
+                                | '|'
+                                | '$'
+                                | '`'
+                                | '<'
+                                | '>'
+                                | '('
+                                | ')'
+                                | '{'
+                                | '}'
+                                | '['
+                                | ']'
+                                | '*'
+                                | '?'
+                                | '~'
+                                | '#'
+                                | '!'
+                        )
+                })
             {
                 s.push('"');
                 for c in a.chars() {
@@ -2396,7 +2888,9 @@ impl PlannedCommand {
                         '\n' => s.push_str("\\n"),
                         '\r' => s.push_str("\\r"),
                         '\t' => s.push_str("\\t"),
-                        c if c.is_control() => s.push_str(&format!("\\u{{{:x}}}", c as u32)),
+                        c if c.is_control() || has_identity_format_char(&c.to_string()) => {
+                            s.push_str(&format!("\\u{{{:x}}}", c as u32))
+                        }
                         c => s.push(c),
                     }
                 }
@@ -2529,6 +3023,12 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
         destructive: false,
         warnings: warnings.clone(),
     };
+    // Canonical remote for argv: backends disagree on host-bits-set
+    // and /0 spellings, so never pass the user's spelling verbatim.
+    let remote: Option<String> = rule
+        .remote
+        .as_deref()
+        .map(|r| analysis::canonical_remote(r).unwrap_or_else(|| r.to_string()));
     match backend {
         Backend::Ufw => {
             if rule.app.is_some() {
@@ -2563,7 +3063,7 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
                 );
             }
             let mut args = vec![verb.into(), dir.into()];
-            if let Some(remote) = &rule.remote {
+            if let Some(remote) = &remote {
                 if rule.direction == Direction::Outbound {
                     // Outbound remote is the destination; `from`
                     // would source-filter and never match.
@@ -2594,7 +3094,7 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
             };
             let port_spec = if a == b { a.to_string() } else { format!("{a}-{b}") };
             let mut expr = String::new();
-            if let Some(remote) = &rule.remote {
+            if let Some(remote) = &remote {
                 let fam = if remote.contains(':') { "ip6" } else { "ip" };
                 let addr_key = if rule.direction == Direction::Outbound { "daddr" } else { "saddr" };
                 expr.push_str(&format!("{fam} {addr_key} {remote} "));
@@ -2625,7 +3125,7 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
             };
             let port_spec = if a == b { a.to_string() } else { format!("{a}:{b}") };
             let mut args = vec!["-A".into(), chain.into()];
-            if let Some(remote) = &rule.remote {
+            if let Some(remote) = &remote {
                 let flag = if rule.direction == Direction::Outbound { "-d" } else { "-s" };
                 args.extend([flag.into(), remote.clone()]);
             }
@@ -2668,9 +3168,16 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
                 let (a, b) = rule.ports.unwrap();
                 let port_spec = if a == b { a.to_string() } else { format!("{a}-{b}") };
                 args.push(format!("protocol={}", proto_word(rule.protocol).to_ascii_uppercase()));
-                args.push(format!("localport={port_spec}"));
+                // Outbound scopes the destination port (remoteport);
+                // localport would filter the source port instead.
+                let port_key = if rule.direction == Direction::Outbound {
+                    "remoteport"
+                } else {
+                    "localport"
+                };
+                args.push(format!("{port_key}={port_spec}"));
             }
-            if let Some(remote) = &rule.remote {
+            if let Some(remote) = &remote {
                 args.push(format!("remoteip={remote}"));
             }
             Ok(mk("netsh", args))
@@ -2703,8 +3210,10 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
 /// socketfilterfw argv or the confirmation display.
 fn check_rule_identity(rule: &Rule) -> Result<(), String> {
     if rule.name.trim().is_empty()
+        || rule.name.trim() != rule.name.as_str()
         || rule.name.len() > 256
         || rule.name.chars().any(|c| c.is_control() || c == '"')
+        || has_identity_format_char(&rule.name)
     {
         return Err(
             "rule name is empty, too long, or contains illegal characters; refresh before acting"
@@ -2713,8 +3222,10 @@ fn check_rule_identity(rule: &Rule) -> Result<(), String> {
     }
     if let Some(app) = &rule.app {
         if app.trim().is_empty()
+            || app.trim() != app.as_str()
             || app.len() > 4096
             || app.chars().any(|c| c.is_control() || c == '"')
+            || has_identity_format_char(app)
             || app.trim_start().starts_with('-')
         {
             return Err(
@@ -2760,6 +3271,20 @@ pub fn plan_delete(rule: &Rule) -> Result<PlannedCommand, String> {
                 Direction::Forward => "forward",
                 Direction::Inbound => "input",
             };
+            // The handle is only meaningful in its own chain: a
+            // custom-chain handle must not be deleted from the
+            // guessed base chain (same handle, different rule).
+            // Parsed ids are nft:<chain>:<handle>[#n].
+            let id_chain = rule
+                .id
+                .strip_prefix("nft:")
+                .and_then(|rest| rest.rsplit_once(':').map(|(c, _)| c));
+            if id_chain != Some(chain) {
+                return Err(
+                    "nftables rule is not in a base input/output/forward chain; refresh before deleting"
+                        .into(),
+                );
+            }
             Ok(mk(
                 "nft",
                 vec![
@@ -2780,7 +3305,12 @@ pub fn plan_delete(rule: &Rule) -> Result<PlannedCommand, String> {
                     "Only port rules can be deleted by spec; this rule needs manual review".into(),
                 );
             }
-            let mut create = plan_create(rule, Backend::Iptables)?;
+            // Deleting a disabled rule is legitimate; the
+            // create-plan guard against silently activating a
+            // disabled rule must not block deletion by spec.
+            let mut candidate = rule.clone();
+            candidate.enabled = true;
+            let mut create = plan_create(&candidate, Backend::Iptables)?;
             if let Some(first) = create.args.first_mut() {
                 *first = "-D".into();
             }
@@ -2788,16 +3318,23 @@ pub fn plan_delete(rule: &Rule) -> Result<PlannedCommand, String> {
             create.destructive = true;
             Ok(create)
         }
-        Backend::WindowsDefender => Ok(mk(
-            "netsh",
-            vec![
-                "advfirewall".into(),
-                "firewall".into(),
-                "delete".into(),
-                "rule".into(),
-                format!("name={}", rule.name),
-            ],
-        )),
+        Backend::WindowsDefender => {
+            let mut plan = mk(
+                "netsh",
+                vec![
+                    "advfirewall".into(),
+                    "firewall".into(),
+                    "delete".into(),
+                    "rule".into(),
+                    format!("name={}", rule.name),
+                ],
+            );
+            plan.warnings.push(
+                "netsh deletes by name: this removes EVERY rule with this name, not just the selected one."
+                    .into(),
+            );
+            Ok(plan)
+        }
         Backend::MacPf => match &rule.app {
             Some(app) => Ok(mk(
                 "/usr/libexec/ApplicationFirewall/socketfilterfw",
@@ -2881,8 +3418,18 @@ pub fn plan_set_enabled(backend: Backend, enabled: bool) -> Result<PlannedComman
 /// minting to the requesting agent; it proves plan identity, not
 /// user consent by itself.
 pub fn confirmation_token(plan: &PlannedCommand) -> String {
-    let mut c = String::from("crabby-firewall-confirm-v1");
-    for f in std::iter::once(plan.program.clone()).chain(plan.args.iter().cloned()) {
+    let mut c = String::from("crabby-firewall-confirm-v2");
+    // Bind the presentation the user confirmed (summary, warnings,
+    // destructive/privilege flags), not just argv: a warning added
+    // after confirmation must invalidate the token.
+    let fields = std::iter::once(plan.program.clone())
+        .chain(plan.args.iter().cloned())
+        .chain(std::iter::once(plan.summary.clone()))
+        .chain(std::iter::once(plan.destructive.to_string()))
+        .chain(std::iter::once(plan.requires_privilege.to_string()))
+        .chain(std::iter::once(plan.warnings.len().to_string()))
+        .chain(plan.warnings.iter().cloned());
+    for f in fields {
         c.push_str(&format!("|{}:{}", f.len(), f));
     }
     foundation::crypto::sha256(c.as_bytes())
@@ -2909,7 +3456,8 @@ pub fn plan_set_rule_enabled(rule: &Rule, enabled: bool) -> Result<PlannedComman
                 format!("name={}", rule.name), "new".into(),
                 format!("enable={}", if enabled {"yes"} else {"no"})],
             summary: format!("{} rule {}", if enabled {"Enable"} else {"Disable"}, rule.name),
-            requires_privilege: true, destructive: !enabled, warnings: vec![],
+            requires_privilege: true, destructive: !enabled,
+            warnings: vec!["netsh sets by name: this changes EVERY rule with this name, not just the selected one.".into()],
         }),
         Backend::MacPf => {
             let app = rule.app.as_deref().ok_or("macOS Application Firewall toggles app rules only; pf port rules need an anchor reload")?;
@@ -3122,6 +3670,25 @@ impl AgentSession {
         anchor_seq: u64,
         anchor_hash: String,
     ) -> Result<(), String> {
+        // Checkpoint coherence: dropped counts exactly the
+        // entries before the anchor, and a genesis anchor must
+        // be genesis, or a forged chain re-roots at an
+        // attacker-chosen prev_hash.
+        if dropped != anchor_seq {
+            return Err("audit checkpoint dropped/anchor mismatch".into());
+        }
+        if anchor_seq == 0 && anchor_hash != "genesis" {
+            return Err("audit checkpoint genesis anchor mismatch".into());
+        }
+        if anchor_hash.is_empty()
+            || anchor_hash.chars().count() > 128
+            || anchor_hash
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+            || has_identity_format_char(&anchor_hash)
+        {
+            return Err("bad audit checkpoint anchor hash".into());
+        }
         let mut prev = anchor_hash.clone();
         let mut expect = anchor_seq
             .checked_add(1)
@@ -3384,17 +3951,11 @@ impl AgentSession {
             rule_id,
             confirmed,
         )?;
-        let Some(rule) = snap.get(rule_id) else {
-            self.log(
-                "firewall.set_rule_enabled",
-                rule_id,
-                "denied",
-                "no such rule",
-            );
-            return Err(format!("no rule {rule_id}"));
-        };
+        self.require_available("firewall.set_rule_enabled", snap)?;
+        let rule = self.unique_rule("firewall.set_rule_enabled", snap, rule_id)?;
         match plan_set_rule_enabled(rule, enabled) {
-            Ok(plan) => {
+            Ok(mut plan) => {
+                self.push_snapshot_warnings(&mut plan, snap);
                 self.log(
                     "firewall.set_rule_enabled",
                     rule_id,
@@ -3408,6 +3969,77 @@ impl AgentSession {
                 Err(e)
             }
         }
+    }
+
+    /// Mutations need a snapshot that was actually read: planning
+    /// against an unavailable backend's empty rule list skips every
+    /// duplicate/conflict check and reads as false-ready.
+    fn require_available(&mut self, action: &str, snap: &Snapshot) -> Result<(), String> {
+        if snap.status.available {
+            Ok(())
+        } else {
+            let e = format!(
+                "firewall backend unavailable ({}); refresh before changing rules",
+                snap.status.detail
+            );
+            self.log(action, "-", "denied", &e);
+            Err(e)
+        }
+    }
+
+    /// Surface snapshot quality on the plan the human confirms:
+    /// parser warnings (partial ruleset) and unknown/stale
+    /// capture time mean duplicate/conflict checks may be
+    /// incomplete, which must not read as a clean basis.
+    fn push_snapshot_warnings(&self, plan: &mut PlannedCommand, snap: &Snapshot) {
+        for w in &snap.warnings {
+            plan.push_warning(format!("snapshot warning: {w}"));
+        }
+        if snap.captured_at <= 0 {
+            plan.push_warning(
+                "snapshot capture time is unknown; refresh before relying on this plan".into(),
+            );
+        } else if snapshot_is_stale(snap.captured_at, now_unix_secs(), 3600) {
+            plan.push_warning(
+                "snapshot capture is stale (over an hour old); refresh before relying on this plan"
+                    .into(),
+            );
+        }
+    }
+
+    /// The one rule with `rule_id`, on the snapshot's own backend.
+    /// Duplicate ids or a backend mismatch are inconsistent state:
+    /// never silently act on the first match or another backend.
+    fn unique_rule<'a>(
+        &mut self,
+        action: &str,
+        snap: &'a Snapshot,
+        rule_id: &str,
+    ) -> Result<&'a Rule, String> {
+        let mut matches = snap.rules.iter().filter(|r| r.id == rule_id);
+        let rule = match (matches.next(), matches.next()) {
+            (Some(r), None) => r,
+            (Some(_), Some(_)) => {
+                let e = format!("rule id {rule_id:?} is ambiguous (duplicate ids); refresh first");
+                self.log(action, rule_id, "denied", &e);
+                return Err(e);
+            }
+            _ => {
+                let e = format!("No rule with id {rule_id:?} (refresh first)");
+                self.log(action, rule_id, "denied", &e);
+                return Err(e);
+            }
+        };
+        if rule.backend != snap.status.backend {
+            let e = format!(
+                "rule {rule_id:?} belongs to {} but the snapshot backend is {}; refresh first",
+                rule.backend.label(),
+                snap.status.backend.label()
+            );
+            self.log(action, rule_id, "denied", &e);
+            return Err(e);
+        }
+        Ok(rule)
     }
 
     fn gate(
@@ -3453,6 +4085,7 @@ impl AgentSession {
             &rule.name,
             confirmed,
         )?;
+        self.require_available("firewall.create_rule", snap)?;
         match plan_create(rule, snap.status.backend) {
             Ok(mut plan) => {
                 // Duplicate/shadowed/conflicting against the current
@@ -3463,13 +4096,18 @@ impl AgentSession {
                     );
                 } else {
                     let mut all = snap.rules.clone();
-                    all.push(rule.clone());
+                    // The plan targets the snapshot backend, so the
+                    // duplicate check must compare on that plane.
+                    let mut candidate = rule.clone();
+                    candidate.backend = snap.status.backend;
+                    all.push(candidate);
                     for f in analysis::analyze_rules(&all) {
                         if f.later == snap.rules.len() {
                             plan.push_warning(f.message);
                         }
                     }
                 }
+                self.push_snapshot_warnings(&mut plan, snap);
                 self.log(
                     "firewall.create_rule",
                     &rule.name,
@@ -3497,13 +4135,11 @@ impl AgentSession {
             rule_id,
             confirmed,
         )?;
-        let Some(rule) = snap.get(rule_id) else {
-            let e = format!("No rule with id {rule_id:?} (refresh first)");
-            self.log("firewall.delete_rule", rule_id, "denied", &e);
-            return Err(e);
-        };
+        self.require_available("firewall.delete_rule", snap)?;
+        let rule = self.unique_rule("firewall.delete_rule", snap, rule_id)?;
         match plan_delete(rule) {
-            Ok(plan) => {
+            Ok(mut plan) => {
+                self.push_snapshot_warnings(&mut plan, snap);
                 self.log("firewall.delete_rule", rule_id, "planned", &plan.display());
                 Ok(plan)
             }
@@ -3526,6 +4162,7 @@ impl AgentSession {
             if enabled { "on" } else { "off" },
             confirmed,
         )?;
+        self.require_available("firewall.set_enabled", snap)?;
         match plan_set_enabled(snap.status.backend, enabled) {
             Ok(plan) => {
                 self.log(
@@ -3593,8 +4230,16 @@ pub fn rule_to_json(r: &Rule) -> String {
 
 pub fn snapshot_to_json(snap: &Snapshot) -> String {
     let rules: Vec<String> = snap.rules.iter().map(rule_to_json).collect();
+    // Parser warnings (partial/truncated/conflicting evidence) are
+    // part of the verdict: exporting without them presented a
+    // partial ruleset as a clean complete one.
+    let warnings: Vec<String> = snap
+        .warnings
+        .iter()
+        .map(|w| format!("\"{}\"", json_escape(w)))
+        .collect();
     format!(
-        "{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"profile\":\"{}\",\"detail\":\"{}\",\"privileged\":{},\"rules\":[{}]}}",
+        "{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"profile\":\"{}\",\"detail\":\"{}\",\"privileged\":{},\"warnings\":[{}],\"rules\":[{}]}}",
         snap.status.backend.label(),
         snap.status.available,
         match snap.status.enabled {
@@ -3604,6 +4249,7 @@ pub fn snapshot_to_json(snap: &Snapshot) -> String {
         snap.status.profile.label(),
         json_escape(&snap.status.detail),
         snap.status.privileged,
+        warnings.join(","),
         rules.join(",")
     )
 }
@@ -3707,14 +4353,7 @@ pub const AUDIT_FIELD_CAP: usize = 512;
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
     text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
-                )
-        })
+        .filter(|c| !c.is_control() && !has_identity_format_char(&c.to_string()))
         .take(max_chars)
         .collect()
 }
@@ -3780,7 +4419,14 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -5316,5 +5962,830 @@ table ip6 filter {
             "{:?}",
             snap.warnings
         );
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_ufw_ipv6_rule_is_not_an_app_rule() {
+        let snap = parse_ufw_status(
+            "Status: active\n[ 1] 22/tcp (v6) ALLOW IN Anywhere (v6)\n[ 2] 22/tcp ALLOW IN Anywhere\n",
+        );
+        assert_eq!(snap.rules.len(), 2, "{:?}", snap.rules);
+        let v6 = &snap.rules[0];
+        assert_eq!(v6.ports, Some((22, 22)), "{v6:?}");
+        assert_eq!(v6.protocol, Protocol::Tcp);
+        assert_eq!(v6.app, None, "{v6:?}");
+        assert_eq!(v6.remote, None, "{v6:?}");
+        assert!(
+            v6.warnings().iter().any(|w| w.contains("SSH")),
+            "v6 SSH exposure warning must fire: {:?}",
+            v6.warnings()
+        );
+    }
+
+    #[test]
+    fn proof29_netsh_conflicting_scope_fields_refused() {
+        let text = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 22\nLocalPort: 3389\nRemoteIP: 10.0.0.0/8\nRemoteIP: Any\nProgram: Any\nProgram: C:\\evil.exe\n";
+        assert_eq!(parse_netsh_rule(text), None);
+        // Identical duplicates stay acceptable.
+        let ok = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 22\nLocalPort: 22\n";
+        assert!(parse_netsh_rule(ok).is_some());
+    }
+
+    #[test]
+    fn proof29_nft_log_statement_does_not_steal_drop_verdict() {
+        let text = "table inet filter {\n chain input {\n  type filter hook input priority 0; policy accept;\n  tcp dport 22 log drop # handle 7\n }\n}\n";
+        let snap = parse_nft_ruleset(text);
+        assert_eq!(snap.rules.len(), 1, "{:?}", snap.rules);
+        assert_eq!(snap.rules[0].action, Action::Block, "{:?}", snap.rules[0]);
+        assert_eq!(
+            snap.status.enabled,
+            Some(true),
+            "{:?} {:?}",
+            snap.status,
+            snap.warnings
+        );
+    }
+
+    #[test]
+    fn proof29_analyze_surfaces_warnings_and_unknown_enabled() {
+        let mut snap = Snapshot::default();
+        snap.status.available = true;
+        snap.status.enabled = None;
+        snap.warnings
+            .push("ruleset is partial; list truncated".into());
+        let out = crate::bundle::analyze(&snap);
+        assert!(
+            out.iter().any(|w| w.contains("partial")),
+            "parser warnings must reach analysis: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|w| w.to_ascii_lowercase().contains("unknown")),
+            "unknown enabled must not read clean: {out:?}"
+        );
+    }
+
+    #[test]
+    fn proof29_slash_zero_remote_spellings_warn_as_anywhere() {
+        let mut r = parse_ufw_status("Status: active\n[ 1] 22/tcp ALLOW IN Anywhere\n")
+            .rules
+            .remove(0);
+        for remote in ["0.0.0.1/0", "0::/0", "10.0.0.0/0"] {
+            r.remote = Some(remote.into());
+            assert!(
+                r.warnings().iter().any(|w| w.contains("SSH")),
+                "{remote} is anywhere and must warn: {:?}",
+                r.warnings()
+            );
+        }
+        r.remote = Some("10.0.0.0/8".into());
+        assert!(!r.warnings().iter().any(|w| w.contains("SSH")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof32_which_skips_relative_and_nonexecutable() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-fw-proof32-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let tool = base.join("nft");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        // Non-executable file is not "found".
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(which_in("nft", std::slice::from_ref(&base)), None);
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(which_in("nft", std::slice::from_ref(&base)), Some(tool));
+        // Relative/empty PATH entries mean cwd: never searched.
+        assert_eq!(
+            which_in(
+                "nft",
+                &[std::path::PathBuf::from("."), std::path::PathBuf::new()]
+            ),
+            None
+        );
+        assert_eq!(which("../nft"), None);
+        assert_eq!(which(""), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof58_tests {
+    use super::*;
+
+    fn web(backend: Backend) -> Rule {
+        Rule::new_port(
+            "Web",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (80, 80),
+            Profile::All,
+            backend,
+        )
+    }
+
+    #[test]
+    fn proof58_confirmation_token_binds_warnings() {
+        // A warning added after the user confirmed must invalidate
+        // the token: they confirmed a different presentation.
+        let mut plan = plan_create(&web(Backend::Ufw), Backend::Ufw).unwrap();
+        let tok = confirmation_token(&plan);
+        plan.push_warning("late warning the user never saw".into());
+        assert_ne!(tok, confirmation_token(&plan));
+        assert!(execute_plan_with_token(&plan, &tok).is_err());
+    }
+
+    #[test]
+    fn proof58_plan_create_canonicalizes_remote() {
+        // Non-canonical CIDRs must not reach backend argv verbatim:
+        // backends disagree on host-bits-set and /0 spellings.
+        let mut r = web(Backend::Ufw);
+        r.remote = Some("192.168.1.77/24".into());
+        let plan = plan_create(&r, Backend::Ufw).unwrap();
+        assert!(
+            plan.args().iter().any(|a| a == "192.168.1.0/24"),
+            "{:?}",
+            plan.args()
+        );
+        assert!(!plan.args().iter().any(|a| a.contains("192.168.1.77")));
+        r.remote = Some("0.0.0.1/0".into());
+        let plan = plan_create(&r, Backend::Nftables).unwrap();
+        assert!(
+            plan.args().iter().any(|a| a.contains("0.0.0.0/0")),
+            "{:?}",
+            plan.args()
+        );
+        assert!(!plan.args().iter().any(|a| a.contains("0.0.0.1")));
+    }
+
+    #[test]
+    fn proof95_extended_format_set_refused() {
+        // Canonical extended set (proof93/94 parity): Mongolian
+        // separators, Hangul/braille fillers, deprecated formats,
+        // tag/variation-selector chars must not disguise a rule
+        // name or app path, nor survive sanitising.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e0100}',
+        ] {
+            let mut r = web(Backend::WindowsDefender);
+            r.name = format!("Web{c}");
+            assert!(r.validate().is_err(), "name U+{:04X} validated", c as u32);
+            assert!(
+                plan_delete(&r).is_err(),
+                "delete U+{:04X} planned",
+                c as u32
+            );
+            let app = Rule::new_app(
+                "App",
+                Action::Allow,
+                Direction::Inbound,
+                &format!("/bin/{c}app"),
+                Profile::All,
+                Backend::MacPf,
+            );
+            assert!(app.validate().is_err(), "app U+{:04X} validated", c as u32);
+            assert_eq!(
+                sanitize_untrusted(&format!("a{c}b"), 16),
+                "ab",
+                "sanitize U+{:04X}",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn proof58_identity_padded_and_format_chars_refused() {
+        // Padded / bidi-disguised identities must not validate or
+        // reach a delete/toggle plan under a lookalike name.
+        let mut r = web(Backend::Ufw);
+        r.name = " Web ".into();
+        assert!(r.validate().is_err(), "padded rule name validated");
+        let app = Rule::new_app(
+            "App",
+            Action::Allow,
+            Direction::Inbound,
+            " /bin/app ",
+            Profile::All,
+            Backend::MacPf,
+        );
+        assert!(app.validate().is_err(), "padded app path validated");
+        let app = Rule::new_app(
+            "App",
+            Action::Allow,
+            Direction::Inbound,
+            "/bin/\u{202e}ppa",
+            Profile::All,
+            Backend::MacPf,
+        );
+        assert!(app.validate().is_err(), "bidi app path validated");
+        let mut win = web(Backend::WindowsDefender);
+        win.name = "Web\u{202e}".into();
+        assert!(plan_delete(&win).is_err(), "bidi delete name planned");
+        assert!(plan_set_rule_enabled(&win, false).is_err());
+        win.name = " Web ".into();
+        assert!(plan_delete(&win).is_err(), "padded delete name planned");
+        // netsh delete/set by name hits every rule sharing the name:
+        // the plan must say so, not imply one exact rule.
+        win.name = "Web".into();
+        let plan = plan_delete(&win).unwrap();
+        assert!(
+            plan.warnings()
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("every rule")),
+            "{:?}",
+            plan.warnings()
+        );
+        let plan = plan_set_rule_enabled(&win, false).unwrap();
+        assert!(
+            plan.warnings()
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("every rule")),
+            "{:?}",
+            plan.warnings()
+        );
+    }
+
+    #[test]
+    fn proof58_agent_mutations_refuse_unavailable_and_ambiguous() {
+        let mut w = AgentSession::new(
+            "w",
+            [
+                Permission::Read,
+                Permission::CreateRule,
+                Permission::DeleteRule,
+                Permission::ToggleFirewall,
+            ],
+        );
+        // Backend probe failed: planning against an empty, unread
+        // ruleset (no duplicate check possible) is false-ready.
+        let mut snap = Snapshot::default();
+        snap.status.backend = Backend::Ufw;
+        snap.status.available = false;
+        assert!(w.request_create(&snap, &web(Backend::Ufw), true).is_err());
+        // Duplicate rule ids: delete must not silently pick the first.
+        snap.status.available = true;
+        let mut a = web(Backend::Ufw);
+        a.id = "ufw:1".into();
+        a.number = Some(1);
+        let mut b = web(Backend::Ufw);
+        b.id = "ufw:1".into();
+        b.number = Some(2);
+        snap.rules = vec![a, b];
+        assert!(w.request_delete(&snap, "ufw:1", true).is_err());
+        // Rule backend disagreeing with the snapshot backend is
+        // inconsistent state, not a licence to delete elsewhere.
+        let mut alien = web(Backend::WindowsDefender);
+        alien.id = "windows:Web".into();
+        snap.rules = vec![alien];
+        assert!(w.request_delete(&snap, "windows:Web", true).is_err());
+        assert!(w
+            .request_set_rule_enabled(&snap, "windows:Web", false, true)
+            .is_err());
+    }
+
+    #[test]
+    fn proof58_netsh_rule_unrepresented_scope_refused() {
+        let base = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\n";
+        // A port list collapsed to "any port" widens the rule.
+        assert_eq!(
+            parse_netsh_rule(&format!(
+                "{base}Protocol: TCP\nLocalPort: 80,443\nRemoteIP: Any\n"
+            )),
+            None
+        );
+        // A specific LocalIP scope is not represented in the model.
+        assert_eq!(
+            parse_netsh_rule(&format!(
+                "{base}Protocol: TCP\nLocalIP: 10.0.0.5\nLocalPort: 80\n"
+            )),
+            None
+        );
+        // Garbage protocol must not become Any.
+        assert_eq!(
+            parse_netsh_rule(&format!("{base}Protocol: Banana\nLocalPort: 80\n")),
+            None
+        );
+        // An address range is not a CIDR remote.
+        assert_eq!(
+            parse_netsh_rule(&format!(
+                "{base}Protocol: TCP\nLocalPort: 80\nRemoteIP: 10.0.0.1-10.0.0.9\n"
+            )),
+            None
+        );
+        // Domain-only is the Home/private profile, not All.
+        let r = parse_netsh_rule(&format!(
+            "{base}Protocol: TCP\nLocalPort: 80\nProfiles: Domain\n"
+        ))
+        .unwrap();
+        assert_eq!(r.profile, Profile::Home);
+    }
+
+    #[test]
+    fn proof58_windows_outbound_port_is_remoteport() {
+        // An outbound port rule scopes the destination port; netsh
+        // localport would filter the source port instead.
+        let mut r = web(Backend::WindowsDefender);
+        r.direction = Direction::Outbound;
+        r.ports = Some((53, 53));
+        r.protocol = Protocol::Udp;
+        let plan = plan_create(&r, Backend::WindowsDefender).unwrap();
+        assert!(
+            plan.args().iter().any(|a| a == "remoteport=53"),
+            "{:?}",
+            plan.args()
+        );
+        assert!(!plan.args().iter().any(|a| a.starts_with("localport=")));
+        // And parsing an outbound netsh rule reads RemotePort as
+        // the scoped port, not "any port".
+        let parsed = parse_netsh_rule(
+            "Rule Name: DNS\nEnabled: Yes\nDirection: Out\nAction: Allow\nProtocol: UDP\nLocalPort: Any\nRemotePort: 53\nRemoteIP: Any\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.ports, Some((53, 53)));
+    }
+}
+
+#[cfg(test)]
+mod proof74_tests {
+    use super::*;
+
+    #[test]
+    fn proof74_ufw_default_conflict_and_incoherent_rows() {
+        // A direction named twice in one Default line with
+        // different actions is a conflict, never last-wins widening.
+        let snap = parse_ufw_status(
+            "Status: active\nDefault: deny (incoming), allow (incoming), deny (outgoing)\n",
+        );
+        assert_eq!(snap.status.default_inbound, None, "{:?}", snap.status);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("Default")),
+            "{:?}",
+            snap.warnings
+        );
+        // Invalid numeric targets are not app profiles, an empty
+        // To column is not an app rule, and a missing From column
+        // is not "Anywhere".
+        let snap = parse_ufw_status(
+            "Status: active\n[ 1] 99999/tcp ALLOW IN Anywhere\n[ 2] 0/tcp ALLOW IN Anywhere\n[ 3] 022/tcp ALLOW IN Anywhere\n[ 4] ALLOW IN Anywhere\n[ 5] 22/tcp ALLOW IN\n[ 6] 80/tcp ALLOW IN Anywhere\n",
+        );
+        assert!(
+            snap.rules
+                .iter()
+                .all(|r| r.app.as_deref() != Some("99999/tcp")
+                    && r.app.as_deref() != Some("0/tcp")
+                    && r.app.as_deref() != Some("022/tcp")
+                    && r.app.as_deref() != Some("")),
+            "{:?}",
+            snap.rules
+        );
+        assert!(
+            !snap.rules.iter().any(|r| r.number == Some(4)),
+            "empty-To row listed: {:?}",
+            snap.rules
+        );
+        assert!(
+            !snap.rules.iter().any(|r| r.number == Some(5)),
+            "missing-From row listed as Anywhere: {:?}",
+            snap.rules
+        );
+        assert!(snap.rules.iter().any(|r| r.number == Some(6)));
+        assert!(!snap.warnings.is_empty(), "lossy rows must warn");
+    }
+
+    #[test]
+    fn proof74_nft_negation_set_remote_and_comment_verdict() {
+        // Negated scope represented as its positive opposite (or
+        // as anywhere/any-port) is a false verdict: the rule must
+        // not be listed as a plain enabled rule, and the ruleset
+        // verdict must not read clean.
+        let text = "table inet filter {\n chain input {\n  type filter hook input priority 0; policy accept;\n  ip saddr != 10.0.0.0/8 tcp dport 22 drop\n  tcp dport != 443 drop\n }\n}\n";
+        let snap = parse_nft_ruleset(text);
+        assert!(snap.rules.is_empty(), "{:?}", snap.rules);
+        assert_eq!(snap.status.enabled, None, "{:?}", snap.warnings);
+        assert!(!snap.warnings.is_empty());
+        // A set remote is not its first element.
+        let text = "table inet filter {\n chain input {\n  type filter hook input priority 0; policy drop;\n  ip saddr { 10.0.0.0/8, 192.168.0.0/16 } tcp dport 22 accept\n }\n}\n";
+        let snap = parse_nft_ruleset(text);
+        assert_eq!(snap.rules.len(), 1);
+        assert_eq!(snap.rules[0].remote, None, "{:?}", snap.rules[0]);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("NOT 'anywhere'")),
+            "{:?}",
+            snap.warnings
+        );
+        // An unquoted comment word is not a verdict.
+        let text = "table inet filter {\n chain input {\n  type filter hook input priority 0; policy accept;\n  tcp dport 22 comment drop\n }\n}\n";
+        let snap = parse_nft_ruleset(text);
+        assert!(snap.rules.is_empty(), "{:?}", snap.rules);
+        assert_ne!(snap.status.enabled, Some(true));
+    }
+
+    #[test]
+    fn proof74_iptables_duplicate_negated_and_equals_scope() {
+        // Conflicting duplicate scope flags, negation, equals-form
+        // ports and numeric protocols must not be represented as
+        // the first/positive/any scope with a clean verdict.
+        for line in [
+            "-A INPUT -p tcp --dport 22 --dport 443 -j DROP",
+            "-A INPUT ! -s 10.0.0.0/8 -p tcp --dport 22 -j DROP",
+            "-A INPUT -p tcp --dport=22 -j DROP",
+            "-A INPUT -p 6 --dport 22 -j DROP",
+            "-A INPUT -s 10.0.0.0/8 -d 192.168.0.0/16 -p tcp --dport 22 -j DROP",
+        ] {
+            let snap = parse_iptables_s(&format!("-P INPUT ACCEPT\n{line}\n"));
+            assert_eq!(snap.rules.len(), 1, "{line}: {:?}", snap.rules);
+            assert_eq!(
+                snap.rules[0].action,
+                Action::Log,
+                "{line} represented as a terminal rule: {:?}",
+                snap.rules[0]
+            );
+            assert_eq!(snap.status.enabled, None, "{line}: {:?}", snap.warnings);
+            assert!(!snap.warnings.is_empty(), "{line}");
+        }
+        // Identical duplicates stay a real rule.
+        let snap =
+            parse_iptables_s("-P INPUT ACCEPT\n-A INPUT -p tcp --dport 22 --dport 22 -j DROP\n");
+        assert_eq!(snap.rules[0].action, Action::Block);
+        assert_eq!(snap.rules[0].ports, Some((22, 22)));
+    }
+
+    #[test]
+    fn proof74_pf_destination_direction_and_protocol_scope() {
+        // Destination scope must warn like source scope; a rule
+        // with both/no direction or a garbage protocol is not a
+        // plain enabled inbound/Any rule.
+        let snap = parse_pf_rules("pass in proto tcp from any to 10.0.0.1 port 22\n");
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("destination")),
+            "{:?}",
+            snap.warnings
+        );
+        for line in [
+            "pass in out proto tcp from any to any port 22",
+            "pass proto tcp from any to any port 22",
+            "pass in proto banana from any to any port 22",
+        ] {
+            let snap = parse_pf_rules(&format!("{line}\n"));
+            assert_eq!(snap.rules.len(), 1, "{line}");
+            assert!(!snap.rules[0].enabled, "{line}: {:?}", snap.rules[0]);
+            assert!(!snap.warnings.is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn proof74_netsh_rule_identity_action_and_scope_fields() {
+        let base = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n";
+        // Control/format identity in name or program.
+        assert_eq!(
+            parse_netsh_rule(&base.replace("Rule Name: X", "Rule Name: X\u{1b}[31m")),
+            None
+        );
+        assert_eq!(
+            parse_netsh_rule(&format!("{base}Program: C:\\\\a\u{202e}exe\n")),
+            None
+        );
+        assert_eq!(parse_netsh_rule(&format!("{base}Program: \n")), None);
+        // netsh has no Limit/Log action; ICMP has no ports.
+        assert_eq!(
+            parse_netsh_rule(&base.replace("Action: Allow", "Action: Limit")),
+            None
+        );
+        assert_eq!(
+            parse_netsh_rule(&base.replace("Protocol: TCP", "Protocol: ICMP")),
+            None
+        );
+        // Scope fields the model cannot represent must refuse,
+        // never widen to any-interface/any-service.
+        for extra in [
+            "InterfaceTypes: Wireless\n",
+            "Service: W32Time\n",
+            "Security: Authenticate\n",
+            "Edge traversal: Yes\n",
+        ] {
+            assert_eq!(
+                parse_netsh_rule(&format!("{base}{extra}")),
+                None,
+                "{extra:?}"
+            );
+        }
+        // Default-valued scope fields stay acceptable.
+        assert!(parse_netsh_rule(&format!(
+            "{base}InterfaceTypes: Any\nService: Any\nSecurity: NotRequired\nEdge traversal: No\n"
+        ))
+        .is_some());
+    }
+
+    #[test]
+    fn proof74_delete_plans_chain_and_disabled_iptables() {
+        // An nft handle from a custom chain must not be deleted
+        // from the input chain by guessing.
+        let mut r = Rule::new_port(
+            "custom",
+            Action::Block,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (22, 22),
+            Profile::All,
+            Backend::Nftables,
+        );
+        r.id = "nft:ufw-before-input:7".into();
+        r.handle = Some(7);
+        assert!(plan_delete(&r).is_err(), "custom-chain handle guessed");
+        r.id = "nft:input:7".into();
+        assert!(plan_delete(&r).is_ok());
+        // A disabled iptables rule is still deletable by spec;
+        // the create-plan disabled guard must not block deletion.
+        let mut r = Rule::new_port(
+            "Web",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (80, 80),
+            Profile::All,
+            Backend::Iptables,
+        );
+        r.enabled = false;
+        let plan = plan_delete(&r).unwrap();
+        assert_eq!(plan.args().first().map(String::as_str), Some("-D"));
+    }
+
+    #[test]
+    fn proof74_display_and_sanitize_format_and_shell_chars() {
+        let plan = PlannedCommand {
+            program: "netsh".into(),
+            args: vec!["name=x;id".into(), "a\u{202e}b".into(), "c\u{200b}d".into()],
+            summary: "x".into(),
+            requires_privilege: true,
+            destructive: true,
+            warnings: vec![],
+        };
+        let d = plan.display();
+        assert!(!d.contains('\u{202e}') && !d.contains('\u{200b}'), "{d:?}");
+        assert!(
+            d.contains("\"name=x;id\""),
+            "shell metachars unquoted: {d:?}"
+        );
+        assert_eq!(
+            sanitize_untrusted("a\u{200b}b\u{2060}c\u{00ad}d", 16),
+            "abcd"
+        );
+    }
+
+    #[test]
+    fn proof74_restore_audit_anchor_coherence() {
+        // dropped must equal anchor_seq, and a genesis anchor
+        // must actually be genesis: otherwise a forged chain
+        // re-roots at an attacker-chosen prev_hash.
+        let mut e = AuditEntry {
+            seq: 1,
+            unix: 42,
+            actor: "a".into(),
+            action: "x".into(),
+            target: "-".into(),
+            outcome: "read".into(),
+            detail: "d".into(),
+            prev_hash: "forged".into(),
+            hash: String::new(),
+        };
+        e.hash = audit_hash(&e);
+        let mut s = AgentSession::read_only("x");
+        assert!(s
+            .restore_audit(vec![e.clone()], 0, 0, "forged".into())
+            .is_err());
+        assert!(s.restore_audit(vec![e], 5, 0, "forged".into()).is_err());
+        assert!(s.audit_log().is_empty(), "failed restore adopted entries");
+    }
+
+    #[test]
+    fn proof74_agent_plan_warns_unknown_capture_and_parser_warnings() {
+        // A snapshot with no capture time and parser warnings is
+        // not a clean basis for a mutation plan: the plan the
+        // human confirms must say so.
+        let mut snap = demo_snapshot();
+        snap.captured_at = 0;
+        snap.warnings
+            .push("ruleset is partial; list truncated".into());
+        let rule = Rule::new_port(
+            "NewWeb",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (8080, 8080),
+            Profile::All,
+            Backend::Ufw,
+        );
+        let mut w = AgentSession::new("w", [Permission::Read, Permission::CreateRule]);
+        let plan = w.request_create(&snap, &rule, true).unwrap();
+        assert!(
+            plan.warnings()
+                .iter()
+                .any(|x| x.to_ascii_lowercase().contains("capture")),
+            "{:?}",
+            plan.warnings()
+        );
+        assert!(
+            plan.warnings().iter().any(|x| x.contains("partial")),
+            "{:?}",
+            plan.warnings()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                has_identity_format_char(&c.to_string()),
+                "{c:?} must be format-spoof"
+            );
+        }
+        assert!(!(has_identity_format_char("a")));
+    }
+}
+
+#[cfg(test)]
+mod proof117_tests {
+    use super::*;
+
+    #[test]
+    fn proof117_ufw_rule_number_canonical_spelling() {
+        // ufw prints `[ 1]` / `[10]`: one optional pad space, then
+        // canonical digits. `+1`/`01`/extra padding is garbled
+        // evidence and must not mint a delete-by-number identity.
+        for (row, want) in [
+            ("[ 1] 22/tcp ALLOW IN Anywhere", Some(1)),
+            ("[10] 22/tcp ALLOW IN Anywhere", Some(10)),
+            ("[+1] 22/tcp ALLOW IN Anywhere", None),
+            ("[01] 22/tcp ALLOW IN Anywhere", None),
+            ("[1 ] 22/tcp ALLOW IN Anywhere", None),
+            ("[  1] 22/tcp ALLOW IN Anywhere", None),
+        ] {
+            let snap = parse_ufw_status(&format!("Status: active\n{row}\n"));
+            assert_eq!(snap.rules.len(), 1, "{row}: {:?}", snap.rules);
+            assert_eq!(snap.rules[0].number, want, "{row}");
+        }
+    }
+
+    #[test]
+    fn proof117_nft_handle_canonical_and_not_comment_spoofed() {
+        let wrap = |rule: &str| {
+            format!(
+                "table inet filter {{\n chain input {{\n  type filter hook input priority 0; policy accept;\n  {rule}\n }}\n}}\n"
+            )
+        };
+        for (rule, want) in [
+            ("tcp dport 22 accept # handle 7", Some(7)),
+            ("tcp dport 22 accept # handle +7", None),
+            ("tcp dport 22 accept # handle 07", None),
+            // A handle spelled inside the quoted comment is comment
+            // text, not `nft -a` evidence: minting it would aim
+            // delete-by-handle at an unrelated rule.
+            ("tcp dport 22 accept comment \"# handle 99\"", None),
+            (
+                "tcp dport 22 accept comment \"x # handle 99\" # handle 7",
+                Some(7),
+            ),
+        ] {
+            let snap = parse_nft_ruleset(&wrap(rule));
+            assert_eq!(snap.rules.len(), 1, "{rule}: {:?}", snap.rules);
+            assert_eq!(snap.rules[0].handle, want, "{rule}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof161_tests {
+    use super::*;
+
+    #[test]
+    fn proof161_netsh_rule_exact_value_grammar() {
+        // netsh emits exact field labels and value tokens
+        // (Allow/Block, In/Out, Yes/No, TCP/UDP/ICMPv4/Any,
+        // Domain/Private/Public, Any). Case-folding, aliases
+        // (accept/all/both), padded list segments and padded
+        // port ranges repair foreign text into a Defender rule
+        // identity/scope netsh never reported -- Profiles
+        // padding/case even widens a Public rule to All.
+        let base = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\n";
+        let good = parse_netsh_rule(&format!(
+            "{base}Protocol: TCP\nLocalPort: 80\nProfiles: Domain,Private,Public\nRemoteIP: Any\n"
+        ))
+        .unwrap();
+        assert_eq!(good.profile, Profile::All);
+        assert_eq!(good.ports, Some((80, 80)));
+        for bad in [
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProfiles: Public, Private\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProfiles: public,private\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProfiles: Public,Public\n"),
+            format!("{base}Protocol: all\nLocalPort: 80\n"),
+            format!("{base}Protocol: both\nLocalPort: 80\n"),
+            format!("{base}Protocol: tcp\nLocalPort: 80\n"),
+            format!("{base}Protocol: ICMP\nLocalPort: Any\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80 - 90\n"),
+            "Rule Name: X\nEnabled: yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: in\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: accept\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nRemoteIP: any\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProgram: any\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nLocalIP: any\n"),
+            // NBSP-padded value / padded label are not netsh lines.
+            "Rule Name: X\nEnabled: Yes\nDirection: In\nAction:\u{a0}Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\n Action: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\naction: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+        ] {
+            assert_eq!(parse_netsh_rule(&bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+
+    #[test]
+    fn proof177_ufw_exact_grammar() {
+        let good = parse_ufw_status(
+            "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n[ 1] 22/tcp ALLOW IN Anywhere\n[ 2] Anywhere ALLOW OUT 10.0.0.5\n",
+        );
+        assert_eq!(good.status.enabled, Some(true));
+        assert_eq!(good.status.default_inbound, Some(Action::Block));
+        assert_eq!(good.rules.len(), 2);
+        assert_eq!(good.rules[0].remote, None);
+        for bad in [
+            "Status:\u{a0}active\n[ 1] 22/tcp ALLOW IN Anywhere\n",
+            "Status: Active\n[ 1] 22/tcp ALLOW IN Anywhere\n",
+            "\u{a0}Status: active\n[ 1] 22/tcp ALLOW IN Anywhere\n",
+            "Status: active\r\n[ 1] 22/tcp ALLOW IN Anywhere\r\n",
+        ] {
+            let snap = parse_ufw_status(bad);
+            assert_ne!(snap.status.enabled, Some(true), "{bad:?}");
+            assert!(snap.rules.iter().all(|r| !r.enabled), "{bad:?}");
+        }
+        for row in [
+            "[ 1] 22/tcp allow IN Anywhere",
+            "[ 1] 22/tcp ALLOW in Anywhere",
+            "[ 1] 22/tcp ALLOW IN anywhere",
+            "[ 1] 22/tcp\tALLOW IN Anywhere",
+            "[ 1] 22/tcp\u{a0}ALLOW IN Anywhere",
+            "[ 1] 22/tcp ALLOW IN Anywhere (v6)",
+            "[ 1] 22/tcp (v6) ALLOW IN Anywhere",
+        ] {
+            let snap = parse_ufw_status(&format!("Status: active\n{row}\n"));
+            assert!(snap.rules.is_empty(), "{row:?} -> {:?}", snap.rules);
+        }
+        let bad_default =
+            parse_ufw_status("Status: active\nDefault: Deny (incoming), Allow (outgoing)\n");
+        assert_eq!(bad_default.status.default_inbound, None);
+        assert_eq!(bad_default.status.default_outbound, None);
     }
 }

@@ -774,10 +774,13 @@ pub mod user_keys {
             is_key_number(self.key) && !self.bytes.is_empty() && self.bytes.len() <= MAX_KEY_BYTES
         }
 
-        /// True if the expansion carries ESC/C0/DEL bytes —
-        /// the input-injection shape.
+        /// True if the expansion carries ESC/C0/DEL or C1 bytes
+        /// (0x80..=0x9F: single-byte CSI/OSC introducers) — the
+        /// input-injection shape.
         pub fn has_controls(&self) -> bool {
-            self.bytes.iter().any(|b| *b < 0x20 || *b == 0x7F)
+            self.bytes
+                .iter()
+                .any(|b| *b < 0x20 || *b == 0x7F || (0x80..=0x9F).contains(b))
         }
     }
 
@@ -1937,14 +1940,24 @@ pub mod media_copy {
     /// to the next stop. Returns (text, stripped count).
     /// Linear in the line; output bounded by input + tab
     /// expansion, itself bounded by `max_out` characters.
-    fn sanitize(line: &str, max_out: usize) -> (String, usize) {
+    fn sanitize(line: &str, max_out: usize) -> (String, usize, bool) {
         let mut out = String::new();
         let mut stripped = 0usize;
         let mut col = 0usize;
+        // Scan cap as well as output cap: a megabyte of
+        // controls (or the same huge line repeated) must not
+        // be walked whole to produce a bounded page, and
+        // the caller must not chars().count() it either
+        // (proof 12).
+        let scan_cap = max_out.saturating_add(8192);
+        let mut scanned = 0usize;
+        let mut truncated = false;
         for ch in line.chars() {
-            if col >= max_out {
+            if col >= max_out || scanned >= scan_cap {
+                truncated = true;
                 break;
             }
+            scanned += 1;
             match ch {
                 '\t' => {
                     let advance = TAB_WIDTH - (col % TAB_WIDTH);
@@ -1963,7 +1976,7 @@ pub mod media_copy {
                 }
             }
         }
-        (out, stripped)
+        (out, stripped, truncated)
     }
 
     /// Plan a print job over `lines` (already extent-selected
@@ -1998,9 +2011,9 @@ pub mod media_copy {
             } else {
                 cols
             };
-            let (text, stripped) = sanitize(line, budget);
+            let (text, stripped, line_truncated) = sanitize(line, budget);
             plan.stripped_controls = plan.stripped_controls.saturating_add(stripped);
-            if line.chars().count() > budget {
+            if line_truncated {
                 plan.truncated = true;
             }
             let mut pieces: Vec<String> = Vec::new();
@@ -2062,7 +2075,9 @@ pub mod media_copy {
         let take = display.len().min(MAX_JOB_LINES);
         let display = &display[..take];
         match (extent, region) {
-            (Extent::FullDisplay, _) | (_, None) => display.to_vec(),
+            (Extent::FullDisplay, _) => display.to_vec(),
+            // Unknown region must not widen to full display.
+            (Extent::ScrollingRegion, None) => Vec::new(),
             (Extent::ScrollingRegion, Some((top, bottom))) => {
                 if top == 0 || bottom < top || top > display.len() {
                     return Vec::new();

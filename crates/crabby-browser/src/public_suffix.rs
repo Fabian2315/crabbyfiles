@@ -702,10 +702,14 @@ pub fn public_suffix(host: &str) -> Option<String> {
     if labels.len() < 2 || is_ip(&labels) || labels == ["localhost"] {
         return None;
     }
-    let host = labels.join(".");
-    // Exception rule wins over everything: suffix is the parent.
-    if EXCEPTIONS.contains(&host.as_str()) {
-        return Some(labels[1..].join("."));
+    // Exception rule wins over everything: when the host is the
+    // exception or sits under it (`www.city.kobe.jp`), the suffix
+    // is the exception rule minus its leftmost label.
+    for exception in EXCEPTIONS {
+        let n = exception.matches('.').count() + 1;
+        if labels.len() >= n && labels[labels.len() - n..].join(".") == *exception {
+            return Some(labels[labels.len() - n + 1..].join("."));
+        }
     }
     // Longest exact/private match wins.
     let mut best: Option<usize> = None; // label count of suffix
@@ -833,6 +837,272 @@ mod tests {
         assert!(!same_site("a.k12.ca.us", "b.k12.ca.us"));
         // Ordinary .us hosts keep the last-two rule.
         assert_eq!(site_of_host("www.example.us"), "example.us");
+    }
+
+    // Canonical Public Suffix List test vectors, embedded as data
+    // (no network in tests). Source, public domain (CC0):
+    // https://raw.githubusercontent.com/publicsuffix/list/master/tests/test_psl.txt
+    // Each pair is `checkPublicSuffix(host, expected)`: `expected`
+    // is the registrable domain, `None` when there is none. The
+    // upstream `null` input maps to the empty string. Vectors that
+    // depend on rules this curated subset does not ship are kept
+    // in `CANONICAL_KNOWN_GAPS` below instead of being faked here.
+    const CANONICAL: &[(&str, Option<&str>)] = &[
+        // null input.
+        ("", None),
+        // Mixed case.
+        ("COM", None),
+        ("example.COM", Some("example.com")),
+        ("WwW.example.COM", Some("example.com")),
+        // Leading dot (only the vectors whose answer is null).
+        (".com", None),
+        (".example", None),
+        // Unlisted TLD.
+        ("example", None),
+        ("example.example", Some("example.example")),
+        ("b.example.example", Some("example.example")),
+        ("a.b.example.example", Some("example.example")),
+        // TLD with only 1 rule.
+        ("biz", None),
+        ("domain.biz", Some("domain.biz")),
+        ("b.domain.biz", Some("domain.biz")),
+        ("a.b.domain.biz", Some("domain.biz")),
+        // TLD with some 2-level rules.
+        ("com", None),
+        ("example.com", Some("example.com")),
+        ("b.example.com", Some("example.com")),
+        ("a.b.example.com", Some("example.com")),
+        ("test.ac", Some("test.ac")),
+        // TLD with only 1 (wildcard) rule.
+        ("mm", None),
+        // More complex TLD.
+        ("jp", None),
+        ("test.jp", Some("test.jp")),
+        ("www.test.jp", Some("test.jp")),
+        ("ac.jp", None),
+        ("test.ac.jp", Some("test.ac.jp")),
+        ("www.test.ac.jp", Some("test.ac.jp")),
+        ("c.kobe.jp", None),
+        ("b.c.kobe.jp", Some("b.c.kobe.jp")),
+        ("a.b.c.kobe.jp", Some("b.c.kobe.jp")),
+        ("city.kobe.jp", Some("city.kobe.jp")),
+        ("www.city.kobe.jp", Some("city.kobe.jp")),
+        // TLD with a wildcard rule and exceptions.
+        ("ck", None),
+        ("test.ck", None),
+        ("b.test.ck", Some("b.test.ck")),
+        ("a.b.test.ck", Some("b.test.ck")),
+        ("www.ck", Some("www.ck")),
+        ("www.www.ck", Some("www.ck")),
+        // US K12.
+        ("us", None),
+        ("test.us", Some("test.us")),
+        ("www.test.us", Some("test.us")),
+        ("k12.ak.us", None),
+        ("test.k12.ak.us", Some("test.k12.ak.us")),
+        ("www.test.k12.ak.us", Some("test.k12.ak.us")),
+        // IDN labels.
+        ("食狮.com.cn", Some("食狮.com.cn")),
+        ("食狮.中国", Some("食狮.中国")),
+        ("www.食狮.中国", Some("食狮.中国")),
+        ("shishi.中国", Some("shishi.中国")),
+        ("中国", None),
+        // Same as above, but punycoded.
+        ("xn--85x722f.com.cn", Some("xn--85x722f.com.cn")),
+        ("xn--85x722f.xn--fiqs8s", Some("xn--85x722f.xn--fiqs8s")),
+        ("www.xn--85x722f.xn--fiqs8s", Some("xn--85x722f.xn--fiqs8s")),
+        ("shishi.xn--fiqs8s", Some("shishi.xn--fiqs8s")),
+        ("xn--fiqs8s", None),
+    ];
+
+    // Canonical vectors this module knowingly does not satisfy,
+    // with the reason. Asserted to still differ, so that growing
+    // the table turns a stale entry into a test failure telling
+    // you to move it into `CANONICAL`.
+    const CANONICAL_KNOWN_GAPS: &[(&str, Option<&str>, &str)] = &[
+        (
+            ".example.com",
+            None,
+            "empty labels are dropped leniently (callers pass cookie Domain= values)",
+        ),
+        (
+            ".example.example",
+            None,
+            "empty labels are dropped leniently (callers pass cookie Domain= values)",
+        ),
+        ("uk.com", None, "private-section rule uk.com not shipped"),
+        (
+            "example.uk.com",
+            Some("example.uk.com"),
+            "uk.com not shipped",
+        ),
+        (
+            "b.example.uk.com",
+            Some("example.uk.com"),
+            "uk.com not shipped",
+        ),
+        (
+            "a.b.example.uk.com",
+            Some("example.uk.com"),
+            "uk.com not shipped",
+        ),
+        ("c.mm", None, "wildcard rule *.mm not shipped"),
+        ("b.c.mm", Some("b.c.mm"), "wildcard rule *.mm not shipped"),
+        ("a.b.c.mm", Some("b.c.mm"), "wildcard rule *.mm not shipped"),
+        ("kyoto.jp", None, "kyoto.jp prefecture rule not shipped"),
+        (
+            "test.kyoto.jp",
+            Some("test.kyoto.jp"),
+            "kyoto.jp not shipped",
+        ),
+        ("ide.kyoto.jp", None, "ide.kyoto.jp not shipped"),
+        (
+            "b.ide.kyoto.jp",
+            Some("b.ide.kyoto.jp"),
+            "ide.kyoto.jp not shipped",
+        ),
+        (
+            "a.b.ide.kyoto.jp",
+            Some("b.ide.kyoto.jp"),
+            "ide.kyoto.jp not shipped",
+        ),
+        (
+            "ak.us",
+            None,
+            "bare <state>.us rules not shipped (only <second>.<state>.us)",
+        ),
+        (
+            "test.ak.us",
+            Some("test.ak.us"),
+            "bare <state>.us rules not shipped",
+        ),
+        (
+            "www.test.ak.us",
+            Some("test.ak.us"),
+            "bare <state>.us rules not shipped",
+        ),
+        (
+            "食狮.公司.cn",
+            Some("食狮.公司.cn"),
+            "IDN rule 公司.cn not shipped",
+        ),
+        (
+            "www.食狮.公司.cn",
+            Some("食狮.公司.cn"),
+            "IDN rule 公司.cn not shipped",
+        ),
+        (
+            "shishi.公司.cn",
+            Some("shishi.公司.cn"),
+            "IDN rule 公司.cn not shipped",
+        ),
+        ("公司.cn", None, "IDN rule 公司.cn not shipped"),
+        (
+            "xn--85x722f.xn--55qx5d.cn",
+            Some("xn--85x722f.xn--55qx5d.cn"),
+            "punycode rule xn--55qx5d.cn (公司.cn) not shipped",
+        ),
+        (
+            "www.xn--85x722f.xn--55qx5d.cn",
+            Some("xn--85x722f.xn--55qx5d.cn"),
+            "punycode rule xn--55qx5d.cn not shipped",
+        ),
+        (
+            "shishi.xn--55qx5d.cn",
+            Some("shishi.xn--55qx5d.cn"),
+            "punycode rule xn--55qx5d.cn not shipped",
+        ),
+        (
+            "xn--55qx5d.cn",
+            None,
+            "punycode rule xn--55qx5d.cn not shipped",
+        ),
+    ];
+
+    /// Crate-specific vectors the canonical file does not cover:
+    /// trailing dot, IP literals, claimed private suffixes.
+    const EXTRA: &[(&str, Option<&str>)] = &[
+        ("www.example.co.uk.", Some("example.co.uk")),
+        ("example.com.", Some("example.com")),
+        ("co.uk.", None),
+        ("192.168.0.1", None),
+        ("127.0.0.1", None),
+        ("::1", None),
+        ("[::1]", None),
+        ("2001:db8::1", None),
+        ("localhost", None),
+        ("github.io", None),
+        ("alice.github.io", Some("alice.github.io")),
+        ("www.alice.github.io", Some("alice.github.io")),
+        ("x.y.vercel.app", Some("y.vercel.app")),
+        ("s3.amazonaws.com", None),
+        ("bucket.s3.amazonaws.com", Some("bucket.s3.amazonaws.com")),
+        ("amazonaws.com", Some("amazonaws.com")),
+    ];
+
+    #[test]
+    fn public_suffix_canonical_vectors() {
+        for &(host, want) in CANONICAL.iter().chain(EXTRA.iter()) {
+            assert_eq!(
+                registrable_domain(host).as_deref(),
+                want,
+                "registrable_domain({host:?})"
+            );
+            if let Some(rd) = want {
+                // A registrable domain is never itself a suffix,
+                // and the host is same-site with it.
+                assert!(!is_public_suffix(rd), "{rd:?} must not be a suffix");
+                assert_eq!(site_of_host(host), rd, "site_of_host({host:?})");
+                assert!(same_site(host, rd), "same_site({host:?}, {rd:?})");
+            }
+        }
+        assert!(CANONICAL.len() + EXTRA.len() >= 40);
+    }
+
+    #[test]
+    fn public_suffix_canonical_known_gaps_still_differ() {
+        for &(host, want, why) in CANONICAL_KNOWN_GAPS {
+            assert_ne!(
+                registrable_domain(host).as_deref(),
+                want,
+                "{host:?} now matches upstream ({why}); move it into CANONICAL"
+            );
+        }
+    }
+
+    #[test]
+    fn public_suffix_same_site_is_symmetric_and_reflexive() {
+        let hosts: Vec<&str> = CANONICAL
+            .iter()
+            .chain(EXTRA.iter())
+            .map(|&(h, _)| h)
+            .chain(CANONICAL_KNOWN_GAPS.iter().map(|&(h, _, _)| h))
+            .collect();
+        for &a in &hosts {
+            assert!(same_site(a, a), "same_site({a:?}, {a:?})");
+            for &b in &hosts {
+                assert_eq!(
+                    same_site(a, b),
+                    same_site(b, a),
+                    "same_site not symmetric for {a:?} / {b:?}"
+                );
+            }
+        }
+        // Spot checks across rule kinds, both orders.
+        for (a, b, want) in [
+            ("a.example.co.uk", "b.example.co.uk", true),
+            ("example.co.uk", "other.co.uk", false),
+            ("alice.github.io", "bob.github.io", false),
+            ("www.city.kobe.jp", "city.kobe.jp", true),
+            ("www.www.ck", "www.ck", true),
+            ("b.c.kobe.jp", "d.c.kobe.jp", false),
+            ("www.食狮.中国", "食狮.中国", true),
+            ("127.0.0.1", "127.0.0.2", false),
+            ("example.com.", "WWW.EXAMPLE.COM", true),
+        ] {
+            assert_eq!(same_site(a, b), want, "same_site({a:?}, {b:?})");
+            assert_eq!(same_site(b, a), want, "same_site({b:?}, {a:?})");
+        }
     }
 
     #[test]

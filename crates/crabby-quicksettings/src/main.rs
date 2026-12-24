@@ -40,7 +40,7 @@ use crabby_quicksettings::reconcile::{reconcile, ReconcilePolicy};
 use crabby_quicksettings::tray_dbus::SniTransport;
 use crabby_quicksettings::{
     add_months, civil_from_unix, demo_registry, discover_offset_min, encode_png_argb, month_grid,
-    now_unix, probe_linux, Battery, PowerProfile, QuickState, Readout, Slider, Toggle,
+    now_unix, probe_linux, Battery, PowerProfile, QuickState, Readout, Slider, Toggle, TrayItem,
     TrayRegistry, TrayStatus, MONTHS, WEEKDAYS, WEEKDAYS_SHORT,
 };
 use foundation::{Color, Point, Rect};
@@ -872,6 +872,49 @@ fn glyph(p: &mut Painter, name: &str, c: Point, color: Color, cut: Color) {
     }
 }
 
+/// Draw a tray item's real decoded pixmap (attention/overlay
+/// composited) centred at `c`, fit into a 26px box preserving
+/// aspect; glyph fallback only when no usable pixmap arrived.
+fn tray_icon(p: &mut Painter, item: &TrayItem, c: Point, color: Color, cut: Color) {
+    let Some(icon) = item.display_icon() else {
+        tray_glyph(p, item.display_icon_name(), c, color, cut);
+        return;
+    };
+    let dim = icon.width.max(icon.height) as f32;
+    let tw = ((icon.width as f32 / dim) * 26.0).round().max(1.0) as u32;
+    let th = ((icon.height as f32 / dim) * 26.0).round().max(1.0) as u32;
+    let Some(small) = icon.scaled(tw, th) else {
+        tray_glyph(p, item.display_icon_name(), c, color, cut);
+        return;
+    };
+    let (x0, y0) = (c.x - tw as f32 / 2.0, c.y - th as f32 / 2.0);
+    for y in 0..th {
+        let mut x = 0;
+        while x < tw {
+            let i = ((y * tw + x) * 4) as usize;
+            let px = &small.rgba[i..i + 4];
+            if px[3] == 0 {
+                x += 1;
+                continue;
+            }
+            // Merge horizontal runs of one colour into one rect.
+            let mut run = 1;
+            while x + run < tw {
+                let j = ((y * tw + x + run) * 4) as usize;
+                if &small.rgba[j..j + 4] != px {
+                    break;
+                }
+                run += 1;
+            }
+            p.fill_rect(
+                Rect::new(x0 + x as f32, y0 + y as f32, run as f32, 1.0),
+                Color::rgb(px[0], px[1], px[2]).with_alpha(px[3]),
+            );
+            x += run;
+        }
+    }
+}
+
 /// Small tray icon by themed name family.
 fn tray_glyph(p: &mut Painter, icon_name: &str, c: Point, color: Color, cut: Color) {
     let name = if icon_name.contains("network") {
@@ -1539,9 +1582,9 @@ fn draw_tray(
                 Color::WHITE.with_alpha(if selected { 52 } else { 30 }),
             );
         }
-        tray_glyph(
+        tray_icon(
             p,
-            &item.icon_name,
+            item,
             Point::new(r.x() + 18.0, r.y() + 18.0),
             Color::WHITE,
             chrome::hex(0x10243e),
@@ -1588,9 +1631,9 @@ fn draw_tray(
         }
         let selected = app.selected_tray.as_deref() == Some(item.key().as_str());
         chrome::list_row(p, r, pal, r.contains(app.hover), selected);
-        tray_glyph(
+        tray_icon(
             p,
-            &item.icon_name,
+            item,
             Point::new(r.x() + 30.0, r.y() + 29.0),
             pal.ink,
             pal.card,
@@ -1651,9 +1694,9 @@ fn draw_tray(
     chrome::card(p, dc, pal, glass);
     chrome::heading(text, p, "Selected item", right_x + 18.0, cy + 30.0, pal);
     if let Some(item) = app.selected_item().cloned() {
-        tray_glyph(
+        tray_icon(
             p,
-            &item.icon_name,
+            &item,
             Point::new(right_x + 40.0, cy + 68.0),
             pal.ink,
             pal.card,
@@ -1670,7 +1713,22 @@ fn draw_tray(
         let rows = [
             ("Service", item.service.clone()),
             ("Path", item.path.clone()),
-            ("Id / icon", format!("{} / {}", item.app_id, item.icon_name)),
+            (
+                "Id / icon",
+                format!(
+                    "{} / {}{}",
+                    item.app_id,
+                    if item.icon_name.is_empty() {
+                        "(no themed name)"
+                    } else {
+                        &item.icon_name
+                    },
+                    match &item.icon {
+                        Some(icon) => format!(" + pixmap {}x{}", icon.width, icon.height),
+                        None => String::new(),
+                    }
+                ),
+            ),
             (
                 "Category",
                 format!("{} ({})", item.category.label(), item.category.sni_value()),
@@ -1860,9 +1918,9 @@ fn draw_tray(
             if r.contains(app.hover) {
                 p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(36));
             }
-            tray_glyph(
+            tray_icon(
                 p,
-                &item.icon_name,
+                item,
                 Point::new(r.x() + 26.0, r.y() + 23.0),
                 Color::WHITE,
                 chrome::hex(0x10243e),
