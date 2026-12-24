@@ -1304,8 +1304,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// FreeOffsets with matching FreeByteCounts naming
 /// free (unused) blocks inside the profile likewise,
 /// overlapping no live range or other free block;
-/// Predictor states 1..=3 (3, the floating-point
-/// predictor, contradicting a SampleFormat stating
+/// FillOrder states 1 or 2, Predictor states 1..=3
+/// (3, the floating-point predictor,
+/// contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
 /// included; 2, horizontal differencing,
 /// contradicting a floating-point sample),
@@ -1538,6 +1539,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0102
                     | 0x0103
                     | 0x0106
+                    | 0x010A
                     | 0x010D
                     | 0x010E
                     | 0x010F
@@ -1759,6 +1761,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     photometric = Some(short1(value));
                     ty == 3 && n == 1 && matches!(short1(value), 0 | 1 | 2 | 3 | 6)
                 }
+                // FillOrder: bit order within a byte,
+                // 1 normal or 2 reversed.
+                0x010A => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 0x010D | 0x010E | 0x010F | 0x0110 | 0x011D | 0x0131 | 0x013B | 0x013C | 0x8298 => {
                     ty == 2
                 }
@@ -4238,9 +4243,10 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// `sig` element stating a rendering intent
 /// (`perc`/`relc`/`sat `/`absc`), `clro` a
 /// permutation of every channel, `chrm` one CIE xy
-/// pair per channel (a stated phosphor type's pairs
-/// are that standard set's primaries, and three
-/// pairs span a nondegenerate gamut triangle), and
+/// pair per channel with positive y (a stated
+/// phosphor type's pairs are that standard set's
+/// primaries, and three pairs span a nondegenerate
+/// gamut triangle), and
 /// `psid` a `psei` set of 16-byte profile IDs with
 /// mluc descriptions, `ps2s`/`psd0`..=`psd3` are
 /// `data` elements whose flag states ASCII (0,
@@ -4662,7 +4668,9 @@ fn icc_tag_element_exact(
             // chromaticityType: the profile's channel
             // count, a phosphor type (0 unknown, 1
             // BT.709, 2 SMPTE RP145, 3 EBU, 4 P22), and
-            // one CIE xy pair (u16Fixed16) per channel.
+            // one CIE xy pair (u16Fixed16) per channel
+            // (y positive: a stated colourant light
+            // carries luminance).
             // A stated phosphor type names a standard
             // set of three primaries, so the pairs are
             // that set's coordinates in R/G/B order, to
@@ -4692,7 +4700,7 @@ fn icc_tag_element_exact(
                 && (0..count as usize).all(|i| {
                     let x = u32_at(12 + 8 * i) as u64;
                     let y = u32_at(16 + 8 * i) as u64;
-                    (x != 0 || y != 0)
+                    y != 0
                         && x + y <= 0x1_0000
                         && row.is_none_or(|row| {
                             let (want_x, want_y) = row[i];
@@ -31924,5 +31932,186 @@ mod proof223b_tests {
             bad.is_empty(),
             "PNG eXIf chromaticity-y cases wrong: {bad:?}"
         );
+    }
+
+    #[test]
+    fn proof268_heif_icc_chrm_chromaticity_y_positive() {
+        // Each chrm pair is the CIE xy chromaticity
+        // of a stated channel colourant: the y
+        // coordinate is Y/(X+Y+Z), so y zero states
+        // zero luminance -- no colourant light a
+        // decoder can mix (proof265/267). Only y is
+        // pinned positive; an x of zero stays
+        // unpinned, as in proof267. resp/devs/bfd
+        // internals and the matrix column sum
+        // against wtpt likewise stay unpinned
+        // (proof264/267).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"chrm");
+            tags.push((b"chrm", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // Coordinates in thousandths, R/G/B, unknown
+        // phosphor stating its own pairs.
+        let chrm = |pairs: &[(u32, u32); 3]| {
+            let mut e = b"chrm".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&3u16.to_be_bytes());
+            e.extend_from_slice(&0u16.to_be_bytes());
+            for (x, y) in pairs {
+                // Nearest u16Fixed16 encoding.
+                e.extend_from_slice(&((x * 65536 + 500) / 1000).to_be_bytes());
+                e.extend_from_slice(&((y * 65536 + 500) / 1000).to_be_bytes());
+            }
+            e
+        };
+        let srgb = [(640, 330), (300, 600), (150, 60)];
+        for (pairs, label) in [
+            (srgb, "pin: chrm sRGB pairs"),
+            (
+                [(640, 330), (300, 600), (150, 1)],
+                "pin: chrm blue y one thousandth",
+            ),
+            (
+                [(640, 1), (300, 600), (150, 60)],
+                "pin: chrm red y one thousandth",
+            ),
+        ] {
+            add(&extra(chrm(&pairs)), true, label);
+        }
+        for (pairs, label) in [
+            ([(640, 0), (300, 600), (150, 60)], "chrm red y zero"),
+            ([(640, 330), (300, 0), (150, 60)], "chrm green y zero"),
+            ([(640, 330), (300, 600), (150, 0)], "chrm blue y zero"),
+            ([(640, 0), (300, 0), (150, 0)], "chrm every y zero"),
+        ] {
+            add(&extra(chrm(&pairs)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC chrm chromaticity-y cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof268_png_exif_fill_order_values() {
+        // FillOrder is a main-IFD SHORT stating the
+        // bit order within a byte: 1 (lower column
+        // values in the higher-order bits) or 2
+        // (lower column values in the lower-order
+        // bits). No other value, form, or IFD states
+        // it. Predictor 2 over complex floating
+        // point and a chromaticity x of zero stay
+        // unpinned (proof264/267).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(ifd(&[e], 0), &[]));
+        for value in [1u16, 2] {
+            add(
+                &single(entry(0x010A, 3, 1, sh(value))),
+                true,
+                "pin: FillOrder stated value",
+            );
+        }
+        for (e, label) in [
+            (entry(0x010A, 3, 1, sh(0)), "FillOrder zero"),
+            (entry(0x010A, 3, 1, sh(3)), "FillOrder 3"),
+            (entry(0x010A, 3, 1, sh(u16::MAX)), "FillOrder maximal"),
+            (
+                entry(0x010A, 4, 1, 1u32.to_le_bytes()),
+                "FillOrder LONG form",
+            ),
+            (entry(0x010A, 3, 2, [1, 0, 2, 0]), "FillOrder count two"),
+        ] {
+            add(&single(e), false, label);
+        }
+        // FillOrder does not state in the Exif IFD:
+        // the pointer IFD0 ends at 26.
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                &ifd(&[entry(0x010A, 3, 1, sh(1))], 0),
+            )),
+            false,
+            "FillOrder in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf FillOrder cases wrong: {bad:?}");
     }
 }
