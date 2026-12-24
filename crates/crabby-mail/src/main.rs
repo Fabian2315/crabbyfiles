@@ -4599,27 +4599,219 @@ fn layout(w: f32, h: f32) -> Layout {
     }
 }
 
-fn account_card_rect(l: &Layout) -> Rect {
+/// Vertical space reserved at the sidebar bottom for the
+/// rules/outbox summary line. The tool stack must end above
+/// this band; before #991 the summary was pinned independently
+/// and crossed the bottom door row.
+const SIDEBAR_SUMMARY_H: f32 = 30.0;
+
+/// Sidebar vertical metrics, interpolated between three stops
+/// so the whole stack (account card, folder rows, tool
+/// buttons, door rows, summary) always fits the sidebar height
+/// without overlap (#991):
+///
+/// - roomy: the original geometry, used when the sidebar is
+///   tall enough for it;
+/// - compact: fits the default 1240x780 window (8 demo
+///   folders) with every surface readable;
+/// - minimum: for short windows / many folders. Below this,
+///   folder rows are windowed around the selected folder
+///   instead of overlapping the tool stack.
+///
+/// Display scaling (125% / 150%) multiplies physical pixels
+/// only, so the logical geometry — and this fit — is identical
+/// at every scale.
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarMetrics {
+    pub(crate) account_h: f32,
+    pub(crate) folders_top: f32,
+    pub(crate) folder_pitch: f32,
+    pub(crate) folder_h: f32,
+    pub(crate) stack_gap: f32,
+    pub(crate) tool_h: f32,
+    pub(crate) tool_gap: f32,
+    pub(crate) carddav_gap: f32,
+    pub(crate) carddav_h: f32,
+    pub(crate) door_gap: f32,
+    pub(crate) door_h: f32,
+    pub(crate) mini_gap: f32,
+    pub(crate) mini_h: f32,
+}
+
+impl SidebarMetrics {
+    const ROOMY: SidebarMetrics = SidebarMetrics {
+        account_h: 82.0,
+        folders_top: 122.0,
+        folder_pitch: 40.0,
+        folder_h: 38.0,
+        stack_gap: 12.0,
+        tool_h: 34.0,
+        tool_gap: 5.0,
+        carddav_gap: 8.0,
+        carddav_h: 40.0,
+        door_gap: 5.0,
+        door_h: 30.0,
+        mini_gap: 3.0,
+        mini_h: 17.0,
+    };
+    const COMPACT: SidebarMetrics = SidebarMetrics {
+        account_h: 68.0,
+        folders_top: 100.0,
+        folder_pitch: 32.0,
+        folder_h: 30.0,
+        stack_gap: 8.0,
+        tool_h: 27.0,
+        tool_gap: 4.0,
+        carddav_gap: 6.0,
+        carddav_h: 32.0,
+        door_gap: 4.0,
+        door_h: 30.0,
+        mini_gap: 3.0,
+        mini_h: 17.0,
+    };
+    const MINIMUM: SidebarMetrics = SidebarMetrics {
+        account_h: 56.0,
+        folders_top: 84.0,
+        folder_pitch: 24.0,
+        folder_h: 22.0,
+        stack_gap: 6.0,
+        tool_h: 24.0,
+        tool_gap: 3.0,
+        carddav_gap: 4.0,
+        carddav_h: 28.0,
+        door_gap: 3.0,
+        door_h: 28.0,
+        mini_gap: 2.0,
+        mini_h: 15.0,
+    };
+
+    fn lerp(a: SidebarMetrics, b: SidebarMetrics, t: f32) -> SidebarMetrics {
+        let m = |x: f32, y: f32| x + (y - x) * t;
+        SidebarMetrics {
+            account_h: m(a.account_h, b.account_h),
+            folders_top: m(a.folders_top, b.folders_top),
+            folder_pitch: m(a.folder_pitch, b.folder_pitch),
+            folder_h: m(a.folder_h, b.folder_h),
+            stack_gap: m(a.stack_gap, b.stack_gap),
+            tool_h: m(a.tool_h, b.tool_h),
+            tool_gap: m(a.tool_gap, b.tool_gap),
+            carddav_gap: m(a.carddav_gap, b.carddav_gap),
+            carddav_h: m(a.carddav_h, b.carddav_h),
+            door_gap: m(a.door_gap, b.door_gap),
+            door_h: m(a.door_h, b.door_h),
+            mini_gap: m(a.mini_gap, b.mini_gap),
+            mini_h: m(a.mini_h, b.mini_h),
+        }
+    }
+
+    /// Height of the tool stack from Smart folders through the
+    /// last mini door row (leap32/33/34).
+    pub(crate) fn tools_h(&self) -> f32 {
+        self.tool_h * 3.0
+            + self.tool_gap * 2.0
+            + self.carddav_gap
+            + self.carddav_h
+            + (self.door_gap + self.door_h) * 3.0
+            + (self.mini_gap + self.mini_h) * 3.0
+    }
+
+    /// Sidebar height this stop needs for `folders` rows,
+    /// summary band included.
+    fn needed_h(&self, folders: usize) -> f32 {
+        self.folders_top
+            + self.folder_pitch * folders as f32
+            + self.stack_gap
+            + self.tools_h()
+            + SIDEBAR_SUMMARY_H
+    }
+}
+
+pub(crate) fn sidebar_metrics(app: &App, l: &Layout) -> SidebarMetrics {
+    let folders = app.display_folders().len();
+    let avail = l.sidebar.height();
+    let (roomy, compact, minimum) = (
+        SidebarMetrics::ROOMY,
+        SidebarMetrics::COMPACT,
+        SidebarMetrics::MINIMUM,
+    );
+    if avail >= roomy.needed_h(folders) {
+        roomy
+    } else if avail >= compact.needed_h(folders) {
+        let t = (avail - compact.needed_h(folders))
+            / (roomy.needed_h(folders) - compact.needed_h(folders));
+        SidebarMetrics::lerp(compact, roomy, t)
+    } else if avail >= minimum.needed_h(folders) {
+        let t = (avail - minimum.needed_h(folders))
+            / (compact.needed_h(folders) - minimum.needed_h(folders));
+        SidebarMetrics::lerp(minimum, compact, t)
+    } else {
+        minimum
+    }
+}
+
+/// How many folder rows fit above the tool stack at the
+/// current metrics. Equals the folder count except in very
+/// short sidebars / with very many folders, where rows are
+/// windowed (see `folder_rows`) rather than overlapped.
+fn sidebar_folder_capacity(app: &App, l: &Layout) -> usize {
+    let m = sidebar_metrics(app, l);
+    let room = l.sidebar.height() - SIDEBAR_SUMMARY_H - m.tools_h() - m.stack_gap - m.folders_top;
+    // +0.5 absorbs float rounding when the interpolated
+    // metrics need exactly the available height.
+    (((room + 0.5) / m.folder_pitch).floor() as i32).max(1) as usize
+}
+
+fn account_card_rect(app: &App, l: &Layout) -> Rect {
     Rect::new(
         l.sidebar.x() + 14.0,
         l.sidebar.y() + 14.0,
         l.sidebar.width() - 28.0,
-        82.0,
+        sidebar_metrics(app, l).account_h,
     )
 }
 
 fn folder_rows(app: &App, l: &Layout) -> Vec<(String, Rect)> {
+    let m = sidebar_metrics(app, l);
+    let folders = app.display_folders();
+    // Window the rows around the selected folder when they
+    // cannot all fit, so the selection is always visible and
+    // no row ever runs under the tool stack.
+    let capacity = sidebar_folder_capacity(app, l).min(folders.len().max(1));
+    let start = if folders.len() <= capacity {
+        0
+    } else {
+        let selected = folders
+            .iter()
+            .position(|f| f.id == app.folder_id)
+            .unwrap_or(0);
+        selected
+            .saturating_sub(capacity / 2)
+            .min(folders.len() - capacity)
+    };
     let x = l.sidebar.x() + 12.0;
     let w = l.sidebar.width() - 24.0;
-    let mut y = l.sidebar.y() + 122.0;
-    app.display_folders()
+    let mut y = l.sidebar.y() + m.folders_top;
+    folders
         .iter()
+        .skip(start)
+        .take(capacity)
         .map(|f| {
-            let r = Rect::new(x, y, w, 38.0);
-            y += 40.0;
+            let r = Rect::new(x, y, w, m.folder_h);
+            y += m.folder_pitch;
             (f.id.clone(), r)
         })
         .collect()
+}
+
+/// Rules/outbox summary band pinned to the sidebar bottom.
+/// The tool stack is laid out to end above this rect.
+fn sidebar_summary_rect(l: &Layout) -> Rect {
+    Rect::new(
+        l.sidebar.x() + 20.0,
+        l.sidebar.bottom() - SIDEBAR_SUMMARY_H,
+        l.sidebar.width() - 40.0,
+        SIDEBAR_SUMMARY_H - 4.0,
+    )
 }
 
 fn chip_rects(l: &Layout) -> [(Filter, Rect); 3] {
@@ -5042,58 +5234,100 @@ fn smart_import_rects(card: Rect) -> (Rect, Rect, Rect) {
 }
 
 fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
-    let top = l.sidebar.y() + 122.0 + folder_rows(app, l).len() as f32 * 40.0 + 16.0;
+    let m = sidebar_metrics(app, l);
+    let folders_bottom = folder_rows(app, l)
+        .last()
+        .map(|(_, r)| r.bottom())
+        .unwrap_or(l.sidebar.y() + m.folders_top);
     let card = Rect::new(
         l.sidebar.x() + 14.0,
-        top,
+        folders_bottom + m.stack_gap + 4.0,
         l.sidebar.width() - 28.0,
         34.0 + app.store.rules.len() as f32 * 24.0,
     );
-    (card.bottom() < l.sidebar.bottom() - 332.0).then_some(card)
+    // Shown only when the card plus the whole tool stack fits
+    // above the summary band; at the default window height it
+    // stays hidden (the summary line still reports rule state)
+    // instead of pushing the stack over the folder rows (#991).
+    (card.bottom() + m.stack_gap + m.tools_h() <= l.sidebar.bottom() - SIDEBAR_SUMMARY_H)
+        .then_some(card)
 }
 
 fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
-    let y = match rules_card_rect(app, l) {
-        Some(card) => card.bottom() + 12.0,
-        None => l.sidebar.bottom() - 324.0,
+    let m = sidebar_metrics(app, l);
+    let after_folders = match rules_card_rect(app, l) {
+        Some(card) => card.bottom() + m.stack_gap,
+        None => {
+            folder_rows(app, l)
+                .last()
+                .map(|(_, r)| r.bottom())
+                .unwrap_or(l.sidebar.y() + m.folders_top)
+                + m.stack_gap
+        }
     };
-    Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 34.0)
+    // Anchor the stack to the bottom (above the summary band)
+    // when there is slack, but never above the last folder
+    // row: the old bottom-only anchor overlapped Spam/Trash
+    // at the default height (#991). The metrics guarantee
+    // both constraints can hold at once.
+    let bottom_anchored = l.sidebar.bottom() - SIDEBAR_SUMMARY_H - m.tools_h();
+    let y = after_folders.max(bottom_anchored);
+    Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, m.tool_h)
 }
 
 /// Leap-16 key-management entry, below Smart folders.
 fn keys_btn_rect(app: &App, l: &Layout) -> Rect {
+    let m = sidebar_metrics(app, l);
     let smart = smart_btn_rect(app, l);
-    Rect::new(smart.x(), smart.bottom() + 5.0, smart.width(), 34.0)
+    Rect::new(
+        smart.x(),
+        smart.bottom() + m.tool_gap,
+        smart.width(),
+        m.tool_h,
+    )
 }
 
 /// Leap-18 Scheduling replies entry, below OpenPGP keys:
 /// the Calendar handoff inbox gets a first-class door
 /// instead of hiding inside the key dialog.
 fn handoff_btn_rect(app: &App, l: &Layout) -> Rect {
+    let m = sidebar_metrics(app, l);
     let keys = keys_btn_rect(app, l);
-    Rect::new(keys.x(), keys.bottom() + 5.0, keys.width(), 34.0)
+    Rect::new(keys.x(), keys.bottom() + m.tool_gap, keys.width(), m.tool_h)
 }
 
 /// Leap-26 Contacts / Delivery doors, side by side below
 /// the CardDAV contacts entry.
 fn contacts_btn_rect(app: &App, l: &Layout) -> Rect {
+    let m = sidebar_metrics(app, l);
     let carddav = carddav_btn_rect(app, l);
     Rect::new(
         carddav.x(),
-        carddav.bottom() + 5.0,
+        carddav.bottom() + m.door_gap,
         (carddav.width() - 16.0) / 3.0,
-        30.0,
+        m.door_h,
     )
 }
 fn delivery_btn_rect(app: &App, l: &Layout) -> Rect {
     let contacts = contacts_btn_rect(app, l);
-    Rect::new(contacts.right() + 8.0, contacts.y(), contacts.width(), 30.0)
+    Rect::new(
+        contacts.right() + 8.0,
+        contacts.y(),
+        contacts.width(),
+        contacts.height(),
+    )
 }
 
 /// CardDAV contacts entry, below Scheduling replies.
 fn carddav_btn_rect(app: &App, l: &Layout) -> Rect {
+    let m = sidebar_metrics(app, l);
     let handoff = handoff_btn_rect(app, l);
-    Rect::new(handoff.x(), handoff.bottom() + 8.0, handoff.width(), 40.0)
+    Rect::new(
+        handoff.x(),
+        handoff.bottom() + m.carddav_gap,
+        handoff.width(),
+        m.carddav_h,
+    )
 }
 
 fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
@@ -5811,17 +6045,28 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Account card (click opens account setup).
-    let card = account_card_rect(l);
+    let card = account_card_rect(app, l);
     p.rounded_rect(card, 12.0, Color::WHITE.with_alpha(16));
     p.border(card, 12.0, 1.0, Color::WHITE.with_alpha(36));
     if let Some(acc) = app.account() {
+        // Compact cards (default window height, #991) scale
+        // the inner offsets with the card so name, email and
+        // status lines never collide.
+        let k = (card.height() / 82.0).clamp(0.68, 1.0);
         let addr = Address::new(Some(&acc.display_name), &acc.email);
-        avatar(text, p, &addr, card.x() + 32.0, card.y() + 30.0, 17.0);
+        avatar(
+            text,
+            p,
+            &addr,
+            card.x() + 32.0,
+            card.y() + 30.0 * k,
+            17.0 * k,
+        );
         text.draw_bold(
             p,
             &text.fit(&acc.display_name, 14.5, card.width() - 70.0),
             card.x() + 58.0,
-            card.y() + 27.0,
+            card.y() + 27.0 * k,
             14.5,
             NAVY_TEXT,
         );
@@ -5829,7 +6074,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &text.fit(&acc.email, 12.5, card.width() - 70.0),
             card.x() + 58.0,
-            card.y() + 46.0,
+            card.y() + 46.0 * k,
             12.5,
             NAVY_MUTED,
         );
@@ -5850,12 +6095,16 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 };
                 (dot, app.session.phase.label().to_string())
             };
-        p.circle(Point::new(card.x() + 20.0, card.bottom() - 15.0), 4.0, dot);
+        p.circle(
+            Point::new(card.x() + 20.0, card.bottom() - 15.0 * k),
+            4.0,
+            dot,
+        );
         text.draw(
             p,
             &text.fit(&label, 12.0, card.width() - 48.0),
             card.x() + 31.0,
-            card.bottom() - 11.0,
+            card.bottom() - 11.0 * k,
             12.0,
             NAVY_MUTED,
         );
@@ -5865,7 +6114,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         app.t("folders"),
         l.sidebar.x() + 24.0,
-        l.sidebar.y() + 118.0,
+        l.sidebar.y() + sidebar_metrics(app, l).folders_top - 4.0,
         11.0,
         NAVY_MUTED,
     );
@@ -5876,8 +6125,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let selected = folder_id == app.folder_id;
         if selected {
             p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(30));
+            let inset = (r.height() * 0.2).min(7.0);
             p.rounded_rect(
-                Rect::new(r.x(), r.y() + 7.0, 3.5, r.height() - 14.0),
+                Rect::new(r.x(), r.y() + inset, 3.5, r.height() - inset * 2.0),
                 1.75,
                 BRAND,
             );
@@ -6191,7 +6441,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &text.fit(app.t(key), 11.5, btn.width() - 10.0),
             btn.center().x,
-            btn.y() + 13.0,
+            btn.center().y - 2.0,
             11.5,
             NAVY_TEXT,
         );
@@ -6199,7 +6449,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &format!("{count}"),
             btn.center().x,
-            btn.y() + 25.0,
+            btn.center().y + 10.0,
             10.5,
             NAVY_MUTED,
         );
@@ -6218,13 +6468,13 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Leap-34: Focus + Waiting + Attach + Forecast doors.
     draw_leap34_doors(app, text, p, l);
 
-    // Rules + queue summary pinned to the bottom of the
-    // pane (one line since Leap-26 added the Contacts /
-    // Delivery row above it).
-    let info_y = l.sidebar.bottom() - 20.0;
+    // Rules + queue summary in its reserved bottom band; the
+    // tool stack above is laid out to end before this rect,
+    // so the line can no longer cross the door rows (#991).
+    let summary = sidebar_summary_rect(l);
     p.line(
-        Point::new(l.sidebar.x() + 20.0, info_y),
-        Point::new(l.sidebar.right() - 20.0, info_y),
+        Point::new(summary.x(), summary.y() + 4.0),
+        Point::new(summary.right(), summary.y() + 4.0),
         1.0,
         Color::WHITE.with_alpha(36),
     );
@@ -6238,10 +6488,10 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 app.store.rules.iter().filter(|r| r.enabled).count()
             ),
             12.5,
-            l.sidebar.width() - 48.0,
+            summary.width() - 8.0,
         ),
-        l.sidebar.x() + 24.0,
-        info_y + 15.0,
+        summary.x() + 4.0,
+        summary.y() + 19.0,
         12.5,
         NAVY_MUTED,
     );
@@ -12664,7 +12914,7 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
     }
     btn(
         &mut hits,
-        account_card_rect(&l),
+        account_card_rect(app, &l),
         "account-card".into(),
         app.account()
             .map(|a| format!("{} <{}> - {}", a.display_name, a.email, app.t("accounts")))
@@ -13818,7 +14068,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
-    if l.account_btn.contains(pt) || account_card_rect(&l).contains(pt) {
+    if l.account_btn.contains(pt) || account_card_rect(app, &l).contains(pt) {
         app.accounts_open = true;
         return;
     }
@@ -15142,6 +15392,127 @@ mod tests {
             demo_mailbox(now_unix()),
             false,
         )
+    }
+
+    /// Every sidebar surface that must stay readable: account
+    /// card, folder rows, rules card (when shown), the tool
+    /// buttons and door rows, and the rules/outbox summary.
+    fn sidebar_surfaces(app: &App, l: &Layout) -> Vec<(&'static str, Rect)> {
+        let mut surfaces = vec![("account card", account_card_rect(app, l))];
+        surfaces.extend(
+            folder_rows(app, l)
+                .into_iter()
+                .map(|(_, r)| ("folder row", r)),
+        );
+        if let Some(card) = rules_card_rect(app, l) {
+            surfaces.push(("rules card", card));
+        }
+        surfaces.extend([
+            ("smart folders", smart_btn_rect(app, l)),
+            ("OpenPGP keys", keys_btn_rect(app, l)),
+            ("scheduling replies", handoff_btn_rect(app, l)),
+            ("contacts CardDAV", carddav_btn_rect(app, l)),
+            ("contacts door", contacts_btn_rect(app, l)),
+            ("delivery door", delivery_btn_rect(app, l)),
+            ("mailing list door", list_btn_rect(app, l)),
+            ("server scripts door", scripts_btn_rect(app, l)),
+            ("duplicates door", duplicates_btn_rect(app, l)),
+            ("compose crypto door", crypto_btn_rect(app, l)),
+            ("certs door", certs_btn_rect(app, l)),
+            ("templates door", templates_btn_rect(app, l)),
+            ("reminders door", reminders_btn_rect(app, l)),
+        ]);
+        surfaces.extend(leap32_door_rects(app, l).map(|r| ("leap32 door", r)));
+        surfaces.extend(leap33_door_rects(app, l).map(|r| ("leap33 door", r)));
+        surfaces.extend(leap34_door_rects(app, l).map(|r| ("leap34 door", r)));
+        surfaces.push(("rules/outbox summary", sidebar_summary_rect(l)));
+        surfaces
+    }
+
+    fn assert_sidebar_no_overlap(app: &App, w: f32, h: f32, scale: f32) {
+        assert_sidebar_no_overlap_inner(app, w, h, scale, true);
+    }
+
+    fn assert_sidebar_no_overlap_inner(app: &App, w: f32, h: f32, scale: f32, all_folders: bool) {
+        let l = layout(w, h);
+        let surfaces = sidebar_surfaces(app, &l);
+        for (name, r) in &surfaces {
+            assert!(
+                r.y() >= l.sidebar.y() - 0.5 && r.bottom() <= l.sidebar.bottom() + 0.5,
+                "{name} {r:?} escapes sidebar {:?} at {w}x{h} scale {scale}",
+                l.sidebar
+            );
+            assert!(
+                r.height() >= 14.0,
+                "{name} {r:?} too short to read at {w}x{h} scale {scale}"
+            );
+        }
+        for (i, (name_a, a)) in surfaces.iter().enumerate() {
+            for (name_b, b) in &surfaces[i + 1..] {
+                let overlap_x = a.x() < b.right() - 0.5 && b.x() < a.right() - 0.5;
+                let overlap_y = a.y() < b.bottom() - 0.5 && b.y() < a.bottom() - 0.5;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "{name_a} {a:?} overlaps {name_b} {b:?} at {w}x{h} scale {scale}"
+                );
+            }
+        }
+        // All demo folders stay visible (Spam and Trash included).
+        if all_folders {
+            assert_eq!(
+                folder_rows(app, &l).len(),
+                app.display_folders().len(),
+                "folder rows clipped at {w}x{h} scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_surfaces_never_overlap_at_default_size_any_scale() {
+        // Regression #991: at the default 1240x780 logical size
+        // the bottom-anchored tool stack overlapped the Spam /
+        // Trash folder rows and the summary crossed the bottom
+        // door row, in every theme at 125% / 150% scaling.
+        // Display scaling multiplies physical pixels only; the
+        // logical geometry is identical, so assert it at each
+        // scale (physical size = logical * scale) and theme.
+        for choice in [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::Glass] {
+            let app = App::new(theme_from(choice), demo_mailbox(now_unix()), false);
+            for scale in [1.0f32, 1.25, 1.5] {
+                assert_sidebar_no_overlap(&app, 1240.0, 780.0, scale);
+            }
+            // Shorter windows (large UI density eats sidebar
+            // height the same way) must compact, not overlap.
+            for h in [720.0f32, 660.0] {
+                assert_sidebar_no_overlap(&app, 1240.0, h, 1.0);
+            }
+            // A tall window keeps the roomy layout, rules card
+            // included, still without overlap.
+            assert_sidebar_no_overlap(&app, 1240.0, 1080.0, 1.0);
+        }
+    }
+
+    #[test]
+    fn sidebar_windows_folder_rows_instead_of_overlapping() {
+        // Far more folders than fit: rows window around the
+        // selected folder, the tool stack and summary stay
+        // clear, and the selection remains visible/clickable.
+        let mut app = demo_app();
+        let account_id = app.account_id.clone();
+        let mut last = String::new();
+        for i in 0..24 {
+            last = app
+                .store
+                .add_custom_folder(&account_id, &format!("Project {i}"), None)
+                .expect("custom folder");
+        }
+        app.folder_id = last.clone();
+        assert_sidebar_no_overlap_inner(&app, 1240.0, 780.0, 1.25, false);
+        let l = layout(1240.0, 780.0);
+        assert!(
+            folder_rows(&app, &l).iter().any(|(id, _)| *id == last),
+            "selected folder must stay visible"
+        );
     }
 
     #[test]

@@ -14,18 +14,24 @@ use super::*;
 // ---------- doors ----------
 
 pub(crate) fn scripts_btn_rect(app: &App, l: &Layout) -> Rect {
+    let m = sidebar_metrics(app, l);
     let contacts = contacts_btn_rect(app, l);
     Rect::new(
         contacts.x(),
-        contacts.bottom() + 5.0,
+        contacts.bottom() + m.door_gap,
         contacts.width(),
-        30.0,
+        m.door_h,
     )
 }
 
 pub(crate) fn duplicates_btn_rect(app: &App, l: &Layout) -> Rect {
     let scripts = scripts_btn_rect(app, l);
-    Rect::new(scripts.right() + 8.0, scripts.y(), scripts.width(), 30.0)
+    Rect::new(
+        scripts.right() + 8.0,
+        scripts.y(),
+        scripts.width(),
+        scripts.height(),
+    )
 }
 
 pub(crate) fn draw_leap29_doors(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -47,11 +53,18 @@ pub(crate) fn draw_leap29_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(app.t(key), 10.0, btn.width() - 6.0),
             btn.center().x,
-            btn.y() + 13.0,
+            btn.center().y - 2.0,
             10.0,
             NAVY_TEXT,
         );
-        text.draw_center(p, note, btn.center().x, btn.y() + 25.0, 10.5, NAVY_MUTED);
+        text.draw_center(
+            p,
+            note,
+            btn.center().x,
+            btn.center().y + 10.0,
+            10.5,
+            NAVY_MUTED,
+        );
     }
 }
 

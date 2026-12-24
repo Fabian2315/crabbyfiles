@@ -36,12 +36,23 @@ pub(crate) enum Leap31Dialog {
 // ---------- sidebar doors (third row) ----------
 
 pub(crate) fn certs_btn_rect(app: &App, l: &Layout) -> Rect {
+    let m = sidebar_metrics(app, l);
     let scripts = scripts_btn_rect(app, l);
-    Rect::new(scripts.x(), scripts.bottom() + 5.0, scripts.width(), 30.0)
+    Rect::new(
+        scripts.x(),
+        scripts.bottom() + m.door_gap,
+        scripts.width(),
+        m.door_h,
+    )
 }
 pub(crate) fn templates_btn_rect(app: &App, l: &Layout) -> Rect {
     let certs = certs_btn_rect(app, l);
-    Rect::new(certs.right() + 8.0, certs.y(), certs.width(), 30.0)
+    Rect::new(
+        certs.right() + 8.0,
+        certs.y(),
+        certs.width(),
+        certs.height(),
+    )
 }
 pub(crate) fn reminders_btn_rect(app: &App, l: &Layout) -> Rect {
     let templates = templates_btn_rect(app, l);
@@ -49,7 +60,7 @@ pub(crate) fn reminders_btn_rect(app: &App, l: &Layout) -> Rect {
         templates.right() + 8.0,
         templates.y(),
         templates.width(),
-        30.0,
+        templates.height(),
     )
 }
 
@@ -86,11 +97,18 @@ pub(crate) fn draw_leap31_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(app.t(key), 10.0, btn.width() - 6.0),
             btn.center().x,
-            btn.y() + 13.0,
+            btn.center().y - 2.0,
             10.0,
             NAVY_TEXT,
         );
-        text.draw_center(p, &note, btn.center().x, btn.y() + 25.0, 10.5, NAVY_MUTED);
+        text.draw_center(
+            p,
+            &note,
+            btn.center().x,
+            btn.center().y + 10.0,
+            10.5,
+            NAVY_MUTED,
+        );
     }
 }
 
