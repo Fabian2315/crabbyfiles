@@ -398,7 +398,10 @@ fn validate_rename_name(name: &str) -> Result<(), String> {
             "the new name is over {MAX_RENAME_NAME_CHARS} characters"
         ));
     }
-    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || crabby_text_editor::unicode_audit::is_display_hostile(c))
+    {
         return Err("the new name cannot contain whitespace or control characters".into());
     }
     Ok(())
@@ -1880,7 +1883,7 @@ impl App {
                 if self.editor.doc_mut().toggle_comment() {
                     self.status = "Toggled comment".into();
                 } else {
-                    self.status = "No line comment in this language".into();
+                    self.status = "No line comment toggled".into();
                 }
             }
             Action::Duplicate => self.editor.doc_mut().duplicate_line(),
@@ -3627,14 +3630,15 @@ fn draw(
     p.set_scale(scale);
     p.clear(t.background);
 
-    // ---- tab bar (navy chrome in every theme)
-    suite::panel_gradient(
+    // ---- tab bar (flat shared chrome)
+    let pal = app.a11y.palette(t.kind);
+    suite::panel(
         &mut p,
         Rect::new(0.0, 0.0, w, tab_h()),
-        app.a11y.palette(t.kind).chrome_top,
-        app.a11y.palette(t.kind).chrome_bottom,
+        pal.chrome,
         t.is_glass(),
     );
+    p.fill_rect(Rect::new(0.0, tab_h() - 1.0, w, 1.0), pal.divider);
     let tabs = tab_rects(app, w);
     for (i, rect) in tabs.iter().enumerate() {
         let doc = &app.editor.tabs[i];
@@ -3643,9 +3647,9 @@ fn draw(
         let fill = if active {
             t.content
         } else if hovered {
-            Color::WHITE.with_alpha(46)
+            pal.hover
         } else {
-            Color::WHITE.with_alpha(24)
+            pal.chip
         };
         p.rounded_rect(*rect, 8.0, fill);
         if !modal {
@@ -3705,11 +3709,7 @@ fn draw(
             rect.x() + 28.0,
             rect.center().y + 4.5,
             13.0,
-            if active {
-                t.text
-            } else {
-                Color::rgb(0xc9, 0xd6, 0xe6)
-            },
+            if active { t.text } else { pal.on_chrome_muted },
         );
         if doc.dirty {
             p.circle(
@@ -3727,7 +3727,7 @@ fn draw(
                 if active {
                     t.text_faint
                 } else {
-                    Color::rgb(0x9d, 0xb0, 0xc6)
+                    pal.on_chrome_muted
                 },
             );
         }
@@ -3754,7 +3754,7 @@ fn draw(
             plus.center().x - 5.0,
             plus.center().y + 6.0,
             18.0,
-            Color::rgb(0xc9, 0xd6, 0xe6),
+            pal.on_chrome_muted,
         );
     }
 
@@ -5317,14 +5317,14 @@ fn draw(
 
     // ---- status bar
     let sy = h - status_h();
-    suite::panel_gradient(
+    let pal = app.a11y.palette(t.kind);
+    suite::panel(
         &mut p,
         Rect::new(0.0, sy, w, status_h()),
-        app.a11y.palette(t.kind).chrome_top,
-        app.a11y.palette(t.kind).chrome_bottom,
+        pal.chrome,
         t.is_glass(),
     );
-    p.fill_rect(Rect::new(0.0, sy, w, 1.0), app.a11y.palette(t.kind).accent);
+    p.fill_rect(Rect::new(0.0, sy, w, 1.0), pal.divider);
     let sel_chars = doc.selected_text().chars().count();
     let left = format!(
         "{}{}{}   ·   {}",
@@ -5351,7 +5351,7 @@ fn draw(
         12.0,
         sy + 17.5,
         12.0,
-        Color::rgb(0xc9, 0xd6, 0xe6),
+        pal.on_chrome,
     );
     let lsp_seg = if app.lsp_label.is_some() || !app.lsp_diags.is_empty() {
         let errors = app
@@ -5402,9 +5402,9 @@ fn draw(
         sy + 17.5,
         12.0,
         if doc.dirty {
-            hex(0xf06423)
+            pal.accent_ink
         } else {
-            Color::rgb(0xc9, 0xd6, 0xe6)
+            pal.on_chrome_muted
         },
     );
     if !modal {
@@ -8101,5 +8101,12 @@ mod wrap_tests {
         app.editor.doc_mut().move_to(0, false);
         ensure_visible(&mut app, 640.0, 480.0, &mono);
         assert_eq!(app.editor.doc().scroll_seg, 0);
+    }
+    #[test]
+    fn proof9_rename_name_rejects_format_spoofing() {
+        assert!(validate_rename_name("foo\u{e0041}bar").is_err());
+        assert!(validate_rename_name("foo\u{202e}bar").is_err());
+        assert!(validate_rename_name("foo\u{13430}bar").is_err());
+        assert!(validate_rename_name("foo_bar").is_ok());
     }
 }

@@ -351,16 +351,16 @@ impl ModeState {
     /// restore. Unknown/permanent modes save nothing (there
     /// is nothing a restore could change).
     pub fn save(&mut self, ids: &[ModeId]) -> usize {
-        let mut saved = 0;
+        let mut seen = std::collections::BTreeSet::new();
         for &id in ids.iter().take(MAX_MODES_PER_SEQUENCE) {
             if let Some(info) = mode_info(id) {
                 if info.permanence == Mutable {
                     self.saved.insert(id, self.is_set(id));
-                    saved += 1;
+                    seen.insert(id);
                 }
             }
         }
-        saved
+        seen.len()
     }
 
     /// `CSI ? Pm r`: restore saved values. A mode never
@@ -465,11 +465,15 @@ fn parse_csi_params(input: &[u8], suffix: &[u8]) -> Option<(bool, Vec<u32>)> {
     }
     let mut values = Vec::new();
     for part in body.split(';') {
-        if part.is_empty() || part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.is_empty()
+            || part.len() > 5
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
             return None;
         }
         let value: u32 = part.parse().ok()?;
-        if value > MAX_MODE_NUMBER {
+        if value == 0 || value > MAX_MODE_NUMBER || values.contains(&value) {
             return None;
         }
         values.push(value);
@@ -524,15 +528,46 @@ pub fn parse_change(input: &[u8]) -> Option<ModeChange> {
 /// modes so callers can count uniformly).
 pub fn apply_change(state: &mut ModeState, change: &ModeChange) -> Vec<ChangeOutcome> {
     match change {
-        ModeChange::Set(ids) => ids.iter().map(|&id| state.set(id, true)).collect(),
-        ModeChange::Reset(ids) => ids.iter().map(|&id| state.set(id, false)).collect(),
+        // Same per-sequence cap as save/restore/replies: a
+        // forged ModeChange must not mint unbounded outcomes.
+        ModeChange::Set(ids) => ids
+            .iter()
+            .take(MAX_MODES_PER_SEQUENCE)
+            .map(|&id| state.set(id, true))
+            .collect(),
+        ModeChange::Reset(ids) => ids
+            .iter()
+            .take(MAX_MODES_PER_SEQUENCE)
+            .map(|&id| state.set(id, false))
+            .collect(),
         ModeChange::Save(ids) => {
             state.save(ids);
-            ids.iter().map(|&id| outcome_for(state, id)).collect()
+            ids.iter()
+                .take(MAX_MODES_PER_SEQUENCE)
+                .map(|&id| outcome_for(state, id))
+                .collect()
         }
         ModeChange::Restore(ids) => {
-            state.restore(ids);
-            ids.iter().map(|&id| outcome_for(state, id)).collect()
+            // Report per-mode movement (proof15): restore
+            // flips modes back, and `changed: false`
+            // unconditionally told redraw/damage counters
+            // nothing moved.
+            let capped: Vec<ModeId> = ids.iter().take(MAX_MODES_PER_SEQUENCE).copied().collect();
+            let before: Vec<bool> = capped
+                .iter()
+                .map(|&id| state.status(id).is_effective_set())
+                .collect();
+            state.restore(&capped);
+            capped
+                .iter()
+                .zip(before)
+                .map(|(&id, was)| match outcome_for(state, id) {
+                    ChangeOutcome::Applied { .. } => ChangeOutcome::Applied {
+                        changed: state.status(id).is_effective_set() != was,
+                    },
+                    other => other,
+                })
+                .collect()
         }
     }
 }

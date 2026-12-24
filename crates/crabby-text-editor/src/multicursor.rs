@@ -390,27 +390,35 @@ impl MultiCursor {
                 .take(2)
                 .any(|&(ts, te)| a < te && ts < b)
         };
+        // KMP candidate stream per pass: restarting find()
+        // after each overlapping candidate re-preprocessed a
+        // long needle per candidate.
         for (from, until) in [(last_end, doc.text.len()), (0, last_end)] {
-            let mut search = from;
-            while search < until {
-                let Some(rel) = doc.text[search..].find(&needle) else {
-                    break;
-                };
-                let a = search + rel;
-                if a >= until && from == 0 {
-                    break;
-                }
-                let b = a + needle.len();
-                if !overlaps(a, b) {
-                    self.sels.push(Selection { anchor: a, head: b });
-                    self.goal_cols.push(None);
-                    self.primary = self.sels.len() - 1;
-                    self.normalize(doc);
-                    doc.break_coalesce();
-                    self.sync(doc);
+            let mut found: Option<usize> = None;
+            crate::for_each_kmp_match(&doc.text, &needle, &mut |a| {
+                if a < from {
                     return true;
                 }
-                search = next_boundary(&doc.text, a);
+                if a >= until {
+                    return false;
+                }
+                if !overlaps(a, a + needle.len()) {
+                    found = Some(a);
+                    return false;
+                }
+                true
+            });
+            if let Some(a) = found {
+                self.sels.push(Selection {
+                    anchor: a,
+                    head: a + needle.len(),
+                });
+                self.goal_cols.push(None);
+                self.primary = self.sels.len() - 1;
+                self.normalize(doc);
+                doc.break_coalesce();
+                self.sync(doc);
+                return true;
             }
         }
         self.sync(doc);
@@ -653,6 +661,12 @@ impl MultiCursor {
     /// selections onto one caret merges them.
     pub fn move_horizontal(&mut self, doc: &mut Document, delta: isize, extend: bool) {
         self.normalize(doc);
+        if delta == 0 {
+            // Zero is a no-op (as in move_vertical), not a
+            // step right / collapse to the selection end.
+            self.sync(doc);
+            return;
+        }
         for sel in &mut self.sels {
             if extend {
                 sel.head = step_boundary(&doc.text, sel.head, delta);
@@ -738,11 +752,13 @@ impl MultiCursor {
                             Ok(i) => i as isize,
                             Err(i) => i as isize - 1,
                         };
-                        let idx = (idx + delta).clamp(0, vis.len() as isize - 1);
+                        let idx = idx.saturating_add(delta).clamp(0, vis.len() as isize - 1);
                         vis[idx as usize]
                     }
                 }
-                None => (line as isize + delta).clamp(0, total_lines as isize - 1) as usize,
+                None => (line as isize)
+                    .saturating_add(delta)
+                    .clamp(0, total_lines as isize - 1) as usize,
             };
             let offset = *offset_cache.entry((target, goal)).or_insert_with(|| {
                 let start = line_starts[target];
@@ -1746,5 +1762,39 @@ mod proof_tests {
                 assert_invariants(&mc, &d);
             }
         }
+    }
+    #[test]
+    fn proof7b_move_vertical_extreme_and_occurrence_flood() {
+        let mut d = doc("one\ntwo\nthree\n");
+        d.move_to(5, false);
+        let mut mc = MultiCursor::from_doc(&d);
+        mc.move_vertical(&mut d, isize::MAX, false);
+        assert_eq!(d.line_col(d.cursor).0, 3);
+        mc.move_vertical(&mut d, isize::MIN, false);
+        assert_eq!(d.line_col(d.cursor).0, 0);
+        // Overlapping-candidate flood: needle 20k in 200k run.
+        let mut d2 = doc(&"a".repeat(200_000));
+        d2.anchor = 0;
+        d2.cursor = 20_000;
+        let mut mc2 = MultiCursor::from_doc(&d2);
+        assert!(mc2.add_next_occurrence(&mut d2));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use std::path::PathBuf;
+    #[test]
+    fn proof14_move_horizontal_zero_is_noop() {
+        let mut doc = Document::from_path(PathBuf::from("t.txt"), "abc".into());
+        let mut mc = MultiCursor::single(1, 1);
+        mc.move_horizontal(&mut doc, 0, false);
+        assert_eq!(doc.cursor, 1);
+        let mut mc = MultiCursor::single(0, 3);
+        mc.move_horizontal(&mut doc, 0, false);
+        assert_eq!(mc.sels[0].range(), (0, 3));
+        mc.move_horizontal(&mut doc, 0, true);
+        assert_eq!(mc.sels[0].range(), (0, 3));
     }
 }

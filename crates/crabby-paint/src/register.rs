@@ -54,10 +54,12 @@ pub const MAX_SHIFT: i32 = 8_192;
 pub const MAX_CORNERS: usize = 4_096;
 
 fn luma(px: u32) -> f32 {
+    // Alpha-weighted: invisible stored RGB must not match.
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
-    0.299 * r + 0.587 * g + 0.114 * b
+    (0.299 * r + 0.587 * g + 0.114 * b) * a
 }
 
 fn luma_field(canvas: &Canvas) -> Option<Vec<f32>> {
@@ -175,9 +177,12 @@ fn score_at(
             }
             let denom = (di * dt).sqrt();
             if denom <= f64::EPSILON {
-                // Flat template or flat patch: identical flats
-                // correlate perfectly, anything else not at all.
-                if (mi - mt).abs() < 0.5 {
+                // Only two identical flats correlate perfectly.
+                // Exactly one flat side has undefined (zero)
+                // correlation however close the means are: a
+                // flat template does not match a checkerboard
+                // whose mean happens to equal it.
+                if di <= f64::EPSILON && dt <= f64::EPSILON && (mi - mt).abs() < 0.5 {
                     1.0
                 } else {
                     0.0
@@ -376,7 +381,7 @@ pub fn align_translation(reference: &Canvas, moving: &Canvas, max_shift: i32) ->
             }
             let denom = (dr * dm).sqrt();
             let score = if denom <= f64::EPSILON {
-                if (mr - mm).abs() < 0.5 {
+                if dr <= f64::EPSILON && dm <= f64::EPSILON && (mr - mm).abs() < 0.5 {
                     1.0
                 } else {
                     0.0
@@ -495,7 +500,8 @@ pub fn overlay_shifted(
 /// Pixel-difference summary of two same-sized canvases.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiffStats {
-    /// Mean absolute per-channel error (RGB), 0..=255.
+    /// Mean absolute per-channel error (premultiplied
+    /// RGBA), 0..=255.
     pub mae: f32,
     /// Mean squared per-channel error (RGB).
     pub mse: f32,
@@ -505,7 +511,8 @@ pub struct DiffStats {
     pub psnr_db: Option<f32>,
     /// Largest single channel error, 0..=255.
     pub max_abs: u32,
-    /// Fraction of pixels differing in any RGB channel.
+    /// Fraction of pixels differing in any premultiplied
+    /// RGBA channel.
     pub changed_fraction: f32,
     /// Global SSIM on luma, -1..=1 (1 = identical). Global
     /// (single-window) form: fast and honest for whole-image
@@ -530,14 +537,27 @@ pub fn difference_stats(a: &Canvas, b: &Canvas) -> Option<DiffStats> {
     let mut changed = 0usize;
     let (mut la_sum, mut lb_sum) = (0f64, 0f64);
     let mut lumas: Vec<(f32, f32)> = Vec::with_capacity(a.pixels.len());
+    // Premultiplied RGBA (proof16): alpha-0 stored RGB is
+    // invisible, and an alpha change is a visible change.
+    // Straight-RGB metrics contradicted the alpha-weighted
+    // SSIM in the same report.
+    let premul = |px: u32| -> [f64; 4] {
+        let a = (px >> 24) as f64;
+        [
+            a,
+            ((px >> 16) & 0xff) as f64 * a / 255.0,
+            ((px >> 8) & 0xff) as f64 * a / 255.0,
+            (px & 0xff) as f64 * a / 255.0,
+        ]
+    };
     for (&pa, &pb) in a.pixels.iter().zip(b.pixels.iter()) {
         let mut differs = false;
-        for shift in [16u32, 8, 0] {
-            let d = (((pa >> shift) & 0xff) as i32 - ((pb >> shift) & 0xff) as i32).abs();
-            abs_sum += d as f64;
-            sq_sum += (d * d) as f64;
-            max_abs = max_abs.max(d as u32);
-            differs |= d != 0;
+        for (ca, cb) in premul(pa).iter().zip(premul(pb).iter()) {
+            let d = (ca - cb).abs();
+            abs_sum += d;
+            sq_sum += d * d;
+            max_abs = max_abs.max(d.round() as u32);
+            differs |= d != 0.0;
         }
         if differs {
             changed += 1;
@@ -547,8 +567,8 @@ pub fn difference_stats(a: &Canvas, b: &Canvas) -> Option<DiffStats> {
         lb_sum += lb as f64;
         lumas.push((la, lb));
     }
-    let mae = (abs_sum / (3.0 * n)) as f32;
-    let mse = (sq_sum / (3.0 * n)) as f32;
+    let mae = (abs_sum / (4.0 * n)) as f32;
+    let mse = (sq_sum / (4.0 * n)) as f32;
     let (ma, mb) = (la_sum / n, lb_sum / n);
     let (mut va, mut vb, mut cov) = (0f64, 0f64, 0f64);
     for &(la, lb) in &lumas {
@@ -591,17 +611,17 @@ pub fn difference_canvas(a: &Canvas, b: &Canvas, gain: f32) -> Option<Canvas> {
     {
         return None;
     }
-    let gain = if gain.is_finite() {
-        gain.clamp(0.0, 64.0)
-    } else {
-        1.0
-    };
+    if !gain.is_finite() || !(0.0..=64.0).contains(&gain) {
+        return None;
+    }
+    let premul =
+        |px: u32, shift: u32| -> f32 { ((px >> shift) & 0xff) as f32 * (px >> 24) as f32 / 255.0 };
     let mut out = Canvas::new(a.width, a.height, 0xff00_0000);
     for (i, (&pa, &pb)) in a.pixels.iter().zip(b.pixels.iter()).enumerate() {
         let mut px = 0xff00_0000u32;
         for shift in [16u32, 8, 0] {
-            let d = (((pa >> shift) & 0xff) as i32 - ((pb >> shift) & 0xff) as i32).abs();
-            let v = ((d as f32 * gain).round() as u32).min(255);
+            let d = (premul(pa, shift) - premul(pb, shift)).abs();
+            let v = ((d * gain).round() as u32).min(255);
             px |= v << shift;
         }
         out.pixels[i] = px;
@@ -867,10 +887,12 @@ mod tests {
         let black = Canvas::new(16, 16, 0xff00_0000);
         let white = Canvas::new(16, 16, 0xffff_ffff);
         let bw = difference_stats(&black, &white).unwrap();
-        assert!((bw.mae - 255.0).abs() < 0.01);
+        // Premultiplied RGBA mean (proof16): alpha channel
+        // agrees, RGB channels differ by 255.
+        assert!((bw.mae - 191.25).abs() < 0.01);
         assert_eq!(bw.max_abs, 255);
         assert_eq!(bw.changed_fraction, 1.0);
-        assert!(bw.psnr_db.unwrap() < 0.01);
+        assert!((bw.psnr_db.unwrap() - 1.2494).abs() < 0.01); // 10*log10(4/3), RGBA mean
         assert!(bw.ssim < 0.01);
         let diff = difference_canvas(&black, &white, 1.0).unwrap();
         assert!(diff.pixels.iter().all(|&p| p == 0xffff_ffff));

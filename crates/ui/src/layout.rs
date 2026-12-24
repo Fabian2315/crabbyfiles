@@ -70,10 +70,10 @@ impl Edges {
         }
     }
     pub fn horizontal(&self) -> f32 {
-        self.left + self.right
+        sane(self.left) + sane(self.right)
     }
     pub fn vertical(&self) -> f32 {
-        self.top + self.bottom
+        sane(self.top) + sane(self.bottom)
     }
 }
 
@@ -434,5 +434,22 @@ mod tests {
         assert!(node.node_count() <= 129);
         // Avoid recursive drop of a 500-deep tree in the test.
         std::mem::forget(node);
+    }
+    #[test]
+    fn proof85_edges_never_report_non_finite() {
+        let e = Edges {
+            left: f32::INFINITY,
+            top: f32::NAN,
+            right: 5.0,
+            bottom: -3.0,
+        };
+        assert_eq!(e.horizontal(), 5.0);
+        assert_eq!(e.vertical(), 0.0);
+        let kids: Vec<_> = (0..3000)
+            .map(|_| LayoutNode::leaf(Size::new(1_000_000.0, 10.0)))
+            .collect();
+        let root = LayoutNode::container(Direction::Row, kids).with_gap(1_000_000.0);
+        let m = root.measure();
+        assert!(m.width.is_finite() && m.width > 0.0, "{m:?}");
     }
 }

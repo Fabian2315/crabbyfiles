@@ -181,6 +181,34 @@ fn check_field(field: &'static str, value: &str, max_len: usize) -> Result<(), G
     Ok(())
 }
 
+/// True only for a real calendar date in `YYYY-MM-DD` form
+/// (the documented driver-date format), years 1900..=2100.
+fn valid_driver_date(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        b[range].iter().try_fold(0u32, |acc, d| {
+            d.is_ascii_digit().then(|| acc * 10 + u32::from(d - b'0'))
+        })
+    };
+    let (Some(year), Some(month), Some(day)) = (num(0..4), num(5..7), num(8..10)) else {
+        return false;
+    };
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    day <= days
+}
+
 /// True when a driver version was not really reported.
 fn driver_missing(version: &str) -> bool {
     let v = version.trim();
@@ -366,6 +394,11 @@ impl GraphicsDiagReport {
             }
             if adapter.driver_date.trim().is_empty() {
                 out.push(format!("{name}: driver date was not reported"));
+            } else if !valid_driver_date(&adapter.driver_date) {
+                out.push(format!(
+                    "{name}: driver date {:?} is not a valid YYYY-MM-DD date",
+                    adapter.driver_date.trim()
+                ));
             }
             if adapter.vram_mb == 0 {
                 out.push(format!("{name}: video memory was not reported"));
@@ -501,6 +534,13 @@ impl GraphicsDiagReport {
         let mut report = GraphicsDiagReport::default();
         let mut section = Section::None;
         let mut skipped = 0usize;
+        // Whether the current device block is open (its
+        // header was accepted) and which singleton fields
+        // it already supplied (proof16): fields of a
+        // rejected card/device must not shift onto the
+        // previous one, and duplicates are first-wins.
+        let (mut display_open, mut sound_open, mut input_open) = (false, false, false);
+        let mut seen_fields: Vec<&'static str> = Vec::new();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.chars().all(|c| c == '-') {
@@ -537,58 +577,90 @@ impl GraphicsDiagReport {
                 let (key, value) = line.split_once(':')?;
                 let value = value.trim();
                 let value = if value == "Not reported" { "" } else { value };
+                // Singleton field gate: open block + first use.
+                let field = |open: bool, name: &'static str, seen: &mut Vec<&'static str>| {
+                    if !open || seen.contains(&name) {
+                        return None;
+                    }
+                    seen.push(name);
+                    Some(())
+                };
                 match (&section, key.trim()) {
-                    (Section::System, "OS Build") => report.os_build = value.to_string(),
+                    (Section::System, "OS Build") => {
+                        field(true, "os_build", &mut seen_fields)?;
+                        report.os_build = value.to_string();
+                    }
                     (Section::System, "DirectX Equivalent") => {
-                        report.directx_equivalent = value.to_string()
+                        field(true, "directx", &mut seen_fields)?;
+                        report.directx_equivalent = value.to_string();
                     }
                     (Section::Display, "Card name") => {
-                        report
+                        seen_fields.retain(|f| !f.starts_with("display."));
+                        display_open = report
                             .record_adapter(DisplayAdapter {
                                 name: value.to_string(),
                                 ..DisplayAdapter::default()
                             })
-                            .ok()?;
+                            .is_ok();
+                        if !display_open {
+                            return None;
+                        }
                     }
                     (Section::Display, "Vendor") => {
-                        report.adapters.last_mut()?.vendor = value.to_string()
+                        field(display_open, "display.vendor", &mut seen_fields)?;
+                        report.adapters.last_mut()?.vendor = value.to_string();
                     }
                     (Section::Display, "Driver Version") => {
-                        report.adapters.last_mut()?.driver_version = value.to_string()
+                        field(display_open, "display.driver", &mut seen_fields)?;
+                        report.adapters.last_mut()?.driver_version = value.to_string();
                     }
                     (Section::Display, "Driver Date") => {
-                        report.adapters.last_mut()?.driver_date = value.to_string()
+                        field(display_open, "display.date", &mut seen_fields)?;
+                        report.adapters.last_mut()?.driver_date = value.to_string();
                     }
                     (Section::Display, "VRAM MB") => {
-                        report.adapters.last_mut()?.vram_mb = value.parse().ok()?
+                        field(display_open, "display.vram", &mut seen_fields)?;
+                        report.adapters.last_mut()?.vram_mb = value.parse().ok()?;
                     }
                     (Section::Display, "Feature Level") => {
-                        report.adapters.last_mut()?.feature_level = FeatureLevel::from_slug(value)?
+                        field(display_open, "display.feature", &mut seen_fields)?;
+                        report.adapters.last_mut()?.feature_level = FeatureLevel::from_slug(value)?;
                     }
                     (Section::Display, "Outputs") => {
-                        report.adapters.last_mut()?.outputs = value.parse().ok()?
+                        field(display_open, "display.outputs", &mut seen_fields)?;
+                        report.adapters.last_mut()?.outputs = value.parse().ok()?;
                     }
                     (Section::Sound, "Description") => {
-                        report
+                        seen_fields.retain(|f| !f.starts_with("sound."));
+                        sound_open = report
                             .record_sound_device(SoundDevice {
                                 name: value.to_string(),
                                 ..SoundDevice::default()
                             })
-                            .ok()?;
+                            .is_ok();
+                        if !sound_open {
+                            return None;
+                        }
                     }
                     (Section::Sound, "Driver Version") => {
-                        report.sound_devices.last_mut()?.driver_version = value.to_string()
+                        field(sound_open, "sound.driver", &mut seen_fields)?;
+                        report.sound_devices.last_mut()?.driver_version = value.to_string();
                     }
                     (Section::Input, "Device Name") => {
-                        report
+                        seen_fields.retain(|f| !f.starts_with("input."));
+                        input_open = report
                             .record_input_device(InputDevice {
                                 name: value.to_string(),
                                 ..InputDevice::default()
                             })
-                            .ok()?;
+                            .is_ok();
+                        if !input_open {
+                            return None;
+                        }
                     }
                     (Section::Input, "Kind") => {
-                        report.input_devices.last_mut()?.kind = InputKind::from_slug(value)?
+                        field(input_open, "input.kind", &mut seen_fields)?;
+                        report.input_devices.last_mut()?.kind = InputKind::from_slug(value)?;
                     }
                     _ => return None,
                 }
@@ -827,5 +899,70 @@ mod rows_tests {
         ] {
             assert!(rows.iter().any(|r| r.id == id), "missing {id}");
         }
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_garbage_driver_date_is_a_problem_not_a_clean_report() {
+        let report = GraphicsDiagReport {
+            adapters: vec![DisplayAdapter {
+                name: "GPU".into(),
+                vendor: "Vendor".into(),
+                driver_version: "1.0".into(),
+                driver_date: "banana".into(),
+                vram_mb: 8192,
+                feature_level: FeatureLevel::D3d12,
+                outputs: 1,
+            }],
+            os_build: "26100".into(),
+            directx_equivalent: "DirectX 12".into(),
+            ..GraphicsDiagReport::default()
+        };
+        assert!(
+            report.problems().iter().any(|p| p.contains("driver date")),
+            "unparseable driver date counted as reported: {:?}",
+            report.problems()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_rejected_adapter_fields_do_not_shift_onto_previous() {
+        let long_name = "x".repeat(200);
+        let text = format!(
+            "Display Devices\nCard name: GPU A\nVendor: VendorA\nDriver Version: 1.0\nVRAM MB: 8192\n\
+             Card name: {long_name}\nVendor: EvilCorp\nDriver Version: 9.9\nVRAM MB: 999\n"
+        );
+        let (report, skipped) = GraphicsDiagReport::from_text(&text).unwrap();
+        assert_eq!(report.adapters.len(), 1);
+        let a = &report.adapters[0];
+        assert_eq!(
+            a.vendor, "VendorA",
+            "rejected card vendor overwrote previous"
+        );
+        assert_eq!(a.driver_version, "1.0");
+        assert_eq!(a.vram_mb, 8192);
+        assert!(
+            skipped >= 4,
+            "rejected card + orphan fields not counted: {skipped}"
+        );
+    }
+
+    #[test]
+    fn proof16_duplicate_adapter_field_first_wins() {
+        let text = "Display Devices\nCard name: GPU A\nVendor: VendorA\nVendor: EvilCorp\n";
+        let (report, skipped) = GraphicsDiagReport::from_text(text).unwrap();
+        assert_eq!(
+            report.adapters[0].vendor, "VendorA",
+            "duplicate field last-won"
+        );
+        assert_eq!(skipped, 1);
     }
 }

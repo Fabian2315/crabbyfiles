@@ -134,6 +134,21 @@ fn parse_resample(v: &str) -> Option<Resample> {
     }
 }
 
+/// Parse a non-negative integer saturating at u64::MAX:
+/// an overflow spelling (`export_max_dim=4294967296`) is a
+/// big number to clamp, not an invalid value to default
+/// (it read as 0 = unlimited, and dodged duplicate
+/// conflicts).
+pub(crate) fn parse_u64_saturating(v: &str) -> Option<u64> {
+    let digits = v.strip_prefix('+').unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.bytes().fold(0u64, |n, b| {
+        n.saturating_mul(10).saturating_add((b - b'0') as u64)
+    }))
+}
+
 impl ViewerPrefs {
     pub fn clamped(mut self) -> Self {
         self.export_jpeg_quality = self.export_jpeg_quality.clamp(1, 100);
@@ -166,7 +181,62 @@ impl ViewerPrefs {
             p.batch_scope.name(),
             p.contact_cols,
         ));
-        for line in &p.preserved {
+        let mut seen_preserved: std::collections::HashSet<String> = Default::default();
+        let mut emitted = 0usize;
+        // Cap emitted lines, not examined ones: 256 forged
+        // duplicates crowded out the valid line after them,
+        // and an 8192-line examination cap silently dropped
+        // a valid line after junk while save reported Ok.
+        // The vec is already in memory; scanning it is
+        // linear and emission stays capped.
+        for line in p.preserved.iter() {
+            if emitted >= 256 {
+                break;
+            }
+            // Preserved lines are emitted verbatim, so a
+            // line carrying a newline or a known key could
+            // inject settings on reload; only single-line
+            // unknown key=value lines survive.
+            let line = line.trim();
+            let Some((k, _)) = line.split_once('=') else {
+                continue;
+            };
+            if line.contains(['\n', '\r'])
+                || line.starts_with('#')
+                || line.len() > 1024
+                // Control/bidi bytes in a preserved line are
+                // terminal/log injection, not a future setting.
+                || line.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                })
+                // Duplicate unknown keys: the loader keeps
+                // only the first, so emit only the first.
+                || seen_preserved.contains(&k.trim().to_ascii_lowercase())
+                || matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "theme"
+                        | "sort"
+                        | "export_format"
+                        | "export_jpeg_quality"
+                        | "export_max_dim"
+                        | "resample"
+                        | "info_open"
+                        | "batch_scope"
+                        | "contact_cols"
+                )
+            {
+                continue;
+            }
+            // Stay inside the bounded-load cap: 256 preserved
+            // lines of 1024 bytes emitted a file the loader
+            // rejects whole, so save() failed forever after.
+            if out.len() + line.len() + 1 > crate::safeio::MAX_PREFS_BYTES as usize {
+                // Skip this line, not every later short one.
+                continue;
+            }
+            seen_preserved.insert(k.trim().to_ascii_lowercase());
+            emitted += 1;
             out.push_str(line);
             out.push('\n');
         }
@@ -174,7 +244,17 @@ impl ViewerPrefs {
     }
 
     pub fn from_text(text: &str) -> Self {
+        // Raw-text callers get the load cap too: past it the
+        // duplicate-tracking scan grew quadratically.
+        if text.len() as u64 > crate::safeio::MAX_PREFS_BYTES {
+            return Self::default();
+        }
         let mut p = Self::default();
+        let d = Self::default();
+        // Duplicate keys are ambiguous: a repeated known key
+        // resets to default (never last-valid-wins), and a
+        // repeated preserved key keeps only its first line.
+        let mut seen: Vec<(String, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -184,47 +264,147 @@ impl ViewerPrefs {
                 continue;
             };
             let v = v.trim();
-            match k.trim() {
-                "theme" => p.theme = Some(v.to_ascii_lowercase()),
+            // Keys fold case like values: `SORT=name` is the
+            // sort setting, not an unknown future key.
+            let key_owned = k.trim().to_ascii_lowercase();
+            let key = key_owned.as_str();
+            // A later invalid (or identical) value never
+            // clobbers; two different valid values are the
+            // ambiguity that resets to default.
+            let vl0 = v.to_ascii_lowercase();
+            // Canonical spelling for duplicate comparison:
+            // `jpg`/`jpeg`, `on`/`true`, `085`/`85` are one
+            // value, not a conflicting duplicate.
+            let canon = match key {
+                "sort" => parse_sort(&vl0).map(|x| sort_name(x).to_string()),
+                "export_format" => parse_format(&vl0).map(|x| format_name(x).to_string()),
+                "resample" => parse_resample(&vl0).map(|x| resample_name(x).to_string()),
+                "batch_scope" => BatchScope::parse(&vl0).map(|x| x.name().to_string()),
+                "info_open" => match vl0.as_str() {
+                    "on" | "true" | "yes" | "1" => Some("on".to_string()),
+                    "off" | "false" | "no" | "0" => Some("off".to_string()),
+                    _ => None,
+                },
+                // Canonicalise after clamping too: 101/200
+                // are one clamped quality, not a conflict.
+                "export_jpeg_quality" => {
+                    parse_u64_saturating(v).map(|n| n.clamp(1, 100).to_string())
+                }
+                "export_max_dim" => parse_u64_saturating(v).map(|n| n.min(65_536).to_string()),
+                "contact_cols" => parse_u64_saturating(v).map(|n| n.clamp(2, 8).to_string()),
+                _ => Some(vl0.clone()),
+            }
+            .unwrap_or_else(|| vl0.clone());
+            let valid = match key {
+                "theme" => matches!(vl0.as_str(), "light" | "dark" | "glass"),
+                "sort" => parse_sort(&vl0).is_some(),
+                "export_format" => parse_format(&vl0).is_some(),
+                "export_jpeg_quality" => parse_u64_saturating(v).is_some(),
+                "export_max_dim" | "contact_cols" => parse_u64_saturating(v).is_some(),
+                "resample" => parse_resample(&vl0).is_some(),
+                "info_open" => matches!(
+                    vl0.as_str(),
+                    "on" | "true" | "yes" | "1" | "off" | "false" | "no" | "0"
+                ),
+                "batch_scope" => BatchScope::parse(&vl0).is_some(),
+                _ => false,
+            };
+            if let Some((_, first)) = seen.iter().find(|(x, _)| x == key) {
+                if !(valid && *first != canon) {
+                    continue;
+                }
+                match key {
+                    "theme" => p.theme = d.theme.clone(),
+                    "sort" => p.sort = d.sort,
+                    "export_format" => p.export_format = d.export_format,
+                    "export_jpeg_quality" => p.export_jpeg_quality = d.export_jpeg_quality,
+                    "export_max_dim" => p.export_max_dim = d.export_max_dim,
+                    "resample" => p.resample = d.resample,
+                    "info_open" => p.info_open = d.info_open,
+                    "batch_scope" => p.batch_scope = d.batch_scope,
+                    "contact_cols" => p.contact_cols = d.contact_cols,
+                    _ => {}
+                }
+                continue;
+            }
+            // A known key is claimed by its first valid
+            // value; an unknown key only by a preserved line
+            // actually accepted below (a dropped control-
+            // bearing line must not claim the key and lose
+            // the valid line after it).
+            if valid {
+                seen.push((key.to_string(), canon.clone()));
+            }
+            // Enum/bool values fold case like theme always did:
+            // `export_format=JPG` must not revert to PNG.
+            let vl = v.to_ascii_lowercase();
+            match key {
+                // Invalid later values never clobber a valid
+                // earlier one (theme/info_open used to).
+                "theme" => {
+                    let v = v.to_ascii_lowercase();
+                    if matches!(v.as_str(), "light" | "dark" | "glass") {
+                        p.theme = Some(v);
+                    }
+                }
                 "sort" => {
-                    if let Some(sort) = parse_sort(v) {
+                    if let Some(sort) = parse_sort(&vl) {
                         p.sort = sort;
                     }
                 }
                 "export_format" => {
-                    if let Some(format) = parse_format(v) {
+                    if let Some(format) = parse_format(&vl) {
                         p.export_format = format;
                     }
                 }
                 "export_jpeg_quality" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        p.export_jpeg_quality = n;
+                    if let Some(n) = parse_u64_saturating(v) {
+                        p.export_jpeg_quality = n.min(u8::MAX as u64) as u8;
                     }
                 }
                 "export_max_dim" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        p.export_max_dim = n;
+                    if let Some(n) = parse_u64_saturating(v) {
+                        p.export_max_dim = n.min(u32::MAX as u64) as u32;
                     }
                 }
                 "resample" => {
-                    if let Some(resample) = parse_resample(v) {
+                    if let Some(resample) = parse_resample(&vl) {
                         p.resample = resample;
                     }
                 }
-                "info_open" => {
-                    p.info_open = matches!(v, "on" | "true" | "yes" | "1");
-                }
+                "info_open" => match vl.as_str() {
+                    "on" | "true" | "yes" | "1" => p.info_open = true,
+                    "off" | "false" | "no" | "0" => p.info_open = false,
+                    _ => {}
+                },
                 "batch_scope" => {
-                    if let Some(scope) = BatchScope::parse(v) {
+                    if let Some(scope) = BatchScope::parse(&vl) {
                         p.batch_scope = scope;
                     }
                 }
                 "contact_cols" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        p.contact_cols = n;
+                    if let Some(n) = parse_u64_saturating(v) {
+                        p.contact_cols = n.min(u32::MAX as u64) as u32;
                     }
                 }
-                _ => p.preserved.push(line.to_string()),
+                _ => {
+                    // Cap preserved lines: unbounded unknown
+                    // keys made to_text() emit a file the
+                    // 64 KiB load rejects whole.
+                    if p.preserved.len() < 256
+                        && line.len() <= 1024
+                        && !line.chars().any(|c| {
+                            c.is_control()
+                                || matches!(
+                                    c,
+                                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                )
+                        })
+                    {
+                        seen.push((key.to_string(), canon.clone()));
+                        p.preserved.push(line.to_string());
+                    }
+                }
             }
         }
         p.clamped()
@@ -248,7 +428,10 @@ impl ViewerPrefs {
 /// `~/.config/crabby/image-viewer-prefs.txt` beside the
 /// slideshow settings and recents.
 pub fn default_prefs_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CRABBY_IMAGE_PREFS") {
+    // var_os: a non-UTF8 override is a valid Unix path,
+    // not "unset" (env::var fell through to the default
+    // file and loaded/saved the wrong one).
+    if let Some(p) = std::env::var_os("CRABBY_IMAGE_PREFS") {
         if !p.is_empty() {
             return Some(PathBuf::from(p));
         }
