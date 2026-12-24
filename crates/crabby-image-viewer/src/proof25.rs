@@ -1021,13 +1021,19 @@ mod tests {
             crate::decode_tiff(&byte_typed).is_err(),
             "BYTE-typed geometry decoded"
         );
+        // Seeded fixture correction: the 6-entry files
+        // below have their tail at tiff_tail_at(6), not
+        // the 8-entry strip_at (110, past their 87-byte
+        // EOF), so the guard strip pointed outside the
+        // file and could never decode.
+        let strip_at6 = tiff_tail_at(6);
         let long8_classic = tiff(
             &[
                 (256, 16, 1, 1),
                 (257, 4, 1, 1),
                 (258, 3, 1, 8),
                 (262, 3, 1, 1),
-                (273, 4, 1, strip_at),
+                (273, 4, 1, strip_at6),
                 (279, 4, 1, 1),
             ],
             0,
@@ -1044,7 +1050,7 @@ mod tests {
                 (257, 4, 1, 1),
                 (258, 3, 1, 8),
                 (262, 3, 1, 1),
-                (273, 4, 1, strip_at),
+                (273, 4, 1, strip_at6),
                 (279, 4, 1, 1),
             ],
             0,

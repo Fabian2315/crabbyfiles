@@ -2191,7 +2191,29 @@ impl AgentApi {
         // when the photo itself has none.
         let old_sidecar = Self::sidecar_path(&old);
         let new_sidecar = Self::sidecar_path(&new);
-        let has_sidecar = std::fs::symlink_metadata(&old_sidecar).is_ok();
+        // A present sidecar must be a regular file: a
+        // directory/FIFO/symlink named *.crabbyedit was
+        // moved as if it were the edit (current_edit
+        // already refuses to read one). Refuse before
+        // touching the photo.
+        let has_sidecar = match std::fs::symlink_metadata(&old_sidecar) {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => {
+                return Err(refuse(
+                    self,
+                    format!("refused rename of image {index}: edit sidecar not a regular file"),
+                    "edit sidecar is not a regular file; rename refused, nothing moved".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("refused rename of image {index}: edit sidecar unreadable"),
+                    format!("edit sidecar unreadable; rename refused, nothing moved: {e}"),
+                ));
+            }
+        };
         if std::fs::symlink_metadata(&new_sidecar).is_ok() {
             return Err(refuse(
                 self,

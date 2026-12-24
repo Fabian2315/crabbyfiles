@@ -4409,6 +4409,17 @@ struct TiffAudit<'a> {
     big: bool,
 }
 
+/// Which directory a walk step is reading: GPS tags are
+/// small integers whose shapes only mean anything inside
+/// the GPS IFD (tag 5 in an image IFD is not AltitudeRef).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IfdKind {
+    Image,
+    Exif,
+    Gps,
+    Interop,
+}
+
 /// End offset of an IFD's entry array, checked throughout:
 /// the count is capped at 512 before this is called today,
 /// but the multiplication must not rely on that cap (or on
@@ -4458,6 +4469,58 @@ impl TiffAudit<'_> {
         })
     }
 
+    /// Raw value bytes of one entry (inline field or the
+    /// external array it points at), bounds-checked.
+    fn entry_bytes(&self, value_field: usize, typ: u16, n: u64, inline_cap: u64) -> Option<&[u8]> {
+        let total = Self::type_size(typ)?.checked_mul(n)?;
+        if total <= inline_cap {
+            self.data.get(value_field..value_field + total as usize)
+        } else {
+            let offset = if self.big {
+                self.u64(value_field)?
+            } else {
+                self.u32(value_field)? as u64
+            };
+            let start = usize::try_from(offset).ok()?;
+            self.data
+                .get(start..start.checked_add(usize::try_from(total).ok()?)?)
+        }
+    }
+
+    /// RATIONAL values of one entry; a zero denominator is
+    /// a missing value, not zero.
+    fn entry_rationals(
+        &self,
+        value_field: usize,
+        typ: u16,
+        n: u64,
+        inline_cap: u64,
+    ) -> Option<Vec<f64>> {
+        if typ != 5 || n > 16 {
+            return None;
+        }
+        let bytes = self.entry_bytes(value_field, typ, n, inline_cap)?;
+        let mut out = Vec::with_capacity(n as usize);
+        let read_u32 = |b: &[u8]| -> Option<u32> {
+            let b: [u8; 4] = b.try_into().ok()?;
+            Some(if self.le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            })
+        };
+        for i in 0..n as usize {
+            let at = i * 8;
+            let num = read_u32(bytes.get(at..at + 4)?)?;
+            let den = read_u32(bytes.get(at + 4..at + 8)?)?;
+            if den == 0 {
+                return None;
+            }
+            out.push(num as f64 / den as f64);
+        }
+        Some(out)
+    }
+
     /// Audit one IFD; returns (next_ifd, sub_ifd_pointers).
     /// `visited` is shared across the whole walk so cycles
     /// through next-pointers *or* sub-IFD pointers are caught.
@@ -4465,12 +4528,13 @@ impl TiffAudit<'_> {
         &self,
         report: &mut AuditReport,
         at: usize,
+        kind: IfdKind,
         visited: &mut HashSet<usize>,
         depth: usize,
         ifd_extents: &mut Vec<(usize, usize)>,
         value_extents: &mut Vec<(u16, u16, u64, usize, usize)>,
         segment_extents: &mut Vec<(usize, usize)>,
-    ) -> (usize, Vec<usize>) {
+    ) -> (usize, Vec<(usize, IfdKind)>) {
         let mut sub_ifds = Vec::new();
         if at == 0 {
             return (0, sub_ifds);
@@ -4624,6 +4688,26 @@ impl TiffAudit<'_> {
                     format!("SubIFDs tag is type {typ} count {n}, not an offset array"),
                 );
             }
+            // Geometry tag types are part of the claim: every
+            // scalar BYTE-typed (ImageWidth, StripOffsets,
+            // SamplesPerPixel, ...) decoded and audited
+            // clean through numeric widening. Mirror the
+            // decoder's spec types (LONG8 only in BigTIFF;
+            // classic LONG8 already errors above).
+            let geometry_type_ok = match tag {
+                256 | 257 | 273 | 278 | 279 | 322 | 323 | 324 | 325 | 40962 | 40963 => {
+                    matches!(typ, 3 | 4) || (self.big && typ == 16)
+                }
+                258 | 259 | 262 | 266 | 277 | 284 | 317 | 320 | 338 | 339 | 530 => typ == 3,
+                513 | 514 => typ == 4 || (self.big && typ == 16),
+                _ => true,
+            };
+            if !geometry_type_ok {
+                report.error(
+                    "tiff-bad-geometry-tag-type",
+                    format!("tag {tag} is type {typ}, not its spec type"),
+                );
+            }
             if matches!(tag, 273 | 279 | 324 | 325) {
                 segment_parts.push((tag, typ, n, value_field));
             }
@@ -4712,7 +4796,12 @@ impl TiffAudit<'_> {
                         format!("tag {tag} pointer value is zero"),
                     );
                 } else {
-                    sub_ifds.push(usize::try_from(ptr).unwrap_or(usize::MAX));
+                    let sub_kind = match tag {
+                        34665 => IfdKind::Exif,
+                        34853 => IfdKind::Gps,
+                        _ => IfdKind::Interop,
+                    };
+                    sub_ifds.push((usize::try_from(ptr).unwrap_or(usize::MAX), sub_kind));
                 }
             }
             if tag == 330 && n >= 1 {
@@ -4748,7 +4837,7 @@ impl TiffAudit<'_> {
                     if ptr == 0 {
                         report.error("tiff-bad-pointer-tag", "SubIFDs array element is zero");
                     } else {
-                        sub_ifds.push(usize::try_from(ptr).unwrap_or(usize::MAX));
+                        sub_ifds.push((usize::try_from(ptr).unwrap_or(usize::MAX), IfdKind::Image));
                     }
                 }
             }
@@ -4766,6 +4855,136 @@ impl TiffAudit<'_> {
                     report.error(
                         "exif-orientation-out-of-range",
                         format!("orientation tag value {v}"),
+                    );
+                }
+            }
+            // GPS IFD shapes: forged GPS (version
+            // 02 02 02 02, latitude ref "X", altitude ref 9,
+            // 999-degree latitude) audited clean while the
+            // reader dropped every field. Audit the spec
+            // type/count/value shape of each known GPS tag
+            // so the two verdicts agree. Unknown/private
+            // tags (>31) stay allowed.
+            if kind == IfdKind::Gps && tag <= 31 {
+                let bytes = self.entry_bytes(value_field, typ, n, inline_cap);
+                let ascii_ref = |allowed: &[u8]| {
+                    typ == 2
+                        && n == 2
+                        && bytes
+                            .is_some_and(|b| b.len() == 2 && allowed.contains(&b[0]) && b[1] == 0)
+                };
+                let rationals = |count: u64| {
+                    if n == count {
+                        self.entry_rationals(value_field, typ, n, inline_cap)
+                    } else {
+                        None
+                    }
+                };
+                // DMS exactly as the reader judges it:
+                // fractional degrees/minutes alongside
+                // smaller units double-count the angle.
+                let dms_ok = |limit: f64| {
+                    rationals(3).is_some_and(|parts| {
+                        let (d, m, s) = (parts[0], parts[1], parts[2]);
+                        !((d.fract() != 0.0 && (m != 0.0 || s != 0.0))
+                            || (m.fract() != 0.0 && s != 0.0))
+                            && (0.0..=limit).contains(&d)
+                            && (0.0..60.0).contains(&m)
+                            && (0.0..60.0).contains(&s)
+                            && d + m / 60.0 + s / 3600.0 <= limit
+                    })
+                };
+                let datestamp_ok = typ == 2
+                    && n == 11
+                    && bytes.is_some_and(|b| {
+                        // "YYYY:MM:DD\0", a real calendar date.
+                        if b.len() != 11 || b[4] != b':' || b[7] != b':' || b[10] != 0 {
+                            return false;
+                        }
+                        let num = |at: usize, len: usize| -> Option<u32> {
+                            let mut v = 0u32;
+                            for &c in &b[at..at + len] {
+                                if !c.is_ascii_digit() {
+                                    return None;
+                                }
+                                v = v * 10 + (c - b'0') as u32;
+                            }
+                            Some(v)
+                        };
+                        let (Some(year), Some(month), Some(day)) =
+                            (num(0, 4), num(5, 2), num(8, 2))
+                        else {
+                            return false;
+                        };
+                        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                        let days = match month {
+                            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                            4 | 6 | 9 | 11 => 30,
+                            2 if leap => 29,
+                            2 => 28,
+                            _ => return false,
+                        };
+                        year >= 1 && (1..=days).contains(&day)
+                    });
+                let ok = match tag {
+                    // GPSVersionID: BYTE[4] version quad
+                    // 2.x.y.0 ("2.2.0.0", "2.3.0.0", and the
+                    // 2.2.3.0 form in the proof18 guard); the
+                    // forged 02 02 02 02 has a nonzero
+                    // reserved last byte.
+                    0 => {
+                        typ == 1
+                            && n == 4
+                            && bytes.is_some_and(|b| {
+                                b.len() == 4 && b[0] == 2 && matches!(b[1], 2 | 3 | 4) && b[3] == 0
+                            })
+                    }
+                    1 | 19 => ascii_ref(b"NS"),
+                    3 | 21 => ascii_ref(b"EW"),
+                    2 | 20 => dms_ok(90.0),
+                    4 | 22 => dms_ok(180.0),
+                    // GPSAltitudeRef: 0 above / 1 below sea level.
+                    5 => {
+                        typ == 1
+                            && n == 1
+                            && bytes.is_some_and(|b| matches!(b.first(), Some(0 | 1)))
+                    }
+                    // GPSAltitude: unsigned rational in the
+                    // range the reader will report.
+                    6 => rationals(1).is_some_and(|v| v[0] <= 100_000.0),
+                    // GPSTimeStamp: hour/minute/second rationals.
+                    7 => rationals(3).is_some_and(|parts| {
+                        let (h, m, s) = (parts[0], parts[1], parts[2]);
+                        !((h.fract() != 0.0 && (m != 0.0 || s != 0.0))
+                            || (m.fract() != 0.0 && s != 0.0))
+                            && (0.0..24.0).contains(&h)
+                            && (0.0..60.0).contains(&m)
+                            && (0.0..=60.0).contains(&s)
+                    }),
+                    // Satellites / map datum: ASCII (the
+                    // generic ASCII shape check already ran).
+                    8 | 18 => typ == 2,
+                    9 => ascii_ref(b"AV"),
+                    10 => ascii_ref(b"23"),
+                    12 | 25 => ascii_ref(b"KMN"),
+                    14 | 16 | 23 => ascii_ref(b"TM"),
+                    // Track / image direction / destination
+                    // bearing: degrees, [0, 360).
+                    15 | 17 | 24 => rationals(1).is_some_and(|v| v[0] < 360.0),
+                    // DOP / speed / destination distance /
+                    // horizontal positioning error.
+                    11 | 13 | 26 | 31 => rationals(1).is_some(),
+                    // Processing method / area information.
+                    27 | 28 => typ == 7,
+                    29 => datestamp_ok,
+                    // GPSDifferential: SHORT 0/1 (always inline).
+                    30 => typ == 3 && n == 1 && matches!(self.u16(value_field), Some(0 | 1)),
+                    _ => true,
+                };
+                if !ok {
+                    report.error(
+                        "exif-bad-gps-tag",
+                        format!("GPS tag {tag} is type {typ} count {n} with an out-of-spec value"),
                     );
                 }
             }
@@ -4876,41 +5095,66 @@ impl TiffAudit<'_> {
         // extents the cross-check below holds against every
         // directory and value extent in the file.
         for (off_tag, count_tag) in [(273u16, 279u16), (324, 325)] {
-            let read_array = |want: u16| -> Vec<u64> {
-                let Some(&(_, typ, n, value_field)) =
-                    segment_parts.iter().find(|&&(t, _, _, _)| t == want)
-                else {
-                    return Vec::new();
-                };
-                let Some(unit) = Self::type_size(typ) else {
-                    return Vec::new();
-                };
-                if n > 100_000 {
-                    return Vec::new();
+            // Resolve one offset/count array to (base, unit,
+            // count) without materialising it. There is no
+            // element cap: past 100k strips the extent audit
+            // silently stopped and strips pointing into a
+            // later directory audited clean. The work stays
+            // linear in the array the file actually carries:
+            // an external array not fully inside the file
+            // already errored as tiff-value-overruns-file in
+            // the entry loop, so refusing it here is not a
+            // silent stop, and it bounds the loop by the
+            // file size instead of the declared count.
+            let array = |want: u16| -> Option<(usize, usize, u64)> {
+                let &(_, typ, n, value_field) =
+                    segment_parts.iter().find(|&&(t, _, _, _)| t == want)?;
+                // Spec types only; anything else already
+                // errored as tiff-bad-geometry-tag-type (and
+                // classic LONG8 as tiff-bigtiff-type-in-classic).
+                if !(matches!(typ, 3 | 4) || (self.big && typ == 16)) {
+                    return None;
                 }
-                let base = if unit.saturating_mul(n) <= inline_cap {
+                let unit = Self::type_size(typ)? as usize;
+                let total = (unit as u64).checked_mul(n)?;
+                let base = if total <= inline_cap {
                     value_field
-                } else if self.big {
-                    usize::try_from(self.u64(value_field).unwrap_or(0)).unwrap_or(usize::MAX)
                 } else {
-                    self.u32(value_field).unwrap_or(0) as usize
+                    let offset = if self.big {
+                        self.u64(value_field)?
+                    } else {
+                        self.u32(value_field)? as u64
+                    };
+                    if !range_within(offset, total, self.data.len() as u64) {
+                        return None;
+                    }
+                    usize::try_from(offset).ok()?
                 };
-                (0..n as usize)
-                    .map(|k| {
-                        let at = base.saturating_add(k * unit as usize);
-                        match unit {
-                            2 => self.u16(at).unwrap_or(0) as u64,
-                            8 => self.u64(at).unwrap_or(0),
-                            _ => self.u32(at).unwrap_or(0) as u64,
-                        }
-                    })
-                    .collect()
+                Some((base, unit, n))
             };
-            let offsets = read_array(off_tag);
-            let counts = read_array(count_tag);
-            for (off, len) in offsets.iter().zip(counts.iter()) {
-                if let (Ok(start), Ok(len)) = (usize::try_from(*off), usize::try_from(*len)) {
-                    segment_extents.push((start, start.saturating_add(len)));
+            let value_at = |(base, unit, _): (usize, usize, u64), k: u64| -> u64 {
+                let at = base + k as usize * unit;
+                match unit {
+                    2 => self.u16(at).unwrap_or(0) as u64,
+                    8 => self.u64(at).unwrap_or(0),
+                    _ => self.u32(at).unwrap_or(0) as u64,
+                }
+            };
+            if let (Some(offsets), Some(counts)) = (array(off_tag), array(count_tag)) {
+                // Identical extents (legal strip dedup, and
+                // the >100k-strip shape) collapse here so
+                // the sweep-line cross-checks stay small;
+                // distinct extents are bounded by the array
+                // bytes present in the file.
+                let mut seen: HashSet<(usize, usize)> = HashSet::new();
+                for k in 0..offsets.2.min(counts.2) {
+                    let (off, len) = (value_at(offsets, k), value_at(counts, k));
+                    if let (Ok(start), Ok(len)) = (usize::try_from(off), usize::try_from(len)) {
+                        let extent = (start, start.saturating_add(len));
+                        if seen.insert(extent) {
+                            segment_extents.push(extent);
+                        }
+                    }
                 }
             }
         }
@@ -5031,23 +5275,24 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
         report.error("tiff-ifd-odd-offset", "IFD offset is not word-aligned");
     }
     let mut visited = HashSet::new();
-    let mut queue = vec![(ifd0, 0usize)];
+    let mut queue = vec![(ifd0, 0usize, IfdKind::Image)];
     let mut pages = 0usize;
     let mut ifd_extents: Vec<(usize, usize)> = Vec::new();
     let mut value_extents: Vec<(u16, u16, u64, usize, usize)> = Vec::new();
     let mut segment_extents: Vec<(usize, usize)> = Vec::new();
-    while let Some((at, depth)) = queue.pop() {
+    while let Some((at, depth, kind)) = queue.pop() {
         let (next, subs) = t.audit_ifd(
             &mut report,
             at,
+            kind,
             &mut visited,
             depth,
             &mut ifd_extents,
             &mut value_extents,
             &mut segment_extents,
         );
-        for sub in subs {
-            queue.push((sub, depth + 1));
+        for (sub, sub_kind) in subs {
+            queue.push((sub, depth + 1, sub_kind));
         }
         if next != 0 {
             pages += 1;
@@ -5055,7 +5300,31 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
                 report.error("tiff-too-many-pages", "IFD chain past 1024 pages");
                 break;
             }
-            queue.push((next, depth));
+            // A chained directory keeps its kind: a GPS
+            // IFD's successor is still read as GPS tags.
+            queue.push((next, depth, kind));
+        }
+    }
+    // Directories against each other: the visited set
+    // catches an exact-offset cycle, but a sub-IFD target
+    // inside its parent's entry field (parsing as an empty
+    // IFD in the padding) audited clean. Any two directory
+    // extents sharing bytes are parser geometry read as a
+    // directory. Sweep-line over sorted extents.
+    {
+        let mut extents = ifd_extents.clone();
+        extents.sort_unstable();
+        let mut max_end = 0usize;
+        let mut errors = 0usize;
+        for (start, end) in extents {
+            if start < max_end && errors < 16 {
+                errors += 1;
+                report.error(
+                    "tiff-ifd-extents-overlap",
+                    format!("directory at {start} overlaps another directory extent"),
+                );
+            }
+            max_end = max_end.max(end);
         }
     }
     // Extent cross-checks are sweep-line, not pairwise:
@@ -6205,6 +6474,15 @@ pub fn audit_pam(data: &[u8]) -> AuditReport {
         report.error("pam-header-not-text", "header is not UTF-8");
         return report;
     };
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\n' | '\r' | '\t'))
+    {
+        report.error(
+            "pam-unicode-whitespace",
+            "header uses non-ASCII whitespace as grammar",
+        );
+    }
     let (mut w, mut h, mut depth, mut maxval) = (0u64, 0u64, 0u64, 0u64);
     let mut tupl = "";
     let mut seen = HashSet::new();

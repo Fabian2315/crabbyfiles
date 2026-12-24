@@ -614,6 +614,45 @@ fn header(t: &Tiff, entries: &[Entry], ifd_at: usize) -> Result<Header, String> 
             }
         }
     }
+    // Tag types are part of the geometry: a BYTE-typed
+    // ImageWidth/StripOffsets/... read through the numeric
+    // widening in values() decoded a file no TIFF writer
+    // produces and the audit (now) errors on, and a
+    // classic-TIFF LONG8 width split decoder from audit.
+    // Every tag the header consumes must carry its spec
+    // type (LONG8 forms only in BigTIFF); unknown/private
+    // tags stay ignored.
+    for e in entries {
+        let allowed: &[u16] = match e.tag {
+            256 | 257 | 273 | 278 | 279 | 322 | 323 | 324 | 325 => {
+                if t.big {
+                    &[3, 4, 16]
+                } else {
+                    &[3, 4]
+                }
+            }
+            258 | 259 | 262 | 266 | 277 | 284 | 317 | 320 | 338 | 339 | 530 => &[3],
+            // 347 JPEGTables and 529/532 rationals are
+            // type-checked by their own readers below.
+            _ => continue,
+        };
+        if !allowed.contains(&e.typ) {
+            return Err(format!(
+                "TIFF tag {} has type {}, not {}",
+                e.tag,
+                e.typ,
+                allowed
+                    .iter()
+                    .map(|ty| match ty {
+                        3 => "SHORT",
+                        4 => "LONG",
+                        _ => "LONG8",
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ));
+        }
+    }
     // Checked narrowing throughout the header: a LONG8 width
     // of 2^32+2 truncating to 2 (or compression 65537 to 1 =
     // uncompressed) is a forged geometry, not a small image.
@@ -4427,5 +4466,46 @@ mod proof_tests3 {
         );
         let err = decode_tiff(&data).unwrap_err();
         assert!(err.contains("fewer than 3"), "{err}");
+    }
+
+    #[test]
+    fn geometry_tag_types_enforced() {
+        // BYTE-typed geometry and classic-TIFF LONG8 width
+        // refuse; the SHORT/LONG spec forms decode. (The
+        // proof25 guard fixture points its strip past EOF;
+        // here the strip offset matches the 6-entry layout.)
+        let entry = |tag: u16, typ: u16, value: u32| {
+            let mut out = Vec::new();
+            out.extend(tag.to_le_bytes());
+            out.extend(typ.to_le_bytes());
+            out.extend(1u32.to_le_bytes());
+            out.extend(value.to_le_bytes());
+            out
+        };
+        let build = |width: (u16, u16, u32)| {
+            let strip_at = 8 + 2 + 6 * 12 + 4;
+            let mut out = b"II*\0".to_vec();
+            out.extend(8u32.to_le_bytes());
+            out.extend(6u16.to_le_bytes());
+            out.extend(entry(width.0, width.1, width.2));
+            out.extend(entry(257, 4, 1));
+            out.extend(entry(258, 3, 8));
+            out.extend(entry(262, 3, 1));
+            out.extend(entry(273, 4, strip_at));
+            out.extend(entry(279, 4, 1));
+            out.extend(0u32.to_le_bytes());
+            out.push(0x7F);
+            out
+        };
+        assert!(
+            decode_tiff(&build((256, 3, 1))).is_ok(),
+            "SHORT width guard"
+        );
+        assert!(decode_tiff(&build((256, 4, 1))).is_ok(), "LONG width guard");
+        assert!(decode_tiff(&build((256, 1, 1))).is_err(), "BYTE width");
+        assert!(
+            decode_tiff(&build((256, 16, 1))).is_err(),
+            "classic LONG8 width"
+        );
     }
 }

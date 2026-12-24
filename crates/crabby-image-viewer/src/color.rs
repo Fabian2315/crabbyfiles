@@ -2,7 +2,9 @@
 //! matrix/TRC conversion to sRGB for display.
 //!
 //! Profiles are read from PNG `iCCP`, JPEG APP2 `ICC_PROFILE`
-//! (multi-segment reassembly), WebP `ICCP`, and TIFF/BigTIFF tag 34675.
+//! (multi-segment reassembly), WebP `ICCP`, TIFF/BigTIFF tag 34675,
+//! and tag 34675 inside an EXIF blob (alone; beside a primary
+//! carrier the claim is ambiguous).
 //! Display conversion covers the common monitor-profile shape:
 //! RGB input, r/g/bXYZ primaries (D50 PCS) and r/g/bTRC tone
 //! curves (curveType or parametricType). Conversion is
@@ -89,12 +91,61 @@ impl ColorInfo {
 
 const MAX_PROFILE: usize = 4 * 1024 * 1024;
 
+/// A primary ICC/colour carrier is present, readable or
+/// not: APP2 `ICC_PROFILE`, PNG iCCP/sRGB/cICP, WebP
+/// ICCP. Beside an EXIF-blob profile (tag 34675) even an
+/// unreadable primary carrier makes the colour claim
+/// ambiguous, not EXIF-wins.
+fn primary_icc_carrier_present(data: &[u8]) -> bool {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let mut present = false;
+        crate::metadata::walk_jpeg_segments_pub(data, &mut |marker, seg| {
+            if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE") {
+                present = true;
+            }
+        });
+        present
+    } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        let mut pos = 8usize;
+        while pos + 8 <= data.len() {
+            let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind = &data[pos + 4..pos + 8];
+            if matches!(kind, b"iCCP" | b"sRGB" | b"cICP") {
+                return true;
+            }
+            match pos.checked_add(12).and_then(|v| v.checked_add(len)) {
+                Some(next) if next > pos && next <= data.len() => pos = next,
+                _ => return true,
+            }
+        }
+        false
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let Some(end) = crate::metadata::webp_exact_end(data) else {
+            return true;
+        };
+        let mut pos = 12usize;
+        while pos + 8 <= end {
+            let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if &data[pos..pos + 4] == b"ICCP" {
+                return true;
+            }
+            match pos.checked_add(8 + len + (len & 1)) {
+                Some(next) if next > pos => pos = next,
+                _ => return true,
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
 /// Extract the embedded ICC profile bytes + source label.
 pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     if !crate::metadata::container_has_image(data) {
         return None;
     }
-    let found = if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+    let primary = if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         png_iccp(data).map(|p| (p, "PNG iCCP"))
     } else if data.starts_with(&[0xFF, 0xD8]) {
         jpeg_icc(data).map(|p| (p, "JPEG APP2"))
@@ -106,7 +157,16 @@ pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         bmp_icc(data).map(|p| (p, "BMP V5 profile"))
     } else {
         None
-    }?;
+    };
+    // Tag 34675 inside the EXIF blob is a second carrier:
+    // alone it is the profile, beside any primary carrier
+    // (readable or not) the claim is ambiguous. It was
+    // invisible while embed preserved it verbatim.
+    let found = match (primary, crate::metadata::exif_icc_carrier(data)) {
+        (Some(found), None) => found,
+        (None, Some(Some(bytes))) if !primary_icc_carrier_present(data) => (bytes, "EXIF 34675"),
+        _ => return None,
+    };
     // Bytes past the profile's declared size are not ICC:
     // carrying them as "the profile" smuggled payload
     // through extraction and ICC-keeping strips.
@@ -1396,21 +1456,34 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
 /// UI and agent reports: strip control characters and
 /// bidi overrides so a name cannot forge log lines or
 /// visually reorder the text around it.
-fn sanitize_profile_name(raw: &str) -> String {
-    // An interior NUL ends the name: filtering it out
-    // concatenated the tail ("Not\0sRGB" read as "NotsRGB",
-    // a name-only sRGB passthrough).
-    let raw = raw.split('\0').next().unwrap_or("");
-    raw.trim()
-        .trim_matches('\0')
+fn sanitize_profile_name(raw: &str) -> Option<String> {
+    // An interior NUL ends the stated name; the tail
+    // after it is hidden text, never concatenated
+    // ("Not\0sRGB" is not "NotsRGB"). The head may be
+    // reported as the partial name it is, unless the
+    // head itself claims sRGB: "sRGB\0Not" read as plain
+    // "sRGB" manufactured a name-only passthrough, so an
+    // sRGB head with a hidden tail voids whole.
+    // Likewise a name past the 512-char display cap must
+    // void whole, not truncate: the negation can sit
+    // past the cap ("sRGB" + padding + "Not").
+    let (raw, hidden_tail) = match raw.split_once('\0') {
+        Some((head, tail)) => (head, tail.chars().any(|c| c != '\0' && !c.is_whitespace())),
+        None => (raw, false),
+    };
+    let cleaned: String = raw
         .trim()
         .chars()
         .filter(|c| {
             !c.is_control()
                 && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
-        .take(512)
-        .collect()
+        .collect();
+    let claims_srgb = cleaned
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == "srgb");
+    (cleaned.chars().count() <= 512 && !(hidden_tail && claims_srgb)).then_some(cleaned)
 }
 
 fn parse_desc(t: &[u8]) -> Option<String> {
@@ -1429,10 +1502,17 @@ fn parse_desc(t: &[u8]) -> Option<String> {
             if n == 0 || 12usize.checked_add(n)? > t.len() {
                 return None;
             }
-            // Cap before allocating: a desc tag can declare
-            // megabytes of "name" the UI would carry whole.
-            let s = t.get(12..12 + (n - 1).min(2048))?;
-            let s: String = sanitize_profile_name(&String::from_utf8_lossy(s));
+            // Over the read cap the name voids whole:
+            // reading the first 2048 bytes manufactured
+            // "sRGB" from "sRGB" + padding + "Not" past
+            // the cap. The declared count includes the
+            // terminating NUL, which must actually be
+            // there (an interior NUL voids in sanitize).
+            if n - 1 > 2048 || t[12 + n - 1] != 0 {
+                return None;
+            }
+            let s = t.get(12..12 + n - 1)?;
+            let s: String = sanitize_profile_name(&String::from_utf8_lossy(s))?;
             if s.is_empty() {
                 return None;
             }
@@ -1448,7 +1528,7 @@ fn parse_desc(t: &[u8]) -> Option<String> {
                         .chunks_exact(2)
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
-                    let unicode = sanitize_profile_name(&String::from_utf16_lossy(&units));
+                    let unicode = sanitize_profile_name(&String::from_utf16_lossy(&units))?;
                     if !unicode.is_empty() && unicode != s {
                         return None;
                     }
@@ -1491,6 +1571,11 @@ fn parse_desc(t: &[u8]) -> Option<String> {
                 let off = u32::from_be_bytes(t.get(at + 8..at + 12)?.try_into().ok()?) as usize;
                 if off < 16 + records as usize * 12
                     || len % 2 != 0
+                    // Over the read cap the record voids
+                    // whole, as in the desc form: a
+                    // truncated mluc name manufactured
+                    // "sRGB" the same way.
+                    || len > 4096
                     || off.checked_add(len)? > t.len()
                 {
                     return None;
@@ -1501,12 +1586,12 @@ fn parse_desc(t: &[u8]) -> Option<String> {
                 }
                 seen_records.push(key);
                 string_extents.push((off, off + len));
-                let raw = t.get(off..off + len.min(4096))?;
+                let raw = t.get(off..off + len)?;
                 let units: Vec<u16> = raw
                     .chunks_exact(2)
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
-                let name = sanitize_profile_name(&String::from_utf16_lossy(&units));
+                let name = sanitize_profile_name(&String::from_utf16_lossy(&units))?;
                 if name.is_empty() {
                     return None;
                 }
