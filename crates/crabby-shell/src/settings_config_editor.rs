@@ -250,7 +250,10 @@ impl ConfigTree {
     }
 
     pub fn remove(&mut self, path: &str) -> Result<ConfigValue, ConfigError> {
-        if is_protected(path) {
+        // The wrapper's own key is refused here exactly as in
+        // `set`/`seed`: it never lives in the tree, so a forged
+        // copy is not the editor's to delete either.
+        if is_protected(path) || path == RESERVED_WRAPPER_KEY {
             return Err(ConfigError::Protected(path.into()));
         }
         match self.entries.iter().position(|(p, _)| p == path) {
@@ -270,15 +273,14 @@ impl ConfigTree {
         if !valid_path(prefix) {
             return Err(ConfigError::InvalidPath(prefix.into()));
         }
-        if is_protected(prefix) {
+        if is_protected(prefix) || prefix == RESERVED_WRAPPER_KEY {
             return Err(ConfigError::Protected(prefix.into()));
         }
         let dotted = format!("{prefix}.");
-        if self
-            .entries
-            .iter()
-            .any(|(p, _)| (p == prefix || p.starts_with(&dotted)) && is_protected(p))
-        {
+        if self.entries.iter().any(|(p, _)| {
+            (p == prefix || p.starts_with(&dotted))
+                && (is_protected(p) || p == RESERVED_WRAPPER_KEY)
+        }) {
             return Err(ConfigError::Protected(prefix.into()));
         }
         let before = self.entries.len();
@@ -516,6 +518,42 @@ mod tests {
             tree.get("agent.permissionsx.theme"),
             Some(&ConfigValue::Str("dark".into()))
         );
+    }
+
+    #[test]
+    fn chief1411_reserved_wrapper_key_remove_refused() {
+        // `set`/`seed`/`export` all refuse the wrapper's own
+        // key; removal must too, or a forged entry can be
+        // deleted out from under the wrapper directly or via
+        // its ancestor subtree (the protected-descendant rule
+        // `remove_subtree` already applies to system keys).
+        let mut tree = ConfigTree {
+            entries: vec![
+                (RESERVED_WRAPPER_KEY.into(), ConfigValue::Bool(false)),
+                ("config_editor.note".into(), ConfigValue::Str("mine".into())),
+                (
+                    "config_editorx.note".into(),
+                    ConfigValue::Str("sibling".into()),
+                ),
+            ],
+        };
+        assert!(matches!(
+            tree.remove(RESERVED_WRAPPER_KEY),
+            Err(ConfigError::Protected(_))
+        ));
+        assert!(matches!(
+            tree.remove_subtree(RESERVED_WRAPPER_KEY),
+            Err(ConfigError::Protected(_))
+        ));
+        assert!(matches!(
+            tree.remove_subtree("config_editor"),
+            Err(ConfigError::Protected(_))
+        ));
+        assert_eq!(tree.entries.len(), 3, "refused removals deleted entries");
+        // Sibling segment and ordinary user keys stay removable.
+        assert_eq!(tree.remove_subtree("config_editorx").unwrap(), 1);
+        assert!(tree.remove("config_editor.note").is_ok());
+        assert_eq!(tree.entries.len(), 1);
     }
 
     #[test]
