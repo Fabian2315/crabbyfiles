@@ -453,15 +453,18 @@ Builds are architecture-specific — no universal or 32-bit build:
 - Suite: [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip)
   · [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip)
   · [`crabby-suite-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip)
-  (macOS beta, Apple Silicon + Intel x86_64)
+  · [`crabby-suite-macos-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-x86_64.zip)
+  (macOS beta, Apple Silicon arm64 / Intel x86_64)
 - Each app: `crabby-<slug>-0.2.0-windows-x64.zip` /
   `crabby-<slug>-0.2.0-linux-x86_64.zip` /
-  `crabby-<slug>-0.2.0-macos-arm64.zip` (e.g. `crabby-files-…`,
+  `crabby-<slug>-0.2.0-macos-arm64.zip` /
+  `crabby-<slug>-0.2.0-macos-x86_64.zip` (e.g. `crabby-files-…`,
   `crabby-browser-…`) — direct links on each
   [app page](https://crabbyfiles.com/apps)
 - [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt)
   (Windows/Linux) ·
   [`SHA256SUMS-macos-arm64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt)
+  · [`SHA256SUMS-macos-x86_64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-x86_64.txt)
   (macOS) — one SHA-256 line per published asset
 
 Verify the download against its checksum-file line before running
