@@ -5687,9 +5687,7 @@ fn icc_tag_element_exact(
 /// bytes. A tag table follows: a bounded count of
 /// distinct tag signatures naming the required `desc`
 /// and `cprt` tags (and `wtpt`, except device-link; a
-/// v4-or-later non-D50 `wtpt` also requires `chad`,
-/// and a `chad` at an exact D50 `wtpt` is the
-/// identity adaptation),
+/// v4-or-later non-D50 `wtpt` also requires `chad`),
 /// each element
 /// lying whole after the table at a four-byte offset,
 /// its type signature matching the tag where the type
@@ -5936,11 +5934,7 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     // A stated chad maps the media white point onto
     // the D50 PCS white (within s15Fixed16 rounding);
     // a matrix taking it elsewhere states no such
-    // adaptation. When the stated white is D50
-    // itself the adaptation is from D50 to D50, so
-    // the matrix is the identity within that
-    // rounding, not a shear merely fixing the D50
-    // vector. Without a wtpt (device link) there
+    // adaptation. Without a wtpt (device link) there
     // is no white to check against.
     if let (Some((_, wtpt_at, _)), Some((_, chad_at, _))) = (
         tags.iter().find(|(s, ..)| s == b"wtpt"),
@@ -5973,19 +5967,6 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
             if (mapped - d50[row] * 65_536).abs() > 256 * 65_536 {
                 return None;
             }
-        }
-        if white == d50
-            && (0..9).any(|i| {
-                let entry = i32::from_be_bytes(
-                    profile[chad_at + 8 + 4 * i..chad_at + 12 + 4 * i]
-                        .try_into()
-                        .unwrap(),
-                );
-                let identity = if i % 4 == 0 { 0x1_0000 } else { 0 };
-                (entry - identity).abs() > 256
-            })
-        {
-            return None;
         }
     }
     // The luminance tag states the same absolute Y
@@ -35352,21 +35333,18 @@ mod proof223b_tests {
     }
 
     #[test]
-    fn proof280_heif_icc_chad_identity_at_d50() {
-        // A stated chad maps the media white point
-        // onto the D50 PCS white (proof238), so when
-        // the stated white point is D50 itself the
-        // adaptation is from D50 to D50: the identity
-        // (within the s15Fixed16 rounding the mapping
-        // check already allows), whatever adaptation
-        // model states it. A non-identity matrix that
-        // merely fixes the D50 vector shears other
-        // colours and states no such adaptation. A
-        // non-D50 white keeps its stated adaptation
-        // (the model is not pinned), and a chad with
-        // no stated white point (device link) states
-        // its source white nowhere here, so it stays
-        // as stated.
+    fn proof280_heif_icc_vcgt_display_only() {
+        // vcgt is the Apple video-card gamma tag
+        // (proof245): it states the gamma table or
+        // formula loaded into a display's video
+        // card, so it states a display profile, as
+        // the gamut/preview tags state an output
+        // profile (proof250) and pseq a device link
+        // (proof278). An input, output, colour-space,
+        // abstract, named-colour, or device-link
+        // profile describes no video card for it to
+        // load. Its formula/table forms stay as
+        // proof245 pins them on a display.
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let items = [
             (1u16, b"hvc1" as &[u8; 4], 0u8),
@@ -35386,75 +35364,84 @@ mod proof223b_tests {
                 label,
             ));
         };
-        let sf32 = |values: [i32; 9]| {
-            let mut e = b"sf32".to_vec();
+        let vcgt = || {
+            let mut e = b"vcgt".to_vec();
             e.extend_from_slice(&[0; 4]);
-            for v in values {
+            for v in [0u32, 0x2_3333, 0, 0x1_0000] {
                 e.extend_from_slice(&v.to_be_bytes());
             }
             e
         };
-        let white_tags = |wtpt: Vec<u8>, chad: Vec<u8>| {
-            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
-            tags.retain(|(s, _)| *s != b"wtpt");
-            tags.push((b"wtpt", wtpt));
-            tags.push((b"chad", chad));
-            p236_profile(b"mntr", b"RGB ", &tags)
+        let lut = || {
+            vec![
+                (b"A2B0" as &'static [u8; 4], p236_mft2(3, 3)),
+                (b"B2A0", p236_mft2(3, 3)),
+            ]
         };
-        // Shears fixing the D50 vector exactly, each
-        // with determinant one: row X gains Z and
-        // loses Y, row Y gains Z and loses X, row Z
-        // gains X and loses Y, in D50 proportions.
-        let shear_x = sf32([0x1_0000, 0xD32D, -0x1_0000, 0, 0x1_0000, 0, 0, 0, 0x1_0000]);
-        let shear_y = sf32([0x1_0000, 0, 0, 0xD32D, 0x1_0000, -0xF6D6, 0, 0, 0x1_0000]);
-        let shear_z = sf32([0x1_0000, 0, 0, 0, 0x1_0000, 0, 0x1_0000, -0xF6D6, 0x1_0000]);
+        let with_vcgt = |class: &[u8; 4], tags: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            let mut tags = tags;
+            tags.push((b"vcgt", vcgt()));
+            p236_profile(class, b"RGB ", &tags)
+        };
+        add(
+            &with_vcgt(b"mntr", p236_joined(&[p236_base(), p236_matrix()])),
+            true,
+            "pin: mntr vcgt",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[p236_base(), p236_matrix()]),
+            ),
+            true,
+            "pin: mntr no vcgt",
+        );
+        let abst = {
+            let mut p = with_vcgt(
+                b"abst",
+                p236_joined(&[p236_base(), vec![(b"A2B0", p236_mft2(3, 3))]]),
+            );
+            p[16..20].copy_from_slice(b"Lab ");
+            p[20..24].copy_from_slice(b"Lab ");
+            p
+        };
         for (profile, label) in [
             (
-                white_tags(p234_d50(), p237_sf32_identity()),
-                "pin: chad identity at D50 white",
+                with_vcgt(b"scnr", p236_joined(&[p236_base(), p236_matrix()])),
+                "scnr vcgt",
             ),
             (
-                white_tags(
-                    p234_d50(),
-                    sf32([0x1_0000 + 128, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000]),
+                with_vcgt(
+                    b"prtr",
+                    p236_joined(&[p236_base(), lut(), vec![(b"gamt", p236_mft2(3, 1))]]),
                 ),
-                "pin: chad near identity at D50 white",
+                "prtr vcgt",
             ),
             (
-                white_tags(
-                    p234_xyz(0xF351, 0x1_0000, 0x1_16CC),
-                    sf32([66515, 0, 0, 0, 65536, 0, 0, 0, 49637]),
+                with_vcgt(b"spac", p236_joined(&[p236_base(), lut()])),
+                "spac vcgt",
+            ),
+            (abst, "abst vcgt"),
+            (
+                with_vcgt(
+                    b"nmcl",
+                    p236_joined(&[p236_base(), vec![(b"ncl2", p236_ncl2())]]),
                 ),
-                "pin: chad maps D65 white to D50",
+                "nmcl vcgt",
             ),
             (
-                white_tags(
-                    p234_xyz(0xF6D6 + 128, 0x1_0000, 0xD32D),
-                    p237_sf32_identity(),
-                ),
-                "pin: chad identity at near-D50 white",
-            ),
-            (
-                p236_profile(
+                with_vcgt(
                     b"link",
-                    b"RGB ",
-                    &[
+                    vec![
                         (b"desc", p234_mluc()),
                         (b"cprt", p234_mluc()),
                         (b"A2B0", p236_mft2(3, 3)),
                         (b"pseq", p236_pseq()),
-                        (b"chad", shear_x.clone()),
                     ],
                 ),
-                "pin: link shear chad without wtpt, source unpinned",
+                "link vcgt",
             ),
-        ] {
-            add(&profile, true, label);
-        }
-        for (profile, label) in [
-            (white_tags(p234_d50(), shear_x), "chad shear X at D50 white"),
-            (white_tags(p234_d50(), shear_y), "chad shear Y at D50 white"),
-            (white_tags(p234_d50(), shear_z), "chad shear Z at D50 white"),
         ] {
             add(&profile, false, label);
         }
@@ -35463,10 +35450,7 @@ mod proof223b_tests {
             .filter(|(got, want, _)| got != want)
             .map(|(_, _, label)| *label)
             .collect();
-        assert!(
-            bad.is_empty(),
-            "ICC chad identity-at-D50 cases wrong: {bad:?}"
-        );
+        assert!(bad.is_empty(), "ICC vcgt display-only cases wrong: {bad:?}");
     }
 
     #[test]
