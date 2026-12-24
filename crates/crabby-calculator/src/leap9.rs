@@ -34,9 +34,15 @@ use crate::numeric::{Matrix, Rational};
 
 /// Largest degree of an exact rational polynomial.
 pub const MAX_RATPOLY_DEGREE: usize = 64;
-/// Largest |numerator|/|denominator| scanned for rational
-/// roots (divisor enumeration is bounded by this).
-pub const MAX_RATIONAL_ROOT_SCAN: i128 = 1_000_000;
+/// Largest |constant|/|leading coefficient| (after clearing
+/// denominators) scanned for rational roots. Divisor
+/// enumeration is trial division to the square root, so
+/// this bounds it to 10^6 steps; candidate pairs are
+/// capped separately in the scan. (Raised from 10^6 in
+/// proof25: 1000001x^2 - 1000002x + 1 was refused over
+/// coefficients barely past the old cap although its
+/// divisor scan is ~1000 steps.)
+pub const MAX_RATIONAL_ROOT_SCAN: i128 = 1_000_000_000_000;
 /// Most coordinates in a multivariate optimisation problem.
 pub const MAX_OPT_DIM: usize = 32;
 /// Most function evaluations / iterations in an optimiser run.
@@ -396,12 +402,19 @@ impl RatPoly {
     /// scan cap. `None` also when the constant term is zero
     /// only after the trivial root 0 is reported first.
     pub fn rational_root(&self) -> Option<Rational> {
+        self.rational_root_checked().flatten()
+    }
+
+    /// Outer `None` = scan incomplete (overflow / cap), so
+    /// factorisation must not claim the rest is root-free;
+    /// inner `None` = no rational root exists.
+    fn rational_root_checked(&self) -> Option<Option<Rational>> {
         let deg = self.degree()?;
         if deg == 0 {
-            return None;
+            return Some(None);
         }
         if self.coeff(0).is_zero() {
-            return Some(Rational::from_int(0));
+            return Some(Some(Rational::from_int(0)));
         }
         // Clear denominators: scale to integer coefficients.
         let mut lcm: i128 = 1;
@@ -416,29 +429,48 @@ impl RatPoly {
         let mut ints = Vec::with_capacity(self.coeffs.len());
         for c in &self.coeffs {
             let v = c.mul(Rational::from_int(lcm))?;
-            // checked_abs: numerator can be i128::MIN.
-            if !v.is_integer()
-                || v.numerator()
-                    .checked_abs()
-                    .is_none_or(|a| a > MAX_RATIONAL_ROOT_SCAN)
-            {
+            if !v.is_integer() {
                 return None;
             }
             ints.push(v.numerator());
         }
+        // Only the constant/leading coefficients feed the
+        // divisor scan; capping every coefficient refused
+        // 1000001x^2 - 1000002x + 1 = (x-1)(1000001x-1)
+        // over its middle coefficient (proof25).
+        // checked_abs: numerator can be i128::MIN.
+        if ints[0]
+            .checked_abs()
+            .is_none_or(|a| a > MAX_RATIONAL_ROOT_SCAN)
+            || ints[deg]
+                .checked_abs()
+                .is_none_or(|a| a > MAX_RATIONAL_ROOT_SCAN)
+        {
+            return None;
+        }
         let p_divs = divisors(ints[0].abs())?;
         let q_divs = divisors(ints[deg].abs())?;
+        // Bound candidate evaluations: highly composite
+        // endpoints near the cap could otherwise pair up
+        // into tens of millions of exact evaluations.
+        if p_divs.len().saturating_mul(q_divs.len()) > 1_000_000 {
+            return None;
+        }
         for &p in &p_divs {
             for &q in &q_divs {
                 for sign in [1i128, -1] {
                     let cand = Rational::new(sign.checked_mul(p)?, q)?;
-                    if self.eval(cand).map(|v| v.is_zero()) == Some(true) {
-                        return Some(cand);
+                    match self.eval(cand) {
+                        Some(v) if v.is_zero() => return Some(Some(cand)),
+                        Some(_) => {}
+                        // Exact evaluation overflowed: this
+                        // candidate is undecided, not ruled out.
+                        None => return None,
                     }
                 }
             }
         }
-        None
+        Some(None)
     }
 
     /// Factor out every rational root (with multiplicity):
@@ -449,7 +481,7 @@ impl RatPoly {
         let mut roots = Vec::new();
         let mut rest = self.clone();
         while rest.degree().map(|d| d >= 1) == Some(true) {
-            match rest.rational_root() {
+            match rest.rational_root_checked()? {
                 Some(r) => {
                     rest = rest.div_exact(&RatPoly::linear_factor(r)?)?;
                     roots.push(r);
@@ -907,7 +939,7 @@ pub fn coordinate_descent<F: FnMut(&[f64]) -> f64>(
     let mut converged = false;
     while iterations < max_iter {
         iterations += 1;
-        let before = value;
+        let mut movement = 0.0f64;
         for i in 0..x.len() {
             // Ternary search on [x_i - radius, x_i + radius].
             let (mut lo, mut hi) = (x[i] - radius, x[i] + radius);
@@ -936,11 +968,16 @@ pub fn coordinate_descent<F: FnMut(&[f64]) -> f64>(
             p[i] = mid;
             let v = f(&p);
             if v.is_finite() && v < value {
+                movement = movement.max((p[i] - x[i]).abs());
                 x = p;
                 value = v;
             }
         }
-        if before - value < tol * (1.0 + value.abs()) {
+        // Shrink only when the sweep stops travelling:
+        // judging improvement against tol*(1+|value|) made
+        // a large objective offset (1e12 + (x-100)^2) read
+        // converged after ~2 units of travel (proof25).
+        if movement < 0.5 * radius {
             radius *= 0.5;
             if radius < tol {
                 converged = true;

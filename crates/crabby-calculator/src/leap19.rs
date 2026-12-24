@@ -1330,7 +1330,13 @@ fn fresnel(x: f64, cosine: bool) -> Option<f64> {
         } else {
             use crate::numeric::ScaledFloat;
             let a_sf = ScaledFloat::from_f64(a);
-            a_sf.mul(a_sf).mul(a_sf).mul_f64(pi / 6.0).to_f64()?
+            // Second term -pi^3 a^7/336: omitting it cost
+            // 1.75e-13 relative at a = 9.99e-4 (proof25).
+            a_sf.mul(a_sf)
+                .mul(a_sf)
+                .mul_f64(pi / 6.0)
+                .mul_f64(1.0 - pi * pi * a.powi(4) / 56.0)
+                .to_f64()?
         };
         return Some(sign * v);
     }
