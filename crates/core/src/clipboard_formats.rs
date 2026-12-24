@@ -472,13 +472,18 @@ pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// Decode Windows `CF_HDROP` (wide or ANSI). The header's pFiles
-/// offset is honored; malformed/truncated payloads yield whatever
-/// complete paths precede the damage, never a panic.
+/// offset is honored (an offset into the 20-byte header itself is
+/// refused, never reinterpreted as path data); malformed/truncated
+/// payloads yield whatever complete paths precede the damage,
+/// never a panic.
 pub fn decode_cf_hdrop(data: &[u8], effect: ClipboardEffect) -> Option<FileClipboard> {
     if data.len() < 20 {
         return None;
     }
     let offset = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    if offset < 20 {
+        return None; // pFiles must not point into the DROPFILES header
+    }
     let wide = i32::from_le_bytes(data[16..20].try_into().ok()?) != 0;
     let body = data.get(offset..)?;
     let mut out = FileClipboard::new(ClipboardFormat::CfHdrop);
@@ -1175,6 +1180,37 @@ mod tests {
         lone.extend_from_slice(b"C:\\truncated.txt");
         let parsed = decode_cf_hdrop(&lone, ClipboardEffect::Copy).unwrap();
         assert!(parsed.paths.is_empty());
+    }
+
+    #[test]
+    fn seeded_cf_hdrop_offset_inside_header_is_not_a_path_list() {
+        // pFiles is the offset from the start of DROPFILES to the
+        // path list, so it can never point inside the 20-byte
+        // header itself. Honoring such an offset reinterprets the
+        // header fields (offset, point, flags) as path data and
+        // pastes bogus control-character "paths"; the platform
+        // decoder already refuses this, core must too. A padded
+        // offset past the header stays valid (covered above).
+        for offset in [0u32, 4, 19] {
+            for wide in [true, false] {
+                let mut bytes: Vec<u8> = Vec::new();
+                bytes.extend_from_slice(&offset.to_le_bytes()); // pFiles
+                bytes.extend_from_slice(&[0; 12]); // pt.x, pt.y, fNC
+                bytes.extend_from_slice(&(wide as i32).to_le_bytes()); // fWide
+                if wide {
+                    for u in "C:\\real.txt".encode_utf16() {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    bytes.extend_from_slice(b"C:\\real.txt\0\0");
+                }
+                assert!(
+                    decode_cf_hdrop(&bytes, ClipboardEffect::Copy).is_none(),
+                    "offset {offset} wide={wide} reinterpreted the header"
+                );
+            }
+        }
     }
 
     #[test]
