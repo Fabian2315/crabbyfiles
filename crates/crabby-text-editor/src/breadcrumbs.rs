@@ -82,7 +82,13 @@ fn crumb(items: &[OutlineItem], index: usize) -> Crumb {
     let item = &items[index];
     Crumb {
         index,
-        name: item.name.clone(),
+        // Cap forged names at the outline's own cap instead
+        // of cloning them whole (proof18).
+        name: item
+            .name
+            .chars()
+            .take(crate::outline::MAX_SYMBOL_NAME_CHARS)
+            .collect(),
         badge: item.kind.badge(),
         line: item.line,
         depth: item.depth,

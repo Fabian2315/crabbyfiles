@@ -129,25 +129,33 @@ pub fn whitespace_marks(
     let mut marks = Vec::new();
     let mut truncated = false;
     let mut offset = 0usize;
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    for (line_no, raw_line) in raw_lines.iter().enumerate() {
+    // Stream lines and stop after the requested range:
+    // collecting every line of a huge document to serve a
+    // viewport was an unbounded allocation (proof18).
+    let mut raw_lines = text.split('\n').peekable();
+    let mut line_no = 0usize;
+    while let Some(raw_line) = raw_lines.next() {
+        let is_last = raw_lines.peek().is_none();
         // A CR that is part of a CRLF terminator is not
         // content: it hid trailing whitespace before it
         // (proof14). A lone CR on the final unterminated
         // line stays content.
-        let line = if line_no + 1 < raw_lines.len() {
+        let line = if !is_last {
             raw_line.strip_suffix('\r').unwrap_or(raw_line)
         } else {
             raw_line
         };
         let line_start = offset;
         offset += raw_line.len() + 1;
-        if line_no < start_line {
+        let this_line = line_no;
+        line_no += 1;
+        if this_line < start_line {
             continue;
         }
-        if line_no >= start_line.saturating_add(count) {
+        if this_line >= start_line.saturating_add(count) {
             break;
         }
+        let line_no = this_line;
         // Trailing run start (byte in line): after last non-ws.
         let trailing_from = line
             .char_indices()
@@ -278,57 +286,87 @@ pub fn indent_guides(
     if count == 0 {
         return Vec::new();
     }
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let indents: Vec<(usize, bool)> = raw_lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            // CRLF blank lines are blank (proof14).
-            let l = if i + 1 < raw_lines.len() {
-                l.strip_suffix('\r').unwrap_or(l)
-            } else {
-                l
-            };
-            indent_of(l, tab)
-        })
-        .collect();
-    // Effective indent per line: blanks inherit min(above, below)
-    // non-blank indent so guides pass through empty rows at the
-    // shallower level instead of vanishing or overreaching.
-    // Two linear sweeps precompute the neighbours: searching
-    // above+below per blank line was quadratic on a blank
-    // flood (and on every viewport frame inside one).
-    let mut effective = vec![0usize; indents.len()];
-    let mut above: Option<usize> = None;
-    for (i, &(indent, blank)) in indents.iter().enumerate() {
-        if blank {
-            effective[i] = above.unwrap_or(usize::MAX);
+    // Stream: collecting every line plus two whole-document
+    // indent arrays to serve a viewport was an unbounded
+    // allocation (proof18). Only the requested range is
+    // stored; neighbours are tracked as scalars, with a
+    // forward scan for the first non-blank below a trailing
+    // blank run in the range.
+    let range_end = start_line.saturating_add(count);
+    let mut indents: Vec<(usize, bool)> = Vec::new();
+    let mut above_before: Option<usize> = None;
+    let mut below_after: Option<usize> = None;
+    let mut lines = text.split('\n').peekable();
+    let mut i = 0usize;
+    while let Some(raw) = lines.next() {
+        let is_last = lines.peek().is_none();
+        // CRLF blank lines are blank (proof14).
+        let l = if !is_last {
+            raw.strip_suffix('\r').unwrap_or(raw)
         } else {
-            effective[i] = indent;
+            raw
+        };
+        if i < start_line {
+            let (indent, blank) = indent_of(l, tab);
+            if !blank {
+                above_before = Some(indent);
+            }
+        } else if i < range_end {
+            indents.push(indent_of(l, tab));
+        } else {
+            // Below the range: only needed when the range
+            // ends in blanks (their effective indent takes
+            // the shallower neighbour).
+            if indents.last().is_some_and(|&(_, blank)| blank) {
+                let (indent, blank) = indent_of(l, tab);
+                if !blank {
+                    below_after = Some(indent);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+    // Effective indent per range line: blanks inherit
+    // min(above, below) non-blank indent.
+    let mut effective = vec![0usize; indents.len()];
+    let mut above = above_before;
+    for (j, &(indent, blank)) in indents.iter().enumerate() {
+        if blank {
+            effective[j] = above.unwrap_or(usize::MAX);
+        } else {
+            effective[j] = indent;
             above = Some(indent);
         }
     }
-    let mut below: Option<usize> = None;
-    for (i, &(indent, blank)) in indents.iter().enumerate().rev() {
+    let mut below = below_after;
+    for (j, &(indent, blank)) in indents.iter().enumerate().rev() {
         if blank {
-            effective[i] = match below {
-                Some(b) => effective[i].min(b),
-                None if effective[i] == usize::MAX => 0,
-                None => effective[i],
+            effective[j] = match below {
+                Some(b) => effective[j].min(b),
+                None if effective[j] == usize::MAX => 0,
+                None => effective[j],
             };
         } else {
             below = Some(indent);
         }
     }
-    let caret_indent = caret_line
-        .filter(|&c| c < indents.len())
-        .map(|c| effective[c]);
-    let mut out = Vec::new();
-    for line_no in start_line..start_line.saturating_add(count) {
-        if line_no >= indents.len() {
-            break;
+    let caret_indent = caret_line.and_then(|c| {
+        if c >= start_line && c < start_line + indents.len() {
+            Some(effective[c - start_line])
+        } else {
+            // Caret outside the viewport: one streaming pass
+            // for its effective indent (no storage); None
+            // when the caret line does not exist.
+            effective_indent_at(text, c, tab)
         }
-        let indent = effective[line_no];
+    });
+    let mut out = Vec::new();
+    for (j, &(indent_raw, blank)) in indents.iter().enumerate() {
+        let _ = indent_raw;
+        let indent = effective[j];
         let columns = guide_columns(indent, unit);
         // Active guide: on the caret line and lines of its block,
         // the guide at the caret's indent level (deepest guide
@@ -341,13 +379,56 @@ pub fn indent_guides(
             columns.iter().position(|&c| c == level_col)
         });
         out.push(LineGuides {
-            line: line_no,
+            line: start_line + j,
             columns,
             active,
-            blank: indents[line_no].1,
+            blank,
         });
     }
     out
+}
+
+/// Effective indent of one line (blank lines inherit the
+/// shallower neighbour), streaming with no storage.
+fn effective_indent_at(text: &str, target: usize, tab: usize) -> Option<usize> {
+    let mut above: Option<usize> = None;
+    let mut lines = text.split('\n').peekable();
+    let mut i = 0usize;
+    while let Some(raw) = lines.next() {
+        let is_last = lines.peek().is_none();
+        let l = if !is_last {
+            raw.strip_suffix('\r').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let (indent, blank) = indent_of(l, tab);
+        if i == target {
+            if !blank {
+                return Some(indent);
+            }
+            // Blank: scan below for the next non-blank.
+            let mut below: Option<usize> = None;
+            for raw in lines.by_ref() {
+                let l = raw.strip_suffix('\r').unwrap_or(raw);
+                let (ind, bl) = indent_of(l, tab);
+                if !bl {
+                    below = Some(ind);
+                    break;
+                }
+            }
+            return Some(match (above, below) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0,
+            });
+        }
+        if !blank {
+            above = Some(indent);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

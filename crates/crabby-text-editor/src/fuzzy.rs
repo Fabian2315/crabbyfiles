@@ -23,6 +23,11 @@ pub const MAX_QUERY_CHARS: usize = 128;
 pub const MAX_CANDIDATE_CHARS: usize = 1_024;
 /// Most candidates one `rank` call will consider.
 pub const MAX_RANK_CANDIDATES: usize = 10_000;
+/// Aggregate DP-cell budget for one `fuzzy_rank` call
+/// (proof18: per-candidate caps alone allowed
+/// 10_000 x 128 x 1_024 cells). Candidates past the budget
+/// are not considered.
+pub const MAX_RANK_DP_CELLS: usize = 4_000_000;
 
 const SCORE_MATCH: i32 = 10;
 const BONUS_BOUNDARY: i32 = 15;
@@ -52,6 +57,7 @@ impl FuzzyMatch {
         // dropping or keeping pieces highlighted the wrong
         // characters as if the match were real (proof11).
         if self.char_indices.len() > MAX_QUERY_CHARS
+            || self.char_indices.iter().any(|&i| i >= MAX_CANDIDATE_CHARS)
             || self.char_indices.windows(2).any(|w| w[0] >= w[1])
         {
             return Vec::new();
@@ -118,8 +124,10 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     }
     let case_sensitive = q.iter().any(|ch| ch.is_uppercase());
     let eq = |a: char, b: char| {
-        if case_sensitive {
+        if case_sensitive || a == b {
             a == b
+        } else if a.is_ascii() && b.is_ascii() {
+            a.eq_ignore_ascii_case(&b)
         } else {
             a.to_lowercase().eq(b.to_lowercase())
         }
@@ -132,18 +140,26 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     let (n, m) = (q.len(), c.len());
     const NEG: i32 = i32::MIN / 2;
     // best[i][j]: q[..=i] matched, q[i] at c[j].
-    let mut best = vec![vec![NEG; m]; n];
-    let mut back = vec![vec![usize::MAX; m]; n];
+    // Flat tables: a Vec of Vecs allocated 2n rows per call,
+    // which dominated ranking many candidates (proof18).
+    let mut best = vec![NEG; n * m];
+    let mut back = vec![usize::MAX; n * m];
+    // Boundary-ness depends only on the candidate position;
+    // computing it per DP cell (unicode property checks)
+    // dominated ranking many candidates (proof18 landing).
+    let boundary: Vec<bool> = (0..m)
+        .map(|j| is_boundary(if j == 0 { None } else { Some(c[j - 1]) }, c[j]))
+        .collect();
     for j in 0..m {
         if eq(q[0], c[j]) {
             let mut s = SCORE_MATCH - PENALTY_LEADING_GAP * j as i32;
-            if is_boundary(if j == 0 { None } else { Some(c[j - 1]) }, c[j]) {
+            if boundary[j] {
                 s += BONUS_BOUNDARY;
             }
             if q[0] == c[j] {
                 s += BONUS_EXACT_CASE;
             }
-            best[0][j] = s;
+            best[j] = s;
         }
     }
     for i in 1..n {
@@ -154,12 +170,12 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
         for j in 0..m {
             // Candidate k = j-1 becomes available as the
             // previous match position for this j.
-            if j >= 1 && best[i - 1][j - 1] != NEG {
+            if j >= 1 && best[(i - 1) * m + (j - 1)] != NEG {
                 // Value if previous match is at j-1 and we
                 // then skip (j-1-k) chars: maintain
                 // run_best = max_k best[i-1][k] + PENALTY_GAP*k
                 // so landing at j costs PENALTY_GAP*(j-1-k).
-                let val = best[i - 1][j - 1] + PENALTY_GAP * (j as i32 - 1);
+                let val = best[(i - 1) * m + (j - 1)] + PENALTY_GAP * (j as i32 - 1);
                 if val > run_best {
                     run_best = val;
                     run_arg = j - 1;
@@ -174,21 +190,21 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
             // when its raw predecessor score is lower.
             let mut s = run_best - PENALTY_GAP * (j as i32 - 1) + SCORE_MATCH;
             let mut arg = run_arg;
-            if j >= 1 && best[i - 1][j - 1] != NEG {
-                let consec = best[i - 1][j - 1] + SCORE_MATCH + BONUS_CONSECUTIVE;
+            if j >= 1 && best[(i - 1) * m + (j - 1)] != NEG {
+                let consec = best[(i - 1) * m + (j - 1)] + SCORE_MATCH + BONUS_CONSECUTIVE;
                 if consec > s {
                     s = consec;
                     arg = j - 1;
                 }
             }
-            if is_boundary(if j == 0 { None } else { Some(c[j - 1]) }, c[j]) {
+            if boundary[j] {
                 s += BONUS_BOUNDARY;
             }
             if q[i] == c[j] {
                 s += BONUS_EXACT_CASE;
             }
-            best[i][j] = s;
-            back[i][j] = arg;
+            best[i * m + j] = s;
+            back[i * m + j] = arg;
         }
     }
     // Best ending position for the full query. Trailing
@@ -199,8 +215,8 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     let mut end = usize::MAX;
     let mut score = NEG;
     for j in 0..m {
-        if best[n - 1][j] > score {
-            score = best[n - 1][j];
+        if best[(n - 1) * m + j] > score {
+            score = best[(n - 1) * m + j];
             end = j;
         }
     }
@@ -212,7 +228,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     for i in (0..n).rev() {
         indices[i] = j;
         if i > 0 {
-            j = back[i][j];
+            j = back[i * m + j];
             if j == usize::MAX {
                 return None; // unreachable if DP is sound
             }
@@ -230,12 +246,19 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
 /// dropped. Returns (original index, match) pairs so callers
 /// keep their own candidate type.
 pub fn fuzzy_rank(query: &str, candidates: &[String], limit: usize) -> Vec<(usize, FuzzyMatch)> {
-    let mut scored: Vec<(usize, FuzzyMatch, usize)> = candidates
-        .iter()
-        .take(MAX_RANK_CANDIDATES)
-        .enumerate()
-        .filter_map(|(i, cand)| fuzzy_match(query, cand).map(|m| (i, m, cand.chars().count())))
-        .collect();
+    let query_chars = query.chars().take(MAX_QUERY_CHARS + 1).count();
+    let mut cells = 0usize;
+    let mut scored: Vec<(usize, FuzzyMatch, usize)> = Vec::new();
+    for (i, cand) in candidates.iter().take(MAX_RANK_CANDIDATES).enumerate() {
+        let cand_chars = cand.chars().take(MAX_CANDIDATE_CHARS + 1).count();
+        cells = cells.saturating_add(query_chars.saturating_mul(cand_chars));
+        if cells > MAX_RANK_DP_CELLS {
+            break;
+        }
+        if let Some(m) = fuzzy_match(query, cand) {
+            scored.push((i, m, cand_chars));
+        }
+    }
     scored.sort_by(|a, b| {
         b.1.score
             .cmp(&a.1.score)

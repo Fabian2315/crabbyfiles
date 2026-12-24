@@ -318,7 +318,7 @@ impl ColumnSelection {
     /// Lines shorter than the column are space-padded up to it
     /// so the inserted text aligns. `insert` must be single-line.
     pub fn insert_each_line(&self, text: &str, insert: &str) -> Result<String, String> {
-        if insert.contains('\n') {
+        if insert.contains(['\n', '\r']) {
             return Err("column insert must be a single line".into());
         }
         let rect = self.check_height(text)?;
@@ -400,7 +400,7 @@ impl ColumnSelection {
         step: i64,
         suffix: &str,
     ) -> Result<String, String> {
-        if suffix.contains('\n') || suffix.len() > 64 {
+        if suffix.contains(['\n', '\r']) || suffix.len() > 64 {
             return Err("sequence suffix must be a short single line".into());
         }
         let rect = self.check_height(text)?;

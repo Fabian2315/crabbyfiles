@@ -1048,6 +1048,10 @@ pub fn apply_json_patch(document: &JsonValue, patch: &JsonValue) -> Result<JsonV
         }
         Ok(())
     };
+    // Charge the initial clone's scalar bytes (proof18:
+    // an empty patch cloned the whole document uncharged,
+    // unlike merge_patch).
+    charge(json_scalar_bytes(document) as u64 + json_scalar_bytes(patch) as u64)?;
     let mut root = document.clone();
     for op in ops {
         charge(doc_nodes.max(1))?;
@@ -1180,27 +1184,40 @@ pub fn merge_patch(target: &JsonValue, patch: &JsonValue) -> Result<JsonValue, J
         let JsonValue::Object(patch_members) = patch else {
             return Ok(patch.clone());
         };
-        let mut members: Vec<(String, JsonValue)> = match target {
-            JsonValue::Object(existing) => existing.clone(),
+        // Indexed members (proof18: retain/find per patch
+        // key was quadratic on wide objects). Tombstones
+        // preserve member order for null deletions.
+        let mut members: Vec<Option<(String, JsonValue)>> = match target {
+            JsonValue::Object(existing) => existing.iter().cloned().map(Some).collect(),
             _ => Vec::new(),
         };
+        let mut index: std::collections::HashMap<String, usize> = members
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, m)| m.as_ref().map(|(k, _)| (k.clone(), pos)))
+            .collect();
         for (key, patch_value) in patch_members {
             if matches!(patch_value, JsonValue::Null) {
-                members.retain(|(k, _)| k != key);
+                if let Some(pos) = index.remove(key) {
+                    members[pos] = None;
+                }
             } else {
-                let current = members
-                    .iter()
-                    .find(|(k, _)| k == key)
+                let current = index
+                    .get(key)
+                    .and_then(|&pos| members[pos].as_ref())
                     .map(|(_, v)| v.clone())
                     .unwrap_or(JsonValue::Null);
                 let merged = merge(&current, patch_value, depth + 1, work)?;
-                if let Some(slot) = members.iter_mut().find(|(k, _)| k == key) {
-                    slot.1 = merged;
-                } else {
-                    members.push((key.clone(), merged));
+                match index.get(key) {
+                    Some(&pos) => members[pos] = Some((key.clone(), merged)),
+                    None => {
+                        index.insert(key.clone(), members.len());
+                        members.push(Some((key.clone(), merged)));
+                    }
                 }
             }
         }
+        let members: Vec<(String, JsonValue)> = members.into_iter().flatten().collect();
         Ok(JsonValue::Object(members))
     }
     let result = merge(target, patch, 1, &mut work)?;
@@ -1239,15 +1256,21 @@ pub fn diff_json_patch(before: &JsonValue, after: &JsonValue) -> Result<JsonValu
         }
         match (before, after) {
             (JsonValue::Object(a), JsonValue::Object(b)) => {
+                // Indexed lookups (proof18: find/any per key
+                // was quadratic on wide objects).
+                let b_index: std::collections::HashMap<&str, &JsonValue> =
+                    b.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                let a_keys: std::collections::HashSet<&str> =
+                    a.iter().map(|(k, _)| k.as_str()).collect();
                 for (k, v) in a {
                     let child = format!("{path}/{}", pointer_escape(k));
-                    match b.iter().find(|(k2, _)| k2 == k) {
-                        Some((_, v2)) => walk(v, v2, &child, ops, depth + 1)?,
+                    match b_index.get(k.as_str()) {
+                        Some(v2) => walk(v, v2, &child, ops, depth + 1)?,
                         None => ops.push(op("remove", &child, None)),
                     }
                 }
                 for (k, v) in b {
-                    if !a.iter().any(|(k2, _)| k2 == k) {
+                    if !a_keys.contains(k.as_str()) {
                         let child = format!("{path}/{}", pointer_escape(k));
                         ops.push(op("add", &child, Some(v)));
                     }
@@ -1740,6 +1763,9 @@ pub const MAX_GLOB_BYTES: usize = 8_192;
 pub const MAX_GLOB_PATH_BYTES: usize = 8_192;
 /// Match step budget (extglob repetition is the blow-up risk).
 pub const MAX_GLOB_WORK: u64 = 500_000;
+/// Aggregate work budget for one `glob_filter` call
+/// (proof18: the per-match budget reset per path).
+pub const MAX_GLOB_FILTER_WORK: u64 = 2_000_000;
 /// Cap on brace-expansion results.
 pub const MAX_BRACE_RESULTS: usize = 4_096;
 /// Cap on total brace-expansion output bytes (the product cap).
@@ -2064,12 +2090,13 @@ struct GlobMatcher {
     path: Vec<char>,
     options: GlobOptions,
     work: u64,
+    limit: u64,
 }
 
 impl GlobMatcher {
     fn charge(&mut self) -> Result<(), GlobError> {
         self.work = self.work.saturating_add(1);
-        if self.work > MAX_GLOB_WORK {
+        if self.work > self.limit {
             return Err(gerr("glob match work budget exceeded"));
         }
         Ok(())
@@ -2475,6 +2502,7 @@ pub fn glob_match_with(pattern: &str, path: &str, options: GlobOptions) -> Resul
         path: path.chars().collect(),
         options,
         work: 0,
+        limit: MAX_GLOB_WORK,
     };
     matcher.matches(&tokens, 0, 0, true)
 }
@@ -2502,6 +2530,8 @@ pub fn glob_filter(
     let truncated = paths.len() > MAX_GLOB_FILTER_PATHS;
     let mut matched = Vec::new();
     let mut examined = 0;
+    // One shared budget across the filter (proof18).
+    let mut shared = MAX_GLOB_FILTER_WORK;
     for path in paths.iter().take(MAX_GLOB_FILTER_PATHS) {
         examined += 1;
         if path.len() > MAX_GLOB_PATH_BYTES {
@@ -2511,8 +2541,11 @@ pub fn glob_filter(
             path: path.chars().collect(),
             options,
             work: 0,
+            limit: shared.min(MAX_GLOB_WORK),
         };
-        if matcher.matches(&tokens, 0, 0, true)? {
+        let hit = matcher.matches(&tokens, 0, 0, true)?;
+        shared = shared.saturating_sub(matcher.work);
+        if hit {
             matched.push(path.clone());
         }
     }

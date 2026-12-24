@@ -1932,36 +1932,47 @@ pub fn width_with_tabs(text: &str, tab_width: usize, ambiguous: AmbiguousWidth) 
     widest.max(col)
 }
 
-/// Expand tabs to spaces at tab stops. Output capped; input
-/// beyond the cap is copied verbatim so text is never lost.
-pub fn expand_tabs(text: &str, tab_width: usize, ambiguous: AmbiguousWidth) -> String {
+/// Expand tabs to spaces at tab stops. Refuses when the
+/// expansion would exceed [`MAX_LEAP15_CHARS`] bytes
+/// (proof18: the documented output cap did not exist, so
+/// 1M tabs at width 64 produced 64 MB).
+pub fn expand_tabs(
+    text: &str,
+    tab_width: usize,
+    ambiguous: AmbiguousWidth,
+) -> Result<String, String> {
     let tab = tab_width.clamp(1, 64);
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(MAX_LEAP15_CHARS));
     let mut col = 0usize;
-    for (i, c) in text.chars().enumerate() {
-        if i >= MAX_LEAP15_CHARS {
-            out.push(c);
-            continue;
-        }
+    for c in text.chars() {
         match c {
             '\t' => {
                 let n = tab - (col % tab);
+                if out.len().saturating_add(n) > MAX_LEAP15_CHARS {
+                    return Err("expanded text exceeds cap".to_string());
+                }
                 for _ in 0..n {
                     out.push(' ');
                 }
                 col = col.saturating_add(n);
             }
             '\n' | '\r' => {
+                if out.len() >= MAX_LEAP15_CHARS {
+                    return Err("expanded text exceeds cap".to_string());
+                }
                 out.push(c);
                 col = 0;
             }
             _ => {
+                if out.len().saturating_add(c.len_utf8()) > MAX_LEAP15_CHARS {
+                    return Err("expanded text exceeds cap".to_string());
+                }
                 out.push(c);
                 col = col.saturating_add(display_char_width(c, ambiguous));
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Truncate to at most `max_width` columns, appending
@@ -2245,6 +2256,7 @@ impl AcReport {
 struct AcNode {
     next: HashMap<char, usize>,
     fail: usize,
+    depth: usize,
     /// Pattern ids ending exactly at this node.
     out: Vec<usize>,
     /// Nearest fail-ancestor with non-empty `out`.
@@ -2260,6 +2272,11 @@ pub struct AhoCorasick {
     /// duplicates; duplicates are counted, not re-inserted).
     patterns: Vec<String>,
     pattern_char_lens: Vec<usize>,
+    /// Node where each pattern ends (proof18 aggregated
+    /// counting via fail-link visit propagation).
+    pattern_nodes: Vec<usize>,
+    /// Node indices by depth, deepest first.
+    nodes_by_depth_desc: Vec<usize>,
     options: AcOptions,
     pub duplicates_skipped: usize,
 }
@@ -2290,6 +2307,8 @@ impl AhoCorasick {
             nodes: vec![AcNode::default()],
             patterns: Vec::new(),
             pattern_char_lens: Vec::new(),
+            pattern_nodes: Vec::new(),
+            nodes_by_depth_desc: Vec::new(),
             options,
             duplicates_skipped: 0,
         };
@@ -2315,7 +2334,11 @@ impl AhoCorasick {
                     Some(&n) => n,
                     None => {
                         let n = ac.nodes.len();
-                        ac.nodes.push(AcNode::default());
+                        let depth = ac.nodes[node].depth + 1;
+                        ac.nodes.push(AcNode {
+                            depth,
+                            ..AcNode::default()
+                        });
                         ac.nodes[node].next.insert(c, n);
                         n
                     }
@@ -2323,8 +2346,12 @@ impl AhoCorasick {
                 node = next;
             }
             ac.nodes[node].out.push(id);
+            ac.pattern_nodes.push(node);
         }
         ac.build_fail_links();
+        ac.nodes_by_depth_desc = (0..ac.nodes.len()).collect();
+        ac.nodes_by_depth_desc
+            .sort_by_key(|&n| std::cmp::Reverse(ac.nodes[n].depth));
         Ok(ac)
     }
 
@@ -2409,45 +2436,97 @@ impl AhoCorasick {
             }
             byte_offsets.push(off);
         }
-        for (i, &raw) in chars.iter().enumerate() {
-            let c = fold_char(raw, insensitive);
-            loop {
-                if let Some(&n) = self.nodes[state].next.get(&c) {
-                    state = n;
-                    break;
+        if self.options.whole_word {
+            for (i, &raw) in chars.iter().enumerate() {
+                let c = fold_char(raw, insensitive);
+                loop {
+                    if let Some(&n) = self.nodes[state].next.get(&c) {
+                        state = n;
+                        break;
+                    }
+                    if state == 0 {
+                        break;
+                    }
+                    state = self.nodes[state].fail;
                 }
-                if state == 0 {
-                    break;
-                }
-                state = self.nodes[state].fail;
-            }
-            // Emit outputs at state and via dict links.
-            let mut node = Some(state);
-            while let Some(n) = node {
-                for &pid in &self.nodes[n].out {
-                    let plen = self.pattern_char_lens[pid];
-                    let start_char = i + 1 - plen;
-                    if self.options.whole_word {
+                let mut node = Some(state);
+                while let Some(n) = node {
+                    for &pid in &self.nodes[n].out {
+                        let plen = self.pattern_char_lens[pid];
+                        let start_char = i + 1 - plen;
                         let before_ok =
                             start_char == 0 || !Self::is_word_char(chars[start_char - 1]);
                         let after_ok = i + 1 >= chars.len() || !Self::is_word_char(chars[i + 1]);
                         if !before_ok || !after_ok {
                             continue;
                         }
+                        report.total += 1;
+                        report.per_pattern[pid] += 1;
+                        if report.matches.len() < MAX_AC_MATCHES {
+                            report.matches.push(AcMatch {
+                                pattern: pid,
+                                start: byte_offsets[start_char],
+                                end: byte_offsets[i + 1],
+                            });
+                        } else {
+                            report.truncated = true;
+                        }
                     }
-                    report.total += 1;
-                    report.per_pattern[pid] += 1;
-                    if report.matches.len() < MAX_AC_MATCHES {
-                        report.matches.push(AcMatch {
-                            pattern: pid,
-                            start: byte_offsets[start_char],
-                            end: byte_offsets[i + 1],
-                        });
-                    } else {
-                        report.truncated = true;
+                    node = self.nodes[n].dict_link;
+                }
+            }
+        } else {
+            // Aggregated counting (proof18): enumerating
+            // every output-link match to count them was
+            // matches x patterns on suffix-pattern floods.
+            // Count state visits, propagate them down fail
+            // links deepest-first, and read per-pattern
+            // totals off pattern nodes. Stored matches are
+            // enumerated only until the cap fills.
+            let mut visits = vec![0usize; self.nodes.len()];
+            for (i, &raw) in chars.iter().enumerate() {
+                let c = fold_char(raw, insensitive);
+                loop {
+                    if let Some(&n) = self.nodes[state].next.get(&c) {
+                        state = n;
+                        break;
+                    }
+                    if state == 0 {
+                        break;
+                    }
+                    state = self.nodes[state].fail;
+                }
+                visits[state] += 1;
+                if report.matches.len() < MAX_AC_MATCHES {
+                    let mut node = Some(state);
+                    while let Some(n) = node {
+                        for &pid in &self.nodes[n].out {
+                            if report.matches.len() >= MAX_AC_MATCHES {
+                                break;
+                            }
+                            let plen = self.pattern_char_lens[pid];
+                            report.matches.push(AcMatch {
+                                pattern: pid,
+                                start: byte_offsets[i + 1 - plen],
+                                end: byte_offsets[i + 1],
+                            });
+                        }
+                        node = self.nodes[n].dict_link;
                     }
                 }
-                node = self.nodes[n].dict_link;
+            }
+            for &n in &self.nodes_by_depth_desc {
+                if n != 0 {
+                    let fail = self.nodes[n].fail;
+                    visits[fail] += visits[n];
+                }
+            }
+            for (pid, &node) in self.pattern_nodes.iter().enumerate() {
+                report.per_pattern[pid] = visits[node];
+            }
+            report.total = report.per_pattern.iter().sum();
+            if report.total > report.matches.len() {
+                report.truncated = true;
             }
         }
         report.matches.sort_by(|a, b| {
@@ -3753,8 +3832,11 @@ mod tests {
         assert_eq!(width_with_tabs("a\tb", 4, Narrow), 5);
         assert_eq!(width_with_tabs("ab\nabcd", 4, Narrow), 4);
         assert_eq!(width_with_tabs("\t", 8, Narrow), 8);
-        assert_eq!(expand_tabs("a\tb", 4, Narrow), "a   b");
-        assert_eq!(expand_tabs("\u{3042}\tb", 4, Narrow), "\u{3042}  b");
+        assert_eq!(expand_tabs("a\tb", 4, Narrow).unwrap(), "a   b");
+        assert_eq!(
+            expand_tabs("\u{3042}\tb", 4, Narrow).unwrap(),
+            "\u{3042}  b"
+        );
         // tab_width 0 clamps instead of dividing by zero.
         assert_eq!(width_with_tabs("a\tb", 0, Narrow), 3);
         let r = width_report("\u{3042}\u{3044}\nabc\t", 4);

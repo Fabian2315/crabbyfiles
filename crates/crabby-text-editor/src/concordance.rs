@@ -39,6 +39,9 @@ pub const MAX_NGRAM: usize = 5;
 /// Cap on KWIC context words per side; an unbounded context
 /// cloned the whole sentence per hit (quadratic memory).
 pub const MAX_KWIC_CONTEXT: usize = 64;
+/// Most KWIC lines one call returns (proof18: an unbounded
+/// limit materialised every occurrence with cloned context).
+pub const MAX_KWIC_RESULTS: usize = 1_000;
 
 /// Common English stopwords filtered by default in frequency
 /// and collocation views (never in KWIC — the user asked for
@@ -354,6 +357,7 @@ impl Kwic {
 /// capped at `limit` lines. Matching is whole-token and
 /// case-folded; stopwords are never filtered here.
 pub fn kwic(text: &str, query: &str, context_words: usize, limit: usize) -> Vec<Kwic> {
+    let limit = limit.min(MAX_KWIC_RESULTS);
     if limit == 0 {
         return Vec::new();
     }
@@ -427,7 +431,9 @@ pub fn collocates(text: &str, word: &str, window: usize, limit: usize) -> Vec<(S
             {
                 continue;
             }
-            *counts.entry(neighbour.word.clone()).or_insert(0) += 1;
+            if counts.len() < MAX_VOCABULARY || counts.contains_key(&neighbour.word) {
+                *counts.entry(neighbour.word.clone()).or_insert(0) += 1;
+            }
         }
     }
     let mut out: Vec<(String, usize)> = counts.into_iter().collect();

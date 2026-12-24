@@ -92,6 +92,9 @@ pub const MAX_IGNORE_PATH_SEGMENTS: usize = 512;
 /// Work budget (segment-DP cells) for one gitignore
 /// decision; past it the decision fails closed.
 pub const MAX_IGNORE_WORK: u64 = 2_000_000;
+/// Aggregate work budget for one `audit` call (proof18:
+/// the per-decision budget reset per path).
+pub const MAX_IGNORE_AUDIT_WORK: u64 = 8_000_000;
 /// Cap on one version / range string, in bytes.
 pub const MAX_VERSION_BYTES: usize = 1_024;
 /// Cap on comparator sets (`||` branches) in one range.
@@ -270,6 +273,10 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
     let mut in_triple: Option<&'static str> = None;
     for line in lines {
         let mut code = String::new();
+        // Tracked incrementally: `code.trim().is_empty()` per
+        // `#` rescanned a long indent for every attribute
+        // flood element (proof18, quadratic).
+        let mut code_has_non_ws = false;
         let mut has_comment = in_block_comment || in_triple.is_some();
         let chars: Vec<char> = line.chars().collect();
         let mut i = 0usize;
@@ -317,12 +324,12 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
                 i += 2;
                 continue;
             }
-            if c == '#' && (code.trim().is_empty() || code.ends_with(|ch: char| ch.is_whitespace()))
-            {
+            if c == '#' && (!code_has_non_ws || code.ends_with(|ch: char| ch.is_whitespace())) {
                 // `#` comment (Python/shell/YAML/TOML) or a Rust
                 // attribute `#[derive]` — attributes are code.
                 if next == Some('[') || next == Some('!') {
                     code.push(c);
+                    code_has_non_ws = true;
                     i += 1;
                     continue;
                 }
@@ -334,6 +341,7 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
                 // shapes survive) but drop the contents, so a
                 // keyword inside a string is never a decision.
                 code.push(c);
+                code_has_non_ws = true;
                 i += 1;
                 while i < chars.len() {
                     if chars[i] == '\\' && c == '"' {
@@ -350,9 +358,10 @@ fn strip_lines(lines: &[&str]) -> Vec<StrippedLine> {
                 continue;
             }
             code.push(c);
+            code_has_non_ws |= !c.is_whitespace();
             i += 1;
         }
-        let has_code = !code.trim().is_empty();
+        let has_code = code_has_non_ws;
         out.push(StrippedLine {
             code,
             has_code,
@@ -1598,6 +1607,11 @@ impl IgnoreSet {
     /// Decide one path, honouring last-match-wins and git's
     /// no-re-include-below-an-excluded-directory rule.
     pub fn explain(&self, path: &str, is_dir: bool) -> IgnoreDecision {
+        let mut budget = MAX_IGNORE_WORK;
+        self.explain_budgeted(path, is_dir, &mut budget)
+    }
+
+    fn explain_budgeted(&self, path: &str, is_dir: bool, budget: &mut u64) -> IgnoreDecision {
         let segments = path_segments(path);
         let mut decision = IgnoreDecision {
             path: path.to_string(),
@@ -1619,7 +1633,6 @@ impl IgnoreSet {
             decision.truncated = true;
             return decision;
         }
-        let mut budget = MAX_IGNORE_WORK;
         // Walk prefixes: every proper prefix is a directory.
         // If a prefix ends up ignored, everything below it is
         // ignored too, whatever later negations say about the
@@ -1629,7 +1642,7 @@ impl IgnoreSet {
             let prefix_is_dir = depth < segments.len() || is_dir;
             let mut last: Option<&IgnoreRule> = None;
             for rule in &self.rules {
-                match rule.matches_path(prefix, prefix_is_dir, &mut budget) {
+                match rule.matches_path(prefix, prefix_is_dir, budget) {
                     Some(true) => last = Some(rule),
                     Some(false) => {}
                     None => {
@@ -1666,11 +1679,24 @@ impl IgnoreSet {
 
     /// Decide a list of `(path, is_dir)` pairs, capped.
     pub fn audit(&self, paths: &[(&str, bool)]) -> IgnoreAudit {
-        let truncated = paths.len() > MAX_IGNORE_AUDIT_PATHS;
+        let mut truncated = paths.len() > MAX_IGNORE_AUDIT_PATHS;
+        // One shared budget across the audit (proof18);
+        // decisions past it fail closed as ignored+truncated,
+        // and any truncated decision truncates the audit.
+        let mut shared = MAX_IGNORE_AUDIT_WORK;
         let decisions: Vec<IgnoreDecision> = paths
             .iter()
             .take(MAX_IGNORE_AUDIT_PATHS)
-            .map(|(p, d)| self.explain(p, *d))
+            .map(|(p, d)| {
+                let cap = shared.min(MAX_IGNORE_WORK);
+                let mut budget = cap;
+                let decision = self.explain_budgeted(p, *d, &mut budget);
+                shared -= cap - budget;
+                if decision.truncated {
+                    truncated = true;
+                }
+                decision
+            })
             .collect();
         let ignored = decisions.iter().filter(|d| d.ignored).count();
         IgnoreAudit {
