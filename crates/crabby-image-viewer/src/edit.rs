@@ -100,10 +100,14 @@ impl CropRect {
     /// a non-empty source.
     pub fn pixel_bounds(&self, src_w: u32, src_h: u32) -> (u32, u32, u32, u32) {
         let c = self.clamped();
-        let x0 = ((c.x * src_w as f32).floor() as u32).min(src_w.saturating_sub(1));
-        let y0 = ((c.y * src_h as f32).floor() as u32).min(src_h.saturating_sub(1));
-        let x1 = (((c.x + c.w) * src_w as f32).ceil() as u32).clamp(x0 + 1, src_w.max(x0 + 1));
-        let y1 = (((c.y + c.h) * src_h as f32).ceil() as u32).clamp(y0 + 1, src_h.max(y0 + 1));
+        // f64: src as f32 rounds down past 2^24, so a FULL
+        // crop silently dropped the last column/row.
+        let x0 = ((c.x as f64 * src_w as f64).floor() as u32).min(src_w.saturating_sub(1));
+        let y0 = ((c.y as f64 * src_h as f64).floor() as u32).min(src_h.saturating_sub(1));
+        let x1 = (((c.x as f64 + c.w as f64) * src_w as f64).ceil() as u32)
+            .clamp(x0 + 1, src_w.max(x0 + 1));
+        let y1 = (((c.y as f64 + c.h as f64) * src_h as f64).ceil() as u32)
+            .clamp(y0 + 1, src_h.max(y0 + 1));
         (x0, y0, x1.min(src_w), y1.min(src_h))
     }
 }
@@ -861,7 +865,12 @@ impl EditHistory {
         // records nothing, like apply_with_filter; the
         // redo future still clears — the drag branched.
         if EditStack::render_equivalent(self.current, start) {
-            self.future.clear();
+            // Exact no-movement: nothing branched (a drag
+            // that moved already cleared redo in
+            // replace_current), so redo survives.
+            if self.current != start.clamped() {
+                self.future.clear();
+            }
             return false;
         }
         self.past.push((

@@ -607,6 +607,15 @@ pub fn write_prefs_atomic(path: &Path, text: &str) -> io::Result<()> {
                     _ => break,
                 }
             }
+            // The resolved target may sit in a directory
+            // that does not exist yet (dangling link into
+            // a new dotfiles subdir): create it, as save()
+            // does for the link's own parent, or the temp
+            // file can never be created and prefs can
+            // never save. The link itself is preserved.
+            if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
             return write_atomic_private(&target, text.as_bytes(), MAX_PREFS_BYTES, "prefs");
         }
     }

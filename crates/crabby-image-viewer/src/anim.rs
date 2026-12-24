@@ -598,6 +598,42 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
     Some((frames, w, h, rect_pixels))
 }
 
+/// Audit parity for a decoded multi-frame animation: the
+/// player must not claim (and play) a container the structural
+/// audit errors on. The preflights above/below re-implemented
+/// audit rules one seeded case at a time and kept drifting
+/// (WebP VP8X flag/chunk and payload parity, GIF table-size
+/// bits / GCE index byte / LZW exactness, APNG ancillary
+/// order/duplication/context), so the audit is the single
+/// source of truth here instead of a second copy of it in
+/// this module. Fail closed, never repair: on any audit
+/// error the animation is refused and the caller falls
+/// through to the still path, exactly as for a preflight
+/// refusal. That includes errors in metadata payloads
+/// (EXIF/XMP/ICC) that do not affect the frames themselves.
+///
+/// The one exemption is `png-audit-pixel-budget`: that code
+/// is the audit's own incomplete-work marker (it caps its
+/// IDAT/fdAT inflate at 16.7 Mpx), not a container
+/// invalidity, and the APNG path has already decoded every
+/// frame at its declared size under the stricter composited
+/// budget. Exempting it keeps a large-but-valid APNG inside
+/// the animation budget playable; every other error, and any
+/// suppressed error past the findings cap, refuses.
+///
+/// Callers invoke this only after the existing preflight /
+/// budget checks and a successful multi-frame decode, so
+/// stills and over-budget containers never pay for an audit
+/// and the audit never runs ahead of the allocation budget.
+fn audit_parity_ok(data: &[u8]) -> bool {
+    let report = crate::hostile::audit_image(data);
+    report.suppressed_errors == 0
+        && report.findings.iter().all(|finding| {
+            finding.severity != crate::hostile::Severity::Error
+                || finding.code == "png-audit-pixel-budget"
+        })
+}
+
 pub fn decode_animation(data: &[u8]) -> Option<Animation> {
     if data.starts_with(b"GIF8") {
         // Fail closed: a GIF the preflight cannot walk is
@@ -611,6 +647,9 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
         }
         let gif = decode_gif_animation(data).ok()?;
         if gif.frames.len() < 2 || !within_anim_budget(gif.frames.len(), gif.width, gif.height) {
+            return None;
+        }
+        if !audit_parity_ok(data) {
             return None;
         }
         return Some(Animation {
@@ -646,6 +685,9 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
         {
             return None;
         }
+        if !audit_parity_ok(data) {
+            return None;
+        }
         return Some(Animation {
             kind: AnimKind::WebP,
             width: webp.width,
@@ -662,7 +704,11 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
         });
     }
     if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        return decode_apng(data);
+        // decode_apng only returns multi-frame animations
+        // inside its composited budget; audit parity then
+        // decides whether the container may be claimed.
+        let anim = decode_apng(data)?;
+        return audit_parity_ok(data).then_some(anim);
     }
     None
 }

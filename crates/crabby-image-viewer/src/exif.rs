@@ -19,24 +19,29 @@ pub type Fields = Vec<(String, String)>;
 /// would otherwise carry whole.
 const MAX_FIELD_CHARS: usize = 512;
 
+/// Controls / bidi overrides / zero-width format chars in
+/// an EXIF string: the stated value cannot be shown as-is,
+/// and joining the pieces around them would report a
+/// string the file never stated.
+fn has_forbidden_chars(value: &str) -> bool {
+    value.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    })
+}
+
 fn push(fields: &mut Fields, label: &str, value: String) {
     // EXIF strings are attacker-controlled text shown in the
-    // UI and agent reports: strip controls and bidi overrides
-    // (as ICC profile names already are) so a camera-make tag
-    // cannot forge log lines or reorder surrounding text.
-    let value: String = value
-        .trim()
-        .trim_matches('\0')
-        .trim()
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-        })
-        .take(MAX_FIELD_CHARS)
-        .collect();
-    if !value.is_empty() && !fields.iter().any(|(l, _)| l == label) {
-        fields.push((label.to_string(), value));
+    // UI and agent reports. A value carrying controls/bidi
+    // overrides, or past the display cap, voids instead of
+    // being stripped/truncated into a claim the file never
+    // made (a 600-char Make is not its first 512 chars).
+    let value = value.trim().trim_matches('\0').trim();
+    if value.is_empty() || has_forbidden_chars(value) || value.chars().count() > MAX_FIELD_CHARS {
+        return;
+    }
+    if !fields.iter().any(|(l, _)| l == label) {
+        fields.push((label.to_string(), value.to_string()));
     }
 }
 
@@ -484,8 +489,6 @@ impl<'a> Tiff<'a> {
         if ty != 2 {
             return None;
         }
-        // Slice-cap before allocating: only the first bytes can
-        // survive the field cap in push().
         let bytes = self.value_bytes(entry, ty, count)?;
         // ASCII is NUL-terminated; only NUL padding may
         // follow the terminator. A nonzero tail or a
@@ -500,13 +503,33 @@ impl<'a> Tiff<'a> {
             return None;
         }
         let bytes = &bytes[..end];
-        let bytes = &bytes[..bytes.len().min(MAX_FIELD_CHARS * 4)];
-        Some(
-            String::from_utf8_lossy(bytes)
-                .trim_matches('\0')
-                .trim()
-                .to_string(),
-        )
+        // Over-cap voids, never truncates: past
+        // MAX_FIELD_CHARS * 4 bytes the value is over the
+        // char cap however it decodes, so it can be refused
+        // before allocating. Within the cap the decode is
+        // strict UTF-8 (lossy repair would report U+FFFD
+        // text the file never stated) and control/bidi
+        // chars void the field instead of being stripped
+        // into a joined-up string.
+        let trimmed = {
+            let mut b = bytes;
+            while b.first().is_some_and(|c| c.is_ascii_whitespace()) {
+                b = &b[1..];
+            }
+            while b.last().is_some_and(|c| c.is_ascii_whitespace()) {
+                b = &b[..b.len() - 1];
+            }
+            b
+        };
+        if trimmed.len() > MAX_FIELD_CHARS * 4 {
+            return None;
+        }
+        let text = std::str::from_utf8(trimmed).ok()?;
+        let text = text.trim_matches('\0').trim();
+        if has_forbidden_chars(text) || text.chars().count() > MAX_FIELD_CHARS {
+            return None;
+        }
+        Some(text.to_string())
     }
     fn long(&self, entry: usize, ty: u16, count: u64) -> Option<u32> {
         // Every caller reads a singleton (orientation, ISO,
@@ -1027,9 +1050,14 @@ pub fn apply_orientation(img: Image, orientation: u16) -> Image {
 
 /// Parse EXIF from any supported container. Empty when none present.
 /// Container pixel dimensions when the wrapper states
-/// them (JPEG SOF, PNG IHDR, WebP VP8X/VP8/VP8L), for
-/// cross-checking EXIF PixelX/YDimension claims.
-fn container_dims(data: &[u8]) -> Option<(u32, u32)> {
+/// them (JPEG SOF, PNG IHDR, WebP VP8X/VP8/VP8L, raw TIFF
+/// IFD0 ImageWidth/ImageLength), for cross-checking EXIF
+/// PixelX/YDimension claims. Each axis is independent: a
+/// raw TIFF may state one axis only. `Some(0)` is a stated
+/// but unreadable/ambiguous axis (duplicate, wrong type,
+/// zero): no Pixel claim can agree with it, so the claim
+/// voids rather than passing unchecked.
+fn container_dims(data: &[u8]) -> (Option<u32>, Option<u32>) {
     if data.starts_with(&[0xFF, 0xD8]) {
         let (segments, _) = crate::hostile::jpeg_segments(data);
         for segment in segments {
@@ -1041,45 +1069,80 @@ fn container_dims(data: &[u8]) -> Option<(u32, u32)> {
                     let h = u16::from_be_bytes([body[1], body[2]]) as u32;
                     let w = u16::from_be_bytes([body[3], body[4]]) as u32;
                     if w > 0 && h > 0 {
-                        return Some((w, h));
+                        return (Some(w), Some(h));
                     }
                 }
-                return None;
+                return (None, None);
             }
         }
-        None
+        (None, None)
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         if data.len() >= 24 && &data[12..16] == b"IHDR" {
-            let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
-            let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
-            (w > 0 && h > 0).then_some((w, h))
+            let w = u32::from_be_bytes(data[16..20].try_into().unwrap());
+            let h = u32::from_be_bytes(data[20..24].try_into().unwrap());
+            if w > 0 && h > 0 {
+                (Some(w), Some(h))
+            } else {
+                (None, None)
+            }
         } else {
-            None
+            (None, None)
         }
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         let mut pos = 12usize;
         while pos + 8 <= data.len() {
             let kind = &data[pos..pos + 4];
-            let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-            let body = data.get(pos + 8..pos + 8 + len)?;
+            let Ok(len_bytes) = data[pos + 4..pos + 8].try_into() else {
+                return (None, None);
+            };
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            let Some(body) = data.get(pos + 8..pos + 8 + len) else {
+                return (None, None);
+            };
             match kind {
                 b"VP8X" if len == 10 => {
                     let w = (body[4] as u32 | (body[5] as u32) << 8 | (body[6] as u32) << 16) + 1;
                     let h = (body[7] as u32 | (body[8] as u32) << 8 | (body[9] as u32) << 16) + 1;
-                    return Some((w, h));
+                    return (Some(w), Some(h));
                 }
                 b"VP8 " | b"VP8L" => {
-                    let kind4: [u8; 4] = kind.try_into().ok()?;
-                    return crate::hostile::webp_image_dims(&kind4, body)
-                        .map(|(w, h)| (w as u32, h as u32));
+                    let Ok(kind4) = kind.try_into() else {
+                        return (None, None);
+                    };
+                    return match crate::hostile::webp_image_dims(&kind4, body) {
+                        Some((w, h)) => (Some(w as u32), Some(h as u32)),
+                        None => (None, None),
+                    };
                 }
                 _ => {}
             }
             pos += 8 + len + (len & 1);
         }
-        None
+        (None, None)
+    } else if data.starts_with(b"II*\0")
+        || data.starts_with(b"MM\0*")
+        || data.starts_with(b"II+\0")
+        || data.starts_with(b"MM\0+")
+    {
+        // Raw TIFF: IFD0 geometry is the container frame.
+        // Without this the PixelX/Y cross-check was vacuous
+        // for TIFF (999 claimed against an 8x8 IFD0).
+        let Some((t, ifd0)) = Tiff::open(data) else {
+            return (None, None);
+        };
+        let entries = t.entries(ifd0);
+        let axis = |want: u16| -> Option<u32> {
+            let mut found = entries.iter().filter(|(tag, ..)| *tag == want);
+            let &(_, ty, count, e) = found.next()?;
+            if found.next().is_some() || count != 1 || !(matches!(ty, 3 | 4) || (t.big && ty == 16))
+            {
+                return Some(0);
+            }
+            Some(t.long(e, ty, count).unwrap_or(0))
+        };
+        (axis(256), axis(257))
     } else {
-        None
+        (None, None)
     }
 }
 
@@ -1260,22 +1323,34 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                     "Lens",
                     t.ascii(e, ty, count).unwrap_or_default(),
                 ),
-                0xA002 => {
-                    if let Some(v) = t.long(e, ty, count) {
-                        // A dimension disagreeing with the
-                        // container frame is not the image's
-                        // dimension (orientation transposes
-                        // are the reader's separate concern:
-                        // EXIF dims are coded dims).
-                        if (1..=1_000_000).contains(&v) && container.is_none_or(|(w, _)| v == w) {
-                            push(&mut fields, "EXIF width", v.to_string());
-                        }
-                    }
-                }
-                0xA003 => {
-                    if let Some(v) = t.long(e, ty, count) {
-                        if (1..=1_000_000).contains(&v) && container.is_none_or(|(_, h)| v == h) {
-                            push(&mut fields, "EXIF height", v.to_string());
+                0xA002 | 0xA003 => {
+                    // PixelX/YDimension: one SHORT or LONG
+                    // (LONG8 in BigTIFF). A BYTE-typed or
+                    // multi-value dimension is not the
+                    // dimension it would be read as.
+                    let type_ok = count == 1 && (matches!(ty, 3 | 4) || (t.big && ty == 16));
+                    if type_ok {
+                        if let Some(v) = t.long(e, ty, count) {
+                            // A dimension disagreeing with the
+                            // container frame (JPEG/PNG/WebP
+                            // header, or raw TIFF IFD0
+                            // geometry) is not the image's
+                            // dimension (orientation transposes
+                            // are the reader's separate concern:
+                            // EXIF dims are coded dims).
+                            let axis = if tag == 0xA002 {
+                                container.0
+                            } else {
+                                container.1
+                            };
+                            if (1..=1_000_000).contains(&v) && axis.is_none_or(|dim| v == dim) {
+                                let label = if tag == 0xA002 {
+                                    "EXIF width"
+                                } else {
+                                    "EXIF height"
+                                };
+                                push(&mut fields, label, v.to_string());
+                            }
                         }
                     }
                 }
