@@ -1644,6 +1644,18 @@ pub fn fingerprint_message(message: &str) -> String {
             while j < bytes.len() && bytes[j] == b' ' {
                 j += 1;
             }
+            // Union with main's redact-next logic: when the
+            // value is not in this token (`"password":` then
+            // the secret as the next token), emitting a
+            // placeholder here would clear downstream
+            // redaction and leak that next token. Leave the
+            // key token unchanged so the caller's
+            // empty-value branch arms redact_next.
+            if j >= bytes.len() || matches!(bytes[j], b',' | b'}' | b']') {
+                out.push_str(&token[i..j]);
+                i = j;
+                continue;
+            }
             out.push_str(&token[i..j]);
             if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                 let vq = bytes[j];
@@ -1655,6 +1667,11 @@ pub fn fingerprint_message(message: &str) -> String {
                         i = j + 1 + rel + 1;
                     }
                     None => {
+                        // Unterminated quoted value continues
+                        // into following tokens: keep the open
+                        // quote so the caller's redact_quote
+                        // swallows them instead of leaking.
+                        out.push(vq as char);
                         out.push_str("<redacted>");
                         i = bytes.len();
                     }
