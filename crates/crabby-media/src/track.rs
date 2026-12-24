@@ -37985,4 +37985,287 @@ mod proof223b_tests {
             "PNG eXIf JPEGTables DQT/DHT/DAC value cases wrong: {bad:?}"
         );
     }
+    #[test]
+    fn proof286_heif_icc_private_xyz_data_values() {
+        // A private tag carrying a defined element
+        // type states that type's form (proof282-285):
+        // XYZType triples are CIE XYZ colours as the
+        // XYZ tags state them (non-negative, and Y
+        // zero only for the all-zero black triple,
+        // proof273), and dataType's flag states
+        // ASCII (0) or binary (1) data as the
+        // PostScript tags state it: an ASCII payload
+        // is printable text (tab/CR/LF whitespace),
+        // a binary payload is opaque. An empty
+        // payload states as proof282 pins it.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"zzzz", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], body: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(body);
+            e
+        };
+        let words = |values: &[u32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let data = |flag: u32, payload: &[u8]| {
+            let mut body = flag.to_be_bytes().to_vec();
+            body.extend_from_slice(payload);
+            elem(b"data", &body)
+        };
+        for (element, label) in [
+            (
+                elem(b"XYZ ", &words(&[0xF6D6, 0x1_0000, 0xD32D])),
+                "pin: private XYZ D50 triple",
+            ),
+            (
+                elem(b"XYZ ", &words(&[0, 0, 0])),
+                "pin: private XYZ black triple",
+            ),
+            (
+                elem(b"XYZ ", &words(&[1, 2, 3, 0, 0, 0])),
+                "pin: private XYZ colour then black",
+            ),
+            (data(0, b"plain text\r\n\t"), "pin: private data ASCII text"),
+            (data(0, b""), "pin: private data ASCII empty"),
+            (
+                data(1, &[0, 1, 0xFF, 0x7F]),
+                "pin: private data binary opaque",
+            ),
+            (data(1, b""), "pin: private data binary empty"),
+        ] {
+            add(&extra(element), true, label);
+        }
+        for (element, label) in [
+            (
+                elem(b"XYZ ", &words(&[0x8000_0000, 0x1_0000, 0])),
+                "private XYZ negative X",
+            ),
+            (
+                elem(b"XYZ ", &words(&[0, 0xFFFF_FFFF, 0])),
+                "private XYZ negative Y",
+            ),
+            (
+                elem(b"XYZ ", &words(&[0, 0x1_0000, 0x8000_0000])),
+                "private XYZ negative Z",
+            ),
+            (
+                elem(b"XYZ ", &words(&[0xF6D6, 0, 0])),
+                "private XYZ X only, Y zero",
+            ),
+            (
+                elem(b"XYZ ", &words(&[0, 0, 0xD32D])),
+                "private XYZ Z only, Y zero",
+            ),
+            (
+                elem(b"XYZ ", &words(&[1, 2, 3, 4, 0, 6])),
+                "private XYZ second triple Y zero",
+            ),
+            (
+                elem(b"XYZ ", &words(&[1, 2, 3, 0x8000_0000, 5, 6])),
+                "private XYZ second triple negative",
+            ),
+            (data(0, b"text\0"), "private data ASCII NUL"),
+            (
+                data(0, &[0x1B, b'[', b'0', b'm']),
+                "private data ASCII escape",
+            ),
+            (data(0, b"caf\xC3\xA9"), "private data ASCII non-ASCII"),
+            (data(0, &[0x7F]), "private data ASCII DEL"),
+        ] {
+            add(&extra(element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC private XYZ/data value cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof286_png_exif_jpeg_huffman_table_counts() {
+        // The TIFF JPEG Huffman tables (0x0208/0x0209,
+        // proof282) state the canonical Huffman code
+        // the JPEGTables DHT states (proof285): the
+        // 16 count bytes never oversubscribe it (the
+        // sum of 2^-length over the codes is at most
+        // one). A JPEGTables DHT table likewise
+        // states at least one symbol, as the TIFF
+        // tables state (an empty table defines no
+        // code, as an empty DQT/DAC segment defines
+        // no table).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        // One-entry IFD0 ends at 26; the table lies
+        // past it, padded to the even offset 26.
+        let table = |tag: u16, counts: [u8; 16], symbols: &[u8]| {
+            let mut d = exif(&[entry(tag, 4, 1, 26u32.to_le_bytes())]);
+            d.extend_from_slice(&counts);
+            d.extend_from_slice(symbols);
+            rgb(d)
+        };
+        let seg = |marker: u8, payload: &[u8]| {
+            let mut s = vec![0xFF, marker];
+            s.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            s.extend_from_slice(payload);
+            s
+        };
+        let stated = |bytes: &[u8]| {
+            let mut d = exif(&[entry(0x015B, 7, bytes.len() as u32, 26u32.to_le_bytes())]);
+            d.extend_from_slice(bytes);
+            rgb(d)
+        };
+        let stream = |segments: &[Vec<u8>]| {
+            let mut t = vec![0xFF, 0xD8];
+            for s in segments {
+                t.extend_from_slice(s);
+            }
+            t.extend_from_slice(&[0xFF, 0xD9]);
+            t
+        };
+        let dht = |head: u8, counts: [u8; 16], symbols: usize| {
+            let mut p = vec![head];
+            p.extend_from_slice(&counts);
+            p.resize(17 + symbols, 0);
+            seg(0xC4, &p)
+        };
+        let mut full = [0u8; 16];
+        full[0] = 2;
+        let mut deep = [0u8; 16];
+        deep[0] = 1;
+        deep[1] = 2;
+        let mut sparse = [0u8; 16];
+        sparse[15] = 1;
+        for (png, label) in [
+            (table(0x0208, full, &[0, 1]), "pin: DCTables full tree"),
+            (
+                table(0x0209, deep, &[0, 0x01, 0x11]),
+                "pin: ACTables full tree",
+            ),
+            (table(0x0208, sparse, &[11]), "pin: DCTables one deep code"),
+            (
+                stated(&stream(&[dht(0x00, full, 2)])),
+                "pin: JPEGTables DHT full tree",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        let mut over1 = [0u8; 16];
+        over1[0] = 3;
+        let mut over2 = [0u8; 16];
+        over2[0] = 1;
+        over2[1] = 3;
+        let mut over3 = [0u8; 16];
+        over3[0] = 2;
+        over3[15] = 1;
+        let mut over4 = [0u8; 16];
+        over4[1] = 5;
+        for (png, label) in [
+            (
+                table(0x0208, over1, &[0, 1, 2]),
+                "DCTables three length-one codes",
+            ),
+            (
+                table(0x0208, over2, &[0, 1, 2, 3]),
+                "DCTables oversubscribed tree",
+            ),
+            (
+                table(0x0209, over3, &[0, 1, 2]),
+                "ACTables full tree plus deep code",
+            ),
+            (
+                table(0x0209, over4, &[0, 1, 2, 3, 4]),
+                "ACTables five length-two codes",
+            ),
+            (
+                stated(&stream(&[dht(0x00, [0; 16], 0)])),
+                "JPEGTables DHT no symbols",
+            ),
+            (
+                stated(&stream(&[seg(
+                    0xC4,
+                    &[&[0x00u8][..], &full[..], &[0, 1], &[0x10], &[0u8; 16][..]].concat(),
+                )])),
+                "JPEGTables DHT second table no symbols",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEG Huffman count cases wrong: {bad:?}"
+        );
+    }
 }
