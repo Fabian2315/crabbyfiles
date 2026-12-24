@@ -39,7 +39,9 @@ pub const MAX_PLACEHOLDERS: usize = 32;
 /// Longest palette query, chars.
 pub const MAX_QUERY_CHARS: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries the name and span only, never a
+/// default value (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Placeholder {
     pub name: String,
     pub default: Option<String>,
@@ -47,7 +49,20 @@ pub struct Placeholder {
     pub span: (usize, usize),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for Placeholder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Placeholder")
+            .field("name", &self.name)
+            .field("has_default", &self.default.is_some())
+            .field("span", &self.span)
+            .finish()
+    }
+}
+
+/// `Debug` carries name/counts only, never the body
+/// (which is typed into a live prompt and may carry
+/// secrets) or description (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Snippet {
     pub name: String,
     pub body: String,
@@ -59,13 +74,28 @@ pub struct Snippet {
     pub last_used_ms: u64,
 }
 
+impl std::fmt::Debug for Snippet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snippet")
+            .field("name", &self.name)
+            .field("body_chars", &self.body.chars().count())
+            .field("tags", &self.tags.len())
+            .field("uses", &self.uses)
+            .field("last_used_ms", &self.last_used_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Snippet {
     pub fn new(name: &str, body: &str) -> Result<Self, String> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
             return Err("snippet name must be 1..=80 chars".to_string());
         }
-        if name.chars().any(|c| c.is_control()) {
+        if name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+        {
             return Err("snippet name contains control characters".to_string());
         }
         if body.is_empty() || body.len() > MAX_BODY_BYTES {
@@ -73,6 +103,16 @@ impl Snippet {
         }
         if body.contains('\0') {
             return Err("snippet body contains NUL".to_string());
+        }
+        // The body is typed into a live prompt: ESC/OSC and
+        // spoof-format characters in it are terminal control,
+        // not command text (proof round 9). Tab/newline/CR
+        // stay: multiline bodies are flagged, not banned.
+        if body.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || crate::proof3::is_spoof_format(c)
+        }) {
+            return Err("snippet body contains control characters".to_string());
         }
         // Validate placeholders eagerly so a broken snippet
         // fails at save time, not at 2 a.m. during an incident.
@@ -98,14 +138,20 @@ impl Snippet {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             {
-                return Err(format!("tag '{tag}' has unsupported characters"));
+                // Do not echo the tag: it is exactly the
+                // unsupported (possibly spoof-format) text.
+                return Err("tag has unsupported characters".to_string());
             }
             if !clean.contains(&tag) {
+                // Cap charged as tags arrive (proof round
+                // 4): checking after the loop made a file
+                // with ~500k distinct tags quadratic in
+                // `contains` before rejection.
+                if clean.len() >= 16 {
+                    return Err("at most 16 tags per snippet".to_string());
+                }
                 clean.push(tag);
             }
-        }
-        if clean.len() > 16 {
-            return Err("at most 16 tags per snippet".to_string());
         }
         self.tags = clean;
         Ok(self)
@@ -116,7 +162,8 @@ impl Snippet {
     }
 
     pub fn is_multiline(&self) -> bool {
-        self.body.contains('\n')
+        // CR submits in a terminal exactly like LF.
+        self.body.contains(['\n', '\r'])
     }
 
     /// Frecency score at `now_ms`: uses decayed by age.
@@ -194,7 +241,9 @@ pub fn parse_placeholders(body: &str) -> Result<Vec<Placeholder>, String> {
     Ok(out)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries lengths/names only, never the
+/// expanded text (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Expansion {
     pub text: String,
     /// Placeholders with no supplied value and no default;
@@ -207,6 +256,49 @@ pub struct Expansion {
     pub quoted: Vec<String>,
 }
 
+impl std::fmt::Debug for Expansion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Expansion")
+            .field("text_chars", &self.text.chars().count())
+            .field("missing", &self.missing)
+            .field("multiline", &self.multiline)
+            .field("quoted", &self.quoted)
+            .finish()
+    }
+}
+
+/// Is the placeholder at byte `at` inside single/double
+/// quotes in the template? Small shell-quote scan: backslash
+/// escapes outside single quotes.
+fn placeholder_is_quoted(body: &str, at: usize) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = body[..at].chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            _ => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            },
+        }
+    }
+    quote.is_some()
+}
+
 /// Expand `snippet` with `values`. When `quote_dialect` is
 /// given, supplied values (not defaults, which are part of
 /// the authored template) are quoted for that shell.
@@ -215,17 +307,73 @@ pub fn expand(
     values: &[(&str, &str)],
     quote_dialect: Option<ShellDialect>,
 ) -> Result<Expansion, String> {
+    // Pub fields can be forged past Snippet::new: revalidate
+    // name/body (control/spoof/caps) before the body is
+    // treated as prompt-ready text (proof 14).
+    Snippet::new(&snippet.name, &snippet.body)?;
     let placeholders = parse_placeholders(&snippet.body)?;
+    // A placeholder inside template quotes is not a bare
+    // argument: inserting a quoted value there leaves it
+    // inside the template's quotes, where `$(…)` still
+    // executes in double quotes and a crafted value breaks
+    // out of single quotes (proof round 9). Quoting was
+    // requested precisely to make the value inert, so
+    // refuse rather than pretend.
+    if quote_dialect.is_some() {
+        for ph in &placeholders {
+            // A backslash-escaped placeholder (\${x}) is
+            // not bare either: quoted expansion would emit
+            // \'value' in POSIX shell, a literal quote
+            // followed by the value as live shell (proof 19).
+            let escaped = snippet.body[..ph.span.0]
+                .chars()
+                .rev()
+                .take_while(|c| *c == '\\')
+                .count()
+                % 2
+                == 1;
+            if escaped || placeholder_is_quoted(&snippet.body, ph.span.0) {
+                return Err(format!(
+                    "placeholder '{}' is inside template quotes;                      quoted expansion needs a bare placeholder",
+                    ph.name
+                ));
+            }
+        }
+    }
+    // Bound the expansion: 32 placeholders naming one huge
+    // value must not multiply it into an unbounded insert.
+    const MAX_EXPANSION_BYTES: usize = 256 * 1024;
     let mut out = String::new();
     let mut missing: Vec<String> = Vec::new();
     let mut quoted: Vec<String> = Vec::new();
     let mut cursor = 0usize;
     for ph in &placeholders {
-        out.push_str(&snippet.body[cursor..ph.span.0]);
+        // `$$` collapses only in template literals; a `$$`
+        // inside a supplied value or default is data.
+        out.push_str(&snippet.body[cursor..ph.span.0].replace("$$", "$"));
+        if out.len() > MAX_EXPANSION_BYTES {
+            return Err("snippet expansion exceeds size cap".to_string());
+        }
         match values.iter().find(|(k, _)| *k == ph.name) {
             Some((_, value)) => {
                 if value.contains('\0') {
                     return Err(format!("value for '{}' contains NUL", ph.name));
+                }
+                if value.chars().any(|c| {
+                    (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                        || crate::proof3::is_spoof_format(c)
+                }) {
+                    return Err(format!(
+                        "value for '{}' contains control characters",
+                        ph.name
+                    ));
+                }
+                // Cmd values that cannot be made inert are
+                // refused here too, not just in plan_drop.
+                if quote_dialect == Some(ShellDialect::Cmd) {
+                    if let Some(reason) = crate::drop_quote::cmd_refusal_reason(value) {
+                        return Err(format!("value for '{}': {reason}", ph.name));
+                    }
                 }
                 match quote_dialect {
                     Some(dialect) => {
@@ -248,11 +396,16 @@ pub fn expand(
             },
         }
         cursor = ph.span.1;
+        if out.len() > MAX_EXPANSION_BYTES {
+            return Err("snippet expansion exceeds size cap".to_string());
+        }
     }
-    // $$ -> $ in the literal segments.
-    out.push_str(&snippet.body[cursor..]);
-    let text = out.replace("$$", "$");
-    let multiline = text.contains('\n');
+    out.push_str(&snippet.body[cursor..].replace("$$", "$"));
+    if out.len() > MAX_EXPANSION_BYTES {
+        return Err("snippet expansion exceeds size cap".to_string());
+    }
+    let text = out;
+    let multiline = text.contains(['\n', '\r']);
     Ok(Expansion {
         text,
         missing,
@@ -265,8 +418,21 @@ pub fn expand(
 /// subsequence of `candidate` (case-insensitive). Bonuses for
 /// word starts, camelCase humps, consecutive runs and exact
 /// prefix; penalty for gaps. Higher is better.
+/// Most candidate chars [`fuzzy_score`] examines; a
+/// longer candidate refuses instead of being collected
+/// and scanned whole (proof15).
+pub const MAX_CANDIDATE_CHARS: usize = 8192;
+
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
-    let q: Vec<char> = query.chars().take(MAX_QUERY_CHARS).collect();
+    // Over-cap query refuses (proof15): truncating it
+    // silently matched a query that is not a subsequence
+    // of the candidate.
+    if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS
+        || candidate.chars().take(MAX_CANDIDATE_CHARS + 1).count() > MAX_CANDIDATE_CHARS
+    {
+        return None;
+    }
+    let q: Vec<char> = query.chars().collect();
     if q.is_empty() {
         return Some(0);
     }
@@ -348,10 +514,22 @@ impl SnippetLibrary {
         if self.snippets.len() >= MAX_SNIPPETS {
             return Err(format!("snippet library full (cap {MAX_SNIPPETS})"));
         }
-        if self.get(&snippet.name).is_some() {
-            return Err(format!("duplicate snippet name '{}'", snippet.name));
+        // Revalidate through the constructors: `Snippet`'s
+        // fields are pub, so a forged value can carry a name
+        // or description that injects whole records into
+        // `to_text`, a NUL body, or spoof-format tags that
+        // `Snippet::new`/`with_tags` would have refused
+        // (proof round 9). The stored snippet is the
+        // normalised one; frecency is preserved.
+        let tag_refs: Vec<&str> = snippet.tags.iter().map(|s| s.as_str()).collect();
+        let mut clean = Snippet::new(&snippet.name, &snippet.body)?.with_tags(&tag_refs)?;
+        clean.description = clean_description(&snippet.description)?;
+        clean.uses = snippet.uses;
+        clean.last_used_ms = snippet.last_used_ms;
+        if self.get(&clean.name).is_some() {
+            return Err(format!("duplicate snippet name '{}'", clean.name));
         }
-        self.snippets.push(snippet);
+        self.snippets.push(clean);
         Ok(())
     }
 
@@ -376,7 +554,8 @@ impl SnippetLibrary {
     /// and body/description (1), plus frecency. Empty query
     /// returns everything by frecency, then name.
     pub fn search(&self, query: &str, now_ms: u64, limit: usize) -> Vec<PaletteHit> {
-        let limit = limit.clamp(1, 100);
+        // limit 0 means no hits, not one (proof15).
+        let limit = limit.min(100);
         let mut hits: Vec<PaletteHit> = Vec::new();
         for snippet in &self.snippets {
             let frecency = snippet.frecency(now_ms);
@@ -442,10 +621,26 @@ impl SnippetLibrary {
                 out.push_str(&format!("last_used_ms: {}\n", s.last_used_ms));
             }
             out.push_str("body:\n");
-            out.push_str(&s.body);
-            if !s.body.ends_with('\n') {
-                out.push('\n');
+            // Escape body lines that would read as the record
+            // separator (or an escaped separator): a body
+            // containing `---` used to truncate on reload
+            // (proof round 9).
+            for (i, line) in s.body.split('\n').enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                let bare = line.trim_start_matches('\\');
+                if bare.trim() == "---" {
+                    out.push('\\');
+                }
+                out.push_str(line);
             }
+            // proof21: exactly one record-terminator newline
+            // after the verbatim body, always. Previously a
+            // body ending in newlines lost them on reload
+            // (lines() + pop), turning a submit-twice body
+            // into unsubmitted text.
+            out.push('\n');
         }
         out
     }
@@ -491,6 +686,33 @@ impl SnippetLibrary {
     }
 }
 
+/// Description discipline, shared by import and `add`: the
+/// palette shows it, so it gets the name's control/spoof
+/// refusal (it previously bypassed both), capped at 256
+/// chars as the importer always did.
+fn clean_description(description: &str) -> Result<String, String> {
+    if description
+        .chars()
+        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+    {
+        return Err("snippet description contains control characters".to_string());
+    }
+    Ok(description.chars().take(256).collect())
+}
+
+/// The writer's integer spelling: ASCII digits, no sign, no
+/// leading zero unless the value is exactly `0`. `+5`/`005`
+/// are spellings `to_text` never emits (proof round 9).
+fn parse_canonical_u64(value: &str) -> Option<u64> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
 fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
     let mut name: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
@@ -498,25 +720,45 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
     let mut uses: u64 = 0;
     let mut last_used_ms: u64 = 0;
     let mut body: Option<String> = None;
+    let mut seen: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if line.trim() == "body:" {
-            // Body is verbatim to the end of the record; one
-            // trailing newline (the record terminator) is not
-            // part of it.
-            let mut text = lines[i + 1..].join("\n");
-            if text.ends_with('\n') {
-                text.pop();
-            }
+            // Body is verbatim to the end of the record; the
+            // writer's single terminator newline is not a
+            // line here (lines() already dropped it), so no
+            // trailing newline is popped (proof21).
+            let text = lines[i + 1..]
+                .iter()
+                .map(|line| {
+                    // Inverse of to_text's separator escape.
+                    let bare = line.trim_start_matches('\\');
+                    if line.starts_with('\\') && bare.trim() == "---" {
+                        &line[1..]
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             body = Some(text);
             break;
         }
+        // Never echo the line: it is exactly the hostile text.
         let (key, value) = line
             .split_once(':')
-            .ok_or_else(|| format!("bad snippet field line '{line}'"))?;
+            .ok_or_else(|| "bad snippet field line".to_string())?;
         let value = value.trim();
-        match key.trim() {
+        // Duplicate fields are refused, not last-wins: a
+        // second `name:`/`uses:` silently replacing the first
+        // is how a reviewed record becomes a different one.
+        let key = key.trim();
+        if seen.contains(&key) {
+            return Err(format!("duplicate snippet field '{key}'"));
+        }
+        seen.push(key);
+        match key {
             "name" => name = Some(value.to_string()),
             "tags" => {
                 tags = value
@@ -526,9 +768,9 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                     .collect()
             }
             "description" => description = value.to_string(),
-            "uses" => uses = value.parse().map_err(|_| "bad uses count".to_string())?,
+            "uses" => uses = parse_canonical_u64(value).ok_or("bad uses count".to_string())?,
             "last_used_ms" => {
-                last_used_ms = value.parse().map_err(|_| "bad last_used_ms".to_string())?
+                last_used_ms = parse_canonical_u64(value).ok_or("bad last_used_ms".to_string())?
             }
             // Refused by name: importing a snippet must never
             // import code that runs around it.
@@ -538,7 +780,8 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                     key.trim()
                 ));
             }
-            other => return Err(format!("unknown snippet field '{other}'")),
+            // Do not echo the unknown key either.
+            _other => return Err("unknown snippet field".to_string()),
         }
         i += 1;
     }
@@ -546,7 +789,7 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
     let body = body.ok_or("snippet record without a body")?;
     let tag_refs: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
     let mut snippet = Snippet::new(&name, &body)?.with_tags(&tag_refs)?;
-    snippet.description = description.chars().take(256).collect();
+    snippet.description = clean_description(&description)?;
     snippet.uses = uses;
     snippet.last_used_ms = last_used_ms;
     Ok(snippet)

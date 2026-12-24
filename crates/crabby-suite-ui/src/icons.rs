@@ -148,7 +148,8 @@ impl IconGlyph {
     }
 
     pub fn from_name(s: &str) -> IconGlyph {
-        let s = s.trim().to_ascii_lowercase();
+        // Exact slug only: a padded/case-folded second spelling
+        // is not the canonical name a manifest/catalog wrote.
         IconGlyph::ALL
             .into_iter()
             .find(|g| g.name() == s)
@@ -1091,11 +1092,16 @@ pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Co
 /// `suite:<slug>`, `crabby-<slug>`, bare `<slug>`, and the
 /// explorer's binary name `crabbyfiles`.
 pub fn suite_icon_for_app_id(app_id: &str) -> Option<&'static SuiteIcon> {
+    // Exact forms only (proof175): the crabbyfiles alias does
+    // not chain through a prefix (crabby-crabbyfiles /
+    // suite:crabby-mail are identities no writer emits).
+    if app_id == "crabbyfiles" {
+        return SUITE_ICONS.iter().find(|i| i.slug == "files");
+    }
     let slug = app_id
         .strip_prefix("suite:")
         .or_else(|| app_id.strip_prefix("crabby-"))
         .unwrap_or(app_id);
-    let slug = if slug == "crabbyfiles" { "files" } else { slug };
     SUITE_ICONS.iter().find(|i| i.slug == slug)
 }
 
@@ -1161,10 +1167,30 @@ pub fn draw_app_tile_icon(
 /// installers / `.desktop` Icon= / web use. White line glyph,
 /// same shapes as [`draw_glyph`] simplified to SVG primitives.
 pub fn svg_icon(glyph: IconGlyph, tint: u32, title: &str) -> String {
-    let title = title
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    // The title lands in an attribute (aria-label) and element
+    // text: escape quotes as well as angle brackets, and drop
+    // control/bidi-format characters that corrupt or spoof the
+    // accessible name.
+    let mut escaped = String::with_capacity(title.len().min(1024));
+    for c in title.chars().take(256) {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            c if crate::chrome::is_spoof_char(c) => {}
+            c => escaped.push(c),
+        }
+    }
+    // A spoof/whitespace-only title must not ship a blank
+    // accessible name (proof175).
+    let title = if escaped.trim().is_empty() {
+        "Crabby icon".to_string()
+    } else {
+        escaped
+    };
+    let tint = tint & 0x00ff_ffff;
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" role=\"img\" aria-label=\"{title}\">\n\
          <title>{title}</title>\n\
@@ -1229,7 +1255,8 @@ mod tests {
             assert_eq!(IconGlyph::from_name(g.name()), g);
         }
         assert_eq!(IconGlyph::from_name("nope"), IconGlyph::Generic);
-        assert_eq!(IconGlyph::from_name(" Pin "), IconGlyph::Pin);
+        // proof124: padded/case-folded spellings are not slugs.
+        assert_eq!(IconGlyph::from_name(" Pin "), IconGlyph::Generic);
     }
 
     #[test]
@@ -1305,5 +1332,78 @@ mod tests {
             assert!(svg.is_ascii(), "{} svg not ascii", icon.slug);
         }
         assert!(svg_icon(IconGlyph::Pin, 0, "a<b&c").contains("a&lt;b&amp;c"));
+    }
+
+    #[test]
+    fn proof61_svg_title_cannot_break_out_of_attribute() {
+        // The title lands inside aria-label="...": an unescaped
+        // quote is attribute breakout (inline-SVG script
+        // injection on the website), and bidi/control characters
+        // spoof or corrupt the accessible name. A tint wider
+        // than 24 bits must not emit an invalid 8-digit colour.
+        let svg = svg_icon(
+            IconGlyph::Pin,
+            0xff12_3456,
+            "x\" onload=\"alert(1)\u{202e}\u{0}<&",
+        );
+        assert!(!svg.contains("onload=\""), "{svg}");
+        assert!(svg.contains("&quot;"), "{svg}");
+        assert!(!svg.contains('\u{202e}') && !svg.contains('\u{0}'), "{svg}");
+        assert!(svg.contains("fill=\"#123456\""), "{svg}");
+    }
+
+    #[test]
+    fn proof74_svg_title_strips_isolates_and_is_bounded() {
+        // proof61 stripped embeddings/overrides; bidi isolates,
+        // line/paragraph separators, soft hyphen and deprecated
+        // format chars still spoofed the accessible name, and a
+        // hostile title grew the SVG without bound.
+        let svg = svg_icon(
+            IconGlyph::Pin,
+            0x123456,
+            "Pay\u{2066}now\u{2028}later\u{00ad}\u{180e}\u{206a}",
+        );
+        for c in ['\u{2066}', '\u{2028}', '\u{00ad}', '\u{180e}', '\u{206a}'] {
+            assert!(!svg.contains(c), "svg kept {c:?}: {svg}");
+        }
+        let svg = svg_icon(IconGlyph::Pin, 0x123456, &"x".repeat(100_000));
+        assert!(svg.len() < 2_000, "svg grew to {} bytes", svg.len());
+    }
+}
+
+#[cfg(test)]
+mod proof124_tests {
+    use super::*;
+    #[test]
+    fn proof124_from_name_exact_slug_only() {
+        assert_eq!(IconGlyph::from_name("folder"), IconGlyph::Folder);
+        for bad in [" Folder ", "FOLDER", "folder\n", "fol\u{202e}der", ""] {
+            assert_eq!(IconGlyph::from_name(bad), IconGlyph::Generic, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    #[test]
+    fn proof175_app_id_alias_not_chained_and_svg_title_never_blank() {
+        // Exact forms only: chaining crabby- + crabbyfiles alias
+        // minted a suite identity no writer emits.
+        assert!(suite_icon_for_app_id("crabby-crabbyfiles").is_none());
+        assert!(suite_icon_for_app_id("suite:crabby-mail").is_none());
+        assert_eq!(suite_icon_for_app_id("crabbyfiles").unwrap().slug, "files");
+        assert_eq!(suite_icon_for_app_id("crabby-mail").unwrap().slug, "mail");
+        // A spoof/whitespace-only title must not ship a blank
+        // accessible name.
+        for title in ["", "   ", "\u{202e}\u{200b}", "\u{a0}"] {
+            let svg = svg_icon(IconGlyph::Mail, 0x123456, title);
+            assert!(
+                svg.contains("aria-label=\"Crabby icon\""),
+                "{title:?}: {svg}"
+            );
+            assert!(svg.contains("<title>Crabby icon</title>"), "{title:?}");
+        }
+        assert!(svg_icon(IconGlyph::Mail, 0, "Mail").contains("aria-label=\"Mail\""));
     }
 }

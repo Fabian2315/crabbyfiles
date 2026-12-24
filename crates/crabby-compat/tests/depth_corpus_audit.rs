@@ -192,7 +192,7 @@ fn client_inbound_is_held_to_the_wire_contract() {
         guest_to_host: false,
         name: "a.bin".into(),
         size: 600_000,
-        sha256: [0; 32],
+        sha256: [7; 32],
     })
     .unwrap();
     s.check_outbound(&AgentMessage::FileAccept { transfer_id: 2 })
@@ -245,7 +245,7 @@ fn client_refused_outbound_chunk_does_not_consume_its_offset() {
         guest_to_host: true,
         name: "a.bin".into(),
         size: 600_000,
-        sha256: [0; 32],
+        sha256: [7; 32],
     })
     .unwrap();
     s.accept_inbound(&AgentMessage::FileAccept { transfer_id: 7 })

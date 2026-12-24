@@ -122,7 +122,10 @@ the banner toast are opaque in every theme). Tabs:
   expired, cleared, action, suppressed), clearable behind a
   confirmation.
 - **Apps** — per-app toggles: allowed, banners, banners in
-  Focus, keep history.
+  Focus, keep history, digest (opt an app out of the
+  silenced-notification summary), sound (banner silently;
+  see the sound rule below). The details dialog shows the
+  sound decision recorded for that item.
 - **Platform** — honest bridge status (see below).
 
 Keyboard: Tab cycles tabs, Up/Down move selection, Enter
@@ -147,6 +150,87 @@ Mouse wheel scrolls lists.
 - Unknown apps are allowed on first post (OS convention) and
   appear in Apps to be tightened. This is separate from the
   agent API, which is deny-by-default.
+- Silenced notifications (focus / DND / quiet hours /
+  banners-off) also queue into a bounded, title-only digest
+  (`src/digest.rs`): policy interval (default 1h), flush
+  threshold (20) and max age (7d), per-app/total caps with
+  oldest-non-critical eviction, grouped summary rendering
+  (critical groups first, repeat counts, bounded body, no
+  body text ever). Handling the live item (read, dismiss,
+  action, clear, expiry) removes it from the digest;
+  transient items never queue. The queue and policy persist
+  in the shared store (`digestcfg`/`digest` lines, older
+  binaries skip them) and three-way merge with deletion
+  winning and policy conflicts resolving restrictively.
+  This is the center-side queue for its own store; the shell
+  crate's scheduled-digest planner is a separate surface and
+  the two are not unified yet. Delivery is wired:
+  `Center::deliver_due_digest` runs on the GUI tick (a due
+  summary banners as one `crabby-digest` notification once
+  no focus mode is in effect — automatic delivery defers
+  under focus/DND rather than banner-ing into it), from the
+  Inbox digest card's "Show digest now", from the CLI
+  (`--digest status|flush|on|off`, `--digest-interval`,
+  `--digest-threshold`, `--digest-max-age`), headlessly
+  (`--digest-daemon` / `--digest-once`, see Honest limits),
+  and from the
+  agent facade (`digest_status` counts-only,
+  `set_digest_policy`, `flush_digest`). The summary obeys
+  its own Apps row (banners-off delivers silently, blocked
+  drains nothing) and never re-queues itself. Per-app
+  opt-out is the Apps "Digest" toggle
+  (`AppPermission::digest`, `--digest-opt-out <app-id>`,
+  agent `set_app_permission` field `digest`): opted-out
+  apps never queue and opting out drops their queued
+  entries; it persists as `digestoptout` store lines (older
+  binaries skip them and keep the permission row) and a
+  merge conflict resolves to opted-out.
+- Sound is decided at post time and recorded on the item
+  (`SoundDecision`): only a banner may make sound, the
+  per-app Sound toggle (`AppPermission::sound`, default on,
+  Apps tab, `--sound-off`/`--sound-on <app-id>`, agent
+  `set_app_permission` field `sound`) beats critical
+  urgency, focus/quiet/banners-off silencing is silent too,
+  and the freedesktop `suppress-sound` / `sound-name` hints
+  are consumed (wrong-typed or duplicated hints refused
+  like the other consumed hints; the requested name is
+  bounded/sanitised and stored with the decision). It
+  persists as `soundoff` / `itemsound` store lines (older
+  binaries skip them; a pre-sound store loads items as
+  "no sound decision recorded", never a fabricated play)
+  and a merge conflict resolves to sound off. Toggling
+  applies to future posts only; live items keep the
+  decision they posted with.
+- The sound engine (`src/sound.rs`) plays that decision at
+  every post site (GUI test post, `--serve-dbus` Notify,
+  one-shot `--post`): a freedesktop theme sound when the
+  sender named a resolvable one (strict name grammar,
+  theme-root containment, size cap; unresolvable names fall
+  back to the chime, never to an arbitrary path), else a
+  pure-Rust synthesised chime (one/two/three tones by
+  urgency, amplitude-capped). Playback spawns one
+  allowlisted OS player with fixed argv and no shell —
+  Linux `paplay`/`pw-cat`/`aplay` (raw PCM pipe or theme
+  file), macOS `afplay`, Windows fixed-script SoundPlayer
+  with the path via environment — coalesces bursts (one
+  sound per 900ms, 300ms for critical), and reports honest
+  outcomes (played via X / coalesced / no player / failed).
+  `--sound-test low|normal|critical [--sound-name NAME]`
+  auditions it; `--no-sound` or
+  `CRABBY_NOTIFICATIONS_SOUND=off` disables it per process;
+  demo/render never play. The D-Bus `sound` capability is
+  advertised only when the engine is enabled and a player
+  exists on the host. Volume / output-device selection:
+  `--sound-volume 0..=100` and `--sound-device NAME`
+  (env `CRABBY_NOTIFICATIONS_SOUND_VOLUME` / `_DEVICE`),
+  applied exactly once per plan — player-side where
+  supported (`paplay --volume/--device`, `pw-play`/`pw-cat`
+  `--volume/--target`, `aplay -D`, `afplay -v`), otherwise
+  by scaling the synthesised chime; combinations a player
+  cannot honour (theme wav via Windows `SoundPlayer`,
+  device selection on macOS/Windows) are labelled in the
+  outcome instead of silently claimed. Volume 0 is silence
+  (no player spawned, no `sound` capability).
 
 ## Semantic agent API
 
@@ -191,9 +275,43 @@ library facade, not a network endpoint.
   freedesktop spec has no app authentication; this stops
   casual impersonation and privilege inheritance, it does
   not prove provenance.
-- No sound engine yet, so there are no per-app sound settings.
-- Quiet-hours/schedule clock uses a fixed local UTC offset
-  (env / system `date`, `--offset-min` override); there is no
-  timezone database, so DST transitions are not applied.
+- Sound playback depends on an allowlisted OS player being
+  installed (`paplay`/`pw-cat`/`aplay`, `afplay`, or Windows
+  PowerShell); without one the outcome is an honest
+  "no allowlisted player" and nothing is heard. Theme
+  sounds are oga/ogg/wav files handed to the player as-is
+  (no decoding here); the built-in chime is the fallback.
+  Playback is fire-and-forget from the GUI/D-Bus loop (the
+  player is reaped on a helper thread and stopped past
+  15s), so a player that fails after spawn is logged by
+  exit status, not surfaced in the banner. Not yet verified
+  on real Windows/macOS hardware or a real PipeWire/ALSA
+  desktop.
+- The digest delivers on the GUI tick, on an explicit flush
+  (`--digest flush`, agent `flush_digest`), or headlessly:
+  `--digest-daemon` (single-instance per store, bounded
+  poll, wakes for a due digest, error backoff, counts-only
+  logging) and `--digest-once` (one tick for cron/systemd
+  timers, `--digest-dry-run` reports without writing) run
+  the same expire/wake/non-forced-deliver tick against the
+  shared store, so a summary due while the GUI is closed
+  still lands. Nothing installs or supervises the daemon
+  (no systemd unit / LaunchAgent / Windows service) and
+  delivery is into the Crabby store, not an OS toast. The
+  suite agent bus does not yet expose the facade digest
+  verbs, and the shell scheduled-digest planner is not
+  unified with this queue.
+- Quiet-hours/schedule clock is DST-aware (`src/tz.rs`):
+  pure-Rust TZif v1-v4 reader + POSIX footer rules over the
+  host zoneinfo, resolved `--tz NAME` > `--offset-min` >
+  `CRABBY_TZ_OFFSET_SECS` > `TZ` (name or POSIX rule) >
+  `/etc/localtime` > fixed offset from system `date`. The
+  GUI/D-Bus/post paths re-evaluate the offset every tick /
+  post, so a DST transition applies without a restart.
+  Limits: no bundled tzdata (hosts without zoneinfo files,
+  e.g. stock Windows, fall back to the fixed offset unless
+  `TZ` carries a POSIX rule), leap seconds are validated
+  but not applied, and a POSIX DST name without start/end
+  rules is refused rather than guessed.
 
 See `docs/NOTIFICATIONS.md` for the full design.

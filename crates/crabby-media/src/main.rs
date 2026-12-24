@@ -438,8 +438,7 @@ impl App {
                                     now_secs(),
                                 )
                             {
-                                app.status =
-                                    format!("{} - autoplay on launch", app.status);
+                                app.status = format!("{} - autoplay on launch", app.status);
                             }
                         }
                         Err(e) => {
@@ -605,7 +604,9 @@ impl App {
                 self.mark_state_dirty();
             }
             5 if self.view == View::Playlists => self.export_selected_playlist(PlaylistFormat::M3u),
-            6 if self.view == View::Playlists => self.export_selected_playlist(PlaylistFormat::Xspf),
+            6 if self.view == View::Playlists => {
+                self.export_selected_playlist(PlaylistFormat::Xspf)
+            }
             4 if self.view == View::Playlists && !self.playlists.is_empty() => {
                 self.playlist_selected = (self.playlist_selected + 1) % self.playlists.len();
                 self.scroll = 0;
@@ -636,9 +637,19 @@ impl App {
         let stem: String = playlist
             .name
             .chars()
-            .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
-        let stem = if stem.trim_matches('-').is_empty() { "playlist".to_string() } else { stem };
+        let stem = if stem.trim_matches('-').is_empty() {
+            "playlist".to_string()
+        } else {
+            stem
+        };
         let mut out = cwd.join(format!("{stem}.{}", format.extension()));
         let mut n = 1;
         while out.exists() {
@@ -650,11 +661,7 @@ impl App {
                 "Exported {} tracks to {}{}",
                 report.written,
                 out.display(),
-                if report.skipped_dangling > 0 {
-                    format!(" ({} dangling skipped)", report.skipped_dangling)
-                } else {
-                    String::new()
-                }
+                report.loss_summary()
             ),
             Err(e) => format!("Playlist export failed: {e}"),
         };
@@ -3711,25 +3718,26 @@ fn probe(
                     let mut dump_bytes = 0u64;
                     let mut dump_error: Option<std::io::Error> = None;
                     let (mut frames, mut peak, mut sum_sq) = (0u64, 0.0f32, 0.0f64);
-                    let mut account = |samples: &[f32],
-                                       dump_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
-                                       dump_bytes: &mut u64,
-                                       dump_error: &mut Option<std::io::Error>| {
-                        use std::io::Write;
-                        frames += (samples.len() / channels) as u64;
-                        for &s in samples {
-                            peak = peak.max(s.abs());
-                            sum_sq += (s as f64) * (s as f64);
-                            if let Some(w) = dump_writer.as_mut() {
-                                if dump_error.is_none() {
-                                    match w.write_all(&s.to_le_bytes()) {
-                                        Ok(()) => *dump_bytes += 4,
-                                        Err(e) => *dump_error = Some(e),
+                    let mut account =
+                        |samples: &[f32],
+                         dump_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+                         dump_bytes: &mut u64,
+                         dump_error: &mut Option<std::io::Error>| {
+                            use std::io::Write;
+                            frames += (samples.len() / channels) as u64;
+                            for &s in samples {
+                                peak = peak.max(s.abs());
+                                sum_sq += (s as f64) * (s as f64);
+                                if let Some(w) = dump_writer.as_mut() {
+                                    if dump_error.is_none() {
+                                        match w.write_all(&s.to_le_bytes()) {
+                                            Ok(()) => *dump_bytes += 4,
+                                            Err(e) => *dump_error = Some(e),
+                                        }
                                     }
                                 }
                             }
-                        }
-                    };
+                        };
                     loop {
                         buf.clear();
                         match dec.read_frames(&mut buf, 16384) {
@@ -3738,7 +3746,12 @@ fn probe(
                                     converted.clear();
                                     r.finish(&mut converted);
                                     let tail = std::mem::take(&mut converted);
-                                    account(&tail, &mut dump_writer, &mut dump_bytes, &mut dump_error);
+                                    account(
+                                        &tail,
+                                        &mut dump_writer,
+                                        &mut dump_bytes,
+                                        &mut dump_error,
+                                    );
                                 }
                                 break;
                             }
@@ -3747,10 +3760,20 @@ fn probe(
                                     converted.clear();
                                     r.process(&buf, &mut converted);
                                     let chunk = std::mem::take(&mut converted);
-                                    account(&chunk, &mut dump_writer, &mut dump_bytes, &mut dump_error);
+                                    account(
+                                        &chunk,
+                                        &mut dump_writer,
+                                        &mut dump_bytes,
+                                        &mut dump_error,
+                                    );
                                 } else {
                                     let chunk = std::mem::take(&mut buf);
-                                    account(&chunk, &mut dump_writer, &mut dump_bytes, &mut dump_error);
+                                    account(
+                                        &chunk,
+                                        &mut dump_writer,
+                                        &mut dump_bytes,
+                                        &mut dump_error,
+                                    );
                                 }
                             }
                             Err(e) => {
@@ -3771,10 +3794,7 @@ fn probe(
                     println!("decoded {frames} frames, peak {peak:.4}, rms {rms:.4}");
                     if let Some(out) = dump_pcm {
                         use std::io::Write;
-                        let flushed = dump_writer
-                            .take()
-                            .map(|mut w| w.flush())
-                            .unwrap_or(Ok(()));
+                        let flushed = dump_writer.take().map(|mut w| w.flush()).unwrap_or(Ok(()));
                         match dump_error.or_else(|| flushed.err()) {
                             None => println!(
                                 "wrote {} f32le PCM bytes to {}",
@@ -4170,9 +4190,17 @@ fn playlist_cli(args: &[String]) -> i32 {
                 f.write_all(exported.text.as_bytes())
             });
         match write_result {
-            Ok(()) => println!("exported {} tracks to {}", exported.written, out.display()),
+            Ok(()) => println!(
+                "exported {} tracks to {}{}",
+                exported.written,
+                out.display(),
+                exported.loss_summary()
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                eprintln!("crabby-media: {} already exists; not overwriting", out.display());
+                eprintln!(
+                    "crabby-media: {} already exists; not overwriting",
+                    out.display()
+                );
                 return 1;
             }
             Err(e) => {
@@ -4231,9 +4259,7 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
                     .parse()
                     .map_err(|_| format!("--resample needs a rate in Hz, got {value:?}"))?;
                 if !(4_000..=768_000).contains(&rate) {
-                    return Err(format!(
-                        "--resample rate {rate} Hz outside 4000..=768000"
-                    ));
+                    return Err(format!("--resample rate {rate} Hz outside 4000..=768000"));
                 }
                 parsed.resample = Some(rate);
             }
@@ -4549,9 +4575,8 @@ mod tests {
     }
     #[test]
     fn probe_args_are_strict() {
-        let ok = |v: &[&str]| {
-            parse_probe_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-        };
+        let ok =
+            |v: &[&str]| parse_probe_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert!(ok(&["--probe", "a.wav"]).is_ok());
         assert!(ok(&["--probe", "a.wav", "--resample", "48000"]).is_ok());
         for bad in [

@@ -180,8 +180,13 @@ impl BigDecimal {
     /// Parse `[-]digits[.digits][e[-]digits]` (also `.5`,
     /// `5.`). Digit count and final scale are capped.
     pub fn parse(text: &str) -> Option<BigDecimal> {
+        // Cap before trimming: whitespace padding must not
+        // bypass the length limit (100k spaces + "1" parsed).
+        if text.len() > MAX_DECIMAL_DIGITS + 32 {
+            return None;
+        }
         let text = text.trim();
-        if text.is_empty() || text.len() > MAX_DECIMAL_DIGITS + 32 {
+        if text.is_empty() {
             return None;
         }
         let (mantissa, exp) = match text.find(['e', 'E']) {
@@ -300,6 +305,10 @@ impl BigDecimal {
     }
 
     fn aligned(&self, scale: i32) -> Option<BigInt> {
+        self.aligned_capped(scale, MAX_DECIMAL_DIGITS)
+    }
+
+    fn aligned_capped(&self, scale: i32, max_digits: usize) -> Option<BigInt> {
         let shift = scale.checked_sub(self.scale)?;
         if shift < 0 {
             return None;
@@ -311,7 +320,7 @@ impl BigDecimal {
             return Some(BigInt::zero());
         }
         // Refuse before allocating a coefficient past the cap.
-        if decimal_digits(&self.coeff) + shift as usize > MAX_DECIMAL_DIGITS {
+        if decimal_digits(&self.coeff) + shift as usize > max_digits {
             return None;
         }
         self.coeff.mul(&pow10(shift as u32)?)
@@ -320,10 +329,19 @@ impl BigDecimal {
     /// Exact sum; `None` if the exact result needs more
     /// than [`MAX_DECIMAL_DIGITS`] digits.
     pub fn add(&self, other: &BigDecimal) -> Option<BigDecimal> {
+        self.add_capped(other, MAX_DECIMAL_DIGITS)
+    }
+
+    /// Sum with a caller-supplied coefficient digit cap, for
+    /// guard-precision intermediates in the transcendentals
+    /// (exp's work value carries int_digits + scale + 20
+    /// coefficient digits, past the public cap, although the
+    /// requested result is well inside it).
+    fn add_capped(&self, other: &BigDecimal, max_digits: usize) -> Option<BigDecimal> {
         let scale = self.scale.max(other.scale);
-        let a = self.aligned(scale)?;
-        let b = other.aligned(scale)?;
-        BigDecimal::normalised(a.add(&b)?, scale)
+        let a = self.aligned_capped(scale, max_digits)?;
+        let b = other.aligned_capped(scale, max_digits)?;
+        BigDecimal::normalised_capped(a.add(&b)?, scale, max_digits)
     }
 
     pub fn sub(&self, other: &BigDecimal) -> Option<BigDecimal> {
@@ -353,6 +371,15 @@ impl BigDecimal {
     /// result may normalise to fewer). Negative scales round
     /// to tens/hundreds/…
     pub fn quantize(&self, scale: i32, mode: RoundingMode) -> Option<BigDecimal> {
+        self.quantize_capped(scale, mode, MAX_DECIMAL_DIGITS)
+    }
+
+    fn quantize_capped(
+        &self,
+        scale: i32,
+        mode: RoundingMode,
+        max_digits: usize,
+    ) -> Option<BigDecimal> {
         if !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale) {
             return None;
         }
@@ -375,11 +402,11 @@ impl BigDecimal {
                 RoundingMode::Floor => i64::from(sign < 0) * -1,
                 RoundingMode::Ceiling => i64::from(sign > 0),
             };
-            return BigDecimal::normalised(BigInt::from_i64(rounded), scale);
+            return BigDecimal::normalised_capped(BigInt::from_i64(rounded), scale, max_digits);
         }
         let divisor = pow10(drop)?;
         let rounded = round_div(&self.coeff, &divisor, mode)?;
-        BigDecimal::normalised(rounded, scale)
+        BigDecimal::normalised_capped(rounded, scale, max_digits)
     }
 
     /// Quotient rounded to `scale` fractional digits.
@@ -399,28 +426,129 @@ impl BigDecimal {
         mode: RoundingMode,
         cap: usize,
     ) -> Option<BigDecimal> {
+        self.div_capped_digits(other, scale, mode, cap, MAX_DECIMAL_DIGITS)
+    }
+
+    fn div_capped_digits(
+        &self,
+        other: &BigDecimal,
+        scale: usize,
+        mode: RoundingMode,
+        cap: usize,
+        max_digits: usize,
+    ) -> Option<BigDecimal> {
         if other.is_zero() || scale > cap {
             return None;
         }
         // coeff_result = round(a.coeff · 10^(b.scale - a.scale
         // + scale) / b.coeff)
         let shift = other.scale as i64 - self.scale as i64 + scale as i64;
-        let (num, den) = if shift >= 0 {
-            if shift > MAX_DECIMAL_DIGITS as i64 {
-                return None;
+        if shift > MAX_DECIMAL_DIGITS as i64 {
+            // The quotient coefficient needs about
+            // shift + digits(a) - digits(b) digits: when the
+            // divisor coefficient is itself thousands of
+            // digits, a representable non-terminating
+            // quotient was refused for shift alone. Take the
+            // direct path when the estimated coefficient (and
+            // the materialised numerator) fit; otherwise the
+            // exact quotient may still terminate with trailing
+            // zeros that normalisation folds into the scale:
+            // 1 / 1e-10000 = 1e10000 is coeff 1, scale -10000,
+            // well inside the caps.
+            let est = shift + decimal_digits(&self.coeff) as i64
+                - decimal_digits(&other.coeff) as i64
+                + 1;
+            let numerator_digits = shift + decimal_digits(&self.coeff) as i64;
+            if est > max_digits as i64 || numerator_digits > 4_500 {
+                return self.div_exact_terminating(other, scale, mode);
             }
+        }
+        if shift < 0 {
+            let t = -shift;
+            let da = decimal_digits(&self.coeff) as i64;
+            // |q| < 10^(da - t): once t > da the quotient is
+            // under a tenth of the last kept place and the
+            // rounding decision is direct (1e-10000 / 1 at
+            // scale 1000 is rounded zero, not a refusal).
+            // Materialising 10^t for t up to 20000 would
+            // also blow the BigInt limb cap.
+            if t > da {
+                let sign = (self.signum() * other.signum()) as i64;
+                let rounded = match mode {
+                    RoundingMode::Down | RoundingMode::HalfEven | RoundingMode::HalfUp => 0,
+                    RoundingMode::Up => sign,
+                    RoundingMode::Floor => i64::from(sign < 0) * -1,
+                    RoundingMode::Ceiling => i64::from(sign > 0),
+                };
+                return BigDecimal::normalised(BigInt::from_i64(rounded), scale as i32);
+            }
+        }
+        let (num, den) = if shift >= 0 {
             (self.coeff.mul(&pow10(shift as u32)?)?, other.coeff.clone())
         } else {
-            if -shift > MAX_DECIMAL_DIGITS as i64 {
-                return None;
-            }
             (
                 self.coeff.clone(),
                 other.coeff.mul(&pow10((-shift) as u32)?)?,
             )
         };
         let q = round_div(&num, &den, mode)?;
-        BigDecimal::normalised(q, scale as i32)
+        BigDecimal::normalised_capped(q, scale as i32, max_digits)
+    }
+
+    /// Exact quotient when it terminates in decimal (the
+    /// reduced denominator has only factors 2 and 5),
+    /// quantised to `scale`. Used for shifts too large to
+    /// materialise, where the normalised result can still
+    /// be small. `None` if the quotient does not terminate
+    /// (its coefficient genuinely exceeds the digit cap).
+    fn div_exact_terminating(
+        &self,
+        other: &BigDecimal,
+        scale: usize,
+        mode: RoundingMode,
+    ) -> Option<BigDecimal> {
+        if self.is_zero() {
+            return Some(BigDecimal::zero());
+        }
+        let g = self.coeff.abs().gcd(&other.coeff.abs())?;
+        let num = self.coeff.divmod(&g)?.0;
+        let mut den = other.coeff.divmod(&g)?.0.abs();
+        // Strip factors 2 and 5 from the denominator,
+        // counting how many of each must be balanced in
+        // the numerator to reach a power of ten.
+        let (mut twos, mut fives) = (0i64, 0i64);
+        for (factor, count) in [(2i64, &mut twos), (5i64, &mut fives)] {
+            let f = BigInt::from_i64(factor);
+            loop {
+                let (q, r) = den.divmod(&f)?;
+                if !r.is_zero() {
+                    break;
+                }
+                den = q;
+                *count += 1;
+                if *count > 20_000 {
+                    return None;
+                }
+            }
+        }
+        if den != BigInt::one() {
+            return None;
+        }
+        let places = twos.max(fives);
+        let mut coeff = num;
+        if places > twos {
+            coeff = coeff.mul(&BigInt::from_i64(2).pow((places - twos) as u32)?)?;
+        }
+        if places > fives {
+            coeff = coeff.mul(&BigInt::from_i64(5).pow((places - fives) as u32)?)?;
+        }
+        // value = coeff * 10^-(places + self.scale - other.scale)
+        let exact_scale = places + self.scale as i64 - other.scale as i64;
+        if !(-(MAX_DECIMAL_SCALE as i64)..=(MAX_DECIMAL_SCALE as i64)).contains(&exact_scale) {
+            return None;
+        }
+        let exact = BigDecimal::normalised(coeff, exact_scale as i32)?;
+        exact.quantize(scale as i32, mode)
     }
 
     /// `1/self` to `scale` fractional digits.
@@ -442,8 +570,20 @@ impl BigDecimal {
         }
         let n = exp.unsigned_abs();
         // Estimate result digits before doing the work.
-        let est = decimal_digits(&self.coeff) as u64 * n as u64;
+        // The coefficient is normalised (no trailing
+        // zeros), so coeff +/-1 powers stay one digit at
+        // any exponent: 1^10000 and 10^10000 (coeff 1,
+        // scale -10000) are representable and were refused
+        // by charging the full digit count per power.
+        // (digits-1)*n+1 is the tight bound, as in
+        // BigInt::pow.
+        let est = (decimal_digits(&self.coeff) as u64 - 1) * n as u64 + 1;
         if est > MAX_DECIMAL_DIGITS as u64 {
+            return None;
+        }
+        // Result scale must also fit before doing the work.
+        let result_scale_pre = self.scale.checked_mul(n as i32)?;
+        if !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&result_scale_pre) {
             return None;
         }
         let coeff = self.coeff.pow(n)?;
@@ -468,7 +608,35 @@ impl BigDecimal {
             return Some(BigDecimal::zero());
         }
         // Want q ≈ sqrt(coeff · 10^(2·scale - self.scale)).
+        // A very negative self.scale (huge integer part)
+        // makes q itself huge: past the coefficient digit
+        // cap the root is representable only when it is
+        // exact with a small coefficient, e.g.
+        // sqrt(1e10000) = 1e5000 (coeff 1, scale -5000).
+        // Factoring a power of ten out and rooting the
+        // reduced value at the requested scale instead
+        // discarded integer precision: sqrt(1000) read 30,
+        // because the reduced root needs `scale + t`
+        // fractional digits, not `scale`.
         let shift = 2 * scale as i64 - self.scale as i64;
+        if shift >= 0 {
+            let q_digits = (decimal_digits(&self.coeff) + shift as usize).div_ceil(2);
+            if q_digits > MAX_DECIMAL_DIGITS {
+                // q = sqrt(coeff)·10^(shift/2) for even
+                // shift, sqrt(10·coeff)·10^((shift-1)/2)
+                // for odd; exact only for a perfect square.
+                let (radicand, half) = if shift % 2 == 0 {
+                    (self.coeff.clone(), shift / 2)
+                } else {
+                    (self.coeff.mul(&BigInt::from_i64(10))?, (shift - 1) / 2)
+                };
+                let root = radicand.isqrt()?;
+                if root.mul(&root)? != radicand {
+                    return None; // coefficient would exceed the cap
+                }
+                return BigDecimal::normalised(root, (scale as i64 - half) as i32);
+            }
+        }
         // Work with one guard digit, then round down a digit
         // with the requested mode using exact remainder info:
         // compute r = isqrt(coeff · 10^(shift+2)) so the true
@@ -482,8 +650,10 @@ impl BigDecimal {
             // Allow the guard form past the coefficient digit
             // cap so sqrt(2) at the maximum scale works: the
             // scaled integer is an intermediate, and the
-            // result is still digit-capped by `normalised`.
-            if guard_shift > 2 * MAX_DECIMAL_PRECISION as i64 + 2 {
+            // result is still digit-capped below. The
+            // q_digits check above bounds the scaled integer
+            // to about twice the coefficient cap.
+            if decimal_digits(&self.coeff) + guard_shift as usize > 2 * MAX_DECIMAL_DIGITS + 2 {
                 return None;
             }
             (self.coeff.mul(&pow10(guard_shift as u32)?)?, false)
@@ -506,7 +676,11 @@ impl BigDecimal {
         let rem = scaled.sub(&root.mul(&root)?)?;
         let sticky = !rem.is_zero() || dropped;
         let q = round_div_sticky(&root, &BigInt::from_i64(10), mode, sticky, true)?;
-        BigDecimal::normalised(q, scale as i32)
+        // Rounding may carry q to a power of ten one digit
+        // past the cap; normalising strips those zeros, so
+        // cap the stripped coefficient, not the raw q.
+        let result = BigDecimal::normalised_capped(q, scale as i32, MAX_DECIMAL_DIGITS + 1)?;
+        (decimal_digits(&result.coeff) <= MAX_DECIMAL_DIGITS).then_some(result)
     }
 
     pub fn floor(&self) -> Option<BigDecimal> {
@@ -542,7 +716,16 @@ impl BigDecimal {
         if approx.abs() > 2_300.0 {
             return None; // result would exceed the digit cap
         }
-        let work = scale + 20;
+        // Guard digits must cover the integer part too:
+        // exp(100) at scale 0 needs ~44 integer digits
+        // correct, and 20 fractional guard digits left it
+        // wrong after ~24 digits.
+        let int_digits = if approx > 0.0 {
+            (approx / std::f64::consts::LN_10).floor() as usize + 1
+        } else {
+            0
+        };
+        let work = scale + int_digits + 20;
         let mut halvings = 0u32;
         let mut x = self.clone();
         let half = BigDecimal::parse("0.5")?;
@@ -557,24 +740,27 @@ impl BigDecimal {
         let mut sum = BigDecimal::one();
         let mut term = BigDecimal::one();
         for k in 1..=10_000i64 {
-            term = term.mul_capped(&x, 4_096)?.div_capped(
+            term = term.mul_capped(&x, 4_096)?.div_capped_digits(
                 &BigDecimal::from_i64(k),
                 work,
                 RoundingMode::HalfEven,
-                cap + 20,
+                work.max(cap + 20),
+                4_096,
             )?;
             if term.is_zero() {
                 break;
             }
-            sum = sum.add(&term)?;
+            sum = sum.add_capped(&term, 4_096)?;
             if k == 10_000 {
                 return None;
             }
         }
         for _ in 0..halvings {
-            sum = sum
-                .mul_capped(&sum, 4_096)?
-                .quantize(work as i32, RoundingMode::HalfEven)?;
+            sum = sum.mul_capped(&sum, 4_096)?.quantize_capped(
+                work as i32,
+                RoundingMode::HalfEven,
+                4_096,
+            )?;
         }
         sum.quantize(scale as i32, RoundingMode::HalfEven)
     }
@@ -606,7 +792,22 @@ impl BigDecimal {
             }
         }
         while m.cmp(&lo) == Ordering::Less {
-            m = m.mul(&two)?;
+            // Quantise to work precision each step: exact
+            // doubling of 1e-10000 grows the coefficient by
+            // a digit every few steps and blows the digit
+            // cap long before reaching [0.75, 1.5), while
+            // the downward reduction (division at work
+            // scale) never did — ln(1e-10000) refused,
+            // ln(1e10000) worked.
+            m = m.mul_capped(&two, 4_096)?;
+            // Keep work+5 significant digits (quantising
+            // to `work` fractional digits would round a
+            // tiny m to zero outright).
+            let digits = decimal_digits(&m.coeff) as i32;
+            let keep = work as i32 + 5;
+            if digits > keep {
+                m = m.quantize(m.scale - (digits - keep), RoundingMode::HalfEven)?;
+            }
             k -= 1;
             if k < -100_000 {
                 return None;
@@ -629,9 +830,26 @@ impl BigDecimal {
         }
         let work = scale + 20;
         let l = self.ln_capped(work, MAX_DECIMAL_PRECISION + 20)?;
-        let product = l
-            .mul_capped(exp, 4_096)?
-            .quantize(work as i32, RoundingMode::HalfEven)?;
+        // Trim the exponent to work+25 significant digits
+        // (and scale): 2^(1e-10000) rounds to 1 at scale
+        // 1000, but the guard multiply produced scale 11020
+        // and refused before quantize could bring it back.
+        // |ln self| < 30000, so digits past work+25 cannot
+        // move the product at work precision.
+        let keep = work + 25;
+        let exp_trim = if exp.scale > keep as i32 {
+            exp.quantize(keep as i32, RoundingMode::HalfEven)?
+        } else if decimal_digits(&exp.coeff) > keep {
+            let drop = decimal_digits(&exp.coeff) - keep;
+            exp.quantize(exp.scale - drop as i32, RoundingMode::HalfEven)?
+        } else {
+            exp.clone()
+        };
+        let product = l.mul_capped(&exp_trim, 4_096)?.quantize_capped(
+            work as i32,
+            RoundingMode::HalfEven,
+            4_096,
+        )?;
         product.exp(scale)
     }
 }
@@ -916,7 +1134,16 @@ impl FuncKind {
 /// exact rational constants (plus `pi`/`e` as named
 /// constants). Construct via [`Expr::parse`] or the
 /// constructor helpers; transforms return simplified trees.
-#[derive(Debug, Clone, PartialEq)]
+/// `Clone` and `Drop` are manual and iterative: a hand-built
+/// tree can be far deeper than `MAX_EXPR_DEPTH` (the variants
+/// are public), and derived clone/drop recursed until the
+/// process aborted -- including inside `simplify`'s own
+/// depth guard. `Debug` and `PartialEq` are likewise manual
+/// and iterative (proof18): derived versions aborted when a
+/// deep tree was formatted or compared, e.g. inside an
+/// `assert_eq!` failure message. `Debug` matches the derived
+/// compact form; the alternate `{:#?}` form prints the same
+/// compact text rather than pretty-printing.
 pub enum Expr {
     Const(Rational),
     Pi,
@@ -929,6 +1156,200 @@ pub enum Expr {
     Div(Box<Expr>, Box<Expr>),
     Pow(Box<Expr>, Box<Expr>),
     Func(FuncKind, Box<Expr>),
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Expr {
+        // Iterative post-order rebuild.
+        let mut stack: Vec<(&Expr, bool)> = vec![(self, false)];
+        let mut done: Vec<Expr> = Vec::new();
+        while let Some((e, visited)) = stack.pop() {
+            if visited {
+                let rebuilt = match e {
+                    Expr::Neg(_) => Expr::Neg(Box::new(done.pop().unwrap_or(Expr::Var))),
+                    Expr::Func(kind, _) => {
+                        Expr::Func(*kind, Box::new(done.pop().unwrap_or(Expr::Var)))
+                    }
+                    Expr::Add(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Add(Box::new(a), Box::new(b))
+                    }
+                    Expr::Sub(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Sub(Box::new(a), Box::new(b))
+                    }
+                    Expr::Mul(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Mul(Box::new(a), Box::new(b))
+                    }
+                    Expr::Div(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Div(Box::new(a), Box::new(b))
+                    }
+                    Expr::Pow(_, _) => {
+                        let b = done.pop().unwrap_or(Expr::Var);
+                        let a = done.pop().unwrap_or(Expr::Var);
+                        Expr::Pow(Box::new(a), Box::new(b))
+                    }
+                    leaf => leaf.clone_shallow(),
+                };
+                done.push(rebuilt);
+                continue;
+            }
+            match e {
+                Expr::Neg(a) | Expr::Func(_, a) => {
+                    stack.push((e, true));
+                    stack.push((a, false));
+                }
+                Expr::Add(a, b)
+                | Expr::Sub(a, b)
+                | Expr::Mul(a, b)
+                | Expr::Div(a, b)
+                | Expr::Pow(a, b) => {
+                    stack.push((e, true));
+                    stack.push((b, false));
+                    stack.push((a, false));
+                }
+                leaf => done.push(leaf.clone_shallow()),
+            }
+        }
+        done.pop().unwrap_or(Expr::Var)
+    }
+}
+
+impl Expr {
+    fn clone_shallow(&self) -> Expr {
+        match self {
+            Expr::Const(c) => Expr::Const(*c),
+            Expr::Pi => Expr::Pi,
+            Expr::E => Expr::E,
+            // Internal nodes never reach here; Var is the
+            // harmless placeholder.
+            _ => Expr::Var,
+        }
+    }
+
+    /// Move this node's children into `stack`, leaving `Var`
+    /// placeholders, for iterative drop.
+    fn take_children(&mut self, stack: &mut Vec<Box<Expr>>) {
+        match self {
+            Expr::Neg(a) | Expr::Func(_, a) => {
+                stack.push(std::mem::replace(a, Box::new(Expr::Var)));
+            }
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Pow(a, b) => {
+                stack.push(std::mem::replace(a, Box::new(Expr::Var)));
+                stack.push(std::mem::replace(b, Box::new(Expr::Var)));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack: Vec<Box<Expr>> = Vec::new();
+        self.take_children(&mut stack);
+        while let Some(mut boxed) = stack.pop() {
+            boxed.take_children(&mut stack);
+            // `boxed` now holds only Var placeholders and
+            // drops shallowly.
+        }
+    }
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Iterative pre-order walk with an explicit action
+        // stack, emitting the derived compact form.
+        enum Act<'a> {
+            Node(&'a Expr),
+            Text(&'static str),
+        }
+        let mut stack: Vec<Act<'_>> = vec![Act::Node(self)];
+        while let Some(act) = stack.pop() {
+            match act {
+                Act::Text(t) => f.write_str(t)?,
+                Act::Node(e) => match e {
+                    Expr::Const(c) => write!(f, "Const({c:?})")?,
+                    Expr::Pi => f.write_str("Pi")?,
+                    Expr::E => f.write_str("E")?,
+                    Expr::Var => f.write_str("Var")?,
+                    Expr::Neg(a) => {
+                        stack.push(Act::Text(")"));
+                        stack.push(Act::Node(a));
+                        stack.push(Act::Text("Neg("));
+                    }
+                    Expr::Func(kind, a) => {
+                        stack.push(Act::Text(")"));
+                        stack.push(Act::Node(a));
+                        // Derived form: Func(Sin, Var).
+                        write!(f, "Func({kind:?}, ")?;
+                    }
+                    Expr::Add(a, b)
+                    | Expr::Sub(a, b)
+                    | Expr::Mul(a, b)
+                    | Expr::Div(a, b)
+                    | Expr::Pow(a, b) => {
+                        let name = match e {
+                            Expr::Add(..) => "Add(",
+                            Expr::Sub(..) => "Sub(",
+                            Expr::Mul(..) => "Mul(",
+                            Expr::Div(..) => "Div(",
+                            _ => "Pow(",
+                        };
+                        stack.push(Act::Text(")"));
+                        stack.push(Act::Node(b));
+                        stack.push(Act::Text(", "));
+                        stack.push(Act::Node(a));
+                        stack.push(Act::Text(name));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        // Iterative pairwise walk.
+        let mut stack: Vec<(&Expr, &Expr)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Expr::Const(x), Expr::Const(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Expr::Pi, Expr::Pi) | (Expr::E, Expr::E) | (Expr::Var, Expr::Var) => {}
+                (Expr::Neg(x), Expr::Neg(y)) => stack.push((x, y)),
+                (Expr::Func(kx, x), Expr::Func(ky, y)) => {
+                    if kx != ky {
+                        return false;
+                    }
+                    stack.push((x, y));
+                }
+                (Expr::Add(x1, x2), Expr::Add(y1, y2))
+                | (Expr::Sub(x1, x2), Expr::Sub(y1, y2))
+                | (Expr::Mul(x1, x2), Expr::Mul(y1, y2))
+                | (Expr::Div(x1, x2), Expr::Div(y1, y2))
+                | (Expr::Pow(x1, x2), Expr::Pow(y1, y2)) => {
+                    stack.push((x1, y1));
+                    stack.push((x2, y2));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 fn rat(v: i128) -> Rational {
@@ -1107,11 +1528,20 @@ impl Expr {
         }
         let simplified = match self {
             Expr::Neg(a) => {
-                let a = a.simplify();
-                match a {
-                    Expr::Const(c) => c.neg().map(Expr::Const).unwrap_or(Expr::Neg(Box::new(a))),
-                    Expr::Neg(inner) => *inner,
-                    other => Expr::Neg(Box::new(other)),
+                let mut a = a.simplify();
+                match &a {
+                    Expr::Const(c) => {
+                        let c = *c;
+                        c.neg().map(Expr::Const).unwrap_or(Expr::Neg(Box::new(a)))
+                    }
+                    // Expr implements Drop, so move the inner
+                    // tree out by replacement, not by value.
+                    Expr::Neg(_) => {
+                        let mut stack = Vec::new();
+                        a.take_children(&mut stack);
+                        *stack.pop().unwrap_or_else(|| Box::new(Expr::Var))
+                    }
+                    _ => Expr::Neg(Box::new(a)),
                 }
             }
             Expr::Add(a, b) => simplify_sum(&a.simplify(), &b.simplify(), false),
@@ -1287,7 +1717,9 @@ impl Expr {
         for _ in 0..n {
             current = current.differentiate()?;
         }
-        Some(current)
+        // n = 0 must not launder an over-cap hand-built
+        // tree past the caps simplify() declines to check.
+        current.within_caps().then_some(current)
     }
 
     /// Elementary antiderivative (without `+C`), simplified.
@@ -1339,7 +1771,12 @@ impl Expr {
             // e.g. ln of a quadratic going negative).
             const SAMPLES: usize = 512;
             for i in 0..SAMPLES {
-                let x = a + (b - a) * (i as f64 + 0.5) / SAMPLES as f64;
+                // Convex combination: b - a overflows to
+                // inf on [-1e308, 1e308], sampling at
+                // non-finite points and refusing even
+                // integral of 0.
+                let t = (i as f64 + 0.5) / SAMPLES as f64;
+                let x = a * (1.0 - t) + b * t;
                 if self.eval(x).is_none() || anti.eval(x).is_none() {
                     return None;
                 }
@@ -1430,7 +1867,13 @@ fn split_coeff(e: &Expr) -> (Rational, Expr) {
         Expr::Const(c) => (*c, Expr::int(1)),
         Expr::Neg(a) => {
             let (c, rest) = split_coeff(a);
-            (c.neg().unwrap_or(c), rest)
+            match c.neg() {
+                Some(neg) => (neg, rest),
+                // -(i128::MIN) is unrepresentable: keep the
+                // Neg node intact instead of silently keeping
+                // the un-negated coefficient.
+                None => (rat(1), e.clone()),
+            }
         }
         Expr::Mul(a, b) => {
             if let Some(c) = a.as_const() {
@@ -1475,8 +1918,23 @@ fn flatten_sum(e: &Expr, sign: i128, out: &mut Vec<(Rational, Expr)>) {
         Expr::Neg(a) => flatten_sum(a, -sign, out),
         _ => {
             let (c, rest) = split_coeff(e);
-            let c = if sign < 0 { c.neg().unwrap_or(c) } else { c };
-            out.push((c, rest));
+            if sign < 0 {
+                match c.neg() {
+                    Some(neg) => out.push((neg, rest)),
+                    // Unrepresentable negation: keep the whole
+                    // term under an explicit Neg node.
+                    None => {
+                        let term = if rest == Expr::int(1) {
+                            Expr::Const(c)
+                        } else {
+                            Expr::Mul(Box::new(Expr::Const(c)), Box::new(rest))
+                        };
+                        out.push((rat(1), Expr::Neg(Box::new(term))));
+                    }
+                }
+            } else {
+                out.push((c, rest));
+            }
         }
     }
 }
@@ -1840,18 +2298,35 @@ fn has_interior_singularity(e: &Expr, lo: f64, hi: f64) -> bool {
                         // Poles where s·x + i = π/2 + kπ.
                         let (v_lo, v_hi) = (s * lo + i, s * hi + i);
                         let (v_min, v_max) = (v_lo.min(v_hi), v_lo.max(v_hi));
-                        let k_first = ((v_min - std::f64::consts::FRAC_PI_2) / std::f64::consts::PI)
-                            .floor() as i64
-                            - 1;
+                        // Work in f64 throughout: casting a
+                        // huge quotient to i64 saturates and
+                        // the +/-1 then overflows (panic in
+                        // debug) for intervals near 1e20,
+                        // which span thousands of poles. A
+                        // span of more than one period
+                        // certainly contains a pole; narrower
+                        // spans iterate the few candidate k.
+                        if !(v_max - v_min).is_finite() || v_max - v_min > std::f64::consts::PI {
+                            return true;
+                        }
+                        let k_first =
+                            ((v_min - std::f64::consts::FRAC_PI_2) / std::f64::consts::PI).floor()
+                                - 1.0;
                         let k_last = ((v_max - std::f64::consts::FRAC_PI_2) / std::f64::consts::PI)
-                            .ceil() as i64
-                            + 1;
-                        (k_first..=k_last).any(|k| {
+                            .ceil()
+                            + 1.0;
+                        let mut k = k_first;
+                        let mut found = false;
+                        while k <= k_last {
                             let pole =
-                                (std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::PI - i)
-                                    / s;
-                            interior(pole)
-                        })
+                                (std::f64::consts::FRAC_PI_2 + k * std::f64::consts::PI - i) / s;
+                            if interior(pole) {
+                                found = true;
+                                break;
+                            }
+                            k += 1.0;
+                        }
+                        found
                     }
                     None => false,
                 },
@@ -1972,10 +2447,14 @@ fn integrate_inner(e: &Expr) -> Option<Expr> {
                     return Some(term_expr(coeff, inner));
                 }
             }
-            // 1/(a·x+b) → ln(a·x+b)/a ; covers 1/x.
+            // 1/(a·x+b) → ln|a·x+b|/a ; covers 1/x. The
+            // absolute value matters: ln(x) alone made
+            // definite integrals on negative intervals
+            // refuse (∫[-2,-1] dx/x = -ln 2).
             if a.is_const(1) {
                 if let Some((slope, _)) = linear_arg(b) {
-                    let ln = Expr::Func(FuncKind::Ln, b.clone());
+                    let ln =
+                        Expr::Func(FuncKind::Ln, Box::new(Expr::Func(FuncKind::Abs, b.clone())));
                     let inv = slope.reciprocal()?;
                     return Some(term_expr(inv, ln));
                 }
@@ -2032,7 +2511,10 @@ fn integrate_inner(e: &Expr) -> Option<Expr> {
             if **a == Expr::Var {
                 if let Some(n) = b.as_const() {
                     if n == rat(-1) {
-                        return Some(Expr::Func(FuncKind::Ln, Box::new(Expr::Var)));
+                        return Some(Expr::Func(
+                            FuncKind::Ln,
+                            Box::new(Expr::Func(FuncKind::Abs, Box::new(Expr::Var))),
+                        ));
                     }
                     let n1 = n.add(rat(1))?;
                     let inv = n1.reciprocal()?;
@@ -2156,6 +2638,12 @@ impl std::fmt::Display for Expr {
             match e {
                 Expr::Add(..) | Expr::Sub(..) => 1,
                 Expr::Mul(..) | Expr::Div(..) => 2,
+                // A fractional constant prints as `2/3`, a
+                // division, and a negative one as `-2`:
+                // `(2/3)^x` printed bare as `2/3^x` reparsed
+                // to a different function. Give both the
+                // precedence of the operator they print with.
+                Expr::Const(c) if !c.is_integer() || c.numerator() < 0 => 2,
                 Expr::Neg(_) => 3,
                 Expr::Pow(..) => 4,
                 _ => 5,
@@ -2255,7 +2743,19 @@ impl std::fmt::Display for Expr {
                 Expr::Pow(a, b) => {
                     write(a, 5, depth + 1, f)?;
                     write!(f, "^")?;
-                    write(b, 4, depth + 1, f)?;
+                    // A fractional exponent printed bare
+                    // reparses wrong: x^(1/2) printed x^1/2,
+                    // which is (x^1)/2. Parenthesise
+                    // fractional and negative exponents.
+                    let paren_exp = matches!(&**b, Expr::Const(c)
+                        if !c.is_integer() || c.numerator() < 0);
+                    if paren_exp {
+                        write!(f, "(")?;
+                        write(b, 0, depth + 1, f)?;
+                        write!(f, ")")?;
+                    } else {
+                        write(b, 4, depth + 1, f)?;
+                    }
                 }
                 Expr::Func(kind, a) => {
                     write!(f, "{}(", kind.name())?;
@@ -2320,10 +2820,16 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, depth: usize) -> Option<Expr> {
+        // Depth is charged only where the AST (or parser
+        // recursion through parentheses/functions) actually
+        // deepens — Neg, Pow exponent, paren, function
+        // argument — not at every grammar level. Charging
+        // per level refused 16 nested parentheses whose
+        // AST depth is 17, far under the cap of 64.
         if depth > MAX_EXPR_DEPTH {
             return None;
         }
-        let first = self.parse_term(depth + 1)?;
+        let first = self.parse_term(depth)?;
         // Collect signed terms, then build a balanced tree.
         // The two-term case keeps the plain `Sub` shape.
         let mut terms = vec![first];
@@ -2331,10 +2837,10 @@ impl Parser {
         loop {
             if self.eat('+') {
                 signs.push(false);
-                terms.push(self.parse_term(depth + 1)?);
+                terms.push(self.parse_term(depth)?);
             } else if self.eat('-') {
                 signs.push(true);
-                terms.push(self.parse_term(depth + 1)?);
+                terms.push(self.parse_term(depth)?);
             } else {
                 break;
             }
@@ -2368,15 +2874,15 @@ impl Parser {
         }
         // (is_division, factor) in source order; the first
         // factor's flag is unused.
-        let mut factors = vec![(false, self.parse_factor(depth + 1)?)];
+        let mut factors = vec![(false, self.parse_factor(depth)?)];
         loop {
             if self.eat('*') {
-                factors.push((false, self.parse_factor(depth + 1)?));
+                factors.push((false, self.parse_factor(depth)?));
             } else if self.eat('/') {
-                factors.push((true, self.parse_factor(depth + 1)?));
+                factors.push((true, self.parse_factor(depth)?));
             } else if matches!(self.peek(), Some(c) if c == '(' || c.is_ascii_alphabetic()) {
                 // Implicit multiplication: 2x, 3(x+1), x sin(x).
-                factors.push((false, self.parse_factor(depth + 1)?));
+                factors.push((false, self.parse_factor(depth)?));
             } else {
                 break;
             }
@@ -2447,7 +2953,7 @@ impl Parser {
         if self.eat('+') {
             return self.parse_factor(depth + 1);
         }
-        let base = self.parse_primary(depth + 1)?;
+        let base = self.parse_primary(depth)?;
         if self.eat('^') {
             // Right-associative; exponent may be unary.
             let exp = self.parse_factor(depth + 1)?;
@@ -2615,6 +3121,19 @@ pub struct LuFactorization {
     perm: Vec<usize>,
     sign: f64,
     n: usize,
+    /// Row equilibration exponents: the factorised matrix
+    /// is `D·A` with `D = diag(2^row_exp)`.
+    row_exp: Vec<i32>,
+}
+
+/// `v * 2^e` in chunks (e can exceed the powi range).
+fn scale_pow2(mut v: f64, mut e: i32) -> f64 {
+    while e != 0 {
+        let chunk = e.clamp(-512, 512);
+        v *= 2f64.powi(chunk);
+        e -= chunk;
+    }
+    v
 }
 
 /// Factor a square matrix. `None` if non-square, oversized,
@@ -2627,7 +3146,25 @@ pub fn lu_factor(a: &[Vec<f64>]) -> Option<LuFactorization> {
     if m != n {
         return None;
     }
+    // Row equilibration by exact powers of two: without
+    // it the elimination factor 1e-308/1e308 underflowed
+    // to 0 and the row was never eliminated, solving
+    // [[1e308,1e308],[1e-308,-1e-308]] x = [1e308,0] as
+    // [1, 0] instead of [1/2, 1/2] (det -1, not -2).
+    // Scaling rows by 2^e is exact and leaves the solution
+    // unchanged; determinant/condition adjust for it.
+    let mut row_exp = vec![0i32; n];
     let mut lu = a.to_vec();
+    for (i, row) in lu.iter_mut().enumerate() {
+        let max_abs = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if max_abs > 0.0 {
+            let e = -max_abs.log2().floor() as i32;
+            row_exp[i] = e;
+            for v in row.iter_mut() {
+                *v = scale_pow2(*v, e);
+            }
+        }
+    }
     let mut perm: Vec<usize> = (0..n).collect();
     let mut sign = 1.0;
     for k in 0..n {
@@ -2660,7 +3197,13 @@ pub fn lu_factor(a: &[Vec<f64>]) -> Option<LuFactorization> {
             }
         }
     }
-    Some(LuFactorization { lu, perm, sign, n })
+    Some(LuFactorization {
+        lu,
+        perm,
+        sign,
+        n,
+        row_exp,
+    })
 }
 
 impl LuFactorization {
@@ -2673,8 +3216,14 @@ impl LuFactorization {
         if !validate_vector(b, self.n) {
             return None;
         }
-        // Apply permutation, then unit-L forward substitution.
-        let mut y: Vec<f64> = self.perm.iter().map(|&i| b[i]).collect();
+        // Apply permutation and row equilibration (the
+        // factorised system is D·A·x = D·b), then unit-L
+        // forward substitution.
+        let mut y: Vec<f64> = self
+            .perm
+            .iter()
+            .map(|&i| scale_pow2(b[i], self.row_exp[i]))
+            .collect();
         for i in 0..self.n {
             for j in 0..i {
                 y[i] -= self.lu[i][j] * y[j];
@@ -2710,12 +3259,55 @@ impl LuFactorization {
     /// Determinant: sign of permutation × product of U's
     /// diagonal. `None` on overflow to non-finite.
     pub fn determinant(&self) -> Option<f64> {
-        let mut det = self.sign;
+        // Mantissa/exponent accumulation: the plain
+        // product underflows/overflows on the way to a
+        // representable determinant (diag(1e-200, 1e-200,
+        // 1e200, 1e200) gave 0, reversed gave None; the
+        // determinant is 1).
+        let mut mantissa = self.sign;
+        let mut exponent: i32 = 0;
         for i in 0..self.n {
-            det *= self.lu[i][i];
+            let pivot = self.lu[i][i];
+            if pivot == 0.0 {
+                return Some(0.0);
+            }
+            if !pivot.is_finite() {
+                return None;
+            }
+            let e = pivot.abs().log2().floor() as i32;
+            // pivot / 2^e in chunks (e can be -1074..1023).
+            let mut scaled = pivot;
+            let mut remaining = -e;
+            while remaining != 0 {
+                let chunk = remaining.clamp(-512, 512);
+                scaled *= 2f64.powi(chunk);
+                remaining -= chunk;
+            }
+            mantissa *= scaled;
+            exponent += e;
+            // Renormalise mantissa into [1, 2) (sign kept).
+            let me = mantissa.abs().log2().floor() as i32;
+            if me != 0 {
+                mantissa /= 2f64.powi(me);
+                exponent += me;
+            }
+        }
+        // Scale back in chunks; overflow/underflow past
+        // f64 range is a refusal, not inf/0 laundering —
+        // except a true subnormal/zero rounding, which
+        // the chunked multiply produces naturally.
+        // Undo the row equilibration: det(D·A) =
+        // 2^(sum row_exp) det(A).
+        exponent -= self.row_exp.iter().sum::<i32>();
+        let mut det = mantissa;
+        let mut remaining = exponent;
+        while remaining != 0 {
+            let chunk = remaining.clamp(-512, 512);
+            det *= 2f64.powi(chunk);
             if !det.is_finite() {
                 return None;
             }
+            remaining -= chunk;
         }
         Some(det)
     }
@@ -2734,12 +3326,60 @@ impl LuFactorization {
         if m != self.n || n != self.n {
             return None;
         }
-        let norm = |mat: &[Vec<f64>]| {
-            mat.iter()
-                .map(|row| row.iter().map(|v| v.abs()).sum::<f64>())
-                .fold(0.0, f64::max)
+        // The supplied matrix must be the factorised one:
+        // combining ||a|| with ||A^-1|| for a different a
+        // certifies a meaningless number (identity LU with
+        // a = diag(1, 1e-10) reported condition 1).
+        // Verify P*a = L*U entrywise with a tolerance
+        // relative to the product terms.
+        for i in 0..self.n {
+            for j in 0..self.n {
+                let mut prod = 0.0;
+                let mut scale = 0.0;
+                for k in 0..self.n {
+                    let l = if k < i {
+                        self.lu[i][k]
+                    } else if k == i {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let u = if k <= j { self.lu[k][j] } else { 0.0 };
+                    prod += l * u;
+                    scale += (l * u).abs();
+                }
+                let want = scale_pow2(a[self.perm[i]][j], self.row_exp[self.perm[i]]);
+                if !prod.is_finite()
+                    || (prod - want).abs() > 1e-9 * scale.max(want.abs()).max(1e-300)
+                {
+                    return None;
+                }
+            }
+        }
+        // Scaled infinity norms: row sums overflow for
+        // [[1e308, 1e308], [0, 1e308]] although the
+        // condition number is small.
+        let norm = |mat: &[Vec<f64>]| -> (f64, f64) {
+            let max_abs = mat
+                .iter()
+                .flat_map(|row| row.iter())
+                .map(|v| v.abs())
+                .fold(0.0, f64::max);
+            if max_abs == 0.0 {
+                return (0.0, 1.0);
+            }
+            let scaled = mat
+                .iter()
+                .map(|row| row.iter().map(|v| v.abs() / max_abs).sum::<f64>())
+                .fold(0.0, f64::max);
+            (scaled, max_abs)
         };
-        let cond = norm(a) * norm(&self.inverse()?);
+        let (na, ma) = norm(a);
+        let (ni, mi) = norm(&self.inverse()?);
+        // (na*ma)*(ni*mi), smallest factors first.
+        let mut factors = [na, ma, ni, mi];
+        factors.sort_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Equal));
+        let cond = factors.iter().product::<f64>();
         cond.is_finite().then_some(cond)
     }
 
@@ -2752,6 +3392,13 @@ impl LuFactorization {
     /// returned vector.
     pub fn refine(&self, a: &[Vec<f64>], b: &[f64], x: &[f64]) -> Option<Vec<f64>> {
         if !validate_vector(b, self.n) || !validate_vector(x, self.n) {
+            return None;
+        }
+        // `a` must be the square factorised matrix shape:
+        // a taller `a` was silently truncated by the zip
+        // in the residual (extra rows ignored).
+        let (m, n) = validate_matrix(a)?;
+        if m != self.n || n != self.n {
             return None;
         }
         let ax = mat_vec(a, x)?;
@@ -2836,20 +3483,38 @@ pub fn svd(a: &[Vec<f64>]) -> Option<Svd> {
         let mut rotated = false;
         for p in 0..n {
             for q in p + 1..n {
+                // Scaled inner products: with disparate
+                // column scales (diag(1e308, 1)) the small
+                // column's sum of squares underflows to 0
+                // after global prescaling, and its singular
+                // value came out 0 instead of 1.
+                let mp = (0..m).map(|i| w[i][p].abs()).fold(0.0, f64::max);
+                let mq = (0..m).map(|i| w[i][q].abs()).fold(0.0, f64::max);
+                if mp == 0.0 || mq == 0.0 {
+                    continue;
+                }
                 let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
                 for i in 0..m {
-                    alpha += w[i][p] * w[i][p];
-                    beta += w[i][q] * w[i][q];
-                    gamma += w[i][p] * w[i][q];
-                }
-                if alpha == 0.0 || beta == 0.0 {
-                    continue;
+                    let wp = w[i][p] / mp;
+                    let wq = w[i][q] / mq;
+                    alpha += wp * wp;
+                    beta += wq * wq;
+                    gamma += wp * wq;
                 }
                 if gamma.abs() <= tol * (alpha * beta).sqrt() {
                     continue;
                 }
                 rotated = true;
-                let zeta = (beta - alpha) / (2.0 * gamma);
+                // zeta = (beta*mq^2 - alpha*mp^2) /
+                // (2*gamma*mp*mq), divided through by mp*mq.
+                let r = mq / mp;
+                let zeta = if r.is_finite() && r > 0.0 {
+                    (beta * r - alpha / r) / (2.0 * gamma)
+                } else if r == 0.0 {
+                    f64::NEG_INFINITY * gamma.signum()
+                } else {
+                    f64::INFINITY * gamma.signum()
+                };
                 let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
                 let c = 1.0 / (1.0 + t * t).sqrt();
                 let s = c * t;
@@ -2873,14 +3538,10 @@ pub fn svd(a: &[Vec<f64>]) -> Option<Svd> {
     if !converged {
         return None;
     }
-    let mut s: Vec<f64> = (0..n)
-        .map(|j| {
-            apply_pow2(
-                (0..m).map(|i| w[i][j] * w[i][j]).sum::<f64>().sqrt(),
-                scale_exp,
-            )
-        })
-        .collect();
+    // Column norms by hypot folding, not sum of squares:
+    // a column at 1e-308 relative scale squares to zero.
+    let col_norm = |j: usize| -> f64 { (0..m).fold(0.0f64, |acc, i| acc.hypot(w[i][j])) };
+    let mut s: Vec<f64> = (0..n).map(|j| apply_pow2(col_norm(j), scale_exp)).collect();
     if s.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -2895,7 +3556,7 @@ pub fn svd(a: &[Vec<f64>]) -> Option<Svd> {
                 .iter()
                 .map(|&j| {
                     if s[order.iter().position(|&x| x == j).unwrap()] > 0.0 {
-                        w[i][j] / (0..m).map(|r| w[r][j] * w[r][j]).sum::<f64>().sqrt()
+                        w[i][j] / col_norm(j)
                     } else {
                         0.0
                     }
@@ -2916,18 +3577,98 @@ pub fn svd(a: &[Vec<f64>]) -> Option<Svd> {
 }
 
 impl Svd {
+    /// Validate the public fields against the private
+    /// shape: singular values finite, non-negative and
+    /// descending, `u` rows×k and `v` cols×k with finite
+    /// entries. A mutated/forged `Svd` must refuse rather
+    /// than certify (s = [1, 100] gave condition 0.01;
+    /// s = [inf, 1] gave a pseudoinverse).
+    fn validate(&self) -> Option<()> {
+        let k = self.s.len();
+        // The constructor always produces k = min(rows,
+        // cols) components; a truncated s/u/v was certified
+        // as the whole factorisation (condition 1 for
+        // diag(2, 1) cut to its first component).
+        if k == 0 || k != self.rows.min(self.cols) {
+            return None;
+        }
+        if self.s.iter().any(|v| !v.is_finite() || *v < 0.0)
+            || self.s.windows(2).any(|w| w[0] < w[1])
+        {
+            return None;
+        }
+        let shape_ok = |mat: &[Vec<f64>], rows: usize| {
+            mat.len() == rows
+                && mat
+                    .iter()
+                    .all(|row| row.len() == k && row.iter().all(|v| v.is_finite()))
+        };
+        if !shape_ok(&self.u, self.rows) || !shape_ok(&self.v, self.cols) {
+            return None;
+        }
+        // Orthonormality: shape/finiteness alone let a
+        // forged u column of norm 100 through, and the
+        // pseudoinverse certified it. Columns at zero
+        // singular values may be zero (the constructor's
+        // convention) or unit; every other column must be
+        // unit, and distinct columns orthogonal.
+        let tol = 1e-9;
+        let columns_ok = |mat: &[Vec<f64>], allow_zero: bool| -> bool {
+            let norms: Vec<f64> = (0..k)
+                .map(|j| mat.iter().fold(0.0f64, |acc, row| acc.hypot(row[j])))
+                .collect();
+            for j in 0..k {
+                let unit = (norms[j] - 1.0).abs() <= tol;
+                let zero = norms[j] <= tol;
+                if !unit && !(allow_zero && zero && self.s[j] == 0.0) {
+                    return false;
+                }
+            }
+            for a in 0..k {
+                for b in a + 1..k {
+                    let dot: f64 = mat.iter().map(|row| row[a] * row[b]).sum();
+                    if !dot.is_finite() || dot.abs() > tol {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        // Right singular vectors are always unit in a
+        // genuine factorisation; a zero v column at a zero
+        // singular value was returned as a null-space
+        // basis vector. Only u columns may be zero there.
+        if !columns_ok(&self.u, true) || !columns_ok(&self.v, false) {
+            return None;
+        }
+        Some(())
+    }
+
+    fn threshold(&self, tol: f64) -> Option<f64> {
+        if !tol.is_finite() || tol < 0.0 {
+            return None;
+        }
+        self.validate()?;
+        let s_max = self.s.first().copied().unwrap_or(0.0);
+        Some(tol.max((self.rows.max(self.cols) as f64) * f64::EPSILON * s_max))
+    }
+
     /// Numerical rank: singular values above
     /// `max(m,n)·eps·s_max` (or a caller tolerance if
     /// larger).
     pub fn rank(&self, tol: f64) -> usize {
-        let s_max = self.s.first().copied().unwrap_or(0.0);
-        let threshold = tol.max((self.rows.max(self.cols) as f64) * f64::EPSILON * s_max);
+        // Invalid tolerance or forged fields: rank 0
+        // rather than counting against a NaN threshold.
+        let Some(threshold) = self.threshold(tol) else {
+            return 0;
+        };
         self.s.iter().filter(|&&sv| sv > threshold).count()
     }
 
     /// 2-norm condition number `s_max / s_min`; `None` if
     /// (numerically) singular.
     pub fn condition(&self) -> Option<f64> {
+        self.validate()?;
         let s_max = *self.s.first()?;
         let s_min = *self.s.last()?;
         if s_min <= 0.0 || self.rows != self.cols {
@@ -2941,8 +3682,7 @@ impl Svd {
     /// treating singular values at/below the rank threshold
     /// as zero.
     pub fn pseudoinverse(&self, tol: f64) -> Option<Vec<Vec<f64>>> {
-        let s_max = self.s.first().copied().unwrap_or(0.0);
-        let threshold = tol.max((self.rows.max(self.cols) as f64) * f64::EPSILON * s_max);
+        let threshold = self.threshold(tol)?;
         // result[i][j] = sum_k v[i][k] · (1/s_k) · u[j][k]
         let k_max = self.s.len();
         let mut out = vec![vec![0.0; self.rows]; self.cols];
@@ -2990,8 +3730,7 @@ impl Svd {
         if self.rows < self.cols {
             return None;
         }
-        let s_max = self.s.first().copied().unwrap_or(0.0);
-        let threshold = tol.max((self.rows.max(self.cols) as f64) * f64::EPSILON * s_max);
+        let threshold = self.threshold(tol)?;
         let mut basis = Vec::new();
         for k in 0..self.s.len() {
             if self.s[k] <= threshold {
@@ -3010,6 +3749,7 @@ impl Svd {
     /// Best rank-`k` approximation (Eckart–Young):
     /// `U_k·diag(s_k)·V_kᵀ`.
     pub fn rank_k_approximation(&self, k: usize) -> Option<Vec<Vec<f64>>> {
+        self.validate()?;
         if k > self.s.len() {
             return None;
         }
@@ -3441,10 +4181,16 @@ pub fn stiff_bdf2(
     for k in 1..steps {
         let t_new = t0 + (k + 1) as f64 * h;
         let (y_prev, y_curr) = (&ys[k - 1], &ys[k]);
+        // Grouped as y_curr + (y_curr - y_prev)/3 and
+        // y_curr + (y_curr - y_prev): the direct forms
+        // overflowed for a constant huge solution
+        // (y = 1.7e308), refusing the whole solve.
         let rhs: Vec<f64> = (0..n)
-            .map(|i| (4.0 / 3.0) * y_curr[i] - (1.0 / 3.0) * y_prev[i])
+            .map(|i| y_curr[i] + (y_curr[i] - y_prev[i]) / 3.0)
             .collect();
-        let guess: Vec<f64> = (0..n).map(|i| 2.0 * y_curr[i] - y_prev[i]).collect();
+        let guess: Vec<f64> = (0..n)
+            .map(|i| y_curr[i] + (y_curr[i] - y_prev[i]))
+            .collect();
         let (y_new, it) = implicit_solve(f, t_new, 2.0 * h / 3.0, &rhs, &guess, atol, rtol, &work)?;
         newton_total += it;
         ts.push(t_new);
