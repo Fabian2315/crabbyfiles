@@ -344,7 +344,10 @@ impl SessionRestorePlan {
     }
     /// Total pacing span, first wave start to last wave start.
     pub fn total_stagger_ms(&self) -> u32 {
-        self.waves.iter().map(|w| w.delay_ms).sum()
+        // Forged waves saturate, never wrap (proof23).
+        self.waves
+            .iter()
+            .fold(0u32, |acc, w| acc.saturating_add(w.delay_ms))
     }
 }
 
@@ -1779,5 +1782,34 @@ mod proof20_tests {
             SavedSession::from_text(&text).is_err(),
             "noncanonical %65 escape manufactured app identity"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_total_stagger_saturates() {
+        let plan = SessionRestorePlan {
+            waves: vec![
+                LaunchWave {
+                    delay_ms: u32::MAX,
+                    steps: vec![],
+                },
+                LaunchWave {
+                    delay_ms: u32::MAX,
+                    steps: vec![],
+                },
+            ],
+            verdict: SessionVerdict::Full,
+            skips: vec![],
+            warnings: vec![],
+            active_workspace: 0,
+            focus_app: None,
+            mru_apps: vec![],
+            session_age_secs: 0,
+            clean_shutdown: true,
+        };
+        assert_eq!(plan.total_stagger_ms(), u32::MAX);
     }
 }

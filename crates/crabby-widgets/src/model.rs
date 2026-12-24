@@ -326,11 +326,18 @@ fn is_forbidden_text_char(c: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{061c}' | '\u{00ad}'
+        | '\u{034f}' | '\u{180b}'..='\u{180e}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0000}'..='\u{e00ff}' | '\u{2800}' | '\u{3164}'
+        // Hangul/Khmer fillers, interlinear anchors and
+        // supplementary variation selectors (proof16);
+        // proof22 tag/format holes (proof23); main's
+        // shorthand/musical/Egyptian/noncharacter ranges.
+        | '\u{115f}' | '\u{1160}' | '\u{ffa0}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{fff0}'..='\u{fffb}' | '\u{fffc}'
         | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+        | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 
 fn clean_line(s: &str) -> String {
@@ -1445,5 +1452,14 @@ mod proof22_tests {
         assert!(r.is_stale(-100_000));
         assert_eq!(r.next_due_in(-100_000), Some(0));
         assert_ne!(r.staleness_label(-100_000), "Live");
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_title_spoof_ranges_stripped() {
+        assert_eq!(sanitise_title("a\u{fff0}b\u{e0000}c\u{e0080}d"), "abcd");
     }
 }

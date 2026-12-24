@@ -185,6 +185,21 @@ fn is_login_shell(shell: &str) -> bool {
                     | "nohup"
                     | "taskset"
                     | "chrt"
+                    // Exec/debug/sandbox wrappers (proof23),
+                    // mirroring crabby-login.
+                    | "script"
+                    | "watch"
+                    | "strace"
+                    | "ltrace"
+                    | "gdb"
+                    | "valgrind"
+                    | "fakeroot"
+                    | "proot"
+                    | "flatpak"
+                    | "firejail"
+                    | "systemd-nspawn"
+                    | "busybox.static"
+                    | "toybox.static"
                     | "ld.so"
             )
             || component.starts_with("ld-linux")
@@ -431,8 +446,13 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
         let overlong = line.chars().count() > 4096;
         let has_cr = line.contains('\r');
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 || parse_canonical_id(f[2]) != Some(uid) {
+        if f.len() < 3 || parse_canonical_id(f[2]) != Some(uid) {
             continue;
+        }
+        // Missing gid claims the uid too (proof23): this row
+        // resolves to no identity, never to a later twin.
+        if f.len() < 4 {
+            return None;
         }
         // First row for the uid claims it even with a
         // non-canonical gid (proof22): it resolves to no
@@ -714,6 +734,14 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
                 continue;
             }
         }
+        // A readable present file must say exactly "1"
+        // (proof23): garbage/2/01 is not a present battery.
+        // A missing file stays allowed (older kernels).
+        if let Ok(present) = read_bounded(&dir.join("present"), 4096) {
+            if present.trim() != "1" {
+                continue;
+            }
+        }
         let name = dir
             .file_name()
             .map(|n| sanitize_display_text(&n.to_string_lossy(), 32))
@@ -876,6 +904,10 @@ pub fn parse_default_route(content: &str) -> Option<String> {
         // route, and a present-but-non-canonical metric is not
         // metric 0 and must not win lowest-metric selection.
         if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 {
+            // Every present kernel field is canonical-checked
+            // in the row guard above (proof23/main union: iface,
+            // RefCnt/Use/MTU/Window/IRTT), so only the metric
+            // remains to judge here.
             let Some(metric) = canonical_u32(f[6]) else {
                 continue;
             };
@@ -1236,6 +1268,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     // set/index, not Vec scans: rows are pub-input content,
     // so per-row linear search made parsing O(rows^2).
     let mut seen_ids: HashSet<u64> = HashSet::new();
+    // Ids with a malformed duplicate row: its content could
+    // not be classified, so the shown twin is sensitive
+    // (proof23).
+    let mut malformed_ids: HashSet<u64> = HashSet::new();
     let mut conflicted_ids: HashSet<u64> = HashSet::new();
     let mut out_index: HashMap<u64, usize> = HashMap::new();
     // Pre-scan every line (content is byte-bounded) for read-row
@@ -1272,7 +1308,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // validation (length, urgency, timestamp): a
         // malformed read twin must not resurrect the unread
         // row on the lock screen.
-        if f.len() >= 4 && f[3] == "1" {
+        // Any read-flag spelling other than exact "0" claims
+        // the id as read (proof23): "01"/" 1" is a malformed
+        // read marker, not an unread row.
+        if f.len() >= 4 && f[3] != "0" {
             if let Ok(id) = f[0].parse::<u64>() {
                 if f[0].bytes().all(|b| b.is_ascii_digit())
                     && !(f[0].len() > 1 && f[0].starts_with('0'))
@@ -1338,6 +1377,10 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             unescape_field(f[9]),
             unescape_field(f[10]),
         ) else {
+            malformed_ids.insert(id);
+            if let Some(&slot) = out_index.get(&id) {
+                out[slot].sensitive = true;
+            }
             continue;
         };
         let app = sanitize_display_text(&app, 64);
@@ -1350,7 +1393,8 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // normalising classifier (zero-width/homoglyph/leet/
         // spaced obfuscation and bare digit codes included),
         // not only the category an app chose.
-        let sensitive = notification_is_sensitive(&app, &title, &body, &category);
+        let sensitive = notification_is_sensitive(&app, &title, &body, &category)
+            || malformed_ids.contains(&id);
         let note = LockNotification {
             id,
             app,
@@ -4071,5 +4115,71 @@ mod proof22_tests {
             let s = network_status(&route, "", &[(iface.into(), "unknown".into())]);
             assert_eq!(s.kind, NetworkKind::Offline, "{iface} claimed online");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_three_field_passwd_row_claims_uid() {
+        let text = "alice:x:1000\nbob:x:1000:1000:Bob:/home/bob:/bin/bash\n";
+        assert_eq!(
+            username_for_uid(text, 1000),
+            None,
+            "missing-gid first row surrendered the uid to a twin"
+        );
+        assert!(parse_passwd_users(text, None).iter().all(|u| u.id != "bob"));
+        // Non-login uids have no signed-in agreement check to
+        // save them: the missing-gid row must claim there too.
+        let root = "alice:x:0\nroot:x:0:0:Root:/root:/bin/bash\n";
+        assert_eq!(username_for_uid(root, 0), None);
+    }
+    #[test]
+    fn proof23_notification_malformed_twins_fail_closed() {
+        let head = "crabby-shell-notifications 1\n";
+        let unread = "1\t100\t1\t0\t0\tMail\tHello\tbody\t\t\t\n";
+        let read01 = "1\t101\t1\t01\t0\tMail\tHello\tbody\t\t\t\n";
+        assert!(
+            parse_notifications_at(&format!("{head}{unread}{read01}"), 200).is_empty(),
+            "non-canonical read marker resurrected unread row"
+        );
+        let secret = format!("pass{}word 123456", "w");
+        let benign = "1\t100\t1\t0\t0\tMail\tHello\tbody\t\t\t\n";
+        let malformed = format!("1\t101\t1\t0\t0\tMail\t{secret}\tbody\t\tbad\\q\t\n");
+        let items = parse_notifications_at(&format!("{head}{benign}{malformed}"), 200);
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].sensitive,
+            "malformed sensitive twin left benign row non-sensitive"
+        );
+    }
+    #[test]
+    fn proof23_battery_present_garbage_is_not_present() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof23-battery-{}", std::process::id()));
+        let dir = root.join("BAT0");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (k, v) in [
+            ("type", "Battery"),
+            ("status", "Discharging"),
+            ("capacity", "50"),
+            ("present", "garbage"),
+        ] {
+            std::fs::write(dir.join(k), v).unwrap();
+        }
+        let (status, _) = read_battery_from(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            status.state,
+            crate::model::BatteryState::NoBattery,
+            "garbage present treated as a present battery: {status:?}"
+        );
+    }
+    #[test]
+    fn proof23_default_route_garbage_fields_refused() {
+        let text = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+                    eth0 00000000 0101A8C0 0003 garbage garbage 100 00000000 garbage 0 0\n";
+        assert_eq!(parse_default_route(text), None);
     }
 }

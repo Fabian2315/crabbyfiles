@@ -1160,8 +1160,17 @@ impl Wm {
             w.sticky = ext.sticky;
             w.urgent = ext.urgent && !is_focused;
             w.always_on_top = ext.always_on_top;
+            if state == WindowState::Minimized && w.state != WindowState::Minimized {
+                w.prev_state = w.state;
+            }
             w.state = state;
             w.placement = Placement::Floating;
+            // An external update must not strand focus on a
+            // now-minimized/hidden window (proof23), matching
+            // move/set_state repair.
+            if is_focused && !self.window(ext.id).is_some_and(|w| self.is_visible(w)) {
+                self.focused = None;
+            }
             return;
         }
         let rect = ext.rect.map(|r| r.sanitized()).unwrap_or_else(|| {
@@ -1417,10 +1426,16 @@ impl Wm {
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
+        // A forged MRU repeating one id is one window, not
+        // a full layout (proof22): dedupe before counting —
+        // and before taking zone slots, or the duplicate
+        // crowds a distinct window out (proof23).
+        let mut seen = std::collections::HashSet::new();
         let ids: Vec<u64> = self
             .mru
             .iter()
             .copied()
+            .filter(|id| seen.insert(*id))
             .filter(|id| {
                 self.window(*id).is_some_and(|w| {
                     w.workspace == workspace
@@ -1430,10 +1445,6 @@ impl Wm {
             })
             .take(layout.zones().len())
             .collect();
-        // A forged MRU repeating one id is one window, not
-        // a full layout (proof22): dedupe before counting.
-        let mut seen = std::collections::HashSet::new();
-        let ids: Vec<u64> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
         // Prevalidate every target (proof14): a fullscreen
         // window later in MRU errored after earlier windows
         // were already snapped — partial apply + Err.
@@ -2651,5 +2662,53 @@ mod proof22_tests {
             .id;
         wm.mru = vec![id, id, id, id];
         assert_eq!(wm.apply_snap_layout(ws, SnapLayout::Quad).unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_snap_layout_dedupes_before_taking_zones() {
+        let mut wm = demo_wm();
+        let ws = wm.workspaces[0].id;
+        let primary = wm.primary_monitor().unwrap().id;
+        wm.add_window("Extra", "Extra", ws, primary).unwrap();
+        let ids: Vec<u64> = wm
+            .windows
+            .iter()
+            .filter(|w| {
+                w.workspace == ws
+                    && w.state != WindowState::Minimized
+                    && w.placement != Placement::Floating
+            })
+            .map(|w| w.id)
+            .collect();
+        assert!(ids.len() >= 4, "fixture needs 4 eligible windows: {ids:?}");
+        wm.mru = vec![ids[0], ids[0], ids[1], ids[2], ids[3]];
+        let n = wm.apply_snap_layout(ws, SnapLayout::Quad).unwrap();
+        assert_eq!(n, 4, "duplicate MRU entry crowded out a distinct window");
+    }
+    #[test]
+    fn proof23_upsert_external_minimized_repairs_focus() {
+        let mut wm = demo_wm();
+        let w = wm.windows[0].clone();
+        wm.focus(w.id);
+        assert_eq!(wm.focused, Some(w.id));
+        wm.upsert_external_window(ExternalWindow {
+            id: w.id,
+            title: w.title.clone(),
+            app: w.app.clone(),
+            workspace: w.workspace,
+            monitor: w.monitor,
+            rect: None,
+            sticky: false,
+            urgent: false,
+            minimized: true,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+        });
+        assert_ne!(wm.focused, Some(w.id), "focus stranded on minimized window");
     }
 }

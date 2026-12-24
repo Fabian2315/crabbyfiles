@@ -707,7 +707,9 @@ impl SecureEntry {
             CredentialKind::Password => {
                 !c.is_control()
                     && !crabby_auth::is_format_spoof(c)
-                    && !matches!(c, '\u{1d17b}'..='\u{1d182}')
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -2335,5 +2337,20 @@ mod proof19_tests {
         let mut menu = PowerMenu::default();
         menu.request_at(PowerAction::ShutDown, i64::MAX - 1);
         assert_eq!(menu.confirm_at(i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_ranges_refused_in_entry() {
+        for c in ['\u{fff0}', '\u{e0000}', '\u{e0080}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "invisible {c:?} accepted into masked entry"
+            );
+        }
     }
 }

@@ -671,10 +671,19 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        // Audit is a read like any other (proof23).
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
@@ -7002,7 +7011,20 @@ impl AgentApi {
                     "disabled" => PolicyState::Disabled,
                     "not-configured" => PolicyState::NotConfigured,
                     "enabled" => PolicyState::Enabled(None),
-                    other => PolicyState::Enabled(Some(other.to_string())),
+                    // Only the persisted enabled:<value> form
+                    // carries a value (proof23): a typo like
+                    // "disabeld" must not manufacture an
+                    // enabled policy.
+                    other => match other.strip_prefix("enabled:") {
+                        Some(v) if !v.is_empty() => {
+                            PolicyState::Enabled(Some(v.to_string()))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "policy value must be disabled, not-configured, enabled or enabled:<value>, not {other:?}"
+                            ))
+                        }
+                    },
                 },
             },
             "open_scope" => PolicyAction::SetOpenScope { scope },
@@ -7559,6 +7581,10 @@ mod tests {
         assert!(api.privacy_overview(1).is_err());
         assert!(api.list_app_permissions().is_err());
         assert!(api.recent_permission_access(None, 5, 2).is_err());
+        // Audit itself is gated by can_read (proof23); the
+        // refusals are still recorded for a reader.
+        assert!(api.audit().is_empty());
+        api.permissions.can_read = true;
         assert!(api.audit().iter().any(|e| !e.ok));
     }
 
@@ -9110,5 +9136,37 @@ mod tests {
             "no credential/unlock/print/cancel/power/reset-execute verb may exist"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_audit_reads_gated_by_can_read() {
+        let perms = AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(
+            NotificationCenter::default(),
+            ClipboardHistory::new(4),
+            Vec::new(),
+            perms,
+        );
+        let _ = api.dismiss_notification(1, true, 0);
+        assert!(api.audit().is_empty(), "audit readable without can_read");
+        assert_eq!(api.audit_dropped(), 0);
+    }
+    #[test]
+    fn proof23_policy_value_typo_is_not_enabled() {
+        assert!(
+            AgentApi::parse_policy_action("set", "user", "agent.access", "disabeld").is_err(),
+            "typo manufactured an enabled policy"
+        );
+        assert!(
+            AgentApi::parse_policy_action("set", "user", "agent.access", "enabled:nightly").is_ok()
+        );
+        assert!(AgentApi::parse_policy_action("set", "user", "agent.access", "disabled").is_ok());
     }
 }

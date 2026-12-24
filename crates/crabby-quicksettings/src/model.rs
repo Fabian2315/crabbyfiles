@@ -1035,6 +1035,17 @@ impl QuickState {
                     // One airplane change remembers both radios,
                     // instead of two radio changes losing them.
                     out.push(Change::Toggle(Toggle::Airplane, true));
+                } else if self.airplane && (self.wifi || self.bluetooth) {
+                    // Forged airplane-on with a radio still on
+                    // (proof23): empty would claim radios already
+                    // off, and an airplane-on change no-ops in
+                    // plan(), so name the radios explicitly.
+                    if self.wifi {
+                        out.push(Change::Toggle(Toggle::Wifi, false));
+                    }
+                    if self.bluetooth {
+                        out.push(Change::Toggle(Toggle::Bluetooth, false));
+                    }
                 }
             }
             ToggleGroup::Focus | ToggleGroup::Display => {
@@ -2085,5 +2096,21 @@ mod proof22_tests {
         s.night_schedule = Some(DaySchedule::new(19 * 60, 7 * 60));
         assert_eq!(s.schedule_status(2640).night_light, None);
         assert!(s.schedule_changes(2640).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_group_master_radios_off_forged_airplane_on_radio_on() {
+        let mut s = QuickState::default();
+        s.airplane = true;
+        s.wifi = true;
+        let changes = s.group_master_changes(ToggleGroup::Radios, false);
+        assert!(
+            changes.contains(&Change::Toggle(Toggle::Wifi, false)),
+            "radios-off claimed already matched with wifi on: {changes:?}"
+        );
     }
 }

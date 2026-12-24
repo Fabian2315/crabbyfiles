@@ -88,6 +88,12 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         }
         if pending_space {
             if chars >= max_chars {
+                // Truncation through a space is still
+                // truncation (proof23): mark it.
+                if max_chars > 0 {
+                    out.pop();
+                    out.push('\u{2026}');
+                }
                 break;
             }
             out.push(' ');
@@ -1039,5 +1045,14 @@ mod proof22_tests {
             assert!(!is_clean_label(&label, 80), "U+{:04X} clean", c as u32);
             assert_eq!(sanitize_display_text(&label, 80), "ab");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_sanitise_truncation_through_space_is_marked() {
+        assert_eq!(sanitize_display_text("ab c", 2), "a\u{2026}");
     }
 }

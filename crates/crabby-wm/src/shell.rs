@@ -69,7 +69,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
         // beyond the canonical set's U+1D17A end, so keep it.
         let hostile = c.is_control()
             || crate::rules::is_format_char(c)
-            || matches!(c, '\u{1D17B}'..='\u{1D182}');
+            || matches!(c, '\u{1D17B}'..='\u{1D182}' | '\u{E0080}'..='\u{E00FF}');
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -1240,6 +1240,15 @@ mod proof22_tests {
         assert_eq!(s, "Secret");
         let t = sanitize_display_text(&format!("{} y", "x".repeat(80)), 80);
         assert!(t.ends_with('…'), "truncation unmarked: {t:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_sanitise_tag_and_format_holes() {
+        assert_eq!(sanitize_display_text("a\u{2065}b\u{e0080}c", 80), "abc");
     }
 }
 

@@ -127,6 +127,8 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
 /// program is injection around greetd's validation.
 pub(crate) fn is_wrapper_program(program: &str) -> bool {
     let base = program.rsplit('/').next().unwrap_or(program);
+    // Suffixed builds are the same wrapper (proof23).
+    let base = base.strip_suffix(".static").unwrap_or(base);
     matches!(
         base,
         "env"
@@ -158,6 +160,19 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "nohup"
             | "taskset"
             | "chrt"
+            // Exec/debug/sandbox wrappers (proof23): they run
+            // another program under caller-chosen options.
+            | "script"
+            | "watch"
+            | "strace"
+            | "ltrace"
+            | "gdb"
+            | "valgrind"
+            | "fakeroot"
+            | "proot"
+            | "flatpak"
+            | "firejail"
+            | "systemd-nspawn"
             | "ld.so"
     ) || base.starts_with("ld-linux")
         || base.starts_with("ld.so.")
@@ -1949,5 +1964,27 @@ mod proof22_tests {
         ] {
             assert!(parse_exec_argv(exec).is_err(), "wrapper accepted: {exec}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_exec_and_debug_wrappers_refused() {
+        for exec in [
+            "script -c crabby-shell /dev/null",
+            "watch crabby-shell",
+            "strace crabby-shell",
+            "gdb --args crabby-shell",
+            "fakeroot crabby-shell",
+            "proot crabby-shell",
+            "flatpak run org.example.App",
+            "busybox.static sh",
+        ] {
+            assert!(parse_exec_argv(exec).is_err(), "wrapper accepted: {exec}");
+        }
+        assert!(is_wrapper_program("/usr/bin/script"));
+        assert!(is_wrapper_program("/bin/busybox.static"));
     }
 }

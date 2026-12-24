@@ -719,7 +719,12 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Slider(Slider::Volume, v), "wpctl") => {
-            let (frac, _) = wpctl(stdout)?;
+            let (frac, muted) = wpctl(stdout)?;
+            // Muted output is not the audible end state a
+            // positive volume change asked for (proof23).
+            if muted && *v > 0 {
+                return Some(false);
+            }
             let pct = (frac * 100.0).round() as i64;
             Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }
@@ -2598,6 +2603,30 @@ mod proof22_tests {
         assert_eq!(
             parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_readback_duplicate_rfkill_name_and_muted_volume() {
+        let dup = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n\
+                   1: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", dup),
+            None,
+            "duplicate rfkill name verified wifi off"
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "wpctl",
+                "Volume: 0.50 [MUTED]"
+            ),
+            Some(false),
+            "muted output verified as audible 50%"
         );
     }
 }

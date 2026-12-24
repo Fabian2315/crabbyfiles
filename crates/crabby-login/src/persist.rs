@@ -276,7 +276,9 @@ fn clean_value(raw: &str) -> Option<String> {
     // Proof20 gap: musical format controls U+1D17B..=U+1D182
     // are not yet in the shared set.
     let hostile = |c: char| {
-        c.is_control() || crabby_auth::is_format_spoof(c) || matches!(c, '\u{1d17b}'..='\u{1d182}')
+        c.is_control()
+            || crabby_auth::is_format_spoof(c)
+            || matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
     };
     // Identifiers are exact: padded or path-shaped values
     // are not remembered choices the writer emits (proof19).
@@ -1052,5 +1054,15 @@ mod proof20_tests {
                 "{bad:?} kept"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_prefs_spoof_ranges_not_remembered() {
+        let prefs = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\talice\u{fff0}\n");
+        assert_eq!(prefs.last_user, None, "spoof-bearing user remembered");
     }
 }

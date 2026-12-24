@@ -313,6 +313,9 @@ impl SpeechSettings {
             .position(|p| p.name.to_lowercase() == name.to_lowercase())
             .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
         let removed = self.profiles.remove(idx);
+        // Consume forged case-insensitive twins (proof23).
+        self.profiles
+            .retain(|p| p.name.to_lowercase() != removed.name.to_lowercase());
         if self
             .active_profile
             .as_deref()
@@ -405,7 +408,16 @@ impl SpeechSettings {
                 self.active_profile.as_deref().map(esc).unwrap_or_default()
             ),
         ];
-        for profile in &self.profiles {
+        // Only validate-clean, first-copy profiles are
+        // written (proof23): a forged language tag must not
+        // inject a second profile line.
+        let mut seen_profiles: Vec<String> = Vec::new();
+        for profile in self.profiles.iter().filter(|p| {
+            p.validate().is_ok() && !seen_profiles.contains(&p.name.to_lowercase()) && {
+                seen_profiles.push(p.name.to_lowercase());
+                true
+            }
+        }) {
             lines.push(format!(
                 "speech.profile={}:{}:{}:{}:{}:{}",
                 esc(&profile.name),
@@ -933,6 +945,31 @@ mod proof21_tests {
         assert!(
             !p.has_calibrated_microphone(),
             "bidi microphone claimed calibrated"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_remove_consumes_twin_and_tag_cannot_inject() {
+        let mut s = SpeechSettings::default();
+        s.profiles = vec![
+            SpeechProfile::new("Sam", "en").unwrap(),
+            SpeechProfile::new("sam", "en").unwrap(),
+        ];
+        s.remove_profile("sam").unwrap();
+        assert!(s.profile("sam").is_none(), "duplicate profile resurrected");
+        let mut forged = SpeechProfile::new("Eve", "en").unwrap();
+        forged.language_tag = "en\nspeech.profile=Evil:en:mic:calibrated:0:100".into();
+        let mut s = SpeechSettings::default();
+        s.profiles = vec![forged];
+        let (back, _) = SpeechSettings::from_text(&s.to_text()).unwrap();
+        assert!(
+            back.profiles.iter().all(|p| p.name != "Evil"),
+            "language tag injected a profile: {:?}",
+            back.profiles
         );
     }
 }

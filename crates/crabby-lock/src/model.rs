@@ -542,6 +542,8 @@ fn fold_for_sensitivity(text: &str) -> String {
                 '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
                     | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
                     | '\u{fe20}'..='\u{fe2f}'
+                    | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e00ff}'
             )
         {
             continue;
@@ -1159,7 +1161,9 @@ impl SecureEntry {
             CredentialKind::Password => {
                 !c.is_control()
                     && !crabby_auth::is_format_spoof(c)
-                    && !matches!(c, '\u{1d17b}'..='\u{1d182}')
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -3547,5 +3551,24 @@ mod proof22_tests {
             ""
         ));
         assert!(notification_is_sensitive("", "\u{1e61}ecret", "", ""));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_spoof_ranges_refused_in_entry_and_folded_in_sensitivity() {
+        for c in ['\u{fff0}', '\u{e0000}', '\u{e0080}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "invisible {c:?} accepted into masked entry"
+            );
+        }
+        assert!(
+            notification_is_sensitive("", "p\u{fff0}in", "", ""),
+            "spoof-split keyword not sensitive"
+        );
     }
 }
