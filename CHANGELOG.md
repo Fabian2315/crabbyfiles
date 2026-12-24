@@ -652,6 +652,10 @@ version (currently 0.2.0, pre-release; packaging prep on
   and heading anchors (including duplicate slugs), plus deterministic
   regression tests. No network calls or new dependencies. LLM-only
   contribution via @mitaliudani; ChatGPT/Codex (AI:R/W/X).
+- Do not treat Markdown footnote definitions as link reference definitions;
+  continue checking inline links inside footnote text. Regression covers
+  plain text, valid and broken inline links, and ordinary references.
+  Follow-up to #950 via @mitaliudani; ChatGPT/Codex (AI:R/W/X).
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
