@@ -35610,4 +35610,371 @@ mod proof223b_tests {
             "PNG eXIf fax count-agreement cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof281_heif_icc_named_colour_list_agreement() {
+        // ncl2 (v4) and ncol (v2) are the two forms
+        // of the one named-colour list a profile
+        // states (proof274/275): vendor flag, colour
+        // count, names in order, and PCS coordinates.
+        // Stated together they state that one list,
+        // so they do not disagree; the device
+        // coordinates are ncl2's alone. Either alone
+        // states as before, on nmcl or elsewhere.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let field32 = |text: &[u8]| {
+            let mut f = vec![0u8; 32];
+            f[..text.len()].copy_from_slice(text);
+            f
+        };
+        // One list in either form: (name, PCS) pairs.
+        let list = |sig: &[u8; 4], vendor: u32, colours: &[(&[u8], [u8; 6])]| {
+            let mut e = sig.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&vendor.to_be_bytes());
+            e.extend_from_slice(&(colours.len() as u32).to_be_bytes());
+            e.extend_from_slice(&field32(b""));
+            e.extend_from_slice(&field32(b""));
+            for (name, pcs) in colours {
+                e.extend_from_slice(&field32(name));
+                e.extend_from_slice(pcs);
+                if sig == b"ncl2" {
+                    e.extend_from_slice(&[0; 6]); // device coordinates, RGB
+                }
+            }
+            e
+        };
+        let nmcl = |extra: Vec<(&'static [u8; 4], Vec<u8>)>| {
+            let mut tags: Vec<(&'static [u8; 4], Vec<u8>)> = vec![
+                (b"desc", p234_mluc()),
+                (b"wtpt", p234_d50()),
+                (b"cprt", p234_mluc()),
+            ];
+            tags.extend(extra);
+            p236_profile(b"nmcl", b"RGB ", &tags)
+        };
+        let red: (&[u8], [u8; 6]) = (b"red", [0, 1, 0, 2, 0, 3]);
+        let green: (&[u8], [u8; 6]) = (b"green", [0, 4, 0, 5, 0, 6]);
+        for (profile, label) in [
+            (
+                nmcl(vec![
+                    (b"ncl2", list(b"ncl2", 0, &[red])),
+                    (b"ncol", list(b"ncol", 0, &[red])),
+                ]),
+                "pin: nmcl both lists, one colour",
+            ),
+            (
+                nmcl(vec![
+                    (b"ncl2", list(b"ncl2", 1, &[red, green])),
+                    (b"ncol", list(b"ncol", 1, &[red, green])),
+                ]),
+                "pin: nmcl both lists, vendor, two colours",
+            ),
+            (
+                nmcl(vec![(b"ncl2", list(b"ncl2", 0, &[red, green]))]),
+                "pin: nmcl ncl2 alone",
+            ),
+            (
+                nmcl(vec![(b"ncol", list(b"ncol", 0, &[red, green]))]),
+                "pin: nmcl ncol alone",
+            ),
+            (
+                p236_profile(
+                    b"mntr",
+                    b"RGB ",
+                    &p236_joined(&[
+                        p236_base(),
+                        p236_matrix(),
+                        vec![
+                            (b"ncl2", list(b"ncl2", 0, &[red])),
+                            (b"ncol", list(b"ncol", 0, &[red])),
+                        ],
+                    ]),
+                ),
+                "pin: mntr both lists agreeing",
+            ),
+        ] {
+            add(&profile, true, label);
+        }
+        for (profile, label) in [
+            (
+                nmcl(vec![
+                    (b"ncl2", list(b"ncl2", 0, &[red, green])),
+                    (b"ncol", list(b"ncol", 0, &[red])),
+                ]),
+                "named lists count differs",
+            ),
+            (
+                nmcl(vec![
+                    (b"ncl2", list(b"ncl2", 0, &[red])),
+                    (b"ncol", list(b"ncol", 0, &[green])),
+                ]),
+                "named lists name differs",
+            ),
+            (
+                nmcl(vec![
+                    (b"ncl2", list(b"ncl2", 0, &[red, green])),
+                    (b"ncol", list(b"ncol", 0, &[green, red])),
+                ]),
+                "named lists order differs",
+            ),
+            (
+                nmcl(vec![
+                    (b"ncl2", list(b"ncl2", 0, &[red])),
+                    (b"ncol", list(b"ncol", 0, &[(b"red", [0, 9, 0, 2, 0, 3])])),
+                ]),
+                "named lists PCS differs",
+            ),
+            (
+                nmcl(vec![
+                    (b"ncl2", list(b"ncl2", 1, &[red])),
+                    (b"ncol", list(b"ncol", 0, &[red])),
+                ]),
+                "named lists vendor flag differs",
+            ),
+        ] {
+            add(&profile, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC named-colour list agreement cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof281_png_exif_clippath_indexed_opiproxy() {
+        // The main-IFD tags after TransferRange
+        // (0x0156): ClipPath (0x0157) is the BYTE
+        // clipping path (its path internals stay
+        // unpinned), XClipPathUnits/YClipPathUnits
+        // (0x0158/0x0159) one positive LONG each
+        // stating the units spanning the image
+        // width/height (Y defaults to X, so neither
+        // requires the other), Indexed (0x015A) one
+        // SHORT stating 1 when the pixels index the
+        // ColorMap although PhotometricInterpretation
+        // is not palette (3), else 0, and OPIProxy
+        // (0x015F) one SHORT stating 1 when a
+        // higher-resolution image exists, else 0.
+        // Indexed 1 therefore states a ColorMap to
+        // index and no palette photometric; a stated
+        // ColorMap beside a non-palette photometric
+        // states through Indexed 1.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(&[e]));
+        // Entries stating a ColorMap (0x0140, six
+        // SHORTs external past the IFD) beside the
+        // given photometric/Indexed entries, in tag
+        // order; the external offset follows the IFD.
+        let with_cmap = |photo: Option<u16>, indexed: Option<u16>| {
+            let mut entries = Vec::new();
+            if let Some(v) = photo {
+                entries.push(entry(0x0106, 3, 1, sh(v)));
+            }
+            let cmap_at = 8 + 2 + 12 * (entries.len() + 1 + usize::from(indexed.is_some())) + 4;
+            entries.push(entry(0x0140, 3, 6, (cmap_at as u32).to_le_bytes()));
+            if let Some(v) = indexed {
+                entries.push(entry(0x015A, 3, 1, sh(v)));
+            }
+            let mut data = exif(&entries);
+            data.resize(cmap_at + 12, 0);
+            rgb(data)
+        };
+        for (png, label) in [
+            (
+                single(entry(0x0157, 1, 4, [0, 1, 2, 3])),
+                "pin: ClipPath BYTE path",
+            ),
+            (
+                single(entry(0x0158, 4, 1, 1000u32.to_le_bytes())),
+                "pin: XClipPathUnits alone",
+            ),
+            (
+                single(entry(0x0159, 4, 1, 1000u32.to_le_bytes())),
+                "pin: YClipPathUnits alone",
+            ),
+            (
+                rgb(exif(&[
+                    entry(0x0157, 1, 4, [0, 1, 2, 3]),
+                    entry(0x0158, 4, 1, 1000u32.to_le_bytes()),
+                    entry(0x0159, 4, 1, 500u32.to_le_bytes()),
+                ])),
+                "pin: ClipPath with both units",
+            ),
+            (single(entry(0x015A, 3, 1, sh(0))), "pin: Indexed zero"),
+            (
+                with_cmap(Some(2), Some(1)),
+                "pin: Indexed one, ColorMap, RGB photometric",
+            ),
+            (
+                with_cmap(None, Some(1)),
+                "pin: Indexed one, ColorMap, no photometric",
+            ),
+            (
+                with_cmap(Some(3), Some(0)),
+                "pin: Indexed zero, ColorMap, palette photometric",
+            ),
+            (single(entry(0x015F, 3, 1, sh(0))), "pin: OPIProxy zero"),
+            (single(entry(0x015F, 3, 1, sh(1))), "pin: OPIProxy one"),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                single(entry(0x0157, 3, 2, [0, 1, 2, 3])),
+                "ClipPath SHORT form",
+            ),
+            (
+                single(entry(0x0158, 3, 1, sh(1000))),
+                "XClipPathUnits SHORT form",
+            ),
+            (
+                single(entry(0x0158, 4, 1, 0u32.to_le_bytes())),
+                "XClipPathUnits zero",
+            ),
+            (
+                single(entry(0x0159, 3, 1, sh(1000))),
+                "YClipPathUnits SHORT form",
+            ),
+            (
+                single(entry(0x0159, 4, 1, 0u32.to_le_bytes())),
+                "YClipPathUnits zero",
+            ),
+            (single(entry(0x015A, 3, 1, sh(2))), "Indexed value two"),
+            (
+                single(entry(0x015A, 4, 1, 1u32.to_le_bytes())),
+                "Indexed LONG form",
+            ),
+            (
+                single(entry(0x015A, 3, 1, sh(1))),
+                "Indexed one, no ColorMap",
+            ),
+            (
+                with_cmap(Some(3), Some(1)),
+                "Indexed one, palette photometric",
+            ),
+            (
+                with_cmap(Some(2), Some(0)),
+                "Indexed zero, ColorMap, RGB photometric",
+            ),
+            (single(entry(0x015F, 3, 1, sh(2))), "OPIProxy value two"),
+            (
+                single(entry(0x015F, 4, 1, 1u32.to_le_bytes())),
+                "OPIProxy LONG form",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        // External ClipPath past the one-entry IFD0
+        // ending at 26, and a count-two units value.
+        let mut clip = exif(&[entry(0x0157, 1, 8, 26u32.to_le_bytes())]);
+        clip.resize(26 + 8, 0);
+        add(&rgb(clip), true, "pin: ClipPath external path");
+        let mut units = exif(&[entry(0x0158, 4, 2, 26u32.to_le_bytes())]);
+        units.resize(26 + 8, 0);
+        add(&rgb(units), false, "XClipPathUnits count two");
+        // None of the five states in the Exif IFD:
+        // the pointer IFD0 ends at 26.
+        for (tag, ty, field, label) in [
+            (0x0157u16, 1u16, [0, 1, 2, 3], "ClipPath in Exif IFD"),
+            (
+                0x0158,
+                4,
+                1000u32.to_le_bytes(),
+                "XClipPathUnits in Exif IFD",
+            ),
+            (
+                0x0159,
+                4,
+                1000u32.to_le_bytes(),
+                "YClipPathUnits in Exif IFD",
+            ),
+            (0x015A, 3, sh(0), "Indexed in Exif IFD"),
+            (0x015F, 3, sh(0), "OPIProxy in Exif IFD"),
+        ] {
+            let count = if tag == 0x0157 { 4 } else { 1 };
+            let mut data = exif(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]);
+            data.extend_from_slice(&ifd(&[entry(tag, ty, count, field)]));
+            add(&rgb(data), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf ClipPath/Indexed/OPIProxy cases wrong: {bad:?}"
+        );
+    }
 }
