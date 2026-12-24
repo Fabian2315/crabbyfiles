@@ -722,20 +722,18 @@ impl TextObject {
     /// Hit test against the measured bounds, expanded by `pad`
     /// canvas pixels on each side.
     pub fn contains(&self, x: f32, y: f32, pad: f32) -> bool {
-        if ![x, y, self.x, self.y].iter().all(|v| v.is_finite()) {
+        // Forged bounds / invalid pad refuse instead of
+        // defaulting to a 1x1 box at the origin (proof22).
+        if ![x, y, self.x, self.y, pad, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite())
+            || pad < 0.0
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
             return false;
         }
-        let pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
-        let w = if self.width.is_finite() {
-            self.width.max(1.0)
-        } else {
-            1.0
-        };
-        let h = if self.height.is_finite() {
-            self.height.max(1.0)
-        } else {
-            1.0
-        };
+        let (w, h) = (self.width, self.height);
         x >= self.x - pad && y >= self.y - pad && x < self.x + w + pad && y < self.y + h + pad
     }
     pub fn is_blank(&self) -> bool {
@@ -910,7 +908,11 @@ impl Layer {
         // (0,0) to 0; an infinite radius looped over the whole
         // i32 range). The loop is clipped to the canvas first,
         // so an enormous finite radius costs canvas-size work.
-        if ![cx, cy, radius, strength].iter().all(|v| v.is_finite()) || strength <= 0.0 {
+        if ![cx, cy, radius, strength].iter().all(|v| v.is_finite())
+            || radius < 0.5
+            || !(0.0..=1.0).contains(&strength)
+            || strength == 0.0
+        {
             return 0;
         }
         let (w, h) = (self.canvas.width as i64, self.canvas.height as i64);
@@ -920,7 +922,7 @@ impl Layer {
         if w == 0 || h == 0 || !self.canvas.buffer_matches() {
             return 0;
         }
-        let r = (radius.max(0.5)) as f64;
+        let r = radius as f64;
         let (cx, cy) = (cx as f64, cy as f64);
         let x0 = ((cx - r - 1.0).floor() as i64).max(0);
         let x1 = ((cx + r + 1.0).ceil() as i64).min(w - 1);
@@ -932,7 +934,7 @@ impl Layer {
         if !self.has_mask() {
             self.add_mask(255);
         }
-        let strength = strength.clamp(0.0, 1.0) as f64;
+        let strength = strength as f64;
         let mut touched = 0;
         let mask = self.mask.as_mut().unwrap();
         for y in y0..=y1 {
@@ -2237,10 +2239,14 @@ impl Document {
         if !x.is_finite() || !y.is_finite() || !obj.x.is_finite() || !obj.y.is_finite() {
             return false;
         }
-        // Clamp near the canvas so a drag cannot move the
-        // object into an unsavable geometry (project cap).
-        let x = x.clamp(-8192.0, self.width as f32 + 8192.0);
-        let y = y.clamp(-8192.0, self.height as f32 + 8192.0);
+        // Refuse moves past the savable geometry (project
+        // cap) instead of clamping to a different position
+        // and reporting success (proof22).
+        if !(-8192.0..=self.width as f32 + 8192.0).contains(&x)
+            || !(-8192.0..=self.height as f32 + 8192.0).contains(&y)
+        {
+            return false;
+        }
         obj.raster_origin_x = (x + (obj.raster_origin_x as f32 - obj.x)).round() as i32;
         obj.raster_origin_y = (y + (obj.raster_origin_y as f32 - obj.y)).round() as i32;
         obj.x = x;
@@ -2272,12 +2278,12 @@ impl Document {
 
     /// Resize every layer (top-left anchored, like Canvas::resize).
     pub fn resize(&mut self, width: u32, height: u32, background: u32) {
-        // Same 1..=8192 clamp Canvas::new applies, so the
-        // document size, layer canvases and masks stay in
-        // agreement (an unclamped width overflowed the mask
-        // allocation size and desynced every layer).
-        let width = width.clamp(1, 8192);
-        let height = height.clamp(1, 8192);
+        // Refuse sizes outside 1..=8192 unmutated, as
+        // resize_canvas does, instead of clamping to a
+        // different document size (proof22).
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return;
+        }
         // Same total-pixel budget resize_canvas enforces:
         // past it, resizing is a no-op rather than a
         // multi-gigabyte allocation (proof round 7).
@@ -3762,19 +3768,25 @@ mod tests {
     }
 
     #[test]
-    fn resize_clamps_to_canvas_limits_and_keeps_mask() {
+    fn resize_refuses_out_of_limits_and_keeps_mask() {
         let mut doc = Document::new(4, 4, WHITE);
         doc.layers[0].add_mask(255);
         doc.layers[0].mask.as_mut().unwrap()[0] = 0;
+        // Out-of-range sizes refuse unmutated (proof22),
+        // never clamp to a different document size.
         doc.resize(0, u32::MAX, WHITE);
-        assert_eq!((doc.width, doc.height), (1, 8192));
+        assert_eq!((doc.width, doc.height), (4, 4));
         assert_eq!(
             (doc.layers[0].canvas.width, doc.layers[0].canvas.height),
-            (1, 8192)
+            (4, 4)
         );
         assert!(doc.layers[0].has_mask());
         assert_eq!(doc.layers[0].mask_at(0, 0), 0);
-        assert_eq!(doc.layers[0].mask_at(0, 8191), 255);
+        doc.resize(2, 6, WHITE);
+        assert_eq!((doc.width, doc.height), (2, 6));
+        assert!(doc.layers[0].has_mask());
+        assert_eq!(doc.layers[0].mask_at(0, 0), 0);
+        assert_eq!(doc.layers[0].mask_at(0, 5), 255);
     }
 
     #[test]

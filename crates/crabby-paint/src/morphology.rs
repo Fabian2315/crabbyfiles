@@ -95,10 +95,14 @@ impl StructuringElement {
         }
     }
 
-    /// The `(dx, dy)` offsets for `radius` (clamped to
-    /// [`MAX_MORPH_RADIUS`]; radius 0 is just the centre).
+    /// The `(dx, dy)` offsets for `radius` (at most
+    /// [`MAX_MORPH_RADIUS`]; empty past it; radius 0 is
+    /// just the centre).
     pub fn offsets(self, radius: u32) -> Vec<(i32, i32)> {
-        let r = radius.min(MAX_MORPH_RADIUS) as i32;
+        if radius > MAX_MORPH_RADIUS {
+            return Vec::new();
+        }
+        let r = radius as i32;
         let mut out = Vec::new();
         for dy in -r..=r {
             for dx in -r..=r {
@@ -223,14 +227,12 @@ fn iterated(
     iters: u32,
     min: bool,
 ) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas) || radius > MAX_MORPH_RADIUS || iters > MAX_MORPH_ITERATIONS {
         return None;
     }
     if iters == 0 {
         return Some(canvas.clone());
     }
-    let radius = radius.min(MAX_MORPH_RADIUS);
-    let iters = iters.min(MAX_MORPH_ITERATIONS);
     let offsets = se.offsets(radius);
     let work = canvas.pixels.len() as u64 * offsets.len() as u64 * iters as u64;
     if work > MAX_MORPH_WORK {
@@ -289,13 +291,12 @@ pub fn morphology(
     radius: u32,
     iterations: u32,
 ) -> Option<Canvas> {
-    if !usable(canvas) {
+    if !usable(canvas) || radius > MAX_MORPH_RADIUS || iterations > MAX_MORPH_ITERATIONS {
         return None;
     }
     if iterations == 0 {
         return Some(canvas.clone());
     }
-    let iterations = iterations.min(MAX_MORPH_ITERATIONS);
     // Composite ops multiply passes: Open/Close run
     // 2 x iterations passes, Gradient 2 x iterations,
     // TopHat/BlackHat inherit Open/Close. Charge the
@@ -306,7 +307,7 @@ pub fn morphology(
             MorphOp::Erode | MorphOp::Dilate => iterations as u64,
             _ => 2 * iterations as u64,
         };
-        let offsets = se.offsets(radius.min(MAX_MORPH_RADIUS)).len() as u64;
+        let offsets = se.offsets(radius).len() as u64;
         let work = (canvas.pixels.len() as u64)
             .saturating_mul(offsets)
             .saturating_mul(passes);
@@ -670,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_inputs_refused_or_clamped() {
+    fn hostile_inputs_refused() {
         let bad = Canvas {
             width: 4,
             height: 4,
@@ -678,8 +679,9 @@ mod tests {
         };
         assert!(erode(&bad, StructuringElement::Rect, 1, 1).is_none());
         let c = canvas(4, 4, 0xffff_ffff);
-        // Absurd radius/iterations clamp, do not hang/panic.
-        assert!(dilate(&c, StructuringElement::Rect, u32::MAX, u32::MAX).is_some());
+        // Absurd radius/iterations refuse (proof22), do
+        // not clamp, hang or panic.
+        assert!(dilate(&c, StructuringElement::Rect, u32::MAX, u32::MAX).is_none());
         let other = canvas(5, 4, 0);
         assert!(reconstruct_by_dilation(&c, &other).is_none());
     }

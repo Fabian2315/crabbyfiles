@@ -342,6 +342,9 @@ pub fn luma_field(canvas: &Canvas) -> Option<Vec<f32>> {
 
 /// Iso-contours of a canvas's luma at `iso` (`0.0..=1.0`).
 pub fn canvas_contours(canvas: &Canvas, iso: f32) -> Option<Vec<Contour>> {
+    if !(0.0..=1.0).contains(&iso) {
+        return None;
+    }
     let field = luma_field(canvas)?;
     marching_squares(&field, canvas.width as usize, canvas.height as usize, iso)
 }
@@ -400,7 +403,7 @@ pub fn contour_report(contours: &[Contour]) -> ContourReport {
 pub enum JoinStyle {
     /// Extend offset edges to their intersection, falling
     /// back to bevel past `miter_limit` (ratio of miter
-    /// length to offset distance; clamped `1.0..=10.0`).
+    /// length to offset distance; `1.0..=10.0`).
     Miter(f32),
     /// Cut the corner with a straight segment.
     Bevel,
@@ -427,6 +430,7 @@ pub fn polygon_offset(
         || !distance.is_finite()
         || distance.abs() > MAX_OFFSET_DISTANCE
         || polygon.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+        || matches!(join, JoinStyle::Miter(limit) if !(1.0..=10.0).contains(&limit))
     {
         return None;
     }
@@ -473,13 +477,7 @@ pub fn polygon_offset(
         normals.push(((dy / len) as f32, (-dx / len) as f32));
     }
     let miter_limit = match join {
-        JoinStyle::Miter(limit) => {
-            if limit.is_finite() {
-                limit.clamp(1.0, 10.0)
-            } else {
-                4.0
-            }
-        }
+        JoinStyle::Miter(limit) => limit,
         _ => 4.0,
     };
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(n * 2);
