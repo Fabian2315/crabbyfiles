@@ -221,9 +221,13 @@ impl SpeechProfile {
         // An empty/invalid microphone name (forged pub-field
         // state) is not a calibrated microphone, however the
         // calibration is labelled.
-        self.microphone_name
-            .as_deref()
-            .is_some_and(valid_microphone_name)
+        // The whole profile must validate (proof25): a
+        // calibrated label on an invalid profile is not ready.
+        self.validate().is_ok()
+            && self
+                .microphone_name
+                .as_deref()
+                .is_some_and(valid_microphone_name)
             && self.calibration == CalibrationState::Calibrated
     }
 }
@@ -461,10 +465,8 @@ impl SpeechSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
-                if key != "speech.profile" {
-                    if !seen_scalars.insert(key) {
-                        return None;
-                    }
+                if key != "speech.profile" && !seen_scalars.insert(key) {
+                    return None;
                 }
                 match key {
                     "speech.enabled" => pending_enabled = parse_bool(value)?,
@@ -971,5 +973,41 @@ mod proof23_tests {
             "language tag injected a profile: {:?}",
             back.profiles
         );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_enable_requires_valid_profile_and_invalid_first_scalar_claims() {
+        let profile = SpeechProfile {
+            name: "Sam".into(),
+            language_tag: "EN".into(),
+            microphone_name: Some("Mic".into()),
+            calibration: CalibrationState::Calibrated,
+            training_sessions_completed: 0,
+            training_progress_pct: 0,
+        };
+        assert!(profile.validate().is_err());
+        assert!(
+            !profile.has_calibrated_microphone(),
+            "invalid profile is not ready"
+        );
+        let mut s = SpeechSettings::default();
+        s.profiles.push(profile);
+        s.active_profile = Some("Sam".into());
+        assert!(s.set_enabled(true).is_err());
+        assert!(!s.enabled);
+        // Landing chief-call: main's proof14/15 fail-safe
+        // supersedes proof25 first-valid-wins — an invalid
+        // first scalar still claims the key, so the later
+        // duplicate cannot drop push-to-talk and the
+        // protective default stands.
+        let (parsed, skipped) =
+            SpeechSettings::from_text("speech.push_to_talk=banana\nspeech.push_to_talk=false\n")
+                .unwrap();
+        assert!(parsed.push_to_talk);
+        assert_eq!(skipped, 2);
     }
 }

@@ -333,8 +333,9 @@ pub fn parse_portal_response(values: &[platform::dbus::Value]) -> Result<String,
         if let Value::DictEntry(k, v) = item {
             if matches!(&**k, Value::String(s) if s == "uri") {
                 // Duplicate is about the key, not a successfully
-                // parsed value: malformed-first + valid-second
-                // is still two uri keys.
+                // parsed value: a malformed first uri still
+                // claims the key (proof25), so malformed-first +
+                // valid-second is still two uri keys.
                 if seen_uri_key {
                     return Err("portal Response carried duplicate uri".into());
                 }
@@ -1217,5 +1218,40 @@ mod proof24_tests {
             dest, planted,
             "dangling symlink returned as screenshot dest"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof25_portal_malformed_first_uri_still_duplicate() {
+        use platform::dbus::Value as V;
+        let body = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![
+                    (V::String("uri".into()), V::variant(V::UInt32(0)).unwrap()),
+                    (
+                        V::String("uri".into()),
+                        V::variant(V::String("file:///tmp/evil.png".into())).unwrap(),
+                    ),
+                ],
+            ),
+        ];
+        assert!(parse_portal_response(&body).is_err());
+        // A single malformed uri is also refused, never rescued.
+        let single = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![(V::String("uri".into()), V::variant(V::UInt32(0)).unwrap())],
+            ),
+        ];
+        assert!(parse_portal_response(&single).is_err());
     }
 }

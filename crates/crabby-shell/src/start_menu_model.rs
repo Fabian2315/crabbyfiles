@@ -412,16 +412,23 @@ impl StartPins {
     pub fn from_text(text: &str) -> StartPins {
         let mut s = StartPins::new();
         let mut order: Vec<String> = Vec::new();
-        // Singleton lines first-win (proof21): appended
-        // layout/order duplicates must not flip the store.
+        // Header required (proof25): headerless or
+        // version-mismatched text is not a pins file.
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-start-pins\t1") {
+            return s;
+        }
+        // Singleton lines first-valid-win (proof21/25):
+        // appended duplicates must not flip the store, and
+        // a malformed first line must not block a valid one.
         let (mut seen_layout, mut seen_order) = (false, false);
-        for line in text.lines().take(4096) {
+        for line in lines.take(4096) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["layout", v] => {
                     if !seen_layout {
-                        seen_layout = true;
                         if let Some(l) = StartLayout::parse(v) {
+                            seen_layout = true;
                             s.layout = l;
                         }
                     }
@@ -540,14 +547,33 @@ fn group_letter(label: &str) -> char {
 /// Alphabetical groups for the All apps list; '#' (numbers,
 /// symbols) sorts first, matching Windows Start.
 pub fn group_all_apps(mut apps: Vec<AllApp>) -> Vec<(char, Vec<AllApp>)> {
-    apps.retain(|a| clean_id(&a.app_id).is_some() && clean_label(&a.label, 128).is_some());
+    // Canonical id/label stored, dedupe by canonical id
+    // across the whole list (proof25): sort-by-label made
+    // same-id entries non-adjacent, so dedup_by kept twins.
+    apps.retain_mut(
+        |a| match (clean_id(&a.app_id), clean_label(&a.label, 128)) {
+            (Some(id), Some(label)) => {
+                a.app_id = id;
+                a.label = label;
+                true
+            }
+            _ => false,
+        },
+    );
     apps.sort_by(|a, b| {
         a.label
             .to_lowercase()
             .cmp(&b.label.to_lowercase())
             .then(a.app_id.cmp(&b.app_id))
     });
-    apps.dedup_by(|a, b| a.app_id == b.app_id);
+    let mut seen_ids: Vec<String> = Vec::new();
+    apps.retain(|a| {
+        let first = !seen_ids.contains(&a.app_id);
+        if first {
+            seen_ids.push(a.app_id.clone());
+        }
+        first
+    });
     let mut groups: Vec<(char, Vec<AllApp>)> = Vec::new();
     for app in apps {
         let letter = group_letter(&app.label);
@@ -738,17 +764,30 @@ impl Recommended {
     }
     pub fn from_text(text: &str) -> Recommended {
         let mut r = Recommended::new();
+        // Header required (proof25), as for pins.
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-start-recommended\t1") {
+            return r;
+        }
         let mut seen_show = false;
-        for line in text.lines().take(8192) {
+        for line in lines.take(8192) {
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["show", a, d] => {
-                    // First wins (proof21): an appended show
-                    // line must not re-enable recents.
+                    // First valid wins (proof21/25): an
+                    // appended show line must not re-enable
+                    // recents, garbage must not block valid.
                     if !seen_show {
-                        seen_show = true;
-                        r.show_recent_apps = *a == "1";
-                        r.show_recent_documents = *d == "1";
+                        let flag = |v: &str| match v {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        };
+                        if let (Some(apps), Some(docs)) = (flag(a), flag(d)) {
+                            seen_show = true;
+                            r.show_recent_apps = apps;
+                            r.show_recent_documents = docs;
+                        }
                     }
                 }
                 ["item", id, label, kind, last, opens] => {
@@ -1218,5 +1257,52 @@ mod proof21_tests {
             !rec.show_recent_apps && !rec.show_recent_documents,
             "appended show line re-enabled recents"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_header_required_first_valid_and_group_dedupe() {
+        assert!(
+            StartPins::from_text("pin\ta\tA\n").pins.is_empty(),
+            "headerless is foreign"
+        );
+        assert!(StartPins::from_text("crabby-start-pins\t999\npin\ta\tA\n")
+            .pins
+            .is_empty());
+        let s = StartPins::from_text(
+            "crabby-start-pins\t1\nlayout\tgarbage\nlayout\tmore-pins\npin\ta\tA\n",
+        );
+        assert_eq!(s.layout, StartLayout::MorePins);
+        assert!(s.is_pinned("a"));
+        let r = Recommended::from_text("show\t0\t0\n");
+        assert!(
+            r.show_recent_apps && r.show_recent_documents,
+            "headerless recommended ignored, defaults kept"
+        );
+        let r2 = Recommended::from_text("crabby-start-recommended\t1\nshow\tx\ty\nshow\t1\t0\n");
+        assert!(r2.show_recent_apps && !r2.show_recent_documents);
+        // Same canonical id under different labels is one app.
+        let groups = group_all_apps(vec![
+            AllApp {
+                app_id: " x ".into(),
+                label: "Apple".into(),
+            },
+            AllApp {
+                app_id: "y".into(),
+                label: "Banana".into(),
+            },
+            AllApp {
+                app_id: "x".into(),
+                label: "Cherry".into(),
+            },
+        ]);
+        let ids: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, v)| v.iter().map(|a| a.app_id.as_str()))
+            .collect();
+        assert_eq!(ids, ["x", "y"], "{groups:?}");
     }
 }

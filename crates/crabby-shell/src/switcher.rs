@@ -195,52 +195,83 @@ impl SwitcherPrefs {
             self.scope.id(),
             self.grouping.id(),
             self.include_minimized,
-            self.quick_switch_ms,
+            // Canonical export (proof25): forged values
+            // clamp to the parser's ranges.
+            self.quick_switch_ms.min(2_000),
             self.order.id(),
             self.wrap_around,
             self.show_thumbnails,
-            self.thumbnail_width_px
+            self.thumbnail_width_px.clamp(96, 480)
         )
     }
     pub fn from_text(text: &str) -> Self {
+        // First valid value per key wins (proof25): an
+        // appended duplicate must not flip a preference, a
+        // malformed first line must not block a valid one,
+        // and numbers are canonical decimal only.
+        fn canonical(v: &str) -> bool {
+            !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && (v.len() == 1 || !v.starts_with('0'))
+        }
         let mut p = SwitcherPrefs::default();
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines().take(64) {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
-                ("scope", v) => {
-                    if let Some(s) = SwitcherScope::from_id(v) {
-                        p.scope = s;
-                    }
+            let (k, v) = (k.trim(), v.trim());
+            if seen.contains(&k) {
+                continue;
+            }
+            let applied = match (k, v) {
+                ("scope", v) => SwitcherScope::from_id(v).map(|s| p.scope = s).is_some(),
+                ("grouping", v) => SwitcherGrouping::from_id(v)
+                    .map(|g| p.grouping = g)
+                    .is_some(),
+                ("include_minimized", "true") => {
+                    p.include_minimized = true;
+                    true
                 }
-                ("grouping", v) => {
-                    if let Some(g) = SwitcherGrouping::from_id(v) {
-                        p.grouping = g;
-                    }
+                ("include_minimized", "false") => {
+                    p.include_minimized = false;
+                    true
                 }
-                ("include_minimized", "true") => p.include_minimized = true,
-                ("include_minimized", "false") => p.include_minimized = false,
-                ("quick_switch_ms", v) => {
-                    if let Ok(ms) = v.parse::<u64>() {
+                ("quick_switch_ms", v) if canonical(v) => match v.parse::<u64>() {
+                    Ok(ms) => {
                         p.quick_switch_ms = ms.min(2_000);
+                        true
                     }
+                    Err(_) => false,
+                },
+                ("order", v) => SwitcherOrder::from_id(v).map(|o| p.order = o).is_some(),
+                ("wrap_around", "true") => {
+                    p.wrap_around = true;
+                    true
                 }
-                ("order", v) => {
-                    if let Some(o) = SwitcherOrder::from_id(v) {
-                        p.order = o;
-                    }
+                ("wrap_around", "false") => {
+                    p.wrap_around = false;
+                    true
                 }
-                ("wrap_around", "true") => p.wrap_around = true,
-                ("wrap_around", "false") => p.wrap_around = false,
-                ("show_thumbnails", "true") => p.show_thumbnails = true,
-                ("show_thumbnails", "false") => p.show_thumbnails = false,
-                ("thumbnail_width_px", v) => {
-                    if let Ok(px) = v.parse::<u32>() {
+                ("show_thumbnails", "true") => {
+                    p.show_thumbnails = true;
+                    true
+                }
+                ("show_thumbnails", "false") => {
+                    p.show_thumbnails = false;
+                    true
+                }
+                ("thumbnail_width_px", v) if canonical(v) => match v.parse::<u32>() {
+                    Ok(px) => {
                         p.thumbnail_width_px = px.clamp(96, 480);
+                        true
                     }
-                }
-                _ => {}
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if applied {
+                seen.push(k);
             }
         }
         p
@@ -581,10 +612,13 @@ impl AltTabPrefs {
         let stepper = |name: &str, default: u32| -> u32 {
             get(&key(name))
                 .and_then(|v| {
-                    v.trim()
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<u32>().ok())
+                    v.trim().split_whitespace().next().and_then(|n| {
+                        // Canonical decimal only (proof25).
+                        let ok = !n.is_empty()
+                            && n.bytes().all(|b| b.is_ascii_digit())
+                            && (n.len() == 1 || !n.starts_with('0'));
+                        ok.then(|| n.parse::<u32>().ok()).flatten()
+                    })
                 })
                 .unwrap_or(default)
         };
@@ -609,10 +643,12 @@ impl AltTabPrefs {
         prefs.order = self.order;
         prefs.wrap_around = self.wrap_around;
         prefs.show_thumbnails = self.show_thumbnails;
-        prefs.thumbnail_width_px = self.thumbnail_width_px;
+        // Clamp forged overlay values as the parsers do
+        // (proof25).
+        prefs.thumbnail_width_px = self.thumbnail_width_px.clamp(96, 480);
         prefs.include_minimized = self.include_minimized;
         if self.delay_ms > 0 {
-            prefs.quick_switch_ms = u64::from(self.delay_ms);
+            prefs.quick_switch_ms = u64::from(self.delay_ms.min(1_000));
         }
     }
 }
@@ -647,7 +683,7 @@ impl SwitcherTile {
             "{}, {}, {} of {}",
             self.title,
             self.app,
-            position + 1,
+            position.saturating_add(1),
             total
         );
         if self.group_count() > 1 {
@@ -2233,5 +2269,59 @@ mod tests {
         let sticky = session(SwitcherPrefs::default());
         let mail = sticky.tiles().iter().find(|t| t.window_id == 5).unwrap();
         assert!(mail.a11y_label(0, 1).contains("on all workspaces"));
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_prefs_first_valid_canonical_and_forged_overlay() {
+        let p = SwitcherPrefs::from_text("scope=workspace\nscope=app\n");
+        assert_eq!(p.scope, SwitcherScope::CurrentWorkspace);
+        let p = SwitcherPrefs::from_text(
+            "scope=bogus\nscope=app\nquick_switch_ms=0250\nthumbnail_width_px=+300\n",
+        );
+        assert_eq!(p.scope, SwitcherScope::App);
+        assert_eq!(p.quick_switch_ms, QUICK_SWITCH_MS);
+        assert_eq!(p.thumbnail_width_px, 220);
+        // Forged prefs export canonicalised.
+        let mut forged = SwitcherPrefs::default();
+        forged.quick_switch_ms = 99_999;
+        forged.thumbnail_width_px = 0;
+        let text = forged.to_text();
+        assert!(text.contains("quick_switch_ms=2000"), "{text}");
+        assert!(text.contains("thumbnail_width_px=96"), "{text}");
+        // Forged overlay clamps like the parser does.
+        let alt = AltTabPrefs {
+            thumbnail_width_px: 0,
+            delay_ms: 99_999,
+            ..Default::default()
+        };
+        let mut prefs = SwitcherPrefs::default();
+        alt.apply_to(&mut prefs);
+        assert_eq!(prefs.thumbnail_width_px, 96);
+        assert_eq!(prefs.quick_switch_ms, 1000);
+        // Non-canonical stepper text falls back, never parses loose.
+        let alt = AltTabPrefs::from_overrides(|k| {
+            if k.ends_with("thumbnail_width_px") {
+                Some("+300 px")
+            } else {
+                None
+            }
+        });
+        assert_eq!(alt.thumbnail_width_px, 220);
+        // a11y label at forged extremes does not overflow.
+        let tile = SwitcherTile {
+            window_id: 1,
+            title: "T".into(),
+            app: "A".into(),
+            workspace: None,
+            sticky: false,
+            minimized: false,
+            urgent: false,
+            group_ids: vec![],
+        };
+        assert!(tile.a11y_label(usize::MAX, usize::MAX).contains("of"));
     }
 }

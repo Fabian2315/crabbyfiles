@@ -134,6 +134,7 @@ fn validate_field(name: &str, value: &str, max: usize) -> io::Result<()> {
         && value.len() <= max
         && value.chars().all(|c| {
             !c.is_control()
+                && !(c.is_whitespace() && c != ' ')
                 && !matches!(c,
                     '\u{00ad}' | '\u{061c}' | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
@@ -220,8 +221,25 @@ fn load_entries(roots: &BackendRoots) -> io::Result<Vec<AuditEntry>> {
     if text.len() > MAX_BYTES {
         return Err(corrupt("log exceeds the byte cap"));
     }
+    // Canonical lines only (proof25): the writer ends every
+    // line with \n; CRLF, a missing final newline, or a
+    // blank line is not a log this module wrote.
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err(corrupt("log does not end with a newline"));
+    }
     let mut entries: Vec<AuditEntry> = Vec::new();
-    for line in text.lines() {
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    for line in if body.is_empty() && text.is_empty() {
+        Vec::new()
+    } else {
+        body.split('\n').collect()
+    } {
+        if line.is_empty() {
+            return Err(corrupt("blank line"));
+        }
+        if line.ends_with('\r') {
+            return Err(corrupt("CRLF line ending"));
+        }
         let mut fields = line.split('\t');
         let (Some(secs), Some(actor), Some(policy_id), Some(verdict), Some(value), None) = (
             fields.next(),
@@ -235,8 +253,11 @@ fn load_entries(roots: &BackendRoots) -> io::Result<Vec<AuditEntry>> {
                 "line is not secs<TAB>actor<TAB>policy_id<TAB>verdict<TAB>value",
             ));
         };
-        if secs.is_empty() || !secs.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(corrupt("secs is not a non-negative decimal count"));
+        if secs.is_empty()
+            || !secs.bytes().all(|c| c.is_ascii_digit())
+            || (secs.len() > 1 && secs.starts_with('0'))
+        {
+            return Err(corrupt("secs is not a canonical decimal count"));
         }
         let secs: i64 = secs.parse().map_err(|_| corrupt("secs overflows"))?;
         validate_field("actor", actor, MAX_ACTOR_LEN).map_err(|_| corrupt("invalid actor"))?;
@@ -883,5 +904,42 @@ mod tests {
         assert!(allowed);
         assert!(audit.is_err());
         assert!(!audit_file(&r2).exists());
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    fn roots(tag: &str) -> BackendRoots {
+        let base =
+            std::env::temp_dir().join(format!("crabby-proof25-audit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+    #[test]
+    fn proof25_audit_log_canonical_lines_only() {
+        for (tag, text) in [
+            ("zeros", "007\tagent\tagent.access\tdenied\t-\n"),
+            ("crlf", "7\tagent\tagent.access\tdenied\t-\r\n"),
+            ("noeol", "7\tagent\tagent.access\tdenied\t-"),
+            ("blank", "7\tagent\tagent.access\tdenied\t-\n\n"),
+        ] {
+            let r = roots(tag);
+            std::fs::create_dir_all(&r.state_dir).unwrap();
+            std::fs::write(audit_file(&r), text).unwrap();
+            assert!(read_decisions(&r).is_err(), "{tag}");
+            let _ = std::fs::remove_dir_all(r.state_dir.parent().unwrap());
+        }
+        let r = roots("nbsp");
+        assert!(
+            record_decision(&r, 7, "agent.access", &PolicyGate::Denied, "\u{a0}agent").is_err()
+        );
+        assert!(
+            record_decision(&r, 7, "agent.access", &PolicyGate::Denied, "agent\u{a0}x").is_err()
+        );
+        assert!(!audit_file(&r).exists());
     }
 }

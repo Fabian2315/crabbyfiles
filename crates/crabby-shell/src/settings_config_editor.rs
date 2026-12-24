@@ -332,10 +332,10 @@ impl ConfigTree {
         self.entries
             .iter()
             .filter(|(p, v)| {
-                let first = !seen.contains(&p.as_str());
-                seen.push(p.as_str());
-                first
-                    && valid_path(p)
+                // Only a valid entry claims the key
+                // (proof25): an invalid first copy must not
+                // block the valid twin.
+                let valid = valid_path(p)
                     && p.as_str() != RESERVED_WRAPPER_KEY
                     // Seeded protected values are re-seeded
                     // by the backend each load, never
@@ -343,7 +343,12 @@ impl ConfigTree {
                     // made our own file count as corrupt on
                     // import and could leak system values.
                     && !is_protected(p)
-                    && validate_value(v).is_ok()
+                    && validate_value(v).is_ok();
+                let first = valid && !seen.contains(&p.as_str());
+                if first {
+                    seen.push(p.as_str());
+                }
+                first
             })
             .take(MAX_KEYS)
             .map(|(p, v)| format!("{p}={}", v.to_text()))
@@ -755,5 +760,28 @@ mod proof22_tests {
         t.set("ui.theme", ConfigValue::Str("blue".into())).unwrap();
         t.remove("ui.theme").unwrap();
         assert_eq!(t.get("ui.theme"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_export_invalid_first_entry_does_not_claim_key() {
+        let tree = ConfigTree {
+            entries: vec![
+                ("ui.theme".into(), ConfigValue::Str("a\nb".into())),
+                ("ui.theme".into(), ConfigValue::Str("dark".into())),
+            ],
+        };
+        assert_eq!(tree.export(), "ui.theme=str:dark");
+        // First valid copy still wins over a later valid twin.
+        let tree2 = ConfigTree {
+            entries: vec![
+                ("ui.theme".into(), ConfigValue::Str("dark".into())),
+                ("ui.theme".into(), ConfigValue::Str("light".into())),
+            ],
+        };
+        assert_eq!(tree2.export(), "ui.theme=str:dark");
     }
 }
