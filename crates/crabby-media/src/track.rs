@@ -1341,8 +1341,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// the primaries triangle when both state, ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
-/// summing to exactly one), and ReferenceBlackWhite
-/// an RGB or YCbCr image, when
+/// summing to exactly one), ReferenceBlackWhite
+/// an RGB or YCbCr image, and the gray-response
+/// tags a grayscale image, when
 /// PhotometricInterpretation states.
 /// TileWidth/TileLength are multiples of 16,
 /// StripOffsets states ceil(ImageLength /
@@ -1446,7 +1447,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut predictor_value: Option<u16> = None;
         let (mut min_values, mut max_values) = (None::<Vec<u16>>, None::<Vec<u16>>);
         let (mut smin_values, mut smax_values) = (None::<Vec<f64>>, None::<Vec<f64>>);
-        let (mut ycbcr_tag, mut refbw_tag) = (false, false);
+        let (mut ycbcr_tag, mut refbw_tag, mut gray_tag) = (false, false, false);
         let (mut white_point, mut primaries) = (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
@@ -1863,7 +1864,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x011A | 0x011B => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x011E | 0x011F => ty == 5 && n == 1,
-                0x0122 => ty == 3 && n == 1 && (1..=5).contains(&short1(value)),
+                // GrayResponseUnit: the unit of the
+                // GrayResponseCurve gray response.
+                0x0122 => {
+                    gray_tag = true;
+                    ty == 3 && n == 1 && (1..=5).contains(&short1(value))
+                }
                 // GrayResponseCurve: the optical density
                 // of each possible grayscale pixel value,
                 // one SHORT per value, so the count is
@@ -1872,6 +1878,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // agreement with a stated BitsPerSample
                 // is checked below.
                 0x0123 => {
+                    gray_tag = true;
                     gray_curve_count = Some(n);
                     ty == 3 && n >= 2 && n.is_power_of_two()
                 }
@@ -2761,11 +2768,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // kind when it is stated: ColorMap a palette
         // image (3), the YCbCr tags a YCbCr image
         // (6), ReferenceBlackWhite an RGB (2) or
-        // YCbCr (6) image.
+        // YCbCr (6) image, and the gray-response
+        // tags a grayscale image (0 or 1).
         if let Some(photo) = photometric {
             if (cmap_count.is_some() && photo != 3)
                 || (ycbcr_tag && photo != 6)
                 || (refbw_tag && !matches!(photo, 2 | 6))
+                || (gray_tag && !matches!(photo, 0 | 1))
             {
                 return false;
             }
@@ -5616,8 +5625,10 @@ fn icc_tag_element_exact(
 /// LUT model, gray profiles a `kTRC` or LUT, other
 /// spaces a LUT; output profiles also carry `gamt`,
 /// the gamut and preview tags state an output
-/// profile only, the `view` illuminant Y is
-/// positive and `lumi` and `view` agree on that
+/// profile only, the transform LUTs state their
+/// class (link/abst their one A2B0, nmcl no LUT),
+/// the `view` illuminant Y is positive and `lumi`
+/// and `view` agree on that
 /// absolute illuminant Y when both are stated, the
 /// `bkpt` Y lies below the `wtpt` Y when both
 /// state, the matrix primaries are linearly
@@ -5962,6 +5973,21 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     // of the output device, so no other class carries
     // them.
     if class != b"prtr" && (has(b"gamt") || has(b"pre0") || has(b"pre1") || has(b"pre2")) {
+        return None;
+    }
+    // The transform LUTs likewise state the class
+    // whose transform they are: a device link and
+    // an abstract profile state their one A2B0
+    // transform, and a named-colour profile its
+    // colour list, so no B2A tag states in
+    // link/abst/nmcl, no A2B tag in nmcl, and no
+    // intent A2B1/A2B2 beside the one A2B0 in
+    // link/abst.
+    let any_lut = |sigs: &[&[u8; 4]]| sigs.iter().any(|sig| has(sig));
+    if (matches!(class, b"link" | b"abst" | b"nmcl") && any_lut(&[b"B2A0", b"B2A1", b"B2A2"]))
+        || (class == b"nmcl" && any_lut(&[b"A2B0", b"A2B1", b"A2B2"]))
+        || (matches!(class, b"link" | b"abst") && any_lut(&[b"A2B1", b"A2B2"]))
+    {
         return None;
     }
     // A matrix/TRC model states PCSXYZ: the matrix
