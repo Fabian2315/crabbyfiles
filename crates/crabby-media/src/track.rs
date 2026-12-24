@@ -36043,4 +36043,434 @@ mod proof223b_tests {
             "PNG eXIf ClipPath/Indexed/OPIProxy cases wrong: {bad:?}"
         );
     }
+
+    #[test]
+    fn proof282_heif_icc_private_defined_element_types() {
+        // A private tag is opaque only in what it
+        // means: when its element carries a defined
+        // ICC tag type signature, the element states
+        // that type's form (XYZType triples,
+        // signatureType, dateTimeType, the fixed-point
+        // array types, textType, textDescriptionType,
+        // multiLocalizedUnicodeType, dataType,
+        // curveType, parametricCurveType), as the
+        // known tags carrying those types do. An
+        // element type this profile does not define
+        // stays opaque beyond its signature.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.push((b"zzzz", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], body: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(body);
+            e
+        };
+        let words = |values: &[u32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let dtim = |fields: [u16; 6]| {
+            let mut e = b"dtim".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in fields {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        for (element, label) in [
+            (
+                elem(b"XYZ ", &words(&[0xF6D6, 0x1_0000, 0xD32D])),
+                "pin: private XYZ one triple",
+            ),
+            (
+                elem(b"XYZ ", &words(&[1, 2, 3, 4, 5, 6])),
+                "pin: private XYZ two triples",
+            ),
+            (elem(b"sig ", b"prmg"), "pin: private sig value"),
+            (elem(b"sig ", b"ab  "), "pin: private sig padded"),
+            (elem(b"sig ", &[0; 4]), "pin: private sig zero"),
+            (
+                dtim([2024, 2, 29, 23, 59, 59]),
+                "pin: private dtim leap day",
+            ),
+            (
+                elem(b"sf32", &words(&[0x1_0000, 0])),
+                "pin: private sf32 array",
+            ),
+            (elem(b"uf32", &words(&[0x8000])), "pin: private uf32 array"),
+            (
+                elem(b"uf16", &[0x01, 0x00, 0x00, 0x80]),
+                "pin: private uf16 array",
+            ),
+            (elem(b"text", b"note\0"), "pin: private text"),
+            (p234_mluc(), "pin: private mluc"),
+            (elem(b"data", &words(&[1])), "pin: private data binary flag"),
+            (elem(b"curv", &words(&[0])), "pin: private curv identity"),
+            (
+                elem(b"curv", &[0, 0, 0, 2, 0, 0, 0xFF, 0xFF]),
+                "pin: private curv table",
+            ),
+            (
+                elem(b"para", &[0, 0, 0, 0, 0x02, 0x33, 0x33, 0x33]),
+                "pin: private para gamma",
+            ),
+            (
+                elem(b"zzzz", &[1, 2, 3, 4]),
+                "pin: private unknown type opaque",
+            ),
+        ] {
+            add(&extra(element), true, label);
+        }
+        for (element, label) in [
+            (elem(b"XYZ ", &[]), "private XYZ no triple"),
+            (elem(b"XYZ ", &words(&[1, 2])), "private XYZ partial triple"),
+            (
+                elem(b"XYZ ", &words(&[1, 2, 3, 4])),
+                "private XYZ triple plus word",
+            ),
+            (elem(b"sig ", b"prm"), "private sig truncated"),
+            (elem(b"sig ", b"prmg\0\0\0\0"), "private sig trailing words"),
+            (elem(b"sig ", b"a b "), "private sig interior space"),
+            (dtim([2023, 2, 29, 0, 0, 0]), "private dtim Feb 29 non-leap"),
+            (dtim([2024, 13, 1, 0, 0, 0]), "private dtim month 13"),
+            (dtim([2024, 1, 1, 24, 0, 0]), "private dtim hour 24"),
+            (elem(b"sf32", &[]), "private sf32 empty"),
+            (elem(b"sf32", &[0, 1, 2]), "private sf32 partial value"),
+            (elem(b"uf32", &[0, 1]), "private uf32 partial value"),
+            (elem(b"uf16", &[0]), "private uf16 partial value"),
+            (elem(b"text", b"note"), "private text unterminated"),
+            (elem(b"text", b"\0"), "private text empty"),
+            (elem(b"data", &words(&[2])), "private data flag two"),
+            (elem(b"curv", &words(&[2])), "private curv count past size"),
+            (
+                elem(b"curv", &[0, 0, 0, 1, 0, 0]),
+                "private curv gamma zero",
+            ),
+            (
+                elem(b"para", &[0, 5, 0, 0, 0, 0, 0, 0]),
+                "private para function five",
+            ),
+            (
+                elem(b"para", &[0, 0, 0, 0, 0, 0, 0, 0]),
+                "private para gamma zero",
+            ),
+        ] {
+            add(&extra(element), false, label);
+        }
+        // A private mluc whose record states a string
+        // past the element, and a private desc whose
+        // ASCII count runs past it.
+        let mut mluc = p234_mluc();
+        mluc[24..28].copy_from_slice(&100u32.to_be_bytes());
+        add(&extra(mluc), false, "private mluc string past element");
+        add(
+            &extra(elem(b"desc", &words(&[100]))),
+            false,
+            "private desc count past element",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC private defined-type cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof282_png_exif_jpeg_tables_and_lossless() {
+        // The JPEG main-IFD tags after JPEGProc
+        // (0x0200) and the interchange pair: Restart-
+        // Interval (0x0203) one SHORT; Lossless-
+        // Predictors (0x0205) one SHORT predictor
+        // (1..=7) per component and PointTransforms
+        // (0x0206) one SHORT point transform (0..=15)
+        // per component, both stating the lossless
+        // process; QTables (0x0207), DCTables (0x0208),
+        // and ACTables (0x0209) one LONG offset per
+        // component to a table in the profile (a
+        // 64-byte quantization table of nonzero values;
+        // a Huffman table of 16 count bytes and that
+        // many symbols, at most 12 DC categories or
+        // 162 AC symbols), stating the baseline
+        // process. Beside a stated Compression they
+        // state JPEG (6), and beside a stated
+        // JPEGProc the lossless and table tags state
+        // their own process. Per-component counts
+        // agree with a stated SamplesPerPixel.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let exif = |entries: &[Vec<u8>]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(entries));
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let single = |e: Vec<u8>| rgb(exif(&[e]));
+        // Entries plus external bytes past the IFD:
+        // the external area starts where the IFD ends.
+        let with_external = |entries: &[Vec<u8>], external: &[u8]| {
+            let mut d = exif(entries);
+            d.extend_from_slice(external);
+            rgb(d)
+        };
+        // One-entry IFD0 ends at 26; two-entry at 38.
+        let qtable = [16u8; 64];
+        let dctable = {
+            let mut t = vec![0u8; 16];
+            t[1] = 2;
+            t.extend_from_slice(&[0, 1]);
+            t
+        };
+        let actable = {
+            let mut t = vec![0u8; 16];
+            t[0] = 1;
+            t.push(0x00);
+            t
+        };
+        for (png, label) in [
+            (single(entry(0x0203, 3, 1, sh(8))), "pin: RestartInterval"),
+            (
+                single(entry(0x0205, 3, 2, [1, 0, 7, 0])),
+                "pin: LosslessPredictors two components",
+            ),
+            (
+                single(entry(0x0206, 3, 2, [0, 0, 15, 0])),
+                "pin: PointTransforms two components",
+            ),
+            (
+                with_external(&[entry(0x0207, 4, 1, 26u32.to_le_bytes())], &qtable),
+                "pin: QTables one table",
+            ),
+            (
+                with_external(&[entry(0x0208, 4, 1, 26u32.to_le_bytes())], &dctable),
+                "pin: DCTables one table",
+            ),
+            (
+                with_external(&[entry(0x0209, 4, 1, 26u32.to_le_bytes())], &actable),
+                "pin: ACTables one table",
+            ),
+            (
+                rgb(exif(&[
+                    entry(0x0103, 3, 1, sh(6)),
+                    entry(0x0200, 3, 1, sh(14)),
+                    entry(0x0205, 3, 1, sh(1)),
+                    entry(0x0206, 3, 1, sh(0)),
+                ])),
+                "pin: lossless tags, JPEG compression, lossless proc",
+            ),
+            (
+                with_external(
+                    &[
+                        entry(0x0200, 3, 1, sh(1)),
+                        entry(0x0207, 4, 1, 38u32.to_le_bytes()),
+                    ],
+                    &qtable,
+                ),
+                "pin: QTables, baseline proc",
+            ),
+            (
+                rgb(exif(&[
+                    entry(0x0115, 3, 1, sh(2)),
+                    entry(0x0205, 3, 2, [1, 0, 2, 0]),
+                ])),
+                "pin: predictors count agrees with SamplesPerPixel",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                single(entry(0x0203, 4, 1, 8u32.to_le_bytes())),
+                "RestartInterval LONG form",
+            ),
+            (
+                single(entry(0x0203, 3, 2, [8, 0, 8, 0])),
+                "RestartInterval count two",
+            ),
+            (single(entry(0x0205, 3, 1, sh(0))), "LosslessPredictor zero"),
+            (
+                single(entry(0x0205, 3, 1, sh(8))),
+                "LosslessPredictor eight",
+            ),
+            (
+                single(entry(0x0205, 4, 1, 1u32.to_le_bytes())),
+                "LosslessPredictors LONG form",
+            ),
+            (
+                single(entry(0x0206, 3, 1, sh(16))),
+                "PointTransform sixteen",
+            ),
+            (
+                single(entry(0x0206, 4, 1, 0u32.to_le_bytes())),
+                "PointTransforms LONG form",
+            ),
+            (single(entry(0x0207, 3, 1, sh(26))), "QTables SHORT form"),
+            (
+                with_external(&[entry(0x0207, 4, 1, 26u32.to_le_bytes())], &qtable[..32]),
+                "QTable truncated",
+            ),
+            (
+                with_external(&[entry(0x0207, 4, 1, 26u32.to_le_bytes())], &[0u8; 64]),
+                "QTable zero values",
+            ),
+            (
+                with_external(&[entry(0x0207, 4, 1, 1000u32.to_le_bytes())], &qtable),
+                "QTable offset past profile",
+            ),
+            (
+                with_external(&[entry(0x0208, 4, 1, 26u32.to_le_bytes())], &{
+                    let mut t = vec![0u8; 16];
+                    t[0] = 13;
+                    t.resize(16 + 13, 0);
+                    t
+                }),
+                "DCTable thirteen symbols",
+            ),
+            (
+                with_external(&[entry(0x0208, 4, 1, 26u32.to_le_bytes())], &{
+                    let mut t = vec![0u8; 16];
+                    t[0] = 1;
+                    t.push(12);
+                    t
+                }),
+                "DCTable category twelve",
+            ),
+            (
+                with_external(&[entry(0x0209, 4, 1, 26u32.to_le_bytes())], &{
+                    let mut t = vec![0u8; 16];
+                    t[0] = 200;
+                    t.resize(16 + 200, 0);
+                    t
+                }),
+                "ACTable two hundred symbols",
+            ),
+            (
+                with_external(&[entry(0x0209, 4, 1, 26u32.to_le_bytes())], &[0u8; 16]),
+                "ACTable no symbols",
+            ),
+            (
+                rgb(exif(&[
+                    entry(0x0103, 3, 1, sh(1)),
+                    entry(0x0203, 3, 1, sh(8)),
+                ])),
+                "RestartInterval beside uncompressed",
+            ),
+            (
+                rgb(exif(&[
+                    entry(0x0200, 3, 1, sh(1)),
+                    entry(0x0205, 3, 1, sh(1)),
+                ])),
+                "LosslessPredictors beside baseline proc",
+            ),
+            (
+                with_external(
+                    &[
+                        entry(0x0200, 3, 1, sh(14)),
+                        entry(0x0207, 4, 1, 38u32.to_le_bytes()),
+                    ],
+                    &qtable,
+                ),
+                "QTables beside lossless proc",
+            ),
+            (
+                rgb(exif(&[
+                    entry(0x0115, 3, 1, sh(3)),
+                    entry(0x0205, 3, 2, [1, 0, 2, 0]),
+                ])),
+                "predictors count disagrees with SamplesPerPixel",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        // None of the six states in the Exif IFD:
+        // the pointer IFD0 ends at 26.
+        for (tag, ty, field, label) in [
+            (0x0203u16, 3u16, sh(8), "RestartInterval in Exif IFD"),
+            (0x0205, 3, sh(1), "LosslessPredictors in Exif IFD"),
+            (0x0206, 3, sh(0), "PointTransforms in Exif IFD"),
+            (0x0207, 4, 26u32.to_le_bytes(), "QTables in Exif IFD"),
+            (0x0208, 4, 26u32.to_le_bytes(), "DCTables in Exif IFD"),
+            (0x0209, 4, 26u32.to_le_bytes(), "ACTables in Exif IFD"),
+        ] {
+            let mut data = exif(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]);
+            data.extend_from_slice(&ifd(&[entry(tag, ty, 1, field)]));
+            add(&rgb(data), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf JPEG table/lossless cases wrong: {bad:?}"
+        );
+    }
 }
