@@ -120,6 +120,16 @@ class MarkdownLinks(unittest.TestCase):
             ("README.md", 5, "docs/unknown.md", "file or directory does not exist")
         ])
 
+    def test_footnote_definitions_preserve_inline_links(self):
+        self.write("docs/guide.md", "# Heading\n")
+        self.write("README.md", "[^1]: See the guide.\n"
+                   "[^2]: See [valid](docs/guide.md#heading).\n"
+                   "[^3]: See [broken](missing.md).\n"
+                   "[ref]: docs/guide.md#heading\n")
+        self.assertEqual(self.check(), [
+            ("README.md", 3, "missing.md", "file or directory does not exist")
+        ])
+
     def test_external_urls_and_fragments_in_non_markdown_assets(self):
         self.write("docs/image.svg", "<svg/>")
         self.write("README.md", "[https](https://example.invalid/missing)\n"
