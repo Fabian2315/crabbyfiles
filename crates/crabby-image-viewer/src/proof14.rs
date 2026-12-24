@@ -1246,6 +1246,7 @@ mod tests {
         let mut forged = crate::gallery::Gallery {
             paths: vec![PathBuf::from(""), PathBuf::from("")],
             index: 0,
+            normalized_len: None,
         };
         assert_eq!(forged.len(), 0, "forged empties counted");
         assert!(forged.current().is_none(), "forged empty current");
@@ -1253,6 +1254,7 @@ mod tests {
         let mut dup = crate::gallery::Gallery {
             paths: vec![PathBuf::from("a.png"), PathBuf::from("./a.png")],
             index: 0,
+            normalized_len: None,
         };
         assert_eq!(dup.len(), 1, "forged duplicates counted");
         assert!(!dup.next(), "forged duplicate navigates");

@@ -1228,7 +1228,10 @@ mod tests {
         })
         .unwrap();
         let mut chunks = vp8x7(0x04);
-        chunks.extend(webp_chunk7(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk7(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         chunks.extend(webp_chunk7(b"XMP ", packet.as_bytes()));
         let good = webp7(chunks);
         assert_eq!(crate::xmp_metadata(&good).title.as_deref(), Some("Titled"));
@@ -1249,7 +1252,10 @@ mod tests {
         assert!(crate::xmp_metadata(&over).title.is_none(), "RIFF past EOF");
         // EXIF reader, same accounting.
         let mut chunks = vp8x7(0x08);
-        chunks.extend(webp_chunk7(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk7(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         chunks.extend(webp_chunk7(b"EXIF", &altitude_tiff7()));
         let good = webp7(chunks);
         assert!(crate::parse_exif_fields(&good)
@@ -1269,7 +1275,10 @@ mod tests {
         profile[36..40].copy_from_slice(b"acsp");
         let mut chunks = vp8x7(0x20);
         chunks.extend(webp_chunk7(b"ICCP", &profile));
-        chunks.extend(webp_chunk7(b"VP8 ", &[1, 2, 3, 4]));
+        chunks.extend(webp_chunk7(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         let good = webp7(chunks);
         assert!(crate::color::extract_icc(&good).is_some());
         let mut junk = good;

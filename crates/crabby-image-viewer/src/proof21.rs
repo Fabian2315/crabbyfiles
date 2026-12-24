@@ -256,7 +256,14 @@ mod tests {
             .collect();
         paths.push(PathBuf::from("/p/selected.jpg"));
         let index = paths.len() - 1;
-        let api = crate::AgentApi::new(crate::Gallery { paths, index }, control_perms());
+        let api = crate::AgentApi::new(
+            crate::Gallery {
+                paths,
+                index,
+                normalized_len: None,
+            },
+            control_perms(),
+        );
         let list = api.list_images(10).unwrap();
         assert_eq!(list.len(), 2, "{list:?}");
         assert_eq!(list[1].name, "selected.jpg");
@@ -282,6 +289,7 @@ mod tests {
         let gallery = crate::Gallery {
             paths: vec![PathBuf::new(), photo.clone()],
             index: 1,
+            normalized_len: None,
         };
         let mut api = crate::AgentApi::new(gallery, control_perms());
         assert_eq!(api.health().unwrap().total, 1);

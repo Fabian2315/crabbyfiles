@@ -59,6 +59,35 @@ use crate::tools::{
 use crate::view::{Rotation, ViewTransform, MAX_SCALE, MIN_SCALE};
 use std::path::Path;
 
+/// Display text for agent reports/listings/errors: a
+/// bidi-override or control-bearing filename must not
+/// spoof its extension or inject lines. Exact path
+/// text is copy_path_to_clipboard's contract only.
+fn clean_display(value: String) -> String {
+    value
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}'
+                        | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .take(4096)
+        .collect()
+}
+
+fn display_name(path: &Path) -> String {
+    clean_display(
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    )
+}
+
 /// Cap on gallery entries returned by one list read.
 pub const MAX_RESULTS: usize = 200;
 /// Cap on paths held from one gallery scan.
@@ -403,21 +432,7 @@ impl AgentApi {
         // duplicate-heavy forged vec. Callers only
         // summarise paths from the effective list, so
         // index == current already implies non-empty.
-        let clean = |v: String| -> String {
-            v.chars()
-                .filter(|c| {
-                    !c.is_control()
-                        && !matches!(
-                            c,
-                            '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}'
-                                | '\u{200F}' | '\u{2028}' | '\u{2029}'
-                                | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-                                | '\u{FEFF}'
-                        )
-                })
-                .take(4096)
-                .collect()
-        };
+        let clean = clean_display;
         ImageSummary {
             index,
             current: index == current,
@@ -427,17 +442,18 @@ impl AgentApi {
                     .unwrap_or_default(),
             ),
             path: clean(path.display().to_string()),
-            extension: path
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .or_else(|| {
-                    // A file literally named ".jpg".
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|n| n.strip_prefix('.'))
-                        .map(|e| e.to_ascii_lowercase())
-                })
-                .unwrap_or_default(),
+            extension: clean(
+                path.extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .or_else(|| {
+                        // A file literally named ".jpg".
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .and_then(|n| n.strip_prefix('.'))
+                            .map(|e| e.to_ascii_lowercase())
+                    })
+                    .unwrap_or_default(),
+            ),
             size_bytes: std::fs::metadata(path)
                 .ok()
                 .filter(|m| m.is_file())
@@ -550,10 +566,7 @@ impl AgentApi {
             );
             return Err(format!("no image with index {index}"));
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = display_name(&path);
         Ok((index, path, name))
     }
 
@@ -772,10 +785,7 @@ impl AgentApi {
             );
             return Err(format!("no image with index {index}"));
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = display_name(&path);
         let read = safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file");
         let prefix = match read {
             Ok(prefix) => prefix,
@@ -1157,14 +1167,15 @@ impl AgentApi {
         };
         let mut entries = Vec::new();
         let mut unreadable = 0usize;
-        for path in paths.iter().take(120) {
+        // Keep scanning until 120 readable photos:
+        // unreadable entries must not crowd out the
+        // readable scope behind them.
+        for path in paths.iter() {
+            if entries.len() >= 120 {
+                break;
+            }
             match load_for_export(path) {
-                Ok(img) => entries.push((
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    img.thumbnail(320, 240),
-                )),
+                Ok(img) => entries.push((display_name(path), img.thumbnail(320, 240))),
                 Err(_) => unreadable += 1,
             }
         }
@@ -1188,8 +1199,8 @@ impl AgentApi {
                 "contact sheet ({}) of {} photos written{}{}{}",
                 settings.scope.label(),
                 entries.len(),
-                if paths.len() > 120 {
-                    format!(" (first 120 of {})", paths.len())
+                if entries.len() >= 120 && paths.len() > entries.len() + unreadable {
+                    format!(" (first 120 readable of {})", paths.len())
                 } else {
                     String::new()
                 },
@@ -1246,10 +1257,7 @@ impl AgentApi {
             );
             return Err(format!("no image with index {index}"));
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = display_name(&path);
         let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
             Ok(data) => data,
             Err(e) => {
@@ -1374,10 +1382,7 @@ impl AgentApi {
             );
             return Err(format!("no image with index {index}"));
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = display_name(&path);
         let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
             Ok(data) => data,
             Err(e) => {
@@ -2119,12 +2124,22 @@ impl AgentApi {
         // image and the new name must keep its extension
         // (so `victim.jpg.crabbyedit`, `.crabby-library`
         // and `photo.png` for a JPEG all refuse).
-        let old_ext = old
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase());
-        let new_ext = std::path::Path::new(new_name)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        // A file literally named ".jpg" has no
+        // Path::extension but a known format, as
+        // is_image_path/summary already treat it.
+        let ext_of = |path: &Path| -> Option<String> {
+            path.extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_prefix('.'))
+                        .filter(|rest| !rest.contains('.'))
+                        .map(|e| e.to_ascii_lowercase())
+                })
+        };
+        let old_ext = ext_of(&old);
+        let new_ext = ext_of(std::path::Path::new(new_name));
         // A directory/FIFO named like a photo is not a
         // photo: rename must not move it as one.
         if !old.is_file() || !is_image_path(&old) || old_ext.is_none() || old_ext != new_ext {
@@ -2879,11 +2894,14 @@ fn valid_basename(name: &str) -> bool {
         stem.to_ascii_uppercase().as_str(),
         "CON" | "PRN" | "AUX" | "NUL"
     ) || (stem.len() == 4
+        && stem.is_ascii()
         && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
         && stem[3..].chars().all(|c| ('1'..='9').contains(&c)));
     !reserved
         && !name.is_empty()
-        && name.len() <= 255
+        // The edit sidecar is "<name>.crabbyedit" (+11):
+        // a 255-byte name leaves it uncreatable.
+        && name.len() <= 244
         && name != "."
         && name != ".."
         && !name.starts_with(' ')

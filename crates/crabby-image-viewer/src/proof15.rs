@@ -1173,6 +1173,7 @@ mod tests {
                 .map(|i| PathBuf::from(format!("/p/{i:04}.jpg")))
                 .collect(),
             index: 5999,
+            normalized_len: None,
         };
         assert!(
             gallery.len() <= crate::MAX_GALLERY,

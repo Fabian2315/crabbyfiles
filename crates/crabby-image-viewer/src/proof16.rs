@@ -704,13 +704,15 @@ mod tests {
     fn jpeg_dc_symbol_cap_by_precision() {
         // 12-bit samples: DC category 12 is legitimate;
         // 13 is not. 8-bit cap stays 11 (jpeg_dht_symbol_ranges).
+        // Extended sequential SOF1 carries 12-bit; baseline
+        // SOF0 is 8-bit only (proof22 precision table).
         let dc_table = |sym: u8| {
             let mut body = vec![0x00, 1];
             body.extend([0u8; 15]);
             body.push(sym);
             seg(0xC4, &body)
         };
-        let sof12 = seg(0xC0, &[12, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        let sof12 = seg(0xC1, &[12, 0, 1, 0, 1, 1, 1, 0x11, 0]);
         let mut parts = vec![dqt(0), dc_table(12), dht(0x10), sof12.clone()];
         parts.push(scan(&[(1, 0)], 0, 63, 0, &[0x11]));
         assert_jpeg_good(&jpeg(parts), "12-bit DC symbol 12");

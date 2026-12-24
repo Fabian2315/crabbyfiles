@@ -209,7 +209,7 @@ pub struct PhotoLibrary {
     path_index: HashMap<PathBuf, usize>,
     /// Live photo ids, so insert's unused-id check is
     /// O(1) instead of a full scan per insert.
-    id_index: std::collections::HashSet<u64>,
+    id_index: std::collections::HashMap<u64, usize>,
     /// `get_mut` may have mutated a path/id: the index is
     /// rebuilt before the next insert/apply trusts it.
     index_dirty: bool,
@@ -283,6 +283,18 @@ impl PhotoLibrary {
     }
 
     pub fn get(&self, id: u64) -> Option<&PhotoEntry> {
+        // id->index map (linear scan per lookup made
+        // bulk curation quadratic); dirty index falls
+        // back to the scan it cannot trust.
+        if !self.index_dirty {
+            if let Some(&idx) = self.id_index.get(&id) {
+                if self.photos.get(idx).is_some_and(|p| p.id == id) {
+                    return self.photos.get(idx);
+                }
+            } else {
+                return None;
+            }
+        }
         self.photos.iter().find(|p| p.id == id)
     }
 
@@ -291,8 +303,15 @@ impl PhotoLibrary {
         // reference; a stale index then applied sidecar
         // curation to the wrong photo and let duplicate
         // paths insert.
+        self.refresh_index();
+        let idx = self.id_index.get(&id).copied();
         self.index_dirty = true;
-        self.photos.iter_mut().find(|p| p.id == id)
+        match idx {
+            Some(idx) if self.photos.get(idx).is_some_and(|p| p.id == id) => {
+                self.photos.get_mut(idx)
+            }
+            _ => self.photos.iter_mut().find(|p| p.id == id),
+        }
     }
 
     /// Internal mutators that cannot change path/id use
@@ -300,7 +319,13 @@ impl PhotoLibrary {
     /// made insert+set_favorite loops rebuild the index
     /// per photo: quadratic with long paths).
     fn entry_mut(&mut self, id: u64) -> Option<&mut PhotoEntry> {
-        self.photos.iter_mut().find(|p| p.id == id)
+        self.refresh_index();
+        match self.id_index.get(&id).copied() {
+            Some(idx) if self.photos.get(idx).is_some_and(|p| p.id == id) => {
+                self.photos.get_mut(idx)
+            }
+            _ => None,
+        }
     }
 
     fn refresh_index(&mut self) {
@@ -310,10 +335,10 @@ impl PhotoLibrary {
             // last-wins collect made insert() return the
             // mutated duplicate's id for the original.
             let mut index = std::collections::HashMap::with_capacity(self.photos.len());
-            let mut ids = std::collections::HashSet::with_capacity(self.photos.len());
+            let mut ids = std::collections::HashMap::with_capacity(self.photos.len());
             for (i, p) in self.photos.iter().enumerate() {
                 index.entry(normalized_path(&p.path)).or_insert(i);
-                ids.insert(p.id);
+                ids.entry(p.id).or_insert(i);
             }
             self.path_index = index;
             self.id_index = ids;
@@ -336,12 +361,21 @@ impl PhotoLibrary {
         // A forged id (via get_mut) must not be reissued:
         // two photos sharing an id made get/remove hit
         // both or the wrong one.
-        while self.id_index.contains(&self.next_id) {
+        while self.id_index.contains_key(&self.next_id) {
             if self.next_id == u64::MAX {
                 return 0;
             }
             self.next_id += 1;
         }
+        // Display name is derived from the path, never
+        // trusted from a forged entry: search/sort/panels
+        // printed and matched the spoofed name, which
+        // also silently changed on reload (not persisted).
+        photo.name = photo
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| photo.path.display().to_string());
         photo.id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         photo.rating = photo.rating.min(5);
@@ -363,7 +397,7 @@ impl PhotoLibrary {
             .take(MAX_PHOTO_TAGS)
             .collect();
         let id = photo.id;
-        self.id_index.insert(id);
+        self.id_index.insert(id, self.photos.len());
         self.path_index
             .insert(normalized_path(&photo.path), self.photos.len());
         self.photos.push(photo);
@@ -374,7 +408,12 @@ impl PhotoLibrary {
         let before = self.photos.len();
         self.photos.retain(|p| p.id != id);
         if self.photos.len() != before {
-            self.id_index.remove(&id);
+            self.id_index = self
+                .photos
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.id, i))
+                .collect();
             self.path_index = self
                 .photos
                 .iter()

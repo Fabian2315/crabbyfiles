@@ -756,11 +756,20 @@ impl DuplicateScan {
     /// groups double-counted reclaimable bytes and named
     /// non-keepers no scan produced.
     fn valid_groups(&self) -> Vec<&DuplicateGroup> {
+        // Grouping caps at MAX_TOOL_PHOTOS; a forged scan
+        // past the cap validated pairwise (quadratic)
+        // and counted groups no scan could produce.
+        if self.facts.len() > MAX_TOOL_PHOTOS {
+            return Vec::new();
+        }
         let backed: std::collections::HashMap<usize, &PhotoFacts> =
             self.facts.iter().map(|f| (f.index, f)).collect();
         let mut claimed: std::collections::HashSet<usize> = Default::default();
         let mut out = Vec::new();
         for group in &self.groups {
+            if group.members.len() > MAX_TOOL_PHOTOS {
+                continue;
+            }
             let distinct: std::collections::HashSet<usize> =
                 group.members.iter().copied().collect();
             if distinct.len() < 2

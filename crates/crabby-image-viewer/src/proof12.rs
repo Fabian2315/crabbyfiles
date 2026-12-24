@@ -156,6 +156,7 @@ mod tests {
         let mut g = crate::Gallery {
             paths: vec![PathBuf::from("/p/a.jpg"), PathBuf::from("/p/b.jpg")],
             index: usize::MAX,
+            normalized_len: None,
         };
         assert_eq!(g.current(), Some(std::path::Path::new("/p/b.jpg")));
         assert!(!g.select(1), "already effectively selected");

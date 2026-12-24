@@ -366,7 +366,9 @@ mod tests {
         s.extend(iptc_dataset(2, 25, &b));
         s.extend(iptc_dataset(2, 25, b"valid"));
         let m = crate::parse_iim(&s);
-        assert_eq!(m.keywords, vec!["valid".to_string()]);
+        // Proof22: malformed repeatable keywords void the
+        // whole field rather than reporting the survivors.
+        assert!(m.keywords.is_empty(), "{:?}", m.keywords);
     }
 
     #[test]

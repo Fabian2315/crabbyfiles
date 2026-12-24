@@ -809,7 +809,10 @@ mod tests {
         assert_eq!(iptc.city.as_deref(), Some("Secretville"), "PNG eXIf IPTC");
         assert_eq!(iptc.headline.as_deref(), Some("Headline"));
         let mut chunks = vp8x(0x08);
-        chunks.extend(webp_chunk(b"VP8 ", &[0u8; 10]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         chunks.extend(webp_chunk(b"EXIF", &blob));
         let iptc = crate::iptc_metadata(&webp(chunks));
         assert_eq!(iptc.city.as_deref(), Some("Secretville"), "WebP EXIF IPTC");
