@@ -2196,6 +2196,7 @@ struct JpegCodingState {
     referenced_dac: std::collections::HashSet<u8>,
     sof_sampling: std::collections::HashMap<u8, (u8, u8)>,
     sof_height: u16,
+    sof_precision: u8,
     dri: Option<u16>,
     seen_sos: bool,
     seen_dnl: bool,
@@ -2222,6 +2223,7 @@ impl JpegCodingState {
                 self.sof_marker = Some(marker);
                 if seg.len() >= 6 {
                     self.sof_height = u16::from_be_bytes([seg[1], seg[2]]);
+                    self.sof_precision = seg[0];
                     self.sof_ids = (0..seg[5] as usize)
                         .filter_map(|c| seg.get(6 + 3 * c).copied())
                         .collect();
@@ -2367,10 +2369,13 @@ impl JpegCodingState {
                                 ));
                             }
                             if class == 0 && !self.lossless() {
+                                // 12-bit samples reach DC
+                                // category 12 (audit parity).
+                                let dc_cap = if self.sof_precision >= 12 { 12 } else { 11 };
                                 if let Some(table) = self.dht.get(&key) {
-                                    if table[17..].iter().any(|&sym| sym > 11) {
+                                    if table[17..].iter().any(|&sym| sym > dc_cap) {
                                         return Err(format!(
-                                            "{what}: JPEG DC Huffman table symbol past 11"
+                                            "{what}: JPEG DC Huffman table symbol past {dc_cap}"
                                         ));
                                     }
                                 }
