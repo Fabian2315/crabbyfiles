@@ -156,112 +156,12 @@ fn fold_for_sensitivity(text: &str) -> String {
     } else {
         String::new()
     };
+    // Union: main's caller rule (any field over 4096 chars
+    // is sensitive outright) is retained in
+    // notification_is_sensitive; head+tail folding here
+    // additionally bounds direct fold work.
     let mut out = String::new();
     for c in head.chars().chain(std::iter::once(' ')).chain(tail.chars()) {
-        // Non-ASCII decimal digits fold to ASCII: a code in
-        // Arabic-Indic (or any other decimal-digit block) is
-        // still a code on the lock screen. Fullwidth digits
-        // are covered by the fullwidth arm below. Values are
-        // block-relative, so leet folding sees the real digit.
-        let c = {
-            const DIGIT_ZEROS: &[u32] = &[
-                0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
-                0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
-                0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
-                0xaa50, 0xabf0,
-                // Remaining Nd blocks (Osmanya, Hanifi,
-                // Brahmi, Sora, Chakma, Sharada, Khudawadi,
-                // Newa, Tirhuta, Modi, Takri, Ahom, Warang,
-                // Dives, Bhaiksuki, Masaram, Kawi, Mro,
-                // Tangsa, Pahaw, mathematical styles,
-                // Nyiakeng, Wancho, Adlam, segmented).
-                0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0,
-                0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11da0, 0x11f50, 0x16a60,
-                0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0,
-                0x1e950, 0x1fbf0,
-            ];
-            match DIGIT_ZEROS
-                .iter()
-                .find(|&&zero| (zero..zero + 10).contains(&(c as u32)))
-            {
-                Some(&zero) => char::from_digit(c as u32 - zero, 10).unwrap_or(c),
-                // No-form digits a bare code can be written
-                // in: circled, parenthesised, superscript,
-                // subscript.
-                None => match c {
-                    '\u{24ea}' => '0',
-                    '\u{2460}'..='\u{2468}' => {
-                        char::from_digit(c as u32 - 0x2460 + 1, 10).unwrap_or(c)
-                    }
-                    '\u{2474}'..='\u{247c}' => {
-                        char::from_digit(c as u32 - 0x2474 + 1, 10).unwrap_or(c)
-                    }
-                    '\u{2070}' => '0',
-                    '\u{b9}' => '1',
-                    '\u{b2}' => '2',
-                    '\u{b3}' => '3',
-                    '\u{2074}'..='\u{2079}' => {
-                        char::from_digit(c as u32 - 0x2074 + 4, 10).unwrap_or(c)
-                    }
-                    '\u{2080}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
-                    // Dingbat / negative-circled / double-circled
-                    // digits (proof20): a code written in them is
-                    // still a code. 10-forms are left unfolded.
-                    '\u{24ff}' => '0',
-                    '\u{2776}'..='\u{277e}' => {
-                        char::from_digit(c as u32 - 0x2776 + 1, 10).unwrap_or(c)
-                    }
-                    '\u{2780}'..='\u{2788}' => {
-                        char::from_digit(c as u32 - 0x2780 + 1, 10).unwrap_or(c)
-                    }
-                    '\u{278a}'..='\u{2792}' => {
-                        char::from_digit(c as u32 - 0x278a + 1, 10).unwrap_or(c)
-                    }
-                    '\u{24f5}'..='\u{24fd}' => {
-                        char::from_digit(c as u32 - 0x24f5 + 1, 10).unwrap_or(c)
-                    }
-                    _ => c,
-                },
-            }
-        };
-        let c = match c {
-            '\u{660}'..='\u{669}'
-            | '\u{6f0}'..='\u{6f9}'
-            | '\u{7c0}'..='\u{7c9}'
-            | '\u{966}'..='\u{96f}'
-            | '\u{9e6}'..='\u{9ef}'
-            | '\u{a66}'..='\u{a6f}'
-            | '\u{ae6}'..='\u{aef}'
-            | '\u{b66}'..='\u{b6f}'
-            | '\u{be6}'..='\u{bef}'
-            | '\u{c66}'..='\u{c6f}'
-            | '\u{ce6}'..='\u{cef}'
-            | '\u{d66}'..='\u{d6f}'
-            | '\u{de6}'..='\u{def}'
-            | '\u{e50}'..='\u{e59}'
-            | '\u{ed0}'..='\u{ed9}'
-            | '\u{f20}'..='\u{f29}'
-            | '\u{1040}'..='\u{1049}'
-            | '\u{1090}'..='\u{1099}'
-            | '\u{17e0}'..='\u{17e9}'
-            | '\u{1810}'..='\u{1819}'
-            | '\u{1946}'..='\u{194f}'
-            | '\u{19d0}'..='\u{19d9}'
-            | '\u{1a80}'..='\u{1a89}'
-            | '\u{1a90}'..='\u{1a99}'
-            | '\u{1b50}'..='\u{1b59}'
-            | '\u{1bb0}'..='\u{1bb9}'
-            | '\u{1c40}'..='\u{1c49}'
-            | '\u{1c50}'..='\u{1c59}'
-            | '\u{a620}'..='\u{a629}'
-            | '\u{a8d0}'..='\u{a8d9}'
-            | '\u{a900}'..='\u{a909}'
-            | '\u{a9d0}'..='\u{a9d9}'
-            | '\u{a9f0}'..='\u{a9f9}'
-            | '\u{aa50}'..='\u{aa59}'
-            | '\u{abf0}'..='\u{abf9}' => char::from_digit((c as u32) % 10, 10).unwrap_or(c),
-            _ => c,
-        };
         let c = match c {
             // Fullwidth ASCII.
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -436,15 +336,210 @@ fn fold_for_sensitivity(text: &str) -> String {
             }
             _ => {}
         }
+        // Non-ASCII decimal digits (Arabic-Indic, Devanagari,
+        // Thai, and the other decimal-digit blocks proof5
+        // enumerated) are digit codes too; fold them to ASCII
+        // in this single fold so the code heuristic and leet
+        // folding see them.
+        let c = match c {
+            '\u{660}'..='\u{669}' => char::from_u32('0' as u32 + c as u32 - 0x660).unwrap_or(c),
+            '\u{6f0}'..='\u{6f9}' => char::from_u32('0' as u32 + c as u32 - 0x6f0).unwrap_or(c),
+            '\u{966}'..='\u{96f}' => char::from_u32('0' as u32 + c as u32 - 0x966).unwrap_or(c),
+            '\u{9e6}'..='\u{9ef}' => char::from_u32('0' as u32 + c as u32 - 0x9e6).unwrap_or(c),
+            '\u{e50}'..='\u{e59}' => char::from_u32('0' as u32 + c as u32 - 0xe50).unwrap_or(c),
+            '\u{1040}'..='\u{1049}' => char::from_u32('0' as u32 + c as u32 - 0x1040).unwrap_or(c),
+            '\u{7c0}'..='\u{7c9}' => char::from_u32('0' as u32 + c as u32 - 0x7c0).unwrap_or(c),
+            '\u{a66}'..='\u{a6f}' => char::from_u32('0' as u32 + c as u32 - 0xa66).unwrap_or(c),
+            '\u{ae6}'..='\u{aef}' => char::from_u32('0' as u32 + c as u32 - 0xae6).unwrap_or(c),
+            '\u{b66}'..='\u{b6f}' => char::from_u32('0' as u32 + c as u32 - 0xb66).unwrap_or(c),
+            '\u{be6}'..='\u{bef}' => char::from_u32('0' as u32 + c as u32 - 0xbe6).unwrap_or(c),
+            '\u{c66}'..='\u{c6f}' => char::from_u32('0' as u32 + c as u32 - 0xc66).unwrap_or(c),
+            '\u{ce6}'..='\u{cef}' => char::from_u32('0' as u32 + c as u32 - 0xce6).unwrap_or(c),
+            '\u{d66}'..='\u{d6f}' => char::from_u32('0' as u32 + c as u32 - 0xd66).unwrap_or(c),
+            '\u{de6}'..='\u{def}' => char::from_u32('0' as u32 + c as u32 - 0xde6).unwrap_or(c),
+            '\u{ed0}'..='\u{ed9}' => char::from_u32('0' as u32 + c as u32 - 0xed0).unwrap_or(c),
+            '\u{f20}'..='\u{f29}' => char::from_u32('0' as u32 + c as u32 - 0xf20).unwrap_or(c),
+            '\u{1090}'..='\u{1099}' => char::from_u32('0' as u32 + c as u32 - 0x1090).unwrap_or(c),
+            '\u{17e0}'..='\u{17e9}' => char::from_u32('0' as u32 + c as u32 - 0x17e0).unwrap_or(c),
+            '\u{1810}'..='\u{1819}' => char::from_u32('0' as u32 + c as u32 - 0x1810).unwrap_or(c),
+            '\u{1946}'..='\u{194f}' => char::from_u32('0' as u32 + c as u32 - 0x1946).unwrap_or(c),
+            '\u{19d0}'..='\u{19d9}' => char::from_u32('0' as u32 + c as u32 - 0x19d0).unwrap_or(c),
+            '\u{1a80}'..='\u{1a89}' => char::from_u32('0' as u32 + c as u32 - 0x1a80).unwrap_or(c),
+            '\u{1a90}'..='\u{1a99}' => char::from_u32('0' as u32 + c as u32 - 0x1a90).unwrap_or(c),
+            '\u{1b50}'..='\u{1b59}' => char::from_u32('0' as u32 + c as u32 - 0x1b50).unwrap_or(c),
+            '\u{1bb0}'..='\u{1bb9}' => char::from_u32('0' as u32 + c as u32 - 0x1bb0).unwrap_or(c),
+            '\u{1c40}'..='\u{1c49}' => char::from_u32('0' as u32 + c as u32 - 0x1c40).unwrap_or(c),
+            '\u{1c50}'..='\u{1c59}' => char::from_u32('0' as u32 + c as u32 - 0x1c50).unwrap_or(c),
+            '\u{a620}'..='\u{a629}' => char::from_u32('0' as u32 + c as u32 - 0xa620).unwrap_or(c),
+            '\u{a8d0}'..='\u{a8d9}' => char::from_u32('0' as u32 + c as u32 - 0xa8d0).unwrap_or(c),
+            '\u{a900}'..='\u{a909}' => char::from_u32('0' as u32 + c as u32 - 0xa900).unwrap_or(c),
+            '\u{a9d0}'..='\u{a9d9}' => char::from_u32('0' as u32 + c as u32 - 0xa9d0).unwrap_or(c),
+            '\u{a9f0}'..='\u{a9f9}' => char::from_u32('0' as u32 + c as u32 - 0xa9f0).unwrap_or(c),
+            '\u{aa50}'..='\u{aa59}' => char::from_u32('0' as u32 + c as u32 - 0xaa50).unwrap_or(c),
+            '\u{abf0}'..='\u{abf9}' => char::from_u32('0' as u32 + c as u32 - 0xabf0).unwrap_or(c),
+            // Remaining Nd blocks (proof6: Osmanya, Hanifi,
+            // Brahmi, Sora, Chakma, Sharada, Khudawadi, Newa,
+            // Tirhuta, Modi, Takri, Ahom, Warang, Dives,
+            // Bhaiksuki, Masaram, Kawi, Mro, Tangsa, Pahaw,
+            // Nyiakeng, Wancho, Adlam, segmented). Mathematical
+            // digit styles are folded in the next match.
+            '\u{104a0}'..='\u{104a9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x104a0).unwrap_or(c)
+            }
+            '\u{10d30}'..='\u{10d39}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x10d30).unwrap_or(c)
+            }
+            '\u{11066}'..='\u{1106f}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11066).unwrap_or(c)
+            }
+            '\u{110f0}'..='\u{110f9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x110f0).unwrap_or(c)
+            }
+            '\u{11136}'..='\u{1113f}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11136).unwrap_or(c)
+            }
+            '\u{111d0}'..='\u{111d9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x111d0).unwrap_or(c)
+            }
+            '\u{112f0}'..='\u{112f9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x112f0).unwrap_or(c)
+            }
+            '\u{11450}'..='\u{11459}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11450).unwrap_or(c)
+            }
+            '\u{114d0}'..='\u{114d9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x114d0).unwrap_or(c)
+            }
+            '\u{11650}'..='\u{11659}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11650).unwrap_or(c)
+            }
+            '\u{116c0}'..='\u{116c9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x116c0).unwrap_or(c)
+            }
+            '\u{11730}'..='\u{11739}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11730).unwrap_or(c)
+            }
+            '\u{118e0}'..='\u{118e9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x118e0).unwrap_or(c)
+            }
+            '\u{11950}'..='\u{11959}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11950).unwrap_or(c)
+            }
+            '\u{11c50}'..='\u{11c59}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11c50).unwrap_or(c)
+            }
+            '\u{11da0}'..='\u{11da9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11da0).unwrap_or(c)
+            }
+            '\u{11f50}'..='\u{11f59}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11f50).unwrap_or(c)
+            }
+            '\u{16a60}'..='\u{16a69}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x16a60).unwrap_or(c)
+            }
+            '\u{16ac0}'..='\u{16ac9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x16ac0).unwrap_or(c)
+            }
+            '\u{16b50}'..='\u{16b59}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x16b50).unwrap_or(c)
+            }
+            '\u{1e140}'..='\u{1e149}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1e140).unwrap_or(c)
+            }
+            '\u{1e2f0}'..='\u{1e2f9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1e2f0).unwrap_or(c)
+            }
+            '\u{1e950}'..='\u{1e959}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1e950).unwrap_or(c)
+            }
+            '\u{1fbf0}'..='\u{1fbf9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1fbf0).unwrap_or(c)
+            }
+            // No-form digits a bare code can be written in
+            // (proof6): circled, parenthesised, superscript,
+            // subscript.
+            '\u{24ea}' => '0',
+            '\u{2460}'..='\u{2468}' => char::from_u32('1' as u32 + c as u32 - 0x2460).unwrap_or(c),
+            '\u{2474}'..='\u{247c}' => char::from_u32('1' as u32 + c as u32 - 0x2474).unwrap_or(c),
+            '\u{2070}' => '0',
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            '\u{2074}'..='\u{2079}' => char::from_u32('4' as u32 + c as u32 - 0x2074).unwrap_or(c),
+            '\u{2080}'..='\u{2089}' => char::from_u32('0' as u32 + c as u32 - 0x2080).unwrap_or(c),
+            // Dingbat / negative-circled / double-circled
+            // digits (proof20): a code written in them is
+            // still a code. 10-forms are left unfolded.
+            '\u{24ff}' => '0',
+            '\u{2776}'..='\u{277e}' => char::from_u32('1' as u32 + c as u32 - 0x2776).unwrap_or(c),
+            '\u{2780}'..='\u{2788}' => char::from_u32('1' as u32 + c as u32 - 0x2780).unwrap_or(c),
+            '\u{278a}'..='\u{2792}' => char::from_u32('1' as u32 + c as u32 - 0x278a).unwrap_or(c),
+            '\u{24f5}'..='\u{24fd}' => char::from_u32('1' as u32 + c as u32 - 0x24f5).unwrap_or(c),
+            _ => c,
+        };
+        // Mathematical alphanumeric, circled/parenthesised
+        // and small-caps letters render as the plain keyword;
+        // fold them to ASCII (holes in the math blocks map to
+        // some letter, which is fail-closed for matching).
+        let c = match c {
+            '\u{1d400}'..='\u{1d6a5}' => {
+                let off = (c as u32 - 0x1d400) % 52;
+                char::from_u32(if off < 26 {
+                    'A' as u32 + off
+                } else {
+                    'a' as u32 + off - 26
+                })
+                .unwrap_or(c)
+            }
+            '\u{1d7ce}'..='\u{1d7ff}' => {
+                char::from_u32('0' as u32 + (c as u32 - 0x1d7ce) % 10).unwrap_or(c)
+            }
+            '\u{24b6}'..='\u{24cf}' => char::from_u32('A' as u32 + c as u32 - 0x24b6).unwrap_or(c),
+            '\u{24d0}'..='\u{24e9}' => char::from_u32('a' as u32 + c as u32 - 0x24d0).unwrap_or(c),
+            '\u{249c}'..='\u{24b5}' => char::from_u32('a' as u32 + c as u32 - 0x249c).unwrap_or(c),
+            '\u{1d00}' => 'a',
+            '\u{299}' => 'b',
+            '\u{1d04}' => 'c',
+            '\u{1d05}' => 'd',
+            '\u{1d07}' => 'e',
+            '\u{a730}' => 'f',
+            '\u{262}' => 'g',
+            '\u{29c}' => 'h',
+            '\u{26a}' => 'i',
+            '\u{1d0a}' => 'j',
+            '\u{1d0b}' => 'k',
+            '\u{29f}' => 'l',
+            '\u{1d0d}' => 'm',
+            '\u{274}' => 'n',
+            '\u{1d0f}' => 'o',
+            '\u{1d18}' => 'p',
+            '\u{a7af}' => 'q',
+            '\u{280}' => 'r',
+            '\u{a731}' => 's',
+            '\u{1d1b}' => 't',
+            '\u{1d1c}' => 'u',
+            '\u{1d20}' => 'v',
+            '\u{1d21}' => 'w',
+            '\u{28f}' => 'y',
+            '\u{1d22}' => 'z',
+            // Leet symbols that split the word form otherwise:
+            // p@ssword / pa$$word display as the keyword.
+            '@' => 'a',
+            '$' => 's',
+            _ => c,
+        };
+        // Same extended format set the display sanitiser
+        // strips: a narrower fold let a code/short term split
+        // by U+206A/U+180B past the classifiers while
+        // rendering as the plain sensitive text. Combining
+        // diacriticals (proof15) fold away too:
+        // `pa\u{301}ssword` displays as the keyword with an
+        // accent, so the mark must not split the fold.
         if c.is_control()
+            || crabby_auth::is_format_spoof(c)
             || matches!(
                 c,
-                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}' | '\u{00ad}'
-                    // Combining diacriticals (proof15):
-                    // `pa\u{301}ssword` displays as the keyword
-                    // with an accent, so the mark folds away.
-                    | '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+                '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
                     | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
                     | '\u{fe20}'..='\u{fe2f}'
                     | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
@@ -465,28 +560,22 @@ fn fold_for_sensitivity(text: &str) -> String {
 /// leet/homoglyph-obfuscated keyword, and digit-code forms
 /// all count. Bare `verification`/`security` stay sensitive.
 pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &str) -> bool {
-    // The fold scans a head+tail window (4096 chars each);
-    // a field longer than both windows has an unscanned
-    // middle where a keyword/code could hide, so oversized
-    // content is sensitive by default (proof19).
-    if [app, title, body, category]
-        .iter()
-        .any(|f| f.chars().take(8193).count() > 8192)
-    {
-        return true;
+    // Classify every field separately with its own budget:
+    // joining/concatenating first let a padded category/app/title
+    // push the actual code/keyword in another field past the fold
+    // window, so it was never scanned. A field too long to scan
+    // whole is sensitive, not clean (proof29 rule).
+    let mut folded = String::new();
+    for field in [category, app, title, body] {
+        if field.chars().count() > 4096 {
+            return true;
+        }
+        folded.push_str(&fold_for_sensitivity(field));
+        folded.push(' ');
     }
-    // Fold each field with its own budget: concatenating
-    // first let a padded category/app push the actual
-    // code/keyword in title/body past the fold window.
-    let folded = [
-        fold_for_sensitivity(category),
-        fold_for_sensitivity(app),
-        fold_for_sensitivity(title),
-        fold_for_sensitivity(body),
-    ]
-    .join(" ");
     // Leet symbols fold to letters before word splitting,
-    // so `p@ssword`/`$ecret` are one word, not fragments.
+    // so `p@ssword`/`$ecret`/`pa!!word` are one word, not
+    // fragments (proof8).
     let folded: String = folded
         .chars()
         .map(|c| match c {
@@ -532,6 +621,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "credentials",
         "login",
         "signin",
+        "authentication",
         "approve",
         "approval",
         "reset",
@@ -591,18 +681,19 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "seedphrase",
         "apikey",
         "secretkey",
+        // "log in" is the same phrase as the `login` word term.
+        "login",
     ];
     if SQUASHED_TERMS.iter().any(|t| squashed.contains(t)) {
         return true;
     }
     // Digit-code heuristic: a run of 6 or more digits
-    // (optionally separated by space/hyphen/dot/slash, so
-    // "1.2.3.4.5.6" and "12/34/56" count too) is a code even
-    // with no keyword; there is no upper length bound, since
-    // a 9-digit run is not safer than an 8-digit one. 4-5
-    // digits count with a keyword above already handled, so
-    // bare years/prices/short versions ("1.2.3") do not hide
-    // ordinary notifications.
+    // (optionally separated by one space/NBSP/hyphen/dot/
+    // slash/underscore/colon between groups) is a code even
+    // with no keyword — a longer run contains a code, it
+    // does not stop being one at 9 digits. 4-5 digits count
+    // with a keyword above already handled, so bare
+    // years/prices do not hide ordinary notifications.
     let digits: Vec<char> = folded.chars().collect();
     let is_sep = |c: char| {
         matches!(
@@ -1068,33 +1159,19 @@ impl SecureEntry {
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
             CredentialKind::Pin => c.is_ascii_digit(),
+            // Parity with login SecureEntry / CredentialEntry:
+            // one shared format-spoof set, not a narrower
+            // hand list a lock-only password could slip past.
+            // crabby_auth::is_format_spoof is a superset of
+            // proof16's invisible-char list (soft hyphen, ALM,
+            // MVS, variation selectors, CGJ, Khmer inherent,
+            // tags), so this keeps both contracts.
             CredentialKind::Password => {
                 !c.is_control()
-                    && !matches!(c,
-                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                        // Invisible format chars (proof16):
-                        // soft hyphen, arabic letter mark,
-                        // mongolian vowel separator, variation
-                        // selectors, combining grapheme joiner,
-                        // khmer inherent, tag characters — none
-                        // may hide in a masked credential.
-                        | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{34f}'
-                        | '\u{17b4}' | '\u{17b5}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{e0000}'..='\u{e00ff}'
-                        | '\u{e0100}'..='\u{e01ef}'
-                        // Extra invisible/filler chars (proof17),
-                        // mirroring sanitize_display_text plus
-                        // braille blank: Mongolian free variation
-                        // selectors, interlinear annotation,
-                        // shorthand/musical/Egyptian format
-                        // controls, object replacement and
-                        // Hangul fillers.
-                        | '\u{180b}'..='\u{180d}' | '\u{fff0}'..='\u{fffb}'
-                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d182}'
-                        | '\u{13430}'..='\u{1343f}' | '\u{fffc}'
-                        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
-                        | '\u{2800}')
+                    && !crabby_auth::is_format_spoof(c)
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -3018,6 +3095,131 @@ mod proof5_tests {
             "version 1.2.3",
             ""
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_sensitivity_not_padded_or_phrased_past() {
+        // Title padding must not push the code body out of the scan.
+        let padded = "a".repeat(4096);
+        assert!(notification_is_sensitive("Mail", &padded, "123456", ""));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Log in: 1234",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Authentication: 1234",
+            ""
+        ));
+        // Arabic-Indic digits are a digit code too.
+        assert!(notification_is_sensitive("Mail", "Hello", "١٢٣٤٥٦", ""));
+        // Ordinary content stays non-sensitive.
+        assert!(!notification_is_sensitive(
+            "Mail",
+            "Lunch?",
+            "See you at 1230 by the door",
+            ""
+        ));
+    }
+    #[test]
+    fn proof93_secure_entry_and_sensitivity_parity() {
+        // Lock SecureEntry must reject exactly what login/auth reject.
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{2028}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{00a0}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(!e.push(CredentialKind::Password, c), "{c:?} accepted");
+        }
+        // Extended format chars must not split a code / short term
+        // past the sensitivity classifier.
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "123\u{206a}456",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "o\u{180b}tp inside",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "12\u{e0041}3456",
+            ""
+        ));
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    #[test]
+    fn proof154_digit_codes_long_and_separated() {
+        // A run longer than 8 digits still contains a code;
+        // it must not read as clean just for being long.
+        for body in [
+            "Your number is 123456789",
+            "1234567890",
+            "code 123\u{a0}456",
+            "code 123.456",
+            "code 123/456",
+            "code 123_456",
+            "code 12:34:56",
+            "code 123\u{2009}456",
+        ] {
+            assert!(notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
+        // Ordinary short numbers stay clean.
+        for body in ["Meeting in 2026", "Price 12.99 today", "Room 404"] {
+            assert!(!notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn proof154_leet_and_unicode_homoglyph_keywords() {
+        for body in [
+            "your p@ssword expires",
+            "pa$$word reset",
+            "p@55w0rd",
+            "\u{1d429}\u{1d41a}\u{1d42c}\u{1d42c}\u{1d430}\u{1d428}\u{1d42b}\u{1d41d} expires",
+            "\u{24df}\u{24d0}\u{24e2}\u{24e2}\u{24e6}\u{24de}\u{24e1}\u{24d3} expires",
+        ] {
+            assert!(notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
+        for body in ["the author spoke", "codec updated", "shipping today"] {
+            assert!(!notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
     }
 }
 

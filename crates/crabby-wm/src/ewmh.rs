@@ -120,7 +120,8 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
 pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
     match value {
         0xFFFF_FFFF => Some(None),
-        v if (v as usize) < count.max(1) => Some(Some(v as usize)),
+        // A zero count fabricates no desktop (proof149).
+        v if count > 0 && (v as usize) < count => Some(Some(v as usize)),
         _ => None,
     }
 }
@@ -139,36 +140,46 @@ pub fn desktop_or_current(
         None => None,
         Some(v) => match desktop_of(v, count) {
             Some(d) => d,
-            None => Some(current.unwrap_or(0).min(count.max(1) - 1)),
+            None if count == 0 => None,
+            None => Some(current.unwrap_or(0).min(count - 1)),
         },
     }
 }
 
 /// `_NET_DESKTOP_NAMES`: NUL-separated UTF-8, trailing NUL
 /// optional. Invalid UTF-8 is lossy, never a panic.
+fn clean_prop_text(part: &[u8], max_chars: usize) -> String {
+    // Hostile WM/app strings: strip control + format/bidi/tag
+    // characters and cap length before they reach the model.
+    String::from_utf8_lossy(part)
+        .chars()
+        // Canonical extended set (proof105): the narrower list
+        // missed Hangul/Khmer fillers, Mongolian separators,
+        // deprecated formats, braille blank and shorthand/
+        // musical format controls in desktop/WM_CLASS names.
+        .filter(|c| !c.is_control() && !crate::rules::is_format_char(*c))
+        .take(max_chars)
+        .collect()
+}
+
 pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
-    // Bounded count/length, and an interior empty name ends
-    // the list: names after a hole would shift desktops.
+    // Bounded scan/count/length, and an interior empty name
+    // ends the list: names after a hole would shift desktops.
+    // Count cap is the model's workspace cap; per-name cap
+    // and format-char stripping are clean_prop_text's.
     let mut names: Vec<String> = Vec::new();
-    for part in bytes.split(|b| *b == 0) {
-        if part.is_empty() {
+    let capped: Vec<u8> = bytes.iter().take(64 * 65).copied().collect();
+    for part in capped.split(|b| *b == 0) {
+        if part.is_empty() || names.len() >= crate::model::MAX_WORKSPACES {
             break;
         }
-        if names.len() >= crate::model::MAX_WORKSPACES {
-            break;
-        }
-        let name: String = String::from_utf8_lossy(part)
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(256)
-            .collect();
-        // Control-only name cleans to empty: like an interior
-        // hole it ends the list, else later names shift into
-        // the wrong desktop slots (proof18).
-        if name.is_empty() {
-            break;
-        }
-        names.push(name);
+        names.push(clean_prop_text(part, 64));
+    }
+    // A name that cleans to empty (all format chars) is a
+    // hole too: drop it and everything after it would have
+    // shifted, so truncate at the first empty cleaned name.
+    if let Some(pos) = names.iter().position(|n| n.is_empty()) {
+        names.truncate(pos);
     }
     names
 }
@@ -182,14 +193,10 @@ pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
     if !shape_ok {
         return (String::new(), String::new());
     }
-    let clean = |p: &[u8]| {
-        String::from_utf8_lossy(p)
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(256)
-            .collect::<String>()
-    };
-    (clean(parts[0]), clean(parts[1]))
+    (
+        clean_prop_text(parts[0], 128),
+        clean_prop_text(parts[1], 128),
+    )
 }
 
 /// `_NET_WORKAREA`: (x, y, width, height) cardinal quads.
@@ -995,6 +1002,33 @@ mod tests {
         assert_eq!(snap.display, display);
         assert!(snap.desktop_count >= 1);
     }
+    #[test]
+    fn proof62_cardinals_workareas_names_fail_closed() {
+        // >u32 must not truncate into a different window id.
+        assert!(cardinals(&[0x1_0000_0001, 7]).is_empty());
+        // Workarea dims/origins beyond i32 must not wrap negative.
+        assert!(parse_workareas(&[0, 0, 0xFFFF_FFFF, 100]).is_empty());
+        assert!(parse_workareas(&[0x8000_0000, 0, 100, 100]).is_empty());
+        assert!(parse_workareas(&[0, 0, 0, 100]).is_empty());
+        // Format/bidi chars stripped; oversized name lists capped.
+        assert_eq!(
+            parse_desktop_names("A\u{202e}B\0".as_bytes()),
+            vec!["AB".to_string()]
+        );
+        assert!(parse_desktop_names(&vec![b'a'; 100_000])
+            .iter()
+            .all(|n| n.chars().count() <= 64));
+        // Format chars stripped from a well-shaped pair; a
+        // third segment is not WM_CLASS shape and refuses whole.
+        assert_eq!(
+            parse_wm_class("a\u{200b}b\0C\u{feff}d\0".as_bytes()),
+            ("ab".into(), "Cd".into())
+        );
+        assert_eq!(
+            parse_wm_class("a\u{200b}b\0C\u{feff}d\0extra\0".as_bytes()),
+            (String::new(), String::new())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1306,5 +1340,44 @@ mod proof22_tests {
         };
         sync_into(&mut wm, &snap);
         assert_ne!(wm.focused, Some(42), "focused minimized window");
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_clean_prop_text_canonical_set() {
+        // Narrower list missed Hangul/Khmer fillers, Mongolian
+        // separators, deprecated formats, braille blank and
+        // shorthand/musical format controls.
+        let raw =
+            "Wo\u{115f}rk\u{17b4}\u{180b}\u{206a}\u{2800}\u{3164}\u{ffa0}\u{1bca0}\u{1d173}\0";
+        assert_eq!(
+            parse_desktop_names(raw.as_bytes()),
+            vec!["Work".to_string()]
+        );
+        let (inst, class) = parse_wm_class("fi\u{180f}re\0Fire\u{1bca1}fox\0".as_bytes());
+        assert_eq!((inst.as_str(), class.as_str()), ("fire", "Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_desktop_count_zero_fabricates_nothing() {
+        // Pins: sticky and in-range desktops with a real count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 4), Some(None));
+        assert_eq!(desktop_of(0, 4), Some(Some(0)));
+        // A zero desktop count is corrupt/absent, not a
+        // one-desktop session: desktop 0 must not be minted,
+        // and the current-desktop fallback must not invent it.
+        assert_eq!(desktop_of(0, 0), None);
+        assert_eq!(desktop_or_current(Some(0), 0, None), None);
+        assert_eq!(desktop_or_current(Some(7), 0, Some(0)), None);
+        // Sticky stays sticky even with no count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 0), Some(None));
+        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 0, None), None);
     }
 }

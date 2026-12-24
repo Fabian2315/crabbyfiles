@@ -142,9 +142,24 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn clean_reason(raw: &str) -> String {
+    // Canonical extended format set: bidi/format spoof in a
+    // tool's stderr must not reach status/audit text either.
+    let spoof = |c: char| {
+        c.is_control()
+            || (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    };
     raw.chars()
         .take(4096)
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if spoof(c) { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -462,98 +477,106 @@ fn parse_readback_inner(
             return None;
         }
     }
-    let text = stdout.trim();
+    // One exact output line (optional single trailing newline):
+    // padding, blank lines or extra lines are not the tool's
+    // canonical answer and must not verify a change.
+    fn single_line(stdout: &str) -> Option<&str> {
+        let s = stdout.strip_suffix('\n').unwrap_or(stdout);
+        if s.is_empty() || s.contains(['\n', '\r']) || s.trim() != s {
+            None
+        } else {
+            Some(s)
+        }
+    }
+    // Canonical " yes" / " no" exactly as rfkill/bluetoothctl/
+    // pactl print them; case variants are not readouts.
     fn yes_no(v: &str) -> Option<bool> {
-        match v.trim() {
-            v if v.eq_ignore_ascii_case("yes") => Some(true),
-            v if v.eq_ignore_ascii_case("no") => Some(false),
+        match v {
+            " yes" => Some(true),
+            " no" => Some(false),
             _ => None,
         }
     }
-    // rfkill entries as (type, soft_blocked, hard_blocked).
-    // Type matters: a Bluetooth block must not verify
-    // wifi-off (proof12). Any malformed blocked line makes
-    // the whole probe unverifiable.
-    let rfkill = |t: &str| -> Option<Vec<(Option<String>, bool, bool)>> {
-        let mut entries: Vec<(Option<String>, Option<bool>, Option<bool>)> = Vec::new();
-        let mut seen_indices: Vec<&str> = Vec::new();
-        let mut seen_names: Vec<&str> = Vec::new();
-        for line in t.lines() {
-            let line = line.trim();
-            if let Some(v) = line.strip_prefix("Soft blocked:") {
-                // A second Soft line under one header is
-                // malformed, not a second radio (proof15):
-                // it used to spawn an untyped entry that
-                // verified wifi-off/airplane-on.
-                if entries.last().is_some_and(|e| e.1.is_some()) {
+    // rfkill entries in order: a header line, then tab-indented
+    // Soft (and, when present at all, Hard) blocked lines.
+    // Stray, reordered or duplicated lines make the whole probe
+    // unverifiable rather than pairing values across entries.
+    fn rfkill(stdout: &str) -> Option<Vec<(&str, bool, bool)>> {
+        let body = stdout.strip_suffix('\n').unwrap_or(stdout);
+        if body.is_empty() || body.contains('\r') {
+            return None;
+        }
+        let mut entries: Vec<(&str, bool, Option<bool>)> = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        let mut pending_kind: Option<&str> = None;
+        let mut last_index: Option<u64> = None;
+        // 0 = expect header, 1 = expect soft, 2 = expect hard/header
+        let mut state = 0u8;
+        for line in body.lines() {
+            if line.is_empty() {
+                return None;
+            }
+            if let Some(v) = line.strip_prefix("\tSoft blocked:") {
+                if state != 1 {
                     return None;
                 }
-                if entries.is_empty() {
-                    entries.push((None, None, None));
-                }
-                let entry = entries.last_mut().unwrap();
-                entry.1 = Some(yes_no(v)?);
-            } else if let Some(v) = line.strip_prefix("Hard blocked:") {
-                let entry = entries.last_mut()?;
-                if entry.2.is_some() {
+                entries.push((pending_kind.take()?, yes_no(v)?, None));
+                state = 2;
+            } else if let Some(v) = line.strip_prefix("\tHard blocked:") {
+                if state != 2 || entries.last().is_none_or(|e| e.2.is_some()) {
                     return None;
                 }
-                entry.2 = Some(yes_no(v)?);
-            } else if !line.is_empty() {
-                // Header: `0: phy0: Wireless LAN` exactly
-                // (numeric index, spaceless name, non-empty
-                // type). Anything else starts an untyped
-                // entry: it can disprove a claim (a blocked
-                // radio exists) but never verify one, since
-                // the enumeration is not known complete.
-                let mut parts = line.splitn(3, ": ");
-                let (index, name, ty_raw) = (parts.next(), parts.next(), parts.next());
-                // A duplicated header index makes the
-                // enumeration ambiguous (proof19).
-                if let Some(index) = index {
-                    if !index.is_empty()
-                        && index.bytes().all(|b| b.is_ascii_digit())
-                        && name.is_some()
-                        && ty_raw.is_some()
-                    {
-                        if seen_indices.contains(&index) {
-                            return None;
-                        }
-                        seen_indices.push(index);
-                        // A duplicated header name is the same
-                        // ambiguous enumeration (proof23).
-                        if let Some(name) = name {
-                            if seen_names.contains(&name) {
-                                return None;
-                            }
-                            seen_names.push(name);
-                        }
-                    }
+                entries.last_mut().unwrap().2 = Some(yes_no(v)?);
+                state = 0;
+            } else {
+                // Header: "<index>: <name>: <type>".
+                if state == 1 {
+                    return None;
                 }
-                let ty = match (index, name, ty_raw) {
-                    (Some(index), Some(name), Some(ty))
-                        if !index.is_empty()
-                            && index.bytes().all(|b| b.is_ascii_digit())
-                            // Canonical index only (proof20):
-                            // `00` aliasing `0` is not a typed
-                            // enumeration that can verify.
-                            && !(index.len() > 1 && index.starts_with('0'))
-                            && !name.is_empty()
-                            && !name.chars().any(char::is_whitespace)
-                            && !ty.trim().is_empty() =>
-                    {
-                        Some(ty.trim().to_string())
-                    }
-                    _ => None,
-                };
-                entries.push((ty, None, None));
+                let (index, rest) = line.split_once(": ")?;
+                let (name, kind) = rest.split_once(": ")?;
+                if index.is_empty()
+                    || !index.bytes().all(|b| b.is_ascii_digit())
+                    || (index.len() > 1 && index.starts_with('0'))
+                    || name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    // Exact rfkill type strings only: an unknown
+                    // or double-spaced kind is not a readout,
+                    // and kind is what ties an entry to the
+                    // radio a toggle claims to verify.
+                    || !matches!(
+                        kind,
+                        "Wireless LAN"
+                            | "Bluetooth"
+                            | "Ultra Wideband"
+                            | "WiMAX"
+                            | "Wireless WAN"
+                            | "GPS"
+                            | "FM"
+                            | "NFC"
+                    )
+                    || names.contains(&name)
+                {
+                    return None;
+                }
+                names.push(name);
+                pending_kind = Some(kind);
+                let index: u64 = index.parse().ok()?;
+                if last_index.is_some_and(|last| index <= last) {
+                    return None;
+                }
+                last_index = Some(index);
+                state = 1;
             }
         }
-        if entries.is_empty() || entries.iter().any(|e| e.1.is_none()) {
+        if state == 1 || entries.is_empty() {
             return None;
         }
         // Missing hard lines are unknown=false only when no
-        // hard lines appear at all (older rfkill).
+        // entry carries one (older rfkill); a partial set is
+        // malformed.
         let any_hard = entries.iter().any(|e| e.2.is_some());
         if any_hard && entries.iter().any(|e| e.2.is_none()) {
             return None;
@@ -561,150 +584,120 @@ fn parse_readback_inner(
         Some(
             entries
                 .into_iter()
-                .map(|(ty, soft, hard)| (ty, soft.unwrap(), hard.unwrap_or(false)))
+                .map(|(kind, soft, hard)| (kind, soft, hard.unwrap_or(false)))
                 .collect(),
         )
-    };
-    // Matching typed radios plus whether any untyped entry
-    // was present (which blocks verification, not disproof).
-    let rfkill_for = |t: &str, types: &[&str]| -> Option<(Vec<(bool, bool)>, bool)> {
-        let entries = rfkill(t)?;
-        // Unknown type names are untyped evidence too
-        // (proof22): a shaped header with a made-up type
-        // might be a second radio of the claimed kind.
-        const KNOWN_RFKILL_TYPES: &[&str] = &[
-            "Wireless LAN",
-            "WLAN",
-            "Bluetooth",
-            "WWAN",
-            "GPS",
-            "FM",
-            "NFC",
-            "Ultra-Wideband",
-            "WiMAX",
-        ];
-        let has_untyped = entries.iter().any(|(ty, _, _)| {
-            ty.as_deref().is_none_or(|ty| {
-                !KNOWN_RFKILL_TYPES
-                    .iter()
-                    .any(|known| ty.eq_ignore_ascii_case(known))
-            })
-        });
-        let radios: Vec<(bool, bool)> = entries
-            .into_iter()
-            .filter(|(ty, _, _)| {
-                types.is_empty()
-                    || ty
-                        .as_deref()
-                        .is_some_and(|ty| types.iter().any(|want| ty.eq_ignore_ascii_case(want)))
-            })
-            .map(|(_, soft, hard)| (soft, hard))
-            .collect();
-        (!radios.is_empty()).then_some((radios, has_untyped))
-    };
-    // wpctl `Volume: 0.50` / `Volume: 0.50 [MUTED]`, exactly
-    // one line, plain decimal only (no scientific/signed).
-    let wpctl_volume = |t: &str| -> Option<(f64, bool)> {
-        let mut lines = t.lines().filter(|l| !l.trim().is_empty());
-        let line = lines.next()?;
-        if lines.next().is_some() {
-            return None;
-        }
-        let mut tokens = line.trim().strip_prefix("Volume:")?.split_whitespace();
-        let raw = tokens.next()?;
-        let (whole, frac) = raw.split_once('.')?;
-        if whole.is_empty()
-            || frac.is_empty()
-            || frac.len() > 4
-            || !whole.bytes().all(|b| b.is_ascii_digit())
+    }
+    // wpctl prints exactly "Volume: 0.45" or "Volume: 0.45
+    // [MUTED]": canonical decimal, no trailing junk.
+    let wpctl = |stdout: &str| -> Option<(f64, bool)> {
+        let t = single_line(stdout)?;
+        let rest = t.strip_prefix("Volume: ")?;
+        let (num, muted) = match rest.strip_suffix(" [MUTED]") {
+            Some(n) => (n, true),
+            None => (rest, false),
+        };
+        let (int, frac) = num.split_once('.')?;
+        if int.is_empty()
+            || frac.len() != 2
+            || !int.bytes().all(|b| b.is_ascii_digit())
             || !frac.bytes().all(|b| b.is_ascii_digit())
-            || (whole.len() > 1 && whole.starts_with('0'))
+            || (int.len() > 1 && int.starts_with('0'))
         {
             return None;
         }
-        let value: f64 = raw.parse().ok()?;
-        if !(0.0..=1.5).contains(&value) {
-            return None;
-        }
-        let muted = match (tokens.next(), tokens.next()) {
-            (None, None) => false,
-            (Some("[MUTED]"), None) => true,
-            _ => return None,
-        };
-        Some((value, muted))
+        let v: f64 = num.parse().ok()?;
+        (v.is_finite() && (0.0..=1.5).contains(&v)).then_some((v, muted))
     };
     match (change, program) {
-        (Change::Toggle(Toggle::Wifi, on), "nmcli") => match text {
+        (Change::Toggle(Toggle::Wifi, on), "nmcli") => match single_line(stdout)? {
             "enabled" => Some(*on),
             "disabled" => Some(!*on),
             _ => None,
         },
-        (Change::Toggle(Toggle::Wifi, on), "rfkill") => {
-            let (radios, has_untyped) = rfkill_for(text, &["Wireless LAN", "WLAN"])?;
-            if *on {
-                if radios.iter().all(|(soft, hard)| *soft || *hard) {
-                    Some(false)
-                } else {
-                    None
-                }
-            } else if radios.iter().all(|(soft, hard)| *soft || *hard) {
-                // Verified off only on a complete typed
-                // enumeration; an untyped entry might be a
-                // second radio of this type still unblocked.
-                (!has_untyped).then_some(true)
+        (Change::Toggle(toggle @ (Toggle::Wifi | Toggle::Bluetooth), on), "rfkill") => {
+            let want = if *toggle == Toggle::Wifi {
+                "Wireless LAN"
             } else {
-                Some(false)
+                "Bluetooth"
+            };
+            let radios = rfkill(stdout)?;
+            // `rfkill list wifi|bluetooth` only lists that kind;
+            // another radio's entry verifies nothing here.
+            if radios.iter().any(|(kind, _, _)| *kind != want) {
+                return None;
             }
-        }
-        (Change::Toggle(Toggle::Bluetooth, on), "rfkill") => {
-            let (radios, has_untyped) = rfkill_for(text, &["Bluetooth"])?;
             if *on {
                 // Unblocked is not powered on: rfkill alone can
                 // only disprove "on" (blocked), never verify it.
-                if radios.iter().all(|(soft, hard)| *soft || *hard) {
+                if radios.iter().all(|(_, soft, hard)| *soft || *hard) {
                     Some(false)
                 } else {
                     None
                 }
-            } else if radios.iter().all(|(soft, hard)| *soft || *hard) {
-                // Verified off only on a complete typed
-                // enumeration; an untyped entry might be a
-                // second radio of this type still unblocked.
-                (!has_untyped).then_some(true)
             } else {
-                Some(false)
+                // Off is verified only when every listed radio
+                // of this kind is blocked (soft or hard); main's
+                // exact rfkill grammar above already refuses
+                // untyped/duplicate entries whole (proof15).
+                Some(radios.iter().all(|(_, soft, hard)| *soft || *hard))
             }
         }
         (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => {
-            // Exactly one Powered line: contradictory
-            // duplicates are ambiguous evidence, not proof.
-            let mut powered = text
-                .lines()
-                .filter_map(|l| l.trim().strip_prefix("Powered:"));
-            match (powered.next(), powered.next()) {
-                (Some(v), None) => yes_no(v).map(|p| p == *on),
+            // Exact `bluetoothctl show` shape (proof156): one
+            // Controller header with a MAC address, then only
+            // tab-indented `Key: value` fields, exactly one of
+            // them Powered. Garbage/blank lines around a Powered
+            // line used to verify a change the tool never made.
+            if stdout.contains('\r') {
+                return None;
+            }
+            let body = stdout.strip_suffix('\n').unwrap_or(stdout);
+            let mut lines = body.lines();
+            let header = lines.next()?;
+            let mac = header
+                .strip_prefix("Controller ")?
+                .strip_suffix(" (public)")
+                .or_else(|| {
+                    header
+                        .strip_prefix("Controller ")?
+                        .strip_suffix(" (random)")
+                })?;
+            let octets: Vec<&str> = mac.split(':').collect();
+            if octets.len() != 6
+                || !octets
+                    .iter()
+                    .all(|o| o.len() == 2 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return None;
+            }
+            let mut found: Vec<bool> = Vec::new();
+            for l in lines {
+                let field = l.strip_prefix('\t')?;
+                let (key, value) = field.split_once(':')?;
+                if key.is_empty()
+                    || !key.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
+                    || key.trim() != key
+                    || value.is_empty()
+                    || value.chars().any(|c| c.is_control())
+                {
+                    return None;
+                }
+                if key == "Powered" {
+                    found.push(yes_no(value)?);
+                }
+            }
+            match found.as_slice() {
+                [powered] => Some(*powered == *on),
                 _ => None,
             }
         }
         (Change::Toggle(Toggle::Airplane, on), "rfkill") => {
-            let (radios, has_untyped) = rfkill_for(text, &[])?;
+            let radios = rfkill(stdout)?;
             if *on {
-                if radios.iter().any(|(soft, _)| !*soft) {
-                    Some(false)
-                } else if has_untyped {
-                    // All listed radios blocked, but an
-                    // untyped entry means the enumeration
-                    // is not known complete: unverifiable.
-                    None
-                } else {
-                    Some(true)
-                }
-            } else if radios.iter().any(|(soft, hard)| *soft || *hard) {
-                Some(false)
-            } else if has_untyped {
-                None
+                Some(radios.iter().all(|(_, soft, _)| *soft))
             } else {
-                Some(true)
+                Some(radios.iter().all(|(_, soft, hard)| !*soft && !*hard))
             }
         }
         (Change::Toggle(Toggle::Airplane, on), "nmcli") => {
@@ -712,8 +705,16 @@ fn parse_readback_inner(
             // wifi is visible here; bluetooth is untouched by
             // nmcli, so airplane-on can be disproved but never
             // fully verified by this probe.
-            let first = text.split(':').next()?.trim();
-            match (first, *on) {
+            let text = single_line(stdout)?;
+            let fields: Vec<&str> = text.split(':').collect();
+            if fields.len() != 4
+                || !fields
+                    .iter()
+                    .all(|f| matches!(*f, "enabled" | "disabled" | "unavailable"))
+            {
+                return None;
+            }
+            match (fields[0], *on) {
                 // Wifi still on disproves airplane-on; wifi back
                 // on cannot prove bluetooth/saved radios, so
                 // airplane-off stays unverifiable.
@@ -727,7 +728,7 @@ fn parse_readback_inner(
             }
         }
         (Change::Slider(Slider::Volume, v), "wpctl") => {
-            let (frac, muted) = wpctl_volume(text)?;
+            let (frac, muted) = wpctl(stdout)?;
             // Muted output is not the audible end state a
             // positive volume change asked for (proof23).
             if muted && *v > 0 {
@@ -737,94 +738,104 @@ fn parse_readback_inner(
             Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }
         (Change::Slider(Slider::Volume, v), "pactl") => {
-            // Real form, exactly one Volume line:
-            // `Volume: front-left: N / P% / -x dB, ...`
-            // (an optional balance line may follow). Junk
-            // channels, signed/leading-zero percents, missing
-            // dB structure, or a second Volume line refuse.
-            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            let line = lines.next()?.trim();
-            if lines.any(|l| {
-                // Exact `balance <float>` shape only: a
-                // `balancejunk` line is not a balance readout.
-                let l = l.trim();
-                match l.strip_prefix("balance ") {
-                    Some(rest) => {
-                        rest.trim().parse::<f64>().is_err()
-                            || !rest
-                                .trim()
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'))
-                    }
-                    None => true,
-                }
-            }) {
-                return None;
-            }
-            let body = line.strip_prefix("Volume:")?.trim();
-            let canonical = |s: &str| {
-                !s.is_empty()
-                    && s.bytes().all(|b| b.is_ascii_digit())
-                    && !(s.len() > 1 && s.starts_with('0'))
-            };
-            let mut pcts: Vec<i64> = Vec::new();
-            let mut channels: Vec<&str> = Vec::new();
-            for channel in body.split(',') {
-                let (name, rest) = channel.trim().split_once(':')?;
-                // A duplicated channel is ambiguous evidence,
-                // not a stereo readout (proof19).
-                if channels.contains(&name) {
-                    return None;
-                }
-                channels.push(name);
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                {
-                    return None;
-                }
-                let fields: Vec<&str> = rest.split('/').map(str::trim).collect();
-                if fields.len() != 3 || !canonical(fields[0]) {
-                    return None;
-                }
-                let pct = fields[1].strip_suffix('%')?;
-                if !canonical(pct) {
-                    return None;
-                }
-                let pct: i64 = pct.parse().ok()?;
-                if !(0..=150).contains(&pct) {
-                    return None;
-                }
-                let db = fields[2].strip_suffix(" dB")?;
-                let db_digits = db.strip_prefix('-').unwrap_or(db);
-                let (whole, frac) = db_digits.split_once('.')?;
-                if !canonical(whole)
-                    || frac.is_empty()
-                    || frac.len() > 2
+            // Real shape: "Volume: front-left: 32768 /  50% /
+            // -18.00 dB,   front-right: ..." plus an optional
+            // balance line. Every channel's raw value, percent
+            // and dB must agree with each other; a percent
+            // floating in garbage is not a pactl readout.
+            let body = stdout.strip_suffix('\n').unwrap_or(stdout);
+            let mut lines = body.lines();
+            let first = lines.next()?;
+            if let Some(balance) = lines.next() {
+                let value = balance.strip_prefix("        balance ")?;
+                let digits = value.strip_prefix('-').unwrap_or(value);
+                let (int, frac) = digits.split_once('.')?;
+                if int.len() != 1
+                    || frac.len() != 2
+                    || !int.bytes().all(|b| b.is_ascii_digit())
                     || !frac.bytes().all(|b| b.is_ascii_digit())
+                    // Balance is -1.00..=1.00, and -0.00 is not
+                    // a spelling pactl prints.
+                    || (int == "1" && frac != "00")
+                    || int > "1"
+                    || (value.starts_with('-') && int == "0" && frac == "00")
+                    || lines.next().is_some()
                 {
                     return None;
                 }
-                // Coherence (proof20): raw, percent and dB
-                // must describe the same volume. Raw is
-                // pct/100 * 65536 (within 1% rounding); dB
-                // sign follows pct vs 100.
-                let raw: i64 = fields[0].parse().ok()?;
-                let want_raw = pct * 65_536 / 100;
-                if raw.abs_diff(want_raw) > 656 {
+            }
+            let channels = first.strip_prefix("Volume: ")?;
+            let mut pcts: Vec<i64> = Vec::new();
+            let mut seen_channels: Vec<&str> = Vec::new();
+            for channel in channels.split(",   ") {
+                let (name, rest) = channel.split_once(": ")?;
+                if seen_channels.contains(&name) {
                     return None;
                 }
-                let db_val: f64 = db.parse().ok()?;
-                let sign_ok = if pct < 100 {
-                    db_val < 0.0
-                } else if pct == 100 {
-                    db_val.abs() <= 0.01
-                } else {
-                    db_val > 0.0
-                };
-                if !sign_ok {
+                seen_channels.push(name);
+                if name.is_empty()
+                    || name.len() > 32
+                    || name.starts_with('-')
+                    || name.ends_with('-')
+                    || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                {
                     return None;
+                }
+                let parts: Vec<&str> = rest.split(" / ").collect();
+                if parts.len() != 3 {
+                    return None;
+                }
+                let (raw_s, pct_s, db_s) = (parts[0], parts[1], parts[2]);
+                if raw_s.is_empty()
+                    || !raw_s.bytes().all(|b| b.is_ascii_digit())
+                    || (raw_s.len() > 1 && raw_s.starts_with('0'))
+                {
+                    return None;
+                }
+                let raw: i64 = raw_s.parse().ok()?;
+                let pct_digits = pct_s.strip_suffix('%')?.trim_start_matches(' ');
+                if pct_digits.is_empty()
+                    || !pct_digits.bytes().all(|b| b.is_ascii_digit())
+                    || (pct_digits.len() > 1 && pct_digits.starts_with('0'))
+                {
+                    return None;
+                }
+                let pct: i64 = pct_digits.parse().ok()?;
+                // pactl pads the percent to width 3 (" 45%").
+                if pct_s != format!("{pct:>3}%") || !(0..=150).contains(&pct) {
+                    return None;
+                }
+                // Raw is percent of 65536 (100% == 65536), up to
+                // the rounding of the displayed percent.
+                if (raw - pct * 65536 / 100).abs() > 400 {
+                    return None;
+                }
+                let db = db_s.strip_suffix(" dB")?;
+                if raw == 0 {
+                    if db != "-inf" {
+                        return None;
+                    }
+                } else {
+                    let digits = db.strip_prefix('-').unwrap_or(db);
+                    let (int, frac) = digits.split_once('.')?;
+                    if int.is_empty()
+                        || frac.len() != 2
+                        || !int.bytes().all(|b| b.is_ascii_digit())
+                        || !frac.bytes().all(|b| b.is_ascii_digit())
+                        || (int.len() > 1 && int.starts_with('0'))
+                    {
+                        return None;
+                    }
+                    // pactl prints 0.00, never -0.00 (proof156).
+                    if db == "-0.00" {
+                        return None;
+                    }
+                    let db_v: f64 = db.parse().ok()?;
+                    // PulseAudio volume is cubic: dB = 60*log10(raw/65536).
+                    let expected = 60.0 * (raw as f64 / 65536.0).log10();
+                    if (db_v - expected).abs() > 0.02 {
+                        return None;
+                    }
                 }
                 pcts.push(pct);
             }
@@ -847,18 +858,20 @@ fn parse_readback_inner(
             Some(true)
         }
         (Change::Muted(m), "wpctl") => {
-            let (_frac, muted) = wpctl_volume(text)?;
+            let (_, muted) = wpctl(stdout)?;
             Some(muted == *m)
         }
-        (Change::Muted(m), "pactl") => text
+        (Change::Muted(m), "pactl") => single_line(stdout)?
             .strip_prefix("Mute:")
             .and_then(yes_no)
             .map(|muted| muted == *m),
         (Change::PowerProfile(p), "powerprofilesctl") => {
-            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            match (lines.next(), lines.next()) {
-                (Some(line), None) => Some(line.trim() == p.id()),
-                _ => None,
+            // Exactly one line, exactly a known profile id.
+            let text = single_line(stdout)?;
+            if !matches!(text, "power-saver" | "balanced" | "performance") {
+                None
+            } else {
+                Some(text == p.id())
             }
         }
         _ => None,
@@ -910,14 +923,19 @@ fn usable_device_dir(p: &Path) -> bool {
 }
 
 pub fn find_backlight(sysfs_root: &Path) -> Option<PathBuf> {
+    let regular = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|md| !md.file_type().is_symlink() && md.is_file())
+            .unwrap_or(false)
+    };
     let mut entries: Vec<PathBuf> = std::fs::read_dir(sysfs_root)
         .ok()?
         .take(4096)
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             usable_device_dir(p)
-                && p.join("max_brightness").exists()
-                && p.join("brightness").exists()
+                && regular(&p.join("max_brightness"))
+                && regular(&p.join("brightness"))
         })
         .collect();
     entries.sort();
@@ -952,7 +970,16 @@ fn read_sysfs_u32(path: &Path) -> Result<u32, String> {
     if text.len() > 4096 {
         return Err(format!("{} is oversized", path.display()));
     }
-    text.trim()
+    // Canonical sysfs decimal: one optional trailing newline,
+    // no sign, padding or leading zeros.
+    let digits = text.strip_suffix('\n').unwrap_or(&text);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return Err(format!("{} is not a number", path.display()));
+    }
+    digits
         .parse()
         .map_err(|_| format!("{} is not a number", path.display()))
 }
@@ -1354,12 +1381,22 @@ mod tests {
             parse_readback(&Change::Muted(true), "wpctl", "Volume: 0.50 [MUTED] extra"),
             None
         );
-        // Clean evidence still verifies.
+        // Clean evidence still verifies. Union with main's
+        // exact bluetoothctl shape: a bare `Powered: yes`
+        // without the Controller header is not evidence.
         assert_eq!(
             parse_readback(
                 &Change::Toggle(Toggle::Bluetooth, true),
                 "bluetoothctl",
                 "Powered: yes"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n"
             ),
             Some(true)
         );
@@ -1637,7 +1674,11 @@ mod tests {
         assert_eq!(parse_readback(&wifi_off, "nmcli", ""), None);
         let bt_on = Change::Toggle(Toggle::Bluetooth, true);
         assert_eq!(
-            parse_readback(&bt_on, "bluetoothctl", "Controller AA\n\tPowered: yes\n"),
+            parse_readback(
+                &bt_on,
+                "bluetoothctl",
+                "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n"
+            ),
             Some(true)
         );
         assert_eq!(parse_readback(&bt_on, "bluetoothctl", "no adapter"), None);
@@ -1734,7 +1775,7 @@ mod tests {
             parse_readback(
                 &Change::Toggle(Toggle::Wifi, true),
                 "rfkill",
-                "Soft blocked: no\nHard blocked: no"
+                "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: no"
             ),
             None
         );
@@ -1742,7 +1783,7 @@ mod tests {
             parse_readback(
                 &Change::Toggle(Toggle::Wifi, true),
                 "rfkill",
-                "0: phy0: Wireless LAN\nSoft blocked: no\nHard blocked: yes"
+                "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes"
             ),
             Some(false)
         );
@@ -1750,7 +1791,7 @@ mod tests {
             parse_readback(
                 &Change::Toggle(Toggle::Airplane, false),
                 "rfkill",
-                "Soft blocked: no\nHard blocked: yes"
+                "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes"
             ),
             Some(false)
         );
@@ -1789,8 +1830,193 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn proof62_readback_no_false_verify_on_contradiction_or_junk() {
+        // Contradictory duplicate Powered lines: unverifiable.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "\tPowered: yes\n\tPowered: no"
+            ),
+            None
+        );
+        // Extra contradictory profile line.
+        assert_eq!(
+            parse_readback(
+                &Change::PowerProfile(PowerProfile::Performance),
+                "powerprofilesctl",
+                "performance\nbalanced"
+            ),
+            None
+        );
+        // wpctl non-canonical / trailing junk.
+        for bad in [
+            "Volume: +0.45",
+            "Volume: .45",
+            "Volume: 4.5e-1",
+            "Volume: 0.45 junk",
+            "Volume: 00.45",
+        ] {
+            assert_eq!(
+                parse_readback(&Change::Slider(Slider::Volume, 45), "wpctl", bad),
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_readback(&Change::Muted(false), "wpctl", "Volume: 0.45 [MUTED] extra"),
+            None
+        );
+        // pactl garbage segments / non-canonical percent must not verify.
+        for bad in [
+            "garbage / 45%",
+            "45% / garbage",
+            "Volume: x / +45% / y",
+            "Volume: x / 045% / y",
+            "45%",
+        ] {
+            assert_eq!(
+                parse_readback(&Change::Slider(Slider::Volume, 45), "pactl", bad),
+                None,
+                "{bad}"
+            );
+        }
+        // nmcli radio-all shape must be complete.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "disabled"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "disabled:garbage:x:disabled"
+            ),
+            None
+        );
+        // Wifi back on cannot prove bluetooth/saved radios:
+        // airplane-off is unverifiable, not disproved (proof4
+        // direction, strict shape kept).
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "enabled:enabled:enabled:enabled"
+            ),
+            None
+        );
+        // Wifi still off disproves airplane-off.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "disabled:disabled:disabled:disabled"
+            ),
+            Some(false)
+        );
+    }
 }
 
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    use crate::model::PowerProfile;
+    #[test]
+    fn proof82_readback_strict_shapes_no_false_verify() {
+        // pactl: a percent floating in garbage, or raw/dB that
+        // contradict the percent, is not a volume readout.
+        for bad in [
+            "Volume: x / 45% / y",
+            "Volume: front-left: 1 / 45% / -20.81 dB",
+            "Volume: front-left: 29491 / 45% / 0.00 dB",
+            "Volume: front-left: 29491 / 45% / -20.81 dB, garbage",
+            "Volume: front-left: 29491 / 45%",
+        ] {
+            assert_eq!(
+                parse_readback(&Change::Slider(Slider::Volume, 45), "pactl", bad),
+                None,
+                "{bad}"
+            );
+        }
+        // Coherent shape verifies once mute evidence is in
+        // hand (proof24: volume-only pactl output alone is
+        // unverifiable, so public parse_readback is None).
+        assert_eq!(parse_readback_inner(&Change::Slider(Slider::Volume,45),"pactl",
+            "Volume: front-left: 29491 /  45% / -20.81 dB,   front-right: 29491 /  45% / -20.81 dB\n        balance 0.00\n",true),Some(true));
+        // rfkill: entries are header + soft/hard in order; stray
+        // or reordered lines and non-canonical yes/no never verify.
+        let wifi_off = Change::Toggle(Toggle::Wifi, false);
+        for bad in [
+            "garbage\n\tSoft blocked: yes\n\tHard blocked: no\n",
+            "\tSoft blocked: yes\n\tHard blocked: no\n",
+            "0: phy0: Wireless LAN\n\tHard blocked: no\n\tSoft blocked: yes\n",
+            "0: phy0: Wireless LAN\n\tSoft blocked: YES\n\tHard blocked: no\n",
+            "0: phy0: Wireless LAN\nSoft blocked: yes\nHard blocked: no\n",
+            "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tSoft blocked: yes\n",
+        ] {
+            assert_eq!(parse_readback(&wifi_off, "rfkill", bad), None, "{bad:?}");
+        }
+        // Exact single-line probes: padding/case variants are not
+        // the tool's canonical output.
+        assert_eq!(parse_readback(&wifi_off, "nmcli", " disabled \n"), None);
+        assert_eq!(
+            parse_readback(&Change::Muted(true), "pactl", "Mute: YES"),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::PowerProfile(PowerProfile::Performance),
+                "powerprofilesctl",
+                " performance \n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Powered: yes"
+            ),
+            None
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof82_backlight_symlink_device_and_canonical_max() {
+        let dir = std::env::temp_dir().join(format!("crabby-qs-proof82-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("max_brightness"), "100").unwrap();
+        std::fs::write(outside.join("brightness"), "10").unwrap();
+        let root = dir.join("backlight");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("aaa_link")).unwrap();
+        assert_eq!(
+            find_backlight(&root),
+            None,
+            "symlinked device must not be written through"
+        );
+        let dev = root.join("real");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("max_brightness"), "0100").unwrap();
+        std::fs::write(dev.join("brightness"), "10").unwrap();
+        assert!(
+            write_brightness(&dev, 50).is_err(),
+            "non-canonical max_brightness"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dev.join("brightness")).unwrap(),
+            "10"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 #[cfg(test)]
 mod proof3_tests {
     use super::*;
@@ -1813,14 +2039,23 @@ mod proof4_tests {
     fn airplane_nmcli_readback_direction() {
         let on = Change::Toggle(Toggle::Airplane, true);
         let off = Change::Toggle(Toggle::Airplane, false);
-        assert_eq!(parse_readback(&on, "nmcli", "enabled:enabled"), Some(false));
-        assert_eq!(parse_readback(&on, "nmcli", "disabled:disabled"), None);
+        assert_eq!(
+            parse_readback(&on, "nmcli", "enabled:enabled:enabled:enabled"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_readback(&on, "nmcli", "disabled:disabled:disabled:disabled"),
+            None
+        );
         // Wifi back on does not prove bluetooth/saved radios,
         // so airplane-off is unverifiable, not disproved.
-        assert_eq!(parse_readback(&off, "nmcli", "enabled:enabled"), None);
+        assert_eq!(
+            parse_readback(&off, "nmcli", "enabled:enabled:enabled:enabled"),
+            None
+        );
         // Wifi still disabled disproves airplane-off.
         assert_eq!(
-            parse_readback(&off, "nmcli", "disabled:disabled"),
+            parse_readback(&off, "nmcli", "disabled:disabled:disabled:disabled"),
             Some(false)
         );
     }
@@ -1830,6 +2065,150 @@ mod proof4_tests {
         assert!(resolve_trusted_program("nmcli").is_none_or(|p| p.is_absolute()));
         assert_eq!(resolve_trusted_program("evil-tool"), None);
         assert_eq!(resolve_trusted_program("../nmcli"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof124_tests {
+    use super::*;
+    #[test]
+    fn proof124_rfkill_kind_must_match_radio_and_be_known() {
+        let wifi_off = Change::Toggle(Toggle::Wifi, false);
+        // A Bluetooth entry cannot verify wifi-off; an unknown
+        // or double-spaced kind is not an rfkill readout.
+        for bad in [
+            "0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no\n",
+            "0: phy0: Wireless  LAN\n\tSoft blocked: yes\n\tHard blocked: no\n",
+            "0: phy0: Toaster\n\tSoft blocked: yes\n\tHard blocked: no\n",
+            "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n1: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n",
+        ] {
+            assert_eq!(parse_readback(&wifi_off, "rfkill", bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_readback(
+                &wifi_off,
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n"
+            ),
+            Some(true)
+        );
+        let bt_off = Change::Toggle(Toggle::Bluetooth, false);
+        assert_eq!(
+            parse_readback(
+                &bt_off,
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n"
+            ),
+            None
+        );
+        let air_on = Change::Toggle(Toggle::Airplane, true);
+        assert_eq!(
+            parse_readback(
+                &air_on,
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n1: nfc0: NFC\n\tSoft blocked: yes\n"
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn proof124_pactl_duplicate_channel_and_balance_range() {
+        let vol = Change::Slider(Slider::Volume, 45);
+        for bad in [
+            "Volume: front-left: 29491 /  45% / -20.81 dB,   front-left: 29491 /  45% / -20.81 dB\n",
+            "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance 9.99\n",
+            "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -0.00\n",
+            "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance 1.01\n",
+        ] {
+            assert_eq!(parse_readback(&vol, "pactl", bad), None, "{bad:?}");
+        }
+        // Coherent shape + mute evidence (proof24) verifies.
+        assert_eq!(
+            parse_readback_inner(
+                &vol,
+                "pactl",
+                "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -1.00\n",
+                true
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn proof124_clean_reason_strips_format_spoof() {
+        for c in [
+            '\u{202e}',
+            '\u{2066}',
+            '\u{feff}',
+            '\u{200b}',
+            '\u{13430}',
+            '\u{fdd0}',
+        ] {
+            let cleaned = clean_reason(&format!("fail{c}now"));
+            assert!(!cleaned.contains(c), "{cleaned:?}");
+        }
+        assert_eq!(clean_reason("plain failure"), "plain failure");
+    }
+    #[test]
+    fn proof124_bluetoothctl_cr_refused() {
+        let bt_on = Change::Toggle(Toggle::Bluetooth, true);
+        assert_eq!(
+            parse_readback(
+                &bt_on,
+                "bluetoothctl",
+                "Controller AA:BB:CC:DD:EE:FF (public)\r\n\tPowered: yes\r\n"
+            ),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_bluetoothctl_exact_shape_and_pactl_db_spelling() {
+        let bt_on = Change::Toggle(Toggle::Bluetooth, true);
+        let good = "Controller AA:BB:CC:DD:EE:FF (public)\n\tName: host\n\tPowered: yes\n\tDiscoverable: no\n";
+        assert_eq!(parse_readback(&bt_on, "bluetoothctl", good), Some(true));
+        for bad in [
+            // Garbage around a Powered line verified the change.
+            "garbage\n\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\n\n\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\nnot-a-field\n\tPowered: yes\n",
+            "Controller AA\n\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\nController AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n",
+            "\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\ntrailing\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n\tBad\u{202e}Key: x\n",
+        ] {
+            assert_eq!(
+                parse_readback(&bt_on, "bluetoothctl", bad),
+                None,
+                "{bad:?}"
+            );
+        }
+        // pactl never prints -0.00 dB; it is a second spelling
+        // of the 0.00 dB full-volume readout.
+        let vol = Change::Slider(Slider::Volume, 100);
+        assert_eq!(
+            parse_readback(
+                &vol,
+                "pactl",
+                "Volume: front-left: 65536 / 100% / -0.00 dB\n"
+            ),
+            None
+        );
+        // Coherent shape + mute evidence (proof24) verifies.
+        assert_eq!(
+            parse_readback_inner(
+                &vol,
+                "pactl",
+                "Volume: front-left: 65536 / 100% / 0.00 dB\n",
+                true
+            ),
+            Some(true)
+        );
     }
 }
 
@@ -2219,7 +2598,9 @@ mod proof20_tests {
             parse_readback(
                 &Change::Slider(Slider::Volume, 50),
                 "pactl",
-                "Volume: front-left: 0 / 50% / 0.00 dB"
+                // Main canonical shape (padded percent, cubic
+                // dB): raw 0 cannot describe 50% / 0.00 dB.
+                "Volume: front-left: 0 /  50% / 0.00 dB"
             ),
             None
         );
@@ -2227,7 +2608,7 @@ mod proof20_tests {
             parse_readback(
                 &Change::Slider(Slider::Volume, 50),
                 "pactl",
-                "Volume: front-left: 32768 / 50% / -6.02 dB"
+                "Volume: front-left: 32768 /  50% / -18.06 dB"
             ),
             // Coherent, but volume-only pactl evidence has no
             // mute state (proof24): unverifiable alone.

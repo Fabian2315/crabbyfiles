@@ -64,10 +64,13 @@ fn unesc(s: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = s.get(i + 1..i + 3)?;
-            if !matches!(hex, "25" | "09" | "0A" | "0D") {
-                return None;
-            }
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            out.push(match hex {
+                "25" => b'%',
+                "09" => b'\t',
+                "0A" => b'\n',
+                "0D" => b'\r',
+                _ => return None,
+            });
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -92,7 +95,7 @@ fn parse_id(s: &str) -> Option<u64> {
         .filter(|id| *id > 0 && *id < u64::MAX - 1_000_000)
 }
 
-fn parse_canonical_i64(s: &str) -> Option<i64> {
+fn canon_i64(s: &str) -> Option<i64> {
     let digits = s.strip_prefix('-').unwrap_or(s);
     if digits.is_empty()
         || !digits.bytes().all(|b| b.is_ascii_digit())
@@ -102,6 +105,28 @@ fn parse_canonical_i64(s: &str) -> Option<i64> {
         return None;
     }
     s.parse().ok()
+}
+
+fn canon_i32(s: &str) -> Option<i32> {
+    canon_i64(s).and_then(|v| i32::try_from(v).ok())
+}
+
+fn canon_u32(s: &str) -> Option<u32> {
+    canon_i64(s).and_then(|v| u32::try_from(v).ok())
+}
+
+fn canon_usize(s: &str) -> Option<usize> {
+    canon_i64(s).and_then(|v| usize::try_from(v).ok())
+}
+
+/// Exact bool tag as written; anything else drops the record
+/// instead of silently reading as false.
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 fn state_tag(s: WindowState) -> &'static str {
@@ -211,10 +236,10 @@ fn parse_geo(parts: &[&str]) -> Option<Geo> {
         return None;
     }
     Some(Geo::new(
-        i32::try_from(parse_canonical_i64(parts[0])?).ok()?,
-        i32::try_from(parse_canonical_i64(parts[1])?).ok()?,
-        i32::try_from(parse_canonical_i64(parts[2])?).ok()?,
-        i32::try_from(parse_canonical_i64(parts[3])?).ok()?,
+        canon_i32(parts[0])?,
+        canon_i32(parts[1])?,
+        canon_i32(parts[2])?,
+        canon_i32(parts[3])?,
     ))
 }
 
@@ -331,7 +356,13 @@ impl RestoreReport {
 /// counting the input as dropped (never a half-applied file).
 pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut report = RestoreReport::default();
-    if text.len() as u64 > MAX_SESSION_BYTES {
+    // Exact writer framing (proof170): LF lines, final LF, no
+    // blank lines; plus proof12 size cap. Refuse whole
+    // instead of lines() repairing into a clean restore.
+    if text.len() as u64 > MAX_SESSION_BYTES
+        || (!text.is_empty()
+            && (text.contains('\r') || !text.ends_with('\n') || text.contains("\n\n")))
+    {
         report.dropped_lines = text.lines().count();
         return (Wm::new(), report);
     }
@@ -355,6 +386,10 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut mru: Vec<u64> = Vec::new();
     let mut z: Vec<u64> = Vec::new();
     let mut seen_singletons: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen_any_singletons: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Singleton records: first wins; an appended duplicate must
+    // not override policy/layout/focus/order, and is counted.
+    let mut seen_singleton: Vec<&str> = Vec::new();
 
     let all_lines: Vec<&str> = lines.collect();
     if all_lines.len() > 8192 {
@@ -383,45 +418,54 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         // value behind it.
         if let Some(key) = parts.first().copied() {
             if matches!(key, "policy" | "layout" | "focused" | "mru" | "z") {
+                seen_any_singletons.insert(key);
                 let valid = match key {
                     "policy" => parts.len() == 2 && parse_policy(parts[1]).is_some(),
                     "layout" => {
                         parts.len() == 5
-                            && parse_canonical_i64(parts[1])
-                                .and_then(|v| i32::try_from(v).ok())
-                                .is_some()
-                            && parse_canonical_i64(parts[2])
-                                .and_then(|v| i32::try_from(v).ok())
-                                .is_some()
-                            && parse_canonical_i64(parts[3])
-                                .and_then(|v| u32::try_from(v).ok())
-                                .is_some()
-                            && parse_canonical_i64(parts[4])
-                                .and_then(|v| usize::try_from(v).ok())
-                                .is_some()
+                            && canon_i32(parts[1]).is_some()
+                            && canon_i32(parts[2]).is_some()
+                            && canon_u32(parts[3]).is_some()
+                            && canon_usize(parts[4]).is_some()
                     }
                     "focused" => parts.len() == 2 && parse_id(parts[1]).is_some(),
-                    _ => parts.len() == 2,
+                    _ => parts.len() == 2 && parse_ids(parts[1]).is_some(),
                 };
                 if valid && !seen_singletons.insert(key) {
+                    // Counted in both buckets (main): proof7
+                    // tracked ignored duplicates as
+                    // clamped/repaired, main as dropped lines.
                     report.clamped_values += 1;
+                    report.dropped_lines += 1;
                     continue;
                 }
             }
         }
         match parts.first().copied() {
-            Some("policy") if parts.len() == 2 => match parse_policy(parts[1]) {
-                Some(p) => wm.focus_policy = p,
-                None => report.dropped_lines += 1,
-            },
+            Some("policy") if parts.len() == 2 => {
+                if seen_singleton.contains(&"policy") {
+                    report.dropped_lines += 1;
+                } else {
+                    match parse_policy(parts[1]) {
+                        Some(p) => {
+                            seen_singleton.push("policy");
+                            wm.focus_policy = p;
+                        }
+                        None => report.dropped_lines += 1,
+                    }
+                }
+            }
             Some("layout") if parts.len() == 5 => {
                 let parsed = (
-                    parse_canonical_i64(parts[1]).and_then(|v| i32::try_from(v).ok()),
-                    parse_canonical_i64(parts[2]).and_then(|v| i32::try_from(v).ok()),
-                    parse_canonical_i64(parts[3]).and_then(|v| u32::try_from(v).ok()),
-                    parse_canonical_i64(parts[4]).and_then(|v| usize::try_from(v).ok()),
+                    canon_i32(parts[1]),
+                    canon_i32(parts[2]),
+                    canon_u32(parts[3]),
+                    canon_usize(parts[4]),
                 );
-                if let (Some(gap), Some(outer), Some(ratio), Some(count)) = parsed {
+                if seen_singleton.contains(&"layout") {
+                    report.dropped_lines += 1;
+                } else if let (Some(gap), Some(outer), Some(ratio), Some(count)) = parsed {
+                    seen_singleton.push("layout");
                     if !(0..=64).contains(&gap)
                         || !(0..=64).contains(&outer)
                         || !(100..=900).contains(&ratio)
@@ -440,9 +484,10 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                 }
             }
             Some("workspace") if parts.len() == 4 => {
-                let (Some(id), Some(layout)) = (
+                let (Some(id), Some(layout), Some(raw_name)) = (
                     parse_id(parts[1]),
                     LayoutKind::from_label(parts[3]).filter(|l| l.label() == parts[3]),
+                    unesc(parts[2]),
                 ) else {
                     report.dropped_lines += 1;
                     continue;
@@ -455,10 +500,6 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let Some(raw_name) = unesc(parts[2]) else {
-                    report.dropped_lines += 1;
-                    continue;
-                };
                 let name = sanitize_display_text(&raw_name, MAX_WORKSPACE_NAME_CHARS);
                 if name != raw_name || name.is_empty() {
                     report.clamped_values += 1;
@@ -476,12 +517,23 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             Some("monitor") if parts.len() == 14 => {
                 let parsed = (
                     parse_id(parts[1]),
+                    unesc(parts[2]),
                     parse_geo(&parts[3..7]),
                     parse_geo(&parts[7..11]),
-                    parse_canonical_i64(parts[11]).and_then(|v| u32::try_from(v).ok()),
+                    canon_u32(parts[11]),
+                    parse_bool(parts[12]),
                     parse_id(parts[13]),
                 );
-                let (Some(id), Some(rect), Some(work), Some(scale), Some(ws)) = parsed else {
+                let (
+                    Some(id),
+                    Some(raw_name),
+                    Some(rect),
+                    Some(work),
+                    Some(scale),
+                    Some(primary),
+                    Some(ws),
+                ) = parsed
+                else {
                     report.dropped_lines += 1;
                     continue;
                 };
@@ -493,10 +545,6 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let Some(raw_name) = unesc(parts[2]) else {
-                    report.dropped_lines += 1;
-                    continue;
-                };
                 let name = sanitize_display_text(&raw_name, MAX_MONITOR_NAME_CHARS);
                 if name != raw_name || name.is_empty() {
                     report.clamped_values += 1;
@@ -520,13 +568,15 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     rect: rect.sanitized(),
                     work_area: work.sanitized(),
                     scale_milli: scale.clamp(250, 4000),
-                    primary: parts[12] == "1",
+                    primary,
                     workspace: ws,
                 });
             }
             Some("window") if parts.len() == 22 => {
                 let parsed = (
                     parse_id(parts[1]),
+                    unesc(parts[2]),
+                    unesc(parts[3]),
                     parse_id(parts[4]),
                     parse_id(parts[5]),
                     parse_state(parts[6]),
@@ -534,11 +584,16 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     parse_placement(parts[8]),
                     parse_geo(&parts[9..13]),
                     parse_geo(&parts[13..17]),
-                    parse_canonical_i64(parts[17]).and_then(|v| i32::try_from(v).ok()),
-                    parse_canonical_i64(parts[18]).and_then(|v| i32::try_from(v).ok()),
+                    canon_i32(parts[17]),
+                    canon_i32(parts[18]),
+                    parse_bool(parts[19]),
+                    parse_bool(parts[20]),
+                    parse_bool(parts[21]),
                 );
                 let (
                     Some(id),
+                    Some(raw_title),
+                    Some(raw_app),
                     Some(ws),
                     Some(mon),
                     Some(state),
@@ -548,6 +603,9 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     Some(restore),
                     Some(min_w),
                     Some(min_h),
+                    Some(always_on_top),
+                    Some(sticky),
+                    Some(urgent),
                 ) = parsed
                 else {
                     report.dropped_lines += 1;
@@ -561,10 +619,6 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.duplicate_ids += 1;
                     continue;
                 }
-                let (Some(raw_title), Some(raw_app)) = (unesc(parts[2]), unesc(parts[3])) else {
-                    report.dropped_lines += 1;
-                    continue;
-                };
                 let title = sanitize_display_text(&raw_title, MAX_TITLE_CHARS);
                 let app = sanitize_display_text(&raw_app, MAX_APP_CHARS);
                 if title != raw_title || app != raw_app {
@@ -604,26 +658,49 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     restore_rect: restore.sanitized(),
                     min_w: min_w.clamp(0, MAX_COORDINATE),
                     min_h: min_h.clamp(0, MAX_COORDINATE),
-                    always_on_top: parts[19] == "1",
-                    sticky: parts[20] == "1",
-                    urgent: parts[21] == "1",
+                    always_on_top,
+                    sticky,
+                    urgent,
                 });
             }
             Some("focused") if parts.len() == 2 => {
-                focused = parse_id(parts[1]);
-                if focused.is_none() {
+                if seen_singleton.contains(&"focused") {
                     report.dropped_lines += 1;
+                } else {
+                    match parse_id(parts[1]) {
+                        Some(id) => {
+                            seen_singleton.push("focused");
+                            focused = Some(id);
+                        }
+                        None => report.dropped_lines += 1,
+                    }
                 }
             }
             Some("mru") if parts.len() == 2 => {
-                let (ids, junk) = parse_ids(parts[1]);
-                mru = ids;
-                report.dropped_refs += junk;
+                if seen_singleton.contains(&"mru") {
+                    report.dropped_lines += 1;
+                } else {
+                    match parse_ids(parts[1]) {
+                        Some(ids) => {
+                            seen_singleton.push("mru");
+                            mru = ids;
+                        }
+                        None => report.dropped_lines += 1,
+                    }
+                }
             }
             Some("z") if parts.len() == 2 => {
-                let (ids, junk) = parse_ids(parts[1]);
-                z = ids;
-                report.dropped_refs += junk;
+                if seen_singleton.contains(&"z") {
+                    report.dropped_lines += 1;
+                } else {
+                    match parse_ids(parts[1]) {
+                        Some(ids) => {
+                            seen_singleton.push("z");
+                            z = ids;
+                        }
+                        None => report.dropped_lines += 1,
+                    }
+                }
             }
             _ => report.dropped_lines += 1,
         }
@@ -634,7 +711,7 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     // clean restore just because defaults happen to match.
     // (`focused` is legitimately absent when nothing is focused.)
     for key in ["policy", "layout", "mru", "z"] {
-        if !seen_singletons.contains(key) {
+        if !seen_any_singletons.contains(key) {
             report.dropped_lines += 1;
         }
     }
@@ -804,28 +881,19 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     (wm, report)
 }
 
-/// Parse an mru/z id list, returning the ids plus how many
-/// tokens were junk (non-canonical, empty, or past the cap):
-/// dropped tokens are reported, never silently filtered
-/// into a clean restore.
-fn parse_ids(s: &str) -> (Vec<u64>, usize) {
+fn parse_ids(s: &str) -> Option<Vec<u64>> {
     if s.is_empty() {
-        return (Vec::new(), 0);
+        return Some(Vec::new());
     }
-    // Bounded: more refs than the window cap can never resolve.
-    let mut ids = Vec::new();
-    let mut junk = 0usize;
-    for (i, token) in s.split(',').enumerate() {
-        if i >= MAX_RESTORED_WINDOWS * 2 {
-            junk += 1;
-            continue;
-        }
-        match parse_id(token) {
-            Some(id) => ids.push(id),
-            None => junk += 1,
-        }
+    // Bounded and strict (main): a bad/empty/non-canonical
+    // token drops the whole record instead of being silently
+    // skipped into a reordered MRU/z list; proof12 parse_id
+    // also refuses 0 / near-u64::MAX allocator-poison ids.
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() > MAX_RESTORED_WINDOWS * 2 {
+        return None;
     }
-    (ids, junk)
+    parts.iter().map(|p| parse_id(p)).collect()
 }
 
 /// Cap on a session file (1024 windows with capped titles is
@@ -848,19 +916,26 @@ pub fn save_wm(wm: &Wm, path: &Path) -> std::io::Result<()> {
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        // Refuse a symlinked parent component: create_dir_all
-        // + rename through it writes the session wherever the
-        // link points, not where the caller named.
-        let mut acc = std::path::PathBuf::new();
-        for comp in parent.components() {
-            acc.push(comp.as_os_str());
-            if let Ok(md) = std::fs::symlink_metadata(&acc) {
-                if md.file_type().is_symlink() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("session parent {} is a symlink; refusing", acc.display()),
-                    ));
-                }
+        // Refuse a symlinked config dir: the session file's
+        // parent is our data dir, and create_dir_all + rename
+        // through a link there writes the session wherever it
+        // points, not where the caller named. Ancestors above
+        // the config dir may legitimately be symlinks (macOS
+        // /tmp -> /private/tmp, symlinked $HOME or
+        // ~/.local/share), so the check is scoped to the
+        // config dir itself; anything below it is the parent
+        // of a deeper session path and is checked the same
+        // way. Residual TOCTOU: the config dir could still be
+        // swapped for a symlink between this check and the
+        // rename by someone with write access to its parent;
+        // the create-new temp + rename below at least never
+        // follows a symlinked final file.
+        if let Ok(md) = std::fs::symlink_metadata(parent) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("session parent {} is a symlink; refusing", parent.display()),
+                ));
             }
         }
         std::fs::create_dir_all(parent)?;
@@ -1060,7 +1135,13 @@ mod tests {
         );
         let (_wm, report) = deserialize_wm(&text);
         assert!(!report.is_clean(), "repaired restore claimed clean");
-        assert!(report.clamped_values >= 4, "{report:?}");
+        // Union with main's canonical bool grammar
+        // (chief-call): `yes` bools now drop the monitor/
+        // window records whole instead of counting as
+        // clamped repairs; the workspace-name sanitise is
+        // still counted, and the report is never clean.
+        assert!(report.clamped_values >= 1, "{report:?}");
+        assert!(report.dropped_lines >= 2, "{report:?}");
     }
     use super::*;
     use crate::model::demo_wm;
@@ -1126,12 +1207,12 @@ mod tests {
 
     #[test]
     fn restore_hostile_escapes_and_names_never_panic() {
-        // "%\u{e9}x": bytes after % fall inside a multi-byte char;
-        // the old unesc sliced there and panicked. "%C3%A9" is a
-        // UTF-8 escape and must decode to one character.
+        // Foreign escapes ("%\u{e9}x", "%C3%A9") are not escapes
+        // esc() writes: those records drop, never panic and
+        // never launder into a name. "%25" is the written form.
         let text = format!(
             "{WM_SESSION_HEADER}\n\
-             workspace\t10\t%\u{e9}x\u{202E}Code\tGrid\n\
+             workspace\t10\t100%25\u{202E}Code\tGrid\n\
              workspace\t11\tcaf%C3%A9\tGrid\n\
              monitor\t20\tMain\u{200B}\t-2147483648\t0\t2147483647\t1080\t0\t0\t-5\t1040\t99999\t1\t10\n\
              window\t30\tT\u{1B}[31m\tx\t10\t20\tminimized\tminimized\tfloating\t2147483647\t0\t-1\t2147483647\t0\t0\t800\t600\t-9\t99999999\t0\t0\t1\n\
@@ -1140,10 +1221,8 @@ mod tests {
              z\t30\n"
         );
         let (wm, _report) = deserialize_wm(&text);
-        // Proof12: both non-canonical escape names refuse;
-        // only the fallback workspace remains.
         assert_eq!(wm.workspaces.len(), 1);
-        assert_eq!(wm.workspaces[0].name, "1");
+        assert_eq!(wm.workspaces[0].name, "100%Code");
         assert!(wm.monitors[0].rect.is_plausible());
         assert!(wm.monitors[0].work_area.is_plausible());
         assert_eq!(wm.monitors[0].scale_milli, 4000);
@@ -1177,6 +1256,43 @@ mod tests {
     }
 
     #[test]
+    fn proof41_strict_escapes_canonical_bool_and_singleton_first_wins() {
+        let text = format!(
+            "{WM_SESSION_HEADER}\n\
+             policy\tsloppy\npolicy\tclick\n\
+             layout\t4\t8\t600\t2\nlayout\t9\t9\t900\t8\n\
+             workspace\t10\tCode\tGrid\n\
+             workspace\t011\tLeading\tGrid\n\
+             workspace\t12\tcaf%C3%A9\tGrid\n\
+             monitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t10\n\
+             window\t30\tA\ta\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n\
+             window\t31\tB\tb\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t2\t0\t0\n\
+             window\t32\tC\tc\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n\
+             focused\t30\nfocused\t32\n\
+             mru\t32,30\nmru\t30,32\n\
+             z\t30,32\nz\t32,30\n"
+        );
+        let (wm, report) = deserialize_wm(&text);
+        assert_eq!(wm.focus_policy, FocusPolicy::Sloppy);
+        assert_eq!(wm.layout_cfg.gap, 4);
+        assert_eq!(wm.workspaces.len(), 1, "{:?}", wm.workspaces);
+        assert_eq!(wm.windows.len(), 2);
+        assert_eq!(wm.focused, Some(30));
+        assert_eq!(wm.mru, vec![32, 30]);
+        assert_eq!(wm.z_order, vec![30, 32]);
+        assert!(report.dropped_lines >= 5, "{report:?}");
+        // Bad id token drops the whole mru record, counted.
+        let text2 = format!(
+            "{WM_SESSION_HEADER}\nworkspace\t10\tCode\tGrid\n\
+             monitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t10\n\
+             window\t30\tA\ta\t10\t20\tnormal\tnormal\tfloating\t0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n\
+             mru\t30,junk\nz\t+30\n"
+        );
+        let (_wm, report) = deserialize_wm(&text2);
+        assert!(report.dropped_lines >= 2, "{report:?}");
+    }
+
+    #[test]
     fn overview_and_alt_tab_filter() {
         let wm = demo_wm();
         let cards = workspace_overview(&wm);
@@ -1207,6 +1323,32 @@ mod proof3_tests {
         assert_eq!(unesc("caf%C3%A9"), None);
         assert_eq!(unesc("caf\u{e9}"), Some("caf\u{e9}".into()));
         assert_eq!(unesc("%25%09"), Some("%\t".into()));
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof170_session_framing_exact_writer_form() {
+        let text = serialize_wm(&demo_wm());
+        for bad in [
+            text.replace('\n', "\r\n"),
+            text.trim_end_matches('\n').to_string(),
+            text.replacen('\n', "\n\n", 1),
+        ] {
+            let (wm, report) = deserialize_wm(&bad);
+            assert!(!report.is_clean(), "{report:?}");
+            assert!(
+                wm.windows.is_empty(),
+                "framing violation must not half-apply"
+            );
+        }
+        let alias = format!("{WM_SESSION_HEADER}\nworkspace\t10\tCode\tgrid\n");
+        let (wm, report) = deserialize_wm(&alias);
+        assert!(!report.is_clean());
+        assert!(!wm.workspaces.iter().any(|w| w.id == 10));
     }
 }
 
@@ -1316,6 +1458,31 @@ mod proof9_tests {
         std::os::unix::fs::symlink(&victim, &link).unwrap();
         let wm = crate::model::demo_wm();
         assert!(save_wm(&wm, &link.join("session.txt")).is_err());
+        assert!(!victim.join("session.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof9r_save_allows_symlinked_ancestor_above_config_dir() {
+        // Legit setups symlink ancestors above our data dir
+        // (macOS /tmp -> /private/tmp, symlinked $HOME or
+        // ~/.local/share): only the config dir itself (the
+        // session file's parent) and below are checked.
+        let dir = tmpdir("linkancestor");
+        let real = dir.join("real");
+        let config = real.join("crabby-shell");
+        std::fs::create_dir_all(&config).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let wm = crate::model::demo_wm();
+        save_wm(&wm, &link.join("crabby-shell").join("session.txt")).unwrap();
+        assert!(config.join("session.txt").exists());
+        // A symlinked component at/below the config dir (here
+        // the session's immediate parent inside it) refuses.
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, config.join("sub")).unwrap();
+        assert!(save_wm(&wm, &config.join("sub").join("session.txt")).is_err());
         assert!(!victim.join("session.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

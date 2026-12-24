@@ -32,9 +32,10 @@ Light/Dark/Glass PNG trio, human copy carries no control/bidi/
 zero-width or markdown/HTML masking, and README rows hidden in HTML
 comments or code fences do not count as published rows. Proof round
 16: the documented 19-app roster (slug/tier/name/category) and the
-current claims state (only Files is a released unsigned pre-release
-with a live-as-homepage page; no app is signed, registered, live, or
-a default handler yet) are pinned, so deleting an app or claiming a
+current claims state (all 19 apps are released unsigned pre-releases
+since v0.2.0, 2026-12-19, Windows+Linux; Files has a live-as-homepage
+page; no app is signed, registered, live, or a default handler yet)
+are pinned, so deleting an app or claiming a
 state the project has not reached fails instead of passing on
 vocabulary alone; icon/screenshot/entry-point contents are checked,
 not just names. `test` runs the seeded test_app_manifest.py suite;
@@ -662,13 +663,12 @@ def validate(manifests):
             err(f"platforms.status must be one of {sorted(PLATFORM_STATUSES)}, "
                 f"got {platform_status!r}")
         else:
-            # Claims pin: only Files has shipped (unsigned
-            # pre-release); nothing is signed. A manifest edit alone
-            # must not mint a release -- update this pin and
+            # Claims pin: all 19 apps shipped as unsigned
+            # pre-releases in v0.2.0 (2026-12-19, Windows+Linux);
+            # nothing is signed. A manifest edit alone must not
+            # mint a release -- update this pin and
             # docs/APP_MANIFEST.md when a release actually happens.
-            want_status = ("released-prerelease-unsigned"
-                           if slug == "files"
-                           else "not-yet-standalone-released")
+            want_status = "released-prerelease-unsigned"
             if platform_status != want_status:
                 err(f"platforms.status {platform_status!r} claims a "
                     f"release state not reached (pinned: {want_status})")

@@ -40,18 +40,54 @@ const MAX_JSON_STRING: usize = 4096;
 const MAX_PLACE_CHARS: usize = 80;
 const MAX_REASON_CHARS: usize = 200;
 
+/// Canonical invisible/format set (proof106-115 parity):
+/// Egyptian format controls, specials, plane noncharacters
+/// included. One predicate for display sanitizing, redirect
+/// refusal, and HTTP head/trailer refusal.
+fn is_invisible_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}'
+                | '\u{fff0}'..='\u{fff8}'
+        )
+}
+
 /// Strip control/bidi characters, collapse whitespace, cap.
 pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
-        // Full spoof set (proof16), shared with media text:
-        // zero-width/tag/filler chars must not survive into
-        // a place label or cache key.
-        if crate::media::is_format_spoof(c) && !c.is_control() {
+        let invisible = is_invisible_format_char(c);
+        // Directional/line-separator controls separate words
+        // ("Evil\u{202e}Town" -> "Evil Town"); other invisible
+        // format characters join ("Os\u{200b}lo" -> "Oslo").
+        let separator = matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if invisible && !separator {
             continue;
         }
-        if c.is_control() || c.is_whitespace() {
+        if c.is_control() || c.is_whitespace() || separator {
             if !last_space {
                 out.push(' ');
                 last_space = true;
@@ -87,13 +123,16 @@ pub struct WeatherReading {
 
 impl WeatherReading {
     pub fn validate(&self) -> Result<(), String> {
-        if self.location.trim().is_empty() {
+        // Invisible/format-only text is no text: a location
+        // of zero-width joiners would render as a blank card
+        // that still claims a place and a source.
+        if sanitize_weather_text(&self.location, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no location".into());
         }
-        if self.source.trim().is_empty() {
+        if sanitize_weather_text(&self.source, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no source attribution".into());
         }
-        if self.condition.trim().is_empty() {
+        if sanitize_weather_text(&self.condition, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no condition".into());
         }
         if !self.temp_c.is_finite() || !(-90.0..=60.0).contains(&self.temp_c) {
@@ -120,7 +159,8 @@ impl WeatherReading {
     /// Readings older than an hour are stale and must be
     /// labelled as such.
     pub fn is_stale(&self, now_unix: i64) -> bool {
-        // Future-dated beyond small skew is stale, not
+        // Future-dated beyond small skew (clock skew beyond
+        // a few minutes, or a forged cache) is stale, not
         // fresh forever until wall time catches up.
         self.fetched_unix > now_unix.saturating_add(300)
             || now_unix.saturating_sub(self.fetched_unix) > 3600
@@ -132,6 +172,9 @@ impl WeatherReading {
 
     /// "Updated 12m ago" / "Stale · updated 3h ago".
     pub fn freshness_label(&self, now_unix: i64) -> String {
+        if self.fetched_unix > now_unix.saturating_add(300) {
+            return "Stale \u{b7} timestamp in future".into();
+        }
         let age = self.age_secs(now_unix);
         let ago = if age < 60 {
             format!("{age}s ago")
@@ -155,7 +198,7 @@ impl WeatherReading {
 }
 
 pub fn format_temp(temp_c: f32, celsius: bool) -> String {
-    if !temp_c.is_finite() {
+    if !temp_c.is_finite() || !(-90.0..=60.0).contains(&temp_c) {
         return if celsius {
             "--°C".into()
         } else {
@@ -394,6 +437,39 @@ pub fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse, String> {
     }
 }
 
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Strip at most one trailing CR from a `\n`-split line.
+/// A doubled CR (or a bare CR inside the line) is a second
+/// line-ending spelling, not a line this parser accepts.
+fn strip_one_cr(line: &str) -> Option<&str> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.contains('\r') {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+/// Header/trailer field value after OWS (SP/HTAB only, never
+/// Unicode whitespace) trimming: no control, no invisible
+/// format, no whitespace other than plain spaces.
+fn clean_field_value(raw: &str) -> Option<&str> {
+    let value = raw.trim_matches([' ', '\t']);
+    if value
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format_char(c) || (c.is_whitespace() && c != ' '))
+    {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     let invalid = |m: &str| HttpParse::Invalid(m.to_string());
     // Header block ends at CRLFCRLF (bare LFLF tolerated).
@@ -417,8 +493,10 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         Ok(h) => h,
         Err(_) => return invalid("HTTP headers are not UTF-8"),
     };
-    let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
-    let status_line = lines.next().unwrap_or("");
+    let mut raw_lines = head.split('\n');
+    let Some(status_line) = raw_lines.next().and_then(strip_one_cr) else {
+        return invalid("malformed HTTP status line ending");
+    };
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
@@ -427,7 +505,22 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     if status_line.chars().any(|c| c.is_control()) {
         return invalid("control character in HTTP status line");
     }
-    let status: u16 = match parts.next().and_then(|s| {
+    let code = parts.next();
+    // Reason phrase is optional, but when present it is one
+    // non-empty, unpadded, visible-text field: a control or
+    // bidi/format character there is a smuggled second
+    // spelling of the status line, not a reason.
+    if let Some(reason) = parts.next() {
+        if reason.is_empty()
+            || reason != reason.trim_matches(' ')
+            || reason.chars().any(|c| {
+                c.is_control() || is_invisible_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+        {
+            return invalid("malformed HTTP reason phrase");
+        }
+    }
+    let status: u16 = match code.and_then(|s| {
         if s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()) {
             s.parse::<u16>().ok().filter(|v| (100..=599).contains(v))
         } else {
@@ -438,9 +531,12 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         None => return invalid("malformed HTTP status code"),
     };
     let mut headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
+    for raw_line in raw_lines {
+        let Some(line) = strip_one_cr(raw_line) else {
+            return invalid("malformed HTTP header line ending");
+        };
         if line.is_empty() {
-            continue;
+            return invalid("blank line inside HTTP header block");
         }
         if line.starts_with([' ', '\t']) {
             return invalid("folded HTTP header rejected");
@@ -458,12 +554,23 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         {
             return invalid("malformed HTTP header name");
         }
-        let value = value.trim();
-        if value.chars().any(|c| c.is_control()) {
-            return invalid("control character in HTTP header value");
+        if !is_http_token(name) {
+            return invalid("malformed HTTP header name");
         }
+        let Some(value) = clean_field_value(value) else {
+            return invalid("control or format character in HTTP header value");
+        };
         if headers.len() >= MAX_HEADERS {
             return invalid("too many HTTP headers");
+        }
+        // Location is a singleton: duplicates would let two
+        // readers follow different redirect targets.
+        if name.eq_ignore_ascii_case("location")
+            && headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("location"))
+        {
+            return invalid("duplicate Location header");
         }
         headers.push((name.to_string(), value.to_string()));
     }
@@ -500,22 +607,26 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     }
     let transfer = get_all("transfer-encoding");
     let lengths = get_all("content-length");
-    // Exactly one transfer coding: `chunked, chunked` and
-    // `identity, chunked` are ambiguous framing (proof13).
-    let codings: Vec<&str> = transfer
+    // Codings apply in list order: chunked is only framing
+    // when it is the final coding, and no coding repeats.
+    // `chunked, identity` or `chunked, chunked` would leave
+    // two readers disagreeing about where the body ends.
+    let codings: Vec<String> = transfer
         .iter()
-        .flat_map(|v| v.split(',').map(str::trim))
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim_matches([' ', '\t']).to_ascii_lowercase())
         .collect();
-    if codings.len() > 1
+    if codings.iter().any(|t| t != "chunked" && t != "identity")
+        || codings.iter().filter(|t| *t == "chunked").count() > 1
+        || codings.iter().filter(|t| *t == "identity").count() > 1
         || codings
             .iter()
-            .any(|t| !t.eq_ignore_ascii_case("chunked") && !t.eq_ignore_ascii_case("identity"))
+            .position(|t| t == "chunked")
+            .is_some_and(|i| i + 1 != codings.len())
     {
         return invalid("unsupported Transfer-Encoding");
     }
-    let chunked = codings
-        .first()
-        .is_some_and(|t| t.eq_ignore_ascii_case("chunked"));
+    let chunked = codings.iter().any(|t| t == "chunked");
     if chunked && !lengths.is_empty() {
         // Ambiguous framing is a smuggling vector; refuse.
         return invalid("both Content-Length and chunked encoding");
@@ -530,9 +641,10 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let mut len: Option<usize> = None;
         for v in &lengths {
             for piece in v.split(',') {
-                let piece = piece.trim();
                 // Canonical decimal only: signed/leading-zero
-                // lengths are a second spelling of the framing.
+                // lengths are a second spelling of the framing;
+                // only space/tab OWS may pad a list piece.
+                let piece = piece.trim_matches([' ', '\t']);
                 if piece.is_empty()
                     || !piece.bytes().all(|b| b.is_ascii_digit())
                     || (piece.len() > 1 && piece.starts_with('0'))
@@ -601,6 +713,40 @@ fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
+fn valid_chunk_extension(ext: &str) -> bool {
+    let (name, value) = match ext.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (ext, None),
+    };
+    if !is_http_token(name) {
+        return false;
+    }
+    match value {
+        None => true,
+        Some(v) if is_http_token(v) => true,
+        Some(v) => {
+            // Quoted-string: printable/space/tab inside,
+            // `"` and `\\` only as quoted pairs.
+            let Some(inner) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+                return false;
+            };
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => match chars.next() {
+                        Some(q) if q == '\t' || q == ' ' || ('!'..='~').contains(&q) => {}
+                        _ => return false,
+                    },
+                    '"' => return false,
+                    c if c == '\t' || c == ' ' || ('!'..='~').contains(&c) => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+    }
+}
+
 /// `Ok(None)` = need more bytes (only when `!eof`).
 fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
     let mut out: Vec<u8> = Vec::new();
@@ -620,30 +766,23 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
             };
         };
         let line = std::str::from_utf8(&bytes[pos..pos + nl])
-            .map_err(|_| "chunk-size line is not UTF-8".to_string())?
-            .trim_end_matches('\r');
-        let mut segments = line.split(';');
-        let size_text = segments.next().unwrap_or("");
-        let token = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            .map_err(|_| "chunk-size line is not UTF-8".to_string())?;
+        let Some(line) = strip_one_cr(line) else {
+            return Err("malformed chunk-size line ending".into());
         };
-        let extensions_ok = segments.all(|ext| {
-            let ext = ext.trim_matches([' ', '\t']);
-            match ext.split_once('=') {
-                Some((name, value)) => {
-                    token(name.trim_matches([' ', '\t'])) && token(value.trim_matches([' ', '\t']))
-                }
-                None => token(ext),
-            }
-        });
-        // Canonical hex: no padding, no leading zeros.
-        if !extensions_ok
-            || size_text.is_empty()
+        if line.chars().any(|c| c.is_control()) {
+            return Err("control character in chunk-size line".into());
+        }
+        // Canonical size spelling (no padding, no leading
+        // zeros) and a real extension grammar: `;name` or
+        // `;name=token` / `;name="quoted"`, nothing else.
+        let mut fields = line.split(';');
+        let size_text = fields.next().unwrap_or("");
+        if size_text.is_empty()
             || size_text.len() > 8
             || !size_text.bytes().all(|b| b.is_ascii_hexdigit())
             || (size_text.len() > 1 && size_text.starts_with('0'))
+            || !fields.all(valid_chunk_extension)
         {
             return Err("malformed chunk size".into());
         }
@@ -652,6 +791,7 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
         pos += nl + 1;
         if size == 0 {
             // Optional trailers, then a blank line.
+            let mut trailer_count = 0usize;
             loop {
                 let Some(nl) = bytes[pos..].iter().position(|b| *b == b'\n') else {
                     return if eof {
@@ -662,7 +802,42 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
                 };
                 let trailer = &bytes[pos..pos + nl];
                 pos += nl + 1;
-                if trailer == b"\r" || trailer.is_empty() {
+                let text = std::str::from_utf8(trailer)
+                    .map_err(|_| "chunked trailer is not UTF-8".to_string())?;
+                let Some(text) = strip_one_cr(text) else {
+                    return Err("malformed chunked trailer line ending".into());
+                };
+                if !text.is_empty() {
+                    // Trailers are headers: same shape rules,
+                    // same count cap, and never framing,
+                    // routing, or representation fields — a
+                    // trailer must not restate how the body
+                    // was framed or what it is.
+                    trailer_count += 1;
+                    let Some((tname, tvalue)) = text.split_once(':') else {
+                        return Err("malformed chunked trailer".into());
+                    };
+                    const FORBIDDEN_TRAILERS: [&str; 8] = [
+                        "content-length",
+                        "transfer-encoding",
+                        "trailer",
+                        "host",
+                        "content-type",
+                        "content-encoding",
+                        "content-language",
+                        "content-location",
+                    ];
+                    if trailer_count > MAX_HEADERS
+                        || !is_http_token(tname)
+                        || FORBIDDEN_TRAILERS
+                            .iter()
+                            .any(|f| tname.eq_ignore_ascii_case(f))
+                        || clean_field_value(tvalue).is_none()
+                    {
+                        return Err("malformed chunked trailer".into());
+                    }
+                }
+                if text.is_empty() {
                     if pos != bytes.len() {
                         return Err("trailing bytes after chunked body".into());
                     }
@@ -725,9 +900,14 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
 /// Only same-host HTTPS (or path-absolute) targets are
 /// followed; anything else is refused, not chased.
 pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
-    let location = location.trim();
+    // Judged whole: header OWS was already stripped by the
+    // field parser, so any remaining padding (ASCII or
+    // Unicode) is a second spelling, not to be trimmed away.
+    let location = location;
     if location.is_empty()
-        || location.chars().any(|c| c.is_control() || c == ' ')
+        || location.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || c == '\\' || is_invisible_format_char(c)
+        })
         || location.len() > 2048
     {
         return Err("refusing malformed redirect".into());
@@ -1074,6 +1254,11 @@ fn parse_json(bytes: &[u8]) -> Result<Json, String> {
 
 /// Open-Meteo error envelope: `{"error":true,"reason":"..."}`.
 fn provider_error(json: &Json) -> Option<String> {
+    // A present-but-non-boolean `error` flag is a malformed
+    // envelope, not a success to read results from.
+    if matches!(json.get("error"), Some(v) if !matches!(v, Json::Bool(_))) {
+        return Some("provider returned a malformed error envelope".into());
+    }
     if json.get("error") == Some(&Json::Bool(true)) {
         let reason = json
             .get("reason")
@@ -1125,14 +1310,20 @@ pub fn parse_geocode(bytes: &[u8]) -> Result<GeoPlace, String> {
         .ok_or_else(|| "geocoding result has implausible longitude".to_string())?;
     let mut parts = vec![name];
     for key in ["admin1", "country"] {
-        if let Some(part) = first
-            .get(key)
-            .and_then(Json::as_str)
-            .map(|p| sanitize_weather_text(p, MAX_PLACE_CHARS))
-            .filter(|p| !p.is_empty())
-        {
-            if !parts.contains(&part) {
-                parts.push(part);
+        // Present-but-wrong-typed (or invisible-only) label
+        // parts are malformed, not silently dropped from the
+        // place the card claims was resolved.
+        match first.get(key) {
+            None | Some(Json::Null) => {}
+            Some(v) => {
+                let part = v
+                    .as_str()
+                    .map(|p| sanitize_weather_text(p, MAX_PLACE_CHARS))
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("geocoding result has malformed {key}"))?;
+                if !parts.contains(&part) {
+                    parts.push(part);
+                }
             }
         }
     }
@@ -1143,9 +1334,37 @@ pub fn parse_geocode(bytes: &[u8]) -> Result<GeoPlace, String> {
     })
 }
 
+/// Exact Open-Meteo `current.time` shape `YYYY-MM-DDTHH:MM`
+/// with a valid civil date/time (proof155).
+fn valid_provider_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() != 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
+        return false;
+    }
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let part = &t[from..from + len];
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute)) =
+        (num(0, 4), num(5, 2), num(8, 2), num(11, 2), num(14, 2))
+    else {
+        return false;
+    };
+    (1..=12).contains(&month)
+        && day >= 1
+        && day <= crate::time::days_in_month(i64::from(year), month)
+        && hour <= 23
+        && minute <= 59
+}
+
 /// Strict `YYYY-MM-DDTHH:MM` (optional `:SS`) civil time to
 /// unix seconds as if UTC; caller subtracts the response's
-/// UTC offset. Real calendar dates only.
+/// UTC offset. Real calendar dates only. (proof6; the exact
+/// provider shape without seconds is additionally enforced by
+/// `valid_provider_time` in `parse_forecast`.)
 fn parse_observation_unix(text: &str) -> Option<i64> {
     let b = text.as_bytes();
     if !(b.len() == 16 || b.len() == 19)
@@ -1213,9 +1432,9 @@ pub fn parse_forecast(
         .filter(|c| matches!(c, Json::Obj(_)))
         .ok_or_else(|| "forecast response has no current conditions".to_string())?;
     // Units must be the ones requested (celsius, km/h): a
-    // payload echoing °F / mp/h read as °C / km/h is a
+    // payload echoing \u{b0}F / mp/h read as \u{b0}C / km/h is a
     // fabricated reading, and a missing units block cannot
-    // prove otherwise.
+    // prove otherwise. (proof6)
     let units = json
         .get("current_units")
         .filter(|c| matches!(c, Json::Obj(_)))
@@ -1250,9 +1469,11 @@ pub fn parse_forecast(
             ));
         }
     }
-    // Observation time must be present, parseable, and
-    // fresh: stamping fetched_unix=now on a years-old
-    // observation labelled it fresh.
+    // Observation time must be present, parseable, and fresh:
+    // stamping fetched_unix=now on a years-old observation
+    // labelled it fresh. (proof6; supersedes proof155's
+    // optional-time rule, whose exact-shape check below still
+    // applies to the now-mandatory field.)
     let observed = current
         .get("time")
         .and_then(Json::as_str)
@@ -1285,10 +1506,65 @@ pub fn parse_forecast(
         .and_then(Json::as_num)
         .filter(|v| (-90.0..=60.0).contains(v))
         .ok_or_else(|| "forecast temperature missing or implausible".to_string())?;
+    // Present time/interval are judged whole (proof155):
+    // exact provider shape, valid civil time, integral
+    // positive interval seconds.
+    match current.get("time") {
+        None | Some(Json::Null) => {}
+        Some(v) => {
+            let t = v.as_str().filter(|t| valid_provider_time(t));
+            if t.is_none() {
+                return Err("forecast current time malformed".into());
+            }
+        }
+    }
+    match current.get("interval") {
+        None | Some(Json::Null) => {}
+        Some(v) => {
+            let ok = v
+                .as_num()
+                .is_some_and(|n| n.fract() == 0.0 && (1.0..=86_400.0).contains(&n));
+            if !ok {
+                return Err("forecast interval malformed".into());
+            }
+        }
+    }
     let code_num = current
         .get("weather_code")
         .and_then(Json::as_num)
-        .filter(|v| v.fract() == 0.0 && (0.0..=99.0).contains(v))
+        .filter(|v| {
+            v.fract() == 0.0
+                && matches!(
+                    *v as i32,
+                    0 | 1
+                        | 2
+                        | 3
+                        | 45
+                        | 48
+                        | 51
+                        | 53
+                        | 55
+                        | 56
+                        | 57
+                        | 61
+                        | 63
+                        | 65
+                        | 66
+                        | 67
+                        | 71
+                        | 73
+                        | 75
+                        | 77
+                        | 80
+                        | 81
+                        | 82
+                        | 85
+                        | 86
+                        | 95
+                        | 96
+                        | 99
+                )
+        })
         .ok_or_else(|| "forecast weather code missing or implausible".to_string())?;
     let weather_code = code_num as i32;
     // Optional fields: present-but-implausible is an error,
@@ -1298,7 +1574,7 @@ pub fn parse_forecast(
         Some(v) => {
             let h = v
                 .as_num()
-                .filter(|h| (0.0..=100.0).contains(h))
+                .filter(|h| h.fract() == 0.0 && (0.0..=100.0).contains(h))
                 .ok_or_else(|| "forecast humidity implausible".to_string())?;
             Some(h.round() as u8)
         }
@@ -1391,7 +1667,7 @@ fn https_get_once(host: &str, path: &str, timeout: Duration) -> Result<HttpRespo
         if remaining.is_zero() {
             return Err(format!("timed out reading from {host}"));
         }
-        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         match stream.read(&mut chunk) {
             Ok(0) => {
                 return match parse_http_inner(&raw, true) {
@@ -1743,7 +2019,7 @@ mod tests {
         let evil =
             "{\"results\":[{\"name\":\"Evil\\u202eTown\\u0007\",\"latitude\":0,\"longitude\":0}]}";
         let place = parse_geocode(evil.as_bytes()).unwrap();
-        assert_eq!(place.label, "EvilTown");
+        assert_eq!(place.label, "Evil Town");
     }
 
     #[test]
@@ -1958,6 +2234,264 @@ mod tests {
         );
         assert_eq!(r.age_secs(i64::MIN), 0);
     }
+
+    #[test]
+    fn proof53_http_and_redirect_strict() {
+        for bad in [
+            &b"HTTP/1.1 099 Weird\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 999 Weird\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length : 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: +0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 00\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\njunk-trailer\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;\x01x\r\na\r\n0\r\n\r\n"[..],
+        ] {
+            assert!(
+                parse_http_response(bad).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-T: 1\r\n\r\n"
+        )
+        .is_ok());
+        for bad in [
+            "/\\evil.example/x",
+            "/v1/\u{200b}x",
+            "/v1/\u{a0}x",
+            "https://api.open-meteo.com/\\x",
+        ] {
+            assert!(redirect_path(FORECAST_HOST, bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn proof120_http_framing_canonical() {
+        // Pins: identity coding, chunked last, quoted chunk
+        // extension, ordinary trailer, LF-only head.
+        for good in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 2\r\n\r\n{}"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=\"a b\"\r\n{}\r\n0;done\r\n\r\n",
+            b"HTTP/1.1 200 OK\nContent-Length: 2\n\n{}",
+        ] {
+            assert!(parse_http_response(good).is_ok(), "{:?}", String::from_utf8_lossy(good));
+        }
+        let mut bad: Vec<Vec<u8>> = vec![
+            // Doubled CR is a second line-ending spelling.
+            b"HTTP/1.1 200 OK\r\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nX-A: b\r\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            // Reason phrase: control, doubled space, trailing space.
+            b"HTTP/1.1 200 O\x0bK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200  OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n".to_vec(),
+            // Transfer-Encoding: chunked must be final and unique.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, identity\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            // Chunk-size canonical spelling + extension grammar.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n02\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 2\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2 \r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2; ext=1\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;=x\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=a b\r\n{}\r\n0\r\n\r\n".to_vec(),
+            // Framing/routing/representation trailers are refused.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: identity\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: evil.example\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Type: text/html\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: 1\r\r\n\r\n".to_vec(),
+        ];
+        // Invisible format characters in reason/header/trailer.
+        bad.push(format!("HTTP/1.1 200 O\u{202e}K\r\nContent-Length: 0\r\n\r\n").into_bytes());
+        bad.push(
+            format!("HTTP/1.1 200 OK\r\nLocation: /v1\u{13430}\r\nContent-Length: 0\r\n\r\n")
+                .into_bytes(),
+        );
+        bad.push(
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: \u{202e}1\r\n\r\n"
+            )
+            .into_bytes(),
+        );
+        // Trailer count is capped like the header count.
+        let mut many = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        for i in 0..=MAX_HEADERS {
+            many.extend_from_slice(format!("X-T{i}: 1\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"\r\n");
+        bad.push(many);
+        for case in &bad {
+            assert!(
+                parse_http_response(case).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
+    }
+    #[test]
+    fn proof63_weather_invisible_future_and_implausible() {
+        assert_eq!(
+            sanitize_weather_text("Os\u{200b}lo\u{2060} \u{2800}Norway\u{fe0f}", 80),
+            "Oslo Norway"
+        );
+        assert_eq!(sanitize_weather_text("\u{115f}\u{3164}\u{00ad}", 80), "");
+        let mut r = WeatherReading {
+            location: "\u{200b}\u{2060}".into(),
+            temp_c: 10.0,
+            condition: "Clear".into(),
+            weather_code: Some(0),
+            humidity_percent: None,
+            wind_kmh: None,
+            source: "Open-Meteo".into(),
+            fetched_unix: 1_000,
+        };
+        assert!(r.validate().is_err(), "invisible-only location");
+        r.location = "Oslo".into();
+        r.condition = "\u{2800}".into();
+        assert!(r.validate().is_err(), "invisible-only condition");
+        r.condition = "Clear".into();
+        assert!(r.validate().is_ok());
+        // A reading timestamped far in the future is not fresh.
+        assert!(r.is_stale(0), "future fetched");
+        assert!(!r.is_stale(1_000));
+        assert!(
+            r.freshness_label(0).starts_with("Stale"),
+            "{}",
+            r.freshness_label(0)
+        );
+        assert_eq!(format_temp(1.0e30, true), "--\u{b0}C");
+        assert_eq!(format_temp(-500.0, false), "--\u{b0}F");
+    }
+    #[test]
+    fn proof93_redirect_extended_format_refused() {
+        for bad in [
+            "/path\u{61c}",
+            "/path\u{180b}",
+            "https://example.com/a\u{e0041}b",
+            "/a\u{3164}b",
+        ] {
+            assert!(redirect_path("example.com", bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(
+                sanitize_weather_text(&format!("a{c}b"), 80),
+                "ab",
+                "{c:?} kept"
+            );
+            assert!(
+                redirect_path("example.com", &format!("/a{c}b")).is_err(),
+                "{c:?} redirect accepted"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof137_tests {
+    use super::*;
+    #[test]
+    fn proof137_weather_http_redirect_and_provider_shapes() {
+        // Content-Length OWS is SP/HTAB only, never NBSP.
+        let bad = "HTTP/1.1 200 OK\r\nContent-Length: 2\u{a0}\r\n\r\n{}".as_bytes();
+        assert!(parse_http_response(bad).is_err());
+        let bad2 = "HTTP/1.1 200 OK\r\nContent-Length: 2, 2\u{a0}\r\n\r\n{}".as_bytes();
+        assert!(parse_http_response(bad2).is_err());
+        // Duplicate Location: two readers could follow different targets.
+        let dup =
+            b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_http_response(dup).is_err());
+        // Redirect value is judged whole: no Unicode/ASCII padding repair.
+        assert!(redirect_path("api.open-meteo.com", "\u{a0}/v1/forecast").is_err());
+        assert!(redirect_path("api.open-meteo.com", " /v1/forecast").is_err());
+        assert!(redirect_path("api.open-meteo.com", "/v1/forecast ").is_err());
+        assert_eq!(
+            redirect_path("api.open-meteo.com", "/v1/forecast").unwrap(),
+            "/v1/forecast"
+        );
+        // Provider envelope: a non-boolean error flag is not success.
+        let geo =
+            br#"{"error":"true","results":[{"name":"Oslo","latitude":59.9,"longitude":10.7}]}"#;
+        assert!(parse_geocode(geo).is_err());
+        // Present-but-wrong-typed label parts are not silently dropped.
+        let geo2 = br#"{"results":[{"name":"Oslo","admin1":42,"latitude":59.9,"longitude":10.7}]}"#;
+        assert!(parse_geocode(geo2).is_err());
+        let geo3 = "{\"results\":[{\"name\":\"Oslo\",\"country\":\"\\u200b\",\"latitude\":59.9,\"longitude\":10.7}]}";
+        assert!(parse_geocode(geo3.as_bytes()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof155_tests {
+    use super::*;
+    #[test]
+    fn proof155_forecast_provider_shapes_exact() {
+        // Humidity is an integer percent as sent; a fractional
+        // value must not be rounded into a clean reading.
+        let bad =
+            br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C"},"current":{"time":"1970-01-01T00:00","temperature_2m":4,"weather_code":0,"relative_humidity_2m":55.5}}"#;
+        assert!(parse_forecast(bad, "X", 0).is_err());
+        // A weather code outside the WMO table is malformed,
+        // not "Unknown conditions" presented as a reading.
+        for code in [4, 50, 98] {
+            let bad = format!(
+                "{{\"utc_offset_seconds\":0,\"current_units\":{{\"temperature_2m\":\"\\u00b0C\"}},\"current\":{{\"time\":\"1970-01-01T00:00\",\"temperature_2m\":4,\"weather_code\":{code}}}}}"
+            );
+            assert!(parse_forecast(bad.as_bytes(), "X", 0).is_err(), "{code}");
+        }
+        // Present current.time/interval are judged whole:
+        // exact provider shape, valid civil time, positive
+        // canonical interval seconds.
+        for current in [
+            r#"{"time":"2026-13-19T11:00","interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19 11:00","interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T24:00","interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":42,"interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T11:00","interval":0,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T11:00","interval":900.5,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T11:00","interval":"900","temperature_2m":4,"weather_code":0}"#,
+        ] {
+            let bad = format!(
+                "{{\"utc_offset_seconds\":0,\"current_units\":{{\"temperature_2m\":\"\\u00b0C\"}},\"current\":{current}}}"
+            );
+            // Fetched at the fixture's observation time
+            // (2026-12-19T11:00Z) so freshness (proof6) does
+            // not mask the shape/interval judgement.
+            assert!(
+                parse_forecast(bad.as_bytes(), "X", 1_797_678_000).is_err(),
+                "{current}"
+            );
+        }
+        // Humidity present, so its unit is declared "%"
+        // (proof16: undeclared humidity unit is refused).
+        let ok = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%"},"current":{"time":"2026-12-19T11:00","interval":900,"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55}}"#;
+        assert!(parse_forecast(ok, "X", 1_797_678_000).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -2033,7 +2567,11 @@ mod proof13_tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n005\r\nhello\r\n0\r\n\r\n",
             // Duplicate/conflicting transfer codings.
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n",
+            // Main superseded the single-coding rule: codings
+            // apply in order and chunked-final (identity,
+            // chunked) is valid framing; chunked-not-final
+            // and repeats stay refused.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n",
         ] {
             if parse_http_response(raw).is_ok() {
                 accepted.push(String::from_utf8_lossy(raw).into_owned());

@@ -207,6 +207,10 @@ struct Dialog {
 
 struct App {
     theme: Theme,
+    /// GUI chrome locale (en/fr/de/es), persisted in DiskPrefs.
+    /// Data (device names, labels, mount points) is never
+    /// translated; only chrome strings go through the catalog.
+    locale: String,
     mgr: DiskManager,
     selected_disk: Option<String>,
     selected_part: Option<String>,
@@ -219,7 +223,8 @@ struct App {
 }
 
 impl App {
-    fn new(theme: Theme) -> Self {
+    fn new(theme: Theme, locale: &str) -> Self {
+        let locale = normalize_locale(locale).to_string();
         let mgr = DiskManager::new();
         let selected_disk = mgr.snapshot.disks.first().map(|d| d.name.clone());
         let selected_part = mgr
@@ -229,8 +234,7 @@ impl App {
             .and_then(|d| d.partitions.first())
             .map(|p| p.name.clone());
         let status = if mgr.snapshot.note.is_empty() {
-            "Destructive actions are disabled in this build. Mount/unmount use udisksctl."
-                .to_string()
+            label(&locale, "status_initial").to_string()
         } else {
             mgr.snapshot.note.clone()
         };
@@ -238,6 +242,7 @@ impl App {
         io.update(&sample_disk_io(), 1.0);
         Self {
             theme,
+            locale,
             mgr,
             selected_disk,
             selected_part,
@@ -248,6 +253,30 @@ impl App {
             last_io: Instant::now(),
             vol_sort: VolumeSort::UsedPct,
         }
+    }
+
+    fn l(&self, key: &str) -> &'static str {
+        label(&self.locale, key)
+    }
+    fn lf(&self, key: &str, args: &[(&str, &str)]) -> String {
+        label_filled(&self.locale, key, args)
+    }
+    /// Cycle en -> fr -> de -> es, persist, and announce in the
+    /// new locale. An open dialog keeps its target/typed text:
+    /// typed confirmation is the exact target id in every locale.
+    fn cycle_locale(&mut self) {
+        self.locale = next_locale(&self.locale).to_string();
+        let mut prefs = DiskPrefs::load();
+        prefs.locale = self.locale.clone();
+        prefs.theme = match self.theme.kind {
+            ThemeKind::Light => "light",
+            ThemeKind::Dark => "dark",
+            ThemeKind::Glass => "glass",
+        }
+        .into();
+        prefs.selected_disk = self.selected_disk.clone();
+        let _ = prefs.save();
+        self.status = format!("{}: {}", self.l("language"), self.locale.to_uppercase());
     }
 
     fn disk(&self) -> Option<&Disk> {
@@ -314,14 +343,14 @@ impl App {
                     .map(|p| p.name.clone());
             }
         }
-        self.status = "Refreshed".into();
+        self.status = self.l("refreshed").into();
     }
 
     /// Open the confirmation dialog for an action, or explain in
     /// the status line why it is denied for this target.
     fn request_action(&mut self, kind: ActionKind) {
         let Some(target) = self.action_target() else {
-            self.status = "Select a disk or partition first".into();
+            self.status = self.l("select_first").into();
             return;
         };
         let actions = match self.mgr.actions_for(&target) {
@@ -332,11 +361,20 @@ impl App {
             }
         };
         let Some(descriptor) = actions.into_iter().find(|a| a.kind == kind) else {
-            self.status = format!("{} does not apply to {target}", kind.label());
+            self.status = self.lf(
+                "does_not_apply",
+                &[
+                    ("action", action_label(&self.locale, kind)),
+                    ("target", &target),
+                ],
+            );
             return;
         };
         if let Permission::Denied(why) = &descriptor.permission {
-            self.status = format!("{} refused: {why}", kind.label());
+            self.status = self.lf(
+                "refused",
+                &[("action", action_label(&self.locale, kind)), ("why", why)],
+            );
             self.mgr
                 .audit
                 .record("gui", kind.id(), &target, "refused", why);
@@ -378,7 +416,11 @@ impl App {
         }
         self.status = match self.mgr.execute(&req) {
             Ok(msg) => msg,
-            Err(e) => format!("{} {}: {e}", d.kind.label(), d.target_id),
+            Err(e) => format!(
+                "{} {}: {e}",
+                action_label(&self.locale, d.kind),
+                d.target_id
+            ),
         };
         // execute() refreshes the snapshot on success; keep selection.
         if self
@@ -407,10 +449,105 @@ impl App {
     }
 }
 
+// ---------- localised enum labels ----------
+// Library `label()` strings stay English for CLI/JSON/agent
+// surfaces; the GUI maps the same enums through the catalog.
+
+fn action_label(locale: &str, kind: ActionKind) -> &'static str {
+    label(
+        locale,
+        match kind {
+            ActionKind::Refresh => "action_refresh",
+            ActionKind::Mount => "action_mount",
+            ActionKind::Unmount => "action_unmount",
+            ActionKind::CheckFilesystem => "action_check_filesystem",
+            ActionKind::ChangeLabel => "action_change_label",
+            ActionKind::Format => "action_format",
+            ActionKind::CreatePartition => "action_create_partition",
+            ActionKind::DeletePartition => "action_delete_partition",
+            ActionKind::ResizePartition => "action_resize_partition",
+        },
+    )
+}
+fn risk_label(locale: &str, risk: Risk) -> &'static str {
+    label(
+        locale,
+        match risk {
+            Risk::ReadOnly => "risk_readonly",
+            Risk::Safe => "risk_safe",
+            Risk::Caution => "risk_caution",
+            Risk::Destructive => "risk_destructive",
+        },
+    )
+}
+fn permission_label(locale: &str, perm: &Permission) -> String {
+    match perm {
+        Permission::Allowed => label(locale, "perm_allowed").into(),
+        Permission::RequiresConfirmation => label(locale, "perm_confirm").into(),
+        Permission::Denied(why) => label_filled(locale, "perm_denied", &[("why", why)]),
+        Permission::NotImplemented(why) => {
+            // The one library reason the GUI can name exactly;
+            // other reasons stay as the library wrote them.
+            let why =
+                if why == "destructive actions are disabled by default in Crabby Disk Management" {
+                    label(locale, "perm_disabled_why")
+                } else {
+                    why.as_str()
+                };
+            label_filled(locale, "perm_notimpl", &[("why", why)])
+        }
+    }
+}
+fn kind_label(locale: &str, kind: DiskKind) -> &'static str {
+    label(
+        locale,
+        match kind {
+            DiskKind::Physical => "kind_physical",
+            DiskKind::Virtual => "kind_virtual",
+            DiskKind::PersistentMemory => "kind_pmem",
+            DiskKind::DeviceMapper => "kind_devmapper",
+            DiskKind::Loop => "kind_loop",
+            DiskKind::Unknown => "kind_unknown",
+        },
+    )
+}
+fn media_label_loc(locale: &str, disk: &Disk) -> &'static str {
+    label(
+        locale,
+        match disk.rotational {
+            Some(true) => "media_hdd",
+            Some(false) => "media_ssd",
+            None => "media_unknown",
+        },
+    )
+}
+fn health_short_loc(locale: &str, health: &Health) -> &'static str {
+    label(
+        locale,
+        match health {
+            Health::Unknown(_) => "health_unknown_short",
+            Health::Signals(s) if s.attention().is_some() => "health_attention_short",
+            Health::Signals(_) => "health_signals_short",
+        },
+    )
+}
+fn sort_label_loc(locale: &str, sort: VolumeSort) -> &'static str {
+    label(
+        locale,
+        match sort {
+            VolumeSort::UsedPct => "sort_used_pct",
+            VolumeSort::Total => "sort_size",
+            VolumeSort::Free => "sort_free",
+            VolumeSort::MountPoint => "sort_mount",
+        },
+    )
+}
+
 // ---------- layout (shared by draw + click) ----------
 
 struct Layout {
     theme_btns: [Rect; 3],
+    locale_btn: Rect,
     refresh_btn: Rect,
     cards: [Rect; 4],
     disk_list: Rect,
@@ -437,13 +574,14 @@ fn part_row_h() -> f32 {
 
 fn layout(w: f32, h: f32) -> Layout {
     let pad = 24.0;
-    let refresh_btn = Rect::new(w - pad - 92.0, 20.0, 92.0, 36.0);
+    let refresh_btn = Rect::new(w - pad - 112.0, 20.0, 112.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 64.0 * 3.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
+    let locale_btn = Rect::new(tx - 12.0 - 56.0, 20.0, 56.0, 36.0);
     let card_y = 84.0;
     let card_h = 104.0;
     let card_w = (w - pad * 2.0 - 36.0) / 4.0;
@@ -511,6 +649,7 @@ fn layout(w: f32, h: f32) -> Layout {
     );
     Layout {
         theme_btns,
+        locale_btn,
         refresh_btn,
         cards,
         disk_list,
@@ -603,27 +742,57 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
     // OS header band (shared suite chrome) drawn after subtitle below.
-    let sub = format!(
-        "{} disks  ·  {} partitions  ·  {} mounted volumes  ·  {} total capacity",
-        snap.disks.len(),
-        snap.partition_count(),
-        snap.mounted_volume_count(),
-        human_bytes(snap.total_capacity_bytes())
+    let sub = app.lf(
+        "subtitle",
+        &[
+            ("disks", &snap.disks.len().to_string()),
+            ("parts", &snap.partition_count().to_string()),
+            ("vols", &snap.mounted_volume_count().to_string()),
+            ("cap", &human_bytes(snap.total_capacity_bytes())),
+        ],
     );
 
-    suite::draw_os_header(
+    suite::draw_os_header_ex(
         &mut p,
         w,
-        "Crabby Disk Management",
+        app.l("window_title"),
         &sub,
         t.kind,
         &suite::palette(t.kind),
         l.theme_btns,
-        l.refresh_btn,
-        l.refresh_btn.contains(app.hover),
+        l.locale_btn.x(),
+        Some((
+            app.l("refresh"),
+            l.refresh_btn,
+            l.refresh_btn.contains(app.hover),
+            false,
+        )),
         &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
         &|s, size| text.width(s, size),
     );
+    // Language cycle button (EN/FR/DE/ES), ghost like Refresh.
+    {
+        let pal = suite::palette(t.kind);
+        let r = l.locale_btn;
+        p.rounded_rect(
+            r,
+            6.0,
+            if r.contains(app.hover) {
+                pal.hover
+            } else {
+                pal.key
+            },
+        );
+        p.border(r, 6.0, 1.0, pal.border);
+        text.draw_center(
+            &mut p,
+            &app.locale.to_uppercase(),
+            r.center().x,
+            r.center().y + 4.5,
+            13.0,
+            pal.on_chrome,
+        );
+    }
 
     draw_cards(app, text, &mut p, &l);
     draw_disk_list(app, text, &mut p, &l);
@@ -643,7 +812,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, r, t.radius_lg);
     text.draw(
         p,
-        "TOTAL CAPACITY",
+        app.l("total_capacity"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
@@ -659,7 +828,11 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        &format!("across {} disks", snap.disks.len()),
+        &text.fit(
+            &app.lf("across_disks", &[("n", &snap.disks.len().to_string())]),
+            12.0,
+            r.width() - 32.0,
+        ),
         r.x() + 16.0,
         r.y() + 86.0,
         12.0,
@@ -671,7 +844,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, r, t.radius_lg);
     text.draw(
         p,
-        "MOUNTED VOLUMES",
+        app.l("mounted_volumes"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
@@ -686,13 +859,15 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text,
     );
     let root_line = match snap.usage_at("/") {
-        Some(u) => format!(
-            "root: {} free of {} ({:.0}% used)",
-            human_bytes(u.available_bytes),
-            human_bytes(u.total_bytes),
-            u.used_pct()
+        Some(u) => app.lf(
+            "root_free",
+            &[
+                ("free", &human_bytes(u.available_bytes)),
+                ("total", &human_bytes(u.total_bytes)),
+                ("pct", &format!("{:.0}", u.used_pct())),
+            ],
         ),
-        None => "root volume usage unavailable".into(),
+        None => app.l("root_unavailable").into(),
     };
     text.draw(
         p,
@@ -721,7 +896,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, r, t.radius_lg);
     text.draw(
         p,
-        "PARTITIONS",
+        app.l("partitions"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
@@ -742,7 +917,11 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .fold(0u64, |a, d| a.saturating_add(d.unallocated_bytes()));
     text.draw(
         p,
-        &format!("{} unallocated on partitioned disks", human_bytes(unalloc)),
+        &text.fit(
+            &app.lf("unallocated", &[("size", &human_bytes(unalloc))]),
+            12.0,
+            r.width() - 32.0,
+        ),
         r.x() + 16.0,
         r.y() + 86.0,
         12.0,
@@ -757,7 +936,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, r, t.radius_lg);
     text.draw(
         p,
-        "DISK I/O  ·  DRIVE HEALTH",
+        app.l("disk_io_health"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
@@ -782,15 +961,14 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text,
     );
     let health_line = if let Some(d) = attention {
-        format!(
-            "read / write · health attention: {} ({})",
-            d.name,
-            d.health.label()
+        app.lf(
+            "health_attention",
+            &[("name", &d.name), ("detail", &d.health.label())],
         )
     } else if with_signals > 0 {
-        format!("read/write · signals on {with_signals} disks, no SMART")
+        app.lf("health_signals", &[("n", &with_signals.to_string())])
     } else {
-        "read / write · health unknown; SMART/NVMe logs not read".to_string()
+        app.l("health_unknown_line").to_string()
     };
     text.draw(
         p,
@@ -849,7 +1027,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     panel(app, p, l.disk_list, t.radius_lg);
     text.draw(
         p,
-        "DISKS",
+        &app.l("disks").to_uppercase(),
         l.disk_list.x() + 16.0,
         l.disk_list.y() + 26.0,
         12.0,
@@ -858,7 +1036,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let disks = &app.mgr.snapshot.disks;
     if disks.is_empty() {
         let msg = if app.mgr.snapshot.note.is_empty() {
-            "No disks found."
+            app.l("no_disks")
         } else {
             &app.mgr.snapshot.note
         };
@@ -924,11 +1102,21 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             14.0,
             t.text,
         );
-        let mut meta = format!("{}  ·  {}", disk.kind.label(), disk.device_path());
+        let mut meta = format!(
+            "{}  ·  {}",
+            kind_label(&app.locale, disk.kind),
+            disk.device_path()
+        );
         if disk.partitions.len() > 1 {
-            meta.push_str(&format!("  ·  {} partitions", disk.partitions.len()));
+            meta.push_str(&format!(
+                "  ·  {}",
+                app.lf(
+                    "partition_count",
+                    &[("n", &disk.partitions.len().to_string())]
+                )
+            ));
         } else if disk.partitions.len() == 1 {
-            meta.push_str("  ·  1 partition");
+            meta.push_str(&format!("  ·  {}", app.l("partition_one")));
         }
         text.draw(
             p,
@@ -954,7 +1142,10 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if disks.len() > max_rows {
         text.draw(
             p,
-            &format!("+ {} more disks (see --once)", disks.len() - max_rows),
+            &app.lf(
+                "more_disks",
+                &[("n", &(disks.len() - max_rows).to_string())],
+            ),
             l.disk_list.x() + 16.0,
             l.disk_list.bottom() - 12.0,
             12.0,
@@ -977,7 +1168,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let Some(disk) = app.disk() else {
         text.draw_center(
             p,
-            "Select a disk to see its partitions.",
+            app.l("select_disk"),
             l.detail.center().x,
             l.detail.center().y,
             14.0,
@@ -1004,9 +1195,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let mut meta = format!(
         "{}  ·  {}  ·  {}",
-        disk.kind.label(),
+        kind_label(&app.locale, disk.kind),
         disk.device_path(),
-        disk.media_label()
+        media_label_loc(&app.locale, disk)
     );
     if let Some(v) = &disk.vendor {
         if !v.starts_with("0x") {
@@ -1025,7 +1216,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let mut bx = x;
     let by = l.detail.y() + 74.0;
     if disk.removable {
-        bx = badge(text, p, bx, by, "Removable", t.text, t.control_hover);
+        bx = badge(text, p, bx, by, app.l("removable"), t.text, t.control_hover);
     }
     if disk.read_only {
         bx = badge(
@@ -1033,7 +1224,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             bx,
             by,
-            "Read-only",
+            app.l("read_only"),
             Color::WHITE,
             Color::rgb(0xf5, 0x9e, 0x0b),
         );
@@ -1044,7 +1235,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             bx,
             by,
-            "System disk",
+            app.l("system_disk"),
             Color::WHITE,
             Color::rgb(0xdc, 0x26, 0x26),
         );
@@ -1054,7 +1245,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         bx,
         by,
-        &format!("Health: {}", disk.health.short_label()),
+        &app.lf(
+            "health",
+            &[("v", health_short_loc(&app.locale, &disk.health))],
+        ),
         t.text_muted,
         t.control_hover,
     );
@@ -1153,18 +1347,29 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
     let mount_x = area.x() + area.width() * 0.84;
 
     let hy = area.y() + 14.0;
-    for (label, x, right) in [
-        ("Partition", name_x, false),
-        ("Filesystem", fs_x, false),
-        ("Size", size_r, true),
-        ("Used", bar_x, false),
-        ("Free", free_r, true),
-        ("Mount point", mount_x, false),
+    for (label, x, right, max_w) in [
+        (app.l("col_partition"), name_x, false, fs_x - name_x - 8.0),
+        (
+            app.l("col_filesystem"),
+            fs_x,
+            false,
+            size_r - fs_x - text.width("150 GiB", 13.0) - 8.0,
+        ),
+        (app.l("col_size"), size_r, true, area.width() * 0.16),
+        (app.l("col_used"), bar_x, false, bar_w),
+        (app.l("col_free"), free_r, true, area.width() * 0.16),
+        (
+            app.l("col_mount"),
+            mount_x,
+            false,
+            area.right() - mount_x - 8.0,
+        ),
     ] {
+        let label = text.fit(label, 12.0, max_w.max(24.0));
         if right {
-            text.draw_right(p, label, x, hy, 12.0, t.text_muted);
+            text.draw_right(p, &label, x, hy, 12.0, t.text_muted);
         } else {
-            text.draw(p, label, x, hy, 12.0, t.text_muted);
+            text.draw(p, &label, x, hy, 12.0, t.text_muted);
         }
     }
     p.line(
@@ -1188,11 +1393,14 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
     let rows: Vec<Row> = if disk.partitions.is_empty() {
         vec![Row {
             name: disk.display_name(),
-            fs: disk.filesystem.clone().unwrap_or_else(|| "unknown".into()),
+            fs: disk
+                .filesystem
+                .clone()
+                .unwrap_or_else(|| app.l("unknown").into()),
             size: disk.size_bytes,
             usage: disk.usage,
             mount: if disk.mount_points.is_empty() {
-                "not mounted".into()
+                app.l("not_mounted").into()
             } else {
                 disk.mount_points.join(", ")
             },
@@ -1205,11 +1413,14 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             .enumerate()
             .map(|(i, part)| Row {
                 name: part.display_name(),
-                fs: part.filesystem.clone().unwrap_or_else(|| "unknown".into()),
+                fs: part
+                    .filesystem
+                    .clone()
+                    .unwrap_or_else(|| app.l("unknown").into()),
                 size: part.size_bytes,
                 usage: part.usage,
                 mount: if part.mount_points.is_empty() {
-                    "not mounted".into()
+                    app.l("not_mounted").into()
                 } else {
                     short_mounts(&part.mount_points)
                 },
@@ -1288,7 +1499,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             mount_x,
             base,
             13.0,
-            if row.mount == "not mounted" {
+            if row.mount == app.l("not_mounted") {
                 t.text_faint
             } else {
                 t.text
@@ -1298,7 +1509,10 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
     if rows.len() > max_rows {
         text.draw(
             p,
-            &format!("+ {} more partitions (see --once)", rows.len() - max_rows),
+            &app.lf(
+                "more_partitions",
+                &[("n", &(rows.len() - max_rows).to_string())],
+            ),
             name_x,
             area.bottom() - 4.0,
             12.0,
@@ -1318,7 +1532,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        "MOUNTED VOLUMES",
+        app.l("mounted_volumes"),
         area.x(),
         area.y() + 20.0,
         12.0,
@@ -1327,12 +1541,14 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cap = capacity_summary(&app.mgr.snapshot);
     text.draw_right(
         p,
-        &format!(
-            "{} used of {} ({:.0}%) · sort: {} (click to change)",
-            human_bytes(cap.used_bytes),
-            human_bytes(cap.total_bytes),
-            cap.used_pct(),
-            app.vol_sort.label()
+        &app.lf(
+            "sort_line",
+            &[
+                ("used", &human_bytes(cap.used_bytes)),
+                ("total", &human_bytes(cap.total_bytes)),
+                ("pct", &format!("{:.0}", cap.used_pct())),
+                ("sort", sort_label_loc(&app.locale, app.vol_sort)),
+            ],
         ),
         area.right(),
         area.y() + 20.0,
@@ -1377,11 +1593,13 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
             text.draw_right(
                 p,
-                &format!(
-                    "{} free of {} ({:.0}%)",
-                    human_bytes(u.available_bytes),
-                    human_bytes(u.total_bytes),
-                    u.used_pct()
+                &app.lf(
+                    "free_of",
+                    &[
+                        ("free", &human_bytes(u.available_bytes)),
+                        ("total", &human_bytes(u.total_bytes)),
+                        ("pct", &format!("{:.0}", u.used_pct())),
+                    ],
                 ),
                 area.right(),
                 y,
@@ -1389,15 +1607,30 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 t.text_muted,
             );
         } else {
-            text.draw_right(p, "usage unavailable", area.right(), y, 12.0, t.text_faint);
+            text.draw_right(
+                p,
+                app.l("usage_unavailable"),
+                area.right(),
+                y,
+                12.0,
+                t.text_faint,
+            );
         }
     }
     if vols.len() > max_rows {
         text.draw(
             p,
-            &format!(
-                "+ {} more volumes (see --once)",
-                app.mgr.snapshot.volumes.len().saturating_sub(max_rows)
+            &app.lf(
+                "more_volumes",
+                &[(
+                    "n",
+                    &app.mgr
+                        .snapshot
+                        .volumes
+                        .len()
+                        .saturating_sub(max_rows)
+                        .to_string(),
+                )],
             ),
             area.x(),
             area.y() + 42.0 + max_rows as f32 * 20.0,
@@ -1408,7 +1641,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if vols.is_empty() {
         text.draw(
             p,
-            "No mounted volumes reported.",
+            app.l("no_volumes"),
             area.x(),
             area.y() + 42.0,
             13.0,
@@ -1422,25 +1655,33 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let f = l.footer;
     let detail = match (app.disk(), app.partition()) {
         (Some(d), Some(part)) => format!(
-            "{} on {}  ·  {}  ·  {}{}  ·  {}{}",
+            "{} {} {}  ·  {}  ·  {}{}  ·  {}{}",
             part.display_name(),
+            app.l("on_disk"),
             d.name,
             human_bytes(part.size_bytes),
-            part.filesystem.as_deref().unwrap_or("filesystem unknown"),
+            part.filesystem
+                .as_deref()
+                .unwrap_or_else(|| app.l("filesystem_unknown")),
             part.label
                 .as_ref()
-                .map(|l| format!("  ·  label {l}"))
+                .map(|l| format!("  ·  {} {l}", app.l("label_word")))
                 .unwrap_or_default(),
             if part.mount_points.is_empty() {
-                "not mounted".to_string()
+                app.l("not_mounted").to_string()
             } else {
-                format!("mounted at {}", part.mount_points.join(", "))
+                app.lf("mounted_at", &[("pts", &part.mount_points.join(", "))])
             },
             part.usage
                 .map(|u| format!(
-                    "  ·  {} free ({:.0}% used)",
-                    human_bytes(u.available_bytes),
-                    u.used_pct()
+                    "  ·  {}",
+                    app.lf(
+                        "free_used",
+                        &[
+                            ("free", &human_bytes(u.available_bytes)),
+                            ("pct", &format!("{:.0}", u.used_pct())),
+                        ],
+                    )
                 ))
                 .unwrap_or_default(),
         ),
@@ -1448,10 +1689,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "{}  ·  {}  ·  {}  ·  {}",
             d.display_name(),
             human_bytes(d.size_bytes),
-            d.kind.label(),
+            kind_label(&app.locale, d.kind),
             d.health.label()
         ),
-        _ => "No disk selected.".into(),
+        _ => app.l("no_disk_selected").into(),
     };
     text.draw(
         p,
@@ -1493,17 +1734,24 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.border(mb, 10.0, 1.0, t.border);
     text.draw_center(
         p,
-        if target_mounted {
-            "Unmount..."
-        } else {
-            "Mount..."
-        },
+        &text.fit(
+            if target_mounted {
+                app.l("unmount_btn")
+            } else {
+                app.l("mount_btn")
+            },
+            14.0,
+            mb.width() - 16.0,
+        ),
         mb.center().x,
         mb.center().y + 5.0,
         14.0,
         t.text,
     );
-    for (btn, label) in [(l.check_btn, "Check..."), (l.label_btn, "Label...")] {
+    for (btn, label) in [
+        (l.check_btn, app.l("check_btn")),
+        (l.label_btn, app.l("label_btn")),
+    ] {
         p.rounded_rect(
             btn,
             10.0,
@@ -1514,11 +1762,18 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             },
         );
         p.border(btn, 10.0, 1.0, t.border);
-        text.draw_center(p, label, btn.center().x, btn.center().y + 5.0, 14.0, t.text);
+        text.draw_center(
+            p,
+            &text.fit(label, 14.0, btn.width() - 16.0),
+            btn.center().x,
+            btn.center().y + 5.0,
+            14.0,
+            t.text,
+        );
     }
     for (btn, label) in [
-        (l.format_btn, "Format..."),
-        (l.delete_btn, "Delete partition..."),
+        (l.format_btn, app.l("format_btn")),
+        (l.delete_btn, app.l("delete_btn")),
     ] {
         p.rounded_rect(
             btn,
@@ -1538,7 +1793,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw_center(
             p,
-            label,
+            &text.fit(label, 14.0, btn.width() - 44.0),
             btn.center().x + 10.0,
             btn.center().y + 5.0,
             14.0,
@@ -1601,22 +1856,53 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         draw_disk_icon(p, x + 16.0, r.y() + 44.0, 16.0, BRAND, Color::WHITE);
     }
     let title = if destructive {
-        format!("{} {} - DANGEROUS", d.kind.label(), d.target_id)
+        format!(
+            "{} {} - {}",
+            action_label(&app.locale, d.kind),
+            d.target_id,
+            app.l("dangerous")
+        )
     } else {
-        format!("{} {}?", d.kind.label(), d.target_id)
+        format!("{} {}?", action_label(&app.locale, d.kind), d.target_id)
     };
     text.draw(p, &title, x + 48.0, r.y() + 52.0, 20.0, ink);
 
+    let explanation = {
+        let target = if d.target_id.starts_with('/') {
+            d.target_id.clone()
+        } else {
+            format!("/dev/{}", d.target_id)
+        };
+        match d.kind {
+            ActionKind::Format
+            | ActionKind::CreatePartition
+            | ActionKind::DeletePartition
+            | ActionKind::ResizePartition => app.lf(
+                "expl_destructive",
+                &[
+                    ("action", action_label(&app.locale, d.kind)),
+                    ("target", &d.target_id),
+                ],
+            ),
+            ActionKind::Mount => app.lf("expl_mount", &[("target", &target)]),
+            ActionKind::Unmount => app.lf("expl_unmount", &[("target", &target)]),
+            ActionKind::CheckFilesystem => app.lf("expl_check", &[("target", &target)]),
+            ActionKind::ChangeLabel => app.lf("expl_label", &[("target", &target)]),
+            ActionKind::Refresh => d.descriptor.explanation.clone(),
+        }
+    };
     let mut y = r.y() + 86.0;
-    for line in text.wrap(&d.descriptor.explanation, 14.0, r.width() - 56.0, 4) {
+    for line in text.wrap(&explanation, 14.0, r.width() - 56.0, 4) {
         text.draw(p, &line, x, y, 14.0, muted);
         y += 20.0;
     }
     y += 6.0;
     let risk_line = format!(
-        "Risk: {}  ·  Permission: {}",
-        d.descriptor.risk.label(),
-        d.descriptor.permission.label()
+        "{}: {}  ·  {}: {}",
+        app.l("risk"),
+        risk_label(&app.locale, d.descriptor.risk),
+        app.l("permission"),
+        permission_label(&app.locale, &d.descriptor.permission)
     );
     for line in text.wrap(&risk_line, 13.0, r.width() - 56.0, 3) {
         text.draw(
@@ -1639,9 +1925,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text.draw(
             p,
             &if d.kind == ActionKind::ChangeLabel {
-                "New filesystem label:".to_string()
+                app.l("new_label").to_string()
             } else {
-                format!("Type {} exactly to enable the button:", d.target_id)
+                app.lf("type_exactly", &[("id", &d.target_id)])
             },
             x,
             y,
@@ -1691,9 +1977,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         for (i, line) in text
             .wrap(
                 if d.kind == ActionKind::ChangeLabel {
-                    "Runs via UDisks2 SetLabel; polkit decides. Label limits are validated before anything runs."
+                    app.l("setlabel_note")
                 } else {
-                    "Execution is disabled in this build: confirming is refused and audited, nothing is erased."
+                    app.l("disabled_note")
                 },
                 12.5,
                 r.width() - 56.0,
@@ -1702,7 +1988,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             .iter()
             .enumerate()
         {
-            text.draw(p, line, x, input.bottom() + 24.0 + i as f32 * 17.0, 12.5, muted);
+            text.draw(
+                p,
+                line,
+                x,
+                input.bottom() + 24.0 + i as f32 * 17.0,
+                12.5,
+                muted,
+            );
         }
     }
 
@@ -1711,7 +2004,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(cancel, 10.0, 1.0, muted.with_alpha(160));
     text.draw_center(
         p,
-        "Cancel",
+        app.l("cancel"),
         cancel.center().x,
         cancel.center().y + 5.0,
         14.0,
@@ -1727,9 +2020,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     };
     p.rounded_rect(confirm, 10.0, confirm_bg);
     let confirm_label = if destructive {
-        format!("{} (disabled)", d.kind.label())
+        format!(
+            "{} {}",
+            action_label(&app.locale, d.kind),
+            app.l("disabled_suffix")
+        )
     } else {
-        d.kind.label().to_string()
+        action_label(&app.locale, d.kind).to_string()
     };
     text.draw_center(
         p,
@@ -1750,7 +2047,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let (cancel, confirm) = dialog_buttons(w, h);
         if cancel.contains(pt) {
             app.dialog = None;
-            app.status = "Cancelled".into();
+            app.status = app.l("cancelled").into();
         } else if confirm.contains(pt) {
             app.confirm_dialog();
         }
@@ -1772,6 +2069,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if l.refresh_btn.contains(pt) {
         app.refresh();
+        return;
+    }
+    if l.locale_btn.contains(pt) {
+        app.cycle_locale();
         return;
     }
     if l.mount_btn.contains(pt) {
@@ -1808,7 +2109,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if l.volumes.contains(pt) && y < l.volumes.y() + 28.0 {
         app.vol_sort = app.vol_sort.next();
-        app.status = format!("Volumes sorted by {}", app.vol_sort.label());
+        app.status = app.lf(
+            "volumes_sorted",
+            &[("sort", sort_label_loc(&app.locale, app.vol_sort))],
+        );
         return;
     }
     // Disk list rows.
@@ -2168,7 +2472,7 @@ fn main() {
         ThemeChoice::Glass => "glass",
     }
     .into();
-    let mut app = App::new(theme_from(choice));
+    let mut app = App::new(theme_from(choice), &prefs.locale);
     if let Some(sel) = &prefs.selected_disk {
         if app.mgr.snapshot.disks.iter().any(|d| &d.name == sel) {
             app.select_disk(sel);
@@ -2191,7 +2495,7 @@ fn main() {
     }
 
     let config = WindowConfig {
-        title: "Crabby Disk Management".into(),
+        title: label(&app.locale, "window_title").into(),
         width: 1100,
         height: 720,
     };
@@ -2240,7 +2544,7 @@ fn main() {
                 Key::Escape => {
                     if app.dialog.is_some() {
                         app.dialog = None;
-                        app.status = "Cancelled".into();
+                        app.status = app.l("cancelled").into();
                     } else {
                         dirty = false;
                     }

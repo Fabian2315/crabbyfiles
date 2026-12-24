@@ -2879,6 +2879,13 @@ pub fn parse_amixer_sget(text: &str) -> Option<(Volume, bool)> {
     // are ambiguous, not a reading.
     for line in text.lines().take(4096) {
         let trimmed = line.trim();
+        // Real `amixer sget` output carries a header line
+        // `Limits: Playback 0 - 65536` (or Capture) before the
+        // channel lines; it contains ": Playback " but no
+        // bracketed percent/state and is not a channel reading.
+        if trimmed.starts_with("Limits:") {
+            continue;
+        }
         if !trimmed.contains(": Playback ") && !trimmed.contains(": Capture ") {
             continue;
         }
@@ -6212,6 +6219,30 @@ mod tests {
         assert_eq!((volume, muted), (Volume::new(60), false));
         let (_, muted) = parse_amixer_sget("  Front Left: Playback 0 [0%] [off]\n").unwrap();
         assert!(muted);
+        // Full real `amixer sget Master` shape, including the
+        // Limits header line that precedes the channel lines.
+        let (volume, muted) = parse_amixer_sget(
+            "Simple mixer control 'Master',0\n\
+             \x20 Capabilities: pvolume pswitch pswitch-joined\n\
+             \x20 Playback channels: Front Left - Front Right\n\
+             \x20 Limits: Playback 0 - 65536\n\
+             \x20 Mono:\n\
+             \x20 Front Left: Playback 39321 [60%] [-13.29dB] [on]\n\
+             \x20 Front Right: Playback 39321 [60%] [-13.29dB] [on]\n",
+        )
+        .unwrap();
+        assert_eq!((volume, muted), (Volume::new(60), false));
+        // Same for Capture, muted.
+        let (volume, muted) = parse_amixer_sget(
+            "Simple mixer control 'Capture',0\n\
+             \x20 Capabilities: cvolume cswitch cswitch-joined\n\
+             \x20 Capture channels: Front Left - Front Right\n\
+             \x20 Limits: Capture 0 - 65536\n\
+             \x20 Front Left: Capture 26214 [40%] [13.50dB] [off]\n\
+             \x20 Front Right: Capture 26214 [40%] [13.50dB] [off]\n",
+        )
+        .unwrap();
+        assert_eq!((volume, muted), (Volume::new(40), true));
 
         let list = parse_aplay_list(
             "**** List of PLAYBACK Hardware Devices ****\n\
@@ -6732,7 +6763,10 @@ mod tests {
         // platform; Windows/macOS keep the stored-only label
         // (asserted in spatial_tests via support_for).
         let spatial = rows.iter().find(|r| r.id == "sound.spatial").unwrap();
+        #[cfg(target_os = "linux")]
         assert!(matches!(spatial.support, Support::Available));
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(spatial.support, Support::StoredOnly(_)));
         // Legacy row ids from settings.rs are preserved.
         for id in ["sound.volume", "sound.muted", "sound.system_sounds"] {
             assert!(rows.iter().any(|r| r.id == id), "missing row {id}");
@@ -7030,7 +7064,10 @@ mod spatial_tests {
         let hrir_dir = dir.join("pulseaudio/hrir");
         std::fs::create_dir_all(&hrir_dir).unwrap();
         std::fs::write(hrir_dir.join("hrir.wav"), b"wav").unwrap();
-        let hrir = hrir_dir.join("hrir.wav");
+        // Construct the expected path exactly as find_hrir does
+        // (root.join(candidate)) so separator spelling matches
+        // the argv the mock must recognize on every OS.
+        let hrir = dir.join(HRIR_CANDIDATES[0]);
         let hrir_arg = format!("hrir={}", hrir.to_string_lossy());
         let runner = MockRunner::new()
             .on(

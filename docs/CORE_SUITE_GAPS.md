@@ -8,6 +8,671 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets text + information functions (2026-12-23, chief lane 4)
+
+- Closed: `ASC`/`DBCS`/`JIS`, `BAHTTEXT`, `NUMBERVALUE`,
+  `PHONETIC`, `CELL`, `ERROR.TYPE`, `INFO`, `ISERR`,
+  `ISEVEN`, `ISODD`, `SHEET` and `SHEETS` were absent
+  (zero occurrences), completing Excel's text and
+  information categories beside the existing text/IS*
+  families. Now real evaluated functions
+  (`text_info_funcs.rs` + reference-aware dispatch in
+  `sheet.rs`): full/half-width + katakana dakuten
+  conversion, Thai baht/satang spelling, NUMBERVALUE
+  separator rules, CELL/INFO/SHEET(S) from the
+  sheet/workbook model, elementwise broadcast,
+  NUMBERVALUE/SHEET/SHEETS `_xlfn.`/`COM.MICROSOFT.`
+  spellings, rest bare. VM tests only.
+- Still open: no phonetic-guide storage (PHONETIC
+  returns the cell text), CELL filename / INFO directory
+  empty and INFO origin fixed (no saved-path/startup/
+  scroll state), Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry,
+  no real Windows/macOS proof.
+## Files/Ogg Vorbis + Opus comment editing (2026-12-23, chief lane 1)
+
+- Closed: Ogg files had no editable metadata — `read_tags`/
+  `edit_tags`/`strip_metadata` returned Unsupported for `OggS`
+  and preview showed codec facts but no tags, while FLAC (the
+  same Vorbis comment) was fully editable. Core `properties`
+  now reads/edits/batch-edits/strips the Vorbis comment header
+  of Ogg Vorbis (`\x03vorbis`) and Opus (`OpusTags`) through
+  the existing dispatch (Properties dialog + agent
+  `files.properties`, no catalog change), and preview
+  `ogg_metadata` surfaces Title/Artist/Album/Year/Track/Genre/
+  Composer/Comment. Rewrites repaginate the single logical
+  stream from its packets, preserving packet bytes/order,
+  serial, BOS/EOS, observable granule positions, unknown
+  entries (incl. Opus `METADATA_BLOCK_PICTURE`), vendor and
+  OpusTags trailing padding byte-exact. VM tests only.
+- Still open: Theora/FLAC-in-Ogg/Speex refuse by name;
+  multiplexed/chained streams, sequence gaps, bad page CRCs
+  and truncated tails refuse rewrites (reads lenient); no
+  real encoder corpus (libvorbis/opusenc/ffmpeg), Windows
+  Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
+
+## Office/Sheets engineering functions (2026-12-23, chief lane 4)
+
+- Closed: `BESSELI`/`BESSELJ`/`BESSELK`/`BESSELY` and
+  `BITAND`/`BITOR`/`BITXOR`/`BITLSHIFT`/`BITRSHIFT`
+  were absent (zero occurrences), completing Excel's
+  engineering category beside COMPLEX/IM*, base
+  conversions, CONVERT, DELTA and GESTEP. Now real
+  evaluated functions (`eng_funcs.rs`): Miller
+  recurrence / log-space series / Hankel asymptotics,
+  Excel domain refusals, elementwise broadcast,
+  BESSEL* bare and BIT* `_xlfn.`/`COM.MICROSOFT.`
+  spellings. VM tests only.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry,
+  no real Windows/macOS proof.
+## Office/Sheets Math & Trig completion (2026-12-23, chief lane 4)
+
+- Closed: `ACOT`/`ACOTH`/`COT`/`COTH`/`CSC`/`CSCH`/
+  `SEC`/`SECH`, `BASE`/`DECIMAL`, `FLOOR.PRECISE`/
+  `CEILING.PRECISE`/`ISO.CEILING`, `ARABIC`, `COMBINA`/
+  `PERMUTATIONA`, `MUNIT`, `SUBTOTAL` and `AGGREGATE`
+  were absent (zero occurrences), so Math & Trig
+  workbooks imported them as dead names. Now real
+  evaluated functions (`math_funcs.rs` + sheet
+  collection): elementwise broadcast, MUNIT spill,
+  SUBTOTAL filter-hidden/nested exclusion, AGGREGATE
+  options 0-7 and functions 1-19, `_xlfn.`/
+  `COM.MICROSOFT.` spellings stripped back on import
+  (SUBTOTAL bare). VM tests only.
+- Still open: no manual row-hide state (SUBTOTAL
+  101-111 coincide with 1-11), cross-sheet/3-D
+  hidden/nested exclusion, Excel/LibreOffice
+  recalculation unverified, no GUI function-picker
+  entry, no real Windows/macOS proof.
+
+## Office/Sheets securities/bond family (2026-12-22, chief lane 4)
+
+- Closed: `DAYS360`/`YEARFRAC`, `COUP*`, `ACCRINT`/
+  `ACCRINTM`, `PRICE`/`PRICEDISC`/`PRICEMAT`, `YIELD`/
+  `YIELDDISC`/`YIELDMAT`, `DURATION`/`MDURATION`, `DISC`/
+  `INTRATE`/`RECEIVED`, `TBILL*` and `AMORLINC` were absent
+  (zero occurrences). Now real evaluated functions
+  (`bond_funcs.rs`): day-count bases 0-4, maturity-anchored
+  coupon schedules, accrued interest, price/yield/duration,
+  discount and T-bill formulas, elementwise broadcast, bare
+  .xlsx/.ods spellings. VM tests only.
+- Odd-coupon `ODDFPRICE`/`ODDFYIELD`/`ODDLPRICE`/
+  `ODDLYIELD` and `AMORDEGRC` closed 2026-12-22 16:41
+  EST (chief lane 4): quasi-coupon cashflow model,
+  bisection/algebraic yield inverses, French degressive
+  depreciation with life-band coefficient and 50%/100%
+  final periods.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry, no
+  real Windows/macOS proof.
+
+## Office/Sheets probability-distribution family (2026-12-22, chief lane 4)
+
+- Closed: the whole distribution family (modern dotted
+  `NORM.*`/`LOGNORM.*`/`EXPON.DIST`/`WEIBULL.DIST`/
+  `BINOM.*`/`POISSON.DIST`/`HYPGEOM.DIST`/
+  `NEGBINOM.DIST`/`GAMMA.*`/`BETA.*`/`CHISQ.*`/`F.*`/
+  `T.*`/`CONFIDENCE.*`/`ERF.PRECISE`/`ERFC.PRECISE` plus
+  legacy `NORMSDIST`/`CHIDIST`/`TDIST`/`CRITBINOM`/
+  `ERF`-style names) was absent (zero occurrences).
+  Now real evaluated functions (`dist_funcs.rs`,
+  pure-Rust incomplete gamma/beta numerics), elementwise
+  broadcast, `_xlfn.`/`COM.MICROSOFT.*` spelling for the
+  dotted names, bare legacy names. VM tests only.
+- Still open: hypothesis tests (`T.TEST`/`F.TEST`/
+  `CHISQ.TEST`/`Z.TEST`) and Bessel functions absent;
+  bounded `HYPGEOM.DIST` cumulative; Excel/LibreOffice
+  recalculation unverified, no GUI function-picker
+  entry, no real Windows/macOS proof.
+
+## Notes reminders fire while closed (2026-12-22, chief lane 5)
+
+- Closed: reminders were in-app only; nothing fired while
+  Notes was closed. `reminder_daemon` + `--reminders-daemon`
+  / `--reminders-once` now deliver due occurrences on live
+  notes into the shared Crabby Notifications store (that
+  center's per-app permission, focus/DND and digest rules
+  decide banner/silent/suppressed; overdue stays Normal
+  urgency), exactly once per occurrence via a strict atomic
+  `<store>.reminder-ledger` sidecar (corrupt never
+  overwritten, unknown lines preserved; delivery failure
+  retries, suppression records; crash between delivery and
+  ledger save can refire once — at-least-once, coalesced by
+  group key). Catch-up window (default 7 days) records older
+  occurrences skipped-stale instead of banner-surprising;
+  per-tick cap oldest-first; title-only by default
+  (excerpt/generic-title opt-ins); single-instance lock;
+  dry-run. The daemon never edits the notes store or marks
+  reminders done; recurring occurrences fire per occurrence
+  after done advances them. VM tests only.
+- Still open: nothing installs/supervises the daemon (no
+  systemd unit / LaunchAgent / Windows service), delivery is
+  into the Crabby Notifications center rather than an
+  OS-native toast, reminder times are UTC (no local-DST
+  following), no GUI daemon status/start-stop surface, no
+  real-hardware proof.
+## Notifications digest daemon (2026-12-22, chief lane 5)
+
+- Closed: the digest no longer waits for a running GUI.
+  `crates/crabby-notifications/src/digest_daemon.rs` adds
+  `--digest-daemon` (single-instance advisory lock beside
+  the store, bounded poll 5..=3600s waking early for a due
+  digest, capped exponential error backoff, clock
+  re-resolved per tick for DST, counts-only logging) and
+  `--digest-once` (one tick for cron/systemd timers,
+  `--digest-dry-run` reports without writing). A tick runs
+  the GUI tick's exact order (expire, wake snoozes,
+  non-forced `deliver_due_digest`) under the shared store
+  lock with fingerprint re-check: focus/DND deferral,
+  per-app opt-outs, blocked digest app, disabled policy
+  and max-age pruning honoured; the store is rewritten
+  only when a tick changed it, a missing store creates
+  nothing, a corrupt store is refused untouched.
+- Still open: nothing installs/supervises the daemon (no
+  systemd unit / LaunchAgent / Windows service), delivery
+  is into the Crabby store not an OS-native toast, the
+  suite agent bus does not yet expose the facade digest
+  verbs, and the shell scheduled-digest planner is not
+  unified with this queue. No real-session proof yet
+  (backlogged).
+## Office/Sheets GROUPBY/PIVOTBY (2026-12-22, chief lane 4)
+
+- Closed: `GROUPBY`/`PIVOTBY` (and standalone `PERCENTOF`)
+  were absent (no evaluation, no `_xlfn.`/`COM.MICROSOFT.*`
+  spellings). Now real evaluated spill functions
+  (`groupby.rs`): multi-level fields, eta aggregators single
+  or `HSTACK(...)`, field_headers/total_depth/sort_order/
+  filter_array/field_relationship, PIVOTBY relative_to
+  PERCENTOF bases, record-weighted totals, blank empty
+  intersections. VM tests only.
+- Still open: `LAMBDA(...)`/`VSTACK(...)` aggregators refused
+  `#VALUE!` (LAMBDA aggregators not wired into
+  GROUPBY/PIVOTBY yet), Excel/LibreOffice
+  recalculation and multi-aggregation header layout
+  unverified, no GUI function-picker entry, no
+  real-hardware proof.
+## Office/Sheets LET/LAMBDA family (2026-12-22, chief lane 4)
+
+- Closed: `LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/`BYROW`/
+  `BYCOL`/`MAKEARRAY`/`ISOMITTED` were absent (no
+  evaluation, no spill registration, no `_xlfn.`/
+  `COM.MICROSOFT.*` spellings). Now real evaluated
+  functions: sequential LET bindings, LAMBDA closures with
+  optional parameters/`ISOMITTED`, recursive LET-bound
+  lambdas under depth/total-call caps, and the MAP-family
+  helpers over the spill engine. VM tests only.
+- Still open: defined-name LAMBDAs cannot be stored, bare
+  eta function names are not callables, Excel/LibreOffice
+  recalculation unverified, no GUI function-picker entry,
+  no real-hardware proof.
+## Office/Sheets complex-number functions (2026-12-22, chief lane 4)
+- Closed: `COMPLEX` and all 25 `IM*` functions were absent
+  (no evaluation; engineering formulas imported as dead
+  names). Now real evaluated functions (`complex_funcs.rs`):
+  Excel `a+bi`/`a+bj` text arithmetic, suffix preservation
+  and mixed-suffix refusal, principal-branch roots/logs/
+  powers, pole/overflow `#NUM!`, elementwise broadcast,
+  bare .xlsx/.ods spelling round-trip. VM tests only.
+- Still open: lowercase suffixes only, 15-significant-digit
+  coefficient printing, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry, no real-hardware
+  proof.
+## Shell tray IconPixmap (2026-12-22, chief lane 5)
+- Closed: SNI `IconPixmap` was fetched then discarded
+  (shell README: "IconPixmap decoding is not done");
+  pixmap-only apps showed a generic glyph / initial tile.
+  Icon/Attention/Overlay pixmaps now decode bounded
+  (`a(iiay)` ARGB32, best-size, stored <=64px), composite,
+  and render in Quick Settings + shell taskbar/overflow;
+  agent reads get dimensions only. VM tests only.
+- Still open: ToolTip pixmap not rendered; themed
+  IconName has no icon-theme lookup (glyph family only);
+  no live session-bus proof with a real pixmap-only app
+  (e.g. libappindicator) on Linux, none on Windows/macOS.
+## Office/Sheets engineering convert functions (2026-12-22, chief lane 4 NEXT)
+- Closed: the 12 base conversions (`BIN2DEC`..`OCT2HEX`)
+  and `CONVERT` were absent. Now real evaluated functions
+  (`convert_funcs.rs`): Excel fixed-width two's-complement
+  spellings with destination-range refusal and `places`
+  padding, plus the full unit table with SI/binary
+  prefixes and absolute-zero refusal. VM tests only.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry, no
+
+## Office/Sheets regex functions (2026-12-22, chief lane 4)
+
+- Closed: `REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE` were
+  absent (no evaluation, no `_xlfn.`/`COM.MICROSOFT.*`
+  spellings). Now real evaluated functions over a bounded
+  pure-Rust backtracking engine (`regex_funcs.rs`): spill
+  modes for all-matches and capture groups, occurrence and
+  replacement-reference semantics, step budget instead of
+  catastrophic hangs. VM tests only.
+- Still open: lookbehind refused, atomic/possessive parsed
+  as plain/greedy, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry, no real-hardware
+  proof.
+
+## Notes preferences / Organize reach (2026-12-22, chief lane 5)
+
+- Closed: sort order and panel state were session-only, and
+  Organize move covered Unfiled + first three notebooks (tag
+  rows busiest three). Theme/sort/panel/view/locale/selection
+  now persist in a strict, atomic, corrupt-never-overwritten
+  `<store>.prefs` sidecar (explicit CLI/env wins, vanished
+  targets fall back, unknown lines preserved); move targets
+  and tag rows page through everything. VM tests only.
+- Still open: no real-hardware proof. (Reminders firing
+  while closed closed above, same day.)
+- Closed (2026-12-22, chief lane 5): window size and list
+  scroll now persist in the same sidecar (strict canonical
+  `window=WxH` / `list-scroll=N`, debounced geometry saves,
+  scroll resolved against the live list, `--window` override).
+  Window position remains open: no platform position API.
+## Files/ID3v2.2 + unsync/extended-header/footer (2026-12-23, chief lane 1)
+
+- Closed: ID3v2.2 tags and tags using unsynchronisation,
+  extended headers, or footers were refused in Properties
+  (documented honest gap in `docs/EXPLORER_PROPERTIES.md`),
+  and the preview parser returned nothing for them. Core
+  `properties` now reads/edits/strips all three versions
+  through the existing `read_tags`/`edit_tags`/
+  `batch_edit_tags`/`strip_metadata` dispatch (Properties
+  dialog and agent `files.properties`, no catalog change),
+  and `preview::parse_id3v2` shares the same frame walk in
+  lenient form. v2.2 three-char frame ids map to their v2.3
+  equivalents on write (PIC->APIC with MIME conversion,
+  LNK->LINK target-id conversion, other bodies byte-exact);
+  unsynchronisation is decoded whole-tag (v2.2/v2.3) and
+  per-frame (v2.4 header or frame bit); extended headers are
+  skipped (v2.3 plain-size and v2.4 synchsafe forms); the
+  v2.4 footer is accounted so strip/edit preserve audio
+  byte-exact; frame flags are preserved on rewrite so
+  compressed/encrypted/grouped frames are not corrupted;
+  a truncated declared tag size refuses strict operations
+  instead of silently losing audio. VM tests only.
+- Still open: v2.2 whole-tag compression and frames with no
+  v2.3 equivalent (CRM, unknown/custom) refuse rewrites by
+  name (reads and whole-tag strip work); no real-world
+  v2.2/unsynchronised corpus, Windows Explorer/Finder, or
+  live-UI proof yet (TESTING_BACKLOG).
+
+## Files/JPEG EXIF Details editing (2026-12-22, chief lane 1)
+
+- Closed: JPEG fields beyond Comment were read-only in
+  Properties (documented honest gap in
+  `docs/EXPLORER_PROPERTIES.md`). Core `properties` now reads
+  and edits Title/Artist/Year/Comment in EXIF (XPTitle/
+  XPAuthor/XPComment with legacy ImageDescription/Artist
+  synced or dropped when non-ASCII, DateTimeOriginal with
+  CreateDate fallback, UserComment read fallback, COM kept in
+  sync; EXIF segment created when absent) through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags` dispatch, so the
+  Properties dialog and agent `files.properties` gain it with
+  no catalog change. The TIFF graph (IFD chain, Exif/GPS/
+  Interop/SubIFDs, thumbnail/strip/tile blobs) is rebuilt
+  with recomputed offsets and unmanaged values byte-exact;
+  XMP and scan data verbatim. Comments-only strip also
+  removes XPComment/UserComment. VM tests only.
+- Still open: Album/Track/Genre/Composer have no EXIF
+  equivalent and refuse (Genre not mapped to XPKeywords);
+  MakerNote/BigTIFF/unknown TIFF types/duplicate EXIF refuse
+  rather than risk corruption; no real camera-file corpus,
+  Windows Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
+
+## Files/PDF info dictionary (2026-12-22, chief lane 1)
+
+- Closed: PDF metadata was read-only in Properties (documented
+  honest gap in `docs/EXPLORER_PROPERTIES.md`). Core `properties`
+  now reads/edits/strips the document-information dictionary
+  (Title/Author/Subject/Keywords/CreationDate) via an appended
+  incremental update — original bytes untouched, unknown keys
+  preserved, info created when absent, classic-xref and
+  xref-stream trailers, PDFDocEncoding/UTF-16BE strings, XMP
+  catalog reference removed on strip — through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags`/`strip_metadata`
+  dispatch, so the Properties dialog and agent
+  `files.properties` gain it with no catalog change. VM tests
+  only.
+- Still open: encrypted/signed PDFs refused; earlier revisions
+  retain stripped values until a rewrite; one
+  Ghostscript-produced PDF verified via poppler `pdfinfo`,
+  broader producer corpus still owed.
+- Closed (2026-12-22, chief lane 1, same day): XMP packet
+  contents. Core `properties` now reads the catalog `/Metadata`
+  stream (plain or FlateDecode, capped; `dc:title`/`dc:creator`/
+  `dc:description` Alt/Seq and plain forms, `pdf:Keywords`,
+  `xmp:CreateDate`, element and attribute forms, prefix-to-URI
+  checked) filling fields the info dictionary lacks, and edits
+  rewrite the managed properties to match the revised info
+  dictionary in the same incremental update (unknown RDF
+  properties preserved verbatim, packet created when absent and
+  the info actually changes, stale packet repaired on an info
+  no-op, non-RDF packet replaced, `xmp:ModifyDate`/
+  `xmp:MetadataDate` stamped, unreadable metadata stream refuses
+  the edit rather than going stale). Comments-only strip also
+  removes `dc:description`. No catalog change. VM tests only.
+- Closed (2026-12-22, chief lane 1, same day): Album/Track/
+  Composer, the last refused PDF Details fields. They have no
+  info equivalent and now read/edit/strip via XMP Dynamic Media
+  (`xmpDM:album` / `xmpDM:trackNumber` / `xmpDM:composer`,
+  element + attribute forms, prefix-to-URI checked, composer
+  Bag/Seq joined, track normalized with hostile shapes absent
+  and N/M totals refused), plus `xmpDM:artist` / `xmpDM:genre` /
+  `xmpDM:releaseDate` read fallbacks behind info and
+  `dc:`/`pdf:`/`xmp:` (info wins) kept in sync on edit so no
+  stale copy resurrects. Packet created when absent, unknown
+  RDF (incl. unknown `xmpDM:`) preserved, removals honored,
+  unreadable stream refuses trio edits, all-tags/EXIF strip
+  names the Dynamic Media fields dropped, comments-only strip
+  leaves them. No catalog change; agent `files.properties`
+  parity via existing dispatch. VM tests only.
+
+## Files/Checksum manifests (2026-12-22, chief lane 1)
+
+- Closed: checksum create/verify was SHA-256-only, so the
+  `MD5SUMS`/`SHA1SUMS`/`SHA512SUMS`/`*.sfv`/sidecar manifests
+  real downloads ship failed to parse or were not recognized.
+  Core `checksum` now carries per-entry `ChecksumAlg`
+  (SHA-256/512/384 + legacy SHA-1/MD5/CRC-32), parses GNU by
+  digest length, BSD tags, SFV, mixed manifests, and
+  bare-digest sidecars by file name; lookup is strongest-first;
+  weak cleans are labelled weak in Explorer status (7 locales)
+  and counted in the agent `weak_ok` field. VM tests only.
+- Closed (2026-12-22, chief lane 1, same day): SHA-224 and
+  BLAKE2 manifests. `ChecksumAlg` gains Sha224 (unique 56-hex),
+  Blake2b512 and Blake2s256; the BLAKE2 digest lengths collide
+  with SHA-512/SHA-256, so GNU lines are disambiguated by
+  manifest name (`B2SUMS`/`BLAKE2SUMS`/`*.b2`/`*.b2s` hint,
+  length-checked per line, unnamed defaults to the SHA-2
+  reading) and BSD tags (`BLAKE2B512`/`BLAKE2S256`), never by
+  guessing from the digest. Candidates/sidecars cover
+  `SHA224SUMS`/`B2SUMS`/`*.sha224`/`*.b2`/`*.b2s`; lookup stays
+  strongest-first (SHA256SUMS over B2SUMS over legacy). Hashing
+  via foundation `Sha224` (existing `sha2`) and
+  `Blake2b512`/`Blake2s256` (`blake2 =0.11.0` promoted from the
+  argon2 backend, no new package). Explorer/agent verify gain
+  it through the existing named-parse path; weak accounting
+  unchanged (none of the three is weak). VM tests only.
+- Closed (2026-12-22, chief lane 1, same day): create-side
+  algorithm choice. Core `checksum::create_manifest` writes
+  any algorithm under its conventional name
+  (`ChecksumAlg::manifest_name`: `SHA512SUMS`/`SHA384SUMS`/
+  `B2SUMS`/`B2SSUMS`/`SHA224SUMS`/`SHA1SUMS`/`MD5SUMS`/
+  `checksums.sfv`; `B2SSUMS`/`checksums.b2s` joined the
+  strongest-first probe list so a created BLAKE2s manifest is
+  discoverable), refusing overwrite/truncated/empty with
+  typed errors. Explorer background menu + command palette
+  offer every algorithm (SHA-256 default entry unchanged;
+  weak SHA-1/MD5/CRC-32 labelled weak in menu, palette, and
+  created status; status strings now name the manifest
+  written, 12 locales), and agent `files.checksum_create`
+  gains an optional `algorithm` argument (unknown tags
+  refused by name, weak labelled in plan/response, undo/redo
+  preserve the algorithm; no new catalog verb). VM tests
+  only.
+- Closed (2026-12-22, chief lane 1, same day): sibling
+  manifests on create. Root-level conventional whole-folder
+  manifests (other algorithms and alternate spellings) are
+  excluded from a created manifest and named in
+  `ManifestCreate::excluded_manifests` (counted in skipped;
+  agent `skipped_by_tag` tag `checksum-manifest`), so
+  regenerating either manifest no longer invalidates the
+  other. Nested manifests, per-file sidecars, bare `*.sfv`,
+  and lookalikes stay hashed as content; bare
+  `build_manifest` still hashes everything unless
+  `exclude_root_manifests` is set. VM tests only.
+- Still open: no verification against a real-download
+  manifest corpus (Debian/Ubuntu release files, a GNU
+  `b2sum` producer file) yet; background menu grew by eight
+  entries (scrolls when taller than the window) with no
+  live-UI proof yet.
+## Files/Folder customization (2026-12-22, chief lane 1)
+
+- Closed: `desktop.ini` / `.directory` folder customization
+  was unreadable. Core `folder_custom` now parses both
+  (bounded, hostile-input diagnostics, UTF-16/UTF-8/legacy
+  decoding), classifies icon references without loading
+  them, merges desktop.ini over .directory, refuses symlinked
+  customization files, and writes desktop.ini
+  merge-preservingly and atomically. Read-only agent verb
+  `files.folder_customization` (catalog 1293). VM tests only.
+- Closed (2026-12-22, chief lane 1, same day): GUI wiring.
+  Core gains locale-aware `resolved_display_name` (exact >
+  language-subtag > plain; resource strings never faked) and
+  a bounded `scan_listing_customizations` (512 reads / 8192
+  examined caps); Explorer list/grid/columns/gallery show
+  customized display names with a custom-icon badge (icon
+  files classified, never loaded; real name stays
+  authoritative for operations/sort/search/rename), and
+  Properties gains a Customize tab (display name / info tip
+  / icon reference / folder type, edited-fields-only
+  merge-preserving `desktop.ini` write, restore defaults,
+  resource references shown verbatim and preserved unless
+  edited, a11y nodes/actions, `properties-customize` scene).
+  VM tests only.
+- Closed (2026-12-23, chief lane 1): custom icons decoded
+  and rendered. Core `folder_icon` loads only relative
+  references that stay inside the folder (lexical +
+  canonical containment, so a symlinked icon cannot escape;
+  absolute/UNC/env-var/escaping/resource/theme-name and
+  negative resource ids refuse by name, never read), capped
+  at 4 MiB. ICO/CUR entry nearest the draw size (PNG entries
+  pass through to the render decoder, DIB entries decode in
+  core at 1/4/8/16/24/32 bpp with palette, bitfields, and
+  AND-mask transparency; 32-bpp alpha wins over the mask,
+  legacy zero-alpha uses it), standalone BMP decoded, and
+  PNG/GIF/JPEG/WebP/SVG targets pass through encoded.
+  Explorer list/grid/columns/gallery draw the decoded icon
+  (async worker decode, bounded cache with negative entries,
+  invalidated on listing rescan) and Properties > Customize
+  previews it; unloadable references keep the badge. VM
+  tests only.
+- Still open: `@module,-id` resource strings reported, not
+  resolved; PE/DLL/EXE icon resources and KDE theme names
+  not extracted/resolved; absolute-path icons deliberately
+  not read (untrusted-folder rule), so a desktop.ini naming
+  `C:\Icons\x.ico` stays badge-only; Windows hidden/system
+  attributes + folder read-only bit not set on non-Windows
+  hosts; listing scan caps mean customized children past
+  8192 examined show real names; no real-Windows/Dolphin
+  proof yet.
+## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
+- Closed: the filename portability audit compared siblings
+  only under Windows equivalence, so NFC/NFD pairs (one name
+  on APFS/HFS+) audited clean and safe-rename suggestions
+  could collide by normalization alone. `namecheck` now also
+  checks canonical equivalence and reports a distinct
+  `normalization-collision` issue through the existing
+  `files.name_audit` verb and Explorer dialog; suggestions
+  and fix-row destination checks avoid both equivalences.
+  VM tests only.
+- Still open: neither key is the real NTFS upcase / APFS fold
+  table (ligature over-fold documented in `namecheck`). No real
+  APFS/NTFS proof yet. (Folder-compare/sync normalization
+  flagging closed below.)
+- Closed (2026-12-22, chief lane 1, same day): non-UTF-8 names
+  in the tree walk. `audit_tree` kept entry names raw instead
+  of lossy-converting them (which flagged nothing, since
+  U+FFFD is portable, and merged distinct byte names into one
+  sibling identity with wrong path attribution). A typed
+  `non-utf8-name` issue (invalid-sequence count, tag/label/
+  counts, Explorer dialog label in 7 locales, agent
+  `files.name_audit` counts with no catalog change) now flags
+  each such entry byte-exactly, keeps it out of the lossy
+  collision keys, names valid-part problems (reserved stem,
+  invalid char) alongside, and suggests a rename with each
+  invalid run replaced by `_`, both-equivalence checked
+  against UTF-8 siblings and earlier suggestions so distinct
+  byte names never suggest the same rename. Explorer fix-row
+  re-validation exempts only the exact source name, not a
+  lossy-equal sibling. VM tests only; Windows unpaired-
+  surrogate names use the documented lossy fallback, and
+  folder-compare still skips non-UTF-8 names as partial scans
+  (below).
+
+## Files/Folder compare normalization collisions (2026-12-22, chief lane 1)
+
+- Closed: folder-compare's relative-path equivalence key was
+  Windows-only, so an NFC name on one side and its NFD twin on
+  the other read as only-left + only-right and a mirror sync
+  planned copy-then-delete — on APFS/HFS+ that destroys the
+  surviving file. Core `folder_compare` now checks both
+  equivalences separately (never merged: they are not
+  transitive together): typed `name_collisions` groups
+  (case / normalization, left / right / both, nested parents
+  included) with `case_collisions` kept as the case view and
+  `normalization_collisions` added; sync planning conflicts
+  every colliding non-identical path in all five modes with a
+  reason naming the rule(s) hit, recomputed from the entries;
+  rename candidates flag `normalization_only`; the Explorer
+  compare dialog status/report and agent `files.compare_folders`
+  (`normalization_collisions` count, no catalog change) surface
+  it, status suffix in 7 locales. VM tests only.
+- Still open: neither key is the real NTFS upcase / APFS fold
+  table; identical-spelling pairs already on both sides are
+  reported but not blocked (nothing to copy or delete);
+  no real APFS/NTFS/Windows proof yet.
+- Closed (2026-12-22, chief lane 1, same day): non-UTF-8
+  names are compared byte-exactly instead of skipped as
+  partial scans. Relative paths percent-escape each invalid
+  byte as `%NN` (literal `%` as `%25`, so the encoding is
+  injective and escape-lookalike names stay distinct);
+  scanning (including non-UTF-8 directories), hashing,
+  collision/rename detection, and sync planning/apply all
+  work over the encoded paths, apply decodes back to the
+  exact OS name and refuses crafted escapes decoding to a
+  separator/NUL/`..`, the report counts `non_utf8_entries`
+  (agent `files.compare_folders` surfaces it, no catalog
+  change; sensitive-name exclusion judged on decoded
+  names), and a mirror sync no longer refuses deletes for a
+  whole tree because of one legacy-encoded name. Still open:
+  non-Unix unpaired-surrogate names keep the partial-scan
+  treatment (no byte form to escape); Explorer dialog shows
+  the escaped spelling without a dedicated badge yet; no
+  real legacy-encoded volume or Windows/macOS proof.
+
+## Files/Archive browsing (2026-12-22, chief lane 1)
+
+- Closed: archive-as-folder rows were rebuilt per navigation
+  in O(entries x rows) and misreported hostile listings
+  (duplicate entries size-summed onto the last copy,
+  file/folder conflicts order-dependent, Windows/macOS-
+  equivalent siblings unflagged, unchecked size sums).
+  Core `archive_browse::ArchiveTree` now indexes once,
+  session caches it, duplicates/conflicts/equivalent
+  siblings/overflow are flagged, unsafe names (incl.
+  control characters) carry named reasons, depth/node
+  budgets bound hostile listings. VM tests only.
+- Still open: whole archive still read into memory to
+  browse; conflict row's file entry not separately openable
+  (extraction selection reaches it); equivalence is
+  canonical fold, not NTFS upcase tables. No real-Windows
+  proof yet.
+- Closed (2026-12-22, chief lane 1, same day): archive
+  search UI. Core `search_report` ranks hits (exact name >
+  name prefix > name substring > parent-only), ANDs
+  whitespace terms, and always reports the true total past
+  the shown cap; unsafe/skipped entries are never hits.
+  Explorer gains Ctrl+F whole-archive search over the
+  session tree: live results with full in-archive paths,
+  shown/total status (cap named, skipped still counted),
+  Enter lands on the first result, open/navigate/extract
+  (full paths preserved) and go-to-containing-folder from
+  results, Esc/Backspace return to the folder underneath
+  unmoved, 8 new i18n keys x 7 locales, `archive-search`
+  headless scene. VM tests only; no Light/Dark/Glass or
+  real-hardware proof yet (TESTING_BACKLOG).
+
+## Files/Trash (2026-12-22, chief lane 1)
+
+- Closed: per-volume trash resolution was a stub
+  (`Trash::for_path` always returned home trash). It now
+  resolves mount point + sticky-`.Trash`/`.Trash-<uid>`
+  candidates with planted-symlink refusal; `.trashinfo`
+  parsing is strict (duplicate keys, bad percent/UTF-8,
+  control/`..` injection, symlinked info, orphan info);
+  trash-itself/ancestor refused; `empty()` sweeps orphans
+  and reports failures honestly. VM tests only.
+- Still open: Windows/macOS use the OS bin (read-only
+  `$I`/`.Trash` scans only). No real-hardware (removable
+  volume) proof yet.
+- Closed (2026-12-23, chief lane 1): non-UTF-8 names are
+  byte-exact end to end and `DeletionDate` is local time.
+  `Path=` percent-encoding/decoding runs over raw Unix path
+  bytes (strict decode still refuses control/`..`/relative
+  injection byte-wise; percent-encoded non-UTF-8 is a real
+  name, not hostile); payload/info names keep their real
+  bytes on trash, and foreign GNOME/KDE items list, restore
+  (incl. restore-to keeping the exact original name),
+  delete, empty, health/purge, prune (fingerprint binds raw
+  name bytes, lossy twins distinct), multi-root keys, and
+  the `directorysizes` cache all key on `name_os` — the
+  `String` name is display-only. Backslash names list/
+  restore on Unix (legal byte; still refused for unlisted
+  string-API names). `DeletionDate` writes local wall clock
+  via the core TZif/POSIX-TZ resolver (lifted from the app,
+  which now delegates; Windows uses current-rule bias, so a
+  historical DST-crossing stamp can skew there), and naive
+  timestamps parse as local (age/retention match foreign
+  writers; `parse_deletion_date_at` takes an explicit
+  offset). VM tests only; GNOME/KDE + real-zone proof owed
+  (TESTING_BACKLOG).
+- Closed (2026-12-22, chief lane 1, same day): app delete
+  paths route per-volume. `Trash::for_path_current` had zero
+  production callers — op-queue trash went to the flat
+  `~/.crabby-trash` fallback (invisible to the Trash
+  browser), cleanup/duplicate execution were hard-wired to
+  `Trash::home()`. Now a bounded caching `TrashRouter`
+  (per canonical parent, 256 cap, injectable resolver)
+  routes cleanup (`execute_cleanup_per_volume`, outcomes
+  name `trashed_to`), duplicate execution
+  (`execute_plan_per_volume`, guards unchanged), op-queue
+  trash (one router per job, progress/cancel reaching the
+  move via `trash_with_progress`), and journal
+  undo/redo/recovery removals (`execute_*_routed`) to each
+  file's own volume trash. Explicit `CRABBY_TRASH_DIR`
+  keeps flat-directory semantics; the agent sandbox trash
+  stays deliberately isolated (security boundary). Undo/redo
+  (in-memory and journal) remove/recreate `.trashinfo` so
+  no orphans linger and re-trashed items list again;
+  journal moves only touch info that records the move's
+  destination. Legacy `~/.crabby-trash` items from before
+  this change are not migrated (still on disk, not listed).
+  VM tests only.
+- Closed (2026-12-22, chief lane 1, same day): Trash browser
+  per-volume aggregation. Core `trash_service::MultiTrash`
+  discovers home + per-volume `.Trash/<uid>`/`.Trash-<uid>`
+  roots from the Linux mount table under the existing probe
+  safety rules (unsafe candidates never listed, duplicates
+  collapse, root cap), merges listing/search/stats with each
+  entry tagged by its owning root, and routes restore /
+  restore-here / delete / empty / retention prune (global
+  caps, root bound into the plan fingerprint) / health /
+  orphan purge by root+name, so same-named items on two
+  volumes never cross; one unreadable root is reported
+  without hiding the others. Explorer Trash browser rows
+  name their volume mount, checked set is root+name keyed,
+  unavailable-root count shows in the summary (7 locales).
+  VM tests only.
+## Closed 2026-12-22 (Store resolver vs brute-force model, #823)
+- 400 seeded generated catalogs check `resolve_install_full`
+  against brute-force enumeration (satisfiable/unsatisfiable
+  agreement, chosen set satisfies every minimum/range,
+  dependencies-first order), now including revoked installed
+  builds, self-dependencies/self-conflicts, and an empty
+  range. Conflict output names the clashing pair even when a
+  required app cannot be included at all; validation of
+  unrelated catalog rows no longer blocks a request; cycle
+  reporting is one named cycle (bounded output asserted on a
+  dense cyclic graph and 600-app chain/ring). Still open:
+  recommended/optional inclusion is hand-tested, not
+  brute-force-modelled; multi-version catalogs do not exist
+  in the manifest shape; real-store/hardware proof remains
+  in TESTING_BACKLOG.
+
 ## Closed 2026-12-19 (Mail/Calendar/Notes Leap-34, chief)
 
 - Mail: focused-inbox explainable triage queue + confirmed
@@ -438,10 +1103,10 @@ whole wired surfaces and were NOT rebuilt:
 | Sheets array formulas manager | Partial base (import.rs array-formula handling, spill.rs); no manager — remains unaudited depth, not built |
 | Writer TOC manager | Wired in part (contents/live-contents actions, export TOC); no recorded TOC manager — remains unaudited depth, not built |
 | Slides handout master | Wired (handouts.rs Leap-41 layout/page plan) |
-| Backup bandwidth schedule execution | Wired as recorded policy (transfer_window.rs Leap-35 assess/ETA); daemon enforcement owed, not a new surface |
+| Backup bandwidth schedule execution | Enforced 2026-12-22 (transfer_enforce.rs: stated-zone tick hours/pause gate + run pacing; OS metered/battery probe still owed, unknown fails closed/slow) |
 | Backup integrity repair plan | Wired (integrity.rs plan_repair + execute_repair Leap-16) |
 | Backup catalog search | Partial base (snapshot compare/timeline search); no catalog-search surface — remains unaudited depth, not built |
-| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate) |
+| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate; #851 brute-force-model proof, failed/incomplete exclusion, zoned local-calendar buckets — host surface does not pass a zone yet, agent dry-run reports manifests complete/unverified) |
 | Backup job cloning | Wired (job_templates.rs Leap-37 clone/instantiate plans) |
 | Backup notification rules | ABSENT (hooks exist, no notification-rule hits) — BUILT |
 | Store wishlists depth | Wired (wishlist.rs Leap-32 collections) |
@@ -921,6 +1586,16 @@ surfaces needing a fresh substitution audit first.
   --storage-clear-plan`, bus `store.storage_usage_list`
   sensitive read + `store.storage_clear_cache_plan`
   confirmation-gated. Plan only; deletes nothing.
+  Live measurement + safe clear-cache/logs executor
+  closed 2026-12-22 (chief lane 4): canonical roots
+  (`install/<app>`, `app-storage/<app>/<category>`),
+  bounded walks, symlinks never followed, preflighted
+  confirmed clear of cache/logs contents only
+  (symlink/escape/out-of-bounds refuse, nothing
+  deleted; data/documents/downloads/binary untouched),
+  CLI `--storage-measure/--storage-clear [--confirm]`
+  (dry-run without), bus `store.storage_measure` +
+  `store.storage_clear_cache`, GUI Measure/Clear.
 - Store: gift/redeem code format+checksum validation +
   redeem plans (masked code only, never stored/logged)
   behind Detail > Gift code dialog, CLI
@@ -929,8 +1604,7 @@ surfaces needing a fresh substitution audit first.
   `store.gift_redeem_plan` confirmation-gated. No
   account/balance backend; nothing redeemed. Catalog
   787 -> 794 measured. Still open: merge execution/
-  sending, split-share generation, clear-cache executor
-  + live measurement, gift backend, production
+  sending, split-share generation, gift backend, production
   server/signing, real-host proof.
 
 ## Closed 2026-12-19 (Backup/Office/Store Leap-33, chief/bos-next18)
@@ -2893,6 +3567,24 @@ execution above is claimed.
   Artifact picker, real screen
   reader/Windows/Mac/high-DPI proof still owed.
 
+- Explorer: atomic Replace + exact undo/redo (2026-12-22,
+  chief/0111-lane1). Copy/move Replace stages the replaced
+  item (folder merge: each overwritten child) in a sibling
+  `.crabby-replaced-*` stash before overwriting, in both the
+  sequential and parallel queue paths; incomplete replaces
+  (failed/partial/cancelled/verify-failed) roll the
+  destination back, merge undo removes only added entries
+  and restores overwritten children leaving pre-existing
+  extras untouched, and undo/redo swap the replaced item
+  exactly. Previously replace undo destroyed the replaced
+  original (and, for merges, the whole destination tree).
+  Limits: stash retained while undoable with no GC yet,
+  merge folder mode/mtime not restored, replace/merge
+  actions not journaled (restart = manual stash restore),
+  no per-file prompts inside a merge, Linux-tested only
+  (Windows/macOS case-insensitive and cross-volume proof
+  owed in docs/TESTING_BACKLOG.md).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -3000,7 +3692,10 @@ execution above is claimed.
    sampler, the Windows Startup-folder backend (landed
    whole-app run: user/common Startup folders, user-only
    toggle via `Disabled` subfolder; Run keys and
-   `StartupApproved` not read, `.lnk` targets unresolved)
+   `StartupApproved` not read live — a pure Run-record
+   parser/dedupe model landed for #853, `.lnk` targets
+   unresolved, startup commands parsed for display only and
+   never executed)
    and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers

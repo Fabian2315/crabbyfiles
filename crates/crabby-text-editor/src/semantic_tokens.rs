@@ -217,6 +217,139 @@ const TYPE_WORDS: &[&str] = &[
     "this", "true", "false", "null", "nil", "None",
 ];
 
+/// End (past the name) of a Rust lifetime/label at `i`
+/// (`'a`, `'static`, `'outer:`), or `None` when the quote
+/// opens a char/string literal. The classifier is generic,
+/// so this is a heuristic (proof24: `'a` used to open a
+/// "string" swallowing the rest of the line): a name with
+/// no closing quote, in a lifetime-shaped position
+/// (`&'a`, `<'a, 'b>`, `+ 'a`, `where 'a:`, a loop label).
+fn lifetime_end(text: &str, i: usize, prev_non_ws: u8, prev_word: &str) -> Option<usize> {
+    let rest = &text[i + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut end = i + 1 + first.len_utf8();
+    for (off, c) in chars {
+        if c.is_alphanumeric() || c == '_' {
+            end = i + 1 + off + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let name = &text[i + 1..end];
+    if text[end..].starts_with('\'') {
+        return None; // 'a' char literal / 'word' string
+    }
+    // Loop label: `'outer: loop/while/for`.
+    if text[end..].starts_with(':')
+        && matches!(prev_non_ws, 0 | b';' | b'{' | b'}')
+        && matches!(
+            text[end + 1..].trim_start().split_whitespace().next(),
+            Some("loop" | "while" | "for")
+        )
+    {
+        return Some(end);
+    }
+    if name == "static" || name == "_" {
+        return Some(end);
+    }
+    if matches!(prev_non_ws, b'&' | b'<' | b',' | b'+') {
+        return Some(end);
+    }
+    // Weaker positions (`: 'a`, `( 'a`, `where 'a`) only
+    // when no closing quote exists on the line — otherwise
+    // it is an ordinary single-quoted string.
+    let line_rest = rest.split('\n').next().unwrap_or("");
+    let has_closing = line_rest[name.len()..].contains('\'');
+    if !has_closing
+        && (matches!(prev_non_ws, b':' | b'(' | b'[' | b'=' | b'>')
+            || matches!(prev_word, "where" | "impl" | "for"))
+    {
+        return Some(end);
+    }
+    None
+}
+
+/// End (exclusive) of a prefixed string at `i`: Rust raw
+/// (`r"…"`, `r#"…"#`, `br#"…"#`, `cr#"…"#`), Rust/Python
+/// byte/format/raw prefixes (`b"…"`, `f'…'`, `rb"…"`,
+/// `f"""…"""`), C wide/UTF prefixes (`L"…"`, `u8"…"`).
+/// `None` when no such string starts there. Caller context:
+/// the previous char must not be an identifier char or `.`
+/// (a variable named `r` is not a string opener).
+fn prefixed_string_end(text: &str, i: usize) -> Option<usize> {
+    if text[..i]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+    {
+        return None;
+    }
+    let rest = &text[i..];
+    // Longest prefix first so `br#"` is not read as `b`.
+    const PREFIXES: &[&str] = &[
+        "u8", "br", "cr", "rb", "rf", "fr", "bf", "fb", "r", "b", "f", "u", "c", "L", "U", "R",
+        "B", "F",
+    ];
+    for prefix in PREFIXES {
+        let Some(after) = rest.strip_prefix(prefix) else {
+            continue;
+        };
+        // Rust raw strings: hashes then a quote; the closer
+        // is the quote plus the same number of hashes.
+        if matches!(*prefix, "r" | "br" | "cr") {
+            let hashes = after.bytes().take_while(|&b| b == b'#').count();
+            if let Some(body) = after[hashes..].strip_prefix('"') {
+                let body_start = text.len() - body.len();
+                let mut j = body_start;
+                let bytes = text.as_bytes();
+                while j < bytes.len() {
+                    if bytes[j] == b'"'
+                        && bytes[j + 1..].iter().take_while(|&&b| b == b'#').count() >= hashes
+                    {
+                        return Some(j + 1 + hashes);
+                    }
+                    j += 1;
+                }
+                return Some(text.len());
+            }
+            if hashes > 0 {
+                continue; // r#ident is a raw identifier
+            }
+        }
+        let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let body_start = i + prefix.len() + 1;
+        // Triple-quoted (Python): runs to the closing triple.
+        let triple = format!("{quote}{quote}{quote}");
+        if after.starts_with(&triple) {
+            let body = &text[body_start + 2..];
+            return Some(match body.find(&triple) {
+                Some(end) => body_start + 2 + end + 3,
+                None => text.len(),
+            });
+        }
+        // Raw prefixes take no escapes (Rust r"…"); others do.
+        let raw = prefix.contains(['r', 'R']);
+        let bytes = text.as_bytes();
+        let mut j = body_start;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' if !raw => j = (j + 2).min(bytes.len()),
+                b'\n' => break,
+                c if c == quote as u8 => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        return Some(j.min(bytes.len()));
+    }
+    None
+}
+
 /// Classify generic code text into semantic tokens, in document
 /// order, non-overlapping. Heuristics (documented, deterministic):
 /// Capitalized identifiers are types, `name(` is a function (method
@@ -287,8 +420,12 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             col = col.saturating_add(1);
             continue;
         }
-        // Comments.
-        if text[i..].starts_with("//") || b == b'#' {
+        // Comments. A Rust attribute (`#[…]`, `#![…]`) is
+        // not a `#` comment (proof24); its contents tokenize
+        // as ordinary code. A shebang (`#!/…`) still is one.
+        if text[i..].starts_with("//")
+            || (b == b'#' && !text[i..].starts_with("#[") && !text[i..].starts_with("#!["))
+        {
             let end = text[i..].find('\n').map(|o| i + o).unwrap_or(bytes.len());
             let doc = text[i..end].starts_with("///") || text[i..end].starts_with("#!");
             let len = utf16_len(&text[start..end]);
@@ -394,19 +531,61 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             prev_word = (0, 0);
             continue;
         }
-        // Strings.
-        if b == b'"' || b == b'\'' || b == b'`' {
-            let quote = b;
+        // Rust lifetimes/labels are not string openers.
+        if b == b'\'' {
+            if let Some(end) = lifetime_end(text, i, prev_non_ws, &text[prev_word.0..prev_word.1]) {
+                let len = utf16_len(&text[start..end]);
+                push(
+                    &mut tokens,
+                    SemanticToken {
+                        line,
+                        col: start_col,
+                        len,
+                        token_type: type_index("typeParameter").unwrap_or(0),
+                        modifiers: 0,
+                        byte_start: start,
+                    },
+                );
+                col = col.saturating_add(len);
+                i = end;
+                prev_word = (0, 0);
+                prev_non_ws = bytes[end - 1];
+                continue;
+            }
+        }
+        // Strings, including prefixed/raw forms (`r#"…"#`
+        // used to tokenize as a variable plus a `#` comment).
+        let prefixed_end = if b.is_ascii_alphabetic() {
+            prefixed_string_end(text, i)
+        } else {
+            None
+        };
+        if b == b'"' || b == b'\'' || b == b'`' || prefixed_end.is_some() {
+            let quote = if prefixed_end.is_some() { b'"' } else { b };
             let mut j = i + 1;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b'\\' => j = (j + 2).min(bytes.len()),
-                    b'\n' if quote != b'`' => break,
-                    c if c == quote => {
-                        j += 1;
-                        break;
+            if let Some(end) = prefixed_end {
+                j = end;
+            } else if (b == b'"' || b == b'\'')
+                && bytes.get(i + 1) == Some(&b)
+                && bytes.get(i + 2) == Some(&b)
+            {
+                // Triple-quoted string.
+                let triple = &text[i..i + 3];
+                j = match text[i + 3..].find(triple) {
+                    Some(end) => i + 3 + end + 3,
+                    None => bytes.len(),
+                };
+            } else {
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'\\' => j = (j + 2).min(bytes.len()),
+                        b'\n' if quote != b'`' => break,
+                        c if c == quote => {
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
                     }
-                    _ => j += 1,
                 }
             }
             let len = utf16_len(&text[start..j]);
@@ -652,7 +831,13 @@ pub fn report(text: &str) -> TokenReport {
     by_type.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     TokenReport {
         tokens: tokens.len(),
-        lines: text.lines().count().max(usize::from(!text.is_empty())),
+        // Over-cap text was not classified at all; do not
+        // rescan it whole just to count lines.
+        lines: if text.len() > MAX_TEXT_BYTES {
+            0
+        } else {
+            text.lines().count().max(usize::from(!text.is_empty()))
+        },
         by_type,
         declarations,
         truncated,
@@ -792,6 +977,9 @@ pub struct TokenDiff {
     pub only_b: usize,
     pub changed: usize,
     pub identical: usize,
+    /// Either input exceeded MAX_TOKENS and only its first
+    /// MAX_TOKENS tokens were compared.
+    pub truncated: bool,
 }
 
 impl TokenDiff {
@@ -805,6 +993,11 @@ impl TokenDiff {
 
 pub fn diff_tokens(a: &[SemanticToken], b: &[SemanticToken]) -> TokenDiff {
     use std::collections::BTreeMap;
+    // Cap forged inputs: uncapped slices built four maps
+    // over millions of tokens.
+    let truncated = a.len() > MAX_TOKENS || b.len() > MAX_TOKENS;
+    let a = &a[..a.len().min(MAX_TOKENS)];
+    let b = &b[..b.len().min(MAX_TOKENS)];
     // Multiset diff: duplicate tokens (same position/type)
     // count individually. Keying a map by position alone
     // collapsed duplicates and undercounted every bucket.
@@ -822,7 +1015,10 @@ pub fn diff_tokens(a: &[SemanticToken], b: &[SemanticToken]) -> TokenDiff {
         *counts_b.entry(key(t)).or_default() += 1;
         *positions_b.entry(pos(t)).or_default() += 1;
     }
-    let mut d = TokenDiff::default();
+    let mut d = TokenDiff {
+        truncated,
+        ..TokenDiff::default()
+    };
     let mut identical_at: BTreeMap<_, usize> = BTreeMap::new();
     for (k, na) in &counts_a {
         let nb = counts_b.get(k).copied().unwrap_or(0);
@@ -1398,5 +1594,24 @@ mod proof_tests {
                 assert!(encode(&tokens).is_ok());
             }
         }
+    }
+    #[test]
+    fn proof7b_diff_cap_and_report_over_cap() {
+        let tok = SemanticToken {
+            line: 0,
+            col: 0,
+            len: 1,
+            token_type: 0,
+            modifiers: 0,
+            byte_start: 0,
+        };
+        let a = vec![tok; MAX_TOKENS + 5];
+        let d = diff_tokens(&a, &[tok]);
+        assert!(d.truncated);
+        assert_eq!(d.identical, 1);
+        let big = "x\n".repeat(MAX_TEXT_BYTES);
+        let report = report(&big);
+        assert!(report.truncated);
+        assert_eq!(report.lines, 0);
     }
 }

@@ -348,21 +348,26 @@ impl PowerMenu {
             self.cancel();
             return None;
         }
-        // Deadline checked against the clock: clear it so the
-        // clock-less path below does not refuse a live dialog.
-        self.confirm_deadline_unix = None;
-        self.confirm()
+        match self.phase {
+            PowerPhase::Confirming(action) => {
+                self.phase = PowerPhase::PlannedNotExecuted(action);
+                self.confirm_deadline_unix = None;
+                Some(action.plan())
+            }
+            _ => None,
+        }
     }
     /// Confirm the pending action. Returns the plan text. This is
     /// the terminal state — nothing is executed, ever. A
     /// deadline-bearing request (`request_at`) cannot be
     /// confirmed here: this path has no clock, so it cannot
-    /// prove the confirmation is still fresh. It refuses and
-    /// resets to idle instead of bypassing the deadline;
-    /// callers with a clock use `confirm_at`.
+    /// prove the confirmation is still fresh. It refuses
+    /// (leaving the dialog pending) instead of bypassing the
+    /// deadline; callers with a clock use `confirm_at`.
     pub fn confirm(&mut self) -> Option<&'static str> {
+        // A recorded deadline can only be honoured by
+        // confirm_at(now); the timeless path must not bypass it.
         if self.confirm_deadline_unix.is_some() {
-            self.cancel();
             return None;
         }
         match self.phase {
@@ -499,43 +504,59 @@ impl LocalePicker {
     /// prefix-match its way to a locale.
     pub fn from_lang(lang: &str) -> Self {
         let mut p = Self::default();
-        // No trimming/repair (proof14): padded or junk-suffixed
-        // LANG values are not a locale selection.
-        if lang.is_empty() || lang.len() > 64 || lang.trim() != lang {
+        // Exact LANG grammar, no trim-repair: a padded,
+        // format-spoofed or junk-suffixed value is not a
+        // locale anyone configured. Shape:
+        //   C | POSIX | lang[_territory][.encoding][@modifier]
+        // with lowercase language, uppercase territory,
+        // encoding of ASCII alphanumerics/'-'/'_' and a
+        // lowercase modifier.
+        if lang.is_empty()
+            || lang.len() > 64
+            || lang.chars().any(|c| c.is_control() || c.is_whitespace())
+            || lang.chars().any(crabby_auth::is_format_spoof)
+        {
             return p;
         }
-        // Canonical components only: lang[_TERR][.encoding]
-        // [@modifier], each plain ASCII alnum/-.
-        let canonical = {
-            let (head, modifier) = match lang.split_once('@') {
-                Some((h, m)) => (h, Some(m)),
-                None => (lang, None),
-            };
-            let (base, encoding) = match head.split_once('.') {
-                Some((b, e)) => (b, Some(e)),
-                None => (head, None),
-            };
-            let part_ok = |s: &str| {
-                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            };
-            let base_ok = match base.split_once('_') {
-                Some((l, t)) => part_ok(l) && part_ok(t) && !t.contains('_'),
-                None => part_ok(base),
-            };
-            base_ok
-                && encoding.is_none_or(|e| matches!(e, "UTF-8" | "utf8" | "UTF8"))
-                && modifier.is_none_or(|m| m == "euro")
+        if lang == "C" || lang == "POSIX" {
+            return p;
+        }
+        let (rest, modifier) = match lang.split_once('@') {
+            Some((rest, modifier)) => (rest, Some(modifier)),
+            None => (lang, None),
         };
-        if !canonical {
+        if let Some(m) = modifier {
+            // Only the modifier locale writers emit here
+            // (proof14): `de@anything` is not a selection.
+            if m != "euro" {
+                return p;
+            }
+        }
+        let (base, encoding) = match rest.split_once('.') {
+            Some((base, encoding)) => (base, Some(encoding)),
+            None => (rest, None),
+        };
+        if let Some(e) = encoding {
+            // Canonical UTF-8 spellings only (proof14).
+            if !matches!(e, "UTF-8" | "utf8" | "UTF8") {
+                return p;
+            }
+        }
+        let language_ok =
+            |l: &str| (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase());
+        let base_ok = match base.split_once('_') {
+            Some((language, territory)) => {
+                language_ok(language)
+                    && territory.len() == 2
+                    && territory.bytes().all(|b| b.is_ascii_uppercase())
+            }
+            None => language_ok(base),
+        };
+        if !base_ok {
             return p;
         }
         if let Some(i) = LOCALES.iter().position(|l| l.code == lang) {
             p.locale = i;
-            return p;
-        }
-        // Strip `.encoding` and `@modifier` suffixes.
-        let base = lang.split(['.', '@']).next().unwrap_or("");
-        if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
             return p;
         }
         // Full language_territory match on a component boundary.
@@ -676,33 +697,19 @@ impl SecureEntry {
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
             CredentialKind::Pin => c.is_ascii_digit(),
+            // Parity with CredentialEntry/SecretAnswer: the
+            // length mirror and the real buffer must accept
+            // exactly the same characters. The shared
+            // crabby_auth::is_format_spoof set is a superset
+            // of proof16's invisible-char list (soft hyphen,
+            // ALM, MVS, variation selectors, CGJ, Khmer
+            // inherent, tags), so this keeps both contracts.
             CredentialKind::Password => {
                 !c.is_control()
-                    && !matches!(c,
-                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                        // Invisible format chars (proof16):
-                        // soft hyphen, arabic letter mark,
-                        // mongolian vowel separator, variation
-                        // selectors, combining grapheme joiner,
-                        // khmer inherent, tag characters — none
-                        // may hide in a masked credential.
-                        | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{34f}'
-                        | '\u{17b4}' | '\u{17b5}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{e0000}'..='\u{e00ff}'
-                        | '\u{e0100}'..='\u{e01ef}'
-                        // Extra invisible/filler chars (proof17),
-                        // mirroring sanitize_display_text plus
-                        // braille blank: Mongolian free variation
-                        // selectors, interlinear annotation,
-                        // shorthand/musical/Egyptian format
-                        // controls, object replacement and
-                        // Hangul fillers.
-                        | '\u{180b}'..='\u{180d}' | '\u{fff0}'..='\u{fffb}'
-                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d182}'
-                        | '\u{13430}'..='\u{1343f}' | '\u{fffc}'
-                        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
-                        | '\u{2800}')
+                    && !crabby_auth::is_format_spoof(c)
+                    // Tag chars past the shared set's U+E007F end
+                    // (proof23 explicit list) stay refused too.
+                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
             }
         };
         if !ok || self.chars >= kind.max_len() {
@@ -1250,6 +1257,9 @@ impl GreeterController {
             return SubmitResult::FamilyBlocked { reason };
         }
         let Some(session_id) = self.current_session().map(|s| s.id.clone()) else {
+            // No session selected is not a sign-in target; an
+            // empty session id must not reach the authenticator,
+            // and it is not a credential failure (no lockout).
             self.entry_clear();
             self.announcement = "No desktop session is available to sign into.".into();
             return SubmitResult::NoSessionSelected;
@@ -2058,7 +2068,107 @@ mod proof5_tests {
         p.request_at(PowerAction::ShutDown, 1_000);
         // confirm() has no clock: it must not bypass the deadline.
         assert_eq!(p.confirm(), None);
-        assert_eq!(p.phase, PowerPhase::Idle);
+        // Main (proof70) semantics: the refused clock-less
+        // confirm leaves the dialog pending for confirm_at.
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::ShutDown));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_secure_entry_power_deadline_feedback_and_no_session() {
+        let mut e = SecureEntry::new();
+        for c in [
+            '\u{a0}', '\u{ad}', '\u{61c}', '\u{180e}', '\u{2065}', '\u{206a}', '\u{2800}',
+            '\u{17b4}', '\u{ffa0}', '\u{fe0f}',
+        ] {
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "{c:?} must match CredentialEntry refusal"
+            );
+        }
+        assert!(e.is_empty());
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        assert_eq!(
+            p.confirm(),
+            None,
+            "confirm() must not bypass a recorded deadline"
+        );
+        assert!(p.confirm_at(1_010).is_some());
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.policy.free_attempts = u32::MAX;
+        c.note_auth_failure("roshan", 1_000);
+        match c.feedback(1_000) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => assert!(attempts_before_lockout <= 101, "{attempts_before_lockout}"),
+            other => panic!("{other:?}"),
+        }
+        let mut c = GreeterController::new(sample_users(), Vec::new(), "s".into(), "s".into());
+        for ch in "hunter2!".chars() {
+            assert!(c.entry_push(ch));
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(
+            c.submit(&mut demo, 1_000),
+            SubmitResult::NoSessionSelected,
+            "no session selected is not a sign-in"
+        );
+        assert!(c.entry.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    #[test]
+    fn proof154_from_lang_exact_grammar() {
+        // Canonical LANG shapes still match.
+        for (lang, code) in [
+            ("de_DE.UTF-8", "de_DE.UTF-8"),
+            ("de_DE", "de_DE.UTF-8"),
+            ("de", "de_DE.UTF-8"),
+            ("fr_FR@euro", "fr_FR.UTF-8"),
+            ("de_DE.UTF-8@euro", "de_DE.UTF-8"),
+            ("C", "en_US.UTF-8"),
+            ("POSIX", "en_US.UTF-8"),
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                code,
+                "{lang:?}"
+            );
+        }
+        // Padded, format-spoofed or junk-suffixed values are
+        // not repaired into a locale nobody configured.
+        for lang in [
+            " de_DE.UTF-8",
+            "de_DE.UTF-8 ",
+            "de_DE.UTF-8\n",
+            "\u{a0}de_DE",
+            "de\u{200b}_DE",
+            "de_DE@!!!",
+            "de_DE.",
+            "de@",
+            "de.",
+            "de_DE.UTF-8.junk",
+            "de_DE .UTF-8",
+            "de_DE@euro@x",
+            "de_DE@euro.UTF-8",
+            "de_DE..UTF-8",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                "en_US.UTF-8",
+                "{lang:?}"
+            );
+        }
     }
 }
 

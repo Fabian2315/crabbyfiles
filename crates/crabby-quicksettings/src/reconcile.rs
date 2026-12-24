@@ -167,12 +167,14 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         }
     }
     if let Some(actual) = probe.brightness_pct {
-        // Clamp only the top: a forged probe value over 100
-        // would otherwise drift forever (adoption clamps to
-        // 100, the next tick still compares against 255).
-        // Actual 0 is a real dark panel, not the slider
-        // floor: clamping it up to the floor reported a
-        // model at the floor as in sync with a dark screen.
+        // Clamp the model through the slider accessor and
+        // only the top of the probe value: a forged probe
+        // over 100 would otherwise drift forever (adoption
+        // clamps to 100, the next tick still compares
+        // against 255). Actual 0 is a real dark panel, not
+        // the slider floor (proof15): clamping it up to the
+        // floor reported a model at the floor as in sync
+        // with a dark screen.
         let actual = actual.min(100);
         // Likewise the model side: a forged pub-field value
         // over 100 must never be announced (or, under
@@ -208,7 +210,7 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
     }
     // Battery guard: advice, never a change.
     if let Some(b) = &probe.battery {
-        if b.percent <= LOW_BATTERY_PCT
+        if b.percent.min(100) <= LOW_BATTERY_PCT
             && !b.plugged
             && state.power_profile == PowerProfile::Performance
         {
@@ -559,6 +561,26 @@ mod proof15_tests {
             )),
             "no Brightness drift entry with actual 0: {:?}",
             report.entries
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_out_of_range_probe_brightness_converges() {
+        let mut state = QuickState::default();
+        let probe = Probe {
+            brightness_pct: Some(200),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        assert!(out.model_updated);
+        assert_eq!(state.brightness, 100);
+        assert!(
+            detect_drift(&state, &probe, None).in_sync(),
+            "adopted state must converge, not drift forever"
         );
     }
 }

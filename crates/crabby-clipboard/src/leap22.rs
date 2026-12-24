@@ -891,7 +891,8 @@ fn parse_makefile(text: &str) -> Result<MakeReport, String> {
     let mut findings: HashMap<MakeFindingKind, usize> = HashMap::new();
     let mut recipe_lines = 0usize;
     let mut truncated = false;
-    let mut current: Option<usize> = None;
+    // All targets of a multi-target rule own its recipe.
+    let mut current: Vec<usize> = Vec::new();
     let mut refs: Vec<String> = Vec::new();
 
     let note = |f: &mut HashMap<MakeFindingKind, usize>, k: MakeFindingKind| {
@@ -905,9 +906,12 @@ fn parse_makefile(text: &str) -> Result<MakeReport, String> {
                 continue;
             }
             recipe_lines += 1;
-            match current {
-                Some(idx) => targets[idx].recipe_lines += 1,
-                None => note(&mut findings, MakeFindingKind::RecipeOutsideTarget),
+            if current.is_empty() {
+                note(&mut findings, MakeFindingKind::RecipeOutsideTarget);
+            } else {
+                for idx in &current {
+                    targets[*idx].recipe_lines += 1;
+                }
             }
             if body.len() > 512 {
                 note(&mut findings, MakeFindingKind::LongRecipe);
@@ -952,7 +956,7 @@ fn parse_makefile(text: &str) -> Result<MakeReport, String> {
         }
         if line.starts_with("include ") || line.starts_with("-include ") || line == "include" {
             note(&mut findings, MakeFindingKind::IncludeDirective);
-            current = None;
+            current.clear();
             continue;
         }
         if line.starts_with("ifeq")
@@ -971,7 +975,7 @@ fn parse_makefile(text: &str) -> Result<MakeReport, String> {
                     phony.insert(name.to_string());
                 }
             }
-            current = None;
+            current.clear();
             continue;
         }
         // Variable assignment: NAME op value, op in
@@ -995,7 +999,7 @@ fn parse_makefile(text: &str) -> Result<MakeReport, String> {
             }
             *shapes.entry(value_shape(value)).or_insert(0) += 1;
             collect_make_refs(value, &mut refs);
-            current = None;
+            current.clear();
             continue;
         }
         // Target rule: names : prereqs [| order-only]
@@ -1018,7 +1022,7 @@ fn parse_makefile(text: &str) -> Result<MakeReport, String> {
                     .map(|o| o.split_whitespace().count())
                     .unwrap_or(0);
             collect_make_refs(rest, &mut refs);
-            let mut last_idx = None;
+            let mut rule_targets: Vec<usize> = Vec::new();
             for name in names_part.split_whitespace().take(64) {
                 if name.starts_with('.') && name != ".PHONY" {
                     // Special targets (.SUFFIXES etc.): count
@@ -1043,14 +1047,14 @@ fn parse_makefile(text: &str) -> Result<MakeReport, String> {
                     is_pattern,
                     first_line: line_no,
                 });
-                last_idx = Some(targets.len() - 1);
+                rule_targets.push(targets.len() - 1);
             }
-            current = last_idx;
+            current = rule_targets;
             continue;
         }
         // Non-tab line while a target is open and it is not
         // a rule/assignment: likely a recipe missing its tab.
-        if current.is_some() {
+        if !current.is_empty() {
             note(&mut findings, MakeFindingKind::TabMissingRecipe);
         }
     }

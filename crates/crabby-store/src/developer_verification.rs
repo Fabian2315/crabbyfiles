@@ -28,7 +28,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -60,9 +63,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -71,26 +73,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -161,11 +144,11 @@ impl VerificationCheck {
             return Err(format!("developer_verification spec {spec:?} wants check|evidence-label|state|expiry-day|reviewer-role"));
         }
         let entry = VerificationCheck {
-            check: parts[0].trim().into(),
-            evidence: parts[1].trim().into(),
-            state: parts[2].trim().into(),
+            check: parts[0].into(),
+            evidence: parts[1].into(),
+            state: parts[2].into(),
             expiry_day: num(parts[3], "developer_verification expiry-day")?,
-            reviewer: parts[4].trim().into(),
+            reviewer: parts[4].into(),
         };
         entry.validate()?;
         Ok(entry)
@@ -258,21 +241,22 @@ impl DeveloperVerificationBook {
         entries: &str,
     ) -> Result<DeveloperVerificationBook, String> {
         let mut book = DeveloperVerificationBook {
-            developer: owner.trim().into(),
+            developer: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.as_of_day = num(header, "developer-verification as-of day")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `state:<check>:<state>` with legal transitions.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("state:") {
             let (check, value) = rest
                 .rsplit_once(':')
@@ -282,7 +266,7 @@ impl DeveloperVerificationBook {
                 .iter_mut()
                 .find(|e| e.check == check)
                 .ok_or_else(|| format!("no verification check {check} recorded; refusing"))?;
-            let next = value.trim();
+            let next = value;
             let legal = matches!(
                 (entry.state.as_str(), next),
                 ("missing", "submitted")

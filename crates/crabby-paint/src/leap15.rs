@@ -119,17 +119,13 @@ impl Rng {
     }
 }
 
-/// Sanitise a parameter: non-finite becomes `fallback`, then
-/// clamp into `lo..=hi` (assumes `lo <= hi`, both finite).
-fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
@@ -142,6 +138,11 @@ fn alpha(px: u32) -> u32 {
 }
 
 fn pack(a: u32, c: [f32; 3]) -> u32 {
+    // Alpha 0 is canonical transparent: stored RGB under
+    // it is invisible and must not be emitted (proof16).
+    if a & 0xff == 0 {
+        return 0;
+    }
     let q = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -218,13 +219,61 @@ fn box_mean(field: &[f32], w: usize, h: usize, radius: usize) -> Option<Vec<f32>
     Some(out)
 }
 
-/// Separable Gaussian blur of a field (edge-clamped), sigma
-/// in pixels. Radius is `ceil(3*sigma)`, capped.
-fn gaussian_blur_field(field: &[f32], w: usize, h: usize, sigma: f32) -> Option<Vec<f32>> {
-    if !checked_field(field, w, h) {
+/// Box mean in f64 end to end (guided-filter products of
+/// large finite fields overflow f32 and were laundered
+/// to a plausible zero field — proof17).
+fn box_mean_f64(field: &[f64], w: usize, h: usize, radius: usize) -> Option<Vec<f64>> {
+    if w.checked_mul(h).is_none_or(|n| n != field.len() || n == 0) {
         return None;
     }
-    let sigma = sane(sigma, 0.05, 512.0, 1.0);
+    let sw = w.checked_add(1)?;
+    let mut sat = vec![0f64; sw.checked_mul(h.checked_add(1)?)?];
+    for y in 0..h {
+        let mut row = 0f64;
+        for x in 0..w {
+            row += field[y * w + x];
+            sat[(y + 1) * sw + x + 1] = sat[y * sw + x + 1] + row;
+        }
+    }
+    let r = radius.min(w.max(h)) as i64;
+    let mut out = vec![0f64; w * h];
+    for y in 0..h {
+        let y0 = (y as i64 - r).max(0) as usize;
+        let y1 = ((y as i64 + r + 1).min(h as i64)) as usize;
+        for x in 0..w {
+            let x0 = (x as i64 - r).max(0) as usize;
+            let x1 = ((x as i64 + r + 1).min(w as i64)) as usize;
+            let sum = sat[y1 * sw + x1] - sat[y0 * sw + x1] - sat[y1 * sw + x0] + sat[y0 * sw + x0];
+            out[y * w + x] = sum / ((x1 - x0) * (y1 - y0)) as f64;
+        }
+    }
+    Some(out)
+}
+
+/// Separable Gaussian blur of a field (edge-clamped), sigma
+/// in pixels. Radius is `ceil(3*sigma)`, capped.
+/// Kernel-tap budget for one separable blur (both
+/// passes). The pixel cap alone allowed 4M px x 2049
+/// taps x 2 passes per blur, and Retinex multiplies that
+/// by scales x channels (~4e11 taps at the caps).
+const MAX_BLUR_TAPS: u64 = 268_435_456;
+
+fn blur_taps(w: usize, h: usize, sigma: f32) -> u64 {
+    // Callers validate sigma into 0.05..=512 first.
+    let radius = ((3.0 * sigma).ceil() as usize).clamp(1, 1024);
+    (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(2 * radius as u64 + 1)
+        .saturating_mul(2)
+}
+
+fn gaussian_blur_field(field: &[f32], w: usize, h: usize, sigma: f32) -> Option<Vec<f32>> {
+    if !checked_field(field, w, h) || !(0.05..=512.0).contains(&sigma) {
+        return None;
+    }
+    if blur_taps(w, h, sigma) > MAX_BLUR_TAPS {
+        return None;
+    }
     let radius = ((3.0 * sigma).ceil() as usize).clamp(1, 1024);
     let mut kernel = Vec::with_capacity(radius * 2 + 1);
     let mut total = 0f64;
@@ -312,7 +361,8 @@ fn luma_field(canvas: &Canvas) -> Vec<f32> {
 /// same geometry. `eps` is the regularisation (variance
 /// threshold): windows whose guidance variance is well below
 /// `eps` are smoothed flat; strong guidance edges survive.
-/// Radius is capped at [`MAX_GUIDED_RADIUS`].
+/// Radius at most [`MAX_GUIDED_RADIUS`], `eps` in `(0, 10]`,
+/// fields finite — otherwise refused.
 pub fn guided_filter_field(
     guide: &[f32],
     input: &[f32],
@@ -327,34 +377,45 @@ pub fn guided_filter_field(
     if width.checked_mul(height)? > MAX_LEAP15_PIXELS {
         return None;
     }
-    let r = (radius.min(MAX_GUIDED_RADIUS)) as usize;
-    let eps = sane(eps, 1e-8, 10.0, 0.01) as f64;
-    let clean = |f: &[f32]| -> Vec<f32> {
-        f.iter()
-            .map(|v| if v.is_finite() { *v } else { 0.0 })
-            .collect()
-    };
-    let guide = clean(guide);
-    let input = clean(input);
-    let mean_i = box_mean(&guide, width, height, r)?;
-    let mean_p = box_mean(&input, width, height, r)?;
-    let ip: Vec<f32> = guide.iter().zip(&input).map(|(a, b)| a * b).collect();
-    let mean_ip = box_mean(&ip, width, height, r)?;
-    let ii: Vec<f32> = guide.iter().map(|a| a * a).collect();
-    let mean_ii = box_mean(&ii, width, height, r)?;
-    let n = width * height;
-    let mut a_field = vec![0f32; n];
-    let mut b_field = vec![0f32; n];
-    for i in 0..n {
-        let cov = mean_ip[i] as f64 - mean_i[i] as f64 * mean_p[i] as f64;
-        let var = (mean_ii[i] as f64 - mean_i[i] as f64 * mean_i[i] as f64).max(0.0);
-        let a = cov / (var + eps);
-        a_field[i] = a as f32;
-        b_field[i] = (mean_p[i] as f64 - a * mean_i[i] as f64) as f32;
+    // Parameters/fields refuse instead of being sanitised
+    // into a different filter (proof17).
+    if radius > MAX_GUIDED_RADIUS
+        || !(eps > 0.0 && eps <= 10.0)
+        || guide.iter().chain(input.iter()).any(|v| !v.is_finite())
+    {
+        return None;
     }
-    let mean_a = box_mean(&a_field, width, height, r)?;
-    let mean_b = box_mean(&b_field, width, height, r)?;
-    Some((0..n).map(|i| mean_a[i] * guide[i] + mean_b[i]).collect())
+    let r = radius as usize;
+    let eps = eps as f64;
+    let guide: Vec<f64> = guide.iter().map(|&v| v as f64).collect();
+    let input: Vec<f64> = input.iter().map(|&v| v as f64).collect();
+    let mean_i = box_mean_f64(&guide, width, height, r)?;
+    let mean_p = box_mean_f64(&input, width, height, r)?;
+    let ip: Vec<f64> = guide.iter().zip(&input).map(|(a, b)| a * b).collect();
+    let mean_ip = box_mean_f64(&ip, width, height, r)?;
+    let ii: Vec<f64> = guide.iter().map(|a| a * a).collect();
+    let mean_ii = box_mean_f64(&ii, width, height, r)?;
+    let n = width * height;
+    let mut a_field = vec![0f64; n];
+    let mut b_field = vec![0f64; n];
+    for i in 0..n {
+        let cov = mean_ip[i] - mean_i[i] * mean_p[i];
+        let var = (mean_ii[i] - mean_i[i] * mean_i[i]).max(0.0);
+        let a = cov / (var + eps);
+        a_field[i] = a;
+        b_field[i] = mean_p[i] - a * mean_i[i];
+    }
+    let mean_a = box_mean_f64(&a_field, width, height, r)?;
+    let mean_b = box_mean_f64(&b_field, width, height, r)?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let v = mean_a[i] * guide[i] + mean_b[i];
+        if !v.is_finite() || v.abs() > f32::MAX as f64 {
+            return None;
+        }
+        out.push(v as f32);
+    }
+    Some(out)
 }
 
 /// Self-guided smoothing of a canvas: each channel is guided
@@ -398,28 +459,45 @@ pub fn guided_filter_canvas(
 
 /// Guided feathering: refine a coarse alpha `mask` (values
 /// `0..=1`, canvas geometry) so its transition band snaps
-/// to the canvas's own edges. Returns the refined mask.
+/// to the canvas's own edges. Returns the refined mask, or
+/// `None` when the refinement overshoots `0..=1` by more
+/// than float dust (proof21: clamping reported a mask the
+/// filter never produced).
 pub fn guided_feather(canvas: &Canvas, mask: &[f32], radius: u32, eps: f32) -> Option<Vec<f32>> {
     let (w, h, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    if mask.len() != n {
+    if mask.len() != n || mask.iter().any(|v| !(0.0..=1.0).contains(v)) {
         return None;
     }
     let guide = luma_field(canvas);
     let refined = guided_filter_field(&guide, mask, w, h, radius, eps)?;
-    Some(refined.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect())
+    mask_in_range(refined)
+}
+
+/// A refined alpha field, refused when it leaves `0..=1`
+/// by more than float dust; dust at the bounds is exact.
+fn mask_in_range(refined: Vec<f32>) -> Option<Vec<f32>> {
+    if refined
+        .iter()
+        .any(|v| !v.is_finite() || *v < -1e-6 || *v > 1.0 + 1e-6)
+    {
+        return None;
+    }
+    Some(refined.iter().map(|v| v.clamp(0.0, 1.0)).collect())
 }
 
 /// Detail enhancement: guided base layer plus `amount` times
 /// the detail residual (`amount` 1 = identity, >1 boosts
-/// texture, 0 = base only). Amount is clamped to `0..=8`.
+/// texture, 0 = base only). Amount in `0..=8`.
 pub fn guided_detail_enhance(
     canvas: &Canvas,
     radius: u32,
     eps: f32,
     amount: f32,
 ) -> Option<Canvas> {
+    if !(0.0..=8.0).contains(&amount) {
+        return None;
+    }
     let (w, h, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let amount = sane(amount, 0.0, 8.0, 1.0);
     let guide = luma_field(canvas);
     let fields = channel_fields(canvas);
     let mut out: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -452,8 +530,11 @@ pub fn joint_bilateral(
     if gw != w || gh != h {
         return None;
     }
-    let ss = sane(sigma_space, 0.1, 64.0, 2.0) as f64;
-    let sr = sane(sigma_range, 0.001, 2.0, 0.1) as f64;
+    if !(0.1..=64.0).contains(&sigma_space) || !(0.001..=2.0).contains(&sigma_range) {
+        return None;
+    }
+    let ss = sigma_space as f64;
+    let sr = sigma_range as f64;
     let radius = ((3.0 * ss).ceil() as i64).clamp(1, MAX_GUIDED_RADIUS as i64);
     let side = (2 * radius + 1) as u64;
     let work = (n as u64).checked_mul(side.checked_mul(side)?)?;
@@ -573,11 +654,15 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
     seed: u64,
     radius_at: &F,
 ) -> Vec<SamplePoint> {
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || width > 16_384.0
+        || height > 16_384.0
+    {
         return Vec::new();
     }
-    let width = width.min(16_384.0);
-    let height = height.min(16_384.0);
     // Probe for a conservative minimum radius to size the grid.
     let mut r_min = f32::INFINITY;
     let mut r_max = 0f32;
@@ -590,23 +675,39 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
             }
         }
     }
-    if !r_min.is_finite() || r_min <= 0.0 {
+    // Refuse radii the grid cannot honour instead of
+    // clamping them into a different spacing request
+    // (proof round 15): below the cell floor, past the
+    // radius cap, or with a ratio the 64-cell scan reach
+    // cannot cover (r_max / cell > 64).
+    if !r_min.is_finite() || r_min < 0.25 || r_max > 4096.0 {
         return Vec::new();
     }
-    let r_min = r_min.clamp(0.25, 4096.0);
-    let r_max = r_max.clamp(r_min, 4096.0);
     let cell = r_min / std::f32::consts::SQRT_2;
+    if r_max / cell > 64.0 {
+        return Vec::new();
+    }
     let gw = ((width / cell).ceil() as usize).clamp(1, 8192);
     let gh = ((height / cell).ceil() as usize).clamp(1, 8192);
+    // The grid dimensions must cover the rectangle at
+    // this cell size; clamping them compresses the
+    // mapping and breaks the spacing scan.
+    if (gw as f32) * cell < width || (gh as f32) * cell < height {
+        return Vec::new();
+    }
     if gw.checked_mul(gh).is_none_or(|n| n > 16_777_216) {
         return Vec::new();
     }
+    // A candidate whose local radius is non-finite or
+    // outside the probed range cannot be spacing-checked
+    // against the grid; reject it (NaN sentinel) rather
+    // than clamping it into a different radius.
     let radius_of = |x: f32, y: f32| -> f32 {
         let r = radius_at(x, y);
-        if r.is_finite() && r > 0.0 {
-            r.clamp(r_min * 0.5, r_max)
+        if r.is_finite() && r >= r_min * 0.5 && r <= r_max {
+            r
         } else {
-            r_max
+            f32::NAN
         }
     };
     let mut grid: Vec<Option<usize>> = vec![None; gw * gh];
@@ -638,9 +739,20 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
         y: (rng.unit() as f32) * height,
     };
     let fr = radius_of(first.x, first.y);
+    if !fr.is_finite() {
+        return Vec::new();
+    }
     active.push(insert(&mut points, &mut radii, &mut grid, first, fr));
     // Neighbourhood reach in cells for the largest radius.
     let reach = ((r_max / cell).ceil() as i64).clamp(1, 64);
+    // Charge scan cells visited (proof18): a tiny-radius
+    // field with one large-radius corner made every
+    // candidate scan ~127x127 cells, so reaching the point
+    // cap was ~1e9 visits under per-factor caps. Past the
+    // budget the sampling refuses whole (empty) instead of
+    // returning a partial set as complete.
+    let mut scan_work: u64 = 0;
+    const MAX_POISSON_SCAN_WORK: u64 = 67_108_864;
     while !active.is_empty() && points.len() < MAX_SAMPLE_POINTS {
         let pick = rng.below(active.len());
         let centre_idx = active[pick];
@@ -657,8 +769,22 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
             }
             let (x, y) = (x as f32, y as f32);
             let r = radius_of(x, y);
+            if !r.is_finite() {
+                continue;
+            }
             let (cx, cy) = cell_of(x, y);
+            // One point per grid cell: inserting into an
+            // occupied cell would evict the earlier point
+            // from every later spacing scan.
+            if grid[cy * gw + cx].is_some() {
+                continue;
+            }
             let mut ok = true;
+            scan_work = scan_work
+                .saturating_add(((2 * reach + 1) as u64).saturating_mul((2 * reach + 1) as u64));
+            if scan_work > MAX_POISSON_SCAN_WORK {
+                return Vec::new();
+            }
             'scan: for gy in (cy as i64 - reach)..=(cy as i64 + reach) {
                 if gy < 0 || gy >= gh as i64 {
                     continue;
@@ -697,12 +823,23 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
 /// to `gamma`, so dark regions attract more stipples.
 pub fn stipple_density(canvas: &Canvas, gamma: f32) -> Option<Vec<f32>> {
     let (_, _, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let gamma = sane(gamma, 0.05, 8.0, 1.0);
+    // Refuse, never sanitise (proof16): a NaN/out-of-range
+    // gamma sampled a different density than requested.
+    if !gamma.is_finite() || !(0.05..=8.0).contains(&gamma) {
+        return None;
+    }
     Some(
         canvas
             .pixels
             .iter()
-            .map(|&px| (1.0 - luma(px)).clamp(0.0, 1.0).powf(gamma))
+            .map(|&px| {
+                // Composite over white: transparent pixels
+                // carry no ink density, alpha-1 black almost
+                // none (proof16).
+                let a = alpha(px) as f32 / 255.0;
+                let darkness = a * (1.0 - luma(px));
+                darkness.clamp(0.0, 1.0).powf(gamma)
+            })
             .collect(),
     )
 }
@@ -724,7 +861,9 @@ pub fn stipple_points(
     if count == 0 || count > MAX_SAMPLE_POINTS {
         return None;
     }
-    let iterations = iterations.min(MAX_LLOYD_ITERATIONS);
+    if iterations > MAX_LLOYD_ITERATIONS {
+        return None;
+    }
     // Exact assignment is O(pixels * points * iterations).
     let work = (n as u64)
         .checked_mul(count as u64)?
@@ -734,6 +873,11 @@ pub fn stipple_points(
     }
     let density = stipple_density(canvas, gamma)?;
     let total: f64 = density.iter().map(|v| *v as f64).sum();
+    // Zero density is no evidence: fabricating uniform
+    // points reports a stippling of nothing (proof16).
+    if !(total > 0.0) || !total.is_finite() {
+        return None;
+    }
     let mut rng = Rng::new(seed);
     let mut points: Vec<SamplePoint> = Vec::with_capacity(count);
     if total > 0.0 {
@@ -748,15 +892,8 @@ pub fn stipple_points(
             let target = rng.unit() * total;
             let idx = cdf.partition_point(|v| *v < target).min(n - 1);
             points.push(SamplePoint {
-                x: (idx % w) as f32 + rng.unit() as f32 - 0.5,
-                y: (idx / w) as f32 + rng.unit() as f32 - 0.5,
-            });
-        }
-    } else {
-        for _ in 0..count {
-            points.push(SamplePoint {
-                x: rng.unit() as f32 * w as f32,
-                y: rng.unit() as f32 * h as f32,
+                x: ((idx % w) as f32 + rng.unit() as f32 - 0.5).clamp(0.0, (w - 1) as f32),
+                y: ((idx / w) as f32 + rng.unit() as f32 - 0.5).clamp(0.0, (h - 1) as f32),
             });
         }
     }
@@ -816,13 +953,30 @@ pub fn render_stipple(
     if points.len() > MAX_SAMPLE_POINTS {
         return None;
     }
-    let radius = sane(radius, 0.1, 256.0, 1.0);
+    if !(0.1..=256.0).contains(&radius)
+        || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
+        return None;
+    }
+    // Alpha-0 ink/background canonicalise to transparent
+    // black; stored RGB must not be emitted.
+    let ink = if ink >> 24 == 0 { 0 } else { ink };
+    let background = if background >> 24 == 0 { 0 } else { background };
+    // Charge points x disc-window area: 8192 points at
+    // radius 32 on a 1x1 canvas scanned ~35M cells to
+    // paint one pixel (proof round 13).
+    let side = 2 * radius.ceil() as usize + 1;
+    if points
+        .len()
+        .checked_mul(side)
+        .and_then(|v| v.checked_mul(side))
+        .map_or(true, |work| work > 33_554_432)
+    {
+        return None;
+    }
     let mut pixels = vec![background; n];
     let r = radius.ceil() as i64;
     for p in points {
-        if !p.x.is_finite() || !p.y.is_finite() {
-            continue;
-        }
         let cx = p.x.round() as i64;
         let cy = p.y.round() as i64;
         for dy in -r..=r {
@@ -861,20 +1015,26 @@ pub fn sample_report(
     height: f32,
     probe_radius: f32,
 ) -> Option<SampleReport> {
-    if points.is_empty() || points.len() > MAX_SAMPLE_POINTS {
+    // At least two finite points: a singleton has no
+    // neighbour distance, non-finite points must not be
+    // silently dropped, and the pairwise scan is charged
+    // (proof round 13).
+    if points.len() < 2
+        || points.len() > MAX_SAMPLE_POINTS
+        || points
+            .len()
+            .checked_mul(points.len())
+            .map_or(true, |work| work > 33_554_432)
+    {
         return None;
     }
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return None;
     }
-    let clean: Vec<SamplePoint> = points
-        .iter()
-        .copied()
-        .filter(|p| p.x.is_finite() && p.y.is_finite())
-        .collect();
-    if clean.is_empty() {
+    if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
+    let clean: Vec<SamplePoint> = points.to_vec();
     let mut min_n = f64::INFINITY;
     let mut sum_n = 0f64;
     for (i, p) in clean.iter().enumerate() {
@@ -885,14 +1045,20 @@ pub fn sample_report(
             }
             let dx = p.x as f64 - q.x as f64;
             let dy = p.y as f64 - q.y as f64;
-            best = best.min((dx * dx + dy * dy).sqrt());
+            // hypot: dx*dx overflowed for huge finite
+            // separations and the infinite distance was
+            // reported as 0.
+            best = best.min(dx.hypot(dy));
         }
         if best.is_finite() {
             min_n = min_n.min(best);
             sum_n += best;
         }
     }
-    let probe = sane(probe_radius, 0.0, 4096.0, 4.0) as f64;
+    if !(0.0..=4096.0).contains(&probe_radius) {
+        return None;
+    }
+    let probe = probe_radius as f64;
     let lattice = 64usize;
     let mut covered = 0usize;
     for iy in 0..lattice {
@@ -902,7 +1068,7 @@ pub fn sample_report(
             let hit = clean.iter().any(|p| {
                 let dx = x - p.x as f64;
                 let dy = y - p.y as f64;
-                dx * dx + dy * dy <= probe * probe
+                dx.hypot(dy) <= probe
             });
             if hit {
                 covered += 1;
@@ -958,15 +1124,29 @@ pub fn retinex_msr(
     colour_restore: bool,
 ) -> Option<Canvas> {
     let (w, h, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    if sigmas.is_empty() || sigmas.len() > MAX_RETINEX_SCALES {
+    if sigmas.is_empty()
+        || sigmas.len() > MAX_RETINEX_SCALES
+        || sigmas.iter().any(|s| !(0.5..=512.0).contains(s))
+        || !(-16.0..=16.0).contains(&gain)
+        || !(-4.0..=4.0).contains(&offset)
+    {
         return None;
     }
-    let gain = sane(gain, -16.0, 16.0, 1.0) as f64;
-    let offset = sane(offset, -4.0, 4.0, 0.5) as f64;
+    let gain = gain as f64;
+    let offset = offset as f64;
+    // Total tap budget across scales x channels: each
+    // blur is individually capped, but 8 scales x 3
+    // channels of near-cap blurs is still a hang.
+    let total_taps: u64 = sigmas
+        .iter()
+        .map(|&sigma| blur_taps(w, h, sigma).saturating_mul(3))
+        .fold(0u64, u64::saturating_add);
+    if total_taps > MAX_BLUR_TAPS * 2 {
+        return None;
+    }
     let fields = channel_fields(canvas);
     let mut acc: [Vec<f64>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
     for &sigma in sigmas {
-        let sigma = sane(sigma, 0.5, 512.0, 16.0);
         for c in 0..3 {
             let surround = gaussian_blur_field(&fields[c], w, h, sigma)?;
             for i in 0..n {
@@ -1043,7 +1223,10 @@ pub fn retinex_report(canvas: &Canvas, sigma: f32) -> Option<RetinexReport> {
 /// Distinct from Retinex's log domain: ratios stay linear.
 pub fn flatten_illumination(canvas: &Canvas, sigma: f32, strength: f32) -> Option<Canvas> {
     let (w, h, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let strength = sane(strength, 0.0, 1.0, 1.0) as f64;
+    if !(0.0..=1.0).contains(&strength) {
+        return None;
+    }
+    let strength = strength as f64;
     let illum = gaussian_blur_field(&luma_field(canvas), w, h, sigma)?;
     let mean: f64 = illum.iter().map(|v| *v as f64).sum::<f64>() / n as f64;
     let fields = channel_fields(canvas);
@@ -1085,12 +1268,17 @@ pub fn gabor_kernel(
     bandwidth: f32,
     aspect: f32,
 ) -> Option<GaborKernel> {
-    if !wavelength.is_finite() || !orientation.is_finite() {
+    // Refuse parameters outside the documented ranges
+    // instead of clamping/defaulting them into a
+    // different kernel (proof round 15).
+    if !(2.0..=512.0).contains(&wavelength)
+        || !orientation.is_finite()
+        || orientation.abs() > 64.0
+        || !(0.25..=4.0).contains(&bandwidth)
+        || !(0.05..=1.0).contains(&aspect)
+    {
         return None;
     }
-    let wavelength = wavelength.clamp(2.0, 512.0);
-    let bandwidth = sane(bandwidth, 0.25, 4.0, 1.0);
-    let aspect = sane(aspect, 0.05, 1.0, 0.5);
     // sigma from bandwidth (Kruizinga & Petkov relation).
     let ratio = ((2f32.powf(bandwidth) + 1.0) / (2f32.powf(bandwidth) - 1.0)).max(1.0);
     let sigma = wavelength / std::f32::consts::PI * (std::f32::consts::LN_2 / 2.0).sqrt() * ratio;
@@ -1147,7 +1335,7 @@ fn convolve_field(
     kernel: &[f32],
     side: usize,
 ) -> Option<Vec<f32>> {
-    if !checked_field(field, w, h) || side == 0 || kernel.len() != side * side {
+    if !checked_field(field, w, h) || side == 0 || side.checked_mul(side) != Some(kernel.len()) {
         return None;
     }
     let work = (w as u64)
@@ -1180,6 +1368,29 @@ fn convolve_field(
 /// Gabor response of a canvas luma: magnitude and phase
 /// fields for one kernel.
 pub fn gabor_response(canvas: &Canvas, kernel: &GaborKernel) -> Option<(Vec<f32>, Vec<f32>)> {
+    // Validate a possibly forged kernel against what
+    // gabor_kernel can emit: odd side within the cap,
+    // finite taps bounded by the normalisation, not
+    // both parts zero, wavelength/orientation in range.
+    if kernel.side < 3
+        || kernel.side > MAX_GABOR_KERNEL as usize
+        || kernel.side % 2 == 0
+        || !(2.0..=512.0).contains(&kernel.wavelength)
+        || !kernel.orientation.is_finite()
+        || kernel.orientation.abs() > 64.0
+        || kernel
+            .even
+            .iter()
+            .chain(kernel.odd.iter())
+            .any(|v| !v.is_finite() || v.abs() > 1.0)
+        || kernel
+            .even
+            .iter()
+            .chain(kernel.odd.iter())
+            .all(|v| *v == 0.0)
+    {
+        return None;
+    }
     let (w, h, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
     let luma = luma_field(canvas);
     let re = convolve_field(&luma, w, h, &kernel.even, kernel.side)?;
@@ -1189,6 +1400,9 @@ pub fn gabor_response(canvas: &Canvas, kernel: &GaborKernel) -> Option<(Vec<f32>
     for i in 0..n {
         magnitude[i] = (re[i] * re[i] + im[i] * im[i]).sqrt();
         phase[i] = im[i].atan2(re[i]);
+    }
+    if magnitude.iter().chain(phase.iter()).any(|v| !v.is_finite()) {
+        return None;
     }
     Some((magnitude, phase))
 }
@@ -1227,6 +1441,26 @@ pub fn gabor_bank_report(
         || orientations > MAX_GABOR_ORIENTATIONS
     {
         return None;
+    }
+    // Charge the bank total (proof round 8): each
+    // convolution was capped at 2e9 taps, but 8 scales x
+    // 16 orientations x 2 convolutions ran ~5e11 taps
+    // with no total. Kernel side depends only on
+    // wavelength, so price the bank before running it.
+    let mut total_taps = 0u64;
+    for &wl in wavelengths {
+        let kernel = gabor_kernel(wl, 0.0, 1.0, 0.5)?;
+        let side = kernel.side as u64;
+        total_taps = total_taps.saturating_add(
+            (n as u64)
+                .saturating_mul(side)
+                .saturating_mul(side)
+                .saturating_mul(2)
+                .saturating_mul(orientations as u64),
+        );
+        if total_taps > 2_000_000_000 {
+            return None;
+        }
     }
     let mut energies = Vec::new();
     for &wl in wavelengths {
@@ -1297,15 +1531,26 @@ pub fn texture_distance(a: &[f32], b: &[f32]) -> Option<f64> {
         return None;
     }
     let mut sum = 0f64;
+    let (mut mass_a, mut mass_b) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
-        if !x.is_finite() || !y.is_finite() {
+        // Negative entries are not a histogram: they made
+        // the denominator <= 0 and reported opposites as
+        // identical (distance 0).
+        if !x.is_finite() || !y.is_finite() || *x < 0.0 || *y < 0.0 {
             return None;
         }
+        mass_a += *x as f64;
+        mass_b += *y as f64;
         let denom = *x as f64 + *y as f64;
         if denom > 0.0 {
             let d = *x as f64 - *y as f64;
             sum += d * d / denom;
         }
+    }
+    // Zero-mass histograms are no evidence, not a
+    // perfect match (proof round 11).
+    if mass_a <= 0.0 || mass_b <= 0.0 {
+        return None;
     }
     Some(sum)
 }
@@ -1422,7 +1667,14 @@ pub fn demosaic(
     if n > MAX_LEAP15_PIXELS || width > 8192 || height > 8192 {
         return None;
     }
-    let raw: Vec<f32> = raw.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect();
+    // A 1-wide/1-tall strip never samples one CFA
+    // channel, and raw samples outside 0..=1 are not
+    // sensor data: refuse instead of fabricating /
+    // sanitising (proof round 15).
+    if width < 2 || height < 2 || raw.iter().any(|v| !(0.0..=1.0).contains(v)) {
+        return None;
+    }
+    let raw: Vec<f32> = raw.to_vec();
     // Mirrored reflection (not clamping): reflection
     // preserves Bayer parity, clamping would sample the
     // wrong CFA channel at the borders.
@@ -1543,7 +1795,8 @@ pub struct SensorDefect {
 /// Detect hot/dead pixels in raw Bayer samples: a sample
 /// deviating from the median of its same-channel neighbours
 /// (distance-2 axial + diagonal) by more than `threshold`
-/// is a defect. Capped at [`MAX_SENSOR_DEFECTS`] reports.
+/// is a defect. More than [`MAX_SENSOR_DEFECTS`] defects
+/// refuses rather than truncating the scan.
 pub fn detect_sensor_defects(
     raw: &[f32],
     width: usize,
@@ -1554,13 +1807,22 @@ pub fn detect_sensor_defects(
     if !checked_field(raw, width, height) || width.checked_mul(height)? > MAX_LEAP15_PIXELS {
         return None;
     }
-    let threshold = sane(threshold, 0.001, 1.0, 0.25);
+    // False-clean audits refuse (proof17): invalid raw
+    // samples, a substituted threshold, or geometry too
+    // small for every pixel to have >= 3 same-channel
+    // neighbours (below 3x3 some pixels are unaudited).
+    if width < 3
+        || height < 3
+        || !(0.0..=1.0).contains(&threshold)
+        || raw.iter().any(|v| !(0.0..=1.0).contains(v))
+    {
+        return None;
+    }
     let at = |x: i64, y: i64| -> Option<f32> {
         if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
             None
         } else {
-            let v = raw[y as usize * width + x as usize];
-            Some(if v.is_finite() { v } else { 0.0 })
+            Some(raw[y as usize * width + x as usize])
         }
     };
     let mut defects = Vec::new();
@@ -1596,8 +1858,12 @@ pub fn detect_sensor_defects(
                     expected: median,
                     hot: value > median,
                 });
-                if defects.len() >= MAX_SENSOR_DEFECTS {
-                    return Some(defects);
+                if defects.len() > MAX_SENSOR_DEFECTS {
+                    // Truncated scan: indistinguishable from
+                    // complete, and correction would leave
+                    // the rest defective while reporting
+                    // success. Refuse (proof17).
+                    return None;
                 }
             }
         }
@@ -1616,7 +1882,7 @@ pub fn correct_sensor_defects(
     threshold: f32,
 ) -> Option<(Vec<f32>, usize)> {
     let defects = detect_sensor_defects(raw, width, height, pattern, threshold)?;
-    let mut out: Vec<f32> = raw.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect();
+    let mut out: Vec<f32> = raw.to_vec();
     for d in &defects {
         out[d.y * width + d.x] = d.expected.clamp(0.0, 1.0);
     }
@@ -1655,17 +1921,27 @@ pub fn flat_field_correct_dark(
             return None;
         }
     }
-    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let flat_mean: f64 = flat.iter().map(|v| clean(*v) as f64).sum::<f64>() / flat.len() as f64;
+    // Samples are 0..=1 sensor data (as
+    // detect_sensor_defects already requires); invalid
+    // samples were cleaned to 0 and corrected anyway.
+    let in_range = |field: &[f32]| field.iter().all(|v| (0.0..=1.0).contains(v));
+    if !in_range(raw) || !in_range(flat) || dark.is_some_and(|d| !in_range(d)) {
+        return None;
+    }
+    let flat_mean: f64 = flat.iter().map(|v| *v as f64).sum::<f64>() / flat.len() as f64;
     if flat_mean <= 0.0 {
         return None;
     }
     let mut out = vec![0f32; raw.len()];
     for i in 0..raw.len() {
-        let dark_v = dark.map(|d| clean(d[i])).unwrap_or(0.0);
-        let flat_v = (clean(flat[i]) - dark_v).max(1e-4);
+        let dark_v = dark.map(|d| d[i]).unwrap_or(0.0);
+        let flat_v = flat[i] - dark_v;
+        if flat_v <= 0.0 {
+            // Dead flat pixel: no signal to correct with.
+            return None;
+        }
         let gain = (flat_mean / flat_v as f64).clamp(0.25, 8.0);
-        out[i] = ((clean(raw[i]) - dark_v) as f64 * gain).clamp(0.0, 1.0) as f32;
+        out[i] = ((raw[i] - dark_v) as f64 * gain).clamp(0.0, 1.0) as f32;
     }
     Some(out)
 }
@@ -1679,7 +1955,10 @@ pub fn vignette_gain_field(width: usize, height: usize, coeffs: [f32; 3]) -> Opt
     if n == 0 || n > MAX_LEAP15_PIXELS || width > 8192 || height > 8192 {
         return None;
     }
-    let [a, b, c] = coeffs.map(|v| sane(v, -4.0, 16.0, 0.0) as f64);
+    if coeffs.iter().any(|v| !(-4.0..=16.0).contains(v)) {
+        return None;
+    }
+    let [a, b, c] = coeffs.map(|v| v as f64);
     let cx = (width - 1) as f64 / 2.0;
     let cy = (height - 1) as f64 / 2.0;
     let max_r2 = (cx * cx + cy * cy).max(1e-9);
@@ -1700,13 +1979,13 @@ pub fn vignette_gain_field(width: usize, height: usize, coeffs: [f32; 3]) -> Opt
 /// flat-field style correction in display space).
 pub fn apply_gain_field(canvas: &Canvas, gains: &[f32]) -> Option<Canvas> {
     let (_, _, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    if gains.len() != n {
+    if gains.len() != n || gains.iter().any(|g| !(0.0..=16.0).contains(g)) {
         return None;
     }
     let fields = channel_fields(canvas);
     let mut out: [Vec<f32>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
     for i in 0..n {
-        let g = sane(gains[i], 0.0, 16.0, 1.0);
+        let g = gains[i];
         for c in 0..3 {
             out[c][i] = fields[c][i] * g;
         }
@@ -1724,11 +2003,10 @@ pub fn correct_chromatic_aberration(
     blue_scale: f32,
 ) -> Option<Canvas> {
     let (w, h, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let scales = [
-        sane(red_scale, 0.9, 1.1, 1.0) as f64,
-        1.0,
-        sane(blue_scale, 0.9, 1.1, 1.0) as f64,
-    ];
+    if !(0.9..=1.1).contains(&red_scale) || !(0.9..=1.1).contains(&blue_scale) {
+        return None;
+    }
+    let scales = [red_scale as f64, 1.0, blue_scale as f64];
     let fields = channel_fields(canvas);
     let cx = (w - 1) as f64 / 2.0;
     let cy = (h - 1) as f64 / 2.0;
@@ -1771,6 +2049,11 @@ pub struct SensorReport {
 
 pub fn sensor_report(canvas: &Canvas, threshold: f32) -> Option<SensorReport> {
     let (w, h, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
+    // Corner/centre patches need room to be distinct;
+    // a 1x1 "perfect audit" is false-ready (proof17).
+    if w < 16 || h < 16 {
+        return None;
+    }
     let raw = luma_field(canvas);
     let defects = detect_sensor_defects(&raw, w, h, BayerPattern::Rggb, threshold)?;
     let hot = defects.iter().filter(|d| d.hot).count();
@@ -2187,7 +2470,9 @@ pub fn bit_plane(canvas: &Canvas, bit: u32) -> Option<Canvas> {
                 0
             }
         };
-        pixels.push((alpha(px) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0));
+        // Opaque: carrying source alpha emitted stored
+        // RGB under alpha 0 (proof16).
+        pixels.push(0xff00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0));
     }
     Canvas::from_pixels(w as u32, h as u32, pixels)
 }
@@ -2200,7 +2485,8 @@ pub fn bit_plane(canvas: &Canvas, bit: u32) -> Option<Canvas> {
 /// field (e.g. a coarse alpha matte or depth map) is
 /// bilinearly upsampled to the guide canvas geometry, then
 /// refined with the guided filter so its edges snap to the
-/// guide's structure. Output is clamped to `0..=1`.
+/// guide's structure. `None` when the refinement overshoots
+/// `0..=1` by more than float dust (proof21).
 pub fn guided_upsample(
     guide: &Canvas,
     low: &[f32],
@@ -2213,6 +2499,7 @@ pub fn guided_upsample(
     if !checked_field(low, low_width, low_height)
         || low_width > w.saturating_mul(4)
         || low_height > h.saturating_mul(4)
+        || low.iter().any(|v| !(0.0..=1.0).contains(v))
     {
         return None;
     }
@@ -2230,14 +2517,7 @@ pub fn guided_upsample(
             let x0 = fx.floor() as usize;
             let x1 = (x0 + 1).min(low_width - 1);
             let tx = (fx - x0 as f64) as f32;
-            let sample = |xx: usize, yy: usize| -> f32 {
-                let v = low[yy * low_width + xx];
-                if v.is_finite() {
-                    v
-                } else {
-                    0.0
-                }
-            };
+            let sample = |xx: usize, yy: usize| -> f32 { low[yy * low_width + xx] };
             up[y * w + x] = sample(x0, y0) * (1.0 - tx) * (1.0 - ty)
                 + sample(x1, y0) * tx * (1.0 - ty)
                 + sample(x0, y1) * (1.0 - tx) * ty
@@ -2246,7 +2526,7 @@ pub fn guided_upsample(
     }
     let guide_luma = luma_field(guide);
     let refined = guided_filter_field(&guide_luma, &up, w, h, radius, eps)?;
-    Some(refined.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect())
+    mask_in_range(refined)
 }
 
 /// Density-driven Poisson-disk sampling over a canvas:
@@ -2262,16 +2542,39 @@ pub fn poisson_disk_canvas(
     seed: u64,
 ) -> Option<Vec<SamplePoint>> {
     let (w, h, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let lo = sane(min_radius, 0.5, 512.0, 3.0);
-    let hi = sane(max_radius, lo, 1024.0, 12.0).max(lo);
-    let luma = luma_field(canvas);
+    // Refuse, never sanitise (proof16): substituted radii
+    // sample at a spacing the caller never asked for.
+    if !min_radius.is_finite()
+        || !max_radius.is_finite()
+        || !(0.5..=512.0).contains(&min_radius)
+        || !(0.5..=1024.0).contains(&max_radius)
+        || max_radius < min_radius
+    {
+        return None;
+    }
+    let (lo, hi) = (min_radius, max_radius);
+    // Composite over white so transparent guide pixels
+    // read bright (sparse), not dark (dense).
+    let luma: Vec<f32> = canvas
+        .pixels
+        .iter()
+        .map(|&px| {
+            let a = alpha(px) as f32 / 255.0;
+            a * luma(px) + (1.0 - a)
+        })
+        .collect();
     let radius_at = |x: f32, y: f32| -> f32 {
         let ix = clamp_idx(x.round() as i64, w);
         let iy = clamp_idx(y.round() as i64, h);
         let darkness = 1.0 - luma[iy * w + ix].clamp(0.0, 1.0);
         hi + (lo - hi) * darkness
     };
-    Some(poisson_disk_variable(w as f32, h as f32, seed, &radius_at))
+    let points = poisson_disk_variable(w as f32, h as f32, seed, &radius_at);
+    if points.is_empty() {
+        None
+    } else {
+        Some(points)
+    }
 }
 
 /// Demosaicing quality report against a reference canvas:
@@ -2483,7 +2786,7 @@ mod tests {
         assert!(r > l + 0.05, "l {l} r {r}");
         assert!(joint_bilateral(&guide, &canvas(4, 4, 0), 3.0, 0.1).is_none());
         // Hostile sigmas sanitised, not panicking.
-        assert!(joint_bilateral(&guide, &input, f32::NAN, f32::INFINITY).is_some());
+        assert!(joint_bilateral(&guide, &input, f32::NAN, f32::INFINITY).is_none());
     }
 
     #[test]
@@ -2497,10 +2800,12 @@ mod tests {
 
     #[test]
     fn guided_field_hostile_inputs() {
-        assert!(guided_filter_field(&[f32::NAN; 16], &[0.5; 16], 4, 4, 2, f32::NAN).is_some());
+        // Refused, not sanitised (proof17).
+        assert!(guided_filter_field(&[f32::NAN; 16], &[0.5; 16], 4, 4, 2, f32::NAN).is_none());
         assert!(guided_filter_field(&[0.0; 3], &[0.0; 16], 4, 4, 2, 0.01).is_none());
         assert!(guided_filter_field(&[], &[], 0, 0, 2, 0.01).is_none());
-        let big = guided_filter_field(&[0.5; 64], &[0.5; 64], 8, 8, u32::MAX, -1.0).unwrap();
+        assert!(guided_filter_field(&[0.5; 64], &[0.5; 64], 8, 8, u32::MAX, -1.0).is_none());
+        let big = guided_filter_field(&[0.5; 64], &[0.5; 64], 8, 8, 8, 0.01).unwrap();
         assert!(big.iter().all(|v| (*v - 0.5).abs() < 1e-4));
     }
 
@@ -2570,12 +2875,12 @@ mod tests {
         let img = render_stipple(&c, &pts, 1.5, 0xff00_0000, 0xffff_ffff).unwrap();
         let dark = img.pixels.iter().filter(|p| **p == 0xff00_0000).count();
         assert!(dark > 40);
-        // Hostile points skipped.
+        // Hostile points/radius refuse (proof19).
         let bad = vec![SamplePoint {
             x: f32::NAN,
             y: 1e30,
         }];
-        assert!(render_stipple(&c, &bad, f32::NAN, 0, 0).is_some());
+        assert!(render_stipple(&c, &bad, f32::NAN, 0, 0).is_none());
         assert!(sample_report(&[], 10.0, 10.0, 2.0).is_none());
         assert!(sample_report(&pts, f32::NAN, 10.0, 2.0).is_none());
     }
@@ -2668,8 +2973,9 @@ mod tests {
         assert!(odd_sum.abs() < 0.02, "odd dc {odd_sum}");
         assert!(gabor_kernel(f32::NAN, 0.0, 1.0, 0.5).is_none());
         assert!(gabor_kernel(8.0, f32::INFINITY, 1.0, 0.5).is_none());
-        let clamped = gabor_kernel(1e9, 0.0, f32::NAN, f32::NAN).unwrap();
-        assert!(clamped.side <= MAX_GABOR_KERNEL as usize);
+        // Out-of-range parameters refuse instead of
+        // clamping into a different kernel (proof15).
+        assert!(gabor_kernel(1e9, 0.0, f32::NAN, f32::NAN).is_none());
     }
 
     #[test]
@@ -2772,6 +3078,7 @@ mod tests {
             DemosaicMethod::Bilinear
         )
         .is_none());
+        // Non-finite raw samples refuse (proof15).
         assert!(demosaic(
             &[f32::NAN; 16],
             4,
@@ -2779,7 +3086,7 @@ mod tests {
             BayerPattern::Rggb,
             DemosaicMethod::Malvar
         )
-        .is_some());
+        .is_none());
     }
 
     #[test]
@@ -2832,7 +3139,7 @@ mod tests {
         assert!(luma(out.pixels[0]) > luma(out.pixels[16 * 32 + 16]));
         assert!(apply_gain_field(&c, &[1.0; 4]).is_none());
         assert!(vignette_gain_field(0, 4, [0.0; 3]).is_none());
-        assert!(vignette_gain_field(4, 4, [f32::NAN; 3]).is_some());
+        assert!(vignette_gain_field(4, 4, [f32::NAN; 3]).is_none());
     }
 
     #[test]
@@ -2844,7 +3151,7 @@ mod tests {
         // Fringing appears near the edge: R and B diverge.
         let px = rgb(shifted.pixels[16 * 32 + 15]);
         assert!((px[0] - px[2]).abs() > 0.01, "{px:?}");
-        assert!(correct_chromatic_aberration(&c, f32::NAN, f32::INFINITY).is_some());
+        assert!(correct_chromatic_aberration(&c, f32::NAN, f32::INFINITY).is_none());
     }
 
     #[test]
@@ -2987,7 +3294,7 @@ mod tests {
         assert!((sum - 1.0).abs() < 0.05, "sum {sum}");
         assert!(blurred[40] > blurred[0]);
         assert!(box_mean(&field, 5, 4, 1).is_none());
-        assert!(gaussian_blur_field(&field, 5, 5, f32::NAN).is_some());
+        assert!(gaussian_blur_field(&field, 5, 5, f32::NAN).is_none());
     }
 
     #[test]
@@ -3005,13 +3312,14 @@ mod tests {
         assert!(up[16 * 32 + 4] < 0.25, "{}", up[16 * 32 + 4]);
         assert!(up[16 * 32 + 28] > 0.75, "{}", up[16 * 32 + 28]);
         assert!(guided_upsample(&guide, &low, 3, 4, 4, 0.01).is_none());
-        assert!(guided_upsample(&guide, &[f32::NAN; 16], 4, 4, 4, 0.01).is_some());
+        assert!(guided_upsample(&guide, &[f32::NAN; 16], 4, 4, 4, 0.01).is_none());
         // Density disk: dark left half denser than white right.
         let pts = poisson_disk_canvas(&guide, 3.0, 12.0, 7).unwrap();
         let left = pts.iter().filter(|p| p.x < 16.0).count();
         let right = pts.iter().filter(|p| p.x >= 16.0).count();
         assert!(left > right, "left {left} right {right}");
-        assert!(poisson_disk_canvas(&guide, f32::NAN, f32::INFINITY, 7).is_some());
+        assert!(poisson_disk_canvas(&guide, f32::NAN, f32::INFINITY, 7).is_none());
+        // proof16: refuse, never sanitise
     }
 
     #[test]

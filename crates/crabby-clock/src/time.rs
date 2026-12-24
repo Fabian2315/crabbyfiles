@@ -106,6 +106,15 @@ pub fn weekday_from_days(days: i64) -> u32 {
     ((days.rem_euclid(7) + 4) % 7) as u32
 }
 
+/// True weekday (0 = Sunday) of a civil date, computed on
+/// the wide day count so it stays exact for years whose day
+/// count saturates `i64` (proof round 3: formatters compared
+/// against the saturated count and a lying weekday at
+/// year `i64::MIN` passed).
+pub(crate) fn weekday_of_civil(year: i64, month: u32, day: u32) -> u32 {
+    ((days_from_civil_wide(year, month, day).rem_euclid(7) + 4) % 7) as u32
+}
+
 /// Civil time at a fixed offset (minutes east of UTC).
 /// Saturates the local-time shift at the `i64` extremes.
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
@@ -125,8 +134,14 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
 }
 
 /// Like [`civil_from_unix`], but `None` when the offset shift
-/// would overflow instead of saturating.
+/// would overflow instead of saturating, or when the offset
+/// is outside the real `MIN_OFFSET_MIN..=MAX_OFFSET_MIN`
+/// range every other checked entry point enforces (proof
+/// round 3: this pair happily adopted UTC+35791394).
 pub fn checked_civil_from_unix(unix_secs: i64, offset_min: i32) -> Option<Civil> {
+    if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min) {
+        return None;
+    }
     unix_secs.checked_add(offset_min as i64 * 60)?;
     Some(civil_from_unix(unix_secs, offset_min))
 }
@@ -150,7 +165,12 @@ pub fn unix_from_civil(c: &Civil, offset_min: i32) -> i64 {
 /// (24:00, leap second `:60`), or a result outside `i64`.
 /// The `weekday` field is ignored, as in [`unix_from_civil`].
 pub fn checked_unix_from_civil(c: &Civil, offset_min: i32) -> Option<i64> {
-    if !is_valid_date(c.year, c.month, c.day) || c.hour >= 24 || c.minute >= 60 || c.second >= 60 {
+    if !is_valid_date(c.year, c.month, c.day)
+        || c.hour >= 24
+        || c.minute >= 60
+        || c.second >= 60
+        || !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+    {
         return None;
     }
     i64::try_from(
@@ -276,7 +296,7 @@ pub fn format_time(c: &Civil, hour12: bool, seconds: bool) -> String {
 
 /// Astronomical year as a label: `2026`, `1 BC` for year 0,
 /// `44 BC` for year -43.
-fn format_year(y: i64) -> String {
+pub(crate) fn format_year(y: i64) -> String {
     if y > 0 {
         format!("{y}")
     } else {
@@ -286,10 +306,15 @@ fn format_year(y: i64) -> String {
 }
 
 /// `Tuesday, 15 December 2026`. A hand-built `Civil` with an
-/// invalid date or weekday formats as `Invalid date` instead
-/// of panicking on the name tables.
+/// invalid date, or a weekday that does not match the date,
+/// formats as `Invalid date` instead of a plausible-looking
+/// wrong weekday (proof round 2: the old code printed the
+/// caller-supplied weekday unchecked, so 2026-12-15 with
+/// `weekday: 0` read "Sunday, 15 December 2026").
 pub fn format_date_long(c: &Civil) -> String {
-    if !is_valid_date(c.year, c.month, c.day) || c.weekday > 6 {
+    if !is_valid_date(c.year, c.month, c.day)
+        || c.weekday != weekday_of_civil(c.year, c.month, c.day)
+    {
         return "Invalid date".into();
     }
     format!(
@@ -308,7 +333,9 @@ pub fn format_date_long(c: &Civil) -> String {
 /// `Tue 15 Dec 2026` (see [`format_date_long`] for invalid
 /// input handling).
 pub fn format_date_short(c: &Civil) -> String {
-    if !is_valid_date(c.year, c.month, c.day) || c.weekday > 6 {
+    if !is_valid_date(c.year, c.month, c.day)
+        || c.weekday != weekday_of_civil(c.year, c.month, c.day)
+    {
         return "Invalid date".into();
     }
     format!(
@@ -365,6 +392,11 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
         return None;
     }
     let total = sign * (hh.parse::<i32>().ok()? * 60 + mm.parse::<i32>().ok()?);
+    // RFC 3339 `-00:00` means "offset unknown", not UTC
+    // (the leap parser already refuses it; proof 19).
+    if sign < 0 && total == 0 {
+        return None;
+    }
     if mm.parse::<i32>().ok()? > 59 || !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&total) {
         return None;
     }
@@ -521,6 +553,11 @@ pub fn parse_iso_datetime(s: &str) -> Option<(Civil, i32)> {
     };
     let (hour, minute, second) = parse_time_of_day(time)?;
     if time.len() == 5 && second != 0 {
+        return None;
+    }
+    // Internal whitespace before the offset is not ISO;
+    // parse_offset_hhmm trims, so refuse it here first.
+    if offset.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     let offset_min = parse_offset_hhmm(offset)?;
@@ -936,11 +973,15 @@ mod tests {
             hour: 12,
             minute: 0,
             second: 0,
-            weekday: 3,
+            weekday: 5,
         };
-        assert_eq!(format_date_long(&bc), "Wednesday, 15 March 44 BC");
+        assert_eq!(format_date_long(&bc), "Friday, 15 March 44 BC");
         assert_eq!(
-            format_date_short(&Civil { year: 0, ..bc }),
+            format_date_short(&Civil {
+                year: 0,
+                weekday: 3,
+                ..bc
+            }),
             "Wed 15 Mar 1 BC"
         );
     }

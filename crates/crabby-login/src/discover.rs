@@ -111,6 +111,11 @@ fn is_valid_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && id
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
 }
 
 /// Human uid range, matching the usual `UID_MIN`/`UID_MAX`
@@ -160,6 +165,15 @@ fn is_login_shell(shell: &str) -> bool {
         ) {
             return false;
         }
+        // Every component is program-path shaped: shell
+        // metacharacters/invisibles in a directory component
+        // (`/bin/evil;rm/bash`) are not a login shell path.
+        if !component
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        {
+            return false;
+        }
         base = component;
     }
     // The basename must look like a program name: "..." and
@@ -168,6 +182,11 @@ fn is_login_shell(shell: &str) -> bool {
         .next()
         .map(|c| c.is_ascii_alphanumeric())
         .unwrap_or(false)
+        && base
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
         && base
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
@@ -184,10 +203,26 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
     if content.len() as u64 > MAX_PASSWD_BYTES {
         return Vec::new();
     }
-    let mut users = Vec::new();
+    let mut users: Vec<LoginUser> = Vec::new();
+    // Identity signature excluding GECOS display text, parallel
+    // to `users`, plus poisoned names/uids: a differing duplicate
+    // name/uid is ambiguous identity evidence and removes both
+    // rows instead of first-wins presenting one as ready.
+    type Sig = (String, String, u32, String, String, String);
+    let mut sig_by_name: std::collections::HashMap<String, Sig> = std::collections::HashMap::new();
+    let mut sig_by_uid: std::collections::HashMap<u32, Sig> = std::collections::HashMap::new();
+    let mut poisoned_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut poisoned_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    // Every name/uid ever seen, including filtered rows
+    // (proof7 shadowing; see below).
     let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut seen_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    for line in content.lines() {
+    // split, not lines(): lines() strips a trailing \r, which
+    // would launder a CRLF row into passwd shape. No early cap
+    // break: the cap is applied after sorting so filler rows
+    // cannot push a legitimate user out; input bytes bound
+    // the work.
+    for line in content.split('\n') {
         // No trimming: passwd fields are exact, and a
         // whitespace-padded name/uid/gid/shell is a different
         // (unresolvable) identity, not this user. The cap is
@@ -197,9 +232,10 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             continue;
         }
         // Claims are taken from the head fields below, before
-        // the overlong/field-count rejection (proof16,
-        // mirroring crabby-lock): padding must not bypass
-        // the first-row claim.
+        // the overlong/field-count/`\r` rejection (proof16
+        // claim, main `\r` rejection, mirroring crabby-lock):
+        // padding or CRLF-terminating the row must not bypass
+        // the first-row claim; the row itself is never listed.
         let overlong = line.chars().count() > MAX_LINE_CHARS;
         let f: Vec<&str> = line.split(':').collect();
         if f.len() < 3 {
@@ -221,14 +257,17 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // an identity authentication resolves to the first row.
         // Claim name and (canonical) uid independently, as in
         // crabby-lock: a duplicate-name row still claims its
-        // uid and vice versa. A locked/nologin first row
-        // claims its uid too (proof15), so the locked check
-        // runs only after both claims.
-        let name_claimed = !seen_names.insert(username.to_string());
-        // Canonical uid AND gid decimal spellings, mirroring
+        // uid and vice versa, and a locked/nologin first row
+        // claims its uid too (proof15), so both claims run
+        // before any filtering. Union with main's duplicate
+        // poisoning: if the prior row was accepted (in
+        // sig_by_name/sig_by_uid), fall through so a differing
+        // duplicate poisons both instead of first-wins.
+        // Canonical uid/gid decimal spellings, mirroring
         // lock: sign/leading-zero/whitespace forms are not
-        // the identity other passwd readers resolve, and a
-        // non-canonical row claims no uid.
+        // the identity other passwd readers resolve. A
+        // non-canonical uid claims no uid; a canonical uid
+        // with a bad gid still claims it (proof22).
         let canonical_id = |v: &str| -> Option<u32> {
             if v.is_empty()
                 || v.len() > 10
@@ -246,16 +285,23 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // steal the uid.
         let canonical = canonical_id(f[2]);
         let gid_canonical = f.get(3).is_some_and(|g| canonical_id(g).is_some());
-        // Same for uid resolution (getpwuid): the first row
-        // with a uid shadows later rows even if filtered.
-        let uid_claimed = match canonical {
-            Some(uid) => !seen_uids.insert(uid),
+        let name_shadowed = seen_names.contains(username) && !sig_by_name.contains_key(username);
+        seen_names.insert(username.to_string());
+        let uid_shadowed = match canonical {
+            Some(uid) => seen_uids.contains(&uid) && !sig_by_uid.contains_key(&uid),
             None => false,
         };
+        if let Some(uid) = canonical {
+            seen_uids.insert(uid);
+        }
         // Exactly seven fields: an extra colon means the shell
         // field is not where this parser thinks it is. The
-        // row still claimed its name/uid above.
-        if overlong || f.len() != 7 || name_claimed || uid_claimed {
+        // row still claimed its name/uid above, as does an
+        // overlong or `\r`-bearing row. A shadowed row (prior
+        // claim with no accepted signature) is refused; a
+        // duplicate of an accepted row falls through to the
+        // poisoning check below instead.
+        if overlong || line.contains('\r') || f.len() != 7 || name_shadowed || uid_shadowed {
             continue;
         }
         let Some(uid) = canonical else {
@@ -264,9 +310,34 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         if !gid_canonical {
             continue;
         }
-        // Locked/passwordless password field: not login-ready
-        // (proof14, mirroring crabby-lock).
-        if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
+        // Locked (`!`/`!$6$...`) and passwordless (empty) rows
+        // are not sign-in targets a greeter may offer as ready
+        // (proof14); control/format/space in the field is not
+        // passwd shape.
+        if f[1].is_empty()
+            || f[1].starts_with('!')
+            || f[1].starts_with('*')
+            || f[1]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+        {
+            continue;
+        }
+        // Home must be a clean absolute path even though it is
+        // not retained: a relative/empty home is not a login
+        // account shape a greeter should offer. Clean
+        // components only: `//`, trailing slash and `.`/`..`
+        // detours are not a home directory shape.
+        if !f[5].starts_with('/')
+            || f[5].len() > 256
+            || f[5]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            || f[5]
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
             continue;
         }
         let shell = f[6];
@@ -276,6 +347,30 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         {
             continue;
         }
+        if poisoned_names.contains(username) || poisoned_uids.contains(&uid) {
+            continue;
+        }
+        let signature = (
+            username.to_string(),
+            f[1].to_string(),
+            uid,
+            f[3].to_string(),
+            f[5].to_string(),
+            shell.to_string(),
+        );
+        let prior = sig_by_name.get(username).or_else(|| sig_by_uid.get(&uid));
+        if let Some(prior) = prior {
+            if *prior == signature {
+                continue; // identical/GECOS-only duplicate: keep first
+            }
+            poisoned_names.insert(prior.0.clone());
+            poisoned_uids.insert(prior.2);
+            poisoned_names.insert(username.to_string());
+            poisoned_uids.insert(uid);
+            continue;
+        }
+        sig_by_name.insert(username.to_string(), signature.clone());
+        sig_by_uid.insert(uid, signature);
         // GECOS is display text other people can influence:
         // sanitise and cap it before it reaches the window.
         let gecos_name = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
@@ -293,6 +388,7 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             false,
         ));
     }
+    users.retain(|u| !poisoned_names.contains(&u.username) && !poisoned_uids.contains(&u.uid));
     users.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.username.cmp(&b.username)));
     users.truncate(MAX_PASSWD_USERS);
     users
@@ -393,8 +489,15 @@ pub fn parse_desktop_session(
     if !is_valid_session_id(id)
         || content.len() as u64 > MAX_DESKTOP_BYTES
         || source.len() > 1024
-        || source.chars().any(|c| c.is_control())
+        || source
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
     {
+        return None;
+    }
+    // CRLF is not the shape session writers emit; lines()
+    // stripping CR would launder Exec/NoDisplay values.
+    if content.contains('\r') {
         return None;
     }
     let mut in_entry = false;
@@ -402,6 +505,10 @@ pub fn parse_desktop_session(
     let (mut name, mut exec) = (None::<String>, String::new());
     let mut seen_exec = false;
     let mut seen_type = false;
+    // Raw first values of recognized keys: an identical duplicate
+    // is one declaration, a differing duplicate is a splice.
+    // (Type is stricter: exactly one, enforced below.)
+    let mut seen_recognized: Vec<(&str, String)> = Vec::new();
     for raw in content.lines() {
         if raw.chars().count() > MAX_LINE_CHARS {
             // An overlong line inside [Desktop Entry] could
@@ -413,17 +520,21 @@ pub fn parse_desktop_session(
             }
             continue;
         }
-        let line = raw.trim();
+        // ASCII space/tab padding only: Unicode whitespace is not
+        // padding session writers emit and must not trim-launder
+        // a group/key/value into a trusted identity.
+        let line = raw.trim_matches(|c| c == ' ' || c == '\t');
         if line.starts_with('[') {
-            if line == "[Desktop Entry]" {
-                // Duplicate group merges two declarations
-                // (proof14, mirroring crabby-shell).
+            in_entry = line == "[Desktop Entry]";
+            if in_entry {
+                // A second [Desktop Entry] group must not splice
+                // one identity's Name with another group's Exec
+                // (proof14; launcher parity, proof118).
                 if seen_entry_group {
                     return None;
                 }
                 seen_entry_group = true;
             }
-            in_entry = line == "[Desktop Entry]";
             continue;
         }
         if !in_entry || line.is_empty() || line.starts_with('#') {
@@ -434,22 +545,37 @@ pub fn parse_desktop_session(
         // malformed first `Hidden`/`Exec`/`Type` declaration
         // hide behind a later valid duplicate.
         let Some((key, value)) = line.split_once('=') else {
+            // A malformed in-entry line (`NoDisplay true`) must
+            // not be skipped into a shown session.
             return None;
         };
-        let (key, value) = (key.trim(), value.trim());
-        match key {
-            // Duplicate singleton keys refuse (proof14):
-            // other readers may resolve them differently.
-            "Name" => {
-                if name.is_some() {
+        let (key, value) = (
+            key.trim_matches(|c| c == ' ' || c == '\t'),
+            value.trim_matches(|c| c == ' ' || c == '\t'),
+        );
+        // A format-char-spoofed key (`NoDisplay<ZWSP>=true`)
+        // is not an unknown key to ignore: it poisons the file
+        // instead of showing a session meant to be hidden.
+        if key
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        {
+            return None;
+        }
+        if matches!(key, "Name" | "Exec" | "Type" | "NoDisplay" | "Hidden") {
+            if let Some((_, first)) = seen_recognized.iter().find(|(k, _)| *k == key) {
+                // Type is exactly-one (proof11): even an
+                // identical repeat is not a session entry.
+                if first != value || key == "Type" {
                     return None;
                 }
-                name = Some(sanitize_display_text(value, 80));
+                continue;
             }
-            "Exec" => {
-                if seen_exec {
-                    return None;
-                }
+            seen_recognized.push((key, value.to_string()));
+        }
+        match key {
+            "Name" if name.is_none() => name = Some(sanitize_display_text(value, 80)),
+            "Exec" if !seen_exec => {
                 // First value wins even when empty: a later
                 // duplicate must not supply a command the file
                 // first omitted. Model text only, never
@@ -487,9 +613,10 @@ pub fn parse_desktop_session(
             // must name a present executable, or the session
             // is not startable and must not be listed.
             "TryExec" if !tryexec_present(value) => return None,
-            // Fail safe: anything but an explicit `false` hides
-            // the session (`true`, `1`, garbage alike).
-            "NoDisplay" | "Hidden" if !value.eq_ignore_ascii_case("false") => return None,
+            // Fail safe: anything but the exact boolean `false`
+            // hides the session (`true`, `FALSE`, `1`, garbage
+            // alike; launcher parity).
+            "NoDisplay" | "Hidden" if value != "false" => return None,
             _ => {}
         }
     }
@@ -530,26 +657,51 @@ fn desktop_session_is_hidden(content: &str) -> bool {
         // resurrects. The whole file is already capped at
         // MAX_DESKTOP_BYTES, so trimming every line is
         // bounded; a padded section header trims the same way.
+        // An overlong line merely mentioning a hide key
+        // in-entry also masks (proof171), rather than
+        // resurrecting a lower-priority copy.
+        if raw.chars().count() > MAX_LINE_CHARS
+            && in_entry
+            && (raw.contains("NoDisplay") || raw.contains("Hidden"))
+        {
+            return true;
+        }
+        // Fail-closed masking recognises the group even under
+        // Unicode padding the strict parser refuses.
         let line = raw.trim();
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
             continue;
         }
-        if !in_entry {
+        if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
             // A malformed bare hide/restrict declaration
-            // still masks (proof16): it must not resurrect
-            // the lower-priority duplicate.
-            if matches!(line, "NoDisplay" | "Hidden" | "OnlyShowIn" | "NotShowIn") {
+            // still masks (proof16: bare `OnlyShowIn`/
+            // `NotShowIn` too; main: `NoDisplay true` form),
+            // rather than resurrecting the lower-priority
+            // copy.
+            let word = line.split_whitespace().next().unwrap_or("");
+            if matches!(word, "NoDisplay" | "Hidden" | "OnlyShowIn" | "NotShowIn") {
                 return true;
             }
             continue;
         };
-        let key = key.trim();
-        if (matches!(key, "NoDisplay" | "Hidden") && !value.trim().eq_ignore_ascii_case("false"))
-            || matches!(key, "OnlyShowIn" | "NotShowIn")
+        // Format/whitespace-spoofed hide keys mask too, and only
+        // the exact ASCII-padded `false` is an explicit unhide.
+        // OnlyShowIn/NotShowIn restrictions mask as well
+        // (proof15): a restricted higher-priority session must
+        // not resurrect the lower-priority copy.
+        let cleaned: String = key
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace() && !crabby_auth::is_format_spoof(*c))
+            .collect();
+        let value = value
+            .trim_end_matches('\r')
+            .trim_matches(|c| c == ' ' || c == '\t');
+        if (matches!(cleaned.as_str(), "NoDisplay" | "Hidden") && value != "false")
+            || matches!(cleaned.as_str(), "OnlyShowIn" | "NotShowIn")
         {
             return true;
         }
@@ -848,6 +1000,8 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
     #[test]
     fn desktop_session_first_wins_and_fail_safe_hiding() {
         // Duplicate singletons refuse (proof14).
+        // Differing duplicate recognized keys are a splice
+        // (proof171), not first-wins identity.
         let dup =
             "[Desktop Entry]\nType=Application\nName=Real\nName=Spoofed\nExec=real\nExec=evil\n";
         assert!(parse_desktop_session("real", dup, SessionKind::Wayland, "/x").is_none());
@@ -1030,7 +1184,29 @@ leadzero:x:01003:1003:Lead:/home/lead:/bin/bash
 ";
         let users = parse_passwd(content);
         let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
-        assert_eq!(names, ["alice"]);
+        assert!(
+            names.is_empty(),
+            "differing duplicate uid poisons both (proof171): {names:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_passwd_gid_home_and_no_trim() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+badgid:x:1001:banana:Bad:/home/bad:/bin/bash
+leadgid:x:1002:01002:Lead:/home/lead:/bin/bash
+relhome:x:1003:1003:Rel:relative/home:/bin/bash
+emptyhome:x:1004:1004:Empty::/bin/bash
+ leadspace:x:1005:1005:Lead:/home/lead:/bin/bash
+trailspace:x:1006:1006:Trail:/home/trail:/bin/bash \n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["good"]);
     }
 }
 
@@ -1217,9 +1393,11 @@ mod proof7_tests {
                        dave:x:1002:1002:Dave:/home/dave:/bin/bash\n";
         let users = parse_passwd(content);
         assert!(users.iter().all(|u| u.username != "alice"), "{users:?}");
-        // bob (first uid 1001, valid) is offered; mallory shadowed.
-        assert_eq!(users.len(), 1);
-        assert_eq!(users[0].username, "bob");
+        // Union chief-call: bob/mallory are two differing valid
+        // rows sharing uid 1001, so main's duplicate poisoning
+        // (proof171) removes BOTH -- stricter than proof7's
+        // first-valid-row-wins pin, which this updates.
+        assert!(users.is_empty(), "{users:?}");
         assert!(
             users.iter().all(|u| u.username != "dave"),
             "uid shadowed by filtered row: {users:?}"
@@ -1304,6 +1482,44 @@ mod proof14_tests {
             assert!(
                 parse_desktop_session("real", text, SessionKind::Wayland, "/x").is_none(),
                 "duplicate merged: {text:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_passwd_and_desktop_strict() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+locked:!:1001:1001:Locked:/home/locked:/bin/bash
+lockedhash:!$6$abc:1002:1002:LH:/home/lh:/bin/bash
+nopass::1003:1003:NP:/home/np:/bin/bash
+dotdot:x:1004:1004:DD:/home/../etc:/bin/bash
+dblslash:x:1005:1005:DS://home/ds:/bin/bash
+trailhome:x:1006:1006:TH:/home/th/:/bin/bash
+metashell:x:1007:1007:MS:/home/ms:/bin/evil;rm/bash
+dotshell2:x:1008:1008:DS2:/home/ds2:/bin/bash.
+crlf:x:1009:1009:CR:/home/cr:/bin/bash\r
+";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(
+            names,
+            ["good"],
+            "locked/passwordless/traversing/metachar rows refused"
+        );
+        // Session id trailing punctuation and Exec invisible/NBSP tricks.
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\n";
+        assert!(parse_desktop_session("x.", ok, SessionKind::Wayland, "/x").is_none());
+        assert!(parse_desktop_session("x-", ok, SessionKind::Wayland, "/x").is_none());
+        for exec in ["x\u{2800}--flag", "x\u{a0}--flag", "x\u{2061}"] {
+            let text = format!("[Desktop Entry]\nType=Application\nName=X\nExec={exec}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::Wayland, "/x").is_none(),
+                "Exec {exec:?}"
             );
         }
     }
@@ -1566,5 +1782,159 @@ mod proof24_tests {
             parsed.is_none(),
             "setuid TryExec/Exec proved a session startable"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_locked_star_and_source_spoof() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+star:*:1001:1001:Star:/home/star:/bin/bash
+starlk:*LK*:1002:1002:SL:/home/sl:/bin/bash
+";
+        let users = parse_passwd(content);
+        assert_eq!(
+            users
+                .iter()
+                .map(|u| u.username.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\n";
+        assert!(
+            parse_desktop_session("x", ok, SessionKind::Wayland, "/x/\u{202e}evil.desktop")
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_duplicate_group_and_exact_bool() {
+        // Pin: ordinary session, explicit exact false shown.
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\nNoDisplay=false\nHidden=false\n";
+        assert!(parse_desktop_session("x", ok, SessionKind::Wayland, "/x").is_some());
+        // A second [Desktop Entry] group must not splice one
+        // identity's Name with another group's Exec (launcher
+        // parity, proof118).
+        for text in [
+            "[Desktop Entry]\nType=Application\nName=Trusted\n[Desktop Action a]\nExec=action\n[Desktop Entry]\nExec=evil\n",
+            "[Desktop Entry]\nType=Application\nName=Trusted\nExec=trusted\n[Desktop Entry]\nName=Evil\nExec=evil\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::Wayland, "/x").is_none(),
+                "{text:?}"
+            );
+        }
+        // Boolean values are exact true/false (launcher parity):
+        // FALSE/False are malformed, not an explicit unhide.
+        for v in ["FALSE", "False", "fAlSe"] {
+            let text =
+                format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay={v}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "NoDisplay={v}"
+            );
+            // And it masks a lower-priority copy instead of
+            // resurrecting it.
+            assert!(desktop_session_is_hidden(&text), "NoDisplay={v}");
+        }
+        // CRLF is not desktop-file shape the writer emits; it
+        // must not launder Exec/NoDisplay values.
+        let crlf = "[Desktop Entry]\r\nType=Application\r\nName=X\r\nExec=x\r\nNoDisplay=false\r\n";
+        assert!(parse_desktop_session("x", crlf, SessionKind::X11, "/x").is_none());
+        // Format-char-spoofed hide keys poison instead of being
+        // ignored into a shown session.
+        for key in ["NoDisplay\u{200b}", "Hidden\u{feff}", "No\u{2060}Display"] {
+            let text = format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\n{key}=true\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "{key:?}"
+            );
+            assert!(desktop_session_is_hidden(&text), "{key:?}");
+        }
+        // A malformed in-entry line (no '=') that names a hide
+        // key must not be skipped into a shown session.
+        let malformed = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay true\n";
+        assert!(parse_desktop_session("x", malformed, SessionKind::X11, "/x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof171_tests {
+    use super::*;
+
+    #[test]
+    fn proof171_desktop_unicode_padding_and_duplicate_splice() {
+        // ASCII space/tab padding is desktop-file shape (pin).
+        let ok = " [Desktop Entry]\t\n Type = Application \n Name = X \n\tExec\t=\tx-session\t\nNoDisplay = false\n";
+        assert!(parse_desktop_session("x", ok, SessionKind::X11, "/x").is_some());
+        // Unicode whitespace is not padding writers emit: it must
+        // not be trim-laundered into a group/key/value identity.
+        for text in [
+            "\u{a0}[Desktop Entry]\nType=Application\nName=X\nExec=x\n",
+            "[Desktop Entry]\nType=Application\n\u{2003}Name=X\nExec=x\n",
+            "[Desktop Entry]\nType=Application\nName\u{a0}=X\nExec=x\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=\u{a0}false\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=\u{2003}x\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::X11, "/x").is_none(),
+                "{text:?}"
+            );
+        }
+        // Identical duplicates are one declaration (pin); a
+        // differing duplicate recognized key is a splice, not
+        // first-wins identity.
+        let same = "[Desktop Entry]\nName=X\nName=X\nExec=x\nExec=x\nType=Application\nNoDisplay=false\nNoDisplay=false\n";
+        assert!(parse_desktop_session("x", same, SessionKind::X11, "/x").is_some());
+        for text in [
+            "[Desktop Entry]\nType=Application\nName=Real\nName=Spoofed\nExec=x\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=real\nExec=evil\n",
+            "[Desktop Entry]\nName=X\nExec=x\nType=Application\nType=Link\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::X11, "/x").is_none(),
+                "{text:?}"
+            );
+        }
+        // Hidden masking is fail-closed even when the hiding file
+        // is itself malformed: Unicode-padded group, overlong
+        // hide line, and a non-exact false must mask a lower copy.
+        let pad = " ".repeat(5000);
+        for text in [
+            "\u{a0}[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\n".to_string(),
+            format!("[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true{pad}\n"),
+            "[Desktop Entry]\nName=X\nExec=x\nNoDisplay=\u{a0}false\n".to_string(),
+        ] {
+            assert!(desktop_session_is_hidden(&text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn proof171_passwd_duplicate_identity_poisons_both() {
+        let content = "\
+alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+alice:x:1001:1001:Alice2:/home/alice2:/bin/zsh\n\
+bob:x:1002:1002:Bob:/home/bob:/bin/bash\n\
+carol:x:1002:1002:Carol:/home/carol:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n\
+erin:x:1004:1004:Erin:/home/erin:/bin/bash\n\
+erin:x:1004:1004:Erin Other:/home/erin:/bin/bash\n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(
+            names,
+            ["dave", "erin"],
+            "differing duplicates poison, identical/GECOS-only keep first"
+        );
+        assert_eq!(users[1].display_name, "Erin");
     }
 }

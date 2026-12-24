@@ -78,6 +78,10 @@ fn finite_in21(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
 }
 
+fn ok21(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
+}
+
 fn positive21(value: f64, hi: f64) -> bool {
     finite_in21(value, f64::MIN_POSITIVE, hi)
 }
@@ -148,7 +152,8 @@ pub fn pulsar_characteristic_age_years21(period_secs: f64, pdot: f64) -> Option<
     if !positive21(period_secs, 1.0e6) || !positive21(pdot, 1.0e-3) {
         return None;
     }
-    Some(period_secs / (2.0 * pdot) / JULIAN_YEAR_SECS21)
+    let age = period_secs / (2.0 * pdot) / JULIAN_YEAR_SECS21;
+    age.is_finite().then_some(age)
 }
 
 /// Equatorial surface magnetic field estimate in gauss:
@@ -158,7 +163,9 @@ pub fn pulsar_surface_field_gauss21(period_secs: f64, pdot: f64) -> Option<f64> 
     if !positive21(period_secs, 1.0e6) || !positive21(pdot, 1.0e-3) {
         return None;
     }
-    Some(3.2e19 * (period_secs * pdot).sqrt())
+    // Split the sqrt: period * pdot underflows to 0 for
+    // tiny periods although the field is representable.
+    Some(3.2e19 * period_secs.sqrt() * pdot.sqrt())
 }
 
 /// Spin-down luminosity in watts, `4 pi^2 I Pdot / P^3`,
@@ -262,10 +269,20 @@ pub fn pulsar_age_for_braking21(
         if birth_period_secs <= 0.0 {
             return None;
         }
-        period_secs / pdot * (period_secs / birth_period_secs).ln()
+        // ln1p((P - P0)/P0): the formed ratio rounds
+        // before the log when P0 is close to P.
+        period_secs / pdot * ((period_secs - birth_period_secs) / birth_period_secs).ln_1p()
     } else if braking_index > 1.0 {
+        // -expm1((n-1) ln(P0/P)) with the log in ln1p
+        // form, instead of 1 - (P0/P)^(n-1) cancelling
+        // when P0 is close to P.
+        let log_ratio = if birth_period_secs > 0.0 {
+            -((period_secs - birth_period_secs) / birth_period_secs).ln_1p()
+        } else {
+            f64::NEG_INFINITY
+        };
         period_secs / ((braking_index - 1.0) * pdot)
-            * (1.0 - (birth_period_secs / period_secs).powf(braking_index - 1.0))
+            * (-((braking_index - 1.0) * log_ratio).exp_m1())
     } else {
         return None;
     };
@@ -286,8 +303,14 @@ pub fn pulsar_light_cylinder_m21(period_secs: f64) -> Option<f64> {
 /// 0.2 (the exact line is model-dependent, so only the
 /// parameter itself is reported).
 pub fn pulsar_death_parameter21(period_secs: f64, pdot: f64) -> Option<f64> {
-    let field = pulsar_surface_field_gauss21(period_secs, pdot)?;
-    Some(field / 1.0e12 / (period_secs * period_secs))
+    if !positive21(period_secs, 1.0e6) || !positive21(pdot, 1.0e-3) {
+        return None;
+    }
+    // (B / 1e12) / P^2 = 3.2e7 sqrt(pdot) / P^(3/2),
+    // ordered so neither P^2 nor the field underflows
+    // before the division rescales it.
+    let value = 3.2e7 / period_secs * (pdot.sqrt() / period_secs.sqrt());
+    value.is_finite().then_some(value)
 }
 
 /// A pulsar's derived spin-down state.
@@ -396,7 +419,11 @@ pub fn pulsar_phase21(
         return None;
     }
     let elapsed = unix_secs.checked_sub(epoch_unix)? as f64;
-    Some((phase_at_epoch + elapsed / period_secs).rem_euclid(1.0))
+    let quotient = elapsed / period_secs;
+    if !quotient.is_finite() {
+        return None;
+    }
+    Some((phase_at_epoch + quotient).rem_euclid(1.0))
 }
 
 /// Unix time (fractional seconds) of the next pulse at or
@@ -427,8 +454,19 @@ pub fn pulse_toa_residual_secs21(
         return None;
     }
     let raw = observed_unix - predicted_unix;
-    let wrapped = raw - period_secs * (raw / period_secs).round();
-    Some(wrapped)
+    // Preserve the proof-11 refusal when the pulse count
+    // itself is unrepresentable (quotient overflow).
+    if !raw.is_finite() || !(raw / period_secs).is_finite() {
+        return None;
+    }
+    // Exact remainder, not raw - P*round(raw/P): when P is
+    // far below the f64 spacing at |raw| the product form
+    // lands many periods outside (-P/2, P/2] (proof 14).
+    let mut wrapped = raw.rem_euclid(period_secs);
+    if wrapped > period_secs / 2.0 {
+        wrapped -= period_secs;
+    }
+    wrapped.is_finite().then_some(wrapped)
 }
 
 /// Remaining fractional frequency offset `elapsed_days`
@@ -584,7 +622,8 @@ pub fn density_ratio_from_pulsation21(
     if !positive21(pulsation_constant_days, 1.0e3) || !positive21(period_days, 1.0e5) {
         return None;
     }
-    Some((pulsation_constant_days / period_days).powi(2))
+    let ratio = (pulsation_constant_days / period_days).powi(2);
+    ratio.is_finite().then_some(ratio)
 }
 
 /// Roche-lobe radius as a fraction of the orbital
@@ -595,7 +634,7 @@ pub fn roche_lobe_fraction21(mass_ratio: f64) -> Option<f64> {
         return None;
     }
     let q23 = mass_ratio.powf(2.0 / 3.0);
-    Some(0.49 * q23 / (0.6 * q23 + (1.0 + mass_ratio.powf(1.0 / 3.0)).ln()))
+    Some(0.49 * q23 / (0.6 * q23 + mass_ratio.powf(1.0 / 3.0).ln_1p()))
 }
 
 // ---------- cosmological time (Lambda-CDM) ----------
@@ -650,8 +689,19 @@ impl Cosmology21 {
     }
 
     /// Curvature density parameter (positive = open).
+    /// Forged density parameters (non-finite or outside
+    /// their accepted ranges) read NaN, never a plausible
+    /// curvature or an infinity (proof 24); a finite
+    /// out-of-valid-range sum still reads its true value.
     pub fn omega_k21(&self) -> f64 {
-        1.0 - self.omega_m - self.omega_lambda - self.omega_r
+        if nonnegative21(self.omega_m, 2.0)
+            && nonnegative21(self.omega_lambda, 2.0)
+            && nonnegative21(self.omega_r, 0.1)
+        {
+            1.0 - self.omega_m - self.omega_lambda - self.omega_r
+        } else {
+            f64::NAN
+        }
     }
 }
 
@@ -659,21 +709,70 @@ fn cosmo_ok21(cosmo: Cosmology21) -> Option<Cosmology21> {
     cosmo.valid21().then_some(cosmo)
 }
 
-/// Simpson integral of `f` over `[lo, hi]` with a fixed,
-/// bounded number of segments. Deterministic; the caller
-/// guarantees `f` is finite on the closed interval.
-fn simpson21<F: Fn(f64) -> f64>(f: F, lo: f64, hi: f64, segments: usize) -> f64 {
-    if hi <= lo {
-        return 0.0;
+/// Adaptive Simpson integral with an evaluation budget.
+/// `None` when the budget or depth runs out before the
+/// error estimate meets `eps`, or a sample is non-finite:
+/// refusing beats a fabricated fixed-grid sum (proof
+/// round 7: fixed grids fabricated particle horizons and
+/// age-replacement lengths when the integrand's scale was
+/// far from the interval's).
+fn adaptive_simpson21<F: Fn(f64) -> f64>(f: &F, lo: f64, hi: f64, eps: f64) -> Option<f64> {
+    if !(hi > lo) || !(eps > 0.0) {
+        return None;
     }
-    let n = segments.clamp(2, 65_536) & !1;
-    let h = (hi - lo) / n as f64;
-    let mut sum = f(lo) + f(hi);
-    for i in 1..n {
-        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
-        sum += weight * f(lo + h * i as f64);
+    let (fa, fb) = (f(lo), f(hi));
+    let mid = 0.5 * (lo + hi);
+    let fm = f(mid);
+    if !fa.is_finite() || !fb.is_finite() || !fm.is_finite() {
+        return None;
     }
-    sum * h / 3.0
+    let whole = (hi - lo) / 6.0 * (fa + 4.0 * fm + fb);
+    let mut budget = 100_000usize;
+    adaptive_simpson_rec21(f, lo, hi, eps, whole, fa, fm, fb, 80, &mut budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adaptive_simpson_rec21<F: Fn(f64) -> f64>(
+    f: &F,
+    lo: f64,
+    hi: f64,
+    eps: f64,
+    whole: f64,
+    fa: f64,
+    fm: f64,
+    fb: f64,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<f64> {
+    let mid = 0.5 * (lo + hi);
+    let (lm, rm) = (0.5 * (lo + mid), 0.5 * (mid + hi));
+    if *budget < 2 {
+        return None;
+    }
+    *budget -= 2;
+    let (flm, frm) = (f(lm), f(rm));
+    if !flm.is_finite() || !frm.is_finite() {
+        return None;
+    }
+    let left = (mid - lo) / 6.0 * (fa + 4.0 * flm + fm);
+    let right = (hi - mid) / 6.0 * (fm + 4.0 * frm + fb);
+    let delta = left + right - whole;
+    // Relative criterion, eps not halved per level: the
+    // integrand's support can be 15 orders of magnitude
+    // narrower than the interval (age replacement at
+    // replace_at=1e15, eta=1), and halving eps down that
+    // path demands impossible local accuracy and exhausts
+    // the budget on a smooth integrand.
+    let tol = 15.0 * eps * (1.0 + (left + right).abs());
+    if depth == 0 {
+        return (delta.abs() <= tol).then_some(left + right + delta / 15.0);
+    }
+    if delta.abs() <= tol {
+        return Some(left + right + delta / 15.0);
+    }
+    let l = adaptive_simpson_rec21(f, lo, mid, eps, left, fa, flm, fm, depth - 1, budget)?;
+    let r = adaptive_simpson_rec21(f, mid, hi, eps, right, fm, frm, fb, depth - 1, budget)?;
+    Some(l + r)
 }
 
 /// Hubble time `1 / H0` in gigayears. H0 = 67.4 gives
@@ -684,7 +783,9 @@ pub fn hubble_time_gyr21(h0_km_s_mpc: f64) -> Option<f64> {
     }
     // 1 Mpc in km / H0 = seconds; convert to Gyr.
     let mpc_km = PARSEC_M21 * 1.0e6 / 1_000.0;
-    Some(mpc_km / h0_km_s_mpc / JULIAN_YEAR_SECS21 / 1.0e9)
+    // A merely positive H0 can overflow to Some(inf)
+    // (proof 18); refuse non-finite results.
+    ok21(mpc_km / h0_km_s_mpc / JULIAN_YEAR_SECS21 / 1.0e9)
 }
 
 /// Hubble distance `c / H0` in megaparsecs.
@@ -692,7 +793,7 @@ pub fn hubble_distance_mpc21(h0_km_s_mpc: f64) -> Option<f64> {
     if !positive21(h0_km_s_mpc, 1_000.0) {
         return None;
     }
-    Some(SPEED_OF_LIGHT21 / 1_000.0 / h0_km_s_mpc)
+    ok21(SPEED_OF_LIGHT21 / 1_000.0 / h0_km_s_mpc)
 }
 
 /// Critical density today in kg/m^3, `3 H0^2 / (8 pi G)`.
@@ -704,7 +805,9 @@ pub fn critical_density_kg_m3_21(h0_km_s_mpc: f64) -> Option<f64> {
     }
     const G: f64 = 6.674_30e-11;
     let h0_si = h0_km_s_mpc * 1_000.0 / (PARSEC_M21 * 1.0e6);
-    Some(3.0 * h0_si * h0_si / (8.0 * std::f64::consts::PI * G))
+    // Underflow to a false exact zero is refused too:
+    // critical density is never 0 for H0 > 0.
+    ok21(3.0 * h0_si * h0_si / (8.0 * std::f64::consts::PI * G)).filter(|v| *v > 0.0)
 }
 
 /// Dimensionless expansion rate `E(z) = H(z) / H0`.
@@ -744,8 +847,218 @@ pub fn redshift_of_scale_factor21(scale_factor: f64) -> Option<f64> {
     if !positive21(scale_factor, 1.0e6) {
         return None;
     }
-    let z = 1.0 / scale_factor - 1.0;
+    // (1 - a)/a, not 1/a - 1 (cancels near a = 1).
+    let z = (1.0 - scale_factor) / scale_factor;
     finite_in21(z, -0.999_999, MAX_REDSHIFT21).then_some(z)
+}
+
+/// `E(a)^2 * a^2` as a polynomial in scale factor:
+/// `omega_r + omega_m a + omega_k a^2 + omega_lambda a^4`.
+/// Its sign decides whether the expansion rate is real.
+fn cosmo_inside21(cosmo: &Cosmology21, a: f64) -> f64 {
+    cosmo.omega_r + cosmo.omega_m * a + cosmo.omega_k21() * a * a + cosmo.omega_lambda * a.powi(4)
+}
+
+/// Whether `cosmo_inside21` stays positive on `(lo, hi]`
+/// (and at `lo` when `lo > 0`). Only `omega_k` can be
+/// negative, so the derivative `omega_m + 2 omega_k a +
+/// 4 omega_lambda a^3` changes monotonicity at most once;
+/// checking endpoints and derivative roots is exact. The
+/// old integrands zeroed the integrand where the inside
+/// went negative and reported a finite distance/age for a
+/// universe whose expansion rate is imaginary there
+/// (proof round 7).
+fn cosmo_inside_positive21(cosmo: &Cosmology21, lo: f64, hi: f64) -> bool {
+    let ok = cosmo.omega_k21();
+    let deriv = |a: f64| cosmo.omega_m + 2.0 * ok * a + 4.0 * cosmo.omega_lambda * a.powi(3);
+    let mut points = vec![hi];
+    if lo > 0.0 {
+        points.push(lo);
+    }
+    // Split where the derivative's own derivative
+    // (2 omega_k + 12 omega_lambda a^2) changes sign.
+    let mut bounds = vec![lo, hi];
+    if ok < 0.0 && cosmo.omega_lambda > 0.0 {
+        let split = (-ok / (6.0 * cosmo.omega_lambda)).sqrt();
+        if split > lo && split < hi {
+            bounds = vec![lo, split, hi];
+        }
+    }
+    for w in bounds.windows(2) {
+        let (mut a, mut b) = (w[0], w[1]);
+        let (da, db) = (deriv(a), deriv(b));
+        if da == 0.0 && a > lo {
+            points.push(a);
+        }
+        if da * db < 0.0 {
+            for _ in 0..100 {
+                let mid = 0.5 * (a + b);
+                if deriv(a) * deriv(mid) <= 0.0 {
+                    b = mid;
+                } else {
+                    a = mid;
+                }
+            }
+            points.push(0.5 * (a + b));
+        }
+    }
+    points.iter().all(|&a| cosmo_inside21(cosmo, a) > 0.0)
+}
+
+/// `1 / sqrt(omega_m e^s + omega_r e^2s + omega_k +
+/// omega_lambda e^-2s)`: the comoving-distance integrand
+/// under `a = e^-s`. Log-factored so neither `e^2s` nor a
+/// subnormal density over/underflows at large `s` (the
+/// transition where a tiny component takes over can sit
+/// at s ~ 350-750).
+fn cosmo_g21(cosmo: &Cosmology21, s: f64) -> f64 {
+    let mut logs: Vec<f64> = Vec::new();
+    if cosmo.omega_m > 0.0 {
+        logs.push(cosmo.omega_m.ln() + s);
+    }
+    if cosmo.omega_r > 0.0 {
+        logs.push(cosmo.omega_r.ln() + 2.0 * s);
+    }
+    if cosmo.omega_lambda > 0.0 {
+        logs.push(cosmo.omega_lambda.ln() - 2.0 * s);
+    }
+    let ok = cosmo.omega_k21();
+    let m = logs.iter().copied().fold(
+        if ok != 0.0 {
+            ok.abs().ln()
+        } else {
+            f64::NEG_INFINITY
+        },
+        f64::max,
+    );
+    if !m.is_finite() {
+        return f64::NAN;
+    }
+    let scaled: f64 = logs.iter().map(|&l| (l - m).exp()).sum::<f64>() + ok * (-m).exp();
+    if scaled <= 0.0 {
+        return f64::NAN;
+    }
+    (-0.5 * m).exp() / scaled.sqrt()
+}
+
+/// Tail bound for `integral_S^inf cosmo_g21 ds` once
+/// `omega_m e^S + omega_r e^2S >= 2 |omega_k|`, else
+/// infinity. Log-domain throughout.
+fn cosmo_g_tail21(cosmo: &Cosmology21, s: f64) -> f64 {
+    let ok = cosmo.omega_k21().abs();
+    let dominates = ok == 0.0
+        || (cosmo.omega_m > 0.0 && cosmo.omega_m.ln() + s >= (2.0 * ok).ln())
+        || (cosmo.omega_r > 0.0 && cosmo.omega_r.ln() + 2.0 * s >= (2.0 * ok).ln());
+    if !dominates {
+        return f64::INFINITY;
+    }
+    // g(s') <= sqrt(2) / sqrt(omega_m e^s' + omega_r e^2s')
+    // for s' >= s; bound by either term alone.
+    let mut bound = f64::INFINITY;
+    if cosmo.omega_m > 0.0 {
+        bound =
+            bound.min((1.5 * std::f64::consts::LN_2 - s / 2.0 - 0.5 * cosmo.omega_m.ln()).exp());
+    }
+    if cosmo.omega_r > 0.0 {
+        bound = bound.min((0.5 * std::f64::consts::LN_2 - s - 0.5 * cosmo.omega_r.ln()).exp());
+    }
+    bound
+}
+
+/// Integral of `weight(s) * cosmo_g21(s)` from `start` to
+/// infinity by doubling segments, stopping on the tail
+/// bound. `weight` is 1 (particle horizon) or `e^-s`
+/// (age), selected by `decay`.
+fn cosmo_integral_to_inf21(cosmo: &Cosmology21, start: f64, decay: bool) -> Option<f64> {
+    let integrand = |s: f64| {
+        let g = cosmo_g21(cosmo, s);
+        if decay {
+            (-s).exp() * g
+        } else {
+            g
+        }
+    };
+    let mut total = 0.0;
+    let (mut lo, mut width) = (start, 1.0f64);
+    loop {
+        let hi = lo + width;
+        total += adaptive_simpson21(&integrand, lo, hi, 1.0e-11)?;
+        let mut tail = cosmo_g_tail21(cosmo, hi);
+        if decay {
+            tail *= (-hi).exp();
+        }
+        if tail < 1.0e-12 * (1.0 + total.abs()) {
+            return total.is_finite().then_some(total);
+        }
+        if hi > 4_096.0 {
+            return None;
+        }
+        lo = hi;
+        width *= 2.0;
+    }
+}
+
+/// Whether the event-horizon inside polynomial
+/// `omega_lambda + omega_k u^2 + omega_m u^3 +
+/// omega_r u^4` stays positive on `[0, 1]`. Its
+/// derivative is `u (2 omega_k + 3 omega_m u +
+/// 4 omega_r u^2)`, so critical points are `u = 0` and
+/// the quadratic's roots.
+fn event_inside_positive21(cosmo: &Cosmology21) -> bool {
+    let ok = cosmo.omega_k21();
+    let h = |u: f64| {
+        cosmo.omega_lambda + ok * u * u + cosmo.omega_m * u.powi(3) + cosmo.omega_r * u.powi(4)
+    };
+    let mut points = vec![0.0, 1.0];
+    let (a, b, c) = (4.0 * cosmo.omega_r, 3.0 * cosmo.omega_m, 2.0 * ok);
+    if a > 0.0 {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            for root in [
+                (-b - disc.sqrt()) / (2.0 * a),
+                (-b + disc.sqrt()) / (2.0 * a),
+            ] {
+                if root > 0.0 && root < 1.0 {
+                    points.push(root);
+                }
+            }
+        }
+    } else if b > 0.0 {
+        let root = -c / b;
+        if root > 0.0 && root < 1.0 {
+            points.push(root);
+        }
+    }
+    points.iter().all(|&u| h(u) > 0.0)
+}
+
+/// Event-horizon integrand in `s` (see
+/// `event_horizon_mpc21`), log-factored like `cosmo_g21`.
+fn event_g21(cosmo: &Cosmology21, s: f64) -> f64 {
+    let mut logs: Vec<f64> = vec![cosmo.omega_lambda.ln() + 2.0 * s];
+    if cosmo.omega_m > 0.0 {
+        logs.push(cosmo.omega_m.ln() - s);
+    }
+    if cosmo.omega_r > 0.0 {
+        logs.push(cosmo.omega_r.ln() - 2.0 * s);
+    }
+    let ok = cosmo.omega_k21();
+    let m = logs.iter().copied().fold(
+        if ok != 0.0 {
+            ok.abs().ln()
+        } else {
+            f64::NEG_INFINITY
+        },
+        f64::max,
+    );
+    if !m.is_finite() {
+        return f64::NAN;
+    }
+    let scaled: f64 = logs.iter().map(|&l| (l - m).exp()).sum::<f64>() + ok * (-m).exp();
+    if scaled <= 0.0 {
+        return f64::NAN;
+    }
+    (-0.5 * m).exp() / scaled.sqrt()
 }
 
 /// Age of the universe at redshift `z` in gigayears, by
@@ -754,25 +1067,23 @@ pub fn redshift_of_scale_factor21(scale_factor: f64) -> Option<f64> {
 /// 5.9 Gyr at z = 1.
 pub fn age_at_redshift_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
+    // Without matter or radiation the age integral
+    // diverges at a=0 (de Sitter-like): a finite Simpson
+    // sum would be a fabricated age.
+    if cosmo.omega_m == 0.0 && cosmo.omega_r == 0.0 {
+        return None;
+    }
     if !nonnegative21(redshift, MAX_REDSHIFT21) {
         return None;
     }
     let a = 1.0 / (1.0 + redshift);
-    let integrand = |x: f64| {
-        if x <= 0.0 {
-            return 0.0;
-        }
-        let inside = cosmo.omega_m / x
-            + cosmo.omega_r / (x * x)
-            + cosmo.omega_k21()
-            + cosmo.omega_lambda * x * x;
-        if inside <= 0.0 {
-            0.0
-        } else {
-            1.0 / inside.sqrt()
-        }
-    };
-    let dimensionless = simpson21(integrand, 0.0, a, 8_192);
+    if !cosmo_inside_positive21(&cosmo, 0.0, a) {
+        return None;
+    }
+    // a = e^-s: age integral is integral_{ln(1+z)}^inf
+    // e^-s g(s) ds (see cosmo_g21).
+    // ln_1p: (1 + z) rounds to 1 for z below ~1e-16.
+    let dimensionless = cosmo_integral_to_inf21(&cosmo, redshift.ln_1p(), true)?;
     Some(dimensionless * hubble_time_gyr21(cosmo.h0_km_s_mpc)?)
 }
 
@@ -790,18 +1101,16 @@ pub fn lookback_time_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
         return None;
     }
     let a = 1.0 / (1.0 + redshift);
-    let integrand = |x: f64| {
-        let inside = cosmo.omega_m / x
-            + cosmo.omega_r / (x * x)
-            + cosmo.omega_k21()
-            + cosmo.omega_lambda * x * x;
-        if inside <= 0.0 {
-            0.0
-        } else {
-            1.0 / inside.sqrt()
-        }
-    };
-    let dimensionless = simpson21(integrand, a, 1.0, 8_192);
+    if redshift == 0.0 {
+        return Some(0.0);
+    }
+    if !cosmo_inside_positive21(&cosmo, a, 1.0) {
+        return None;
+    }
+    let integrand = |s: f64| (-s).exp() * cosmo_g21(&cosmo, s);
+    // ln_1p: (1 + z) rounds to 1 for z below ~1e-16 and
+    // the integral collapsed to a zero-width interval.
+    let dimensionless = adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)?;
     Some(dimensionless * hubble_time_gyr21(cosmo.h0_km_s_mpc)?)
 }
 
@@ -815,18 +1124,18 @@ pub fn comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64>
         return None;
     }
     let a = 1.0 / (1.0 + redshift);
-    let integrand = |x: f64| {
-        let inside = cosmo.omega_m * x
-            + cosmo.omega_r
-            + cosmo.omega_k21() * x * x
-            + cosmo.omega_lambda * x.powi(4);
-        if inside <= 0.0 {
-            0.0
-        } else {
-            1.0 / inside.sqrt()
-        }
-    };
-    let dimensionless = simpson21(integrand, a, 1.0, 8_192);
+    if redshift == 0.0 {
+        return Some(0.0);
+    }
+    if !cosmo_inside_positive21(&cosmo, a, 1.0) {
+        return None;
+    }
+    // a = e^-s turns the endpoint singularity at a -> 0
+    // (tiny omega_r) into a smooth plateau in s; the old
+    // fixed grid in a fabricated the distance from the
+    // endpoint sample alone (proof round 7).
+    let integrand = |s: f64| cosmo_g21(&cosmo, s);
+    let dimensionless = adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)?;
     Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
 }
 
@@ -883,18 +1192,13 @@ pub fn angular_scale_kpc_per_arcsec21(cosmo: Cosmology21, redshift: f64) -> Opti
 /// Planck parameters, against a 13.8 Gyr age).
 pub fn particle_horizon_mpc21(cosmo: Cosmology21) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
-    let integrand = |x: f64| {
-        let inside = cosmo.omega_m * x
-            + cosmo.omega_r
-            + cosmo.omega_k21() * x * x
-            + cosmo.omega_lambda * x.powi(4);
-        if inside <= 0.0 {
-            0.0
-        } else {
-            1.0 / inside.sqrt()
-        }
-    };
-    let dimensionless = simpson21(integrand, 0.0, 1.0, 8_192);
+    if cosmo.omega_m == 0.0 && cosmo.omega_r == 0.0 {
+        return None;
+    }
+    if !cosmo_inside_positive21(&cosmo, 0.0, 1.0) {
+        return None;
+    }
+    let dimensionless = cosmo_integral_to_inf21(&cosmo, 0.0, false)?;
     Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
 }
 
@@ -907,19 +1211,36 @@ pub fn event_horizon_mpc21(cosmo: Cosmology21) -> Option<f64> {
     if cosmo.omega_lambda <= 0.0 {
         return None;
     }
-    // Substitute u = 1/a over the future integral.
-    let integrand = |u: f64| {
-        let inside = cosmo.omega_m * u.powi(3)
-            + cosmo.omega_r * u.powi(4)
-            + cosmo.omega_k21() * u * u
-            + cosmo.omega_lambda;
-        if inside <= 0.0 {
-            0.0
-        } else {
-            1.0 / inside.sqrt()
+    // u = 1/a over the future integral, then u = e^-s:
+    // integrand 1/sqrt(omega_m e^-s + omega_r e^-2s +
+    // omega_k + omega_lambda e^2s). Refuse when the
+    // inside polynomial dips to zero on [0, 1] instead of
+    // zeroing that region (proof round 7).
+    if !event_inside_positive21(&cosmo) {
+        return None;
+    }
+    let integrand = |s: f64| event_g21(&cosmo, s);
+    let mut dimensionless = 0.0;
+    let (mut lo, mut width) = (0.0f64, 1.0f64);
+    loop {
+        let hi = lo + width;
+        dimensionless += adaptive_simpson21(&integrand, lo, hi, 1.0e-11)?;
+        // Tail: once omega_lambda e^2s >= 2|omega_k| the
+        // integrand is at most sqrt(2) e^-s/sqrt(omega_lambda).
+        let ok = cosmo.omega_k21().abs();
+        let dominates = ok == 0.0 || cosmo.omega_lambda.ln() + 2.0 * hi >= (2.0 * ok).ln();
+        if dominates {
+            let tail = (0.5 * std::f64::consts::LN_2 - hi - 0.5 * cosmo.omega_lambda.ln()).exp();
+            if tail < 1.0e-12 * (1.0 + dimensionless.abs()) {
+                break;
+            }
         }
-    };
-    let dimensionless = simpson21(integrand, 0.0, 1.0, 8_192);
+        if hi > 4_096.0 {
+            return None;
+        }
+        lo = hi;
+        width *= 2.0;
+    }
     Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
 }
 
@@ -939,7 +1260,16 @@ pub fn acceleration_transition_redshift21(cosmo: Cosmology21) -> Option<f64> {
     if cosmo.omega_m <= 0.0 || cosmo.omega_lambda <= 0.0 {
         return None;
     }
-    Some((2.0 * cosmo.omega_lambda / cosmo.omega_m).powf(1.0 / 3.0) - 1.0)
+    // expm1(ln1p((2L - m)/m)/3): powf(..) - 1 cancels
+    // when the transition redshift is near 0.
+    let ratio_minus_one = (2.0 * cosmo.omega_lambda - cosmo.omega_m) / cosmo.omega_m;
+    let log_ratio = if ratio_minus_one.is_finite() {
+        ratio_minus_one.ln_1p()
+    } else {
+        (2.0 * cosmo.omega_lambda).ln() - cosmo.omega_m.ln()
+    };
+    let z = (log_ratio / 3.0).exp_m1();
+    z.is_finite().then_some(z)
 }
 
 /// Matter-radiation equality redshift, `Omega_m/Omega_r - 1`
@@ -949,7 +1279,8 @@ pub fn matter_radiation_equality_redshift21(cosmo: Cosmology21) -> Option<f64> {
     if cosmo.omega_r <= 0.0 {
         return None;
     }
-    Some(cosmo.omega_m / cosmo.omega_r - 1.0)
+    let z = (cosmo.omega_m - cosmo.omega_r) / cosmo.omega_r;
+    z.is_finite().then_some(z)
 }
 
 /// CMB temperature at redshift `z`, `T0 (1+z)` kelvin.
@@ -967,7 +1298,8 @@ pub fn redshift_of_cmb_temperature21(temp_k: f64, t0_k: f64) -> Option<f64> {
     if !positive21(temp_k, 1.0e12) || !positive21(t0_k, 100.0) || temp_k < t0_k {
         return None;
     }
-    Some(temp_k / t0_k - 1.0)
+    let z = (temp_k - t0_k) / t0_k;
+    z.is_finite().then_some(z)
 }
 
 /// Spectroscopic redshift drift in cm/s per decade:
@@ -1012,6 +1344,23 @@ pub struct QueueMetrics21 {
     pub prob_wait: f64,
 }
 
+/// Queue metrics with every field finite; a subnormal
+/// service-arrival gap made w overflow to inf inside a
+/// Some struct (proof 23).
+fn queue_metrics21(metrics: QueueMetrics21) -> Option<QueueMetrics21> {
+    [
+        metrics.utilisation,
+        metrics.mean_in_system,
+        metrics.mean_in_queue,
+        metrics.mean_system_time,
+        metrics.mean_wait_time,
+        metrics.prob_wait,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    .then_some(metrics)
+}
+
 fn rates_ok21(arrival: f64, service: f64) -> bool {
     positive21(arrival, 1.0e12) && positive21(service, 1.0e12)
 }
@@ -1026,8 +1375,11 @@ pub fn mm1_metrics21(arrival: f64, service: f64) -> Option<QueueMetrics21> {
     }
     let rho = arrival / service;
     let w = 1.0 / (service - arrival);
-    let wq = w - 1.0 / service;
-    Some(QueueMetrics21 {
+    // rho / (service - arrival): w - 1/service cancels at
+    // tiny rho, and arrival / (service * (service-arrival))
+    // underflows its denominator at subnormal rates.
+    let wq = rho / (service - arrival);
+    queue_metrics21(QueueMetrics21 {
         utilisation: rho,
         mean_in_system: arrival * w,
         mean_in_queue: arrival * wq,
@@ -1058,12 +1410,17 @@ pub fn mm1_wait_quantile21(arrival: f64, service: f64, p: f64) -> Option<f64> {
     if p <= 1.0 - metrics.utilisation {
         return Some(0.0);
     }
-    Some(-((1.0 - p) / metrics.utilisation).ln() / (service - arrival))
+    // ln1p form: the log argument is 1 - epsilon just
+    // above the idle probability.
+    Some(-(-(p - (1.0 - metrics.utilisation)) / metrics.utilisation).ln_1p() / (service - arrival))
 }
 
 /// Offered load in erlangs, `arrival / service`.
 pub fn offered_load_erlangs21(arrival: f64, service: f64) -> Option<f64> {
-    rates_ok21(arrival, service).then_some(arrival / service)
+    if !rates_ok21(arrival, service) {
+        return None;
+    }
+    ok21(arrival / service)
 }
 
 /// Erlang B blocking probability for `servers` trunks at
@@ -1107,7 +1464,7 @@ pub fn mmc_metrics21(arrival: f64, service: f64, servers: u32) -> Option<QueueMe
     let prob_wait = erlang_c21(servers, offered)?;
     let wq = prob_wait / (servers as f64 * service - arrival);
     let w = wq + 1.0 / service;
-    Some(QueueMetrics21 {
+    queue_metrics21(QueueMetrics21 {
         utilisation: offered / servers as f64,
         mean_in_system: arrival * w,
         mean_in_queue: arrival * wq,
@@ -1138,7 +1495,7 @@ pub fn mmc_wait_quantile21(arrival: f64, service: f64, servers: u32, p: f64) -> 
         return Some(0.0);
     }
     let drain = servers as f64 * service - arrival;
-    Some(-((1.0 - p) / metrics.prob_wait).ln() / drain)
+    Some(-(-(p - (1.0 - metrics.prob_wait)) / metrics.prob_wait).ln_1p() / drain)
 }
 
 /// Smallest server count whose M/M/c service level at wait
@@ -1151,16 +1508,31 @@ pub fn servers_for_service_level21(arrival: f64, service: f64, t: f64, target: f
     {
         return None;
     }
-    let floor = (arrival / service).floor() as u64 + 1;
+    let offered = arrival / service;
+    if !offered.is_finite() || offered >= MAX_SERVERS21 as f64 {
+        return None;
+    }
+    let floor = offered.floor() as u64 + 1;
     if floor > MAX_SERVERS21 as u64 {
         return None;
     }
-    for servers in floor as u32..=MAX_SERVERS21 {
-        if mmc_service_level21(arrival, service, servers, t)? >= target {
-            return Some(servers);
+    // Service level is monotonic in server count, and each
+    // evaluation is O(servers) via the Erlang recursion:
+    // a linear scan is quadratic amplification. Binary
+    // search for the smallest count reaching the target.
+    if mmc_service_level21(arrival, service, MAX_SERVERS21, t)? < target {
+        return None;
+    }
+    let (mut lo, mut hi) = (floor as u32, MAX_SERVERS21);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if mmc_service_level21(arrival, service, mid, t)? >= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
     }
-    None
+    Some(lo)
 }
 
 /// Smallest trunk count whose Erlang B blocking at
@@ -1193,7 +1565,14 @@ pub fn sqrt_staffing21(offered_erlangs: f64, beta: f64) -> Option<u32> {
         return None;
     }
     let servers = offered_erlangs + beta * offered_erlangs.sqrt();
-    if servers < 0.0 || servers > MAX_SERVERS21 as f64 {
+    // A negative beta that lands staffing at or below the
+    // offered load is unstable and refused. Beta = 0
+    // (staffing exactly at the load) is the documented
+    // boundary case and still returns the load.
+    if (beta < 0.0 && servers.ceil() <= offered_erlangs)
+        || servers < 0.0
+        || servers > MAX_SERVERS21 as f64
+    {
         return None;
     }
     Some(servers.ceil() as u32)
@@ -1259,7 +1638,7 @@ pub fn allen_cunneen_mean_wait21(
         return None;
     }
     let metrics = mmc_metrics21(arrival, service, servers)?;
-    Some(metrics.mean_wait_time * (ca2 + cs2) / 2.0)
+    ok21(metrics.mean_wait_time * (ca2 + cs2) / 2.0)
 }
 
 /// Little's law: mean number `L = lambda W`.
@@ -1275,7 +1654,7 @@ pub fn littles_law_time21(mean_number: f64, arrival: f64) -> Option<f64> {
     if !nonnegative21(mean_number, 1.0e12) || !positive21(arrival, 1.0e12) {
         return None;
     }
-    Some(mean_number / arrival)
+    ok21(mean_number / arrival)
 }
 
 /// Finite-capacity M/M/1/K results (capacity includes the
@@ -1302,22 +1681,55 @@ pub fn mm1k_metrics21(arrival: f64, service: f64, capacity: u32) -> Option<Finit
     }
     let rho = arrival / service;
     let k = capacity as f64;
-    let (p0, mean) = if (rho - 1.0).abs() < 1.0e-12 {
-        (1.0 / (k + 1.0), k / 2.0)
+    let (p0, blocking, mean) = if (rho - 1.0).abs() < 0.01 {
+        // Near rho = 1 the closed form cancels two huge
+        // terms (mean reported as capacity at rho = 1+2e-12).
+        // Direct state weights are bounded here: capacity
+        // is capped and rho^capacity stays finite.
+        let mut weight = 1.0;
+        let mut sum = 0.0;
+        let mut weighted = 0.0;
+        for i in 0..=capacity {
+            sum += weight;
+            weighted += i as f64 * weight;
+            weight *= rho;
+        }
+        let p0 = 1.0 / sum;
+        (p0, p0 * rho.powf(k), weighted / sum)
+    } else if rho > 1.0 {
+        // Factor rho^K out of the state weights: with
+        // q = 1/rho the normalised weights are q^(K-i),
+        // all at most 1. The direct rho^(K+1) overflows
+        // for large K although the steady state is tame.
+        let q = 1.0 / rho;
+        let mut weight = 1.0;
+        let mut sum = 0.0;
+        let mut weighted = 0.0;
+        for j in 0..=capacity {
+            sum += weight;
+            weighted += j as f64 * weight;
+            weight *= q;
+        }
+        // Blocking is the top state's share, 1/sum; the
+        // mean is K minus the mean distance below K.
+        (q.powf(k) / sum, 1.0 / sum, k - weighted / sum)
     } else {
         let rho_k1 = rho.powf(k + 1.0);
-        if !rho_k1.is_finite() {
-            return None;
-        }
         let p0 = (1.0 - rho) / (1.0 - rho_k1);
         let mean = rho / (1.0 - rho) - (k + 1.0) * rho_k1 / (1.0 - rho_k1);
-        (p0, mean)
+        (p0, p0 * rho.powf(k), mean)
     };
-    let blocking = p0 * rho.powf(k);
     if !blocking.is_finite() || !mean.is_finite() {
         return None;
     }
-    let effective = arrival * (1.0 - blocking);
+    // Flow balance either way; pick the form whose
+    // subtraction does not cancel (blocking near 1 when
+    // overloaded, p0 near 1 when lightly loaded).
+    let effective = if rho >= 1.0 {
+        service * (1.0 - p0)
+    } else {
+        arrival * (1.0 - blocking)
+    };
     Some(FiniteQueue21 {
         blocking_prob: blocking,
         effective_arrival: effective,
@@ -1358,6 +1770,11 @@ pub fn priority_mean_waits21(classes: &[PriorityClass21]) -> Option<Vec<f64>> {
         if !positive21(class.arrival, 1.0e12)
             || !positive21(class.service_mean, 1.0e12)
             || !nonnegative21(class.service_second_moment, 1.0e24)
+            // E[S^2] >= E[S]^2, with equality only for
+            // deterministic service; below that is a
+            // negative variance (forged class).
+            || class.service_second_moment
+                < class.service_mean * class.service_mean * (1.0 - 1.0e-12)
         {
             return None;
         }
@@ -1419,18 +1836,28 @@ impl Weibull21 {
         (positive21(beta, 1.0e4) && positive21(eta, 1.0e15)).then_some(Self { beta, eta })
     }
 
+    /// Fields are public, so every method revalidates:
+    /// a forged `Weibull21 { beta: NaN, .. }` used to
+    /// return `Some(NaN)` CDFs and a negative beta a
+    /// non-monotonic "CDF" (proof round 7).
+    fn valid21(&self) -> bool {
+        positive21(self.beta, 1.0e4) && positive21(self.eta, 1.0e15)
+    }
+
     fn scaled21(&self, t: f64) -> Option<f64> {
-        if !nonnegative21(t, 1.0e15) {
+        if !self.valid21() || !nonnegative21(t, 1.0e15) {
             return None;
         }
-        Some((t / self.eta).powf(self.beta))
+        let value = (t / self.eta).powf(self.beta);
+        value.is_finite().then_some(value).or(Some(f64::INFINITY))
     }
 
     /// Cumulative failure probability by time `t`,
     /// `1 - exp(-(t/eta)^beta)`. At `t = eta` this is
     /// `1 - 1/e`, about 0.632, for every beta.
     pub fn cdf21(&self, t: f64) -> Option<f64> {
-        Some(1.0 - (-self.scaled21(t)?).exp())
+        // exp_m1 form: 1 - exp(-x) cancels to 0 for tiny x.
+        Some(-(-self.scaled21(t)?).exp_m1())
     }
 
     /// Survival (reliability) at time `t`, `exp(-(t/eta)^beta)`.
@@ -1450,7 +1877,7 @@ impl Weibull21 {
     /// Hazard (instantaneous failure rate) at time `t`,
     /// `(beta/eta) (t/eta)^(beta-1)`.
     pub fn hazard21(&self, t: f64) -> Option<f64> {
-        if !positive21(t, 1.0e15) {
+        if !self.valid21() || !positive21(t, 1.0e15) {
             return None;
         }
         let value = self.beta / self.eta * (t / self.eta).powf(self.beta - 1.0);
@@ -1460,31 +1887,45 @@ impl Weibull21 {
     /// Cumulative hazard `(t/eta)^beta`: expected failures
     /// by `t` for a renewed-as-good-as-new unit.
     pub fn cumulative_hazard21(&self, t: f64) -> Option<f64> {
-        self.scaled21(t)
+        self.scaled21(t).filter(|v| v.is_finite())
     }
 
     /// The `p` quantile: `eta (-ln(1-p))^(1/beta)`.
     pub fn quantile21(&self, p: f64) -> Option<f64> {
-        if !finite_in21(p, 0.0, 1.0 - 1.0e-12) {
+        if !self.valid21() || !finite_in21(p, 0.0, 1.0 - 1.0e-12) {
             return None;
         }
-        Some(self.eta * (-(1.0 - p).ln()).powf(1.0 / self.beta))
+        // -ln(1-p) via ln_1p for tiny p.
+        let value = self.eta * (-(-p).ln_1p()).powf(1.0 / self.beta);
+        value.is_finite().then_some(value)
     }
 
-    /// Median life, `eta (ln 2)^(1/beta)`.
-    pub fn median21(&self) -> f64 {
-        self.eta * std::f64::consts::LN_2.powf(1.0 / self.beta)
+    /// Median life, `eta (ln 2)^(1/beta)`. `None` for a
+    /// forged parameter set (was infallible `f64`).
+    pub fn median21(&self) -> Option<f64> {
+        if !self.valid21() {
+            return None;
+        }
+        let value = self.eta * std::f64::consts::LN_2.powf(1.0 / self.beta);
+        value.is_finite().then_some(value)
     }
 
     /// Mean life (MTTF), `eta Gamma(1 + 1/beta)`. At
     /// beta = 2 the mean is about 0.886 eta.
     pub fn mean21(&self) -> Option<f64> {
-        Some(self.eta * gamma21(1.0 + 1.0 / self.beta)?)
+        if !self.valid21() {
+            return None;
+        }
+        let value = self.eta * gamma21(1.0 + 1.0 / self.beta)?;
+        value.is_finite().then_some(value)
     }
 
     /// Variance of life,
     /// `eta^2 [Gamma(1 + 2/beta) - Gamma(1 + 1/beta)^2]`.
     pub fn variance21(&self) -> Option<f64> {
+        if !self.valid21() {
+            return None;
+        }
         let g1 = gamma21(1.0 + 1.0 / self.beta)?;
         let g2 = gamma21(1.0 + 2.0 / self.beta)?;
         let value = self.eta * self.eta * (g2 - g1 * g1);
@@ -1492,12 +1933,17 @@ impl Weibull21 {
     }
 
     /// Mode of the density (0 for beta at most 1, where the
-    /// density decreases monotonically).
-    pub fn mode21(&self) -> f64 {
+    /// density decreases monotonically). `None` for a
+    /// forged parameter set (was infallible `f64`).
+    pub fn mode21(&self) -> Option<f64> {
+        if !self.valid21() {
+            return None;
+        }
         if self.beta <= 1.0 {
-            0.0
+            Some(0.0)
         } else {
-            self.eta * ((self.beta - 1.0) / self.beta).powf(1.0 / self.beta)
+            let value = self.eta * ((self.beta - 1.0) / self.beta).powf(1.0 / self.beta);
+            value.is_finite().then_some(value)
         }
     }
 
@@ -1508,15 +1954,42 @@ impl Weibull21 {
         if !nonnegative21(age, 1.0e15) || !nonnegative21(extra, 1.0e15) {
             return None;
         }
-        let total = age + extra;
-        if !total.is_finite() {
+        if !self.valid21() {
             return None;
         }
-        let denominator = self.survival21(age)?;
-        if denominator <= 0.0 {
-            return None;
+        if extra == 0.0 {
+            return Some(1.0);
         }
-        Some(self.survival21(total)? / denominator)
+        // R(age+extra)/R(age) = exp(-(H(age+extra)-H(age)))
+        // with H the cumulative hazard. Forming the two
+        // survivals first underflows both to 0 at large
+        // ages although their ratio is tame. The hazard
+        // difference factors as
+        // H(age) * ((1 + extra/age)^beta - 1), with the
+        // bracket via exp_m1/ln_1p for small extra/age.
+        let diff = if age == 0.0 {
+            self.scaled21(extra)?
+        } else {
+            let growth = (self.beta * (extra / age).ln_1p()).exp_m1();
+            let scaled_age = self.scaled21(age)?;
+            if scaled_age.is_finite() && growth.is_finite() {
+                scaled_age * growth
+            } else {
+                // Log domain for the overflow/underflow
+                // corners: ln(diff) = beta ln(age/eta)
+                // + ln(exp_m1(beta ln(1 + extra/age))).
+                let y = self.beta * (extra / age).ln_1p();
+                let ln_growth = if y > 50.0 {
+                    y
+                } else if growth > 0.0 {
+                    growth.ln()
+                } else {
+                    return Some(1.0);
+                };
+                (self.beta * (age.ln() - self.eta.ln()) + ln_growth).exp()
+            }
+        };
+        Some((-diff).exp())
     }
 
     /// Expected failures in a warranty window
@@ -1615,14 +2088,16 @@ pub fn parallel_reliability21(reliabilities: &[f64]) -> Option<f64> {
     if reliabilities.is_empty() || reliabilities.len() > MAX_ITEMS21 {
         return None;
     }
-    let mut all_fail = 1.0;
+    // Log domain via log1p/expm1: 1 - prod(1 - r_i)
+    // cancelled to 0 for tiny reliabilities.
+    let mut log_all_fail = 0.0;
     for &r in reliabilities {
         if !probability21(r) {
             return None;
         }
-        all_fail *= 1.0 - r;
+        log_all_fail += (-r).ln_1p();
     }
-    Some(1.0 - all_fail)
+    Some(-log_all_fail.exp_m1())
 }
 
 /// Reliability of a k-out-of-n system of identical units
@@ -1632,29 +2107,53 @@ pub fn k_out_of_n_reliability21(k: u32, n: u32, unit: f64) -> Option<f64> {
     if k == 0 || k > n || n > 10_000 || !probability21(unit) {
         return None;
     }
-    // Iterative binomial probabilities, renormalised by the
-    // running term to avoid overflow at large n.
-    let mut term = (1.0 - unit).powi(n as i32);
     if unit >= 1.0 {
         return Some(1.0);
     }
     if unit <= 0.0 {
         return Some(0.0);
     }
+    // Seed the recurrence at the mode via log-PMF: seeding
+    // at P(X=0) = (1-unit)^n underflows to 0 for large n
+    // and the recurrence never recovers (k=5000, n=10000,
+    // unit=0.5 returned 0 for a ~0.508 probability).
+    let mode = (((n as f64 + 1.0) * unit).floor() as u32).min(n);
+    let log_pmf = ln_gamma21(n as f64 + 1.0)?
+        - ln_gamma21(mode as f64 + 1.0)?
+        - ln_gamma21((n - mode) as f64 + 1.0)?
+        + mode as f64 * unit.ln()
+        + (n - mode) as f64 * (1.0 - unit).ln();
+    let seed = log_pmf.exp();
+    if !seed.is_finite() || seed <= 0.0 {
+        return None;
+    }
     let ratio = unit / (1.0 - unit);
-    let mut total = 0.0;
-    for survivors in 0..=n {
+    let mut total = if mode >= k { seed } else { 0.0 };
+    // Upward from the mode.
+    let mut term = seed;
+    for survivors in mode..n {
+        term *= (n - survivors) as f64 / (survivors + 1) as f64 * ratio;
+        if survivors + 1 >= k {
+            total += term;
+        }
+        if term < 1e-300 {
+            break;
+        }
+    }
+    // Downward from the mode.
+    let mut term = seed;
+    let mut survivors = mode;
+    while survivors > 0 {
+        term *= survivors as f64 / (n - survivors + 1) as f64 / ratio;
+        survivors -= 1;
         if survivors >= k {
             total += term;
         }
-        // P(X = s+1) from P(X = s).
-        let s = survivors as f64;
-        term *= (n as f64 - s) / (s + 1.0) * ratio;
-        if !term.is_finite() {
-            return None;
+        if term < 1e-300 {
+            break;
         }
     }
-    finite_in21(total, 0.0, 1.0 + 1.0e-9).then_some(total.min(1.0))
+    finite_in21(total, 0.0, 1.0 + 1e-9).then_some(total.min(1.0))
 }
 
 /// Smallest number of parallel identical units (each
@@ -1669,9 +2168,11 @@ pub fn parallel_units_needed21(unit: f64, target: f64) -> Option<u32> {
     if unit >= target {
         return Some(1);
     }
-    // n >= ln(1-target) / ln(1-unit).
-    let needed = ((1.0 - target).ln() / (1.0 - unit).ln()).ceil();
-    if needed < 1.0 || needed > MAX_SERVERS21 as f64 {
+    // n >= ln(1-target) / ln(1-unit), via log1p so tiny
+    // probabilities do not make it 0/0 = NaN (which then
+    // slipped past the range checks as Some(0)).
+    let needed = ((-target).ln_1p() / (-unit).ln_1p()).ceil();
+    if !needed.is_finite() || needed < 1.0 || needed > MAX_SERVERS21 as f64 {
         return None;
     }
     Some(needed as u32)
@@ -1707,7 +2208,8 @@ impl Bathtub21 {
         if !positive21(t, 1.0e15) || !nonnegative21(self.constant_rate, 1.0e6) {
             return None;
         }
-        Some(self.infant.hazard21(t)? + self.constant_rate + self.wear_out.hazard21(t)?)
+        // Individually finite hazards can sum to inf.
+        ok21(self.infant.hazard21(t)? + self.constant_rate + self.wear_out.hazard21(t)?)
     }
 
     /// Survival to time `t`: `exp(-H(t))` with cumulative
@@ -1759,16 +2261,16 @@ pub fn age_replacement_cost_rate21(
     }
     let survival = life.survival21(replace_at)?;
     let expected_cost = planned_cost * survival + failure_cost * (1.0 - survival);
-    let expected_length = simpson21(
-        |t| life.survival21(t).unwrap_or(0.0),
-        0.0,
-        replace_at,
-        2_048,
-    );
+    // Adaptive quadrature: a fixed grid over
+    // [0, replace_at] fabricated the expected length when
+    // replace_at >> eta (proof round 7: rate off by
+    // eleven orders of magnitude).
+    let survival_fn = |t: f64| life.survival21(t).unwrap_or(0.0);
+    let expected_length = adaptive_simpson21(&survival_fn, 0.0, replace_at, 1.0e-11)?;
     if expected_length <= 0.0 {
         return None;
     }
-    Some(expected_cost / expected_length)
+    ok21(expected_cost / expected_length)
 }
 
 /// Cost rate of run-to-failure (no preventive replacement):
@@ -1778,7 +2280,7 @@ pub fn run_to_failure_cost_rate21(life: Weibull21, failure_cost: f64) -> Option<
     if !positive21(failure_cost, 1.0e15) {
         return None;
     }
-    Some(failure_cost / life.mean21()?)
+    ok21(failure_cost / life.mean21()?)
 }
 
 /// Near-optimal age-replacement interval by a bounded
@@ -1893,7 +2395,10 @@ pub fn renewal_expected21(t: f64, mean_life: f64, variance_life: f64) -> Option<
     }
     let value =
         t / mean_life + (variance_life - mean_life * mean_life) / (2.0 * mean_life * mean_life);
-    Some(value.max(0.0))
+    // The zero clamp applies only to a finite negative:
+    // f64::max(NaN, 0.0) silently claimed zero expected
+    // replacements at overflow extremes (proof 23).
+    ok21(value).map(|v| v.max(0.0))
 }
 
 /// Burn-in decision helper: conditional survival through a
@@ -1988,7 +2493,7 @@ pub fn baud_error_ppm21(actual_baud: f64, target_baud: f64) -> Option<f64> {
     if !positive21(actual_baud, 1.0e9) || !positive21(target_baud, 1.0e9) {
         return None;
     }
-    Some((actual_baud - target_baud) / target_baud * 1.0e6)
+    ok21((actual_baud - target_baud) / target_baud * 1.0e6)
 }
 
 /// Divider giving the closest baud to `target_baud` from
@@ -2092,7 +2597,7 @@ pub fn i2c_transfer_secs21(
         return None;
     }
     let clocks = 9.0 * (payload_bytes as f64 + address_bytes as f64) + overhead_clocks;
-    Some(clocks / clock_hz)
+    ok21(clocks / clock_hz)
 }
 
 /// I2C rise time in nanoseconds from pull-up resistance
@@ -2111,7 +2616,7 @@ pub fn i2c_max_pullup_ohms21(mode: I2cMode21, bus_capacitance_pf: f64) -> Option
     if !positive21(bus_capacitance_pf, 1.0e6) {
         return None;
     }
-    Some(mode.max_rise_ns21() * 1_000.0 / (0.8473 * bus_capacitance_pf))
+    ok21(mode.max_rise_ns21() * 1_000.0 / (0.8473 * bus_capacitance_pf))
 }
 
 /// Seconds for an SPI transfer of `bytes` at `clock_hz`,
@@ -2127,7 +2632,7 @@ pub fn spi_transfer_secs21(
     {
         return None;
     }
-    Some(bytes as f64 * 8.0 / clock_hz + chip_select_overhead_secs)
+    ok21(bytes as f64 * 8.0 / clock_hz + chip_select_overhead_secs)
 }
 
 /// Classic CAN data-frame length in bits for `payload`
@@ -2161,7 +2666,7 @@ pub fn can_bus_load21(frame_bits: u32, frames_per_sec: f64, bitrate: f64) -> Opt
     if !nonnegative21(frames_per_sec, 1.0e9) || !positive21(bitrate, 1.0e9) {
         return None;
     }
-    Some(frame_bits as f64 * frames_per_sec / bitrate)
+    ok21(frame_bits as f64 * frames_per_sec / bitrate)
 }
 
 /// LoRa radio configuration for airtime computation.
@@ -2194,14 +2699,26 @@ impl LoraConfig21 {
     /// 125 kHz bandwidth (symbol time over 16 ms), the
     /// usual Semtech rule.
     pub fn low_data_rate_optimise21(&self) -> bool {
-        self.symbol_ms21().map(|ms| ms > 16.0).unwrap_or(false)
+        // Compare without dividing: at minimum-positive
+        // bandwidth the symbol time overflowed to inf,
+        // symbol_ms21 refused, and the slowest possible
+        // symbol read as not low-data-rate (proof 24).
+        // Symbol ms = 2^SF / BW * 1000 > 16 exactly when
+        // 2^SF * 1000 > 16 * BW.
+        self.valid21()
+            && (1u32 << self.spreading_factor) as f64 * 1_000.0 > 16.0 * self.bandwidth_hz
     }
 
     /// Symbol duration in milliseconds, `2^SF / BW`.
     /// SF7 at 125 kHz is 1.024 ms; SF12 is 32.768 ms.
     pub fn symbol_ms21(&self) -> Option<f64> {
-        self.valid21()
-            .then_some((1u32 << self.spreading_factor) as f64 / self.bandwidth_hz * 1_000.0)
+        // then_some evaluated the shift eagerly: a forged
+        // spreading factor >= 32 panicked before the
+        // validity guard could refuse it (proof 23).
+        if !self.valid21() {
+            return None;
+        }
+        ok21((1u32 << self.spreading_factor) as f64 / self.bandwidth_hz * 1_000.0)
     }
 
     /// Payload symbol count for `payload_bytes` by the
@@ -2242,13 +2759,13 @@ pub fn duty_cycle_min_interval_ms21(airtime_ms: f64, duty_fraction: f64) -> Opti
     if !positive21(airtime_ms, 1.0e9) || !finite_in21(duty_fraction, f64::MIN_POSITIVE, 1.0) {
         return None;
     }
-    Some(airtime_ms / duty_fraction)
+    ok21(airtime_ms / duty_fraction)
 }
 
 /// Maximum messages per hour under a duty-cycle limit.
 pub fn duty_cycle_messages_per_hour21(airtime_ms: f64, duty_fraction: f64) -> Option<f64> {
     let interval = duty_cycle_min_interval_ms21(airtime_ms, duty_fraction)?;
-    Some(3_600_000.0 / interval)
+    ok21(3_600_000.0 / interval)
 }
 
 /// Charge per transmission in milliamp-hours from transmit
@@ -2296,7 +2813,11 @@ pub fn pwm_resolution_bits21(timer_clock_hz: f64, pwm_frequency_hz: f64) -> Opti
         return None;
     }
     let steps = timer_clock_hz / pwm_frequency_hz;
-    (steps >= 1.0).then_some(steps.log2())
+    if steps >= 1.0 {
+        ok21(steps.log2())
+    } else {
+        None
+    }
 }
 
 /// Hobby-servo pulse width in microseconds for an angle,
@@ -2337,7 +2858,7 @@ pub fn audio_buffer_latency_ms21(frames: u64, sample_rate_hz: f64) -> Option<f64
     if frames > 1_000_000_000 || !positive21(sample_rate_hz, 10.0e6) {
         return None;
     }
-    Some(frames as f64 / sample_rate_hz * 1_000.0)
+    ok21(frames as f64 / sample_rate_hz * 1_000.0)
 }
 
 /// Sample frames in a duration at a sample rate.
@@ -2375,7 +2896,7 @@ pub fn secs_per_sample_slip21(sample_rate_hz: f64, relative_ppm: f64) -> Option<
     if relative_ppm == 0.0 {
         return None;
     }
-    Some(1.0 / (sample_rate_hz * relative_ppm.abs() / 1.0e6))
+    ok21(1.0 / (sample_rate_hz * relative_ppm.abs() / 1.0e6))
 }
 
 /// PCM bitrate in bits per second:
@@ -2405,12 +2926,17 @@ pub fn resampled_frames21(input_frames: u64, from_rate_hz: f64, to_rate_hz: f64)
     {
         return None;
     }
-    Some(input_frames as f64 * to_rate_hz / from_rate_hz)
+    ok21(input_frames as f64 * to_rate_hz / from_rate_hz)
 }
 
 /// Video frame duration in milliseconds at `fps`.
 pub fn frame_duration_ms21(fps: f64) -> Option<f64> {
-    positive21(fps, 10_000.0).then_some(1_000.0 / fps)
+    if !positive21(fps, 10_000.0) {
+        return None;
+    }
+    // Subnormal fps overflowed the duration to inf and
+    // poisoned the whole frame-timing cluster (proof 23).
+    ok21(1_000.0 / fps)
 }
 
 /// Exposure time in milliseconds from shutter angle:
@@ -2420,7 +2946,7 @@ pub fn shutter_exposure_ms21(shutter_angle_deg: f64, fps: f64) -> Option<f64> {
     if !finite_in21(shutter_angle_deg, 0.0, 360.0) {
         return None;
     }
-    Some(shutter_angle_deg / 360.0 * frame_duration_ms21(fps)?)
+    ok21(shutter_angle_deg / 360.0 * frame_duration_ms21(fps)?)
 }
 
 /// Shutter angle from exposure time, the inverse.
@@ -2451,7 +2977,7 @@ pub fn ms_until_vsync21(refresh_hz: f64, phase_ms: f64) -> Option<f64> {
         return None;
     }
     let into = phase_ms.rem_euclid(period);
-    Some(if into == 0.0 { 0.0 } else { period - into })
+    ok21(if into == 0.0 { 0.0 } else { period - into })
 }
 
 /// Whole refresh intervals a render taking `render_ms`
@@ -2462,14 +2988,18 @@ pub fn frame_intervals_spanned21(render_ms: f64, refresh_hz: f64) -> Option<u64>
         return None;
     }
     let period = frame_duration_ms21(refresh_hz)?;
-    Some((render_ms / period).ceil() as u64)
+    let intervals = (render_ms / period).ceil();
+    if !intervals.is_finite() || intervals < 1.0 || intervals > u64::MAX as f64 {
+        return None;
+    }
+    Some(intervals as u64)
 }
 
 /// Effective display frame rate when each frame takes
 /// `render_ms` on a `refresh_hz` display.
 pub fn effective_fps21(render_ms: f64, refresh_hz: f64) -> Option<f64> {
     let intervals = frame_intervals_spanned21(render_ms, refresh_hz)?;
-    Some(refresh_hz / intervals as f64)
+    ok21(refresh_hz / intervals as f64)
 }
 
 /// Total input-lag budget in milliseconds: the sum of
@@ -2492,7 +3022,12 @@ pub fn input_lag_total_ms21(components_ms: &[f64]) -> Option<f64> {
 /// 5G NR slot duration in milliseconds for numerology
 /// `mu` (0..=5): `1 / 2^mu` ms, 14 symbols per slot.
 pub fn nr_slot_duration_ms21(numerology: u32) -> Option<f64> {
-    (numerology <= 5).then_some(1.0 / (1u32 << numerology) as f64)
+    // Guard before shifting: then_some shifted eagerly
+    // and panicked at numerology >= 32 (proof 23).
+    if numerology > 5 {
+        return None;
+    }
+    Some(1.0 / (1u32 << numerology) as f64)
 }
 
 /// 5G NR symbol duration in microseconds (slot / 14,
@@ -2504,7 +3039,10 @@ pub fn nr_symbol_duration_us21(numerology: u32) -> Option<f64> {
 /// Subcarrier spacing in kHz for NR numerology `mu`:
 /// `15 * 2^mu` kHz.
 pub fn nr_subcarrier_spacing_khz21(numerology: u32) -> Option<f64> {
-    (numerology <= 5).then_some(15.0 * (1u32 << numerology) as f64)
+    if numerology > 5 {
+        return None;
+    }
+    Some(15.0 * (1u32 << numerology) as f64)
 }
 
 // ---------- traffic-signal timing ----------
@@ -2531,7 +3069,7 @@ impl SignalPhase21 {
         {
             return None;
         }
-        Some(self.flow_veh_h / self.saturation_flow_veh_h)
+        ok21(self.flow_veh_h / self.saturation_flow_veh_h)
     }
 }
 
@@ -2571,11 +3109,49 @@ pub fn green_splits_secs21(
     let mut ratios = Vec::with_capacity(phases.len());
     let mut min_total = 0.0;
     for phase in phases {
-        ratios.push(phase.flow_ratio21()?);
+        // Raw quotient, not flow_ratio21: an overflowing
+        // ratio is rescaled in the log domain below
+        // (proof 11), while flow_ratio21 itself now
+        // refuses non-finite results (proof 23). Field
+        // ranges still gate here.
+        if !nonnegative21(phase.flow_veh_h, 1.0e6)
+            || !positive21(phase.saturation_flow_veh_h, 1.0e6)
+            || !nonnegative21(phase.min_green_secs, 600.0)
+        {
+            return None;
+        }
+        ratios.push(phase.flow_veh_h / phase.saturation_flow_veh_h);
         min_total += phase.min_green_secs;
     }
     if min_total > available {
         return None;
+    }
+    // Only the ratios' proportions matter. A flow ratio
+    // can overflow f64 (huge flow, subnormal saturation
+    // flow) or their sum can, turning shares into NaN;
+    // rescale to a maximum of 1 in that case. Log-domain
+    // rescaling when a ratio itself is not finite.
+    let max_ratio = ratios.iter().copied().fold(0.0f64, f64::max);
+    if !max_ratio.is_finite() {
+        let log_ratios: Vec<f64> = phases
+            .iter()
+            .map(|phase| {
+                if phase.flow_veh_h == 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    phase.flow_veh_h.ln() - phase.saturation_flow_veh_h.ln()
+                }
+            })
+            .collect();
+        let max_log = log_ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        ratios = log_ratios
+            .iter()
+            .map(|log_ratio| (log_ratio - max_log).exp())
+            .collect();
+    } else if max_ratio > 1.0e100 {
+        for ratio in &mut ratios {
+            *ratio /= max_ratio;
+        }
     }
     let mut greens = vec![0.0; phases.len()];
     let mut fixed = vec![false; phases.len()];
@@ -2643,7 +3219,7 @@ pub fn degree_of_saturation21(flow_veh_h: f64, capacity_veh_h: f64) -> Option<f6
     if !nonnegative21(flow_veh_h, 1.0e6) || !positive21(capacity_veh_h, 1.0e6) {
         return None;
     }
-    Some(flow_veh_h / capacity_veh_h)
+    ok21(flow_veh_h / capacity_veh_h)
 }
 
 /// HCM uniform delay in seconds per vehicle:
@@ -2684,7 +3260,7 @@ pub fn incremental_delay_secs21(
         return None;
     }
     let term = 8.0 * k_factor * i_factor * degree_x / (capacity_veh_h * period_hours);
-    Some(900.0 * period_hours * ((degree_x - 1.0) + ((degree_x - 1.0).powi(2) + term).sqrt()))
+    ok21(900.0 * period_hours * ((degree_x - 1.0) + ((degree_x - 1.0).powi(2) + term).sqrt()))
 }
 
 /// Signalised-intersection level of service by control
@@ -2900,7 +3476,12 @@ pub fn coordination_offset_secs21(distance_m: f64, speed_m_s: f64, cycle_secs: f
     {
         return None;
     }
-    Some((distance_m / speed_m_s).rem_euclid(cycle_secs))
+    let travel = distance_m / speed_m_s;
+    if !travel.is_finite() {
+        return None;
+    }
+    let offset = travel.rem_euclid(cycle_secs);
+    offset.is_finite().then_some(offset)
 }
 
 /// Deterministic (fluid) queue at the end of red: arrivals
@@ -2977,7 +3558,9 @@ pub fn gap_acceptance_capacity_veh_h21(
     }
     let q = conflicting_veh_h;
     let numerator = q * (-q * critical_gap_secs / 3_600.0).exp();
-    let denominator = 1.0 - (-q * follow_up_secs / 3_600.0).exp();
+    // -expm1(-x), not 1 - exp(-x): the latter cancels
+    // at tiny conflicting flow (proof round 12).
+    let denominator = -(-q * follow_up_secs / 3_600.0).exp_m1();
     if denominator <= 0.0 {
         return None;
     }
@@ -3469,12 +4052,16 @@ mod tests {
             1.0e-12,
         );
         close(life.mean21().unwrap(), 88.62, 0.01);
-        close(life.median21(), 83.26, 0.01);
-        close(life.mode21(), 70.71, 0.01);
+        close(life.median21().unwrap(), 83.26, 0.01);
+        close(life.mode21().unwrap(), 70.71, 0.01);
         // Hazard at eta is beta/eta.
         close(life.hazard21(100.0).unwrap(), 0.02, 1.0e-15);
         // Quantile inverts CDF; median matches quantile(0.5).
-        close(life.quantile21(0.5).unwrap(), life.median21(), 1.0e-9);
+        close(
+            life.quantile21(0.5).unwrap(),
+            life.median21().unwrap(),
+            1.0e-9,
+        );
         close(
             life.cdf21(life.quantile21(0.9).unwrap()).unwrap(),
             0.9,
@@ -3494,7 +4081,7 @@ mod tests {
         close(exponential.mean21().unwrap(), 50.0, 1.0e-9);
         close(exponential.hazard21(10.0).unwrap(), 0.02, 1.0e-15);
         close(exponential.hazard21(40.0).unwrap(), 0.02, 1.0e-15);
-        close(exponential.mode21(), 0.0, 0.0);
+        close(exponential.mode21().unwrap(), 0.0, 0.0);
         assert_eq!(Weibull21::new21(0.0, 100.0), None);
         assert_eq!(life.cdf21(-1.0), None);
         assert_eq!(life.quantile21(1.0), None);

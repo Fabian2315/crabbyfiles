@@ -685,8 +685,22 @@ clear plan naming exact targets/bytes, strict atomic
 `--storage-clear-plan [--confirm]`; bus
 `store.storage_usage_list` (sensitive read) +
 `store.storage_clear_cache_plan` (confirmation-gated).
-Sizes are recorded, not measured live, and planning
-deletes nothing (no clear executor yet). Gift codes
+Live measurement + safe executor (2026-12-22, chief
+lane 4): canonical roots under the store home
+(`install/<app-id>` for the app category,
+`app-storage/<app-id>/<category>` for the rest) are
+walked with entry/depth bounds, symlinks never
+followed; CLI `--storage-measure <app-id>` records
+present categories, `--storage-clear [--app-id <id>]`
+is a live dry-run without `--confirm` and with it
+clears cache/logs contents only (preflighted; symlinked
+or escaping roots, symlinks/special files inside, and
+out-of-bounds trees refuse with nothing deleted; app
+data, documents, downloads and binaries are never
+touched, roots are kept empty); bus
+`store.storage_measure` + `store.storage_clear_cache`
+(both confirmation-gated). Planning still deletes
+nothing. Gift codes
 (`src/gift_redeem.rs`): `CRAB-XXXX-XXXX-XXXX` format +
 checksum validation and redeem plans
 (planned/cancelled/redeemed-elsewhere) in strict atomic

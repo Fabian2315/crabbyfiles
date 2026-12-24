@@ -252,6 +252,20 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Strict flag parse: only `0`/`1` count. Garbage keeps the
 /// current (safe default) value instead of silently turning a
 /// lock protection off.
+/// Canonical unsigned decimal as `serialize` emits: digits
+/// only, no sign, no leading zeros except `0` itself.
+/// `+1`/`01`/`-5` keep the safe default instead of being
+/// reinterpreted (or clamped) into a different policy.
+fn parse_canonical_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn parse_flag(raw: &str) -> Option<bool> {
     match raw {
         "1" => Some(true),
@@ -331,212 +345,74 @@ impl LockPrefs {
         )
     }
 
-    /// Tolerant parse, fail-safe: a hand-edited or corrupt file
-    /// cannot weaken locking. A 0-minute idle clamps up, a huge
-    /// grace clamps down, and — critically — an unparseable
-    /// idle/flag value keeps the safe default instead of
-    /// becoming "never auto-lock" / "do not lock on suspend".
-    /// Unknown privacy keeps HideBody. First value wins per key.
+    /// Exact writer grammar, fail-safe: the file must be
+    /// exactly the nine LF-terminated rows `serialize` emits,
+    /// in order, with writer-range values. Anything else —
+    /// partial, CRLF, duplicated, reordered, padded or
+    /// junk-tailed — loads safe defaults whole, so weakening
+    /// values (idle never, suspend/lid off, show-all) in a
+    /// hand-edited or forged file never apply piecemeal.
     pub fn deserialize(text: &str) -> LockPrefs {
-        let mut prefs = LockPrefs::default();
-        if text.len() as u64 > MAX_PREFS_BYTES {
+        let prefs = LockPrefs::default();
+        if text.len() as u64 > MAX_PREFS_BYTES || !text.ends_with('\n') || text.contains('\r') {
             return prefs;
         }
-        let mut lines = text.lines();
-        match lines.next() {
-            Some("crabby-lock\t1") => {}
-            _ => return prefs,
+        let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
+        if lines.len() != 9 || lines[0] != "crabby-lock\t1" {
+            return prefs;
         }
-        // First *valid* value wins per key, scanning the
-        // whole byte-bounded file: a malformed first key or
-        // a junk-line prefix must not block a later stricter
-        // valid value (shorter idle, hide-all privacy).
-        let mut seen: Vec<&str> = Vec::new();
-        // Conflicting duplicates fall back to safe defaults
-        // for that key (proof14: weaker-first won). Track the
-        // first valid raw value per key.
-        let mut first_raw: Vec<(&str, String)> = Vec::new();
-        let mut conflicted: Vec<&str> = Vec::new();
-        // Canonical decimal only (what serialize writes):
-        // signed/leading-zero spellings must not weaken policy.
-        let canonical_u32 = |v: &str| -> Option<u32> {
-            if v.is_empty()
-                || !v.bytes().all(|b| b.is_ascii_digit())
-                || (v.len() > 1 && v.starts_with('0'))
-            {
-                return None;
-            }
-            v.parse().ok()
+        let row = |i: usize, key: &str| -> Option<&str> {
+            lines[i].strip_prefix(key)?.strip_prefix('\t')
         };
-        let canonical_i64 = |v: &str| -> Option<i64> {
-            let digits = v.strip_prefix('-').unwrap_or(v);
-            if digits.is_empty()
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-                || (digits.len() > 1 && digits.starts_with('0'))
-                || v == "-0"
-            {
-                return None;
-            }
-            v.parse().ok()
+        let flag_row = |i: usize, key: &str| row(i, key).and_then(parse_flag);
+        let idle = match row(1, "idle") {
+            Some("never") => None,
+            Some(raw) => match parse_canonical_u32(raw) {
+                Some(m @ 1..=480) => Some(m),
+                _ => return prefs,
+            },
+            None => return prefs,
         };
-        for line in lines {
-            let parts: Vec<&str> = line.split('\t').collect();
-            let Some(key) = parts.first().copied() else {
-                continue;
-            };
-            if seen.contains(&key) {
-                let raw = parts[1..].join("\t");
-                // Only a *valid* differing duplicate is
-                // conflicting evidence (proof15): a malformed
-                // duplicate is garbage, not a second value,
-                // and must not reset a strict first value to
-                // the weaker default.
-                let valid_duplicate = match key {
-                    "idle" => {
-                        parts.len() == 2
-                            && (parts[1] == "never" || canonical_u32(parts[1]).is_some())
-                    }
-                    "suspend" | "lid" | "media" | "switching" => {
-                        parts.len() == 2 && parse_flag(parts[1]).is_some()
-                    }
-                    "grace" => parts.len() == 2 && canonical_i64(parts[1]).is_some(),
-                    "privacy" => parts.len() == 2 && parse_privacy(parts[1]).is_some(),
-                    "a11y" => {
-                        parts.len() == 6 && parts[1..].iter().all(|v| parse_flag(v).is_some())
-                    }
-                    _ => false,
-                };
-                if valid_duplicate && first_raw.iter().any(|(k, v)| *k == key && *v != raw) {
-                    conflicted.push(key);
-                    // Conflicting evidence resolves to the
-                    // stricter value (proof24), never to a
-                    // default weaker than the strictest row:
-                    // an appended duplicate must not re-enable
-                    // media/switching, downgrade privacy, or
-                    // lengthen idle/grace.
-                    match key {
-                        "idle" => {
-                            let dup = if parts[1] == "never" {
-                                None
-                            } else {
-                                canonical_u32(parts[1]).map(|m| m.clamp(1, 480))
-                            };
-                            let rank = |v: Option<u32>| v.map(u64::from).unwrap_or(u64::MAX);
-                            if rank(dup) < rank(prefs.policy.idle_minutes) {
-                                prefs.policy.idle_minutes = dup;
-                            }
-                        }
-                        "suspend" => {
-                            prefs.policy.lock_on_suspend |= parse_flag(parts[1]).unwrap_or(true)
-                        }
-                        "lid" => {
-                            prefs.policy.lock_on_lid_close |= parse_flag(parts[1]).unwrap_or(true)
-                        }
-                        "grace" => {
-                            if let Some(g) = canonical_i64(parts[1]) {
-                                prefs.policy.grace_secs =
-                                    prefs.policy.grace_secs.min(g.clamp(0, 300));
-                            }
-                        }
-                        "privacy" => {
-                            let rank = |p: NotificationPrivacy| match p {
-                                NotificationPrivacy::ShowAll => 0,
-                                NotificationPrivacy::HideBody => 1,
-                                NotificationPrivacy::HideAll => 2,
-                            };
-                            if let Some(dup) = parse_privacy(parts[1]) {
-                                if rank(dup) > rank(prefs.policy.privacy) {
-                                    prefs.policy.privacy = dup;
-                                }
-                            }
-                        }
-                        "media" => {
-                            prefs.policy.show_media_controls &=
-                                parse_flag(parts[1]).unwrap_or(false)
-                        }
-                        "switching" => {
-                            prefs.policy.allow_user_switching &=
-                                parse_flag(parts[1]).unwrap_or(false)
-                        }
-                        "a11y" => prefs.accessibility = LockPrefs::default().accessibility,
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-            match key {
-                "idle" if parts.len() == 2 => {
-                    if parts[1] == "never" {
-                        prefs.policy.idle_minutes = None;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    } else if let Some(m) = canonical_u32(parts[1]) {
-                        prefs.policy.idle_minutes = Some(m.clamp(1, 480));
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                    // Unparseable: keep the default timeout.
-                }
-                "suspend" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.lock_on_suspend = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "lid" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.lock_on_lid_close = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "grace" if parts.len() == 2 => {
-                    if let Some(g) = canonical_i64(parts[1]) {
-                        prefs.policy.grace_secs = g.clamp(0, 300);
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "privacy" if parts.len() == 2 => {
-                    if let Some(p) = parse_privacy(parts[1]) {
-                        prefs.policy.privacy = p;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "media" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.show_media_controls = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "switching" if parts.len() == 2 => {
-                    if let Some(v) = parse_flag(parts[1]) {
-                        prefs.policy.allow_user_switching = v;
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                "a11y" if parts.len() == 6 => {
-                    if parts[1..].iter().all(|p| parse_flag(p).is_some()) {
-                        let b = |i: usize| parts[i] == "1";
-                        prefs.accessibility = AccessibilitySettings {
-                            large_text: b(1),
-                            high_contrast: b(2),
-                            reduce_motion: b(3),
-                            announcements: b(4),
-                            focus_credential_first: b(5),
-                        };
-                        seen.push(key);
-                        first_raw.push((key, parts[1..].join("\t")));
-                    }
-                }
-                _ => continue,
-            }
+        let (Some(suspend), Some(lid)) = (flag_row(2, "suspend"), flag_row(3, "lid")) else {
+            return prefs;
+        };
+        let Some(grace) = row(4, "grace")
+            .and_then(parse_canonical_u32)
+            .filter(|g| *g <= 300)
+        else {
+            return prefs;
+        };
+        let Some(privacy) = row(5, "privacy").and_then(parse_privacy) else {
+            return prefs;
+        };
+        let (Some(media), Some(switching)) = (flag_row(6, "media"), flag_row(7, "switching"))
+        else {
+            return prefs;
+        };
+        let a11y: Vec<&str> = lines[8].split('\t').collect();
+        if a11y.len() != 6 || a11y[0] != "a11y" || a11y[1..].iter().any(|f| parse_flag(f).is_none())
+        {
+            return prefs;
         }
-        prefs
+        let b = |i: usize| a11y[i] == "1";
+        LockPrefs {
+            policy: crate::model::AutoLockPolicy {
+                idle_minutes: idle,
+                lock_on_suspend: suspend,
+                lock_on_lid_close: lid,
+                grace_secs: i64::from(grace),
+                privacy,
+                show_media_controls: media,
+                allow_user_switching: switching,
+            },
+            accessibility: AccessibilitySettings {
+                large_text: b(1),
+                high_contrast: b(2),
+                reduce_motion: b(3),
+                announcements: b(4),
+                focus_credential_first: b(5),
+            },
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -802,17 +678,22 @@ mod tests {
 
     #[test]
     fn proof8_prefs_first_valid_wins_and_junk_prefix() {
+        // Union with main's exact writer grammar (chief-call:
+        // refuse-never-repair wins over proof8 first-valid):
+        // a malformed-first / junk-prefixed file is not the
+        // writer grammar, so safe defaults load whole and
+        // neither the malformed nor the later value applies
+        // piecemeal.
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tgarbage\nidle\t1\nprivacy\tgarbage\nprivacy\thide-all\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(1));
-        assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        assert_eq!(prefs, LockPrefs::default());
         let mut text = String::from("crabby-lock\t1\n");
         for i in 0..200 {
             text.push_str(&format!("junk{i}\tx\n"));
         }
         text.push_str("idle\t2\n");
-        assert_eq!(LockPrefs::deserialize(&text).policy.idle_minutes, Some(2));
+        assert_eq!(LockPrefs::deserialize(&text), LockPrefs::default());
     }
 
     #[test]
@@ -842,11 +723,11 @@ mod tests {
         prefs.policy.privacy = NotificationPrivacy::HideAll;
         prefs.accessibility.large_text = true;
         assert_eq!(LockPrefs::deserialize(&prefs.serialize()), prefs);
+        // Out-of-writer-range values in a partial file are not
+        // clamped into a policy: defaults whole (proof154).
         let forged =
             LockPrefs::deserialize("crabby-lock\t1\nidle\t0\ngrace\t99999\nprivacy\tbogus\n");
-        assert_eq!(forged.policy.idle_minutes, Some(1));
-        assert_eq!(forged.policy.grace_secs, 300);
-        assert_eq!(forged.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(forged, LockPrefs::default());
         assert_eq!(LockPrefs::deserialize("junk"), LockPrefs::default());
     }
 
@@ -910,13 +791,12 @@ mod hostile_tests {
         assert!(prefs.policy.lock_on_suspend);
         assert!(prefs.policy.lock_on_lid_close);
         assert_eq!(prefs.policy.grace_secs, 0);
-        // Explicit values still apply; conflicting duplicates
-        // resolve to the stricter value (proof24).
+        // Duplicated keys in a partial file apply nothing:
+        // exact writer grammar or defaults whole (proof154).
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tnever\nidle\t1\nsuspend\t0\nsuspend\t1\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, Some(1));
-        assert!(prefs.policy.lock_on_suspend);
+        assert_eq!(prefs, LockPrefs::default());
         // Garbage a11y keeps defaults whole.
         let prefs = LockPrefs::deserialize("crabby-lock\t1\na11y\t1\t1\t1\tgarbage\t1\n");
         assert_eq!(prefs.accessibility, AccessibilitySettings::default());
@@ -1031,8 +911,8 @@ mod hostile_tests {
             assert_eq!(LockPrefs::load_from(&fifo), LockPrefs::default());
         }
         // An oversized prefs file loads as defaults whole,
-        // never truncated into a parseable prefix; exactly at
-        // the cap still loads.
+        // never truncated into a parseable prefix; padding to
+        // exactly the cap is not writer grammar either.
         let big = base.join("big-prefs.txt");
         let mut text = marked.serialize();
         text.push_str(&"#".repeat(MAX_PREFS_BYTES as usize + 1 - text.len()));
@@ -1044,7 +924,7 @@ mod hostile_tests {
         assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
-        assert_eq!(LockPrefs::load_from(&big), marked);
+        assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
         prefs.save_to(&plain).unwrap();
@@ -1273,14 +1153,20 @@ mod proof10_tests {
     #[test]
     fn proof10_lock_prefs_canonical_numbers_only() {
         // Signed / leading-zero spellings are not what serialize
-        // writes; they must not weaken idle/grace.
-        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t+480\ngrace\t+300\n");
+        // writes; they must not weaken idle/grace. (Exact writer
+        // grammar: only a complete writer-shaped file applies.)
+        let full = |idle: &str, grace: &str| {
+            format!(
+                "crabby-lock\t1\nidle\t{idle}\nsuspend\t1\nlid\t1\ngrace\t{grace}\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n"
+            )
+        };
+        let p = LockPrefs::deserialize(&full("+480", "+300"));
         assert_eq!(p.policy.idle_minutes, Some(5));
         assert_eq!(p.policy.grace_secs, 0);
-        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t0480\ngrace\t0300\n");
+        let p = LockPrefs::deserialize(&full("0480", "0300"));
         assert_eq!(p.policy.idle_minutes, Some(5));
         assert_eq!(p.policy.grace_secs, 0);
-        let p = LockPrefs::deserialize("crabby-lock\t1\nidle\t30\ngrace\t10\n");
+        let p = LockPrefs::deserialize(&full("30", "10"));
         assert_eq!(p.policy.idle_minutes, Some(30));
         assert_eq!(p.policy.grace_secs, 10);
     }
@@ -1293,14 +1179,14 @@ mod proof14_tests {
     fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
         let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
         let d = LockPrefs::default();
-        // Proof24: stricter of the conflicting rows wins,
-        // which is stricter than the old safe default.
-        assert_eq!(prefs.policy.idle_minutes, Some(1), "weaker idle won");
+        // Main's exact writer grammar (proof154) supersedes
+        // proof24's stricter-duplicate rule: conflicting
+        // duplicates are not writer shape, defaults stand.
         assert_eq!(
-            prefs.policy.privacy,
-            NotificationPrivacy::HideAll,
-            "weaker privacy won"
+            prefs.policy.idle_minutes, d.policy.idle_minutes,
+            "weaker idle won"
         );
+        assert_eq!(prefs.policy.privacy, d.policy.privacy, "weaker privacy won");
         assert_eq!(
             prefs.policy.lock_on_suspend, d.policy.lock_on_suspend,
             "weaker suspend won"
@@ -1309,24 +1195,87 @@ mod proof14_tests {
 }
 
 #[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_noncanonical_numerics_keep_defaults() {
+        for bad in ["+1", "01", "-5", " 5"] {
+            let prefs =
+                LockPrefs::deserialize(&format!("crabby-lock\t1\nidle\t{bad}\ngrace\t{bad}\n"));
+            assert_eq!(prefs, LockPrefs::default(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod proof15_tests {
     use super::*;
     #[test]
     fn proof15_malformed_duplicate_keeps_strict_first_value() {
-        // A garbage duplicate is not conflicting evidence
-        // (cf. proof14 valid conflicts): it must not reset a
-        // strict first value to the weaker default.
-        let prefs = LockPrefs::deserialize(
-            "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n",
-        );
-        assert_eq!(prefs.policy.idle_minutes, Some(1), "idle weakened");
-        assert_eq!(
-            prefs.policy.privacy,
-            NotificationPrivacy::HideAll,
-            "privacy weakened"
-        );
-        assert!(!prefs.policy.show_media_controls, "media weakened");
-        assert!(!prefs.policy.allow_user_switching, "switching weakened");
+        // Adapted to main's exact writer grammar (proof154),
+        // which supersedes proof14/15 per-key fallback: a
+        // garbage duplicate makes the file non-canonical, so
+        // safe defaults load whole. The proof15 invariant
+        // retained is that a malformed duplicate never lets a
+        // weaker-than-default value apply.
+        let strict = "crabby-lock\t1\nidle\t1\nsuspend\t1\nlid\t1\ngrace\t0\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n";
+        let prefs = LockPrefs::deserialize(strict);
+        assert_eq!(prefs.policy.idle_minutes, Some(1));
+        assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        for bad in [
+            format!("{strict}idle\tgarbage\n"),
+            strict.replace("privacy\thide-all\n", "privacy\thide-all\nprivacy\tgarbage\n"),
+            "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n".to_string(),
+        ] {
+            assert_eq!(LockPrefs::deserialize(&bad), LockPrefs::default(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    fn weakened() -> String {
+        // A complete writer-shaped file whose values weaken
+        // locking: never idle, no suspend/lid lock, show-all.
+        "crabby-lock\t1\nidle\tnever\nsuspend\t0\nlid\t0\ngrace\t300\nprivacy\tshow-all\nmedia\t1\nswitching\t1\na11y\t0\t0\t0\t0\t0\n".into()
+    }
+
+    #[test]
+    fn proof154_lock_prefs_exact_writer_grammar() {
+        // The canonical file itself still applies.
+        let prefs = LockPrefs::deserialize(&weakened());
+        assert_eq!(prefs.policy.idle_minutes, None);
+        assert!(!prefs.policy.lock_on_suspend);
+        // Any deviation from the writer grammar loads safe
+        // defaults whole: weakening values in a partial,
+        // CRLF, duplicated, reordered, padded or junk-tailed
+        // file must not apply.
+        let good = weakened();
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end_matches('\n').to_string(),
+            format!("{good}\n"),
+            format!("{good}idle\t1\n"),
+            format!("{good}junk\n"),
+            good.replace("idle\tnever\n", "idle\tnever\nidle\t1\n"),
+            good.replace("suspend\t0\nlid\t0\n", "lid\t0\nsuspend\t0\n"),
+            good.replace("media\t1\n", ""),
+            good.replace("idle\tnever", "idle\t never"),
+            good.replace("idle\tnever", "idle\tnever\t"),
+            good.replace("grace\t300", "grace\t301"),
+            good.replace("idle\tnever", "idle\t0"),
+            good.replace("idle\tnever", "idle\t481"),
+            good.replace("privacy\tshow-all", "privacy\tSHOW-ALL"),
+            "crabby-lock\t1\nidle\tnever\nsuspend\t0\n".into(),
+        ] {
+            assert_eq!(
+                LockPrefs::deserialize(&bad),
+                LockPrefs::default(),
+                "{bad:?}"
+            );
+        }
     }
 }
 
@@ -1335,36 +1284,17 @@ mod proof24_tests {
     use super::*;
     #[test]
     fn proof24_conflicting_duplicate_never_weakens_strict_first() {
-        let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\n\
-                    privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\n\
+        // Main's exact-writer-grammar contract (proof154) is
+        // stricter than proof24's stricter-duplicate rule and
+        // supersedes it: a file with conflicting duplicates is
+        // not writer shape, so nothing in it applies and the
+        // defaults stand whole -- a duplicate can never weaken
+        // (or strengthen) any field piecemeal.
+        let text = "crabby-lock\t1\nmedia\t0\nmedia\t1\nswitching\t0\nswitching\t1\
+                    privacy\thide-all\nprivacy\tshow-all\nidle\t1\nidle\tnever\
                     suspend\t1\nsuspend\t0\ngrace\t0\ngrace\t60\n";
-        let prefs = LockPrefs::deserialize(text);
-        assert!(
-            !prefs.policy.show_media_controls,
-            "media re-enabled by duplicate"
-        );
-        assert!(
-            !prefs.policy.allow_user_switching,
-            "switching re-enabled by duplicate"
-        );
-        assert_eq!(
-            prefs.policy.privacy,
-            crate::model::NotificationPrivacy::HideAll
-        );
-        assert_eq!(
-            prefs.policy.idle_minutes,
-            Some(1),
-            "idle weakened by duplicate"
-        );
-        assert!(
-            prefs.policy.lock_on_suspend,
-            "suspend lock weakened by duplicate"
-        );
-        assert_eq!(prefs.policy.grace_secs, 0, "grace widened by duplicate");
-        // Stricter duplicate also wins over a weaker first value.
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
         let text = "crabby-lock\t1\nmedia\t1\nmedia\t0\nidle\tnever\nidle\t2\n";
-        let prefs = LockPrefs::deserialize(text);
-        assert!(!prefs.policy.show_media_controls);
-        assert_eq!(prefs.policy.idle_minutes, Some(2));
+        assert_eq!(LockPrefs::deserialize(text), LockPrefs::default());
     }
 }

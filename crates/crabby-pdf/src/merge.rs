@@ -499,6 +499,16 @@ fn scan_refs(body: &[u8], mut f: impl FnMut(u32, (usize, usize))) {
     let mut i = 0usize;
     while i < body.len() {
         match body[i] {
+            b'/' => {
+                // Name token: consume it whole. `/stream` is a
+                // name, not the stream keyword, and `/3 0 R`
+                // is a name `3` followed by numbers, not a
+                // reference to rewrite.
+                i += 1;
+                while i < body.len() && !is_delimiter(body[i]) {
+                    i += 1;
+                }
+            }
             b'(' => i = skip_literal_string(body, i),
             b'<' if body.get(i + 1) == Some(&b'<') => i += 2,
             b'<' => {
@@ -939,5 +949,18 @@ mod proof17_tests {
             parse_page_groups("1-3,5", 10).unwrap(),
             vec![vec![0, 1, 2], vec![4]]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_name_tokens_are_not_refs_or_stream() {
+        let map: BTreeMap<u32, u32> = [(3, 9), (4, 10)].into_iter().collect();
+        let out = rewrite_refs(b"<< /X /3 0 R /Annots [4 0 R] >>", &map);
+        assert_eq!(out, b"<< /X /3 0 R /Annots [10 0 R] >>".to_vec());
+        let out = rewrite_refs(b"<< /X /stream\n/Annots [4 0 R] >>", &map);
+        assert_eq!(out, b"<< /X /stream\n/Annots [10 0 R] >>".to_vec());
     }
 }

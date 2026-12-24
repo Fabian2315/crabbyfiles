@@ -492,10 +492,7 @@ impl StackLayer {
         StackLayer::Fullscreen,
     ];
     pub fn from_label(s: &str) -> Option<StackLayer> {
-        StackLayer::ALL
-            .iter()
-            .find(|l| l.label().eq_ignore_ascii_case(s) || format!("{l:?}").eq_ignore_ascii_case(s))
-            .copied()
+        StackLayer::ALL.iter().find(|l| l.label() == s).copied()
     }
 }
 
@@ -1055,5 +1052,19 @@ mod proof18_tests {
         let placed = smart_place(area, 100, 100, &existing);
         let overlap = total_overlap(placed, &existing);
         assert_eq!(overlap, 0, "placed {placed:?} overlaps existing");
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_stack_layer_label_exact() {
+        for bad in ["above", "Above", "fullscreen", "Desktop ", "Dock "] {
+            assert_eq!(StackLayer::from_label(bad), None, "{bad:?}");
+        }
+        for l in StackLayer::ALL {
+            assert_eq!(StackLayer::from_label(l.label()), Some(l));
+        }
     }
 }

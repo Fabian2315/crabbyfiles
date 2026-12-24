@@ -277,7 +277,20 @@ impl DataConnectionsBook {
     /// (records a refresh; fetches nothing) or
     /// `state:<name>:<state>` with legal transitions only:
     /// broken must pass through stale before ok.
+    ///
+    /// Transactional: the record is applied to a candidate
+    /// clone and only swapped in on success, so a refused
+    /// record (for example a refresh or new entry dated
+    /// after the book's as-of day, caught by book-level
+    /// validation after the entry itself was mutated or
+    /// pushed) leaves the book exactly as it was.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
+        let mut candidate = self.clone();
+        let lines = candidate.apply_record_candidate(spec)?;
+        *self = candidate;
+        Ok(lines)
+    }
+    fn apply_record_candidate(&mut self, spec: &str) -> Result<Vec<String>, String> {
         let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("refresh:") {
             let (name, day) = rest
@@ -658,5 +671,50 @@ mod tests {
             assert!(save_data_connections(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_future_refresh_leaves_book_unchanged() {
+        // Demo book is as of day 21010; notes is stale, last day 21009.
+        let mut book = DataConnectionsBook::demo();
+        let before = book.clone();
+        let err = book.apply_record("refresh:notes:21011").unwrap_err();
+        assert!(err.contains("after as-of"), "{err}");
+        assert_eq!(book, before, "refused refresh must not mutate the book");
+        assert_eq!(book.entries[2].state, "stale");
+        assert_eq!(book.entries[2].last_day, 21009);
+        book.validate().unwrap();
+    }
+
+    #[test]
+    fn refused_future_record_leaves_book_unchanged() {
+        let mut book = DataConnectionsBook::demo();
+        let before = book.clone();
+        let err = book
+            .apply_record("extra|csv|extra.csv|manual|ok|21011")
+            .unwrap_err();
+        assert!(err.contains("after as-of"), "{err}");
+        assert_eq!(book, before, "refused record must not mutate the book");
+        assert!(book.entries.iter().all(|e| e.name != "extra"));
+        book.validate().unwrap();
+    }
+
+    #[test]
+    fn refused_state_change_leaves_book_unchanged() {
+        // A book that is already invalid (future-dated entry pushed
+        // directly) refuses a state change at book validation; the
+        // refusal must still leave every entry as it was.
+        let mut book = DataConnectionsBook::demo();
+        book.entries.push(DataConnection {
+            name: "future".into(),
+            kind: "csv".into(),
+            source: "future.csv".into(),
+            refresh: "manual".into(),
+            state: "ok".into(),
+            last_day: 21011,
+        });
+        let before = book.clone();
+        assert!(book.apply_record("state:notes:ok").is_err());
+        assert_eq!(book, before, "refused state change must not mutate");
     }
 }

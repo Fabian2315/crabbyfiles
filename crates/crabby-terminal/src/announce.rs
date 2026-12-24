@@ -69,7 +69,7 @@ pub enum AnnounceCategory {
     General,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Announcement {
     pub text: String,
     pub politeness: Politeness,
@@ -79,15 +79,65 @@ pub struct Announcement {
     pub repeat_count: u32,
 }
 
+// Debug carries lengths/counts only: announcement text is
+// program/user content (proof 18).
+impl std::fmt::Debug for Announcement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Announcement")
+            .field("text_len", &self.text.len())
+            .field("politeness", &self.politeness)
+            .field("category", &self.category)
+            .field("created_ms", &self.created_ms)
+            .field("repeat_count", &self.repeat_count)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Announcer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Announcer")
+            .field("queued", &self.queue.len())
+            .field("spoken", &self.spoken)
+            .field("coalesced", &self.coalesced)
+            .field("dropped", &self.dropped)
+            .field("expired", &self.expired)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Announcement {
     /// Spoken form: repeats are named, not repeated.
+    /// Fields are public, so a forged announcement is
+    /// re-sanitised here exactly as `announce` would:
+    /// sequences stripped, controls/spoof removed, length
+    /// capped, examined input bounded. `repeat_count == 0`
+    /// violates the documented invariant and fails closed
+    /// to silence (proof14 late audit).
     pub fn spoken(&self) -> String {
+        if self.repeat_count == 0 {
+            return String::new();
+        }
+        let mut end = self.text.len().min(8192);
+        while end > 0 && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let stripped = crate::vt::strip_sequences(self.text[..end].as_bytes());
+        let text = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
+        if text.is_empty() {
+            return String::new();
+        }
         if self.repeat_count > 1 {
-            format!("{} ({} times)", self.text, self.repeat_count)
+            format!("{} ({} times)", text, self.repeat_count)
         } else {
-            self.text.clone()
+            text
         }
     }
+}
+
+/// Signed age: a future timestamp has negative age, not
+/// age 0 forever (proof14 late audit).
+fn age_ms(now_ms: u64, then_ms: u64) -> i128 {
+    now_ms as i128 - then_ms as i128
 }
 
 /// Counts for status/agent reporting.
@@ -101,7 +151,7 @@ pub struct AnnouncerSummary {
     pub expired: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Announcer {
     queue: VecDeque<Announcement>,
     last_polite_spoken_ms: Option<u64>,
@@ -131,7 +181,11 @@ impl Announcer {
         // Strip escape sequences first: sanitising alone
         // would leave the printable tail of a CSI (`[31m`)
         // to be spoken aloud.
-        let stripped = crate::vt::strip_sequences(text.as_bytes());
+        let mut end = text.len().min(8192);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let stripped = crate::vt::strip_sequences(text[..end].as_bytes());
         let text = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
         if text.is_empty() {
             return false;
@@ -141,7 +195,7 @@ impl Announcer {
         for pending in self.queue.iter_mut() {
             if pending.category == category
                 && pending.text == text
-                && now_ms.saturating_sub(pending.created_ms) < COALESCE_WINDOW_MS
+                && (0..COALESCE_WINDOW_MS as i128).contains(&age_ms(now_ms, pending.created_ms))
             {
                 pending.repeat_count = pending.repeat_count.saturating_add(1);
                 // An assertive repeat upgrades politeness: the
@@ -201,7 +255,13 @@ impl Announcer {
             return Some(announcement);
         }
         if let Some(last) = self.last_polite_spoken_ms {
-            if now_ms.saturating_sub(last) < POLITE_INTERVAL_MS {
+            if now_ms < last {
+                // Clock regression / poisoned future
+                // timestamp: spacing has elapsed, reset
+                // instead of locking polite speech out
+                // forever.
+                self.last_polite_spoken_ms = None;
+            } else if now_ms - last < POLITE_INTERVAL_MS {
                 return None;
             }
         }
@@ -247,10 +307,29 @@ impl Announcer {
 
     fn prune_expired(&mut self, now_ms: u64) {
         let before = self.queue.len();
-        self.queue
-            .retain(|a| now_ms.saturating_sub(a.created_ms) < EXPIRY_MS);
+        // proof21: a future-dated announcement (clock
+        // stepped back) has negative age and was pruned as
+        // expired. Keep it within one expiry window of
+        // clock regression; an absurdly future stamp still
+        // prunes so the queue recovers (proof14).
+        self.queue.retain(|a| {
+            let age = age_ms(now_ms, a.created_ms);
+            age > -(EXPIRY_MS as i128) && age < EXPIRY_MS as i128
+        });
         self.expired += (before - self.queue.len()) as u64;
     }
+}
+
+/// Strip sequences from a bounded prefix only
+/// (proof15): the helpers below previously stripped
+/// the whole unbounded input before capping, unlike
+/// `announce`/`spoken`'s 8192-byte examined bound.
+fn bounded_strip(text: &str) -> String {
+    let mut end = text.len().min(8192);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    crate::vt::strip_sequences(text[..end].as_bytes())
 }
 
 /// "Command finished" announcement from shell-integration
@@ -269,35 +348,70 @@ pub fn command_finished(
         Some(ms) => format!(" in {ms}ms"),
         None => String::new(),
     };
-    let name = if command.trim().is_empty() {
-        "Command".to_string()
-    } else {
-        command.trim().to_string()
-    };
-    match exit_code {
-        Some(0) | None => (format!("{name} finished{duration}"), Politeness::Polite),
+    // Sanitise here, not only in Announcer::announce: direct
+    // speakers of this helper must not voice raw program text.
+    // The name is capped to leave room for the status
+    // suffix: capping it at the whole budget first let a
+    // long command name truncate "failed with exit code N"
+    // away in announce()'s cap (proof 19).
+    let (suffix, politeness) = match exit_code {
+        Some(0) => (format!(" finished{duration}"), Politeness::Polite),
+        // Unknown is not success (proof round 10).
+        None => (
+            format!(" finished (exit status unknown){duration}"),
+            Politeness::Polite,
+        ),
         Some(code) => (
-            format!("{name} failed with exit code {code}{duration}"),
+            format!(" failed with exit code {code}{duration}"),
             Politeness::Assertive,
         ),
-    }
+    };
+    let stripped = bounded_strip(command);
+    let name_budget = MAX_ANNOUNCE_CHARS.saturating_sub(suffix.chars().count());
+    let name = sanitize_host_text(&stripped, name_budget);
+    let name = if name.is_empty() {
+        "Command".to_string()
+    } else {
+        name
+    };
+    (format!("{name}{suffix}"), politeness)
 }
 
 /// Find-bar announcement: `3 of 12 matches`, `No matches`.
+/// An out-of-range `current` (stale find state) claims no
+/// position rather than fabricating `6 of 5` — and never
+/// overflows at `usize::MAX`.
 pub fn search_results(current: Option<usize>, total: usize) -> String {
     match (current, total) {
         (_, 0) => "No matches".to_string(),
-        (Some(current), total) => format!("{} of {total} matches", current + 1),
-        (None, total) => format!("{total} matches"),
+        (Some(current), total) if current < total => {
+            format!("{} of {total} matches", current + 1)
+        }
+        (_, total) => format!("{total} matches"),
     }
 }
 
 /// Background-tab bell/activity announcement.
 pub fn tab_activity(title: &str, bell: bool) -> (String, Politeness) {
-    if bell {
-        (format!("Bell in tab {title}"), Politeness::Assertive)
+    let stripped = bounded_strip(title);
+    // Leave room for the actual prefix: the non-bell one
+    // is longer, and budgeting from the bell prefix let
+    // activity announcements exceed the cap (proof 20).
+    let prefix = if bell {
+        "Bell in tab "
     } else {
-        (format!("New output in tab {title}"), Politeness::Polite)
+        "New output in tab "
+    };
+    let title = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS.saturating_sub(prefix.len()));
+    let title = if title.is_empty() {
+        "untitled".to_string()
+    } else {
+        title
+    };
+    if bell {
+        (format!("{prefix}{title}"), Politeness::Assertive)
+    } else {
+        (format!("{prefix}{title}"), Politeness::Polite)
     }
 }
 
@@ -416,7 +530,7 @@ mod tests {
         assert_eq!(text, "make failed with exit code 2 in 1.5s");
         assert_eq!(politeness, Politeness::Assertive);
         let (text, _) = command_finished("", None, None);
-        assert_eq!(text, "Command finished");
+        assert_eq!(text, "Command finished (exit status unknown)");
         assert_eq!(search_results(Some(2), 12), "3 of 12 matches");
         assert_eq!(search_results(None, 0), "No matches");
         assert_eq!(search_results(None, 4), "4 matches");

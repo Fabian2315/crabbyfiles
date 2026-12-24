@@ -166,10 +166,7 @@ impl LayoutKind {
         LayoutKind::Floating,
     ];
     pub fn from_label(s: &str) -> Option<LayoutKind> {
-        LayoutKind::ALL
-            .iter()
-            .find(|l| l.label().eq_ignore_ascii_case(s) || format!("{l:?}").eq_ignore_ascii_case(s))
-            .copied()
+        LayoutKind::ALL.iter().find(|l| l.label() == s).copied()
     }
 }
 
@@ -830,6 +827,16 @@ impl Wm {
             }
         }
         let name = sanitize_display_text(name, MAX_MONITOR_NAME_CHARS);
+        // A monitor must show a real workspace: a forged or
+        // stale workspace id would make every window on it
+        // invisible with no switch target. Fall back to the
+        // first workspace (diagnose() still flags a model
+        // with no workspaces at all).
+        let workspace = if self.workspace(workspace).is_some() {
+            workspace
+        } else {
+            self.workspaces.first().map(|w| w.id).unwrap_or(workspace)
+        };
         self.monitors.push(Monitor {
             id,
             name: if name.is_empty() {
@@ -871,24 +878,7 @@ impl Wm {
             }
         }
         self.retile_all();
-        // Focus must not strand on a window the migration just
-        // hid (its workspace is not shown on the target monitor):
-        // repair to the most-recent visible MRU window or none,
-        // like move_window_to_workspace (proof21).
-        if self
-            .focused
-            .is_some_and(|f| !self.window(f).is_some_and(|w| self.is_visible(w)))
-        {
-            self.focused = None;
-            if let Some(next) = self
-                .mru
-                .iter()
-                .copied()
-                .find(|x| self.window(*x).is_some_and(|w| self.is_visible(w)))
-            {
-                self.focus(next);
-            }
-        }
+        self.repair_focus_if_invisible();
         Ok(())
     }
 
@@ -928,14 +918,19 @@ impl Wm {
         Ok(())
     }
 
-    /// Delete an empty, non-last workspace. Workspaces holding
-    /// windows are refused, so a delete can never strand or
-    /// destroy a window.
+    /// Delete a non-last workspace. Workspaces holding
+    /// non-sticky windows are refused, so a delete can never
+    /// strand or destroy a window; sticky windows (visible
+    /// everywhere, the workspace field is only their home)
+    /// are re-homed to the fallback instead of blocking.
+    /// Monitors showing the deleted workspace move to a
+    /// workspace no other monitor shows when one exists, so
+    /// the delete never creates a duplicate-shown workspace.
     pub fn delete_workspace(&mut self, id: u64) -> Result<(), String> {
         if self.workspaces.len() <= 1 {
             return Err("cannot delete the only workspace".into());
         }
-        if self.windows.iter().any(|w| w.workspace == id) {
+        if self.windows.iter().any(|w| w.workspace == id && !w.sticky) {
             return Err("workspace still holds windows; move them first".into());
         }
         let pos = self
@@ -944,12 +939,43 @@ impl Wm {
             .position(|w| w.id == id)
             .ok_or_else(|| format!("no workspace {id}"))?;
         self.workspaces.remove(pos);
-        let fallback = self.workspaces[0].id;
-        for m in &mut self.monitors {
-            if m.workspace == id {
-                m.workspace = fallback;
+        let shown_elsewhere: Vec<u64> = self
+            .monitors
+            .iter()
+            .filter(|m| m.workspace != id)
+            .map(|m| m.workspace)
+            .collect();
+        let fallback = self
+            .workspaces
+            .iter()
+            .find(|w| !shown_elsewhere.contains(&w.id))
+            .unwrap_or(&self.workspaces[0])
+            .id;
+        for w in &mut self.windows {
+            if w.workspace == id {
+                w.workspace = fallback;
             }
         }
+        // Each monitor showing the deleted workspace gets a
+        // distinct unshown workspace when enough exist; the
+        // fallback is only shared when duplicates are
+        // unavoidable (fewer workspaces than monitors).
+        let mut unshown: Vec<u64> = self
+            .workspaces
+            .iter()
+            .map(|w| w.id)
+            .filter(|id| !shown_elsewhere.contains(id))
+            .collect();
+        for m in &mut self.monitors {
+            if m.workspace == id {
+                m.workspace = if unshown.is_empty() {
+                    fallback
+                } else {
+                    unshown.remove(0)
+                };
+            }
+        }
+        self.repair_focus_if_invisible();
         Ok(())
     }
 
@@ -967,11 +993,33 @@ impl Wm {
         if previous == workspace {
             return Ok(());
         }
+        // Swap with the first other monitor showing the
+        // target. Extra monitors showing it too (a hostile or
+        // partially restored snapshot) must not all swap to
+        // `previous` or all keep the target: each extra moves
+        // to a workspace nobody shows when one exists, else
+        // to `previous` (duplicate then unavoidable: fewer
+        // workspaces than monitors).
+        let shown: Vec<u64> = self.monitors.iter().map(|m| m.workspace).collect();
+        let mut free: Vec<u64> = self
+            .workspaces
+            .iter()
+            .map(|w| w.id)
+            .filter(|id| !shown.contains(id))
+            .collect();
+        let mut swapped = false;
         for m in &mut self.monitors {
             if m.id == monitor {
                 m.workspace = workspace;
             } else if m.workspace == workspace {
-                m.workspace = previous;
+                if !swapped {
+                    m.workspace = previous;
+                    swapped = true;
+                } else if free.is_empty() {
+                    m.workspace = previous;
+                } else {
+                    m.workspace = free.remove(0);
+                }
             }
         }
         // Focus follows the workspace: most recent visible window.
@@ -1208,6 +1256,12 @@ impl Wm {
         };
         self.retile(old);
         self.retile(workspace);
+        // Moving the focused window to a hidden workspace
+        // does not follow it (the user stays): focus repairs
+        // to the most recent visible window instead of
+        // staying on an invisible one. Sticky windows stay
+        // visible and keep focus.
+        self.repair_focus_if_invisible();
         // Focus must not stay on a window the move just hid.
         if self.focused == Some(id) && !self.window(id).is_some_and(|w| self.is_visible(w)) {
             self.focused = None;
@@ -1246,6 +1300,7 @@ impl Wm {
         }
         self.retile(old_ws);
         self.retile(target.workspace);
+        self.repair_focus_if_invisible();
         Ok(())
     }
 
@@ -1654,31 +1709,74 @@ impl Wm {
         Some(id)
     }
 
+    /// If focus points at a closed or hidden (non-minimized)
+    /// window, move it to the most recent visible window
+    /// (MRU order, duplicates/closed ids skipped) or clear
+    /// it. Used after migrations that can hide the focused
+    /// window; never steals focus from a visible one.
+    pub fn repair_focus_if_invisible(&mut self) {
+        let Some(id) = self.focused else { return };
+        // A minimized focused window may be host-owned focus
+        // (EWMH active window); migrations do not steal it.
+        if self
+            .window(id)
+            .is_some_and(|w| w.state == WindowState::Minimized || self.is_visible(w))
+        {
+            return;
+        }
+        self.focused = None;
+        let mut seen: Vec<u64> = Vec::new();
+        let next = self.mru.iter().copied().find(|cand| {
+            if seen.contains(cand) {
+                return false;
+            }
+            seen.push(*cand);
+            *cand != id && self.window(*cand).is_some_and(|w| self.is_visible(w))
+        });
+        if let Some(next) = next {
+            self.focus(next);
+        }
+    }
+
     // ----- Alt-Tab -----
     /// Begin a switcher session over MRU order. With
     /// `current_workspace_only`, windows on hidden workspaces are
     /// excluded. Cursor starts on the previous window (index 1)
     /// so a quick Alt-Tab toggles, like every desktop.
     pub fn alt_tab_begin(&self, current_workspace_only: bool) -> AltTabSession {
-        // Dedupe forged MRU (proof24), mirroring
-        // alt_tab_filter/snap layout: [a, a, b] must not
-        // make quick Alt-Tab select a again.
-        let mut seen = std::collections::HashSet::new();
-        let order: Vec<u64> = self
-            .mru
-            .iter()
-            .copied()
-            .filter(|id| seen.insert(*id))
-            .filter(|id| {
-                self.window(*id).is_some_and(|w| {
-                    !current_workspace_only
-                        || self
-                            .monitor(w.monitor)
-                            .is_some_and(|m| m.workspace == w.workspace)
-                        || w.sticky
-                })
-            })
-            .collect();
+        // Hostile snapshot rules: duplicate MRU ids collapse
+        // to first occurrence, closed ids drop, duplicate
+        // window records are one window (first wins, matching
+        // `window()`), and live windows missing from the MRU
+        // (restored/forged model) append in snapshot order
+        // instead of being unreachable by Alt-Tab. Minimized
+        // windows stay in the order (commit restores them).
+        let in_scope = |w: &Window| {
+            !current_workspace_only
+                || w.sticky
+                || self
+                    .monitor(w.monitor)
+                    .is_some_and(|m| m.workspace == w.workspace)
+        };
+        let mut order: Vec<u64> = Vec::new();
+        for id in &self.mru {
+            if !order.contains(id) {
+                if let Some(w) = self.window(*id) {
+                    if in_scope(w) {
+                        order.push(*id);
+                    }
+                }
+            }
+        }
+        for w in &self.windows {
+            if !order.contains(&w.id) && in_scope(w) {
+                // Skip a duplicate record whose first record
+                // was out of scope: one id, one verdict.
+                if self.window(w.id).is_some_and(|first| in_scope(first)) {
+                    order.push(w.id);
+                }
+            }
+        }
         AltTabSession {
             index: if order.len() > 1 { 1 } else { 0 },
             order,
@@ -1689,15 +1787,26 @@ impl Wm {
     /// to its workspace first if needed. Returns the window id.
     pub fn alt_tab_commit(&mut self, session: &AltTabSession) -> Option<u64> {
         let id = session.selected()?;
-        let (monitor, workspace) = {
+        let (monitor, workspace, sticky) = {
             let w = self.window(id)?;
-            (w.monitor, w.workspace)
+            (w.monitor, w.workspace, w.sticky)
         };
-        let _ = self.switch_workspace(monitor, workspace);
-        // Report refusal honestly (proof22): a forged
-        // session/workspace must not claim a focus that
-        // never landed.
-        self.focus(id).then_some(id)
+        // An orphan window (missing monitor, or non-sticky on
+        // a missing workspace) has nowhere to be shown:
+        // refuse instead of focusing an invisible window and
+        // reporting success. Sticky windows only need their
+        // monitor.
+        if self.monitor(monitor).is_none() || (!sticky && self.workspace(workspace).is_none()) {
+            return None;
+        }
+        if !sticky {
+            self.switch_workspace(monitor, workspace).ok()?;
+        }
+        if self.focus(id) {
+            Some(id)
+        } else {
+            None
+        }
     }
 }
 
@@ -2275,6 +2384,138 @@ mod proof14_tests {
 }
 
 #[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_layout_label_exact() {
+        for bad in [
+            "grid",
+            "MasterStack",
+            "master-stack",
+            " Grid",
+            "Bsp",
+            "floating",
+        ] {
+            assert_eq!(LayoutKind::from_label(bad), None, "{bad:?}");
+        }
+        for l in LayoutKind::ALL {
+            assert_eq!(LayoutKind::from_label(l.label()), Some(l));
+        }
+    }
+
+    #[test]
+    fn lane5_alt_tab_hostile_mru_and_orphan_commit() {
+        let mut wm = Wm::new();
+        let ws1 = wm.workspaces[0].id;
+        let ws2 = wm.create_workspace("2").unwrap();
+        let mon = wm.primary_monitor().unwrap().id;
+        let a = wm.add_window("A", "files", ws1, mon).unwrap();
+        let b = wm.add_window("B", "mail", ws1, mon).unwrap();
+        let c = wm.add_window("C", "term", ws2, mon).unwrap();
+        wm.focus(a);
+        // Hostile MRU: duplicates, a closed id, c missing.
+        wm.mru = vec![a, a, 999_999, b, b];
+        let session = wm.alt_tab_begin(false);
+        assert_eq!(session.order, vec![a, b, c], "dedupe/drop/append missing");
+        assert_eq!(session.selected(), Some(b));
+        // Current-workspace scope excludes c (hidden) but keeps
+        // minimized windows; commit restores a minimized target.
+        wm.set_state(b, WindowState::Minimized).unwrap();
+        let scoped = wm.alt_tab_begin(true);
+        assert_eq!(scoped.order, vec![a, b]);
+        let mut commit = scoped.clone();
+        commit.index = 1;
+        assert_eq!(wm.alt_tab_commit(&commit), Some(b));
+        assert_eq!(wm.window(b).unwrap().state, WindowState::Normal);
+        // Orphan workspace/monitor: commit refuses, focus stays.
+        wm.window_mut(c).unwrap().workspace = 888_888;
+        let orphan = AltTabSession {
+            order: vec![c],
+            index: 0,
+        };
+        assert_eq!(wm.alt_tab_commit(&orphan), None);
+        assert_eq!(wm.focused, Some(b));
+        wm.window_mut(c).unwrap().workspace = ws2;
+        wm.window_mut(c).unwrap().monitor = 777_777;
+        assert_eq!(wm.alt_tab_commit(&orphan), None);
+        assert_eq!(wm.focused, Some(b));
+    }
+
+    #[test]
+    fn lane5_virtual_desktop_migration_focus_rules() {
+        let mut wm = Wm::new();
+        let ws1 = wm.workspaces[0].id;
+        let ws2 = wm.create_workspace("2").unwrap();
+        let ws3 = wm.create_workspace("3").unwrap();
+        let mon = wm.primary_monitor().unwrap().id;
+        let a = wm.add_window("A", "files", ws1, mon).unwrap();
+        let b = wm.add_window("B", "mail", ws1, mon).unwrap();
+        wm.focus(b);
+        wm.focus(a);
+        // Moving focused a to a hidden workspace: user stays,
+        // focus repairs to b instead of following invisibly.
+        wm.move_window_to_workspace(a, ws2).unwrap();
+        assert_eq!(wm.focused, Some(b));
+        // Sticky focused window keeps focus when re-homed.
+        wm.window_mut(b).unwrap().sticky = true;
+        wm.move_window_to_workspace(b, ws3).unwrap();
+        assert_eq!(wm.focused, Some(b));
+        // Deleting a workspace holding only a sticky window
+        // re-homes it instead of refusing/stranding it.
+        wm.delete_workspace(ws3).unwrap();
+        assert!(wm.workspace(wm.window(b).unwrap().workspace).is_some());
+        assert_eq!(wm.focused, Some(b));
+        // Non-sticky windows still block deletion.
+        assert!(wm.delete_workspace(ws2).is_err());
+    }
+
+    #[test]
+    fn lane5_duplicate_shown_workspace_and_monitor_fallbacks() {
+        let mut wm = Wm::new();
+        let ws1 = wm.workspaces[0].id;
+        let ws2 = wm.create_workspace("2").unwrap();
+        let ws3 = wm.create_workspace("3").unwrap();
+        let mon1 = wm.primary_monitor().unwrap().id;
+        // Monitor with a forged workspace falls back to a real one.
+        let mon2 = wm.add_monitor(
+            "M2",
+            Geo::new(1920, 0, 1920, 1080),
+            Geo::new(1920, 0, 1920, 1040),
+            1000,
+            false,
+            999_999,
+        );
+        assert_eq!(wm.monitor(mon2).unwrap().workspace, ws1);
+        let mon3 = wm.add_monitor(
+            "M3",
+            Geo::new(3840, 0, 1920, 1080),
+            Geo::new(3840, 0, 1920, 1040),
+            1000,
+            false,
+            ws2,
+        );
+        // Hostile: mon2 and mon3 both show ws2; switching mon1
+        // to ws2 swaps one and moves the extra to unshown ws3,
+        // never leaving a duplicate-shown workspace.
+        wm.monitors
+            .iter_mut()
+            .find(|m| m.id == mon2)
+            .unwrap()
+            .workspace = ws2;
+        wm.switch_workspace(mon1, ws2).unwrap();
+        let mut shown: Vec<u64> = wm.monitors.iter().map(|m| m.workspace).collect();
+        shown.sort_unstable();
+        assert_eq!(shown, vec![ws1, ws2, ws3]);
+        assert_eq!(wm.monitor(mon3).unwrap().workspace, ws3);
+        // Deleting ws3 (shown on mon3, empty) picks an unshown
+        // fallback rather than duplicating a shown workspace.
+        let ws4 = wm.create_workspace("4").unwrap();
+        wm.delete_workspace(ws3).unwrap();
+        assert_eq!(wm.monitor(mon3).unwrap().workspace, ws4);
+    }
+}
+
+#[cfg(test)]
 mod proof17_tests {
     use super::*;
 
@@ -2489,7 +2730,18 @@ mod proof24_tests {
         let b = wm.windows[1].id;
         wm.mru = vec![a, a, b];
         let session = wm.alt_tab_begin(false);
-        assert_eq!(session.order, vec![a, b], "duplicate MRU in alt-tab order");
+        // Main also appends live windows missing from the MRU
+        // after the MRU prefix; the proof24 invariant is that
+        // the duplicate collapses and quick Alt-Tab picks b.
+        assert_eq!(
+            &session.order[..2],
+            &[a, b],
+            "duplicate MRU in alt-tab order"
+        );
+        let mut deduped = session.order.clone();
+        deduped.sort_unstable();
+        deduped.dedup();
+        assert_eq!(deduped.len(), session.order.len(), "duplicate id in order");
         assert_eq!(session.selected(), Some(b));
     }
     #[test]
