@@ -2762,6 +2762,49 @@ fn prose_password_value(value: &str) -> bool {
                 | "printed"
                 | "available"
                 | "unavailable"
+                // Account/identifier status words
+                // (proof24: `bank account is overdrawn`
+                // is prose, not a plain-alpha value).
+                | "overdrawn"
+                | "frozen"
+                | "closed"
+                | "active"
+                | "inactive"
+                | "suspended"
+                | "pending"
+                | "approved"
+                | "declined"
+                | "locked"
+                | "unlocked"
+                | "verified"
+                | "registered"
+                | "overdue"
+                | "current"
+                | "savings"
+                | "checking"
+                | "joint"
+                | "business"
+                | "corporate"
+                | "commercial"
+                // Document/identifier lifecycle words
+                // (proof2 guard: `passport: renewal due
+                // in June` stays visible).
+                | "renewal"
+                | "expiring"
+                | "issued"
+                | "applied"
+                | "processing"
+                | "submitted"
+                | "received"
+                | "mailed"
+                | "shipped"
+                | "delivered"
+                | "returned"
+                | "lost"
+                | "stolen"
+                | "damaged"
+                | "replaced"
+                | "updated"
         )
 }
 
@@ -3113,6 +3156,43 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "password-is",
         "network:",
         "key:",
+        // Round-24 labels / shapes.
+        "key is",
+        "key are",
+        "hint",
+        "pw is",
+        "pw:",
+        "ssn",
+        "iban",
+        "vin is",
+        "vin:",
+        "imei",
+        "imsi",
+        "social security",
+        "membership number",
+        "visa number",
+        "permit number",
+        "registration number",
+        "pet name",
+        "safe word",
+        "duress",
+        "panic word",
+        "challenge answer",
+        "bank details",
+        "payment details",
+        "card details",
+        "account details",
+        "private phrase",
+        "phrase is",
+        "seed is",
+        "emergency phrase",
+        "emergency seed",
+        "birth city",
+        "city of birth",
+        "codeword",
+        "code word",
+        "key value",
+        "u:",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -3369,6 +3449,125 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 return true;
             }
+            // Round-24 verb forms: `password was/has been
+            // changed|set to X`, `password set/updated to
+            // X`, `changed/set/update (the|your) password
+            // to X`. Same value guard, so `... to
+            // continue` / `... to a stronger one` stay
+            // visible.
+            if matches!(word(i), "password" | "passphrase")
+                && ((word(i + 1) == "was"
+                    && matches!(word(i + 2), "changed" | "set" | "reset" | "updated")
+                    && word(i + 3) == "to"
+                    && value_ok(i + 4))
+                    || (word(i + 1) == "has"
+                        && word(i + 2) == "been"
+                        && matches!(word(i + 3), "changed" | "set" | "reset" | "updated")
+                        && word(i + 4) == "to"
+                        && value_ok(i + 5))
+                    || (matches!(word(i + 1), "set" | "updated")
+                        && word(i + 2) == "to"
+                        && value_ok(i + 3)))
+            {
+                return true;
+            }
+            if matches!(word(i), "changed" | "set" | "update" | "change" | "reset")
+                && matches!(word(i + 1), "the" | "your" | "my")
+                && matches!(word(i + 2), "password" | "passphrase")
+                && word(i + 3) == "to"
+                && value_ok(i + 4)
+            {
+                return true;
+            }
+            // Pin/code/combination verb forms with a digit
+            // value: `pin changed to 4829`, `changed the
+            // pin to 4829`, `combination changed to
+            // 12-34-56`. A spelled count (`pin changed to
+            // four digits`) is not a digit group.
+            {
+                let digit_group = |at: usize| -> bool {
+                    tokens.get(at).is_some_and(|raw| {
+                        let v = raw.trim_end_matches(['.', ',', ';']);
+                        let digits = v.bytes().filter(|b| b.is_ascii_digit()).count();
+                        (3..=8).contains(&digits)
+                            && v.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                            && !v.starts_with('-')
+                            && !v.ends_with('-')
+                    })
+                };
+                if matches!(word(i), "pin" | "code" | "combination" | "passcode")
+                    && matches!(word(i + 1), "changed" | "set" | "reset" | "updated")
+                    && word(i + 2) == "to"
+                    && digit_group(i + 3)
+                {
+                    return true;
+                }
+                if matches!(word(i), "changed" | "set" | "update" | "change" | "reset")
+                    && matches!(word(i + 1), "the" | "your" | "my")
+                    && matches!(word(i + 2), "pin" | "code" | "combination" | "passcode")
+                    && word(i + 3) == "to"
+                    && digit_group(i + 4)
+                {
+                    return true;
+                }
+            }
+            // `answer to (the) security/secret question is
+            // X`: the qualifier sits between the label and
+            // the copula.
+            if word(i) == "answer"
+                && word(i + 1) == "to"
+                && ((matches!(word(i + 2), "security" | "secret")
+                    && word(i + 3) == "question"
+                    && word(i + 4) == "is"
+                    && value_ok(i + 5))
+                    || (word(i + 2) == "the"
+                        && matches!(word(i + 3), "security" | "secret")
+                        && word(i + 4) == "question"
+                        && word(i + 5) == "is"
+                        && value_ok(i + 6)))
+            {
+                return true;
+            }
+            // Short user/pass pair (`u: X p: Y`, glued or
+            // spaced, `id: X pw: Y`): neither half alone is
+            // a label, the pair is. Short compass-style
+            // values (`u: north p: south`) stay visible via
+            // the prose value guard.
+            if i == 0 {
+                let marker_value = |tok: &str, names: &[&str]| -> Option<Option<String>> {
+                    for name in names {
+                        if let Some(rest) = tok.strip_prefix(name) {
+                            if let Some(v) = rest.strip_prefix(':') {
+                                return Some(if v.is_empty() {
+                                    None
+                                } else {
+                                    Some(v.trim_end_matches(['.', ',', ';']).to_string())
+                                });
+                            }
+                        }
+                    }
+                    None
+                };
+                let mut saw_user = false;
+                for j in 0..tokens.len() {
+                    if marker_value(&lower[j], &["u", "id", "user", "username"]).is_some() {
+                        saw_user = true;
+                    }
+                    if saw_user {
+                        if let Some(glued) = marker_value(&lower[j], &["p", "pw", "pass"]) {
+                            let value = match glued {
+                                Some(v) => Some(v),
+                                None => tokens
+                                    .get(j + 1)
+                                    .map(|v| v.trim_end_matches(['.', ',', ';']).to_string()),
+                            };
+                            if value.is_some_and(|v| prose_password_value(&v) && real_value(&v)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
             // Header / wifi / network-key labels (proof23):
             // `X-Api-Key huntertwo`, `wifi: huntertwo`,
             // `guest wifi: huntertwo`, `network: home
@@ -3486,7 +3685,14 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             // licence identifier, 6 = NI number,
             // 7 = dashed tax identifier, 8 = card digits.
             let labelled: Option<(usize, u8)> = match (word(i), word(i + 1), word(i + 2)) {
-                ("gift", "card", "code")
+                ("access", "key", "id")
+                | ("service", "account", "key")
+                | ("security", "question", "answer")
+                | ("two", "factor", "secret")
+                | ("refresh", "token", "value")
+                | ("date", "of", "birth")
+                | ("city", "of", "birth")
+                | ("gift", "card", "code")
                 | ("sign", "in", "code")
                 | ("two", "factor", "code")
                 | ("bike", "lock", "combination") => Some((3, 0)),
@@ -3496,6 +3702,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 ("medical", "record", "number") => Some((3, 3)),
                 ("bank", "account", "number") => Some((3, 3)),
                 ("national", "insurance", "number") => Some((3, 6)),
+                ("social", "security", "number") => Some((3, 7)),
                 ("driving", "licence", "number") | ("driving", "license", "number") => Some((3, 5)),
                 ("mot", "de", "passe") => Some((3, 0)),
                 _ if matches!(
@@ -3602,6 +3809,87 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | ("recovery", "words")
                         | ("password", "hint")
                         | ("lock", "combination")
+                        // Round-24 labels.
+                        | ("api", "secret")
+                        | ("consumer", "key")
+                        | ("emergency", "key")
+                        | ("unlock", "key")
+                        | ("vpn", "key")
+                        | ("wireguard", "key")
+                        | ("client", "key")
+                        | ("server", "key")
+                        | ("deploy", "key")
+                        | ("age", "key")
+                        | ("identity", "key")
+                        | ("session", "key")
+                        | ("app", "key")
+                        | ("application", "key")
+                        | ("service", "key")
+                        | ("account", "key")
+                        | ("admin", "key")
+                        | ("root", "key")
+                        | ("host", "key")
+                        | ("device", "key")
+                        | ("machine", "key")
+                        | ("tacacs", "key")
+                        | ("group", "key")
+                        | ("hotspot", "key")
+                        | ("seed", "key")
+                        | ("vault", "key")
+                        | ("cluster", "secret")
+                        | ("database", "secret")
+                        | ("db", "secret")
+                        | ("oauth", "secret")
+                        | ("saml", "secret")
+                        | ("radius", "secret")
+                        | ("network", "secret")
+                        | ("wifi", "secret")
+                        | ("vault", "secret")
+                        | ("ldap", "secret")
+                        | ("pre-shared", "secret")
+                        | ("preshared", "secret")
+                        | ("2fa", "secret")
+                        | ("mfa", "secret")
+                        | ("totp", "secret")
+                        | ("otp", "secret")
+                        | ("authenticator", "secret")
+                        | ("api", "token")
+                        | ("oauth", "token")
+                        | ("jwt", "token")
+                        | ("private", "token")
+                        | ("id", "token")
+                        | ("snmp", "community")
+                        | ("community", "string")
+                        | ("master", "seed")
+                        | ("root", "seed")
+                        | ("hd", "seed")
+                        | ("recovery", "seed")
+                        | ("backup", "seed")
+                        | ("emergency", "seed")
+                        | ("private", "phrase")
+                        | ("backup", "phrase")
+                        | ("emergency", "phrase")
+                        | ("password", "value")
+                        | ("secret", "value")
+                        | ("token", "value")
+                        | ("key", "value")
+                        | ("cookie", "value")
+                        | ("bearer", "value")
+                        | ("auth", "header")
+                        | ("pin", "number")
+                        | ("bank", "details")
+                        | ("payment", "details")
+                        | ("card", "details")
+                        | ("account", "details")
+                        | ("secret", "answer")
+                        | ("challenge", "answer")
+                        | ("secret", "question")
+                        | ("pet", "name")
+                        | ("birth", "city")
+                        | ("safe", "word")
+                        | ("code", "word")
+                        | ("duress", "word")
+                        | ("panic", "word")
                 ) =>
                 {
                     Some((2, 0))
@@ -3622,7 +3910,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 | ("student", "id", _)
                 | ("employee", "id", _)
                 | ("badge", "number", _)
-                | ("keycard", "number", _) => Some((2, 3)),
+                | ("keycard", "number", _)
+                // Round-24 identifier labels.
+                | ("visa", "number", _)
+                | ("permit", "number", _)
+                | ("registration", "number", _)
+                | ("serial", "number", _)
+                | ("membership", "number", _) => Some((2, 3)),
                 ("client", "id", _) => Some((2, 0)),
                 ("tax", "id", _) => Some((2, 7)),
                 _ if matches!(
@@ -3673,14 +3967,45 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "pass/word"
                         | "password-is"
                         | "passphrase-is"
+                        // Round-24 single labels: bare
+                        // secret/token/key copula prose and
+                        // short forms.
+                        | "secret"
+                        | "token"
+                        | "key"
+                        | "credential"
+                        | "hint"
+                        | "pw"
+                        | "codeword"
+                        | "dob"
+                        | "psk"
                 ) =>
                 {
                     Some((1, 0))
                 }
                 _ if word(i) == "verification" => Some((1, 9)),
                 _ if word(i) == "combination" => Some((1, 1)),
-                _ if word(i) == "ein" => Some((1, 7)),
+                _ if matches!(word(i), "ein" | "ssn") => Some((1, 7)),
+                // Round-24 bare identifier labels: the
+                // value shape (alphanumeric identifier or
+                // plain-alpha word) decides, status words
+                // stay visible.
+                _ if matches!(
+                    word(i),
+                    "passport" | "license" | "licence" | "vin" | "imei" | "imsi" | "iban"
+                ) =>
+                {
+                    Some((1, 5))
+                }
                 _ => None,
+            };
+            // `public key is ...` names public material
+            // (proof22 benign guard): the bare `key` label
+            // (proof24) must not fire after `public`.
+            let labelled = if word(i) == "key" && i > 0 && word(i - 1) == "public" {
+                None
+            } else {
+                labelled
             };
             if let Some((len, kind)) = labelled {
                 // `security code on the back is 123`: the
@@ -3704,6 +4029,14 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 // (proof9): the `pwd` label counts only
                 // with a copula, never `=`/`:`.
                 let value_at = if word(i) == "pwd" && (colon || matches!(word(at), "=" | ":")) {
+                    None
+                } else if word(i) == "key" && len == 1 && word(at) == "=" {
+                    // Bare `key = ...` is a generic config
+                    // key (terraform backend `key =
+                    // "app.tfstate"`, dict entries), not a
+                    // secret label; the copula/colon prose
+                    // forms (`key is ...`, `key: ...`)
+                    // still count (proof24).
                     None
                 } else if colon {
                     Some(at)
@@ -3935,8 +4268,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                     || spelled_digits
                             }
                             8 => {
-                                (13..=19).contains(&value.len())
-                                    && value.bytes().all(|b| b.is_ascii_digit())
+                                ((13..=19).contains(&value.len())
+                                    && value.bytes().all(|b| b.is_ascii_digit()))
+                                    // Plain-alpha card value
+                                    // (proof24); status words
+                                    // stay visible via
+                                    // `prose_password_value`.
+                                    || prose_password_value(value)
                             }
                             1 => {
                                 // Combination: at least two
@@ -3979,8 +4317,19 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                     && digits == 6)
                                     || (value.len() == 6 && digits == 6)
                             }
-                            3 => (6..=17).contains(&value.len()) && digits == value.len(),
-                            4 => value.len() == 9 && digits == 9,
+                            // Identifier kinds also accept a
+                            // plain-alpha value (proof24:
+                            // `employee id is huntertwo`,
+                            // `iban`-style words after the
+                            // label); status words stay
+                            // visible via
+                            // `prose_password_value`, matching
+                            // the passport shape (kind 5).
+                            3 => {
+                                ((6..=17).contains(&value.len()) && digits == value.len())
+                                    || prose_password_value(value)
+                            }
+                            4 => (value.len() == 9 && digits == 9) || prose_password_value(value),
                             5 => {
                                 ((5..=17).contains(&value.len())
                                     && value.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -3995,10 +4344,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                             }
                             6 => {
                                 let b = value.as_bytes();
-                                value.len() == 9
+                                (value.len() == 9
                                     && b[..2].iter().all(|c| c.is_ascii_alphabetic())
                                     && b[2..8].iter().all(|c| c.is_ascii_digit())
-                                    && b[8].is_ascii_alphabetic()
+                                    && b[8].is_ascii_alphabetic())
+                                    || prose_password_value(value)
                             }
                             9 => {
                                 // `verification: 482913` only:
@@ -4012,9 +4362,11 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                     && value.as_bytes()[2] == b'-'
                                     && digits == 9)
                                     // Plain-digit tax id
-                                    // (proof23).
+                                    // (proof23), plain-alpha
+                                    // value (proof24).
                                     || ((8..=9).contains(&value.len())
                                         && digits == value.len())
+                                    || prose_password_value(value)
                             }
                         };
                         if shaped && real_value(value) {

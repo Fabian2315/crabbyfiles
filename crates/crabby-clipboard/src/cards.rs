@@ -61,6 +61,10 @@ pub fn escape_text(value: &str) -> String {
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
             '\r' => {}
+            // Tab is valid TEXT whitespace and unescape
+            // keeps it; stripping it here merged the words
+            // either side on round-trip (proof24).
+            '\t' => out.push('\t'),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -745,7 +749,13 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     if card.version.is_empty() {
         return Err("vCard has no VERSION".into());
     }
-    if !matches!(card.version.as_str(), "2.1" | "3.0" | "4.0") {
+    if card.version == "2.1" {
+        // 2.1 encoding rules differ and render refuses
+        // the version; parsing it without a word was a
+        // false-ready round-trip (proof24).
+        card.warnings
+            .push("vCard version 2.1 not modelled (render refuses it)".into());
+    } else if !matches!(card.version.as_str(), "3.0" | "4.0") {
         card.warnings
             .push(format!("unknown vCard version {:?}", card.version));
     }
@@ -780,6 +790,17 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
     ] {
         if field.len() > MAX_CARD_FIELD_BYTES || looks_sensitive(field) {
             return Err("card field refused (size or sensitivity)".into());
+        }
+        // escape_text strips control characters, so a
+        // field carrying one would render as different
+        // text than it holds; refuse instead of silently
+        // rewriting it (proof24). Newline/CR/tab are
+        // escapable TEXT and stay allowed.
+        if field
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err("card field refused (control character)".into());
         }
     }
     // FN is mandatory in vCard 4.0 (proof21): derive it
@@ -1258,6 +1279,7 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     let mut closed_calendar = false;
     let mut properties = 0usize;
     let mut seen_dtstamp = false;
+    let mut seen_duration = false;
     // Nested components (VALARM) inside the VEVENT:
     // their properties are not event properties and
     // must not claim singletons (DESCRIPTION above all).
@@ -1364,8 +1386,34 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     event.warnings.push("unknown event STATUS".into());
                 }
             }
-            "DTSTART" => event.start = Some(parse_card_datetime(&prop.value)?),
-            "DTEND" => event.end = Some(parse_card_datetime(&prop.value)?),
+            "DTSTART" | "DTEND" => {
+                // A TZID parameter names a timezone the
+                // model does not carry; keeping the wall
+                // time as floating and rendering it back
+                // silently moves the event, so warn
+                // (proof24).
+                if prop.param("TZID").is_some() {
+                    event.warnings.push(format!(
+                        "{} TZID parameter not modelled (time kept as floating)",
+                        prop.name
+                    ));
+                }
+                let parsed = parse_card_datetime(&prop.value)?;
+                if prop.name == "DTSTART" {
+                    event.start = Some(parsed);
+                } else {
+                    event.end = Some(parsed);
+                }
+            }
+            "DURATION" => {
+                // Not modelled: it must not vanish into
+                // other_properties without a word, or a
+                // rendered copy loses the event length
+                // (proof24).
+                seen_duration = true;
+                event.warnings.push("DURATION property not modelled".into());
+                event.other_properties += 1;
+            }
             "RRULE" => event.recurrence = Some(parse_rrule(&prop.value)?),
             _ => event.other_properties += 1,
         }
@@ -1409,6 +1457,12 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             return Err("RRULE UNTIL does not match DTSTART".into());
         }
     }
+    if seen_duration && event.end.is_some() {
+        // RFC 5545 allows DTEND or DURATION, not both.
+        event
+            .warnings
+            .push("DTEND and DURATION both present".into());
+    }
     if event.uid.is_empty() {
         event.warnings.push("event has no UID".into());
     }
@@ -1435,6 +1489,16 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
     ] {
         if field.len() > MAX_CARD_FIELD_BYTES || looks_sensitive(field) {
             return Err("event field refused (size or sensitivity)".into());
+        }
+        // As in render_vcard: refuse control characters
+        // rather than letting escape_text strip them and
+        // render different text than the event holds
+        // (proof24).
+        if field
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err("event field refused (control character)".into());
         }
     }
     // UID and DTSTART are mandatory in a rendered VEVENT
@@ -1498,7 +1562,7 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
         // hand-built lowercase rule renders canonically.
         let mut value = format!(
             "FREQ={};INTERVAL={}",
-            rrule.freq.to_ascii_uppercase(),
+            rrule.freq.trim().to_ascii_uppercase(),
             rrule.interval
         );
         if let Some(count) = rrule.count {
@@ -1512,13 +1576,16 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
             {
                 return Err("RRULE UNTIL does not match DTSTART".into());
             }
-            value.push_str(&format!(";UNTIL={until}"));
+            value.push_str(&format!(";UNTIL={}", until.trim()));
         }
         if !rrule.by_day.is_empty() {
+            // Trim items as parse_rrule does: a hand-built
+            // ` MO ` rendered verbatim as the invalid
+            // `BYDAY= MO ` (proof24).
             let by_day: Vec<String> = rrule
                 .by_day
                 .iter()
-                .map(|d| d.to_ascii_uppercase())
+                .map(|d| d.trim().to_ascii_uppercase())
                 .collect();
             value.push_str(&format!(";BYDAY={}", by_day.join(",")));
         }
