@@ -11,7 +11,8 @@
 //! granting any permission bit.
 
 use crate::model::{
-    Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize, BOARD_COLUMNS,
+    sanitised_todo_text, Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind,
+    WidgetSize, BOARD_COLUMNS,
 };
 use crate::shell::{
     access_descriptors, board_health, focus_order, layout_report, BoardHealth, LayoutReport,
@@ -448,7 +449,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate_control("configure_widget", confirmed, now)?;
-        let Some(current) = self.board.get(id).map(|w| w.config.clone()) else {
+        let Some((kind, current)) = self.board.get(id).map(|w| (w.kind, w.config.clone())) else {
             let e = format!("no widget with id {id}");
             self.log(
                 now,
@@ -462,6 +463,24 @@ impl AgentApi {
         let mut next = current;
         patch.apply(&mut next);
         let fields = patch.describe();
+        // Refuse rather than silently drop/truncate
+        // (proof16): an empty patch, a field this kind
+        // cannot display, or text sanitisation would alter
+        // must not report "configured" while applying
+        // something else (or nothing).
+        if fields == "no fields" || next.clone().sanitised_for_kind(kind) != next {
+            let e = format!(
+                "configure patch for widget {id} ({fields}) would not apply verbatim; refused"
+            );
+            self.log(
+                now,
+                "configure_widget",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         match self.board.configure(id, next) {
             Ok(_) => {
                 self.log(
@@ -571,6 +590,18 @@ impl AgentApi {
         now: i64,
     ) -> Result<usize, String> {
         self.gate_control("add_todo", confirmed, now)?;
+        // Verbatim-or-refuse (proof17, like configure_widget):
+        // overlong or spoof-bearing text must not report
+        // applied while a truncated/stripped version lands.
+        // Surrounding whitespace is the one accepted
+        // normalisation (the board trims user-typed text).
+        if sanitised_todo_text(text) != text.trim() {
+            let e = format!(
+                "to-do for widget {id} would not apply verbatim (overlong or unclean text); refused"
+            );
+            self.log(now, "add_todo", e.clone(), false, "no state changed");
+            return Err(e);
+        }
         match self.board.add_todo(id, text) {
             Ok(len) => {
                 self.log(
@@ -823,6 +854,126 @@ mod tests {
         assert_eq!(
             api.audit().last().unwrap().at_unix,
             NOW + (MAX_AUDIT_ENTRIES + 99) as i64
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn control_api() -> AgentApi {
+        AgentApi::new(
+            Board::starter(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    #[test]
+    fn proof16_configure_irrelevant_or_empty_patch_refused_not_applied() {
+        let mut api = control_api();
+        // Widget 1 is a Clock: location/todos cannot apply to
+        // it, so reporting "configured: location, todos" is
+        // false success.
+        let patch = ConfigPatch {
+            location: Some("Paris".into()),
+            todos: Some(vec![TodoItem {
+                text: "x".into(),
+                done: false,
+            }]),
+            ..ConfigPatch::default()
+        };
+        assert!(
+            api.configure_widget(1, patch, true, NOW).is_err(),
+            "kind-irrelevant patch reported applied"
+        );
+        assert!(!api.audit().last().unwrap().ok, "refusal audited as ok");
+        assert!(
+            api.configure_widget(1, ConfigPatch::default(), true, NOW)
+                .is_err(),
+            "empty patch reported applied"
+        );
+        // Oversized title: refused, not truncated-and-applied.
+        assert!(api
+            .configure_widget(
+                1,
+                ConfigPatch {
+                    title: Some("x".repeat(500)),
+                    ..ConfigPatch::default()
+                },
+                true,
+                NOW
+            )
+            .is_err());
+        // A relevant patch still applies.
+        assert!(api
+            .configure_widget(
+                1,
+                ConfigPatch {
+                    title: Some("Desk".into()),
+                    ..ConfigPatch::default()
+                },
+                true,
+                NOW
+            )
+            .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn proof17_add_todo_overlong_or_spoof_refused_not_applied() {
+        let mut api = AgentApi::new(
+            Board::starter(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let notes = api
+            .board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Notes)
+            .unwrap()
+            .id;
+        let before = api.board.get(notes).unwrap().config.todos.len();
+        // Overlong text: refused, not truncated-and-applied.
+        assert!(
+            api.add_todo(notes, &"x".repeat(500), true, NOW).is_err(),
+            "500-char to-do reported applied"
+        );
+        assert_eq!(
+            api.board.get(notes).unwrap().config.todos.len(),
+            before,
+            "overlong to-do changed the list"
+        );
+        // Spoof-bearing text: refused, not stripped-and-applied.
+        assert!(
+            api.add_todo(notes, "pay\u{202e}rent", true, NOW).is_err(),
+            "spoof to-do reported applied"
+        );
+        assert_eq!(
+            api.board.get(notes).unwrap().config.todos.len(),
+            before,
+            "spoof to-do changed the list"
+        );
+        // A normal to-do still applies.
+        assert_eq!(
+            api.add_todo(notes, "pay rent", true, NOW).unwrap(),
+            before + 1
         );
     }
 }

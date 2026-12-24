@@ -86,12 +86,40 @@ pub const MAX_PAYLOAD_DECODED_BYTES: usize = 32 * 1024;
 /// below passes through: sensitive entries are dropped here,
 /// before any of their text is touched by Leap-16 code.
 fn visible_entries(history: &History) -> Vec<&Entry> {
-    history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_LEAP16_ENTRIES)
-        .collect()
+    // Bounded gate (Leap-18 pattern): examined-entry cap,
+    // O(1) flag skip, oversize skip before detection, and
+    // sensitivity/parse byte budgets charged before the
+    // detector runs. Filtering first and capping after
+    // would scan an unbounded history.
+    const MAX_EXAMINED: usize = 8_192;
+    const MAX_SENSITIVITY_BYTES: usize = 4 << 20;
+    const MAX_PARSE_BYTES: usize = 4 << 20;
+    let mut out: Vec<&Entry> = Vec::new();
+    let mut sensitivity_bytes = 0usize;
+    let mut parse_bytes = 0usize;
+    for entry in history.entries.iter().take(MAX_EXAMINED) {
+        if out.len() >= MAX_LEAP16_ENTRIES {
+            break;
+        }
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_LEAP16_SCAN_BYTES {
+            continue;
+        }
+        if sensitivity_bytes.saturating_add(entry.text.len()) > MAX_SENSITIVITY_BYTES
+            || parse_bytes.saturating_add(entry.text.len()) > MAX_PARSE_BYTES
+        {
+            continue;
+        }
+        sensitivity_bytes += entry.text.len();
+        if entry.is_sensitive() {
+            continue;
+        }
+        parse_bytes += entry.text.len();
+        out.push(entry);
+    }
+    out
 }
 
 /// Gate for text handed in directly: bounded and not
@@ -111,13 +139,17 @@ fn check_text(text: &str) -> Result<(), String> {
 
 /// Gate for a single entry.
 fn check_entry(entry: &Entry) -> Result<(), String> {
-    if entry.is_sensitive() {
+    if entry.sensitive {
         return Err("sensitive entries are refused".into());
     }
     if entry.text.len() > MAX_LEAP16_SCAN_BYTES {
         return Err(format!(
             "entry exceeds {MAX_LEAP16_SCAN_BYTES} byte scan cap"
         ));
+    }
+    // Detector last, after the O(1) flag and length gates.
+    if entry.is_sensitive() {
+        return Err("sensitive entries are refused".into());
     }
     Ok(())
 }
@@ -151,14 +183,19 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// lowercase mappings expand; the cap keeps hostile input
 /// from inflating allocations).
 fn lower_capped(s: &str, max_bytes: usize) -> String {
+    // ASCII-only lowercasing: byte offsets in the result
+    // must stay valid offsets into the original (callers
+    // search this copy and slice the original). Unicode
+    // lowercase can expand a character (`İ` -> 3 bytes),
+    // shifting every later offset and panicking on a
+    // non-char-boundary slice.
     let mut out = String::with_capacity(s.len().min(max_bytes));
     for c in s.chars() {
-        for lc in c.to_lowercase() {
-            if out.len().saturating_add(lc.len_utf8()) > max_bytes {
-                return out;
-            }
-            out.push(lc);
+        let lc = c.to_ascii_lowercase();
+        if out.len().saturating_add(lc.len_utf8()) > max_bytes {
+            return out;
         }
+        out.push(lc);
     }
     out
 }
@@ -690,7 +727,7 @@ struct RawSegment {
 }
 
 #[allow(unused_assignments)] // final macro finish
-fn build_segments(tokens: &[ShellToken]) -> (Vec<RawSegment>, usize, bool, bool) {
+fn build_segments(tokens: &[ShellToken]) -> (Vec<RawSegment>, usize, bool, bool, bool) {
     let mut segments: Vec<RawSegment> = Vec::new();
     let mut pipeline = 0usize;
     let mut chained = false;
@@ -750,6 +787,8 @@ fn build_segments(tokens: &[ShellToken]) -> (Vec<RawSegment>, usize, bool, bool)
                 cur_has_content = true;
                 if cur.raw_words.len() < 128 {
                     cur.raw_words.push(lower_capped(w, 1024));
+                } else {
+                    truncated = true;
                 }
                 if !cur.program_found {
                     if is_env_assignment(w) {
@@ -771,12 +810,16 @@ fn build_segments(tokens: &[ShellToken]) -> (Vec<RawSegment>, usize, bool, bool)
                     cur.program_found = true;
                 } else if cur.args.len() < 128 {
                     cur.args.push(lower_capped(w, 1024));
+                } else {
+                    truncated = true;
                 }
             }
             ShellToken::Redirect(target) => {
                 cur_has_content = true;
                 if cur.redirects.len() < 32 {
                     cur.redirects.push(lower_capped(target, 512));
+                } else {
+                    truncated = true;
                 }
             }
             ShellToken::Pipe => {
@@ -800,10 +843,16 @@ fn build_segments(tokens: &[ShellToken]) -> (Vec<RawSegment>, usize, bool, bool)
     finish!();
     // A lone trailing separator does not make a chain.
     let chained = chained && segments.len() > 1;
-    (segments, pipeline.saturating_add(1), chained, {
-        let _ = truncated;
-        background
-    })
+    // Segment/arg/redirect truncation is reported, never
+    // silently dropped: a dangerous tail past the caps
+    // must not read as a clean lint.
+    (
+        segments,
+        pipeline.saturating_add(1),
+        chained,
+        background,
+        truncated,
+    )
 }
 
 fn has_flag(args: &[String], short: char, long: &str) -> bool {
@@ -823,7 +872,7 @@ fn any_arg_contains(args: &[String], needle: &str) -> bool {
 pub fn shell_lint_text(text: &str) -> Result<ShellLintReport, String> {
     check_text(text)?;
     let parse = tokenise_shell(text);
-    let (raw, pipelines, chained, background) = build_segments(&parse.tokens);
+    let (raw, pipelines, chained, background, segment_truncated) = build_segments(&parse.tokens);
     let mut findings: Vec<ShellFinding> = Vec::new();
     let mut add = |kind: ShellFindingKind, severity: ShellSeverity, segment: Option<usize>| {
         if findings.len() < MAX_LEAP16_LISTED
@@ -1113,6 +1162,8 @@ pub fn shell_lint_text(text: &str) -> Result<ShellLintReport, String> {
         .min(100);
     let max_severity = findings.iter().map(|f| f.severity).max();
     let verdict = match max_severity {
+        // A truncated parse is partial: never clean.
+        None if parse.truncated || segment_truncated => ShellVerdict::Caution,
         None => ShellVerdict::NoFindings,
         Some(ShellSeverity::Critical) => ShellVerdict::Block,
         Some(ShellSeverity::High) => ShellVerdict::Dangerous,
@@ -1138,7 +1189,7 @@ pub fn shell_lint_text(text: &str) -> Result<ShellLintReport, String> {
         substitutions: parse.substitutions,
         quoted_args: parse.quoted_args,
         total_redirects,
-        truncated: parse.truncated,
+        truncated: parse.truncated || segment_truncated,
     })
 }
 
@@ -1369,6 +1420,35 @@ const SENSITIVE_PARAMS: &[&str] = &[
     "x-amz-security-token",
     "private_key",
     "client_secret",
+    // One-time / action-link material and identifiers
+    // that ride in query strings: verification and reset
+    // codes, invites, magic-link and confirmation
+    // tokens, OAuth state/nonce, and the email address a
+    // link was minted for.
+    "code",
+    "otp",
+    "totp",
+    "invite",
+    "invitation",
+    "email",
+    "reset",
+    "verify",
+    "verification",
+    "confirm",
+    "confirmation",
+    "nonce",
+    "state",
+    "ticket",
+    "credential",
+    "credentials",
+    "bearer",
+    "jwt",
+    "magic",
+    "magic_link",
+    "activation",
+    "unsubscribe",
+    "recovery",
+    "login_hint",
 ];
 const SHORTENER_HOSTS: &[&str] = &[
     "bit.ly",
@@ -1395,6 +1475,53 @@ fn is_sensitive_param(key_lower: &str) -> bool {
         || key_lower.ends_with("_token")
         || key_lower.ends_with("_secret")
         || key_lower.ends_with("_password")
+        || key_lower.ends_with("_code")
+        || key_lower.ends_with("_otp")
+        || key_lower.contains("token")
+        || key_lower.contains("secret")
+        || key_lower.contains("password")
+        || key_lower.contains("passwd")
+}
+
+/// Fully percent-decode a query key for comparison, up
+/// to three rounds, so a double-encoded sensitive name
+/// (`%2574oken` -> `%74oken` -> `token`) cannot slip
+/// past the sensitive-parameter list. Comparison only;
+/// the decoded form is never emitted.
+fn percent_decode_key(key: &str) -> String {
+    let mut current = key.to_string();
+    for _ in 0..3 {
+        let bytes = current.as_bytes();
+        let mut out = String::with_capacity(current.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && (bytes[i + 1] as char).is_ascii_hexdigit()
+                && (bytes[i + 2] as char).is_ascii_hexdigit()
+            {
+                if let Ok(byte) = u8::from_str_radix(&current[i + 1..i + 3], 16) {
+                    out.push(byte as char);
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+            }
+            let ch_len = current[i..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            out.push_str(&current[i..i + ch_len]);
+            i += ch_len;
+        }
+        current = out;
+        if !changed {
+            break;
+        }
+    }
+    current
 }
 
 /// Trim prose punctuation glued to the end of a bare URL,
@@ -1812,16 +1939,59 @@ fn canonicalise_link(raw: &str) -> Option<ExtractedLink> {
         flag(LinkFlag::ShortenerHost);
     }
     let path = normalise_path(&percent_normalise(&path));
+    // Action-link path tokens: `/reset/<token>`,
+    // `/invite/<token>`, `/magic-link/<token>` and kin
+    // carry the credential in the path, not the query.
+    // The segment after an action segment is replaced,
+    // so canonical identity never retains it.
+    let path = {
+        const ACTION_SEGMENTS: &[&str] = &[
+            "reset",
+            "invite",
+            "invitation",
+            "verify",
+            "verification",
+            "confirm",
+            "confirmation",
+            "magic",
+            "magic-link",
+            "token",
+            "password",
+            "activate",
+            "activation",
+            "unsubscribe",
+            "recover",
+            "recovery",
+            "auth",
+        ];
+        let mut segments: Vec<String> = path.split('/').map(str::to_string).collect();
+        let mut redacted = false;
+        for idx in 0..segments.len().saturating_sub(1) {
+            if ACTION_SEGMENTS.contains(&segments[idx].to_ascii_lowercase().as_str())
+                && !segments[idx + 1].is_empty()
+            {
+                segments[idx + 1] = "redacted".to_string();
+                redacted = true;
+            }
+        }
+        if redacted {
+            flag(LinkFlag::SensitiveParamsStripped);
+        }
+        segments.join("/")
+    };
     // Query: strip tracking + sensitive params, sort the
     // rest for a stable identity.
     let mut kept: Vec<String> = Vec::new();
     if let Some(query) = query {
-        for pair in query.split('&').take(128) {
+        // `;` is a query separator too (some frameworks
+        // emit `?a=1;token=…`); splitting only on `&`
+        // kept the whole tail as one innocent pair.
+        for pair in query.split(['&', ';']).take(128) {
             if pair.is_empty() {
                 continue;
             }
             let key = pair.split('=').next().unwrap_or(pair);
-            let key_lower = percent_normalise(key).to_ascii_lowercase();
+            let key_lower = percent_decode_key(key).to_ascii_lowercase();
             if is_tracking_param(&key_lower) {
                 flag(LinkFlag::TrackingParamsStripped);
                 continue;
@@ -2742,13 +2912,19 @@ fn mask_log_token(token: &str) -> String {
     if is_ipv4_shape(core) {
         return "<ip>".into();
     }
-    // key=value: keep the key, mask a variable-looking value.
+    // Email-shaped tokens are raw values, digit or not.
+    if core.contains('@') {
+        return "<email>".into();
+    }
+    // key=value: keep the key, mask the value whatever it
+    // looks like (alpha-only session/user values are raw
+    // variable values too).
     if let Some((key, value)) = core.split_once('=') {
         if !key.is_empty()
+            && !value.is_empty()
             && key
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            && value.chars().any(|c| c.is_ascii_digit())
         {
             return format!("{key}=<val>");
         }
@@ -4475,9 +4651,12 @@ mod tests {
     #[test]
     fn payload_sensitive_decoding_dropped_silently() {
         // base64 of "password: hunter2secret and more text..."
+        // Proof round 4: an embedded encoding of a secret
+        // assignment makes the whole entry sensitive, so the
+        // scanner refuses it outright (fail-closed) instead
+        // of scanning and dropping the payload.
         let encoded = "cGFzc3dvcmQ6IGh1bnRlcjJzZWNyZXQgYW5kIG1vcmUgdGV4dCBoZXJlIHRvIHBhZCB0aGUgYmxvY2sgb3V0IGZ1bGx5";
-        let report = scan_payloads_text(&format!("note {encoded}")).unwrap();
-        assert!(report.payloads.is_empty(), "{:?}", report.payloads);
+        assert!(scan_payloads_text(&format!("note {encoded}")).is_err());
         assert!(scan_payloads_text(SECRET).is_err());
         assert!(scan_payloads_entry(&secret_entry(9, MON_10)).is_err());
     }

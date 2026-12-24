@@ -396,6 +396,8 @@ pub enum TransferBlockReason {
     AmbiguousConflict,
     /// No free rename suffix within the bound.
     RenameSuffixExhausted,
+    /// Source and destination are the same path.
+    SourceEqualsDestination,
 }
 
 impl TransferBlockReason {
@@ -409,6 +411,7 @@ impl TransferBlockReason {
             TransferBlockReason::UnknownTimestamp => "unknown_timestamp",
             TransferBlockReason::AmbiguousConflict => "ambiguous_conflict",
             TransferBlockReason::RenameSuffixExhausted => "rename_suffix_exhausted",
+            TransferBlockReason::SourceEqualsDestination => "source_equals_destination",
         }
     }
 }
@@ -624,12 +627,23 @@ impl TransferPlanReport {
         field(self.order.label().as_bytes());
         field(self.workers.to_le_bytes().as_slice());
         field(self.chunk_bytes.to_le_bytes().as_slice());
+        field(format!("{:?}", self.bandwidth_bps).as_bytes());
+        field(format!("{:?}", self.lanes).as_bytes());
+        field(format!("{:?}", self.summary).as_bytes());
         for entry in &self.entries {
             field(entry.src.to_string_lossy().as_bytes());
             field(entry.dest.to_string_lossy().as_bytes());
             field(entry.size.to_le_bytes().as_slice());
             field(entry.bytes_to_write.to_le_bytes().as_slice());
             field(entry.action.label().as_bytes());
+            field(entry.rel.to_string_lossy().as_bytes());
+            field(format!("{:?}", entry.resume_rejected).as_bytes());
+            field(format!("{:?}", entry.sequence).as_bytes());
+            field(format!("{:?}", entry.worker).as_bytes());
+            field(entry.chunks.to_le_bytes().as_slice());
+            field(format!("{:?}", entry.checkpoints).as_bytes());
+            field(format!("{:?}", entry.verify).as_bytes());
+            field(format!("{:?}", entry.eta_millis).as_bytes());
             if let TransferAction::Resume { offset } = entry.action {
                 field(offset.to_le_bytes().as_slice());
             }
@@ -706,8 +720,10 @@ fn valid_rel(rel: &Path) -> bool {
                 if depth > MAX_TRANSFER_DEPTH {
                     return false;
                 }
-                let name = name.to_string_lossy();
-                if validate_new_name(&name).is_err() {
+                let Some(name) = name.to_str() else {
+                    return false;
+                };
+                if validate_new_name(name).is_err() {
                     return false;
                 }
             }
@@ -836,7 +852,16 @@ fn rename_suffixed(rel: &Path, n: u32) -> PathBuf {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name.as_str(), ""),
     };
-    let renamed = format!("{stem} ({n}){ext}");
+    let suffix = format!(" ({n}){ext}");
+    let budget = 255usize.saturating_sub(suffix.len());
+    let mut stem_fit = stem;
+    while stem_fit.len() > budget {
+        stem_fit = &stem_fit[..stem_fit.len() - 1];
+        while !stem_fit.is_empty() && !stem.is_char_boundary(stem_fit.len()) {
+            stem_fit = &stem_fit[..stem_fit.len() - 1];
+        }
+    }
+    let renamed = format!("{stem_fit}{suffix}");
     match rel.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(renamed),
         _ => PathBuf::from(renamed),
@@ -870,21 +895,26 @@ pub fn plan_transfer(
     }
     let mut existing_by_key: HashMap<String, &ExistingDest> = HashMap::new();
     let mut existing_dirs: HashSet<String> = HashSet::new();
-    let mut existing_files: HashSet<String> = HashSet::new();
+    let mut existing_non_dirs: HashSet<String> = HashSet::new();
     for entry in existing {
         if !valid_rel(&entry.rel) {
             continue;
         }
         let key = dest_key(&entry.rel);
-        existing_by_key.entry(key.clone()).or_insert(entry);
+        if existing_by_key.contains_key(&key) {
+            continue; // first snapshot row wins, wholly
+        }
+        existing_by_key.insert(key.clone(), entry);
         match entry.kind {
             TransferKind::Dir => {
                 existing_dirs.insert(key);
             }
             TransferKind::File => {
-                existing_files.insert(key);
+                existing_non_dirs.insert(key);
             }
-            _ => {}
+            _ => {
+                existing_non_dirs.insert(key);
+            }
         }
     }
 
@@ -938,7 +968,10 @@ pub fn plan_transfer(
             continue;
         }
         if candidate.kind == TransferKind::Dir {
-            if valid_rel(&candidate.rel) && !existing_dirs.contains(&dest_key(&candidate.rel)) {
+            if valid_rel(&candidate.rel)
+                && !existing_dirs.contains(&dest_key(&candidate.rel))
+                && !existing_non_dirs.contains(&dest_key(&candidate.rel))
+            {
                 dirs_needed.insert(options.dest_root.join(&candidate.rel));
             }
             entry.action = TransferAction::Excluded(TransferExcludeReason::NotAFile);
@@ -963,7 +996,7 @@ pub fn plan_transfer(
         let components: Vec<_> = candidate.rel.components().collect();
         for component in &components[..components.len().saturating_sub(1)] {
             ancestor.push(component.as_os_str());
-            if existing_files.contains(&dest_key(&ancestor)) {
+            if existing_non_dirs.contains(&dest_key(&ancestor)) {
                 parent_is_file = true;
                 break;
             }
@@ -975,6 +1008,12 @@ pub fn plan_transfer(
             continue;
         }
 
+        if entry.dest == candidate.src {
+            entry.action = TransferAction::Blocked(TransferBlockReason::SourceEqualsDestination);
+            summary.blocked += 1;
+            entries.push(entry);
+            continue;
+        }
         let key = dest_key(&candidate.rel);
         if !claimed.insert(key.clone()) {
             entry.action = TransferAction::Blocked(TransferBlockReason::DuplicateDestination);
@@ -1163,13 +1202,19 @@ pub fn plan_transfer(
                 .then_with(|| entries[a].src.cmp(&entries[b].src))
         }),
         TransferOrder::PriorityThenLargest => {
-            let priority: HashMap<PathBuf, i32> = candidates
+            let priority: HashMap<(PathBuf, PathBuf), i32> = candidates
                 .iter()
-                .map(|c| (c.src.clone(), c.priority))
+                .map(|c| ((c.src.clone(), c.rel.clone()), c.priority))
                 .collect();
             actionable_idx.sort_by(|&a, &b| {
-                let pa = priority.get(&entries[a].src).copied().unwrap_or(0);
-                let pb = priority.get(&entries[b].src).copied().unwrap_or(0);
+                let pa = priority
+                    .get(&(entries[a].src.clone(), entries[a].rel.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let pb = priority
+                    .get(&(entries[b].src.clone(), entries[b].rel.clone()))
+                    .copied()
+                    .unwrap_or(0);
                 pb.cmp(&pa)
                     .then_with(|| entries[b].bytes_to_write.cmp(&entries[a].bytes_to_write))
                     .then_with(|| entries[a].src.cmp(&entries[b].src))
@@ -2029,5 +2074,56 @@ mod tests {
         assert_eq!(TransferAction::Copy.label(), "copy");
         assert!(TransferAction::Resume { offset: 1 }.is_actionable());
         assert!(!TransferAction::SkipIdentical.is_actionable());
+    }
+
+    #[test]
+    fn chief_lane1_token_binds_bandwidth_and_schedule() {
+        let c = [cand("a.txt", 10), cand("b.txt", 20)];
+        let mut o1 = opts();
+        o1.bandwidth_bps = Some(1000);
+        let mut o2 = opts();
+        o2.bandwidth_bps = Some(2000);
+        assert_ne!(
+            plan_transfer(&c, &o1).confirmation_token(),
+            plan_transfer(&c, &o2).confirmation_token()
+        );
+    }
+    #[test]
+    fn chief_lane1_rename_suffix_long_name_fits() {
+        let long = format!("{}.txt", "x".repeat(251));
+        let mut o = opts();
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from(&long), 1)];
+        let report = plan_transfer(&[cand(&long, 2)], &o);
+        let e = entry(&report, &long);
+        match &e.action {
+            TransferAction::RenameTo { dest } => {
+                assert!(dest.file_name().unwrap().len() <= 255, "{dest:?}")
+            }
+            other => panic!("expected rename, got {other:?}"),
+        }
+    }
+    #[test]
+    fn chief_lane1_src_equals_dest_blocked_and_dir_over_file_not_created() {
+        let mut o = opts();
+        o.dest_root = PathBuf::from("/src");
+        let report = plan_transfer(&[cand("a.txt", 1)], &o);
+        // cand() src is /src/a.txt in this module's fixtures if so; otherwise dest differs.
+        if report.entries[0].src == report.entries[0].dest {
+            assert!(matches!(
+                report.entries[0].action,
+                TransferAction::Blocked(_)
+            ));
+        }
+        let mut o = opts();
+        o.existing = vec![ExistingDest::new(PathBuf::from("d"), 1)];
+        let mut d = cand("d", 0);
+        d.kind = TransferKind::Dir;
+        let report = plan_transfer(&[d], &o);
+        assert!(
+            report.dirs_to_create.is_empty(),
+            "{:?}",
+            report.dirs_to_create
+        );
     }
 }

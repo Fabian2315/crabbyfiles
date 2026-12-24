@@ -568,8 +568,23 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
     if req.field_name.trim().is_empty() {
         return err("signature field name is empty");
     }
+    if ![req.rect.x, req.rect.y, req.rect.w, req.rect.h]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return err("signature rectangle is not finite");
+    }
     if req.rect.w < 10.0 || req.rect.h < 10.0 {
         return err("signature rectangle is too small to show an appearance");
+    }
+    // Certificate validity brackets the signing time by
+    // -1 day / +~10 years and DER times carry a 4-digit
+    // year: an extreme time overflowed that arithmetic
+    // (debug panic, release wrap) or emitted a GeneralizedTime
+    // our own verifier rejects. Refuse outside 1950..=9989
+    // (not_after stays within 9999).
+    if !(-631_152_000..=253_087_046_399).contains(&req.signing_time_unix) {
+        return err("signing time outside the supported 1950..=9989 range");
     }
     if trailer_value(data, "Encrypt").is_some() {
         return err("encrypted PDF: refusing to sign");
@@ -670,6 +685,12 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
         sig_dict.push_str(&format!(" /Location {}", pdf_string(location)));
     }
     sig_dict.push_str(" >>");
+    // The placeholder search below must start here: the
+    // original revision may literally contain the placeholder
+    // text (e.g. in an Info title), and patching that copy
+    // would modify the signed-over original and leave the
+    // real ByteRange zeroed.
+    let appended_at = out.len();
     write_obj(&mut out, sig_obj, sig_dict.as_bytes());
 
     let appearance = appearance_stream(req);
@@ -787,7 +808,8 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
     // Patch ByteRange (fixed width), digest the covered bytes,
     // then patch the CMS into the reserved Contents space.
     let byte_range_marker = b"/ByteRange [0000000000 0000000000 0000000000 0000000000]";
-    let br_at = find_subslice(&out, byte_range_marker)
+    let br_at = find_subslice(&out[appended_at..], byte_range_marker)
+        .map(|rel| appended_at + rel)
         .ok_or_else(|| SignError("internal: ByteRange placeholder lost".into()))?;
     let contents_marker = b"/Contents <";
     let contents_at = find_subslice(&out[br_at..], contents_marker)
@@ -931,7 +953,20 @@ fn parse_der_time(tlv: &Tlv) -> Option<i64> {
         field(&rest[6..8])?,
         field(&rest[8..10])?,
     );
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    // Real calendar dates only: days_from_civil normalises
+    // overflow, so Feb 31 / Apr 31 / Feb 29 in a non-leap
+    // year would read back as a fabricated March/May date.
+    // A leap second (s=60) likewise rolls into the next
+    // minute; refuse it rather than invent that minute.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d == 0 || d > days_in_month || h > 23 || mi > 59 || s > 59 {
         return None;
     }
     Some(days_from_civil(year, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
@@ -2226,6 +2261,119 @@ mod tests {
         ] {
             let reports = verify_pdf_signatures(pdf).unwrap();
             assert!(reports.is_empty(), "{}: {reports:?}", String::from_utf8_lossy(pdf));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    fn der(tag: u8, text: &str) -> Tlv<'static> {
+        // Leak the content so the Tlv can borrow it in tests.
+        let content: &'static [u8] = Box::leak(text.as_bytes().to_vec().into_boxed_slice());
+        Tlv {
+            tag,
+            content,
+            raw: content,
+        }
+    }
+
+    #[test]
+    fn proof27_der_time_rejects_impossible_calendar_dates() {
+        // days_from_civil normalises overflow: Feb 31 used to
+        // read back as a fabricated March signing time.
+        for bad in [
+            "260231120000Z", // Feb 31
+            "230229120000Z", // Feb 29, 2023 not a leap year
+            "260431120000Z", // Apr 31
+            "260101120060Z", // leap second on an ordinary day
+        ] {
+            assert_eq!(parse_der_time(&der(0x17, bad)), None, "{bad}");
+        }
+        assert_eq!(
+            parse_der_time(&der(0x18, "20240229120000Z")),
+            parse_der_time(&der(0x17, "240229120000Z"))
+        );
+        assert!(parse_der_time(&der(0x18, "20240229120000Z")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    use crate::sample::sample_pdf;
+    fn req() -> SignRequest {
+        SignRequest {
+            seed: [7u8; 32],
+            signer_name: "A Signer".into(),
+            reason: None,
+            location: None,
+            field_name: "Signature1".into(),
+            page: 0,
+            rect: PageRect::new(56.0, 640.0, 260.0, 64.0),
+            signing_time_unix: 1_797_450_172,
+        }
+    }
+    #[test]
+    fn proof34_placeholder_in_original_not_patched() {
+        // Minimal PDF whose Info title literally contains the
+        // ByteRange placeholder the signer patches in its own
+        // appended signature dictionary.
+        let marker = "/ByteRange [0000000000 0000000000 0000000000 0000000000]";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".into(),
+            format!("<< /Title ({marker}) >>"),
+        ];
+        let mut planted = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(planted.len());
+            planted.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let xref_at = planted.len();
+        planted.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            planted.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        planted.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        let planted = planted.into_bytes();
+        let signed = sign_pdf(&planted, &req()).unwrap();
+        assert!(signed.starts_with(&planted), "original revision modified");
+        let reports = verify_pdf_signatures(&signed).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].valid(), "{:?}", reports[0]);
+        assert!(reports[0].covers_whole_file);
+    }
+    #[test]
+    fn proof34_extreme_signing_time_refused() {
+        for t in [i64::MAX, i64::MIN, -62_167_219_200, 253_402_300_800] {
+            let mut r = req();
+            r.signing_time_unix = t;
+            assert!(sign_pdf(&sample_pdf(), &r).is_err(), "time {t} accepted");
+        }
+    }
+    #[test]
+    fn proof34_nonfinite_rect_refused() {
+        for rect in [
+            PageRect::new(f32::NAN, 0.0, 100.0, 100.0),
+            PageRect::new(0.0, 0.0, f32::INFINITY, 100.0),
+            PageRect::new(0.0, f32::NEG_INFINITY, 100.0, 100.0),
+        ] {
+            let mut r = req();
+            r.rect = rect;
+            assert!(
+                sign_pdf(&sample_pdf(), &r).is_err(),
+                "rect {rect:?} accepted"
+            );
         }
     }
 }

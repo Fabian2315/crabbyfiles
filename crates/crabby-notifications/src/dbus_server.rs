@@ -18,7 +18,13 @@
 //!   GNOME/KDE/mako daemon keeps the name and we report that
 //!   instead of stealing notifications from the user's desktop.
 //! - Icons/image-data hints are accepted and ignored; capabilities
-//!   do not advertise `icon-static`/`body-markup`/sound.
+//!   do not advertise `icon-static`/`body-markup`.
+//!   `suppress-sound`/`sound-name` hints feed the recorded
+//!   per-app sound decision, which the sound engine
+//!   (`crate::sound`) plays when one is attached
+//!   (`--serve-dbus` attaches it unless `--no-sound`); the
+//!   `sound` capability is advertised only then, and only
+//!   when an allowlisted player exists on the host.
 //! - A suppressed notification (per-app permission) returns id 0;
 //!   there is no live notification to close or invoke.
 //! - `resident` notifications stay live after a non-default action
@@ -187,10 +193,15 @@ pub fn is_unique_sender_name(name: &str) -> bool {
     let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    !major.is_empty()
-        && !minor.is_empty()
-        && major.bytes().all(|b| b.is_ascii_digit())
-        && minor.bytes().all(|b| b.is_ascii_digit())
+    // Canonical bus spelling only: no leading zeros, and the
+    // major component is never 0 (`:01.042` is not a name the
+    // bus daemon stamps).
+    let canonical = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    };
+    canonical(major) && canonical(minor) && major != "0"
 }
 
 fn as_str(v: &Value) -> Option<&str> {
@@ -201,16 +212,13 @@ fn as_str(v: &Value) -> Option<&str> {
 }
 
 fn hint<'a>(hints: &'a [Value], key: &str) -> Option<&'a Value> {
-    hints
-        .iter()
-        .take(MAX_NOTIFY_HINTS)
-        .find_map(|item| match item {
-            Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
-                Value::Variant { value, .. } => Some(&**value),
-                other => Some(other),
-            },
-            _ => None,
-        })
+    hints.iter().find_map(|item| match item {
+        Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
+            Value::Variant { value, .. } => Some(&**value),
+            other => Some(other),
+        },
+        _ => None,
+    })
 }
 
 /// Bus-daemon-reported credentials for one sender connection:
@@ -331,13 +339,24 @@ pub fn classify_sender_identity(
         crate::platform_bridge::slugify_app_id(claimed_app_name),
     ];
     if let Some(entry) = desktop_entry {
-        let entry = entry
-            .trim()
-            .strip_suffix(".desktop")
-            .unwrap_or(entry.trim());
-        if !entry.is_empty() {
-            candidates.push(crate::platform_bridge::slugify_app_id(entry));
-            if let Some(last) = entry.rsplit('.').next() {
+        // Exact desktop-entry id grammar only: padded, path-
+        // like, empty-component, or double-suffix spellings are
+        // not trim-repaired into a verified identity.
+        let stripped = entry.strip_suffix(".desktop").unwrap_or(entry);
+        let well_formed = !stripped.is_empty()
+            && stripped.len() <= 255
+            && !stripped.ends_with(".desktop")
+            && stripped.split('.').all(|segment| {
+                !segment.is_empty()
+                    && !segment.starts_with('-')
+                    && !segment.ends_with('-')
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            });
+        if well_formed {
+            candidates.push(crate::platform_bridge::slugify_app_id(stripped));
+            if let Some(last) = stripped.rsplit('.').next() {
                 candidates.push(crate::platform_bridge::slugify_app_id(last));
             }
         }
@@ -400,6 +419,12 @@ struct OwnerRecord {
     sender: String,
     app_id: String,
     title: String,
+    // Body/actions are part of the identity: a merge collision
+    // that keeps app/title/created but swaps the body (or its
+    // actions) is a different notification, and ownership must
+    // not transfer to it.
+    body: String,
+    actions: Vec<(String, String)>,
     created_unix: i64,
 }
 
@@ -420,6 +445,11 @@ pub struct NotificationServer {
     /// Human log lines (Notify/close/action) for the headless
     /// `--serve-dbus` CLI; drained by the caller.
     pub event_log: Vec<String>,
+    /// Sound engine honouring each post's recorded decision.
+    /// `None` (the default) plays nothing and does not
+    /// advertise the `sound` capability; `--serve-dbus`
+    /// attaches one unless `--no-sound`.
+    sound: Option<crate::sound::SoundEngine>,
 }
 
 impl Default for NotificationServer {
@@ -431,6 +461,7 @@ impl Default for NotificationServer {
             owners: HashMap::new(),
             credentials: HashMap::new(),
             event_log: Vec::new(),
+            sound: None,
         }
     }
 }
@@ -441,6 +472,21 @@ impl NotificationServer {
             center,
             ..Default::default()
         }
+    }
+
+    /// Attach the sound engine that plays each Notify post's
+    /// recorded sound decision (theme sound or chime).
+    pub fn with_sound(mut self, sound: crate::sound::SoundEngine) -> Self {
+        self.sound = Some(sound);
+        self
+    }
+
+    /// Whether the `sound` capability claim is honest here.
+    pub fn sound_capability(&self) -> bool {
+        self.sound
+            .as_ref()
+            .map(|engine| engine.capability_honest())
+            .unwrap_or(false)
     }
 
     pub fn drain_signals(&mut self) -> Vec<OutgoingSignal> {
@@ -517,6 +563,13 @@ impl NotificationServer {
                 owner.sender == sender
                     && owner.app_id == item.app_id
                     && owner.title == item.title
+                    && owner.body == item.body
+                    && owner.actions
+                        == item
+                            .actions
+                            .iter()
+                            .map(|a| (a.id.clone(), a.label.clone()))
+                            .collect::<Vec<_>>()
                     && owner.created_unix == item.created_unix
             }
             _ => false,
@@ -638,6 +691,39 @@ impl NotificationServer {
             Value::Int32(v) => *v,
             _ => return invalid_args("Notify expire_timeout must be int32"),
         };
+        // The hints argument is a{sv}: non-dict items,
+        // non-string keys, and duplicate *consumed* keys are
+        // InvalidArgs whole. First-wins duplicate handling
+        // would persist a transient notification, downgrade a
+        // critical one, or verify the wrong desktop-entry.
+        // Unknown hints stay extensible and are ignored, but
+        // consumed hints are scanned past the old cap so one
+        // buried after many unknown hints is honored, never
+        // silently defaulted.
+        const CONSUMED_HINTS: [&str; 7] = [
+            "urgency",
+            "category",
+            "desktop-entry",
+            "transient",
+            "resident",
+            "suppress-sound",
+            "sound-name",
+        ];
+        let mut seen_consumed: Vec<&str> = Vec::new();
+        for item in hints {
+            let Value::DictEntry(k, _) = item else {
+                return invalid_args("Notify hints must be a{sv}");
+            };
+            let Some(key) = as_str(k) else {
+                return invalid_args("Notify hint keys must be strings");
+            };
+            if CONSUMED_HINTS.contains(&key) {
+                if seen_consumed.contains(&key) {
+                    return invalid_args("Notify hints contain a duplicate consumed key");
+                }
+                seen_consumed.push(key);
+            }
+        }
         // Wrong-typed consumed hints are InvalidArgs, never
         // silently defaulted (a string "critical" must not
         // quietly become normal, nor a byte urgency be dropped).
@@ -661,6 +747,14 @@ impl NotificationServer {
             (
                 "resident",
                 matches!(hint(hints, "resident"), None | Some(Value::Bool(_))),
+            ),
+            (
+                "suppress-sound",
+                matches!(hint(hints, "suppress-sound"), None | Some(Value::Bool(_))),
+            ),
+            (
+                "sound-name",
+                matches!(hint(hints, "sound-name"), None | Some(Value::String(_))),
             ),
         ] {
             if !ok {
@@ -704,7 +798,17 @@ impl NotificationServer {
         // and proxies legitimately post for other apps).
         let identity = apply_sender_identity(&mut new, desktop_entry.as_deref(), credentials);
         let transient = matches!(hint(hints, "transient"), Some(Value::Bool(true)));
+        // Actually honor it: live only, never store/history.
+        new.transient = transient;
         let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
+        // Sound hints feed the recorded sound decision,
+        // which the attached sound engine plays below: the
+        // sender may ask for silence or name a theme sound,
+        // the per-app setting and focus still win.
+        new.suppress_sound = matches!(hint(hints, "suppress-sound"), Some(Value::Bool(true)));
+        new.sound_name = hint(hints, "sound-name")
+            .and_then(as_str)
+            .map(|n| crate::platform_bridge::bounded(n, 256));
         // Only the creating connection may replace its live
         // notification. A replaces_id naming another sender's
         // (or an ownerless store-loaded) notification is
@@ -715,8 +819,16 @@ impl NotificationServer {
                 new.replaces_id = None;
             }
         }
+        let urgency = new.urgency;
         match self.center.post(new, now_unix) {
             Ok(outcome) => {
+                // Honour the recorded sound decision. Silent
+                // decisions (per-app off, focus, suppress-sound)
+                // never reach a player; bursts coalesce in the
+                // engine. Outcome is logged counts/label only.
+                let sound_outcome = self.sound.as_mut().map(|engine| {
+                    engine.play_decision(&outcome.sound, urgency, crate::sound::now_ms())
+                });
                 let id = outcome.id.unwrap_or(0);
                 if id != 0 {
                     if let Some(item) = self.center.get(id) {
@@ -726,6 +838,12 @@ impl NotificationServer {
                                 sender: sender.to_string(),
                                 app_id: item.app_id.clone(),
                                 title: item.title.clone(),
+                                body: item.body.clone(),
+                                actions: item
+                                    .actions
+                                    .iter()
+                                    .map(|a| (a.id.clone(), a.label.clone()))
+                                    .collect(),
                                 created_unix: item.created_unix,
                             },
                         );
@@ -752,6 +870,9 @@ impl NotificationServer {
                         identity.label(),
                         if transient { " transient" } else { "" }
                     ));
+                    if let Some(sound_outcome) = &sound_outcome {
+                        self.push_log(format!("sound id={id} {}", sound_outcome.label()));
+                    }
                 } else {
                     self.push_log("notify suppressed".to_string());
                 }
@@ -854,7 +975,7 @@ impl NotificationServer {
             (DBUS_INTERFACE, "GetCapabilities") if args.is_empty() => {
                 Reply::Return(vec![Value::array(
                     "s",
-                    dbus_capabilities()
+                    dbus_capabilities(self.sound_capability())
                         .into_iter()
                         .map(|c| Value::String(c.to_string()))
                         .collect(),
@@ -940,8 +1061,29 @@ pub mod transport {
     /// `)`: the remainder starts at field 3, making start-time
     /// index 19 of the remainder.
     pub fn parse_proc_stat_start_time(stat: &str) -> Option<u64> {
-        let after_comm = stat.rsplit_once(')')?.1;
-        after_comm.split_whitespace().nth(19)?.parse().ok()
+        // Shape: `<pid> (<comm>) <state> ...` with a canonical
+        // pid and a non-empty comm; a bare `) ...` tail or a
+        // `+123`/`0123` spelling is not a kernel stat line.
+        let (pid, rest) = stat.split_once(" (")?;
+        if pid.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || (pid.len() > 1 && pid.starts_with('0'))
+            || pid.parse::<u32>().ok()? == 0
+        {
+            return None;
+        }
+        let (comm, after_comm) = rest.rsplit_once(')')?;
+        if comm.is_empty() || !after_comm.starts_with(' ') {
+            return None;
+        }
+        let start = after_comm.split_whitespace().nth(19)?;
+        if start.is_empty()
+            || !start.bytes().all(|b| b.is_ascii_digit())
+            || (start.len() > 1 && start.starts_with('0'))
+        {
+            return None;
+        }
+        start.parse().ok().filter(|v| *v != 0)
     }
 
     /// Executable path of `pid` from `/proc/<pid>/exe` (Linux).
@@ -1105,7 +1247,7 @@ pub mod transport {
 mod tests {
     use super::*;
 
-    fn call(member: &str, args: Vec<Value>) -> Message {
+    pub(super) fn call(member: &str, args: Vec<Value>) -> Message {
         call_from(":1.42", member, args)
     }
 
@@ -1124,7 +1266,7 @@ mod tests {
         msg
     }
 
-    fn notify_args(actions: Vec<&str>, hints: Vec<(Value, Value)>) -> Vec<Value> {
+    pub(super) fn notify_args(actions: Vec<&str>, hints: Vec<(Value, Value)>) -> Vec<Value> {
         vec![
             Value::String("Firefox".into()),
             Value::UInt32(0),
@@ -1143,7 +1285,7 @@ mod tests {
         ]
     }
 
-    fn hint_pair(key: &str, value: Value) -> (Value, Value) {
+    pub(super) fn hint_pair(key: &str, value: Value) -> (Value, Value) {
         (Value::String(key.into()), Value::variant(value).unwrap())
     }
 
@@ -1356,6 +1498,119 @@ mod tests {
             "{}",
             err.len()
         );
+    }
+
+    #[test]
+    fn sound_hints_consumed_and_wrong_typed_refused() {
+        use crate::model::SoundDecision;
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(
+                    vec![],
+                    vec![
+                        hint_pair("suppress-sound", Value::Bool(true)),
+                        hint_pair("sound-name", Value::String("bell".into())),
+                    ],
+                ),
+            ),
+            1000,
+        );
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        let item = &server.center.items()[0];
+        assert_eq!(item.sound_name.as_deref(), Some("bell"));
+        assert!(matches!(item.sound, SoundDecision::Silent(_)));
+        // Wrong-typed and duplicate consumed sound hints are
+        // InvalidArgs whole, never silently defaulted.
+        for hints in [
+            vec![hint_pair("suppress-sound", Value::String("yes".into()))],
+            vec![hint_pair("sound-name", Value::Bool(true))],
+            vec![
+                hint_pair("sound-name", Value::String("a".into())),
+                hint_pair("sound-name", Value::String("b".into())),
+            ],
+        ] {
+            let reply = server.handle_message(&call("Notify", notify_args(vec![], hints)), 1000);
+            assert!(
+                matches!(
+                    reply,
+                    Reply::Error {
+                        name: "org.freedesktop.DBus.Error.InvalidArgs",
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+        }
+        assert_eq!(server.center.items().len(), 1);
+    }
+
+    #[test]
+    fn sound_engine_plays_notify_and_gates_capability() {
+        use crate::sound::{PlayPlan, SoundEngine, SoundOs, SoundRunner};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CountingRunner(Arc<Mutex<Vec<PlayPlan>>>);
+        impl SoundRunner for CountingRunner {
+            fn start(&mut self, plan: PlayPlan) -> Result<String, String> {
+                let via = plan.via.clone();
+                self.0.lock().unwrap().push(plan);
+                Ok(via)
+            }
+        }
+
+        let caps_of = |server: &mut NotificationServer| -> Vec<String> {
+            match server.handle_message(&call("GetCapabilities", vec![]), 0) {
+                Reply::Return(values) => match &values[0] {
+                    Value::Array { items, .. } => items
+                        .iter()
+                        .filter_map(as_str)
+                        .map(|c| c.to_string())
+                        .collect(),
+                    other => panic!("capabilities not an array: {other:?}"),
+                },
+                other => panic!("unexpected reply {other:?}"),
+            }
+        };
+
+        // No engine attached: no sound capability claim.
+        let mut server = NotificationServer::default();
+        assert!(!caps_of(&mut server).contains(&"sound".to_string()));
+
+        let runner = CountingRunner::default();
+        let plans = runner.0.clone();
+        let engine = SoundEngine::with_parts(
+            true,
+            SoundOs::Linux,
+            Vec::new(),
+            Box::new(|p| p == "paplay"),
+            Box::new(runner),
+        );
+        let mut server = NotificationServer::default().with_sound(engine);
+        assert!(caps_of(&mut server).contains(&"sound".to_string()));
+
+        // A normal Notify plays the chime through paplay.
+        let reply = server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1000);
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        assert_eq!(plans.lock().unwrap().len(), 1);
+        assert_eq!(plans.lock().unwrap()[0].program, "paplay");
+        assert!(server
+            .event_log
+            .iter()
+            .any(|l| l.contains("sound played (chime via paplay)")));
+
+        // suppress-sound never reaches the player.
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(vec![], vec![hint_pair("suppress-sound", Value::Bool(true))]),
+            ),
+            1001,
+        );
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        assert_eq!(plans.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1720,5 +1975,178 @@ mod tests {
         assert!(server
             .cached_sender_credentials("org.example.App")
             .is_none());
+    }
+
+    #[test]
+    fn proof26_transient_not_persisted_or_history_and_merge_owner_body() {
+        // transient hint: live banner only, never the shared
+        // store and never history after close.
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(vec![], vec![hint_pair("transient", Value::Bool(true))]),
+            ),
+            1000,
+        );
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(1)]));
+        assert!(server.center.get(1).is_some(), "transient still shows live");
+        let stored = crate::persist::serialize(&server.center);
+        assert!(
+            !stored.contains("Download complete"),
+            "transient title persisted: {stored}"
+        );
+        assert!(
+            !stored.contains("file.zip"),
+            "transient body persisted: {stored}"
+        );
+        server.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 1001);
+        assert!(
+            server.center.history().is_empty(),
+            "transient entered history"
+        );
+
+        // Merge-owner: a disk item colliding on id/app/title/
+        // created but with a different body is a different
+        // notification; the original sender must not own it.
+        let mut server2 = NotificationServer::default();
+        server2.handle_message(&call("Notify", notify_args(vec![], vec![])), 2000);
+        let owned = server2.center.get(1).unwrap().clone();
+        let mut disk = Center::default();
+        disk.post(
+            crate::model::NewNotification::new(
+                owned.app_id.clone(),
+                owned.app_name.clone(),
+                owned.title.clone(),
+                "a different body entirely",
+            ),
+            2000,
+        )
+        .unwrap();
+        server2.center = crate::persist::merge_centers(&Center::default(), &server2.center, &disk);
+        server2.retain_live();
+        assert_eq!(
+            server2.center.get(1).unwrap().body,
+            "a different body entirely"
+        );
+        server2.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 2001);
+        assert!(
+            server2.center.get(1).is_some(),
+            "ownership transferred across merge on title alone"
+        );
+    }
+
+    #[test]
+    fn proof53_proc_stat_canonical() {
+        #[cfg(unix)]
+        {
+            let tail = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20";
+            assert_eq!(
+                transport::parse_proc_stat_start_time(&format!("123 (init) {tail}")),
+                Some(999)
+            );
+            for bad in [
+                format!(") {tail}"),
+                format!("0123 (init) {tail}"),
+                format!("+123 (init) {tail}"),
+                format!("123 init) {tail}"),
+                format!("123 () {tail}"),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 +999 20".into(),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0999 20".into(),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0 20".into(),
+            ] {
+                assert_eq!(transport::parse_proc_stat_start_time(&bad), None, "{bad}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof163_tests {
+    use super::tests::{call, hint_pair, notify_args};
+    use super::*;
+
+    fn invalid(reply: &Reply) -> bool {
+        matches!(
+            reply,
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn proof163_duplicate_or_malformed_hints_refused_whole() {
+        // Duplicate consumed hints are ambiguous: first-wins
+        // would persist a transient notification, downgrade a
+        // critical one, or verify the wrong desktop-entry.
+        for hints in [
+            vec![
+                hint_pair("transient", Value::Bool(false)),
+                hint_pair("transient", Value::Bool(true)),
+            ],
+            vec![
+                hint_pair("urgency", Value::Byte(0)),
+                hint_pair("urgency", Value::Byte(2)),
+            ],
+            vec![
+                hint_pair("desktop-entry", Value::String("org.mozilla.firefox".into())),
+                hint_pair("desktop-entry", Value::String("org.evil.app".into())),
+            ],
+        ] {
+            let mut server = NotificationServer::default();
+            let reply = server.handle_message(&call("Notify", notify_args(vec![], hints)), 1000);
+            assert!(invalid(&reply), "{reply:?}");
+            assert!(server.center.items().is_empty());
+        }
+        // A consumed hint buried past many unknown hints is
+        // honored, never silently defaulted.
+        let mut hints: Vec<(Value, Value)> = (0..MAX_NOTIFY_HINTS)
+            .map(|i| hint_pair(&format!("x-{i}"), Value::Bool(true)))
+            .collect();
+        hints.push(hint_pair("transient", Value::Bool(true)));
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message(&call("Notify", notify_args(vec![], hints)), 1000);
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        assert!(server.center.items()[0].transient);
+    }
+
+    #[test]
+    fn proof163_sender_name_and_desktop_entry_canonical() {
+        assert!(is_unique_sender_name(":1.42"));
+        for bad in [":0.42", ":01.42", ":1.042", ":1.0 ", " :1.42"] {
+            assert!(!is_unique_sender_name(bad), "{bad:?}");
+        }
+        let creds = SenderCredentials {
+            pid: 4242,
+            exe_path: Some("/usr/lib/firefox/firefox".into()),
+        };
+        assert_eq!(
+            classify_sender_identity(
+                "firefox",
+                "Firefox",
+                Some("org.mozilla.firefox"),
+                Some(&creds)
+            ),
+            IdentityVerdict::Verified
+        );
+        // Padded / empty-component / path-like desktop-entry
+        // spellings are not repaired into a verified identity.
+        for entry in [
+            " org.mozilla.firefox",
+            "org.mozilla.firefox ",
+            "org..firefox",
+            ".firefox",
+            "org.mozilla.firefox.desktop.desktop",
+            "../firefox",
+            "org.mozilla.firefox\u{a0}",
+        ] {
+            assert_ne!(
+                classify_sender_identity("other", "Other", Some(entry), Some(&creds)),
+                IdentityVerdict::Verified,
+                "{entry:?}"
+            );
+        }
     }
 }

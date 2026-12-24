@@ -113,8 +113,14 @@ fn is_stripped(c: char) -> bool {
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206f}'
             | '\u{feff}'
+            | '\u{034f}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{2065}'
+            | '\u{3164}' | '\u{ffa0}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{fff0}'..='\u{fff8}'
             | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}')
+            | '\u{e0020}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Sanitise a display label: strip hostile characters, fold
@@ -122,6 +128,7 @@ fn is_stripped(c: char) -> bool {
 /// `None` when nothing printable remains.
 pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut pending_space = false;
     for c in raw.chars() {
         if c.is_whitespace() {
@@ -133,10 +140,12 @@ pub fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
         }
         if pending_space {
             out.push(' ');
+            out_chars += 1;
             pending_space = false;
         }
         out.push(c);
-        if out.chars().count() >= max_chars {
+        out_chars += 1;
+        if out_chars >= max_chars {
             break;
         }
     }
@@ -364,7 +373,7 @@ impl Caps {
     pub fn clamped(self) -> Caps {
         Caps {
             per_source: self.per_source.map(|c| c.min(MAX_PER_SOURCE_CAP)),
-            total: self.total.clamp(1, MAX_TOTAL_CAP),
+            total: self.total.min(MAX_TOTAL_CAP),
         }
     }
     pub fn for_source(&self, source: Source) -> usize {
@@ -548,6 +557,26 @@ impl FederationPlan {
     }
 }
 
+/// The intent is what Enter asks the host to do, so it is
+/// validated like the candidate id: a launch id is a bare
+/// app id (never a path), a settings link must resolve as
+/// a settings deep link, file/recent ids are opaque but
+/// must be present and clean. The empty `OpenRecent` from
+/// `Candidate::new` is the unset placeholder.
+fn valid_intent(intent: &FederatedIntent) -> bool {
+    match intent {
+        FederatedIntent::LaunchApp { id } => {
+            valid_id(id) && !id.contains('/') && !id.contains("..") && !id.starts_with(['.', '-'])
+        }
+        FederatedIntent::OpenFile { id } => valid_id(id),
+        FederatedIntent::OpenRecent { id } => id.is_empty() || valid_id(id),
+        FederatedIntent::OpenSetting { link } => {
+            crate::settings_deeplink::parse_settings_deeplink(link).is_ok()
+        }
+        FederatedIntent::RunShellAction { .. } | FederatedIntent::OpenPanel { .. } => true,
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= MAX_FED_ID_CHARS
@@ -586,11 +615,9 @@ pub fn plan_federation(
     let mut seen_per_source = [0usize; 5];
 
     for cand in candidates.iter().take(MAX_FED_CANDIDATES) {
-        seen_per_source[cand.source.index()] += 1;
-        if seen_per_source[cand.source.index()] > MAX_CANDIDATES_PER_SOURCE {
-            truncated_candidates += 1;
-            continue;
-        }
+        // Private/suppressed junk must not consume the
+        // per-source scan cap and hide real candidates
+        // behind it; the total cap bounds the scan.
         if cand.private {
             suppressed_private += 1;
             continue;
@@ -599,7 +626,12 @@ pub fn plan_federation(
             suppressed_by_policy += 1;
             continue;
         }
-        if !valid_id(&cand.id) {
+        seen_per_source[cand.source.index()] += 1;
+        if seen_per_source[cand.source.index()] > MAX_CANDIDATES_PER_SOURCE {
+            truncated_candidates += 1;
+            continue;
+        }
+        if !valid_id(&cand.id) || !valid_intent(&cand.intent) {
             invalid_skipped += 1;
             continue;
         }
@@ -622,11 +654,15 @@ pub fn plan_federation(
         } else if title_f.starts_with(&query_fold) && tokens_fold.len() == 1 {
             Tier::Prefix
         } else {
+            // Junk keywords must not consume the keyword cap
+            // and hide a real keyword behind them; scan is
+            // bounded, valid keywords are capped.
             let keywords_f: Vec<String> = cand
                 .keywords
                 .iter()
-                .take(MAX_KEYWORDS)
+                .take(MAX_KEYWORDS * 16)
                 .filter_map(|k| sanitize_label(k, MAX_FED_LABEL_CHARS))
+                .take(MAX_KEYWORDS)
                 .map(|k| fold(&k))
                 .collect();
             let subtitle_f = fold(&subtitle);
@@ -697,21 +733,30 @@ pub fn plan_federation(
             .then_with(|| a.result.id.cmp(&b.result.id))
     });
 
-    // Cross-source dedup: explicit key, same id, same
-    // title+subtitle, or a Recent row naming an item another
-    // source already returned (the canonical row survives and
-    // records the merge).
+    // Cross-source dedup. Identity must actually identify
+    // the same target: an explicit dedup key, the same id
+    // within the same source (ids are per-source namespaces
+    // — a bare "x" from Apps and from Files are unrelated),
+    // the exact same activation intent corroborated by id
+    // or title+subtitle, or a Recent row naming an item
+    // another source already returned (the canonical row
+    // survives and records the merge). Same bare id and/or
+    // same title+subtitle across sources with different
+    // intents are distinct targets and both survive.
     let mut kept: Vec<Scored> = Vec::new();
     let mut duplicates_removed = 0usize;
     for item in scored {
         let dup = kept.iter_mut().find(|k| {
             (item.dedup_key.is_some() && item.dedup_key == k.dedup_key)
-                || item.result.id == k.result.id
+                || (item.result.source == k.result.source && item.result.id == k.result.id)
+                || (item.result.intent == k.result.intent
+                    && (item.result.id == k.result.id
+                        || (item.title_fold == k.title_fold
+                            && item.subtitle_fold == k.subtitle_fold
+                            && !item.subtitle_fold.is_empty())))
                 || (item.title_fold == k.title_fold
-                    && item.subtitle_fold == k.subtitle_fold
-                    && !item.subtitle_fold.is_empty())
-                || (item.title_fold == k.title_fold
-                    && (item.result.source == Source::Recent || k.result.source == Source::Recent))
+                    && (item.result.source == Source::Recent || k.result.source == Source::Recent)
+                    && item.result.source != k.result.source)
         });
         match dup {
             Some(existing) => {
@@ -1191,6 +1236,75 @@ pub fn candidates_from_corpus(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_hostile_intent_never_planned() {
+        let mut a = cand(Source::Apps, "app", "Terminal");
+        a.intent = FederatedIntent::LaunchApp {
+            id: "../../etc/passwd".into(),
+        };
+        let mut b = cand(Source::Settings, "set", "Terminal Settings");
+        b.intent = FederatedIntent::OpenSetting {
+            link: "https://evil.example/x".into(),
+        };
+        let mut c = cand(Source::Files, "file", "Terminal Notes");
+        c.intent = FederatedIntent::OpenFile { id: String::new() };
+        let p = plan(
+            "terminal",
+            &[a, b, c, cand(Source::Apps, "ok", "Terminal Ok")],
+        );
+        let ids: Vec<&str> = p.flat.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["ok"]);
+        assert_eq!(p.invalid_skipped, 3);
+    }
+
+    #[test]
+    fn proof8_zero_total_cap_shows_nothing() {
+        let caps = Caps {
+            per_source: [8; 5],
+            total: 0,
+        };
+        assert_eq!(caps.clamped().total, 0);
+        let p = plan_federation(
+            "terminal",
+            &[cand(Source::Apps, "app", "Terminal")],
+            &PrivacyPolicy::default(),
+            caps,
+            NOW,
+        );
+        assert!(p.flat.is_empty());
+    }
+
+    #[test]
+    fn proof8_junk_keywords_and_private_prefix_do_not_hide_matches() {
+        let mut c = cand(Source::Apps, "app", "Zebra");
+        c.keywords = (0..40).map(|_| "\u{200b}".to_string()).collect();
+        c.keywords.push("terminal".into());
+        let p = plan("terminal", &[c]);
+        assert_eq!(p.flat.len(), 1, "keyword past junk prefix hidden");
+        // Private junk must not consume the per-source scan cap.
+        let mut cands: Vec<Candidate> = (0..MAX_CANDIDATES_PER_SOURCE)
+            .map(|i| {
+                let mut c = cand(Source::Apps, &format!("junk{i}"), "Junk");
+                c.private = true;
+                c
+            })
+            .collect();
+        cands.push(cand(Source::Apps, "real", "Terminal"));
+        let p = plan("terminal", &cands);
+        assert_eq!(p.flat.len(), 1);
+        assert_eq!(p.flat[0].id, "real");
+    }
+
+    #[test]
+    fn proof8_variation_selectors_and_fillers_stripped() {
+        assert_eq!(
+            sanitize_label("Term\u{fe0f}inal", 160).as_deref(),
+            Some("Terminal")
+        );
+        let q = sanitize_query("term\u{e0100}inal\u{034f}\u{3164}");
+        assert_eq!(q.text, "terminal");
+        assert!(q.stripped >= 3);
+    }
     use super::*;
     use crate::search_overlay_model::{InstalledApp, RecentItem};
 
@@ -1426,5 +1540,28 @@ mod tests {
             .collect();
         assert_eq!(terminals.len(), 1);
         assert!(p.duplicates_removed >= 1);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_cross_source_bare_id_and_title_do_not_collapse_distinct_targets() {
+        let mut app = Candidate::new(Source::Apps, "x", "Report");
+        app.subtitle = "Documents".into();
+        app.intent = FederatedIntent::LaunchApp { id: "x".into() };
+        let mut file = Candidate::new(Source::Files, "x", "Report");
+        file.subtitle = "Documents".into();
+        file.intent = FederatedIntent::OpenFile { id: "x".into() };
+        let p = plan_federation(
+            "report",
+            &[app, file],
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            1_797_372_330,
+        );
+        assert_eq!(p.flat.len(), 2, "distinct targets collapsed: {:?}", p.flat);
+        assert_eq!(p.duplicates_removed, 0);
     }
 }
