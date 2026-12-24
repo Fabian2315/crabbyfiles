@@ -4268,13 +4268,15 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
+        // Short dir name + counter, not a nanosecond stamp:
+        // macOS caps socket paths at 104 bytes (SUN_LEN) and
+        // its temp prefix alone is ~49, so long fixture names
+        // fail to bind there.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "crabby-hostnext3-{tag}-{}-{}",
+            "cb-hn3-{tag}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -4333,8 +4335,16 @@ mod tests {
                 "{rows:?}"
             );
         }
+        // The proof plants a symlink to refuse; only Unix can
+        // plant one unprivileged, so elsewhere the count is 0.
+        #[cfg(unix)]
         assert!(
             rows.iter().any(|r| r.contains("symlink refused=1")),
+            "{rows:?}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            rows.iter().any(|r| r.contains("symlink refused=0")),
             "{rows:?}"
         );
         assert!(rows.iter().any(|r| r.contains("rescan (+")), "{rows:?}");

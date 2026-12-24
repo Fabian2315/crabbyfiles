@@ -11,7 +11,18 @@ pub enum Locale {
 }
 impl Locale {
     pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().get(..2) {
+        // The language subtag must end at a boundary:
+        // "fr_FR.UTF-8" is French, a word merely starting
+        // with the code ("french", "deutsch") is not.
+        let s = s.trim().to_ascii_lowercase();
+        let boundary = s
+            .as_bytes()
+            .get(2)
+            .is_none_or(|b| matches!(b, b'_' | b'-' | b'.' | b'@'));
+        if !boundary {
+            return Self::En;
+        }
+        match s.get(..2) {
             Some("fr") => Self::Fr,
             Some("de") => Self::De,
             Some("es") => Self::Es,
@@ -19,10 +30,16 @@ impl Locale {
         }
     }
     pub fn from_env() -> Self {
-        std::env::var("CRABBY_PDF_LOCALE")
-            .or_else(|_| std::env::var("LANG"))
-            .map(|v| Self::parse(&v))
-            .unwrap_or_default()
+        // An empty override is unset, not English: it must
+        // not shadow LANG (matching crabby-media).
+        for k in ["CRABBY_PDF_LOCALE", "LANG"] {
+            if let Ok(v) = std::env::var(k) {
+                if !v.trim().is_empty() {
+                    return Self::parse(&v);
+                }
+            }
+        }
+        Self::En
     }
     pub fn code(self) -> &'static str {
         match self {
@@ -237,5 +254,17 @@ mod tests {
                 assert_ne!(tr(locale, key), key, "{key} untranslated");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_locale_parse_needs_a_language_boundary() {
+        assert_eq!(Locale::parse(" fr_FR.UTF-8 "), Locale::Fr);
+        assert_eq!(Locale::parse("french"), Locale::En);
+        assert_eq!(Locale::parse("deutsch"), Locale::En);
+        assert_eq!(Locale::parse("espanol"), Locale::En);
     }
 }

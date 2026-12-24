@@ -31,6 +31,10 @@ pub const MAX_OSC1337_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Filename characters retained after sanitising.
 pub const MAX_FILENAME_CHARS: usize = 128;
+/// Most OSC 1337 arguments accepted (proof 17: unknown keys
+/// were ignored without a count cap, so a flood of distinct
+/// keys was quadratic duplicate-scan work).
+pub const MAX_ITERM2_ARGS: usize = 32;
 /// Kitty chunk payload size (base64 chars) per APC.
 pub const KITTY_CHUNK_CHARS: usize = 4096;
 /// Viewport cell cap per axis for planning.
@@ -105,41 +109,61 @@ pub enum Dimension {
 
 impl Dimension {
     pub fn parse(text: &str) -> Result<Dimension, String> {
-        let text = text.trim();
-        if text.eq_ignore_ascii_case("auto") || text.is_empty() {
+        // Exact grammar only: trimming, case-folding and
+        // empty-as-Auto accepted spellings the OSC 1337
+        // sequence never carries (proof 18).
+        if text == "auto" {
             return Ok(Dimension::Auto);
         }
         if let Some(px) = text.strip_suffix("px") {
-            let n: u32 = px
-                .parse()
-                .map_err(|_| format!("bad pixel dimension {text:?}"))?;
+            let n = parse_canonical_u32(px)
+                .ok_or_else(|| format!("bad pixel dimension ({} bytes)", text.len()))?;
             if n == 0 || n > MAX_IMAGE_DIM {
-                return Err(format!("pixel dimension out of range: {text:?}"));
+                return Err(format!(
+                    "pixel dimension out of range ({} bytes)",
+                    text.len()
+                ));
             }
             return Ok(Dimension::Pixels(n));
         }
         if let Some(pct) = text.strip_suffix('%') {
-            let n: u32 = pct
-                .parse()
-                .map_err(|_| format!("bad percent dimension {text:?}"))?;
+            let n = parse_canonical_u32(pct)
+                .ok_or_else(|| format!("bad percent dimension ({} bytes)", text.len()))?;
             if n == 0 || n > 100 {
-                return Err(format!("percent dimension out of range: {text:?}"));
+                return Err(format!(
+                    "percent dimension out of range ({} bytes)",
+                    text.len()
+                ));
             }
             return Ok(Dimension::Percent(n));
         }
-        let n: u32 = text
-            .parse()
-            .map_err(|_| format!("bad cell dimension {text:?}"))?;
+        let n = parse_canonical_u32(text)
+            .ok_or_else(|| format!("bad cell dimension ({} bytes)", text.len()))?;
         if n == 0 || n > MAX_VIEWPORT_CELLS {
-            return Err(format!("cell dimension out of range: {text:?}"));
+            return Err(format!(
+                "cell dimension out of range ({} bytes)",
+                text.len()
+            ));
         }
         Ok(Dimension::Cells(n))
     }
 }
 
+/// Canonical unsigned decimal (no sign/leading zeros).
+fn parse_canonical_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || raw.len() > 10
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 /// Parsed OSC 1337 `File=` arguments (payload sized, not kept
 /// beyond its decoded length unless the caller asks).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ITerm2Image {
     /// Sanitised basename, if a name was supplied.
     pub name: Option<String>,
@@ -151,6 +175,25 @@ pub struct ITerm2Image {
     pub height: Dimension,
     pub preserve_aspect: bool,
     pub inline: bool,
+    /// True for a `MultipartFile=` header (payload follows
+    /// in `FilePart` chunks); a plain `File=` must carry its
+    /// payload inline. The two were indistinguishable before.
+    pub multipart: bool,
+}
+
+// Debug carries lengths only: the filename is
+// program-controlled text (proof 18).
+impl std::fmt::Debug for ITerm2Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ITerm2Image")
+            .field("name_len", &self.name.as_ref().map(|n| n.len()))
+            .field("declared_size", &self.declared_size)
+            .field("decoded_len", &self.decoded_len)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("multipart", &self.multipart)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Reduce an untrusted filename to a safe basename: strip any
@@ -158,17 +201,41 @@ pub struct ITerm2Image {
 /// dots, and cap length. `None` when nothing safe remains —
 /// callers must not invent a name from hostile input.
 pub fn sanitize_filename(raw: &str) -> Option<String> {
+    // Examined bound (proof 18): a name hiding past a flood
+    // of stripped characters was scanned for whole.
+    if raw.chars().take(8193).count() > 8192 {
+        return None;
+    }
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
-    let mut out: String = base
+    let out: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !c.is_control()
+                && !crate::proof3::is_spoof_format(*c)
+                && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .take(MAX_FILENAME_CHARS)
         .collect();
-    while out.starts_with('.') || out.starts_with(' ') {
-        out.remove(0);
+    // Leading dots/spaces and trailing dots/spaces are
+    // stripped by Windows openers: `file.txt.` is
+    // `file.txt` there, so the recorded name must be the
+    // opened name (proof 18).
+    let out = out
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if out.is_empty() {
+        return None;
     }
-    let out = out.trim_end().to_string();
-    if out.is_empty() || out == ".." {
+    // Windows device names open devices, not files,
+    // with any extension (proof 18).
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
         None
     } else {
         Some(out)
@@ -187,14 +254,28 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
         ));
     }
     let text = std::str::from_utf8(payload).map_err(|_| "OSC 1337 payload is not UTF-8")?;
-    let (head, data) = match text.split_once(':') {
-        Some((head, data)) => (head, data),
-        None => (text, ""),
+    let (head, data) = text
+        .split_once(':')
+        .ok_or("OSC 1337 File sequence without ':' payload separator")?;
+    let (args, multipart) = match head.strip_prefix("File=") {
+        Some(args) => (args, false),
+        None => match head.strip_prefix("MultipartFile=") {
+            Some(args) => (args, true),
+            None => return Err("not an OSC 1337 File sequence".into()),
+        },
     };
-    let args = head
-        .strip_prefix("File=")
-        .or_else(|| head.strip_prefix("MultipartFile="))
-        .ok_or_else(|| "not an OSC 1337 File sequence".to_string())?;
+    if args.is_empty() || args.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("bad OSC 1337 arguments".into());
+    }
+    if data != data.trim() {
+        return Err("OSC 1337 payload has surrounding whitespace".into());
+    }
+    if multipart && !data.is_empty() {
+        return Err("MultipartFile header carries a payload".into());
+    }
+    if !multipart && data.is_empty() {
+        return Err("File sequence with empty payload".into());
+    }
     let mut image = ITerm2Image {
         name: None,
         declared_size: None,
@@ -203,39 +284,85 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
         height: Dimension::Auto,
         preserve_aspect: true,
         inline: false,
+        multipart,
     };
+    let mut seen: Vec<&str> = Vec::new();
     for pair in args.split(';') {
-        if pair.is_empty() {
-            continue;
+        if seen.len() >= MAX_ITERM2_ARGS {
+            return Err(format!(
+                "too many OSC 1337 arguments (cap {MAX_ITERM2_ARGS})"
+            ));
         }
+        if pair.is_empty() {
+            return Err("empty OSC 1337 argument".into());
+        }
+        // Errors carry lengths, never the hostile pair/key/
+        // value whole (proof 17: a multi-megabyte value was
+        // copied into the error string).
         let (key, value) = pair
             .split_once('=')
-            .ok_or_else(|| format!("bad OSC 1337 argument {pair:?}"))?;
+            .ok_or_else(|| format!("bad OSC 1337 argument ({} bytes)", pair.len()))?;
+        if key.is_empty() || key.len() > 64 || seen.contains(&key) {
+            return Err(format!(
+                "duplicate/empty/overlong OSC 1337 argument ({} bytes)",
+                key.len()
+            ));
+        }
+        seen.push(key);
         match key {
             "name" => {
+                if value.is_empty() {
+                    return Err("empty OSC 1337 name".into());
+                }
                 let decoded = base64_decode_capped(value, 1024)
                     .map_err(|e| format!("bad name encoding: {e:?}"))?;
-                let raw = String::from_utf8_lossy(&decoded);
-                image.name = sanitize_filename(&raw);
+                // Lossy decoding invented a filename from
+                // invalid UTF-8; refuse instead.
+                let raw = String::from_utf8(decoded)
+                    .map_err(|_| "OSC 1337 name is not UTF-8".to_string())?;
+                image.name =
+                    Some(sanitize_filename(&raw).ok_or("OSC 1337 name has no safe basename")?);
             }
             "size" => {
+                let canonical = !value.is_empty()
+                    && value.len() <= 19
+                    && value.bytes().all(|b| b.is_ascii_digit())
+                    && (value.len() == 1 || !value.starts_with('0'));
+                if !canonical {
+                    return Err(format!("bad size ({} bytes)", value.len()));
+                }
                 image.declared_size = Some(
                     value
                         .parse::<u64>()
-                        .map_err(|_| format!("bad size {value:?}"))?,
+                        .map_err(|_| format!("bad size ({} bytes)", value.len()))?,
                 );
             }
-            "width" => image.width = Dimension::parse(value)?,
-            "height" => image.height = Dimension::parse(value)?,
-            "preserveAspectRatio" => image.preserve_aspect = value != "0",
-            "inline" => image.inline = value == "1",
+            "width" => {
+                if value.is_empty() {
+                    return Err("empty OSC 1337 width".into());
+                }
+                image.width = Dimension::parse(value)?;
+            }
+            "height" => {
+                if value.is_empty() {
+                    return Err("empty OSC 1337 height".into());
+                }
+                image.height = Dimension::parse(value)?;
+            }
+            // Booleans are exactly 0/1: "banana" previously
+            // meant preserve-aspect true, "2" meant not inline.
+            "preserveAspectRatio" => {
+                image.preserve_aspect = parse_bool01(value, key)?;
+            }
+            "inline" => {
+                image.inline = parse_bool01(value, key)?;
+            }
             // Unknown keys are ignored (forward compatibility),
             // but a flood of them is not: args are already
             // bounded by the payload cap.
             _ => {}
         }
     }
-    let data = data.trim();
     if !data.is_empty() {
         image.decoded_len = base64_decoded_len(data).map_err(|e| format!("bad payload: {e:?}"))?;
         if image.decoded_len > MAX_IMAGE_BYTES {
@@ -247,9 +374,10 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
             return Err("declared size exceeds image cap".into());
         }
         // A size that disagrees with the payload is how
-        // truncating proxies and lying programs show up; the
-        // caller decides, but the plan must not trust either.
-        if image.decoded_len > 0 && declared != image.decoded_len as u64 {
+        // truncating proxies and lying programs show up. For
+        // multipart headers the check happens at finish(),
+        // when the payload has actually arrived.
+        if !multipart && declared != image.decoded_len as u64 {
             return Err(format!(
                 "declared size {declared} != decoded length {}",
                 image.decoded_len
@@ -259,15 +387,40 @@ pub fn parse_iterm2(payload: &[u8]) -> Result<ITerm2Image, String> {
     Ok(image)
 }
 
+fn parse_bool01(value: &str, key: &str) -> Result<bool, String> {
+    match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!(
+            "bad OSC 1337 boolean {key} ({} bytes)",
+            value.len()
+        )),
+    }
+}
+
 /// Multipart accumulator: `MultipartFile` header, then
 /// `FilePart=<base64>` chunks, then `FileEnd`. Bounded total;
 /// a stream that exceeds the cap or ends without `FileEnd`
 /// is dropped, mirroring the kitty assembler discipline.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ITerm2Assembler {
     header: Option<ITerm2Image>,
     encoded_chars: usize,
+    padding: usize,
+    ended: bool,
+    poisoned: bool,
     parts: usize,
+}
+
+impl std::fmt::Debug for ITerm2Assembler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ITerm2Assembler")
+            .field("in_progress", &self.header.is_some())
+            .field("encoded_chars", &self.encoded_chars)
+            .field("parts", &self.parts)
+            .field("poisoned", &self.poisoned)
+            .finish()
+    }
 }
 
 /// Most `FilePart` chunks in one multipart image.
@@ -278,43 +431,123 @@ impl ITerm2Assembler {
         Self::default()
     }
     pub fn begin(&mut self, header: ITerm2Image) {
-        self.header = Some(header);
-        self.encoded_chars = 0;
-        self.parts = 0;
+        // A second begin (or a non-multipart header) does not
+        // silently replace the assembly in progress: it
+        // poisons it, so finish() refuses rather than
+        // reporting whichever image happened to be last.
+        // A forged header the parser could never emit
+        // (traversal name, zero/huge dimensions, over-cap
+        // declared size, pre-filled decoded_len) poisons it
+        // too: finish() returned it as a ready image
+        // (proof 18).
+        let header_ok = header.multipart
+            && header.decoded_len == 0
+            && header
+                .declared_size
+                .is_none_or(|d| d <= MAX_IMAGE_BYTES as u64)
+            && header
+                .name
+                .as_ref()
+                .is_none_or(|n| sanitize_filename(n).as_deref() == Some(n.as_str()))
+            && [header.width, header.height].iter().all(|dim| match dim {
+                Dimension::Auto => true,
+                Dimension::Cells(n) => (1..=MAX_VIEWPORT_CELLS).contains(n),
+                Dimension::Pixels(n) => (1..=MAX_IMAGE_DIM).contains(n),
+                Dimension::Percent(n) => (1..=100).contains(n),
+            });
+        if self.header.is_some() || !header_ok {
+            self.poisoned = true;
+        }
+        if self.header.is_none() {
+            self.header = Some(header);
+            self.encoded_chars = 0;
+            self.padding = 0;
+            self.ended = false;
+            self.parts = 0;
+        }
     }
     pub fn push_part(&mut self, base64_part: &str) -> Result<(), String> {
         if self.header.is_none() {
             return Err("FilePart without MultipartFile header".into());
         }
+        let fail = |this: &mut Self, msg: &str| -> String {
+            // A failed part aborts the assembly: finishing
+            // afterwards would report an image with the
+            // failed part's data silently missing.
+            this.header = None;
+            this.poisoned = true;
+            msg.to_string()
+        };
+        if self.ended {
+            return Err(fail(self, "FilePart after base64 padding"));
+        }
+        if base64_part.is_empty() {
+            return Err(fail(self, "empty FilePart"));
+        }
         self.parts += 1;
         if self.parts > MAX_ITERM2_PARTS {
-            self.header = None;
-            return Err("too many FilePart chunks; image dropped".into());
+            return Err(fail(self, "too many FilePart chunks; image dropped"));
+        }
+        // Cap before content: a part past the remaining
+        // budget is refused without scanning it whole
+        // (proof 16).
+        if base64_part.len() > MAX_OSC1337_BYTES.saturating_sub(self.encoded_chars) {
+            return Err(fail(self, "multipart image exceeds cap; dropped"));
         }
         // Validate shape without decoding the whole stream.
-        base64_decoded_len(base64_part).map_err(|e| format!("bad FilePart: {e:?}"))?;
+        if let Err(e) = base64_decoded_len(base64_part) {
+            return Err(fail(self, &format!("bad FilePart: {e:?}")));
+        }
+        self.padding = base64_part.bytes().filter(|b| *b == b'=').count();
+        if self.padding > 0 {
+            self.ended = true;
+        }
         self.encoded_chars = self.encoded_chars.saturating_add(base64_part.len());
         if self.encoded_chars > MAX_OSC1337_BYTES {
-            self.header = None;
-            return Err("multipart image exceeds cap; dropped".into());
+            return Err(fail(self, "multipart image exceeds cap; dropped"));
         }
         Ok(())
     }
-    /// Finish: returns the header with `decoded_len` filled from
-    /// the accumulated parts (approximate to base64 quantum).
+    /// Finish: returns the header with the exact decoded
+    /// length (padding accounted), verifying the declared
+    /// size when the header carried one.
     pub fn finish(&mut self) -> Result<ITerm2Image, String> {
+        let poisoned = self.poisoned;
+        self.poisoned = false;
         let mut header = self.header.take().ok_or("FileEnd without MultipartFile")?;
-        header.decoded_len = self.encoded_chars / 4 * 3;
+        let parts = self.parts;
+        let encoded = self.encoded_chars;
+        let padding = self.padding;
+        self.encoded_chars = 0;
+        self.padding = 0;
+        self.ended = false;
+        self.parts = 0;
+        if poisoned {
+            return Err("multipart assembly was aborted".into());
+        }
+        if parts == 0 {
+            return Err("multipart image with no parts".into());
+        }
+        header.decoded_len = encoded / 4 * 3 - padding;
         if header.decoded_len > MAX_IMAGE_BYTES {
             return Err("multipart image exceeds decoded cap".into());
         }
-        self.encoded_chars = 0;
-        self.parts = 0;
+        if let Some(declared) = header.declared_size {
+            if declared != header.decoded_len as u64 {
+                return Err(format!(
+                    "declared size {declared} != decoded length {}",
+                    header.decoded_len
+                ));
+            }
+        }
         Ok(header)
     }
     pub fn abort(&mut self) {
         self.header = None;
         self.encoded_chars = 0;
+        self.padding = 0;
+        self.ended = false;
+        self.poisoned = false;
         self.parts = 0;
     }
     pub fn in_progress(&self) -> bool {
@@ -383,7 +616,10 @@ fn resolve_axis(want: Dimension, intrinsic_px: u32, cell_px: u32, viewport_cells
         Dimension::Cells(n) => n.saturating_mul(cell_px),
         Dimension::Pixels(n) => n,
         Dimension::Percent(n) => {
-            (u64::from(viewport_cells) * u64::from(cell_px) * u64::from(n) / 100) as u32
+            // Percent of a 1-cell viewport floored to 0px
+            // and planned Ok (proof 17); a requested axis
+            // is at least one pixel.
+            ((u64::from(viewport_cells) * u64::from(cell_px) * u64::from(n) / 100) as u32).max(1)
         }
     }
 }
@@ -416,62 +652,97 @@ pub fn plan_image(request: &ImageRequest) -> Result<ImagePlan, String> {
     if request.encoded_bytes > MAX_IMAGE_BYTES {
         return Err("encoded image exceeds cap".into());
     }
+    // Intrinsic geometry with no encoded bytes planned a
+    // displayable image with invented wire cost (proof
+    // 18). Geometry-only planning stays available (the
+    // agent facade has no encoded size), but the wire
+    // estimate is honestly zero with a warning, below.
+    // Forged dimensions bypass `Dimension::parse`'s domain:
+    // zero/over-100% axes planned a 0px image as Ok.
+    for dim in [request.want_width, request.want_height] {
+        let valid = match dim {
+            Dimension::Auto => true,
+            // Same caps Dimension::parse enforces; a forged
+            // Cells(u32::MAX) previously planned a
+            // multi-megapixel display "inside" the viewport.
+            Dimension::Cells(n) => (1..=MAX_VIEWPORT_CELLS).contains(&n),
+            Dimension::Pixels(n) => (1..=MAX_IMAGE_DIM).contains(&n),
+            Dimension::Percent(n) => (1..=100).contains(&n),
+        };
+        if !valid {
+            return Err("requested image dimension out of range".into());
+        }
+    }
+    if request.cell_w_px > MAX_IMAGE_DIM || request.cell_h_px > MAX_IMAGE_DIM {
+        return Err("cell size out of range".into());
+    }
 
     let mut warnings = Vec::new();
-    let max_w_px = request.viewport_cols.saturating_mul(request.cell_w_px);
-    let max_h_px = request.viewport_rows.saturating_mul(request.cell_h_px);
-    let mut w = resolve_axis(
+    let max_w_px = u64::from(request.viewport_cols) * u64::from(request.cell_w_px);
+    let max_h_px = u64::from(request.viewport_rows) * u64::from(request.cell_h_px);
+    // u64 geometry until the final cap (proof23): deriving
+    // the aspect axis in u64 then casting to u32 wrapped
+    // 2^36 to a 0-height Ok plan.
+    let mut w = u64::from(resolve_axis(
         request.want_width,
         request.intrinsic_w_px,
         request.cell_w_px,
         request.viewport_cols,
-    );
-    let mut h = resolve_axis(
+    ));
+    let mut h = u64::from(resolve_axis(
         request.want_height,
         request.intrinsic_h_px,
         request.cell_h_px,
         request.viewport_rows,
-    );
+    ));
     if request.preserve_aspect {
-        // If only one axis was specified, derive the other; if
-        // both were, fit inside the box.
         let iw = u64::from(request.intrinsic_w_px);
         let ih = u64::from(request.intrinsic_h_px);
         match (request.want_width, request.want_height) {
             (Dimension::Auto, Dimension::Auto) => {}
             (_, Dimension::Auto) => {
-                h = ((u64::from(w) * ih).div_ceil(iw)).max(1) as u32;
+                h = (w * ih).div_ceil(iw).max(1);
             }
             (Dimension::Auto, _) => {
-                w = ((u64::from(h) * iw).div_ceil(ih)).max(1) as u32;
+                w = (h * iw).div_ceil(ih).max(1);
             }
             _ => {
-                // Fit: scale by the tighter axis.
-                let scale_w = u64::from(w) * 1000 / iw;
-                let scale_h = u64::from(h) * 1000 / ih;
-                let scale = scale_w.min(scale_h).max(1);
-                w = ((iw * scale) / 1000).max(1) as u32;
-                h = ((ih * scale) / 1000).max(1) as u32;
+                if w * ih <= h * iw {
+                    h = ((ih * w) / iw).max(1);
+                } else {
+                    w = ((iw * h) / ih).max(1);
+                }
             }
         }
     }
-    if !request.allow_upscale && (w > request.intrinsic_w_px || h > request.intrinsic_h_px) {
-        // Clamp by the larger overshoot so aspect survives.
-        let over_w = u64::from(w) * 1000 / u64::from(request.intrinsic_w_px);
-        let over_h = u64::from(h) * 1000 / u64::from(request.intrinsic_h_px);
+    if !request.allow_upscale
+        && (w > u64::from(request.intrinsic_w_px) || h > u64::from(request.intrinsic_h_px))
+    {
+        let over_w = w * 1000 / u64::from(request.intrinsic_w_px);
+        let over_h = h * 1000 / u64::from(request.intrinsic_h_px);
         let over = over_w.max(over_h).max(1001);
-        w = ((u64::from(w) * 1000) / over).max(1) as u32;
-        h = ((u64::from(h) * 1000) / over).max(1) as u32;
+        w = ((w * 1000) / over).max(1);
+        h = ((h * 1000) / over).max(1);
         warnings.push("upscale refused; clamped to intrinsic size".into());
     }
     if w > max_w_px || h > max_h_px {
-        let scale_w = u64::from(max_w_px) * 1000 / u64::from(w.max(1));
-        let scale_h = u64::from(max_h_px) * 1000 / u64::from(h.max(1));
-        let scale = scale_w.min(scale_h).max(1);
-        w = ((u64::from(w) * scale) / 1000).max(1) as u32;
-        h = ((u64::from(h) * scale) / 1000).max(1) as u32;
+        let (num, den) = if max_w_px * h.max(1) <= max_h_px * w.max(1) {
+            (max_w_px, w.max(1))
+        } else {
+            (max_h_px, h.max(1))
+        };
+        w = ((w * num) / den).max(1);
+        h = ((h * num) / den).max(1);
         warnings.push("shrunk to fit viewport".into());
     }
+    // Display axes never exceed the image dimension cap.
+    if w > u64::from(MAX_IMAGE_DIM) || h > u64::from(MAX_IMAGE_DIM) {
+        w = w.min(u64::from(MAX_IMAGE_DIM));
+        h = h.min(u64::from(MAX_IMAGE_DIM));
+        warnings.push("display size capped at image dimension limit".into());
+    }
+    let w = w.max(1) as u32;
+    let h = h.max(1) as u32;
     let cols = w
         .div_ceil(request.cell_w_px)
         .clamp(1, request.viewport_cols);
@@ -482,10 +753,17 @@ pub fn plan_image(request: &ImageRequest) -> Result<ImagePlan, String> {
         (u64::from(w) * 1000 / u64::from(request.intrinsic_w_px)).min(u32::MAX as u64) as u32;
 
     let protocol = request.support.choose();
+    if request.encoded_bytes == 0 && protocol != ImageProtocol::None {
+        warnings.push("encoded size unknown; wire estimate is zero".into());
+    }
     if protocol == ImageProtocol::None {
         warnings.push("no inline-image protocol supported; alt text only".into());
     }
-    let (wire_bytes, chunks) = wire_cost(protocol, request.encoded_bytes, w, h);
+    let (wire_bytes, chunks) = if request.encoded_bytes == 0 {
+        (0, 0)
+    } else {
+        wire_cost(protocol, request.encoded_bytes, w, h)
+    };
     if protocol == ImageProtocol::Sixel && request.encoded_bytes > 0 {
         warnings.push("sixel is palette-limited; colours will quantise".into());
     }
@@ -513,17 +791,49 @@ pub fn wire_cost(
     display_w_px: u32,
     display_h_px: u32,
 ) -> (u64, u64) {
-    let base64_chars = (encoded_bytes as u64).div_ceil(3) * 4;
+    // Domain honesty (proof 19): zero encoded bytes cost
+    // nothing (the planner reports (0, 0) + warning), and
+    // sizes/geometry plan_image would refuse saturate
+    // instead of returning a plausible finite estimate.
+    if matches!(protocol, ImageProtocol::None) {
+        return (0, 0);
+    }
+    if display_w_px > MAX_IMAGE_DIM || display_h_px > MAX_IMAGE_DIM {
+        return (u64::MAX, u64::MAX);
+    }
+    // Sixel cost is geometry-derived, so encoded_bytes is
+    // not its domain; base64 protocols with no encoded
+    // bytes cost nothing, and over-cap encoded sizes
+    // saturate.
+    if !matches!(protocol, ImageProtocol::Sixel) {
+        if encoded_bytes == 0 {
+            return (0, 0);
+        }
+        if encoded_bytes > MAX_IMAGE_BYTES {
+            return (u64::MAX, u64::MAX);
+        }
+    }
+    // Saturating throughout: forged extremes must not
+    // overflow-panic or wrap to a small estimate.
+    let base64_chars = (encoded_bytes as u64).div_ceil(3).saturating_mul(4);
     match protocol {
         ImageProtocol::None => (0, 0),
-        ImageProtocol::ITerm2 => (base64_chars + 64, 1),
+        ImageProtocol::ITerm2 => (base64_chars.saturating_add(64), 1),
         ImageProtocol::Kitty => {
             let chunks = base64_chars.div_ceil(KITTY_CHUNK_CHARS as u64).max(1);
-            (base64_chars + chunks * 32, chunks)
+            (
+                base64_chars.saturating_add(chunks.saturating_mul(32)),
+                chunks,
+            )
         }
         ImageProtocol::Sixel => {
             let bands = u64::from(display_h_px).div_ceil(6);
-            (u64::from(display_w_px) * bands + 1024, 1)
+            (
+                u64::from(display_w_px)
+                    .saturating_mul(bands)
+                    .saturating_add(1024),
+                1,
+            )
         }
     }
 }
@@ -542,9 +852,10 @@ pub fn summary(plan: &ImagePlan) -> String {
         plan.wire_bytes,
         plan.chunks
     );
-    for warning in &plan.warnings {
-        out.push_str("; warning: ");
-        out.push_str(warning);
+    // Forged warnings are not echoed: count only, like
+    // every other summary surface (proof 17).
+    if !plan.warnings.is_empty() {
+        out.push_str(&format!("; {} warning(s)", plan.warnings.len().min(99)));
     }
     out
 }

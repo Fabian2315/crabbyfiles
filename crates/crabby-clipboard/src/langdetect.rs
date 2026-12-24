@@ -127,6 +127,12 @@ impl Script {
 /// Returns `None` for digits, punctuation, whitespace,
 /// symbols and emoji (not letters of any script here).
 pub fn script_of(c: char) -> Option<Script> {
+    // Block ranges include digits, punctuation and format
+    // characters (e.g. U+FEFF in the Arabic presentation
+    // range, '×' in Latin-1): only letters have a script.
+    if !c.is_alphabetic() {
+        return None;
+    }
     let cp = c as u32;
     let script = match cp {
         0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x024F | 0x1E00..=0x1EFF => Script::Latin,
@@ -466,7 +472,10 @@ pub fn guess_language(text: &str) -> LanguageGuess {
             let (runner_lang, runner) = scored[1];
             // Require at least 2 hits and a margin, or a
             // strong hit rate, before naming a language.
-            let confident = best >= 2 && (best > runner || best * 2 >= tokens.len());
+            // An exact tie is not evidence for the
+            // alphabetically-first language, however high
+            // the hit rate (proof19).
+            let confident = best >= 2 && best > runner;
             if !confident {
                 return LanguageGuess {
                     language: Language::Unknown,
@@ -616,6 +625,11 @@ pub fn analyze_text(text: &str) -> LanguageReport {
 /// script/language of a secret is still information
 /// about the secret.
 pub fn analyze_entry(entry: &Entry) -> Result<LanguageReport, String> {
+    // Length first: an entry past the model cap is
+    // refused from its size alone, never scanned.
+    if entry.text.len() > crate::model::MAX_ENTRY_BYTES {
+        return Err("entry too large: language report withheld".into());
+    }
     if entry.is_sensitive() {
         return Err("sensitive entry refused: language report withheld".into());
     }
@@ -645,7 +659,25 @@ pub fn language_distribution(history: &History) -> LanguageDistribution {
     let mut examined = 0usize;
     let mut truncated = false;
     let (mut mixed, mut rtl, mut homoglyph, mut bidi) = (0, 0, 0, 0);
-    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
+    // Byte budget charged before the sensitivity scan:
+    // filtering first let a forged history scan
+    // megabytes before the entry cap tripped.
+    const MAX_LANG_SCAN_BUDGET: usize = 4 << 20;
+    let mut charged = 0usize;
+    for entry in &history.entries {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_LANG_SCAN_BUDGET
+        {
+            truncated = true;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
+        if entry.is_sensitive() {
+            continue;
+        }
         if examined >= MAX_LANG_ENTRIES {
             truncated = true;
             break;

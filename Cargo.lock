@@ -464,6 +464,7 @@ name = "crabby-notes"
 version = "0.2.0"
 dependencies = [
  "crabby-agent-types",
+ "crabby-notifications",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -864,6 +865,7 @@ version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "blake2",
  "chacha20poly1305",
  "curve25519-dalek",
  "ed25519-dalek",

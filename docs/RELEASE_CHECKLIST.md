@@ -20,7 +20,7 @@ unsigned/pre-release until the publish steps are done for real.
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
 - [x] Release facts drift-checked: README agent catalog count
-      matches source (1292 typed actions), suite catalog 40 rows,
+      matches source (1295 typed actions), suite catalog 40 rows,
       draft notes describe current distro state honestly;
       `packaging/check-release-facts.py` guards the counts.
 - [x] Draft release notes current and honest

@@ -342,6 +342,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // message/account ids and hold reasons: queue
                 // metadata like list_deferrals.
                 | "plan_outbox_drain"
+                // Capability text can fingerprint the provider.
+                | "plan_imap_session"
                 // Safety report carries link URLs/hosts, sender
                 // signals and attachment names/reasons.
                 | "assess_message_safety"
@@ -669,7 +671,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "restore_compare_plan"
                 // Leap-46: notification plan names rules,
                 // channels and quiet windows.
-                | "notification_rules_plan" | "catalog_search_plan"
+                | "notification_rules_plan" | "catalog_search_plan" | "catalog_search_all"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -4152,6 +4154,19 @@ impl SemanticApp for MailApp {
                         ("batch_cap", "integer", false),
                     ],
                 ),
+                // IMAP session profile: stateless read over
+                // caller-supplied capability text; sensitive
+                // (provider fingerprint), nothing contacted.
+                verb(
+                    "plan_imap_session",
+                    false,
+                    &[
+                        ("capabilities", "string", true),
+                        ("enabled", "string", false),
+                        ("batch_total", "integer", false),
+                        ("chunk", "integer", false),
+                    ],
+                ),
                 verb(
                     "schedule_deferral",
                     true,
@@ -5532,6 +5547,60 @@ impl SemanticApp for MailApp {
                     (
                         "note",
                         Json::s("read-only safety assessment; nothing opened, fetched or moved"),
+                    ),
+                ]))
+            }
+            "plan_imap_session" => {
+                let batch_total = opt_u64(args, "batch_total")?.unwrap_or(0) as usize;
+                let chunk = opt_u64(args, "chunk")?.unwrap_or(200) as usize;
+                let profile = self
+                    .api
+                    .plan_imap_session(
+                        arg_str(args, "capabilities")?,
+                        opt_str(args, "enabled")?.unwrap_or(""),
+                        batch_total,
+                        chunk,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let batches = profile.limits.plan_batches(
+                    crabby_mail::LimitKind::Save,
+                    batch_total,
+                    chunk.max(1),
+                );
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(profile.summary())),
+                    ("detail_lines", strs_json(&profile.detail_lines())),
+                    ("rev2_advertised", Json::Bool(profile.rev2_advertised)),
+                    ("rev2_enabled", Json::Bool(profile.rev2_enabled)),
+                    ("utf8_session", Json::Bool(profile.utf8_session)),
+                    ("replace_advertised", Json::Bool(profile.replace_advertised)),
+                    (
+                        "message_limit",
+                        profile
+                            .limits
+                            .message_limit
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "save_limit",
+                        profile
+                            .limits
+                            .save_limit
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("implied_only", strs_json(&profile.implied_only)),
+                    (
+                        "save_batches",
+                        Json::Arr(batches.iter().map(|n| Json::Num(*n as f64)).collect()),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "stateless session-profile plan; no server contacted and no credentials held",
+                        ),
                     ),
                 ]))
             }
@@ -8607,7 +8676,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", true),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                     ],
                 ),
                 destructive(
@@ -8615,7 +8684,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", true),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                         ("act_on_behalf", "boolean", false),
                     ],
                 ),
@@ -8638,7 +8707,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", false),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                     ],
                 ),
                 verb(
@@ -10056,10 +10125,7 @@ impl SemanticApp for CalendarApp {
                         .api
                         .plan_series_split(&event_id, split_at, &new_id, &edit, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&plan).into_obj().unwrap_or_default();
                     fields.insert(
                         "note".to_string(),
                         Json::s(
@@ -10072,10 +10138,7 @@ impl SemanticApp for CalendarApp {
                         .api
                         .split_series(&event_id, split_at, &new_id, edit, confirmed, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&split.plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&split.plan).into_obj().unwrap_or_default();
                     fields.insert("new_series_uid".to_string(), Json::s(&split.new_series_uid));
                     ok_mutated(
                         Json::Obj(fields),
@@ -11162,7 +11225,7 @@ impl SemanticApp for CalendarApp {
                     .sharing_plan(
                         arg_str(args, "calendar_id")?,
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or_default(),
+                        opt_str(args, "share_role")?.unwrap_or_default(),
                         now,
                     )
                     .map_err(classify)?;
@@ -11179,7 +11242,7 @@ impl SemanticApp for CalendarApp {
                     .sharing_apply(
                         arg_str(args, "calendar_id")?,
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or_default(),
+                        opt_str(args, "share_role")?.unwrap_or_default(),
                         opt_bool(args, "act_on_behalf", false)?,
                         confirmed,
                         now,
@@ -11251,7 +11314,7 @@ impl SemanticApp for CalendarApp {
                     .invitee_create(
                         opt_str(args, "calendar_id")?.unwrap_or_default(),
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or("viewer"),
+                        opt_str(args, "share_role")?.unwrap_or("viewer"),
                         confirmed,
                         now,
                     )
@@ -16366,6 +16429,11 @@ impl SemanticApp for BackupApp {
                     &[("job_id", "string", true), ("entry", "string", true)],
                 ),
                 verb("catalog_search_plan", false, &[("job_id", "string", true)]),
+                verb(
+                    "catalog_search_all",
+                    false,
+                    &[("pattern", "string", true), ("limit", "integer", false)],
+                ),
                 destructive(
                     "catalog_search_record",
                     &[("job_id", "string", true), ("entry", "string", true)],
@@ -18696,12 +18764,34 @@ impl SemanticApp for BackupApp {
                 ok_read(Json::obj(vec![
                     ("job_id", Json::s(&job_id)),
                     ("lines", strs_json(&lines)),
-                    ("note", Json::s("recorded only; no catalog searched")),
+                    (
+                        "note",
+                        Json::s(
+                            "recorded queries; counts refresh from snapshot manifests via catalog_search_record refresh; nothing restored",
+                        ),
+                    ),
+                ]))
+            }
+            "catalog_search_all" => {
+                let pattern = arg_str(args, "pattern")?.to_string();
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
+                let lines = self
+                    .api
+                    .catalog_search_all(&pattern, limit, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("pattern", Json::s(&pattern)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("manifests only across all jobs; nothing restored"),
+                    ),
                 ]))
             }
             "catalog_search_record" => {
                 let job_id = arg_str(args, "job_id")?.to_string();
                 let entry = arg_str(args, "entry")?.to_string();
+                let refreshed = entry == "refresh";
                 let lines = self
                     .api
                     .catalog_search_record(&job_id, &entry, confirmed, now)
@@ -18711,7 +18801,11 @@ impl SemanticApp for BackupApp {
                         ("job_id", Json::s(&job_id)),
                         ("lines", strs_json(&lines)),
                     ]),
-                    "recorded only; nothing searched or restored",
+                    if refreshed {
+                        "counts refreshed from snapshot manifests; nothing restored"
+                    } else {
+                        "recorded only; nothing searched or restored"
+                    },
                 )
             }
             "orchestration_simulate" => {
@@ -20078,11 +20172,14 @@ impl SemanticApp for StoreApp {
                 verb("download_queue_list", false, &[]),
                 destructive("download_queue_apply", &[("action", "string", true)]),
                 // Leap-34 storage usage / clear-cache plan
-                // (plan only, deletes nothing) + gift code
+                // (plan only, deletes nothing), live
+                // measure + safe cache/logs executor, + gift code
                 // format validation / redeem plan (no
                 // backend; codes never stored or logged).
                 verb("storage_usage_list", false, &[("app_id", "string", false)]),
                 destructive("storage_clear_cache_plan", &[("app_id", "string", false)]),
+                destructive("storage_measure", &[("app_id", "string", true)]),
+                destructive("storage_clear_cache", &[("app_id", "string", false)]),
                 verb("gift_code_validate", false, &[("code", "string", true)]),
                 destructive(
                     "gift_redeem_plan",
@@ -20412,6 +20509,14 @@ impl SemanticApp for StoreApp {
             "storage_clear_cache_plan" => format!(
                 "Plan clearing cache/logs for {} in the local store home (exact targets and bytes named in the plan; app data, documents and downloads never planned; plan only, deletes nothing)",
                 opt_str(args, "app_id")?.filter(|s| !s.is_empty()).unwrap_or("all recorded apps")
+            ),
+            "storage_measure" => format!(
+                "Live-measure storage roots for {} in the local store home and record present categories (bounded walk, symlinks never followed; nothing deleted)",
+                arg_str(args, "app_id").unwrap_or("?")
+            ),
+            "storage_clear_cache" => format!(
+                "Clear cache/logs contents only for {} in the local store home (preflighted; symlinks/escapes refuse with nothing deleted; app data, documents, downloads and binaries never touched; cleared bytes are not recoverable)",
+                opt_str(args, "app_id")?.filter(|s| !s.is_empty()).unwrap_or("all apps with storage roots")
             ),
             "gift_redeem_plan" => format!(
                 "Record a gift redeem plan for a {:?} card in the local store home (masked code only; the code is never stored or logged; nothing is redeemed or credited without a store backend)",
@@ -21791,7 +21896,7 @@ impl SemanticApp for StoreApp {
                     ("lines", strs_json(&lines)),
                     (
                         "note",
-                        Json::s("recorded local snapshot; nothing measured live or deleted"),
+                        Json::s("recorded local snapshot; viewing deletes nothing"),
                     ),
                 ]))
             }
@@ -21806,7 +21911,35 @@ impl SemanticApp for StoreApp {
                         ("app_id", Json::s(&app_id)),
                         ("lines", strs_json(&lines)),
                     ]),
-                    "plan only; nothing was deleted and no executor exists yet",
+                    "plan only; nothing was deleted (execution is store.storage_clear_cache)",
+                )
+            }
+            "storage_measure" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let lines = self
+                    .api
+                    .storage_measure(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "snapshot only; re-measure after changes, nothing was deleted",
+                )
+            }
+            "storage_clear_cache" => {
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .storage_clear_cache(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "cache/logs only; cleared bytes are not recoverable, app data untouched",
                 )
             }
             "gift_code_validate" => {

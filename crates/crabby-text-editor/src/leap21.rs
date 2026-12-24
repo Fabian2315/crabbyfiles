@@ -40,6 +40,9 @@ pub const MAX_LEAP21_BYTES: usize = 1024 * 1024;
 pub const MAX_LEAP21_OUTPUT: usize = 4 * 1024 * 1024;
 /// Most documents in one index / clustering / training set.
 pub const MAX_LEAP21_DOCS: usize = 4_096;
+/// Aggregate title+body bytes one index build retains
+/// (proof18: per-document caps alone allowed gigabytes).
+pub const MAX_LEAP21_CORPUS_BYTES: usize = 16 * 1024 * 1024;
 /// Most tokens in one document.
 pub const MAX_LEAP21_TOKENS_PER_DOC: usize = 20_000;
 /// Most tokens across a whole corpus operation.
@@ -265,15 +268,6 @@ fn floor_boundary(text: &str, mut offset: usize) -> usize {
 }
 
 /// Snap `offset` up to a char boundary of `text`.
-fn ceil_boundary(text: &str, mut offset: usize) -> usize {
-    if offset >= text.len() {
-        return text.len();
-    }
-    while offset < text.len() && !text.is_char_boundary(offset) {
-        offset += 1;
-    }
-    offset
-}
 
 /// Deterministic descending sort for scored items: score first
 /// (total float order), then the caller's tie-break key.
@@ -400,8 +394,15 @@ pub fn parse_search_query(query: &str) -> Res<SearchQuery> {
     let bytes = query.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-            i += 1;
+        // Char-wise whitespace: casting a UTF-8 continuation
+        // byte to char misreads e.g. 0xA0 as NBSP and stops
+        // mid-char, panicking the slice below.
+        while i < bytes.len() {
+            let c = query[i..].chars().next().unwrap_or('\0');
+            if !c.is_whitespace() {
+                break;
+            }
+            i += c.len_utf8();
         }
         if i >= bytes.len() {
             break;
@@ -447,8 +448,12 @@ pub fn parse_search_query(query: &str) -> Res<SearchQuery> {
             i = end + 1;
         } else {
             let start = i;
-            while i < bytes.len() && !(bytes[i] as char).is_whitespace() {
-                i += 1;
+            while i < bytes.len() {
+                let c = query[i..].chars().next().unwrap_or('\0');
+                if c.is_whitespace() {
+                    break;
+                }
+                i += c.len_utf8();
             }
             reject_if(i == start, "empty clause in query")?;
             let word = &query[start..i];
@@ -548,7 +553,16 @@ impl SearchIndex {
         let mut docs: Vec<DocMeta> = Vec::with_capacity(documents.len());
         let mut postings: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
         let mut total_tokens = 0usize;
+        let mut corpus_bytes = 0usize;
         for (doc_idx, doc) in documents.iter().enumerate() {
+            corpus_bytes = corpus_bytes
+                .saturating_add(doc.id.len())
+                .saturating_add(doc.title.len())
+                .saturating_add(doc.body.len());
+            reject_if(
+                corpus_bytes > MAX_LEAP21_CORPUS_BYTES,
+                format!("corpus exceeds {MAX_LEAP21_CORPUS_BYTES} bytes"),
+            )?;
             check_label(&doc.id, "document id")?;
             reject_if(
                 !seen_ids.insert(doc.id.as_str()),
@@ -628,6 +642,9 @@ impl SearchIndex {
 
     /// Documents containing `term` (lowercased before lookup).
     pub fn document_frequency(&self, term: &str) -> usize {
+        if term.len() > MAX_LEAP21_BYTES {
+            return 0;
+        }
         let key: String = term.chars().flat_map(|c| c.to_lowercase()).collect();
         self.postings.get(&key).map_or(0, |p| p.len())
     }
@@ -709,6 +726,42 @@ impl SearchIndex {
             query.clauses.len() > MAX_QUERY_CLAUSES,
             format!("query exceeds {MAX_QUERY_CLAUSES} clauses"),
         )?;
+        // Validate a forged SearchQuery like the parser
+        // would (proof17: phrase length / empty terms /
+        // all-excluded escaped parse-time caps).
+        let mut has_positive = false;
+        for clause in &query.clauses {
+            match clause {
+                QueryClause::Term {
+                    term,
+                    required,
+                    excluded,
+                    ..
+                } => {
+                    reject_if(term.is_empty(), "query term must not be empty")?;
+                    reject_if(
+                        *required && *excluded,
+                        "query term cannot be both required and excluded",
+                    )?;
+                    has_positive |= !excluded;
+                }
+                QueryClause::Phrase {
+                    terms, excluded, ..
+                } => {
+                    reject_if(terms.is_empty(), "quoted phrase must contain a term")?;
+                    reject_if(
+                        terms.len() > MAX_PHRASE_TERMS,
+                        format!("phrase exceeds {MAX_PHRASE_TERMS} terms"),
+                    )?;
+                    reject_if(
+                        terms.iter().any(|t| t.is_empty()),
+                        "phrase term must not be empty",
+                    )?;
+                    has_positive |= !excluded;
+                }
+            }
+        }
+        reject_if(!has_positive, "query must contain a positive clause")?;
         // Candidate docs: union of positive-clause postings.
         let mut candidates: BTreeSet<usize> = BTreeSet::new();
         for clause in &query.clauses {
@@ -894,7 +947,16 @@ pub fn make_snippet(body: &str, terms: &[String], width: usize) -> Option<String
     let hit = tokens.iter().find(|t| term_set.contains(t.term.as_str()))?;
     let half = width / 2;
     let start = floor_boundary(body, hit.start.saturating_sub(half));
-    let end = ceil_boundary(body, hit.end.saturating_add(half).min(body.len()));
+    // Cap the window at `width` (proof18: a huge matched
+    // token was returned whole).
+    let end = floor_boundary(
+        body,
+        hit.end
+            .saturating_add(half)
+            .min(body.len())
+            .min(start.saturating_add(width)),
+    )
+    .max(start);
     let mut out = String::new();
     if start > 0 {
         out.push('…');
@@ -1819,17 +1881,29 @@ pub fn split_sentences21(text: &str) -> Res<Vec<Sentence21>> {
                     continue;
                 }
                 // Abbreviation / initial check: word before '.'.
-                let mut word = String::new();
+                // Only the longest abbreviation (6 chars) or a
+                // single initial can match, so scan back a
+                // bounded window: an unbounded walk (with
+                // insert(0)) is quadratic/cubic on dotted floods.
+                let mut rev: Vec<char> = Vec::new();
                 let mut j = i;
-                while j > 0 {
+                while j > 0 && rev.len() < 16 {
                     let pc = chars[j - 1].1;
                     if pc.is_alphabetic() || pc == '.' {
-                        word.insert(0, pc.to_ascii_lowercase());
+                        rev.push(pc.to_ascii_lowercase());
                         j -= 1;
                     } else {
                         break;
                     }
                 }
+                let truncated = j > 0
+                    && rev.len() == 16
+                    && (chars[j - 1].1.is_alphabetic() || chars[j - 1].1 == '.');
+                let word: String = if truncated {
+                    String::new()
+                } else {
+                    rev.iter().rev().collect()
+                };
                 let word = word.trim_end_matches('.');
                 if SENTENCE_ABBREVIATIONS.contains(&word)
                     || (word.chars().count() == 1 && word.chars().all(|c| c.is_alphabetic()))
@@ -2612,8 +2686,14 @@ pub fn cluster_documents(texts: &[&str], options: &ClusterOptions) -> Res<Cluste
                         worst = i;
                     }
                 }
-                centroids[c] = vectors[worst].clone();
-                changed = true;
+                // proof17: reseeding to an identical /
+                // worst-distance-0 document changed nothing
+                // yet forced max_iterations of Lloyd rounds
+                // and reported non-convergence.
+                if worst_dist > 0.0 && centroids[c] != vectors[worst] {
+                    centroids[c] = vectors[worst].clone();
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -3717,5 +3797,24 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].score.is_finite());
+    }
+    #[test]
+    fn proof7b_query_and_sentence_hostile() {
+        // NBSP / NEL continuation bytes must not be read as
+        // whitespace mid-char.
+        for q in ["a\u{a0}b", "Å\u{85}b", "\u{a0}", "title:a\u{a0}b"] {
+            let _ = parse_search_query(q);
+        }
+        assert!(parse_search_query("rust editor").is_ok());
+        // Abbreviation scan must stay bounded on dotted floods.
+        let text = "a.".repeat(100_000);
+        let s = split_sentences21(&text).unwrap();
+        assert!(!s.is_empty());
+        assert_eq!(
+            split_sentences21("Dr. Smith left. He stayed.")
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

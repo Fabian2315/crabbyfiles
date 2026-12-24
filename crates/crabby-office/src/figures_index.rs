@@ -25,27 +25,120 @@ pub const MAX_LABEL_CHARS: usize = 160;
 pub const MAX_PAGE: u64 = 100_000;
 pub const MAX_NUMBER: u64 = 10_000;
 
+fn is_format_char(c: char) -> bool {
+    // Canonical invisible/format set (incl. noncharacters):
+    // a recorded label must not visually impersonate another
+    // or hide credential material from review.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}'
+            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 fn valid_label(text: &str, what: &str) -> Result<(), String> {
+    valid_label_max(text, what, MAX_LABEL_CHARS)
+}
+
+fn valid_label_max(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.trim().is_empty() || text.trim() != text {
         return Err(format!("figures/index {what} is empty or padded"));
     }
-    if text.chars().count() > MAX_LABEL_CHARS {
+    if text.chars().count() > max {
+        return Err(format!("figures/index {what} over {max} chars; refusing"));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_format_char(c) || (c.is_whitespace() && c != ' '))
+    {
         return Err(format!(
-            "figures/index {what} over {MAX_LABEL_CHARS} chars; refusing"
+            "figures/index {what} holds control or format characters"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(format!("figures/index {what} holds control characters"));
-    }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    // Credential scan on a normalized copy: fullwidth ASCII
+    // folded, lowercased, whitespace removed, so spaced or
+    // fullwidth spellings cannot slip a secret into a
+    // recorded label past the plain patterns.
+    let lower: String = text
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if (0xff01..=0xff5e).contains(&u) {
+                char::from_u32(u - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for marker in [
+        "password=",
+        "password:",
+        "passwd=",
+        "passwd:",
+        "pwd=",
+        "pwd:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "api_key:",
+        "apikey=",
+        "apikey:",
+        "api-key=",
+        "api-key:",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "authorization:",
+        "cookie:",
+        "privatekey",
+        "private_key",
+        "-----begin",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
-                "figures/index {what} carries {marker} material; refusing to store secrets"
+                "figures/index {what} carries credential-shaped material; refusing to store secrets"
             ));
         }
     }
+    // URL credentials, with or without a scheme: an authority
+    // carrying '@' (or an encoded separator) before the path.
+    for marker in ["://", "//"] {
+        if let Some(p) = lower.find(marker) {
+            let authority = lower[p + marker.len()..].split('/').next().unwrap_or("");
+            if authority.contains('@') || authority.contains("%40") {
+                return Err(format!(
+                    "figures/index {what} carries URL credentials; refusing"
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+fn canonical_u64(text: &str) -> Option<u64> {
+    // Canonical decimal only: no sign, no leading zeros --
+    // "+7"/"007" are not shapes the writer emits and must
+    // not alias the same value.
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,18 +204,20 @@ impl Caption {
     pub fn parse_spec(spec: &str) -> Result<Caption, String> {
         let mut parts = spec.splitn(4, ':');
         let kind = CaptionKind::parse(parts.next().unwrap_or_default())?;
-        let number: u64 = parts
-            .next()
-            .ok_or_else(|| format!("caption spec {spec:?} wants kind:number:page:title"))?
-            .trim()
-            .parse()
-            .map_err(|_| format!("caption spec {spec:?} has a bad number"))?;
-        let page: u64 = parts
-            .next()
-            .ok_or_else(|| format!("caption spec {spec:?} wants kind:number:page:title"))?
-            .trim()
-            .parse()
-            .map_err(|_| format!("caption spec {spec:?} has a bad page"))?;
+        let number: u64 = canonical_u64(
+            parts
+                .next()
+                .ok_or_else(|| format!("caption spec {spec:?} wants kind:number:page:title"))?
+                .trim(),
+        )
+        .ok_or_else(|| format!("caption spec {spec:?} has a bad number"))?;
+        let page: u64 = canonical_u64(
+            parts
+                .next()
+                .ok_or_else(|| format!("caption spec {spec:?} wants kind:number:page:title"))?
+                .trim(),
+        )
+        .ok_or_else(|| format!("caption spec {spec:?} has a bad page"))?;
         let title = parts
             .next()
             .ok_or_else(|| format!("caption spec {spec:?} wants kind:number:page:title"))?
@@ -209,9 +304,8 @@ impl IndexEntry {
         if !pages_text.trim().is_empty() {
             for part in pages_text.split(',') {
                 pages.push(
-                    part.trim()
-                        .parse()
-                        .map_err(|_| format!("index spec {spec:?} has a bad page"))?,
+                    canonical_u64(part.trim())
+                        .ok_or_else(|| format!("index spec {spec:?} has a bad page"))?,
                 );
             }
         }
@@ -649,7 +743,11 @@ impl FiguresIndex {
                 return Err(format!("figures/index file has an unknown record {line:?}"));
             }
         }
-        book.ok_or_else(|| "figures/index file records no document".to_string())
+        let book = book.ok_or_else(|| "figures/index file records no document".to_string())?;
+        if !text.ends_with('\n') || text.contains('\r') || book.encode() != text {
+            return Err("figures/index file has a non-canonical shape; refusing".into());
+        }
+        Ok(book)
     }
 }
 
@@ -661,27 +759,27 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of figures/index file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in figures/index file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in figures/index file"))?,
-            );
-            i += 3;
+    // Only the escapes `esc` emits, in canonical uppercase:
+    // identity ("%41"), lowercase ("%7c") and foreign
+    // ("%C3%A9") escapes are not writer shapes and must not
+    // alias the same recorded value.
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            out.push(match hex.as_str() {
+                "25" => '%',
+                "7C" => '|',
+                "0A" => '\n',
+                "0D" => '\r',
+                _ => return Err(format!("bad escape %{hex} in figures/index file")),
+            });
         } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(c);
         }
     }
-    String::from_utf8(out).map_err(|_| "figures/index file is not UTF-8".to_string())
+    Ok(out)
 }
 
 pub fn figures_index_path(dir: &Path) -> PathBuf {
@@ -841,6 +939,66 @@ mod tests {
             assert!(load_figures_index(&dir).is_err());
             assert!(save_figures_index(&dir, &book).is_err());
         }
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof91_figures_index_hostile_false_ready() {
+        let mut fails: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($cond:expr, $msg:expr) => {
+                if !($cond) {
+                    fails.push(format!($msg));
+                }
+            };
+        }
+        for spec in ["figure:1:2:Sur\u{202e}vey", "figure:1:2:password : hunter2"] {
+            check!(
+                Caption::parse_spec(spec).is_err(),
+                "caption accepts {spec:?}"
+            );
+        }
+        check!(
+            IndexEntry::parse_spec("term\u{200b}:2:").is_err(),
+            "format-spoof index term"
+        );
+        for spec in ["figure:+1:2:X", "figure:01:2:X", "figure:1:02:X"] {
+            check!(
+                Caption::parse_spec(spec).is_err(),
+                "caption accepts {spec:?}"
+            );
+        }
+        check!(
+            IndexEntry::parse_spec("term:02,5:").is_err(),
+            "aliased index page"
+        );
+        // Decode canonical-only, incl. record order the writer
+        // sorts, duplicate/missing inserted record, escapes.
+        let book = FiguresIndex::demo();
+        let good = book.encode();
+        let mut lines: Vec<&str> = good.lines().collect();
+        let cap_at = lines
+            .iter()
+            .position(|l| l.starts_with("caption: "))
+            .unwrap();
+        lines.swap(cap_at, cap_at + 1);
+        let reordered = lines.join("\n") + "\n";
+        for bad in [
+            good.replace("Survey", "%53urvey"),
+            good.replace("Survey", "Survey%20"),
+            good.replace("|1|3|", "|01|3|"),
+            good.replace("inserted: no|no\n", "inserted: no|no\ninserted: yes|yes\n"),
+            good.replace("inserted: no|no\n", ""),
+            good.replace("\n", "\r\n"),
+            good.trim_end_matches("\n").to_string(),
+            reordered,
+        ] {
+            check!(
+                FiguresIndex::decode(&bad).is_err(),
+                "decode accepts {bad:?}"
+            );
+        }
+        assert!(fails.is_empty(), "proof91 failures: {fails:?}");
     }
 }

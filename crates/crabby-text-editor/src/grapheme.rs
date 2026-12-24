@@ -12,6 +12,11 @@
 //! stepped through in smaller pieces.
 
 fn is_extend(c: char) -> bool {
+    // ZWNJ is GCB Extend and Egyptian format controls join
+    // the preceding hieroglyph (proof9).
+    if matches!(c, '\u{200c}' | '\u{13430}'..='\u{1343f}') {
+        return true;
+    }
     matches!(c,
         // Combining diacriticals and common Mn/Me blocks.
         '\u{0300}'..='\u{036f}'
@@ -165,18 +170,22 @@ fn is_regional_indicator(c: char) -> bool {
 /// Start of the grapheme cluster ending at `offset` (byte
 /// offset on a char boundary). Returns `offset` itself at 0.
 pub fn prev_grapheme(text: &str, offset: usize) -> usize {
-    let offset = offset.min(text.len());
+    // A stale offset inside a scalar snaps up to its end, so
+    // stepping back returns that scalar's cluster start
+    // instead of panicking on a non-boundary slice.
+    let mut offset = offset.min(text.len());
+    while offset < text.len() && !text.is_char_boundary(offset) {
+        offset += 1;
+    }
     if offset == 0 {
         return 0;
     }
     let before = &text[..offset];
-    let mut chars: Vec<(usize, char)> = before.char_indices().collect();
-    // Only the tail can belong to the last cluster; cap the
-    // scan so a pathological run of combining marks cannot
-    // make one keypress O(document).
-    if chars.len() > 512 {
-        chars.drain(..chars.len() - 512);
-    }
+    // Only the tail can belong to the last cluster; collect
+    // just that tail (backwards) so one keypress is never
+    // O(document) on a long line.
+    let mut chars: Vec<(usize, char)> = before.char_indices().rev().take(512).collect();
+    chars.reverse();
     let mut i = chars.len();
     // CRLF is one cluster (in-memory text is LF, but pasted
     // text can carry CR).
@@ -190,6 +199,18 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
         while run < i && is_regional_indicator(chars[i - 1 - run].1) {
             run += 1;
         }
+        if run == i && chars[0].0 > 0 {
+            // The run fills the 512-char tail: parity from the
+            // truncated run is wrong when the real run is
+            // longer (proof11). Count the full trailing run;
+            // only its parity is needed, but counting is the
+            // honest way to get it.
+            run = before
+                .chars()
+                .rev()
+                .take_while(|c| is_regional_indicator(*c))
+                .count();
+        }
         if run % 2 == 0 {
             return chars[i - 2].0;
         }
@@ -198,7 +219,10 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
     // Walk back over extenders and ZWJ-joined bases.
     loop {
         // Skip extenders belonging to the base before them.
-        while i > 0 && is_extend(chars[i - 1].1) {
+        // A trailing ZWJ joins the preceding base too
+        // (next_grapheme already treats "a\u{200d}" as one
+        // cluster; prev split it, proof14).
+        while i > 0 && (is_extend(chars[i - 1].1) || chars[i - 1].1 == ZWJ) {
             i -= 1;
         }
         if i == 0 {
@@ -219,7 +243,12 @@ pub fn prev_grapheme(text: &str, offset: usize) -> usize {
 
 /// End of the grapheme cluster starting at `offset`.
 pub fn next_grapheme(text: &str, offset: usize) -> usize {
-    let offset = offset.min(text.len());
+    // Snap a stale mid-scalar offset down to the scalar start
+    // so the returned end is that cluster's end, not a panic.
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
     if offset >= text.len() {
         return text.len();
     }
@@ -322,5 +351,47 @@ mod tests {
         assert_eq!(seen, vec!["y", flag, "e\u{301}", "x"]);
         assert_eq!(prev_grapheme(&text, 0), 0);
         assert_eq!(next_grapheme(&text, text.len()), text.len());
+    }
+    #[test]
+    fn proof4_non_boundary_offsets_do_not_panic() {
+        // Stale caret inside a multibyte scalar (session/LSP offset).
+        assert_eq!(next_grapheme("éx", 1), 2);
+        assert_eq!(prev_grapheme("éx", 1), 0);
+        assert_eq!(next_grapheme("a🦀b", 3), 5);
+        assert_eq!(prev_grapheme("a🦀b", 3), 1);
+    }
+    #[test]
+    fn proof9_zwnj_and_egyptian_format_extend_cluster() {
+        assert_eq!(next_grapheme("a\u{200c}b", 0), 4);
+        assert_eq!(next_grapheme("a\u{13430}b", 0), 5);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_regional_indicator_parity_past_tail_cap() {
+        let ri = "\u{1f1e6}";
+        // 513 RIs = 256 pairs + 1 single; last cluster is the single RI.
+        let text = ri.repeat(513);
+        assert_eq!(prev_grapheme(&text, text.len()), text.len() - ri.len());
+        // 512 RIs = 256 pairs; last cluster is a pair.
+        let text = ri.repeat(512);
+        assert_eq!(prev_grapheme(&text, text.len()), text.len() - 2 * ri.len());
+        // Odd run after a base char, past the 512-char tail window.
+        let text = format!("x{}", ri.repeat(513));
+        assert_eq!(prev_grapheme(&text, text.len()), text.len() - ri.len());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_prev_grapheme_trailing_zwj_joins_base() {
+        let text = "a\u{200d}";
+        assert_eq!(next_grapheme(text, 0), text.len());
+        assert_eq!(prev_grapheme(text, text.len()), 0);
     }
 }

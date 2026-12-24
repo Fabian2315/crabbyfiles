@@ -33,8 +33,44 @@
 use crate::model::{Geo, Placement, SnapZone, Window, WindowState, Wm};
 use crate::placement::StackLayer;
 
+/// Invisible-format characters (bidi controls, zero-width,
+/// tag/blank spoofs): never legitimate in a rule name, pattern
+/// or workspace name, and a classic display-forgery vector in
+/// traces/logs. Same extended set the rest of the suite uses.
+pub(crate) fn is_format_char(c: char) -> bool {
+    // Canonical extended set (proof93/94/95 parity, proof105
+    // crate-wide): the narrower
+    // list let Mongolian separators, Hangul fillers, deprecated
+    // formats, tag chars and variation-selector supplement spoof
+    // an identity past this check.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+fn has_hostile_text(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
+/// Rule name as it may appear in matched lists / traces:
+/// control/format stripped, length capped, even when the rule
+/// was hand-built bypassing [`WindowRule::new`].
+fn display_rule_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && !is_format_char(*c))
+        .take(128)
+        .collect()
+}
+
 /// Longest pattern a rule may carry; longer patterns are
-/// truncated at validation time rather than matched.
+/// refused whole (never matched) rather than truncated into
+/// a different pattern.
 pub const MAX_PATTERN_CHARS: usize = 256;
 /// Longest app/title subject considered when matching.
 pub const MAX_SUBJECT_CHARS: usize = 1024;
@@ -77,10 +113,7 @@ impl MatchKind {
         MatchKind::Glob,
     ];
     pub fn from_label(s: &str) -> Option<MatchKind> {
-        MatchKind::ALL
-            .iter()
-            .find(|k| k.label().eq_ignore_ascii_case(s))
-            .copied()
+        MatchKind::ALL.iter().find(|k| k.label() == s).copied()
     }
 }
 
@@ -99,11 +132,23 @@ pub struct Pattern {
 
 impl Pattern {
     pub fn new(kind: MatchKind, text: &str) -> Pattern {
+        // Over-cap patterns are refused whole (empty = never
+        // matches, flagged by validation), never truncated into
+        // a different pattern that matches its own prefix.
+        // Union: main refuses over-cap patterns whole
+        // (empty text), proof8 flags the truncation so
+        // Exact/Suffix can never prefix-match.
+        let truncated = text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS;
+        let text = if truncated {
+            String::new()
+        } else {
+            text.to_string()
+        };
         Pattern {
             kind,
-            text: text.chars().take(MAX_PATTERN_CHARS).collect(),
+            text,
             case_sensitive: false,
-            truncated: text.chars().count() > MAX_PATTERN_CHARS,
+            truncated,
         }
     }
     pub fn exact(text: &str) -> Pattern {
@@ -126,7 +171,12 @@ impl Pattern {
     /// not a match-everything wildcard; use glob `*` for
     /// that, explicitly).
     pub fn matches(&self, subject: &str) -> bool {
-        if self.text.is_empty() {
+        // Hand-built patterns bypass `new`: over-cap or
+        // control/format-bearing text never matches.
+        if self.text.is_empty()
+            || self.text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS
+            || has_hostile_text(&self.text)
+        {
             return false;
         }
         // A truncated (or forged over-cap) pattern must never
@@ -170,10 +220,12 @@ impl Pattern {
 /// Worst case O(pattern * subject) with both capped, and no
 /// recursion, so hostile input cannot blow the stack.
 pub fn glob_match(pattern: &str, subject: &str) -> bool {
-    // Over-cap pattern/subject: refuse rather than match on a
-    // silently truncated prefix.
+    // Over-cap pattern/subject or hostile pattern: refuse
+    // rather than match on a silently truncated prefix
+    // (proof9 subject cap + main hostile-text check).
     if pattern.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS
         || subject.chars().take(MAX_SUBJECT_CHARS + 1).count() > MAX_SUBJECT_CHARS
+        || has_hostile_text(pattern)
     {
         return false;
     }
@@ -357,6 +409,9 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
     if rule.name.trim().is_empty() {
         push("rule has no name");
     }
+    if has_hostile_text(&rule.name) {
+        push("rule name contains control or invisible-format characters");
+    }
     if rule.app.is_none() && rule.title.is_none() {
         push("rule matches every window (no app or title pattern)");
     }
@@ -371,6 +426,14 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
             if p.kind != MatchKind::Glob && (p.text.contains('*') || p.text.contains('?')) {
                 push("pattern contains glob characters but kind is not glob");
             }
+            if has_hostile_text(&p.text) {
+                push(
+                    "pattern contains control or invisible-format characters and will never match",
+                );
+            }
+            if p.text.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS {
+                push("pattern exceeds the length cap and will never match");
+            }
         }
     }
     let a = &rule.actions;
@@ -380,6 +443,11 @@ pub fn validate_rule(index: usize, rule: &WindowRule) -> Vec<RuleDiagnostic> {
     if let Some(WorkspaceTarget::Name(n)) = &a.workspace {
         if n.trim().is_empty() {
             push("workspace name is empty");
+        } else if n.trim() != n {
+            push("workspace name has surrounding whitespace");
+        }
+        if has_hostile_text(n) {
+            push("workspace name contains control or invisible-format characters");
         }
     }
     if let Some(o) = a.opacity_milli {
@@ -421,10 +489,10 @@ pub struct ResolvedPlacement {
     pub rect: Option<Geo>,
     /// Names of rules that matched, in application order.
     pub matched_rules: Vec<String>,
-    /// Indices (into `RuleSet::rules`) of rules that matched,
-    /// parallel to `matched_rules`. Names are not unique, so
-    /// once-rule firing is tracked by index, not name.
-    pub matched_rule_indices: Vec<usize>,
+    /// Indices (into `RuleSet::rules`) of matched rules, same
+    /// order: the unambiguous identity `mark_fired` uses, since
+    /// distinct rules may share a name.
+    pub matched_indices: Vec<usize>,
     /// Human-readable per-field provenance, e.g.
     /// "workspace <- rule 'Chat to 3'".
     pub trace: Vec<String>,
@@ -444,7 +512,7 @@ pub struct ResolvedPlacement {
 /// to a different RuleSet with same name/index, still
 /// consumed once-rules). 0 is the unsealed value.
 fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlacement) -> u64 {
-    if resolved.matched_rule_indices.is_empty() && resolved.matched_rules.is_empty() {
+    if resolved.matched_indices.is_empty() && resolved.matched_rules.is_empty() {
         return 0;
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -458,13 +526,9 @@ fn resolution_seal(set_id: u64, rules: &[WindowRule], resolved: &ResolvedPlaceme
     // Bind both lengths: zip alone would ignore an appended
     // index (or name) past the shorter vec, leaving the seal
     // intact over a matched set resolve never produced.
-    mix(&resolved.matched_rule_indices.len().to_le_bytes());
+    mix(&resolved.matched_indices.len().to_le_bytes());
     mix(&resolved.matched_rules.len().to_le_bytes());
-    for (index, name) in resolved
-        .matched_rule_indices
-        .iter()
-        .zip(&resolved.matched_rules)
-    {
+    for (index, name) in resolved.matched_indices.iter().zip(&resolved.matched_rules) {
         mix(&index.to_le_bytes());
         mix(name.as_bytes());
         mix(&[0xff]);
@@ -522,7 +586,7 @@ impl ResolvedPlacement {
 pub struct RuleSet {
     pub rules: Vec<WindowRule>,
     fired_once: Vec<String>,
-    fired_once_indices: Vec<usize>,
+    fired_once_idx: Vec<usize>,
     /// Identity bound into resolution seals (proof14).
     /// Clones share identity; independently built sets differ.
     set_id: u64,
@@ -533,7 +597,7 @@ impl Default for RuleSet {
         RuleSet {
             rules: Vec::new(),
             fired_once: Vec::new(),
-            fired_once_indices: Vec::new(),
+            fired_once_idx: Vec::new(),
             set_id: next_set_id(),
         }
     }
@@ -560,7 +624,7 @@ impl RuleSet {
         RuleSet {
             rules,
             fired_once: Vec::new(),
-            fired_once_indices: Vec::new(),
+            fired_once_idx: Vec::new(),
             set_id: next_set_id(),
         }
     }
@@ -573,7 +637,8 @@ impl RuleSet {
         // enabled invalid rule out of validation while
         // `resolve` still used it.
         let (mut enabled, mut disabled) = (0usize, 0usize);
-        self.rules
+        let mut out: Vec<RuleDiagnostic> = self
+            .rules
             .iter()
             .enumerate()
             .filter(|(_, r)| {
@@ -586,7 +651,41 @@ impl RuleSet {
                 *count <= MAX_RULES
             })
             .flat_map(|(i, r)| validate_rule(i, r))
-            .collect()
+            .collect();
+        // Duplicate once-rule names are ambiguous in the UI and
+        // in name-based reporting; flag every later duplicate.
+        let (mut enabled, mut disabled) = (0usize, 0usize);
+        let selected: Vec<usize> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                let count = if r.enabled {
+                    &mut enabled
+                } else {
+                    &mut disabled
+                };
+                *count += 1;
+                *count <= MAX_RULES
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for &i in &selected {
+            let r = &self.rules[i];
+            if r.once
+                && selected
+                    .iter()
+                    .filter(|&&j| j < i)
+                    .any(|&j| self.rules[j].once && self.rules[j].name == r.name)
+            {
+                out.push(RuleDiagnostic {
+                    rule_index: i,
+                    message: "duplicate once-rule name; rename so firing state is unambiguous"
+                        .to_string(),
+                });
+            }
+        }
+        out
     }
 
     /// Resolve rules for a window that is about to open.
@@ -608,7 +707,7 @@ impl RuleSet {
             if considered > MAX_RULES {
                 break;
             }
-            if r.matches(app, title) && !(r.once && self.fired_once_indices.contains(&i)) {
+            if r.matches(app, title) && !(r.once && self.fired_once_idx.contains(&i)) {
                 matching.push((i, r));
             }
         }
@@ -616,9 +715,9 @@ impl RuleSet {
         // order, and later application wins per-field.
         matching.sort_by_key(|(_, r)| r.priority);
         let mut out = ResolvedPlacement::default();
-        for (index, rule) in matching {
-            out.matched_rules.push(rule.name.clone());
-            out.matched_rule_indices.push(index);
+        for (i, rule) in matching {
+            out.matched_rules.push(display_rule_name(&rule.name));
+            out.matched_indices.push(i);
             merge_rule(&mut out, rule);
         }
         out.seal = resolution_seal(self.set_id, &self.rules, &out);
@@ -633,16 +732,28 @@ impl RuleSet {
         if resolved.seal != resolution_seal(self.set_id, &self.rules, resolved) {
             return;
         }
-        // By index: a non-once rule must not consume a
-        // same-named once rule it never matched.
-        for &index in &resolved.matched_rule_indices {
-            if let Some(rule) = self.rules.get(index) {
-                if rule.once && !self.fired_once_indices.contains(&index) {
-                    self.fired_once_indices.push(index);
-                    if !self.fired_once.contains(&rule.name) {
-                        self.fired_once.push(rule.name.clone());
+        if !resolved.matched_indices.is_empty() {
+            // Identity by index: distinct once-rules sharing a
+            // name fire independently.
+            for &i in &resolved.matched_indices {
+                if let Some(rule) = self.rules.get(i) {
+                    if rule.once && !self.fired_once_idx.contains(&i) {
+                        self.fired_once_idx.push(i);
+                        let name = display_rule_name(&rule.name);
+                        if !self.fired_once.contains(&name) {
+                            self.fired_once.push(name);
+                        }
                     }
                 }
+            }
+            return;
+        }
+        // Hand-built resolution without indices: name fallback.
+        for name in &resolved.matched_rules {
+            if self.rules.iter().any(|r| &r.name == name && r.once)
+                && !self.fired_once.contains(name)
+            {
+                self.fired_once.push(name.clone());
             }
         }
     }
@@ -650,7 +761,7 @@ impl RuleSet {
     /// Re-arm every once-rule (e.g. at session start).
     pub fn rearm_once(&mut self) {
         self.fired_once.clear();
-        self.fired_once_indices.clear();
+        self.fired_once_idx.clear();
     }
 
     pub fn fired_once(&self) -> &[String] {
@@ -664,8 +775,11 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
         ($field:ident) => {
             if let Some(v) = &a.$field {
                 out.$field = Some(v.clone());
-                out.trace
-                    .push(format!("{} <- rule '{}'", stringify!($field), rule.name));
+                out.trace.push(format!(
+                    "{} <- rule '{}'",
+                    stringify!($field),
+                    display_rule_name(&rule.name)
+                ));
             }
         };
     }
@@ -687,20 +801,24 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
         let v = v.clamp(1, 16384);
         if out.min_w.is_none_or(|cur| v > cur) {
             out.min_w = Some(v);
-            out.trace.push(format!("min_w <- rule '{}'", rule.name));
+            out.trace
+                .push(format!("min_w <- rule '{}'", display_rule_name(&rule.name)));
         }
     }
     if let Some(v) = a.min_h {
         let v = v.clamp(1, 16384);
         if out.min_h.is_none_or(|cur| v > cur) {
             out.min_h = Some(v);
-            out.trace.push(format!("min_h <- rule '{}'", rule.name));
+            out.trace
+                .push(format!("min_h <- rule '{}'", display_rule_name(&rule.name)));
         }
     }
     if let Some(v) = a.opacity_milli {
         out.opacity_milli = Some(v.clamp(100, 1000));
-        out.trace
-            .push(format!("opacity_milli <- rule '{}'", rule.name));
+        out.trace.push(format!(
+            "opacity_milli <- rule '{}'",
+            display_rule_name(&rule.name)
+        ));
     }
 }
 
@@ -710,11 +828,15 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
 /// surface the miss, not invent a workspace silently).
 pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Option<u64> {
     match target {
-        WorkspaceTarget::Name(name) => wm
-            .workspaces
-            .iter()
-            .find(|w| w.name.eq_ignore_ascii_case(name.trim()))
-            .map(|w| w.id),
+        WorkspaceTarget::Name(name) => {
+            // Exact name only; duplicate names are ambiguous
+            // and resolve to nothing (proof170).
+            let mut hits = wm.workspaces.iter().filter(|w| &w.name == name);
+            match (hits.next(), hits.next()) {
+                (Some(w), None) => Some(w.id),
+                _ => None,
+            }
+        }
         WorkspaceTarget::Index(n) => {
             if *n == 0 {
                 None
@@ -1101,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_by_name_case_insensitive() {
+    fn workspace_by_name_exact_only() {
         let wm = demo_wm();
         let name = wm.workspaces[1].name.clone();
         let got = resolve_workspace(
@@ -1109,7 +1231,11 @@ mod tests {
             &WorkspaceTarget::Name(name.to_uppercase()),
             wm.monitors[0].id,
         );
-        assert_eq!(got, Some(wm.workspaces[1].id));
+        assert_eq!(got, None); // proof170: exact name only
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name), wm.monitors[0].id),
+            Some(wm.workspaces[1].id)
+        );
     }
 
     #[test]
@@ -1213,12 +1339,12 @@ mod proof13_tests {
             .once(true);
         let mut set = RuleSet::new(vec![rule]);
         let forged = ResolvedPlacement {
-            matched_rule_indices: vec![0],
+            matched_indices: vec![0],
             ..Default::default()
         };
         set.mark_fired(&forged);
         assert_eq!(
-            set.resolve("Firefox", "").matched_rule_indices,
+            set.resolve("Firefox", "").matched_indices,
             vec![0],
             "forged resolution consumed the once-rule"
         );
@@ -1240,7 +1366,7 @@ mod proof14_tests {
         resolved.opacity_milli = Some(500);
         set.mark_fired(&resolved);
         assert_eq!(
-            set.resolve("Firefox", "").matched_rule_indices,
+            set.resolve("Firefox", "").matched_indices,
             vec![0],
             "tampered actions consumed once-rule"
         );
@@ -1249,10 +1375,117 @@ mod proof14_tests {
         let resolved = set.resolve("Firefox", "");
         other.mark_fired(&resolved);
         assert_eq!(
-            other.resolve("Firefox", "").matched_rule_indices,
+            other.resolve("Firefox", "").matched_indices,
             vec![0],
             "cross-set resolution consumed once-rule"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof80_tests {
+    use super::*;
+
+    #[test]
+    fn proof80_direct_pattern_over_cap_or_format_never_matches() {
+        let long = "a".repeat(MAX_PATTERN_CHARS + 44);
+        let p = Pattern {
+            kind: MatchKind::Exact,
+            text: long.clone(),
+            case_sensitive: false,
+            truncated: false,
+        };
+        assert!(!p.matches(&long), "over-cap direct pattern must not match");
+        assert!(
+            !Pattern::exact(&long).matches(&"a".repeat(MAX_PATTERN_CHARS)),
+            "truncated pattern must not match its own prefix"
+        );
+        let spoof = Pattern {
+            kind: MatchKind::Contains,
+            text: "ch\u{202e}at".into(),
+            case_sensitive: false,
+            truncated: false,
+        };
+        assert!(!spoof.matches("ch\u{202e}at"));
+        assert!(!Pattern::contains("chat").matches("ch\u{202e}at"));
+    }
+
+    #[test]
+    fn proof80_resolve_caps_rules_and_sanitizes_trace() {
+        let mut set = RuleSet::new(vec![]);
+        for i in 0..(MAX_RULES + 88) {
+            set.rules.push(WindowRule::new(&format!("r{i}")));
+        }
+        let r = set.resolve("a", "b");
+        assert!(
+            r.matched_rules.len() <= MAX_RULES,
+            "{}",
+            r.matched_rules.len()
+        );
+        let evil =
+            WindowRule::new("evil\nworkspace <- rule 'forged'\u{202e}").actions(RuleActions {
+                sticky: Some(true),
+                ..Default::default()
+            });
+        let r = RuleSet::new(vec![evil]).resolve("a", "b");
+        assert!(
+            r.trace
+                .iter()
+                .all(|t| !t.contains('\n') && !t.contains('\u{202e}')),
+            "{:?}",
+            r.trace
+        );
+        assert!(r
+            .matched_rules
+            .iter()
+            .all(|t| !t.contains('\n') && !t.contains('\u{202e}')));
+    }
+
+    #[test]
+    fn proof80_duplicate_once_names_fire_independently() {
+        let a = WindowRule::new("once")
+            .once(true)
+            .app(Pattern::exact("aaa"))
+            .actions(RuleActions {
+                sticky: Some(true),
+                ..Default::default()
+            });
+        let b = WindowRule::new("once")
+            .once(true)
+            .app(Pattern::exact("bbb"))
+            .actions(RuleActions {
+                sticky: Some(false),
+                ..Default::default()
+            });
+        let mut set = RuleSet::new(vec![a, b]);
+        assert!(
+            set.validate_all()
+                .iter()
+                .any(|d| d.message.contains("duplicate")),
+            "{:?}",
+            set.validate_all()
+        );
+        let first = set.resolve("aaa", "t");
+        assert_eq!(first.matched_rules.len(), 1);
+        set.mark_fired(&first);
+        assert!(set.resolve("aaa", "t").is_empty());
+        assert_eq!(
+            set.resolve("bbb", "t").matched_rules.len(),
+            1,
+            "distinct once-rule sharing a name must not be consumed"
+        );
+    }
+
+    #[test]
+    fn proof80_validate_flags_format_and_padded_names() {
+        let rule = WindowRule::new("ok\u{202e}")
+            .app(Pattern::contains("ch\u{200b}at"))
+            .actions(RuleActions {
+                workspace: Some(WorkspaceTarget::Name(" Code ".into())),
+                ..Default::default()
+            });
+        let diags = validate_rule(0, &rule);
+        assert!(diags.len() >= 3, "{diags:?}");
     }
 }
 
@@ -1272,11 +1505,11 @@ mod proof15_tests {
                 .once(true),
         ]);
         let mut resolved = set.resolve("Firefox", "");
-        assert_eq!(resolved.matched_rule_indices, vec![0]);
-        resolved.matched_rule_indices.push(1);
+        assert_eq!(resolved.matched_indices, vec![0]);
+        resolved.matched_indices.push(1);
         set.mark_fired(&resolved);
         assert_eq!(
-            set.resolve("Chrome", "").matched_rule_indices,
+            set.resolve("Chrome", "").matched_indices,
             vec![1],
             "appended unmatched index consumed the once-rule"
         );
@@ -1438,6 +1671,96 @@ mod proof24_tests {
             wm.window(id).unwrap().placement,
             Placement::Snapped(SnapZone::LeftHalf),
             "snap silently dropped before restore"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof96_tests {
+    use super::*;
+    #[test]
+    fn proof96_canonical_extended_format_set() {
+        // Narrow set missed these canonical (proof93/94/95) spoof chars.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_format_char(c), "{c:?} must be refused/stripped");
+        }
+        assert!(!is_format_char('a'));
+    }
+}
+
+#[cfg(test)]
+mod proof110_tests {
+    use super::*;
+    #[test]
+    fn proof110_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_char(c), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof170_match_kind_and_workspace_name_exact() {
+        for bad in ["Exact", "EXACT", " exact"] {
+            assert_eq!(MatchKind::from_label(bad), None, "{bad:?}");
+        }
+        let mut wm = demo_wm();
+        let name = wm.workspaces[1].name.clone();
+        let mon = wm.monitors[0].id;
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name.clone()), mon),
+            Some(wm.workspaces[1].id)
+        );
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name.to_uppercase()), mon),
+            None
+        );
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(format!(" {name}")), mon),
+            None
+        );
+        wm.workspaces[0].name = name.clone();
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name), mon),
+            None,
+            "duplicate names are ambiguous"
         );
     }
 }

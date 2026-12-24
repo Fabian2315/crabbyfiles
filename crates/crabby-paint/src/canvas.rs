@@ -29,10 +29,11 @@ fn centred(sel: crate::document::Selection, width: u32, height: u32) -> crate::d
     }
 }
 
-/// Largest canvas dimension (either axis). `Canvas::new` clamps
-/// to this and `Canvas::from_pixels` refuses beyond it, so a
-/// canvas is at most 8192x8192 and every `width as i32` /
-/// index computation in this module stays in range.
+/// Largest canvas dimension (either axis). `Canvas::new`
+/// and `Canvas::from_pixels` refuse beyond it (proof21:
+/// `new` reads as the empty 0x0 refusal canvas), so a canvas
+/// is at most 8192x8192 and every `width as i32` / index
+/// computation in this module stays in range.
 pub const MAX_CANVAS_DIM: u32 = 8192;
 
 /// Clamp `v` to `lo..=hi`, mapping NaN to `fallback` (plain
@@ -98,7 +99,10 @@ pub(crate) fn clip_segment(
 pub fn blend_over(dst: u32, src: u32) -> u32 {
     let sa = (src >> 24) & 0xff;
     if sa == 0 {
-        return dst;
+        // Canonical transparent black: stored RGB under
+        // alpha 0 is invisible and must not survive a
+        // no-op blend as a colour (proof21).
+        return if dst >> 24 == 0 { 0 } else { dst };
     }
     if sa == 0xff {
         return src;
@@ -121,25 +125,43 @@ pub fn blend_over(dst: u32, src: u32) -> u32 {
     (out_a << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
 }
 
-/// Interpolate two ARGB colours (t 0..1), alpha included.
+/// Interpolate two ARGB colours (t in 0..=1), premultiplied
+/// so invisible stored RGB cannot tint the mix. Outside
+/// that range reads transparent black (proof21).
 pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
-    let t = clamp_or(t, 0.0, 1.0, 0.0);
-    let mut out = 0u32;
-    for shift in [24u32, 16, 8, 0] {
-        let av = ((a >> shift) & 0xff) as f32;
-        let bv = ((b >> shift) & 0xff) as f32;
-        out |= ((av + (bv - av) * t).round() as u32) << shift;
+    if !(0.0..=1.0).contains(&t) {
+        return 0;
     }
-    out
+    let premult = |c: u32| {
+        let alpha = (c >> 24) as f32 / 255.0;
+        [
+            (c >> 24) as f32,
+            ((c >> 16) & 0xff) as f32 * alpha,
+            ((c >> 8) & 0xff) as f32 * alpha,
+            (c & 0xff) as f32 * alpha,
+        ]
+    };
+    let (pa, pb) = (premult(a), premult(b));
+    let mut out = [0f32; 4];
+    for i in 0..4 {
+        out[i] = pa[i] + (pb[i] - pa[i]) * t;
+    }
+    if out[0] < 0.5 {
+        return 0;
+    }
+    let alpha = out[0] / 255.0;
+    let chan = |v: f32| ((v / alpha).round().clamp(0.0, 255.0)) as u32;
+    ((out[0].round() as u32) << 24) | (chan(out[1]) << 16) | (chan(out[2]) << 8) | chan(out[3])
 }
 
-/// RGB (0..255) to HSV: hue 0..360, saturation/value 0..1.
+/// RGB (0..=255 per channel) to HSV: hue 0..360,
+/// saturation/value 0..1. A channel past 255 reads
+/// `(NaN, NaN, NaN)` instead of clamping (proof21).
 pub fn rgb_to_hsv(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
-    let (r, g, b) = (
-        r.min(255) as f32 / 255.0,
-        g.min(255) as f32 / 255.0,
-        b.min(255) as f32 / 255.0,
-    );
+    if r > 255 || g > 255 || b > 255 {
+        return (f32::NAN, f32::NAN, f32::NAN);
+    }
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
@@ -157,12 +179,15 @@ pub fn rgb_to_hsv(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
     (hue, sat, max)
 }
 
-/// HSV (hue degrees, saturation/value 0..1) to opaque ARGB.
+/// HSV (finite hue degrees, wrapped; saturation/value
+/// 0..=1) to opaque ARGB. Out-of-range saturation/value or
+/// a non-finite hue reads transparent black (proof21).
 pub fn hsv_to_argb(hue: f32, sat: f32, val: f32) -> u32 {
-    let hue = if hue.is_finite() { hue } else { 0.0 };
+    if !hue.is_finite() || !(0.0..=1.0).contains(&sat) || !(0.0..=1.0).contains(&val) {
+        return 0;
+    }
     let h = hue.rem_euclid(360.0) / 60.0;
-    let val = clamp_or(val, 0.0, 1.0, 0.0);
-    let c = val * clamp_or(sat, 0.0, 1.0, 0.0);
+    let c = val * sat;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
     let m = val - c;
     let (r, g, b) = match h as i32 {
@@ -180,6 +205,10 @@ pub fn hsv_to_argb(hue: f32, sat: f32, val: f32) -> u32 {
 /// Colour harmonies for a base colour: complementary, analogous
 /// pair and triadic pair, as opaque ARGB values.
 pub fn harmonies(color: u32) -> [u32; 5] {
+    if color >> 24 == 0 {
+        // Invisible stored RGB has no harmonies (proof21).
+        return [0; 5];
+    }
     let (h, s, v) = rgb_to_hsv((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
     [
         hsv_to_argb(h + 180.0, s, v),
@@ -327,9 +356,9 @@ impl Histogram {
     /// Lowest/highest luma bin with any counted pixel, or
     /// `None` when nothing was counted.
     pub fn luma_range(&self) -> Option<(u8, u8)> {
-        if self.counted == 0 {
-            return None;
-        }
+        // Derive from the bins, not the pub `counted` field:
+        // a forged histogram (counted disagreeing with the
+        // bins) must not hide or invent a range.
         let lo = self.luma.iter().position(|&c| c > 0)? as u8;
         let hi = 255 - self.luma.iter().rev().position(|&c| c > 0)? as u8;
         Some((lo, hi))
@@ -337,7 +366,11 @@ impl Histogram {
 
     /// Mean luma of counted pixels (0.0 when none).
     pub fn mean_luma(&self) -> f32 {
-        if self.counted == 0 {
+        // Denominator is the bin total, not the pub
+        // `counted` field: counted=1 beside a full 255 bin
+        // reported a mean luma near 1e9.
+        let total: u64 = self.luma.iter().map(|&c| c as u64).sum();
+        if total == 0 {
             return 0.0;
         }
         let sum: u64 = self
@@ -346,7 +379,7 @@ impl Histogram {
             .enumerate()
             .map(|(i, &c)| i as u64 * c as u64)
             .sum();
-        sum as f32 / self.counted as f32
+        sum as f32 / total as f32
     }
 }
 
@@ -358,9 +391,19 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// A `width` x `height` canvas filled with `background`.
+    /// Dimensions outside `1..=MAX_CANVAS_DIM` read as the
+    /// empty 0x0 refusal canvas instead of clamping to a
+    /// different size (proof21); `background` is stored as
+    /// given (callers canonicalise alpha-0 colours).
     pub fn new(width: u32, height: u32, background: u32) -> Self {
-        let width = width.clamp(1, MAX_CANVAS_DIM);
-        let height = height.clamp(1, MAX_CANVAS_DIM);
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+            return Self {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
         Self {
             width,
             height,
@@ -432,14 +475,20 @@ impl Canvas {
         }
     }
 
-    /// Round brush stamp. `hardness` 0..1: 1 is a hard edge,
-    /// lower values feather the rim by scaling alpha.
+    /// Round brush stamp. `radius` must be finite and
+    /// positive, `hardness` in 0..=1 (1 is a hard edge,
+    /// lower values feather the rim by scaling alpha);
+    /// anything else paints nothing (proof21).
     pub fn stamp(&mut self, cx: f32, cy: f32, radius: f32, color: u32, hardness: f32) {
-        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !(0.0..=1.0).contains(&hardness)
+        {
             return;
         }
-        let hardness = clamp_or(hardness, 0.0, 1.0, 1.0);
-        let r = radius.max(0.5);
+        let r = radius;
         // Intersect the stamp bbox with the canvas: a huge
         // radius or far-off centre must not iterate (or hang
         // on) coordinates that can never be painted.
@@ -459,7 +508,7 @@ impl Canvas {
                 let feather = if hardness >= 0.99 {
                     1.0
                 } else {
-                    let inner = r * hardness.clamp(0.0, 0.99);
+                    let inner = r * hardness.min(0.99);
                     if dist <= inner {
                         1.0
                     } else {
@@ -486,10 +535,10 @@ impl Canvas {
         color: u32,
         hardness: f32,
     ) {
-        if !radius.is_finite() {
+        if !radius.is_finite() || radius <= 0.0 || !(0.0..=1.0).contains(&hardness) {
             return;
         }
-        let r = radius.max(0.5);
+        let r = radius;
         // Clip to the canvas grown by the radius first: a
         // segment from far off-canvas (or with non-finite
         // endpoints) otherwise steps billions of stamps that
@@ -523,7 +572,10 @@ impl Canvas {
     }
 
     pub fn line_shape(&mut self, ax: f32, ay: f32, bx: f32, by: f32, width: f32, color: u32) {
-        self.stroke(ax, ay, bx, by, (width / 2.0).max(0.5), color, 1.0);
+        if !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        self.stroke(ax, ay, bx, by, width / 2.0, color, 1.0);
     }
 
     pub fn rect_shape(
@@ -547,7 +599,10 @@ impl Canvas {
                 }
             }
         } else {
-            let w = clamp_or(width, 1.0, f32::MAX, 1.0);
+            if !width.is_finite() || width <= 0.0 {
+                return;
+            }
+            let w = width;
             self.line_shape(xa as f32, ya as f32, xb as f32, ya as f32, w, color);
             self.line_shape(xb as f32, ya as f32, xb as f32, yb as f32, w, color);
             self.line_shape(xb as f32, yb as f32, xa as f32, yb as f32, w, color);
@@ -625,10 +680,15 @@ impl Canvas {
         let Some(seed) = self.get(x, y) else {
             return 0;
         };
-        if seed == color {
-            return 0;
-        }
+        // Alpha-0 stored RGB is not a colour (proof round
+        // 12): canonicalise seed, candidates and the fill
+        // colour, as selection_mask::from_color does, so
+        // one transparent region is one region.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let seed = canon(seed);
+        let color = canon(color);
         let close = |px: u32| -> bool {
+            let px = canon(px);
             [24u32, 16, 8, 0].iter().all(|shift| {
                 let a = ((px >> shift) & 0xff) as i32;
                 let b = ((seed >> shift) & 0xff) as i32;
@@ -665,8 +725,10 @@ impl Canvas {
                     break;
                 }
                 visited[i] = true;
+                if self.pixels[i] != color {
+                    changed += 1;
+                }
                 self.pixels[i] = color;
-                changed += 1;
                 // Queue one seed per contiguous run above/below.
                 if sy > 0 {
                     let above = ((sy - 1) * w + cx) as usize;
@@ -695,13 +757,12 @@ impl Canvas {
     }
 
     /// Resize keeping the top-left anchored; new area gets
-    /// `background`.
+    /// `background`. Dimensions outside
+    /// `1..=MAX_CANVAS_DIM` refuse unmutated (proof21).
     pub fn resize(&mut self, width: u32, height: u32, background: u32) {
-        // Clamp before copying: `Canvas::new` clamps its own
-        // dimensions, so copying with the unclamped stride
-        // panicked (or wrote the wrong rows) past the cap.
-        let width = width.clamp(1, MAX_CANVAS_DIM);
-        let height = height.clamp(1, MAX_CANVAS_DIM);
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+            return;
+        }
         let mut next = Canvas::new(width, height, background);
         let copy_w = width.min(self.width);
         let copy_h = height.min(self.height);
@@ -720,7 +781,7 @@ impl Canvas {
     /// Resize keeping the old image at (`offset_x`,
     /// `offset_y`) in the new canvas (negative offsets crop
     /// the top/left). New area is `background`. Dimensions
-    /// clamp to 1..=MAX_CANVAS_DIM as in `resize`.
+    /// outside 1..=MAX_CANVAS_DIM refuse as in `resize`.
     pub fn resize_anchored(
         &mut self,
         width: u32,
@@ -729,20 +790,25 @@ impl Canvas {
         offset_x: i32,
         offset_y: i32,
     ) {
-        let width = width.clamp(1, MAX_CANVAS_DIM);
-        let height = height.clamp(1, MAX_CANVAS_DIM);
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+            return;
+        }
         let mut next = Canvas::new(width, height, background);
-        for y in 0..self.height as i32 {
-            let dy = y + offset_y;
-            if dy < 0 || dy >= height as i32 {
+        // Iterate the destination and map back, in i64:
+        // iterating forged source dims (pub fields, e.g.
+        // 2e9 x 8192 over an empty buffer) hung for
+        // ~1e13 iterations despite the bounded destination.
+        for dy in 0..height as i64 {
+            let y = dy - offset_y as i64;
+            if y < 0 || y >= self.height as i64 {
                 continue;
             }
-            for x in 0..self.width as i32 {
-                let dx = x + offset_x;
-                if dx < 0 || dx >= width as i32 {
+            for dx in 0..width as i64 {
+                let x = dx - offset_x as i64;
+                if x < 0 || x >= self.width as i64 {
                     continue;
                 }
-                if let Some(src) = self.get(x, y) {
+                if let Some(src) = self.get(x as i32, y as i32) {
                     next.pixels[(dy as u32 * width + dx as u32) as usize] = src;
                 }
             }
@@ -815,25 +881,23 @@ impl Canvas {
         self.pixels = next;
     }
 
-    /// Bilinear resample to `width` x `height` (each at least
-    /// 1), in premultiplied alpha. Destination pixel centres
-    /// map back into source space, so halving averages each
-    /// 2x2 block and doubling stays smooth without ringing.
+    /// Bilinear resample to `width` x `height` (each in
+    /// `1..=MAX_CANVAS_DIM`), in premultiplied alpha.
+    /// Destination pixel centres map back into source
+    /// space, so halving averages each 2x2 block and
+    /// doubling stays smooth without ringing. An
+    /// inconsistent source or out-of-range destination
+    /// reads as the empty refusal canvas (proof21).
     pub fn scaled(&self, width: u32, height: u32) -> Canvas {
-        // Zero/inconsistent source dimensions used to
-        // underflow `height - 1` below (panic in debug).
-        if self.width == 0
-            || self.height == 0
-            || self.width > MAX_CANVAS_DIM
-            || self.height > MAX_CANVAS_DIM
-            || self.pixels.len() as u64 != self.width as u64 * self.height as u64
+        if !self.is_consistent()
+            || width == 0
+            || height == 0
+            || width > MAX_CANVAS_DIM
+            || height > MAX_CANVAS_DIM
         {
-            return Canvas::new(1, 1, 0);
+            return Canvas::new(0, 0, 0);
         }
-        let (dw, dh) = (
-            width.clamp(1, MAX_CANVAS_DIM),
-            height.clamp(1, MAX_CANVAS_DIM),
-        );
+        let (dw, dh) = (width, height);
         let mut out = Canvas::new(dw, dh, 0);
         for dy in 0..dh {
             let sy = ((dy as f32 + 0.5) * self.height as f32 / dh as f32 - 0.5)
@@ -883,14 +947,18 @@ impl Canvas {
     /// mapping with bilinear sampling in premultiplied
     /// alpha; samples outside the source are transparent,
     /// so edges anti-alias and the bounding-box corners are
-    /// transparent. A non-finite angle returns a 1x1
-    /// transparent canvas (callers that must refuse check
-    /// finiteness first, as `transform_region` does).
+    /// transparent. A non-finite angle, an inconsistent
+    /// source, or a result past the dimension cap reads as
+    /// the empty refusal canvas (proof21), never a cropped
+    /// or 1x1 fake.
     pub fn rotated(&self, degrees: f32) -> Canvas {
         if !degrees.is_finite() || !self.is_consistent() {
-            return Canvas::new(1, 1, 0);
+            return Canvas::new(0, 0, 0);
         }
-        let rad = degrees.to_radians();
+        // Normalise first (proof round 12): a huge finite
+        // angle overflowed to_radians to inf, sin_cos to
+        // NaN, and dimensions collapsed to 1x1.
+        let rad = degrees.rem_euclid(360.0).to_radians();
         let (sin, cos) = rad.sin_cos();
         let (w, h) = (self.width as f32, self.height as f32);
         // The epsilon keeps exact multiples of 90 degrees
@@ -898,7 +966,9 @@ impl Canvas {
         // floating-point dust in sin/cos.
         let dw = ((w * cos.abs() + h * sin.abs()) - 1e-4).ceil().max(1.0) as u32;
         let dh = ((w * sin.abs() + h * cos.abs()) - 1e-4).ceil().max(1.0) as u32;
-        let (dw, dh) = (dw.min(8192), dh.min(8192));
+        if dw > MAX_CANVAS_DIM || dh > MAX_CANVAS_DIM {
+            return Canvas::new(0, 0, 0);
+        }
         let mut out = Canvas::new(dw, dh, 0);
         // Pixel-centre convention: centres of source and
         // destination coincide.
@@ -949,12 +1019,12 @@ impl Canvas {
     /// shifts each column down likewise. Inverse mapping
     /// with bilinear sampling in premultiplied alpha, as in
     /// `rotated`; samples outside the source are
-    /// transparent. A non-finite or >= 80 degree angle
-    /// returns a 1x1 transparent canvas (callers that must
-    /// refuse check first, as `transform_region` does).
+    /// transparent. A non-finite or >= 80 degree angle, an
+    /// inconsistent source, or a result past the dimension
+    /// cap reads as the empty refusal canvas (proof21).
     pub fn skewed(&self, horizontal: bool, degrees: f32) -> Canvas {
         if !degrees.is_finite() || degrees.abs() >= 80.0 || !self.is_consistent() {
-            return Canvas::new(1, 1, 0);
+            return Canvas::new(0, 0, 0);
         }
         let t = degrees.to_radians().tan();
         let (w, h) = (self.width as f32, self.height as f32);
@@ -969,7 +1039,9 @@ impl Canvas {
                 ((h + t.abs() * (w - 1.0)) - 1e-4).ceil().max(1.0) as u32,
             )
         };
-        let (dw, dh) = (dw.min(MAX_CANVAS_DIM), dh.min(MAX_CANVAS_DIM));
+        if dw > MAX_CANVAS_DIM || dh > MAX_CANVAS_DIM {
+            return Canvas::new(0, 0, 0);
+        }
         let mut out = Canvas::new(dw, dh, 0);
         let (scx, scy) = ((w - 1.0) / 2.0, (h - 1.0) / 2.0);
         let (dcx, dcy) = ((dw as f32 - 1.0) / 2.0, (dh as f32 - 1.0) / 2.0);
@@ -1013,12 +1085,24 @@ impl Canvas {
 
     pub fn invert(&mut self) {
         for px in &mut self.pixels {
-            *px = (*px & 0xff00_0000) | (!*px & 0x00ff_ffff);
+            // Fully transparent pixels stay canonical
+            // transparent black: stored RGB is invisible and
+            // must not be inverted into a visible-looking
+            // stored colour (proof round 5).
+            *px = if *px >> 24 == 0 {
+                0
+            } else {
+                (*px & 0xff00_0000) | (!*px & 0x00ff_ffff)
+            };
         }
     }
 
     pub fn grayscale(&mut self) {
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1060,7 +1144,9 @@ impl Canvas {
                     }
                 }
                 let a = (sums[0] + 4) / 9;
-                self.pixels[(y * w + x) as usize] = if sums[0] == 0 {
+                // Rounded alpha 0 is canonical transparent,
+                // not stored RGB under alpha 0 (proof 12).
+                self.pixels[(y * w + x) as usize] = if a == 0 {
                     0
                 } else {
                     let chan = |v: u32| ((v + sums[0] / 2) / sums[0]).min(255);
@@ -1072,11 +1158,15 @@ impl Canvas {
     /// Erase alpha towards transparency (upper layers). `strength`
     /// 0..1 is the fraction of alpha removed at the stamp centre.
     pub fn erase_stamp(&mut self, cx: f32, cy: f32, radius: f32, strength: f32) {
-        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !(0.0..=1.0).contains(&strength)
+        {
             return;
         }
-        let strength = clamp_or(strength, 0.0, 1.0, 0.0);
-        let r = radius.max(0.5);
+        let r = radius;
         let x0 = ((cx - r - 1.0).floor() as i32).max(0);
         let x1 = ((cx + r + 1.0).ceil() as i32).min(self.width as i32 - 1);
         let y0 = ((cy - r - 1.0).floor() as i32).max(0);
@@ -1103,10 +1193,10 @@ impl Canvas {
     }
 
     pub fn erase_stroke(&mut self, ax: f32, ay: f32, bx: f32, by: f32, radius: f32) {
-        if !radius.is_finite() {
+        if !radius.is_finite() || radius <= 0.0 {
             return;
         }
-        let r = radius.max(0.5);
+        let r = radius;
         let Some((t0, t1)) = clip_segment(
             ax,
             ay,
@@ -1146,13 +1236,17 @@ impl Canvas {
         density: u32,
         seed: &mut u64,
     ) {
-        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() {
+        // Negative radius and over-cap density refuse
+        // whole (seed unconsumed) instead of abs()/truncating
+        // into a different spray (proof21).
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !radius.is_finite()
+            || radius < 0.0
+            || density > (1 << 20)
+        {
             return;
         }
-        // A caller-supplied density must not hang the app;
-        // a million dots already saturates any canvas region.
-        let density = density.min(1 << 20);
-        let radius = radius.abs();
         if *seed == 0 {
             *seed = 0x9e37_79b9_7f4a_7c15;
         }
@@ -1208,7 +1302,12 @@ impl Canvas {
 
     /// Filled polygon (even-odd scanline fill).
     pub fn polygon_shape(&mut self, points: &[(f32, f32)], color: u32) {
-        if points.len() < 3 || points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        // Point cap charged before the scan: rows x points
+        // was unbounded work on a hostile list (proof21).
+        if points.len() < 3
+            || points.len() > 100_000
+            || points.iter().any(|p| !p.0.is_finite() || !p.1.is_finite())
+        {
             return;
         }
         // Scan only rows the canvas has, however large the
@@ -1303,7 +1402,9 @@ impl Canvas {
             let cy = y.clamp(ya + rr, yb - rr);
             (x - cx).powi(2) + (y - cy).powi(2) <= rr * rr + 0.5
         };
-        let width = clamp_or(width, 1.0, f32::MAX, 1.0);
+        if !filled && (!width.is_finite() || width <= 0.0) {
+            return;
+        }
         for y in (ya as i32).max(0)..=(yb as i32).min(self.height as i32 - 1) {
             for x in (xa as i32).max(0)..=(xb as i32).min(self.width as i32 - 1) {
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -1453,7 +1554,7 @@ impl Canvas {
         // instead of refusing).
         let dest_dims: Option<(u32, u32)> = match transform {
             SelectionTransform::Rotate(degrees) if degrees.is_finite() && degrees != 180.0 => {
-                let rad = degrees.to_radians();
+                let rad = degrees.rem_euclid(360.0).to_radians();
                 let (sin, cos) = rad.sin_cos();
                 let (w, h) = (sel.width as f32, sel.height as f32);
                 Some((
@@ -1587,6 +1688,11 @@ impl Canvas {
                 height: sel.height,
             },
         };
+        // A refused resample (empty fragment) must not
+        // clear the origin and report a 0x0 success.
+        if frag.width == 0 || frag.height == 0 || dest.width == 0 || dest.height == 0 {
+            return None;
+        }
         // The whole bounding box must stay on the canvas.
         if dest.x < 0
             || dest.y < 0
@@ -1610,17 +1716,18 @@ impl Canvas {
         Some(dest)
     }
 
-    /// Brightness (-1..1) and contrast (0..3, 1 = unchanged).
+    /// Brightness (-1..=1) and contrast (0..=3, 1 =
+    /// unchanged). Outside those ranges refuses unmutated
+    /// (proof21).
     pub fn adjust_brightness_contrast(&mut self, brightness: f32, contrast: f32) {
-        // Non-finite parameters are refused outright rather
-        // than blackening the canvas through NaN channel math;
-        // finite ones clamp to the documented ranges.
-        if !brightness.is_finite() || !contrast.is_finite() {
+        if !(-1.0..=1.0).contains(&brightness) || !(0.0..=3.0).contains(&contrast) {
             return;
         }
-        let brightness = brightness.clamp(-1.0, 1.0);
-        let contrast = contrast.clamp(0.0, 3.0);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1631,13 +1738,17 @@ impl Canvas {
         }
     }
 
-    /// Saturation scale (0 = grayscale, 1 = unchanged, >1 vivid).
+    /// Saturation scale in 0..=4 (0 = grayscale, 1 =
+    /// unchanged, >1 vivid); outside refuses (proof21).
     pub fn adjust_saturation(&mut self, scale: f32) {
-        if !scale.is_finite() {
+        if !(0.0..=4.0).contains(&scale) {
             return;
         }
-        let scale = scale.clamp(0.0, 4.0);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1651,6 +1762,10 @@ impl Canvas {
 
     pub fn sepia(&mut self) {
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1702,17 +1817,24 @@ impl Canvas {
             }
         }
     }
-    /// Levels stretch: input `black`..=`white` (0..=1) maps to
-    /// 0..=1 per channel, alpha preserved. Parameters are
-    /// normalized by [`sanitize_levels`] (the same rule the
-    /// adjustment layer uses, so both paths agree exactly);
-    /// non-finite parameters are refused outright.
+    /// Levels stretch: input `black`..=`white` maps to
+    /// 0..=1 per channel, alpha preserved. Both points in
+    /// 0..=1 with `white` at least one 8-bit step above
+    /// `black`; anything else refuses unmutated (proof21)
+    /// instead of being normalised into a different stretch.
     pub fn adjust_levels(&mut self, black: f32, white: f32) {
-        if !black.is_finite() || !white.is_finite() {
+        if !(0.0..=1.0).contains(&black)
+            || !(0.0..=1.0).contains(&white)
+            || white - black < 1.0 / 255.0 - 1e-7
+        {
             return;
         }
         let (black, white) = sanitize_levels(black, white);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1725,13 +1847,18 @@ impl Canvas {
 
     /// Gamma correction: `v^(1/gamma)` per channel, alpha
     /// preserved. Gamma above 1 brightens midtones, below 1
-    /// darkens them; clamped to 0.1..=10, non-finite refused.
+    /// darkens them; gamma in 0.1..=10, else refused
+    /// unmutated (proof21).
     pub fn adjust_gamma(&mut self, gamma: f32) {
-        if !gamma.is_finite() {
+        if !(0.1..=10.0).contains(&gamma) {
             return;
         }
-        let inv = 1.0 / sanitize_gamma(gamma);
+        let inv = 1.0 / gamma;
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1744,10 +1871,17 @@ impl Canvas {
     /// Posterize: quantize each channel to `levels` evenly
     /// spaced values (2..=255; 2 is a per-channel threshold at
     /// mid-grey, 255 is nearly identity). Alpha preserved.
+    /// Levels outside 2..=255 refuse unmutated (proof21).
     pub fn posterize(&mut self, levels: u32) {
-        let levels = sanitize_posterize_levels(levels);
+        if !(2..=255).contains(&levels) {
+            return;
+        }
         let step = 255.0 / (levels - 1) as f32;
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32;
@@ -1759,9 +1893,17 @@ impl Canvas {
 
     /// Threshold: Rec.709 luma at or above `level` (0..=255)
     /// becomes white, below becomes black; alpha preserved.
+    /// A level past 255 refuses unmutated (proof21).
     pub fn threshold(&mut self, level: u32) {
-        let level = level.min(255) as f32;
+        if level > 255 {
+            return;
+        }
+        let level = level as f32;
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1807,14 +1949,14 @@ impl Canvas {
     /// stretch to every channel so hue shifts stay small.
     /// Returns the `(black, white)` luma points used, or
     /// `None` — changing nothing — when there is nothing to
-    /// stretch (no visible pixels, a flat image, or a
-    /// non-finite clip). An already-full-range image returns
+    /// stretch (no visible pixels, a flat image, or a clip
+    /// outside 0..=0.25, proof21). An already-full-range image returns
     /// `Some((0, 255))` and is left pixel-identical.
     pub fn auto_levels(&mut self, clip_fraction: f32) -> Option<(u8, u8)> {
-        if !clip_fraction.is_finite() {
+        if !(0.0..=0.25).contains(&clip_fraction) {
             return None;
         }
-        let clip = clip_fraction.clamp(0.0, 0.25);
+        let clip = clip_fraction;
         let hist = self.histogram();
         if hist.counted == 0 {
             return None;
@@ -1938,7 +2080,7 @@ impl Canvas {
     }
 
     /// Gaussian blur with standard deviation `sigma` pixels
-    /// (clamped 0.1..=32; non-finite is a no-op), separable
+    /// (0.1..=32; outside refuses unmutated, proof21), separable
     /// and premultiplied like [`Canvas::blur`], so the RGB
     /// stored in transparent pixels cannot tint opaque
     /// neighbours and edges fade alpha instead of darkening.
@@ -1946,10 +2088,9 @@ impl Canvas {
     /// sigma 4 spreads a hard edge over roughly 25 pixels.
     /// Also `Adjustment::GaussianBlur`.
     pub fn gaussian_blur(&mut self, sigma: f32) {
-        if !sigma.is_finite() || self.width == 0 || self.height == 0 {
+        if !(0.1..=32.0).contains(&sigma) || self.width == 0 || self.height == 0 {
             return;
         }
-        let sigma = sigma.clamp(0.1, 32.0);
         let radius = (sigma * 3.0).ceil() as i32;
         let mut kernel: Vec<f32> = (-radius..=radius)
             .map(|i| (-(i as f32 * i as f32) / (2.0 * sigma * sigma)).exp())
@@ -2008,14 +2149,18 @@ impl Canvas {
         }
     }
 
-    /// Median filter with square radius `radius` (clamped
-    /// 1..=3, so up to a 7x7 window): each channel takes the
+    /// Median filter with square radius `radius` (1..=3,
+    /// so up to a 7x7 window; outside refuses, proof21):
+    /// each channel takes the
     /// median of its neighbourhood, which removes salt-and-
     /// pepper noise and stray specks while keeping hard
     /// edges sharp (unlike blur). A pixel whose median alpha
     /// is 0 becomes transparent black. Also `Adjustment::Median`.
     pub fn median_filter(&mut self, radius: u32) {
-        let radius = radius.clamp(1, 3) as i32;
+        if !(1..=3).contains(&radius) {
+            return;
+        }
+        let radius = radius as i32;
         let (w, h) = (self.width as i32, self.height as i32);
         if w == 0 || h == 0 || self.pixels.len() as u64 != w as u64 * h as u64 {
             return;
@@ -2117,14 +2262,13 @@ impl Canvas {
     /// 0..=1 is how dark the corners get (1 = black),
     /// `feather` 0..=1 controls how far in the falloff
     /// starts (0 = only the extreme corners, 1 = from the
-    /// centre). Non-finite parameters are a no-op. Alpha is
-    /// preserved; transparent pixels stay transparent black.
+    /// centre). Outside those ranges refuses unmutated
+    /// (proof21). Alpha is preserved; transparent pixels
+    /// stay transparent black.
     pub fn vignette(&mut self, strength: f32, feather: f32) {
-        if !strength.is_finite() || !feather.is_finite() {
+        if !(0.0..=1.0).contains(&strength) || !(0.0..=1.0).contains(&feather) {
             return;
         }
-        let strength = strength.clamp(0.0, 1.0);
-        let feather = feather.clamp(0.0, 1.0);
         if strength == 0.0 || !self.buffer_matches() {
             return;
         }
@@ -2164,14 +2308,17 @@ impl Canvas {
         }
     }
 
-    /// Pixelate: replace each `block`x`block` tile (clamped
-    /// to 2..=256; edge tiles are smaller) with its
+    /// Pixelate: replace each `block`x`block` tile (block
+    /// in 2..=256, else refused, proof21; edge tiles are
+    /// smaller) with its
     /// premultiplied average colour, like `blur`'s averaging,
     /// so transparent pixels' stored RGB cannot tint a tile.
     /// A fully transparent tile stays transparent black.
     /// Also `Adjustment::Pixelate`.
     pub fn pixelate(&mut self, block: u32) {
-        let block = block.clamp(2, 256);
+        if !(2..=256).contains(&block) {
+            return;
+        }
         let (w, h) = (self.width, self.height);
         if !self.buffer_matches() {
             return;
@@ -2196,10 +2343,10 @@ impl Canvas {
                         sums[4] += 1;
                     }
                 }
-                let fill = if sums[0] == 0 {
+                let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255);
+                let fill = if a == 0 {
                     0
                 } else {
-                    let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255);
                     let chan = |v: u64| ((v + sums[0] / 2) / sums[0]).min(255);
                     ((a as u32) << 24)
                         | ((chan(sums[1]) as u32) << 16)
@@ -2262,7 +2409,10 @@ impl History {
         }
         loop {
             let total = Self::bytes(&self.undo).saturating_add(Self::bytes(&self.redo));
-            if total <= self.cap_bytes || self.undo.len() + self.redo.len() <= 1 {
+            // The byte cap is exact (proof21): a single
+            // snapshot larger than the cap is dropped, not
+            // retained as a budget exception.
+            if total <= self.cap_bytes || (self.undo.is_empty() && self.redo.is_empty()) {
                 break;
             }
             if !self.undo.is_empty() {
@@ -2272,13 +2422,21 @@ impl History {
             }
         }
     }
-    /// Snapshot before a change; clears the redo stack.
+    /// Snapshot before a change; clears the redo stack. An
+    /// inconsistent canvas is not snapshotted (proof21):
+    /// undoing onto hostile geometry is not a state.
     pub fn push(&mut self, current: &Canvas) {
+        if !current.is_consistent() {
+            return;
+        }
         self.undo.push(current.clone());
         self.redo.clear();
         self.trim();
     }
     pub fn undo(&mut self, current: &mut Canvas) -> bool {
+        if !current.is_consistent() {
+            return false;
+        }
         match self.undo.pop() {
             Some(prev) => {
                 self.redo.push(current.clone());
@@ -2290,6 +2448,9 @@ impl History {
         }
     }
     pub fn redo(&mut self, current: &mut Canvas) -> bool {
+        if !current.is_consistent() {
+            return false;
+        }
         match self.redo.pop() {
             Some(next) => {
                 self.undo.push(current.clone());
@@ -2349,6 +2510,9 @@ pub fn encode_bmp(canvas: &Canvas) -> Vec<u8> {
     for y in (0..h).rev() {
         for x in 0..w {
             let px = canvas.pixels[(y * w + x) as usize];
+            // Alpha-0 stored RGB is invisible; do not write
+            // it into the file as a colour (proof21).
+            let px = if px >> 24 == 0 { 0 } else { px };
             out.extend_from_slice(&[
                 (px & 0xff) as u8,
                 ((px >> 8) & 0xff) as u8,
@@ -3217,14 +3381,12 @@ mod tests {
         assert!(Canvas::from_pixels(0, 4, Vec::new()).is_none());
         assert!(Canvas::from_pixels(4, 4, vec![0; 15]).is_none());
         assert!(Canvas::from_pixels(4, 4, vec![0; 16]).is_some());
-        // Resize past the cap clamps instead of panicking on
-        // the unclamped copy stride, and keeps top-left pixels.
+        // Resize past the cap refuses unmutated (proof21).
         let mut c = Canvas::new(4, 4, WHITE);
         c.set(0, 0, RED);
         c.resize(100_000, 2, BLACK);
-        assert_eq!((c.width, c.height), (MAX_CANVAS_DIM, 2));
+        assert_eq!((c.width, c.height), (4, 4));
         assert_eq!(c.get(0, 0), Some(RED));
-        assert_eq!(c.get(100, 1), Some(BLACK));
     }
 
     #[test]
@@ -3288,10 +3450,141 @@ mod tests {
         let changed = c.flood_fill(4, 0, RED, 0);
         assert_eq!(changed, 10);
         assert_eq!(c.get(0, 4), Some(WHITE));
-        // Fill colour within tolerance of the seed still
-        // terminates and fills the whole region exactly once.
+    }
+
+    #[test]
+    fn flood_fill_stays_inside_an_enclosed_region() {
+        let mut c = Canvas::from_pixels(
+            6,
+            6,
+            [
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, BLACK, WHITE, WHITE, BLACK, WHITE],
+                [WHITE, BLACK, WHITE, WHITE, BLACK, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        assert_eq!(c.flood_fill(2, 2, RED, 0), 4, "2×2 interior");
+        assert_eq!(
+            c.pixels,
+            [
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, BLACK, RED, RED, BLACK, WHITE],
+                [WHITE, BLACK, RED, RED, BLACK, WHITE],
+                [WHITE, BLACK, BLACK, BLACK, BLACK, WHITE],
+                [WHITE, WHITE, WHITE, WHITE, WHITE, WHITE],
+            ]
+            .concat(),
+            "only the interior should change"
+        );
+    }
+
+    #[test]
+    fn flood_fill_four_connected_cannot_leak_through_a_diagonal_gap() {
+        let mut rows = [
+            [WHITE, WHITE, WHITE, WHITE, WHITE],
+            [WHITE, WHITE, BLACK, BLACK, WHITE],
+            [WHITE, BLACK, WHITE, BLACK, WHITE],
+            [WHITE, BLACK, BLACK, BLACK, WHITE],
+            [WHITE, WHITE, WHITE, WHITE, WHITE],
+        ];
+        let mut c = Canvas::from_pixels(5, 5, rows.concat()).unwrap();
+
+        // The missing corner (1, 1) touches the seed (2, 2) only diagonally.
+        assert_eq!(c.flood_fill(2, 2, RED, 0), 1, "diagonal gap");
+        let mut expected = rows;
+        expected[2][2] = RED;
+        assert_eq!(c.pixels, expected.concat(), "diagonal gap must stay white");
+
+        // Move the gap one pixel so it shares an edge with the seed.
+        rows[1].swap(1, 2);
+        let mut c = Canvas::from_pixels(5, 5, rows.concat()).unwrap();
+        assert_eq!(c.flood_fill(2, 2, RED, 0), 18, "orthogonal gap");
+        assert_eq!(
+            c.pixels,
+            [
+                [RED, RED, RED, RED, RED],
+                [RED, BLACK, RED, BLACK, RED],
+                [RED, BLACK, RED, BLACK, RED],
+                [RED, BLACK, BLACK, BLACK, RED],
+                [RED, RED, RED, RED, RED],
+            ]
+            .concat(),
+            "the fill should reach the exterior through the orthogonal gap"
+        );
+    }
+
+    #[test]
+    fn flood_fill_seed_on_boundary_recolours_the_boundary() {
+        let mut c = Canvas::from_pixels(
+            4,
+            4,
+            [
+                [BLACK, BLACK, BLACK, BLACK],
+                [BLACK, WHITE, WHITE, BLACK],
+                [BLACK, WHITE, WHITE, BLACK],
+                [BLACK, BLACK, BLACK, BLACK],
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        assert_eq!(c.flood_fill(0, 1, RED, 0), 12, "boundary pixels");
+        assert_eq!(
+            c.pixels,
+            [
+                [RED, RED, RED, RED],
+                [RED, WHITE, WHITE, RED],
+                [RED, WHITE, WHITE, RED],
+                [RED, RED, RED, RED],
+            ]
+            .concat(),
+            "the enclosed pixels should stay white"
+        );
+    }
+
+    #[test]
+    fn flood_fill_tolerance_is_inclusive_per_channel_and_seed_relative() {
+        const FIRST_STEP: u32 = 0xff0a_0503;
+        const SECOND_STEP: u32 = 0xff14_0a06;
+        // Red sets the threshold at 10 for one step and 20 from the seed
+        // to the last pixel. Green and blue also change along the ramp.
+        for (tolerance, count, expected) in [
+            (9, 1, [RED, FIRST_STEP, SECOND_STEP]),
+            (10, 2, [RED, RED, SECOND_STEP]),
+            (11, 2, [RED, RED, SECOND_STEP]),
+        ] {
+            let mut c = Canvas::from_pixels(3, 1, vec![BLACK, FIRST_STEP, SECOND_STEP]).unwrap();
+            assert_eq!(
+                c.flood_fill(0, 0, RED, tolerance),
+                count,
+                "tolerance {tolerance}"
+            );
+            assert_eq!(c.pixels, expected, "ramp at tolerance {tolerance}");
+        }
+    }
+
+    #[test]
+    fn flood_fill_reaches_all_edges_with_replacement_inside_tolerance() {
+        // The replacement remains eligible under the seed-relative threshold.
         let mut c = Canvas::new(30, 30, 0xff64_6464);
-        assert_eq!(c.flood_fill(15, 15, 0xff6e_6e6e, 20), 900);
+        let replacement = 0xff6e_6e6e;
+        assert_eq!(c.flood_fill(15, 15, replacement, 20), 900, "entire canvas");
+        assert_eq!(c.pixels, vec![replacement; 900], "all edges and interior");
+    }
+
+    #[test]
+    fn flood_fill_single_pixel_counts_only_actual_changes() {
+        let mut c = Canvas::new(1, 1, WHITE);
+        assert_eq!(c.flood_fill(0, 0, RED, 0), 1, "first fill");
+        assert_eq!(c.flood_fill(0, 0, RED, 0), 0, "same-colour refill");
+        assert_eq!(c.pixels, [RED], "single pixel after refill");
     }
 
     #[test]
@@ -3315,9 +3608,9 @@ mod tests {
         c.adjust_brightness_contrast(f32::NAN, 1.0);
         c.adjust_saturation(f32::INFINITY);
         assert!(c.pixels.iter().all(|p| *p == RED));
-        // Colour math sanitises NaN.
-        assert_eq!(lerp_color(BLACK, WHITE, f32::NAN), BLACK);
-        assert_eq!(hsv_to_argb(f32::NAN, f32::NAN, f32::NAN), BLACK);
+        // Colour math refuses NaN (0 sentinel, proof21).
+        assert_eq!(lerp_color(BLACK, WHITE, f32::NAN), 0);
+        assert_eq!(hsv_to_argb(f32::NAN, f32::NAN, f32::NAN), 0);
     }
 
     #[test]
@@ -3334,13 +3627,12 @@ mod tests {
         assert_eq!(c.pixels[1], 0x8081_8181);
         assert_eq!(c.pixels[2], 0xffff_ffff);
         assert_eq!(c.pixels[3], 0xffff_ffff);
-        // Inverted/equal points normalize instead of dividing
-        // by zero; non-finite refuses outright.
+        // Inverted/equal/non-finite points refuse (proof21).
         let mut c = Canvas::new(1, 1, 0xff80_8080);
         c.adjust_levels(f32::NAN, 1.0);
         assert_eq!(c.pixels[0], 0xff80_8080);
         c.adjust_levels(0.9, 0.1);
-        assert_eq!(c.pixels[0] & 0xff, 0, "white clamped above black");
+        assert_eq!(c.pixels[0], 0xff80_8080, "inverted levels refuse");
         // Gamma: 1.0 identity, >1 brightens midtones, <1 darkens.
         let mut c = Canvas::new(1, 1, 0xff40_4040);
         c.adjust_gamma(1.0);
@@ -3361,10 +3653,10 @@ mod tests {
         assert_eq!(c.pixels[0], 0xff00_55_aa);
         assert_eq!(c.pixels[1], 0xff00_aa_ff);
         assert_eq!(c.pixels[2], 0x8000_0000);
-        // Out-of-range counts clamp (0 -> 2 levels).
+        // Out-of-range counts refuse (proof21).
         let mut c = Canvas::new(1, 1, 0xffc8_c8_c8);
         c.posterize(0);
-        assert_eq!(c.pixels[0], 0xffff_ffff);
+        assert_eq!(c.pixels[0], 0xffc8_c8_c8);
         // Threshold by luma, alpha preserved.
         let mut c = Canvas::from_pixels(3, 1, vec![0xff00_0000, 0x80ff_ffff, 0xff80_8080]).unwrap();
         c.threshold(128);
@@ -3448,10 +3740,14 @@ mod tests {
         assert_eq!(c.pixels[1], 0xff80_8080);
         assert_eq!(c.pixels[2], 0xff00_00ff, "partial tile is itself");
         let mut c = Canvas::from_pixels(2, 1, vec![0x00ff_0000, WHITE]).unwrap();
-        c.pixelate(0);
+        c.pixelate(2);
         assert_eq!(c.pixels[0], c.pixels[1]);
         assert!(c.pixels[0] >> 24 < 255, "alpha averaged");
         assert_eq!(c.pixels[0] & 0xff, 255, "no transparent-red tint");
+        // Block 0 refuses unmutated (proof21).
+        let mut c = Canvas::from_pixels(2, 1, vec![0x00ff_0000, WHITE]).unwrap();
+        c.pixelate(0);
+        assert_eq!(c.pixels, vec![0x00ff_0000, WHITE]);
     }
 
     #[test]
@@ -3644,10 +3940,11 @@ mod tests {
         let mut c = hostile();
         c.resize_anchored(6, 6, BLACK, 1, 1);
         assert_eq!(c.get(1, 1), Some(RED));
-        // Resamplers refuse inconsistent sources like `scaled`.
-        assert_eq!(hostile().rotated(30.0).pixels, vec![0]);
-        assert_eq!(hostile().skewed(true, 20.0).pixels, vec![0]);
-        assert_eq!(hostile().scaled(2, 2).pixels, vec![0]);
+        // Resamplers refuse inconsistent sources like
+        // `scaled`: empty canvas, not a 1x1 fake (proof21).
+        assert!(hostile().rotated(30.0).pixels.is_empty());
+        assert!(hostile().skewed(true, 20.0).pixels.is_empty());
+        assert!(hostile().scaled(2, 2).pixels.is_empty());
         // Paste of a hostile-dimension source is clipped to
         // the destination intersection, not iterated forever.
         let src = Canvas {
@@ -3754,7 +4051,9 @@ mod tests {
             assert!(oa >= sa && oa >= da, "alpha {da} {sa} -> {oa}");
             assert!(oa <= 255);
             if sa == 0 {
-                assert_eq!(out, dst);
+                // Over nothing, dst survives; clear-over-clear
+                // canonicalises to 0 (proof21).
+                assert_eq!(out, if da == 0 { 0 } else { dst });
             }
             if sa == 255 {
                 assert_eq!(out, src);
@@ -3777,12 +4076,13 @@ mod tests {
                     );
                 }
             }
-            // Lerp endpoints and NaN gate.
-            assert_eq!(lerp_color(dst, src, 0.0), dst);
-            assert_eq!(lerp_color(dst, src, 1.0), src);
-            assert_eq!(lerp_color(dst, src, f32::NAN), dst);
-            assert_eq!(lerp_color(dst, src, f32::INFINITY), src);
-            assert_eq!(lerp_color(dst, src, f32::NEG_INFINITY), dst);
+            // Lerp endpoints (alpha-0 endpoints canonicalise
+            // to 0); out-of-range t refuses (proof21).
+            assert_eq!(lerp_color(dst, src, 0.0), if da == 0 { 0 } else { dst });
+            assert_eq!(lerp_color(dst, src, 1.0), if sa == 0 { 0 } else { src });
+            assert_eq!(lerp_color(dst, src, f32::NAN), 0);
+            assert_eq!(lerp_color(dst, src, f32::INFINITY), 0);
+            assert_eq!(lerp_color(dst, src, f32::NEG_INFINITY), 0);
         }
     }
 
@@ -3863,19 +4163,13 @@ mod tests {
                 let mean = hist.mean_luma();
                 assert!(mean >= lo as f32 && mean <= hi as f32);
             }
-            // Non-finite clip refuses without mutating; hostile
-            // finite clips clamp to the documented range.
-            for clip in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            // Out-of-range clip refuses without mutating
+            // (proof21).
+            for clip in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 9.0, -3.0] {
                 let mut c = base.clone();
                 assert_eq!(c.auto_levels(clip), None);
                 assert_eq!(c.pixels, base.pixels);
             }
-            let (mut a, mut b) = (base.clone(), base.clone());
-            assert_eq!(a.auto_levels(9.0), b.auto_levels(0.25));
-            assert_eq!(a.pixels, b.pixels);
-            let (mut a, mut b) = (base.clone(), base.clone());
-            assert_eq!(a.auto_levels(-3.0), b.auto_levels(0.0));
-            assert_eq!(a.pixels, b.pixels);
             // Alpha always preserved by the stretch.
             let mut c = base.clone();
             if let Some((lo, hi)) = c.auto_levels(0.05) {
@@ -3924,15 +4218,14 @@ mod tests {
             assert_eq!(base.rotated(0.0).pixels, base.pixels);
             assert_eq!(base.skewed(true, 0.0).pixels, base.pixels);
             assert_eq!(base.skewed(false, 0.0).pixels, base.pixels);
-            // Hostile resample parameters refuse to 1x1.
-            assert_eq!(base.rotated(f32::NAN).pixels, vec![0]);
-            assert_eq!(base.rotated(f32::INFINITY).pixels, vec![0]);
-            assert_eq!(base.skewed(true, 80.0).pixels, vec![0]);
-            assert_eq!(base.skewed(false, -179.0).pixels, vec![0]);
-            // Scaled dimensions clamp, never zero/huge.
+            // Hostile resample parameters refuse to the
+            // empty canvas (proof21).
+            assert!(base.rotated(f32::NAN).pixels.is_empty());
+            assert!(base.rotated(f32::INFINITY).pixels.is_empty());
+            assert!(base.skewed(true, 80.0).pixels.is_empty());
+            assert!(base.skewed(false, -179.0).pixels.is_empty());
             let s = base.scaled(0, u32::MAX);
-            assert_eq!(s.width, 1);
-            assert_eq!(s.height, MAX_CANVAS_DIM);
+            assert_eq!((s.width, s.height), (0, 0));
         }
     }
 
@@ -4042,12 +4335,12 @@ mod tests {
             assert_eq!(hsv_to_argb(h + 360.0, s, val), back);
             assert_eq!(hsv_to_argb(h - 720.0, s, val), back);
         }
-        assert_eq!(hsv_to_argb(f32::NAN, f32::NAN, f32::NAN), 0xff00_0000);
-        assert_eq!(hsv_to_argb(f32::INFINITY, 9.0, 9.0), 0xffff_0000);
-        assert_eq!(rgb_to_hsv(u32::MAX, u32::MAX, u32::MAX), (0.0, 0.0, 1.0));
-        for harmony in harmonies(0x0012_3456) {
-            assert_eq!(harmony >> 24, 0xff);
-        }
+        // Hostile HSV refuses (proof21).
+        assert_eq!(hsv_to_argb(f32::NAN, f32::NAN, f32::NAN), 0);
+        assert_eq!(hsv_to_argb(f32::INFINITY, 9.0, 9.0), 0);
+        let (h, s, v) = rgb_to_hsv(u32::MAX, u32::MAX, u32::MAX);
+        assert!(h.is_nan() && s.is_nan() && v.is_nan());
+        assert_eq!(harmonies(0x0012_3456), [0; 5]);
     }
 
     #[test]
@@ -4067,32 +4360,33 @@ mod tests {
             f(&mut c);
             assert_eq!(c.pixels, base.pixels);
         }
-        // Extreme finite parameters clamp to the documented
-        // endpoints and preserve alpha.
-        let pairs: [(fn(&mut Canvas), fn(&mut Canvas)); 5] = [
-            (
-                |c| c.adjust_brightness_contrast(9.0, 99.0),
-                |c| c.adjust_brightness_contrast(1.0, 3.0),
-            ),
-            (|c| c.adjust_saturation(1.0e9), |c| c.adjust_saturation(4.0)),
-            (|c| c.adjust_gamma(1.0e9), |c| c.adjust_gamma(10.0)),
-            (|c| c.posterize(0), |c| c.posterize(2)),
-            (|c| c.threshold(u32::MAX), |c| c.threshold(255)),
-        ];
-        for (hostile, clamped) in pairs {
-            let (mut a, mut b) = (base.clone(), base.clone());
+        // Extreme finite parameters refuse unmutated
+        // (proof21).
+        for hostile in [
+            (|c: &mut Canvas| c.adjust_brightness_contrast(9.0, 99.0)) as fn(&mut Canvas),
+            |c| c.adjust_saturation(1.0e9),
+            |c| c.adjust_gamma(1.0e9),
+            |c| c.posterize(0),
+            |c| c.threshold(u32::MAX),
+        ] {
+            let mut a = base.clone();
             hostile(&mut a);
-            clamped(&mut b);
-            assert_eq!(a.pixels, b.pixels);
-            for (before, after) in base.pixels.iter().zip(&a.pixels) {
-                assert_eq!(before >> 24, after >> 24, "alpha changed");
-            }
+            assert_eq!(a.pixels, base.pixels);
         }
-        // Invert is an involution; grayscale is idempotent.
+        // Invert is an involution on visible pixels; fully
+        // transparent pixels canonicalise to transparent
+        // black on the first pass (proof round 5), so the
+        // round trip lands on the canonicalised base.
+        // Grayscale is idempotent.
         let mut c = base.clone();
         c.invert();
         c.invert();
-        assert_eq!(c.pixels, base.pixels);
+        let canonical: Vec<u32> = base
+            .pixels
+            .iter()
+            .map(|&px| if px >> 24 == 0 { 0 } else { px })
+            .collect();
+        assert_eq!(c.pixels, canonical);
         let mut c = base.clone();
         c.grayscale();
         let once = c.pixels.clone();

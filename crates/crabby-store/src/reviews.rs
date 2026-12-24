@@ -144,7 +144,10 @@ fn valid_text(text: &str, max: usize, what: &str) -> Result<(), String> {
             "review {what} is over {max} chars; refusing, not truncating"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("review {what} holds control characters"));
     }
     Ok(())
@@ -399,8 +402,38 @@ impl Reviews {
             valid_text(&review.author, MAX_AUTHOR_CHARS, "author")?;
             valid_text(&review.title, MAX_TITLE_CHARS, "title")?;
             valid_text(&review.body, MAX_BODY_CHARS, "body")?;
+            // Canonical numeric spellings only, as encode emits.
+            if review.stars.to_string() != parts[3]
+                || review.at_unix.to_string() != parts[6]
+                || review.helpful.to_string() != parts[8]
+            {
+                return Err(format!("review record {line:?} is not canonical"));
+            }
+            // The id is deterministic; a hand-written id (with
+            // escaped newlines or another author/time) is not a
+            // review submit() could have minted.
+            let slug = author_slug(&review.author);
+            if slug.is_empty()
+                || review.id != format!("{}#{}#{}", review.app_id, slug, review.at_unix)
+            {
+                return Err(format!("review record {line:?} has a spoofed id"));
+            }
             if reviews.entries.iter().any(|r| r.id == review.id) {
                 return Err(format!("reviews file duplicates {:?}", review.id));
+            }
+            // One active review per author per app, as submit
+            // enforces; decode must not smuggle a second.
+            if review.state != ReviewState::Rejected
+                && reviews.entries.iter().any(|r| {
+                    r.app_id.eq_ignore_ascii_case(&review.app_id)
+                        && r.author.eq_ignore_ascii_case(&review.author)
+                        && r.state != ReviewState::Rejected
+                })
+            {
+                return Err(format!(
+                    "reviews file repeats an active review by {:?} for {}",
+                    review.author, review.app_id
+                ));
             }
             reviews.entries.push(review);
         }
@@ -416,19 +449,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| format!("bad escape %{hex} in reviews file"))?;
-            out.push(byte as char);
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
+    crate::unesc_canonical(text, false)
 }
 
 pub fn reviews_path(home: &Path) -> PathBuf {
@@ -462,6 +483,12 @@ pub fn load_reviews(home: &Path) -> Result<Option<Reviews>, String> {
 }
 
 pub fn save_reviews(home: &Path, reviews: &Reviews) -> Result<PathBuf, String> {
+    let encoded = reviews.encode();
+    match Reviews::decode(&encoded) {
+        Ok(round_trip) if round_trip == *reviews => {}
+        Ok(_) => return Err("reviews do not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("reviews are invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = reviews_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -488,8 +515,7 @@ pub fn save_reviews(home: &Path, reviews: &Reviews) -> Result<PathBuf, String> {
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(reviews.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -542,6 +568,39 @@ mod tests {
             .submit("com.crabbyfiles.notes", "Bo", 6, "T", "B", 102)
             .is_err());
         assert!(reviews.submit("bad id!", "Bo", 3, "T", "B", 102).is_err());
+    }
+
+    #[test]
+    fn proof51_decode_identity_escapes_and_numbers_are_strict() {
+        // The id is deterministic (<app>#<author-slug>#<at>);
+        // a hand-written id (here with an escaped newline that
+        // would spoof report lines) is not a review submit()
+        // could have minted.
+        let spoofed =
+            "crabby-store-reviews v1\nreview: evil%0Afake|com.example.app|Ada|5|T|B|1|approved|0\n";
+        assert!(Reviews::decode(spoofed).is_err());
+        // Two active reviews by one author for one app: submit
+        // refuses, so decode must too.
+        let dup_active = "crabby-store-reviews v1\n\
+                          review: com.example.app#ada#1|com.example.app|Ada|5|T|B|1|approved|0\n\
+                          review: com.example.app#ada#2|com.example.app|ada|1|T|B|2|pending|0\n";
+        assert!(Reviews::decode(dup_active).is_err());
+        // Non-canonical numbers.
+        let bad_num = "crabby-store-reviews v1\nreview: com.example.app#ada#1|com.example.app|Ada|+05|T|B|1|approved|0\n";
+        assert!(Reviews::decode(bad_num).is_err());
+        // Percent escapes are canonical-only (proof76): esc()
+        // stores é raw and never emits %C3%A9, so the escaped
+        // form is a record the writer could not have minted.
+        let escaped = "crabby-store-reviews v1\nreview: com.example.app#caf#1|com.example.app|caf%C3%A9|5|T|B|1|approved|0\n";
+        assert!(Reviews::decode(escaped).is_err());
+        let raw = "crabby-store-reviews v1\nreview: com.example.app#caf#1|com.example.app|café|5|T|B|1|approved|0\n";
+        let decoded = Reviews::decode(raw).unwrap();
+        assert_eq!(decoded.entries[0].author, "café");
+        let invalid = "crabby-store-reviews v1\nreview: com.example.app#ada#1|com.example.app|Ad%FFa|5|T|B|1|approved|0\n";
+        assert!(Reviews::decode(invalid).is_err());
+        // Format chars in author/title spoof identity/verdicts.
+        let bidi = "crabby-store-reviews v1\nreview: com.example.app#ada#1|com.example.app|Ada\u{202e}|5|T|B|1|approved|0\n";
+        assert!(Reviews::decode(bidi).is_err());
     }
 
     #[test]

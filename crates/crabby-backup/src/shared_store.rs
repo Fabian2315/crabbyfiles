@@ -293,16 +293,18 @@ pub fn plan_shared_store(
             "{total_refs} chunk references exceeds the {MAX_SHARED_CHUNK_REFS} cap"
         ));
     }
-    let mut seen_jobs: BTreeSet<&str> = BTreeSet::new();
+    // Case-fold duplicates too: job folders collide on
+    // case-insensitive filesystems (proof100).
+    let mut seen_jobs: BTreeSet<String> = BTreeSet::new();
     for inv in inventories {
         if inv.job_id.is_empty() || inv.job_id.len() > MAX_SHARED_JOB_ID_LEN {
             blockers.push(format!("invalid job id {:?}", inv.job_id));
-        } else if !seen_jobs.insert(inv.job_id.as_str()) {
+        } else if !seen_jobs.insert(inv.job_id.to_ascii_lowercase()) {
             blockers.push(format!("duplicate job id {:?}", inv.job_id));
         }
-        if inv.job_id.chars().any(|c| c.is_control()) {
+        if inv.job_id.chars().any(|c| c.is_control()) || crate::has_invisible_format(&inv.job_id) {
             blockers.push(format!(
-                "job id {:?} contains control characters",
+                "job id {:?} contains control or invisible format characters",
                 inv.job_id
             ));
         }
@@ -683,6 +685,7 @@ fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
         .to_string_lossy()
         .chars()
         .any(|c| c == '|' || c.is_control())
+        || crate::has_invisible_format(&shared_store.to_string_lossy())
     {
         return invalid(
             "shared store path cannot be recorded in the marker (contains | or control characters)",

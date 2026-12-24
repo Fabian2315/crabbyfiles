@@ -185,7 +185,7 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
 /// double quotes group, backslash escapes the next character
 /// (inside quotes only `"`, `` ` ``, `$`, `\` are escapable; other
 /// backslashes stay literal). Field codes `%f %F %u %U %i %c %k`
-/// (and any other `%x`) are stripped — Crabby has no file/URL/
+/// are stripped (unknown codes refused) — Crabby has no file/URL/
 /// icon to substitute, and inventing one would be worse; `%%`
 /// becomes a literal `%`. An argument that becomes empty after
 /// stripping is dropped, unless it was explicitly quoted
@@ -240,8 +240,8 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             ' ' if !in_quotes => {
                 if has_cur {
                     args.push((std::mem::take(&mut cur), cur_quoted));
-                    cur_quoted = false;
                     has_cur = false;
+                    cur_quoted = false;
                 }
             }
             c => {
@@ -265,7 +265,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     // into the program slot -- that runs a binary the session
     // file never named as its program.
     let mut out: Vec<String> = Vec::new();
-    for (i, (arg, was_quoted)) in args.into_iter().enumerate() {
+    for (index, (arg, quoted)) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
         let mut stripped_code = false;
         let mut stripped_in_option_name = false;
@@ -274,13 +274,14 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             if c == '%' {
                 match chars.next() {
                     Some('%') => cleaned.push('%'),
-                    Some(code) if code.is_ascii_alphabetic() => {
-                        // %f %F %u %U %i %c %k and unknown codes:
-                        // stripped, never substituted with a guess.
-                        // In the program slot stripping repairs a
-                        // different program name (proof14): refuse.
-                        if i == 0 {
-                            return Err("session Exec program carries a field code".into());
+                    Some(code) if matches!(code, 'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k') => {
+                        // Known field codes are stripped, never
+                        // substituted with a guess — but inside
+                        // the program token a code would mint a
+                        // different program name, so refuse
+                        // (proof14).
+                        if index == 0 {
+                            return Err("session Exec program contains a % field code".into());
                         }
                         stripped_code = true;
                         // A code stripped from the option-name
@@ -292,6 +293,8 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                             stripped_in_option_name = true;
                         }
                     }
+                    // Unknown codes (%x, %1) are not silently
+                    // stripped into a different argv.
                     _ => return Err("session Exec has a malformed % field code".into()),
                 }
             } else {
@@ -316,26 +319,25 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                 return Err("session Exec field code manufactures an option-like argument".into());
             }
         }
-        if cleaned.is_empty() {
-            if i == 0 {
+        if cleaned.is_empty() && !quoted {
+            // An empty/field-code first token must not promote
+            // the next argument into the program position. An
+            // explicitly quoted "" is a real empty argument and
+            // is preserved below, not dropped (proof15).
+            if index == 0 {
                 return Err("session Exec program is empty after field-code stripping".into());
             }
-            if was_quoted && stripped_code {
-                // `"%f"` is not `""`: stripping must not
-                // manufacture an empty argv entry the
-                // session file never wrote (proof17).
-                return Err(
-                    "session Exec quoted field code would manufacture an empty argument".into(),
-                );
-            }
-            if was_quoted {
-                // Explicit `""`: a real empty argv entry.
-                // Preserve it rather than shifting the
-                // remaining arguments (proof15).
-                out.push(cleaned);
-            }
-            // Unquoted empty = a bare stripped field code:
-            // dropped, as before.
+            // Unquoted empty handled above; quoted empty
+            // falls through to the checks below.
+        } else if cleaned.is_empty() && quoted && stripped_code {
+            // `"%f"` is not `""`: stripping must not
+            // manufacture an empty argv entry the
+            // session file never wrote (proof17).
+            return Err(
+                "session Exec quoted field code would manufacture an empty argument".into(),
+            );
+        } else if index == 0 && cleaned.is_empty() {
+            return Err("session Exec program is empty after field-code stripping".into());
         } else {
             out.push(cleaned);
         }
@@ -347,7 +349,21 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         return Err("session Exec has too many arguments".into());
     }
     let program = &out[0];
-    let program_ok = !program.starts_with('-')
+    let program_ok = program
+        .rsplit('/')
+        .next()
+        .map(|base| {
+            base.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && base
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or(false)
+        && !program.starts_with('-')
+        && program.rsplit('/').next() != Some("env")
         && !is_wrapper_program(program)
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
@@ -395,14 +411,25 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     {
         return Err("session command argument is not clean".into());
     }
-    // `env` injects loader/identity variables around
-    // greetd's env validation; refused here too, not only
-    // in parse_exec_argv. Same for an assignment-shaped
-    // (`foo=bar`) program name (proof17): resolving must
-    // not resurrect what parse_exec_argv refuses, even
-    // when such an executable file exists.
-    if is_wrapper_program(program) || program.starts_with('-') || program.contains('=') {
-        return Err("session program wrapper/env/loader/assignment-shaped name is refused".into());
+    // Same plain-program shape parse_exec_argv enforces, for
+    // hand-built argv too: `env` would inject variables around
+    // greetd's env validation, `-evil`/`a=b` are not programs.
+    let base = program.rsplit('/').next().unwrap_or("");
+    let shape_ok = base != "env"
+        && !program.contains('=')
+        && base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && base
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    if !shape_ok || is_wrapper_program(program) || program.starts_with('-') {
+        return Err("session program is not a plain program/path".into());
     }
     if program.starts_with('/') {
         // Absolute is not ready: it must be a clean path to a
@@ -494,10 +521,25 @@ fn is_executable_file(path: &Path) -> bool {
 /// wholesale from the greeter environment.
 pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
     let mut env = Vec::new();
-    // Only a known picker locale becomes LANG: a
-    // character-class check let "..." / "@" through as a
-    // session locale (proof19).
-    if LOCALES.iter().any(|l| l.code == locale_code) {
+    // Only a known picker locale becomes LANG (proof19),
+    // and it must also match main's canonical locale shape.
+    if LOCALES.iter().any(|l| l.code == locale_code)
+        && (!locale_code.is_empty()
+            && locale_code.len() <= 64
+            && locale_code
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && locale_code
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && !locale_code.contains("..")
+            && locale_code.matches('@').count() <= 1
+            && locale_code
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@')))
+    {
         env.push(format!("LANG={locale_code}"));
     }
     match kind {
@@ -957,34 +999,51 @@ pub fn xkb_args(code: &str) -> Option<Vec<String>> {
     Some(args.iter().map(|s| s.to_string()).collect())
 }
 
-/// Layout from `setxkbmap -query` output (`layout:     us`).
-pub fn parse_xkb_query(output: &str) -> Option<String> {
-    // Exactly one layout line with a single value: duplicates
-    // and multi-layout lists are ambiguous, and a junk prefix
-    // must not crowd the line out of a small cap.
-    if output.len() > 16_384 {
+/// One canonical `setxkbmap -query` line: `layout:`/`variant:`
+/// at column 0, spaces, one token value, nothing else. Padded
+/// keys, comma lists, trailing junk and CRLF are not query
+/// output and mint no readback proof.
+fn xkb_field<'a>(output: &'a str, key: &str) -> Option<Option<&'a str>> {
+    // Outer None: malformed/duplicate. Inner None: absent.
+    // Checked on the whole output: lines() strips a trailing
+    // CR, which would launder CRLF into query shape.
+    if output.len() > 16_384 || output.contains('\r') {
         return None;
     }
-    let mut found: Option<String> = None;
+    let mut found: Option<&str> = None;
+    let mut seen = false;
     for line in output.lines() {
-        let Some(rest) = line.trim().strip_prefix("layout:") else {
+        if line.contains('\r') {
+            return None;
+        }
+        let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) else {
             continue;
         };
-        if found.is_some() {
+        if seen {
             return None;
         }
-        let layout = rest.trim();
-        if layout.is_empty()
-            || layout.len() > 32
-            || !layout
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        {
-            return None;
+        seen = true;
+        let value = rest.strip_prefix(' ').map(|r| r.trim_start_matches(' '));
+        match value {
+            Some(v)
+                if !v.is_empty()
+                    && v.len() <= 32
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) =>
+            {
+                found = Some(v);
+            }
+            _ => return None,
         }
-        found = Some(layout.to_string());
     }
-    found
+    Some(found)
+}
+
+/// Layout from `setxkbmap -query` output (`layout:     us`).
+/// Exactly one canonical layout line: duplicates/conflicts
+/// are ambiguous evidence, not first-wins proof.
+pub fn parse_xkb_query(output: &str) -> Option<String> {
+    xkb_field(output, "layout")?.map(str::to_string)
 }
 
 /// Verify `setxkbmap -query` output actually shows the
@@ -1000,39 +1059,13 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
         "es" => ("es", None),
         _ => return Err(format!("no setxkbmap mapping for keyboard {code}")),
     };
-    // Ambiguous output is not proof: exactly one layout line
-    // and at most one variant line, each a single value. A
-    // multi-layout list ("us,de") means the requested layout
-    // is not the sole active one, duplicate lines make
-    // first-vs-last-wins a guess, and a comma variant list
-    // is likewise not the single requested variant. The
-    // whole output is scanned (bounded), so a duplicate
-    // cannot hide past a line cap either.
-    if output.len() > 16_384 {
-        return Err("setxkbmap -query output is oversized".into());
-    }
-    let mut layout: Option<String> = None;
-    let mut variant: Option<String> = None;
-    let mut seen_variant = false;
-    for line in output.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("layout:") {
-            if layout.is_some() {
-                return Err("setxkbmap -query output has duplicate layout lines".into());
-            }
-            layout = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("variant:") {
-            if seen_variant {
-                return Err("setxkbmap -query output has duplicate variant lines".into());
-            }
-            seen_variant = true;
-            let v = rest.trim();
-            if !v.is_empty() {
-                variant = Some(v.to_string());
-            }
-        }
-    }
-    let layout = layout.ok_or_else(|| "setxkbmap -query output had no layout".to_string())?;
+    let layout = parse_xkb_query(output)
+        .ok_or_else(|| "setxkbmap -query output had no single canonical layout".to_string())?;
+    // Variant judged whole too: duplicate, empty or comma-list
+    // variant lines are not proof the requested variant applied.
+    let variant = xkb_field(output, "variant")
+        .ok_or_else(|| "setxkbmap -query output had a malformed variant".to_string())?
+        .map(str::to_string);
     if layout != want_layout || variant.as_deref() != want_variant {
         // Cap the echoed values: they are command output, not
         // trusted short identifiers.
@@ -1586,6 +1619,39 @@ mod proof14_tests {
 }
 
 #[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_exec_program_cannot_be_promoted() {
+        // Empty/field-code first token must not promote the next arg to program.
+        for bad in [
+            "\"\" evil",
+            "%f evil",
+            "%u /bin/sh",
+            "x\u{a0}--flag",
+            "+ --flag",
+            "... --flag",
+            "a. --flag",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?} must refuse");
+        }
+        assert_eq!(
+            parse_exec_argv("crabby-shell --flag").unwrap(),
+            ["crabby-shell", "--flag"]
+        );
+        // Locale must be locale-shaped, not punctuation soup.
+        assert!(build_session_env("..", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("-", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("en_US.UTF-8", SessionKind::Wayland)
+            .contains(&"LANG=en_US.UTF-8".to_string()));
+    }
+}
+
+#[cfg(test)]
 mod proof15_tests {
     use super::*;
     #[test]
@@ -1640,6 +1706,125 @@ mod proof15_tests {
         assert!(
             second_on.is_ok() && tracked_after == Some(pid) && !alive,
             "double-on not idempotent: result {second_on:?}, tracked {tracked_after:?} (was {pid}), alive after off: {alive}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_resolve_refuses_env_and_shape() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-resolve70-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["env", "-evil", "a=b", "crabby-shell"] {
+            let prog = dir.join(name);
+            std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(
+                resolve_program_in(&[name.to_string()], &[&dir]).is_err() || name == "crabby-shell",
+                "{name}"
+            );
+            assert!(
+                resolve_program_in(&[prog.to_string_lossy().into_owned()], &[&dir]).is_err()
+                    || name == "crabby-shell",
+                "abs {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_xkb_readback_judged_whole() {
+        // Pins.
+        assert!(verify_xkb_readback("de", "layout:     de\n").is_ok());
+        assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
+        // Duplicate/conflicting layout or variant lines: the
+        // first must not mint proof the requested layout applied.
+        for out in [
+            "layout:     de\nlayout:     us\n",
+            "layout:     us\nlayout:     de\n",
+            "layout:     de\nlayout:     de\n",
+        ] {
+            assert!(verify_xkb_readback("de", out).is_err(), "{out:?}");
+            assert_eq!(parse_xkb_query(out), None, "{out:?}");
+        }
+        for out in [
+            "layout:     us\nvariant:    intl\nvariant:    nodeadkeys\n",
+            "layout:     us\nvariant:    nodeadkeys\nvariant:    intl\n",
+            "layout:     us\nvariant:\nvariant:    intl\n",
+        ] {
+            assert!(verify_xkb_readback("us-intl", out).is_err(), "{out:?}");
+        }
+        // Multi-layout/variant comma lists are not the single
+        // requested layout/variant.
+        assert!(verify_xkb_readback("de", "layout:     de,us\n").is_err());
+        assert!(verify_xkb_readback("de", "layout:     de, us\n").is_err());
+        assert!(
+            verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl,nodeadkeys\n")
+                .is_err()
+        );
+        // Padded keys / CRLF / junk-suffixed values are not
+        // setxkbmap -query shape.
+        for out in [
+            " layout:     de\n",
+            "layout:de\n",
+            "layout:     de \n",
+            "layout:     de\r\n",
+            "layout:     de junk\n",
+        ] {
+            assert!(verify_xkb_readback("de", out).is_err(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn proof134_exec_argv_canonical_tokens() {
+        // Pins.
+        assert_eq!(
+            parse_exec_argv("crabby-shell --flag=value %f").unwrap(),
+            ["crabby-shell", "--flag=value"]
+        );
+        assert_eq!(
+            parse_exec_argv("crabby-shell \"a b\" %%").unwrap(),
+            ["crabby-shell", "a b", "%"]
+        );
+        // Unicode whitespace is not an Exec separator: it must
+        // not split a token into a different argv.
+        for bad in [
+            "crabby-shell\u{a0}--evil",
+            "crabby-shell\u{2003}--evil",
+            "crabby\u{a0}shell",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?}");
+        }
+        // A field code inside the program token must not mint a
+        // different program name; unknown codes are not silently
+        // stripped either.
+        for bad in [
+            "gnome%f-session",
+            "gnome%x-session",
+            "crabby-shell --opt=%x",
+            "crabby-shell %x",
+            "crabby-shell %1",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?}");
+        }
+        // An explicitly quoted empty argument is an argument,
+        // not dropped into a different argv.
+        assert_eq!(
+            parse_exec_argv("crabby-shell \"\" --flag").unwrap(),
+            ["crabby-shell", "", "--flag"]
         );
     }
 }

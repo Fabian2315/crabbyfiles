@@ -77,6 +77,9 @@ pub enum ImeError {
     CursorOutOfBounds { cursor: usize, chars: usize },
     TooManyCandidates { count: usize },
     CandidateTooLong { index: usize },
+    EmptyCandidate { index: usize },
+    SelectionOutOfBounds { selected: usize, count: usize },
+    PageSizeOutOfRange { page_size: usize },
     ControlCharacters,
     NoComposition,
     NoCandidates,
@@ -109,6 +112,18 @@ impl std::fmt::Display for ImeError {
             ImeError::CandidateTooLong { index } => {
                 write!(f, "candidate {index} too long (cap {MAX_CANDIDATE_CHARS})")
             }
+            ImeError::EmptyCandidate { index } => {
+                write!(f, "candidate {index} is empty")
+            }
+            ImeError::SelectionOutOfBounds { selected, count } => {
+                write!(
+                    f,
+                    "selected candidate {selected} outside {count} candidates"
+                )
+            }
+            ImeError::PageSizeOutOfRange { page_size } => {
+                write!(f, "candidate page size {page_size} outside 1..=26")
+            }
             ImeError::ControlCharacters => {
                 write!(f, "text contains control/bidi characters")
             }
@@ -121,14 +136,12 @@ impl std::fmt::Display for ImeError {
 impl std::error::Error for ImeError {}
 
 fn screen(text: &str) -> Result<(), ImeError> {
+    // Shared spoof-format set: the narrow copy admitted tag
+    // characters, U+061C and deprecated format controls into
+    // preedit/candidates, and rejected legitimate ZWJ/ZWNJ
+    // composition text.
     for c in text.chars() {
-        if c.is_control()
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}')
-        {
+        if c.is_control() || crate::proof3::is_spoof_format(c) {
             return Err(ImeError::ControlCharacters);
         }
     }
@@ -136,12 +149,67 @@ fn screen(text: &str) -> Result<(), ImeError> {
 }
 
 /// A validated preedit snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Preedit {
     pub text: String,
     /// Cursor as a character column in `0..=chars`.
     pub cursor: usize,
     pub segments: Vec<Segment>,
+}
+
+// Debug carries lengths/counts only: preedit, candidates
+// and commit text are what the user is typing, possibly a
+// password (proof 17).
+impl std::fmt::Debug for Preedit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Preedit")
+            .field("text_len", &self.text.len())
+            .field("cursor", &self.cursor)
+            .field("segments", &self.segments.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CandidateList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CandidateList")
+            .field("items", &self.items.len())
+            .field("selected", &self.selected)
+            .field("page_size", &self.page_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CommitPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitPlan")
+            .field("send_len", &self.send.len())
+            .field("has_remaining", &self.remaining_preedit.is_some())
+            .field("ends_composition", &self.ends_composition)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SurroundingText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SurroundingText")
+            .field("text_len", &self.text.len())
+            .field("cursor", &self.cursor)
+            .field("anchor", &self.anchor)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ImeSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImeSession")
+            .field("composing", &self.is_composing())
+            .field("has_candidates", &self.candidates.is_some())
+            .field("commits", &self.commits)
+            .field("cancels", &self.cancels)
+            .field("refused_updates", &self.refused_updates)
+            .finish()
+    }
 }
 
 impl Preedit {
@@ -150,11 +218,13 @@ impl Preedit {
         cursor: usize,
         segments: Vec<Segment>,
     ) -> Result<Preedit, ImeError> {
-        screen(text)?;
-        let chars = text.chars().count();
+        // Bound before scanning: screening a hostile
+        // oversized string whole defeated the cap (proof 17).
+        let chars = text.chars().take(MAX_PREEDIT_CHARS + 1).count();
         if chars > MAX_PREEDIT_CHARS {
             return Err(ImeError::PreeditTooLong { chars });
         }
+        screen(text)?;
         if cursor > chars {
             return Err(ImeError::CursorOutOfBounds { cursor, chars });
         }
@@ -169,7 +239,9 @@ impl Preedit {
             let mut expect = 0usize;
             let mut focused = 0usize;
             for (i, seg) in segments.iter().enumerate() {
-                if seg.start > seg.end || seg.end > chars {
+                // Zero-length segments tile vacuously and let
+                // a partial commit send "" (proof 17).
+                if seg.start >= seg.end || seg.end > chars {
                     return Err(ImeError::SegmentOutOfBounds { index: i });
                 }
                 if seg.start != expect {
@@ -213,13 +285,10 @@ impl Preedit {
     /// Text of one segment, if in range.
     pub fn segment_text(&self, index: usize) -> Option<String> {
         let seg = self.segments.get(index)?;
-        Some(
-            self.text
-                .chars()
-                .skip(seg.start)
-                .take(seg.end - seg.start)
-                .collect(),
-        )
+        // Forged segment (public fields) with start > end
+        // must not underflow.
+        let len = seg.end.checked_sub(seg.start)?;
+        Some(self.text.chars().skip(seg.start).take(len).collect())
     }
 }
 
@@ -233,7 +302,7 @@ pub enum LabelStyle {
 }
 
 /// A validated candidate list with paging state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CandidateList {
     pub items: Vec<String>,
     pub selected: usize,
@@ -252,17 +321,33 @@ impl CandidateList {
             return Err(ImeError::TooManyCandidates { count: items.len() });
         }
         for (i, item) in items.iter().enumerate() {
-            screen(item)?;
-            if item.chars().count() > MAX_CANDIDATE_CHARS {
+            if item.is_empty() {
+                return Err(ImeError::EmptyCandidate { index: i });
+            }
+            // Length (bounded count) before the screen scan.
+            if item.chars().take(MAX_CANDIDATE_CHARS + 1).count() > MAX_CANDIDATE_CHARS {
                 return Err(ImeError::CandidateTooLong { index: i });
             }
+            screen(item)?;
         }
-        let page_size = page_size.clamp(1, 26);
-        let selected = if items.is_empty() {
-            0
-        } else {
-            selected.min(items.len() - 1)
+        // validate() refuses out-of-domain values; it does not
+        // silently clamp selection/page size into different
+        // ones the IME never asked for.
+        // Digits labels cover ten slots; a wider page
+        // strands candidates unlabelled (proof23).
+        let max_page = match labels {
+            LabelStyle::Digits => 10,
+            LabelStyle::Letters => 26,
         };
+        if !(1..=max_page).contains(&page_size) {
+            return Err(ImeError::PageSizeOutOfRange { page_size });
+        }
+        if selected >= items.len() && !(items.is_empty() && selected == 0) {
+            return Err(ImeError::SelectionOutOfBounds {
+                selected,
+                count: items.len(),
+            });
+        }
         Ok(CandidateList {
             items,
             selected,
@@ -271,11 +356,26 @@ impl CandidateList {
         })
     }
 
+    /// Effective page size: `validate` clamps to 1..=26, but
+    /// the fields are public, so a forged list (page_size 0
+    /// or huge) must not divide by zero or overflow paging.
+    fn eff_page_size(&self) -> usize {
+        self.page_size.clamp(1, 26)
+    }
+
+    fn eff_selected(&self) -> usize {
+        if self.items.is_empty() {
+            0
+        } else {
+            self.selected.min(self.items.len() - 1)
+        }
+    }
+
     pub fn page_count(&self) -> usize {
         if self.items.is_empty() {
             0
         } else {
-            self.items.len().div_ceil(self.page_size)
+            self.items.len().div_ceil(self.eff_page_size())
         }
     }
 
@@ -283,24 +383,24 @@ impl CandidateList {
         if self.items.is_empty() {
             0
         } else {
-            self.selected / self.page_size
+            self.eff_selected() / self.eff_page_size()
         }
     }
 
     /// `(index, label, text, is_selected)` for the current page.
     pub fn page_items(&self) -> Vec<(usize, String, &str, bool)> {
-        let start = self.page() * self.page_size;
+        let start = self.page() * self.eff_page_size();
         self.items
             .iter()
             .enumerate()
             .skip(start)
-            .take(self.page_size)
+            .take(self.eff_page_size())
             .map(|(i, text)| {
                 (
                     i,
                     self.label_for(i - start),
                     text.as_str(),
-                    i == self.selected,
+                    i == self.eff_selected(),
                 )
             })
             .collect()
@@ -340,7 +440,13 @@ impl CandidateList {
                 _ => return None,
             },
         };
-        let idx = self.page() * self.page_size + slot;
+        // Only labels actually shown on the current page
+        // select: '0' on a 9-per-page list previously jumped
+        // to the first candidate of the next page.
+        if slot >= self.eff_page_size() {
+            return None;
+        }
+        let idx = self.page() * self.eff_page_size() + slot;
         (idx < self.items.len()).then_some(idx)
     }
 
@@ -351,8 +457,9 @@ impl CandidateList {
             return;
         }
         let n = self.items.len() as i64;
-        let cur = self.selected as i64;
-        self.selected = (cur + delta).rem_euclid(n) as usize;
+        let cur = self.eff_selected() as i64;
+        // Reduce the delta first: cur + i64::MAX overflows.
+        self.selected = (cur + delta.rem_euclid(n)).rem_euclid(n) as usize;
     }
 
     /// Page forward/backward, clamping at the ends and keeping
@@ -362,20 +469,24 @@ impl CandidateList {
             return;
         }
         let pages = self.page_count() as i64;
-        let slot = self.selected % self.page_size;
-        let page = (self.page() as i64 + delta).clamp(0, pages - 1);
-        let idx = page as usize * self.page_size + slot;
+        let slot = self.eff_selected() % self.eff_page_size();
+        let page = (self.page() as i64)
+            .saturating_add(delta)
+            .clamp(0, pages - 1);
+        let idx = page as usize * self.eff_page_size() + slot;
         self.selected = idx.min(self.items.len() - 1);
     }
 
     pub fn selected_text(&self) -> Option<&str> {
-        self.items.get(self.selected).map(|s| s.as_str())
+        // Consistent with page_items' highlighted selection
+        // even for a forged selected index.
+        self.items.get(self.eff_selected()).map(|s| s.as_str())
     }
 }
 
 /// What a commit would do. Pure plan: `send` is the exact text
 /// for the PTY, `remaining_preedit` what stays composing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommitPlan {
     pub send: String,
     pub remaining_preedit: Option<Preedit>,
@@ -402,7 +513,7 @@ pub struct RenderPlan {
 }
 
 /// Surrounding-text answer for an IME reconversion request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SurroundingText {
     pub text: String,
     /// Cursor as char offset into `text`.
@@ -422,23 +533,59 @@ pub fn plan_surrounding(line: &str, cursor_chars: usize, no_echo: bool) -> Surro
             anchor: 0,
         };
     }
-    let chars: Vec<char> = line.chars().collect();
-    let cursor = cursor_chars.min(chars.len());
-    // Centre the window on the cursor within the cap.
+    // Examined input is bounded (proof22): a cursor at
+    // the end of a huge line decoded the whole prefix to
+    // return 256 chars. Past the examined cap the honest
+    // answer is no surrounding text, not a long scan.
+    // Chief-call: fail empty rather than window from end.
+    if line.chars().take(8193).count() > 8192 {
+        return SurroundingText {
+            text: String::new(),
+            cursor: 0,
+            anchor: 0,
+        };
+    }
+    // Window without collecting the whole line: a hostile
+    // 50MB line allocated a 4x Vec<char> before windowing
+    // to 256 chars (proof 17). Only chars near the cursor
+    // are materialised; the cursor is clamped by counting
+    // at most cursor_chars + cap chars.
+    let total = line.chars().take(cursor_chars.saturating_add(1)).count();
+    let cursor = cursor_chars.min(total);
     let half = MAX_SURROUNDING_CHARS / 2;
-    let start = cursor.saturating_sub(half);
-    let end = (start + MAX_SURROUNDING_CHARS).min(chars.len());
-    let start = end.saturating_sub(MAX_SURROUNDING_CHARS).min(start);
-    let text: String = chars[start..end]
+    let mut start = cursor.saturating_sub(half);
+    let window: Vec<char> = line
+        .chars()
+        .skip(start)
+        .take(MAX_SURROUNDING_CHARS)
+        .collect();
+    if window.len() < MAX_SURROUNDING_CHARS {
+        // Near the end: widen backwards so the window is
+        // centred as before, still bounded.
+        let extra = MAX_SURROUNDING_CHARS - window.len();
+        let new_start = start.saturating_sub(extra);
+        if new_start < start {
+            let window: Vec<char> = line
+                .chars()
+                .skip(new_start)
+                .take(MAX_SURROUNDING_CHARS)
+                .collect();
+            start = new_start;
+            return surrounding_from_window(window, start, cursor);
+        }
+    }
+    return surrounding_from_window(window, start, cursor);
+}
+
+fn surrounding_from_window(window: Vec<char>, start: usize, cursor: usize) -> SurroundingText {
+    let text: String = window
         .iter()
         .copied()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .collect();
-    // Recompute cursor after control filtering by counting
-    // kept chars before the original cursor.
-    let kept_before = chars[start..cursor]
+    let kept_before = window[..cursor.saturating_sub(start).min(window.len())]
         .iter()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(**c))
         .count();
     SurroundingText {
         text,
@@ -448,7 +595,7 @@ pub fn plan_surrounding(line: &str, cursor_chars: usize, no_echo: bool) -> Surro
 }
 
 /// One IME composition session for one pane.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ImeSession {
     preedit: Option<Preedit>,
     candidates: Option<CandidateList>,
@@ -501,6 +648,18 @@ impl ImeSession {
                     self.preedit = None;
                     self.candidates = None;
                 } else {
+                    // A new composition invalidates candidates
+                    // from the previous one: plan_commit
+                    // preferred the stale candidate over the
+                    // actual preedit (proof 18).
+                    // Segmentation/focus changes invalidate
+                    // too: candidates supplied for one clause
+                    // were applied to another (proof 20).
+                    if self.preedit.as_ref().map(|old| (&old.text, &old.segments))
+                        != Some((&p.text, &p.segments))
+                    {
+                        self.candidates = None;
+                    }
                     self.preedit = Some(p);
                 }
                 Ok(())
@@ -519,6 +678,13 @@ impl ImeSession {
         page_size: usize,
         labels: LabelStyle,
     ) -> Result<(), ImeError> {
+        // Candidates belong to a composition: accepting them
+        // with none let them commit into the next one
+        // (proof 18).
+        if !self.is_composing() {
+            self.refused_updates = self.refused_updates.saturating_add(1);
+            return Err(ImeError::NoComposition);
+        }
         match CandidateList::validate(items, selected, page_size, labels) {
             Ok(list) => {
                 self.candidates = if list.items.is_empty() {
@@ -572,7 +738,7 @@ impl ImeSession {
                     .text
                     .chars()
                     .skip(focused.start)
-                    .take(focused.end - focused.start)
+                    .take(focused.end.saturating_sub(focused.start))
                     .collect()
             });
         // Remaining = preedit with the focused clause removed.
@@ -590,7 +756,7 @@ impl ImeSession {
                 ends_composition: true,
             });
         }
-        let removed = focused.end - focused.start;
+        let removed = focused.end.saturating_sub(focused.start);
         let mut segments: Vec<Segment> = Vec::new();
         let mut next_focus_assigned = false;
         for seg in &preedit.segments {
@@ -621,8 +787,27 @@ impl ImeSession {
         })
     }
 
-    /// Enact a previously planned commit.
+    /// Enact a previously planned commit. The plan is
+    /// revalidated whole: a forged CommitPlan (pub fields)
+    /// cannot inject escape/control text into the PTY, end a
+    /// composition that does not exist, or install an invalid
+    /// remaining preedit. Refused plans return "" and leave
+    /// the composition untouched.
     pub fn apply_commit(&mut self, plan: CommitPlan) -> String {
+        // Bound to the current composition (proof 17): the
+        // plan must be exactly what plan_commit or
+        // plan_partial_commit would produce *now*. Shape
+        // revalidation alone let a forged/stale plan type
+        // arbitrary clean text into the PTY and end or
+        // replace the composition.
+        let bound = self.plan_commit().is_ok_and(|expected| expected == plan)
+            || self
+                .plan_partial_commit()
+                .is_ok_and(|expected| expected == plan);
+        if self.preedit.is_none() || plan.send.is_empty() || !bound {
+            self.refused_updates = self.refused_updates.saturating_add(1);
+            return String::new();
+        }
         self.commits = self.commits.saturating_add(1);
         self.candidates = None;
         self.preedit = plan.remaining_preedit;
@@ -702,7 +887,7 @@ impl ImeSession {
                     .text
                     .chars()
                     .skip(seg.start)
-                    .take(seg.end - seg.start)
+                    .take(seg.end.saturating_sub(seg.start))
                     .collect();
                 let start = str_width(&before, Ambiguous::Narrow);
                 let end = start + str_width(&inside, Ambiguous::Narrow);

@@ -24,7 +24,13 @@
 //! DOM hooks (`getElementById`, `querySelector(All)`,
 //! `textContent`/`innerHTML`, attributes, `classList`, `style`,
 //! `createElement`/`appendChild`, `document.title`/`write`,
-//! `addEventListener` with `DOMContentLoaded`/`load` fired),
+//! `addEventListener` (capture/target/bubble dispatch with
+//! `stopPropagation`/`stopImmediatePropagation`, `once`/
+//! `passive`/`signal`, listener mutation during dispatch,
+//! `composedPath`, synthetic `dispatchEvent` with
+//! `CustomEvent` detail; `DOMContentLoaded`/`load` fired;
+//! window/document share one merged global listener node
+//! and there is no shadow DOM, so no retargeting yet),
 //! and service workers in secure contexts
 //! (`navigator.serviceWorker.register`, worker realm with no
 //! DOM, install/activate/fetch/message/sync events, Cache
@@ -99,7 +105,14 @@
 //! (including programmatic scroll of a `hidden` viewport axis
 //! being refused by that clamp, as in browsers). Smooth
 //! behavior is accepted and applied instantly (labeled: no
-//! scroll animation yet), and there are no scroll/view
+//! scroll animation yet). Element scroll boxes are real too:
+//! `el.scrollTop/scrollLeft` read/write, `el.scrollTo/scroll/
+//! scrollBy`, and shell-synced `clientWidth/clientHeight/
+//! scrollWidth/scrollHeight` (0 until the shell's first layout
+//! sync -- no forced layout on read, labeled), with coalesced
+//! non-bubbling `scroll` + `scrollend` events at dispatch/load
+//! checkpoints for programmatic and shell (wheel/drag) scrolls.
+//! There are no scroll/view
 //! timelines or pseudo-element
 //! targets. The CSSOM surface is real: `getComputedStyle`
 //! (incl. `::before`/`::after`) reads the cascade with
@@ -127,7 +140,7 @@ use crate::engine::{
 };
 use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
-use crate::transport_security::{nosniff_block, NosniffKind, ReferrerPolicy};
+use crate::transport_security::{nosniff_block, EmbedMode, NosniffKind, ReferrerPolicy};
 use crate::web_anim::{
     Composite, EffectTiming, IterationComposite, KeyframeEffectModel, PlayState, RawKeyframe,
     SharedEffect, WebAnimEvent, WebAnimation, MAX_ANIM_ID_CHARS, MAX_WEB_ANIMATIONS,
@@ -265,6 +278,9 @@ impl Value {
                         IterSource::Set(set, _) => work.push(Value::Set(set.clone())),
                         IterSource::Array(items, _) => work.push(Value::Array(items.clone())),
                         IterSource::Pairs(..) | IterSource::Text(_) => {}
+                        IterSource::EntryList(owner, _) => {
+                            work.push(std::mem::replace(owner, Value::Undefined))
+                        }
                     }
                     work.extend(data.props.drain(..).map(|(_, value)| value));
                 }
@@ -355,10 +371,14 @@ pub enum IterSource {
     Array(Rc<RefCell<Vec<Value>>>, IterKind),
     /// Snapshot values (typed-array keys/values/entries).
     Snapshot(Vec<Value>, IterKind),
-    /// Snapshot pairs for the entry lists
-    /// (Headers/FormData/URLSearchParams), whose storage is a
-    /// plain pair array replaced on mutation.
+    /// Snapshot pairs (Headers iteration: the spec's
+    /// sort-and-combine result is fixed when the iterator is
+    /// created).
     Pairs(Vec<(String, String)>, IterKind),
+    /// Live entry list (FormData/URLSearchParams): index-based
+    /// over the owner's current pairs, so appends during
+    /// iteration are visited and deletes shift, per spec.
+    EntryList(Value, IterKind),
     Text(Vec<char>),
 }
 
@@ -805,6 +825,20 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                 }),
                 None => Step::Done,
             },
+            IterSource::EntryList(owner, kind) => {
+                let pairs = entry_list_entries(owner).unwrap_or_default();
+                match pairs.get(index) {
+                    Some((key, value)) => Step::Value(match kind {
+                        IterKind::Keys => Value::Str(key.clone()),
+                        IterKind::Values => Value::Str(value.clone()),
+                        IterKind::Entries => Value::arr(vec![
+                            Value::Str(key.clone()),
+                            Value::Str(value.clone()),
+                        ]),
+                    }),
+                    None => Step::Done,
+                }
+            }
             IterSource::Snapshot(values, kind) => {
                 if index >= values.len() {
                     Step::Done
@@ -875,17 +909,29 @@ fn default_iterator(value: &Value) -> Option<Value> {
             ),
             "Array Iterator",
         )),
-        Value::Object(_) if entry_list_type(value).is_some() => Some(make_iterator(
-            IterSource::Pairs(
-                entry_list_entries(value).unwrap_or_default(),
-                IterKind::Entries,
-            ),
-            match entry_list_type(value).as_deref() {
-                Some("Headers") => "Headers Iterator",
-                Some("FormData") => "FormData Iterator",
-                _ => "URLSearchParams Iterator",
-            },
-        )),
+        Value::Object(_) if entry_list_type(value).is_some() => {
+            let (source, tag) = match entry_list_type(value).as_deref() {
+                Some("Headers") => (
+                    IterSource::Pairs(
+                        entry_list_view(
+                            EntryListKind::Headers,
+                            &entry_list_entries(value).unwrap_or_default(),
+                        ),
+                        IterKind::Entries,
+                    ),
+                    "Headers Iterator",
+                ),
+                Some("FormData") => (
+                    IterSource::EntryList(value.clone(), IterKind::Entries),
+                    "FormData Iterator",
+                ),
+                _ => (
+                    IterSource::EntryList(value.clone(), IterKind::Entries),
+                    "URLSearchParams Iterator",
+                ),
+            };
+            Some(make_iterator(source, tag))
+        }
         _ => None,
     }
 }
@@ -3436,16 +3482,48 @@ enum Microtask {
     Job(Value),
 }
 
+/// Where a listener is registered. `Global` is the merged
+/// window/document node of this subset (the two are not
+/// distinguished as listener targets -- a documented limit:
+/// a document bubble listener and a window bubble listener
+/// both fire on the global node, in registration order).
+/// `Detached` is a `createElement` node not yet in the tree:
+/// it is its own propagation root, so its listeners never
+/// leak onto window/document events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListenerTarget {
+    Global,
+    Element(Vec<usize>),
+    Detached(usize),
+}
+
+impl ListenerTarget {
+    fn value(&self) -> Value {
+        match self {
+            ListenerTarget::Global => Value::Document,
+            ListenerTarget::Element(path) => Value::Element(path.clone()),
+            ListenerTarget::Detached(index) => Value::Detached(*index),
+        }
+    }
+    fn is_global(&self) -> bool {
+        matches!(self, ListenerTarget::Global)
+    }
+}
+
 #[derive(Clone)]
 struct Listener {
-    /// Element path, or None for document/window.
-    target: Option<Vec<usize>>,
+    /// Registration identity: dispatch snapshots ids, so a
+    /// listener removed (or removed and re-added) during
+    /// dispatch is told apart from the snapshot entry.
+    id: u64,
+    target: ListenerTarget,
     event: String,
     handler: Value,
     /// `el.onclick = fn` property handler (replaced on set).
     property: bool,
     once: bool,
     capture: bool,
+    passive: bool,
 }
 
 /// Retained page runtime: everything the interpreter keeps
@@ -3459,6 +3537,7 @@ pub struct PageRuntime {
     realm_id: u64,
     globals: EnvRef,
     listeners: Vec<Listener>,
+    next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
     session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
@@ -3485,6 +3564,68 @@ pub struct PageRuntime {
     /// Live window scroll position in CSS px, shared with the
     /// interpreter so `scrollX/scrollY` and the shell agree.
     scroll_pos: Rc<RefCell<(f64, f64)>>,
+    /// Live per-element scroll positions (CSS px) by DOM path,
+    /// shared with the interpreter (`el.scrollTop`).
+    element_scroll: ElementScrollMap,
+    /// Shell-synced per-element scroll metrics by DOM path.
+    element_metrics: ElementMetricsMap,
+    /// Coalesced pending `scroll` targets (`None` = window),
+    /// fired at the next dispatch/load checkpoint.
+    pending_scroll_events: PendingScrollEvents,
+}
+
+/// Shared per-element scroll positions: DOM path -> (x, y) CSS px.
+type ElementScrollMap = Rc<RefCell<HashMap<Vec<usize>, (f64, f64)>>>;
+/// Shared per-element scroll metrics by DOM path.
+type ElementMetricsMap = Rc<RefCell<HashMap<Vec<usize>, ElementScrollMetrics>>>;
+/// Coalesced scroll-event targets awaiting a checkpoint.
+type PendingScrollEvents = Rc<RefCell<Vec<Option<Vec<usize>>>>>;
+
+/// Layout metrics for one scrolling element, in CSS px, synced
+/// by the shell after layout (`client*` = padding-box size,
+/// `scroll*` = scrollable content extent). Drives the JS
+/// `clientWidth/clientHeight/scrollWidth/scrollHeight` reads
+/// and clamps programmatic element scrolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElementScrollMetrics {
+    pub client_width: f64,
+    pub client_height: f64,
+    pub scroll_width: f64,
+    pub scroll_height: f64,
+}
+
+impl ElementScrollMetrics {
+    /// Largest legal (x, y) scroll offset under these metrics.
+    pub fn max_scroll(&self) -> (f64, f64) {
+        (
+            (self.scroll_width - self.client_width).max(0.0),
+            (self.scroll_height - self.client_height).max(0.0),
+        )
+    }
+}
+
+/// Queue a coalesced scroll event for `target` (`None` =
+/// window): repeated scrolls before the checkpoint fire once,
+/// with the final position, as in browsers.
+fn queue_scroll_event(pending: &PendingScrollEvents, target: Option<Vec<usize>>) {
+    let mut pending = pending.borrow_mut();
+    if !pending.contains(&target) {
+        pending.push(target);
+    }
+}
+
+/// Clamp a scroll offset to >= 0 and, when metrics are known,
+/// to the scrollable range. Non-finite becomes 0.
+fn clamp_scroll_offset(metrics: Option<ElementScrollMetrics>, x: f64, y: f64) -> (f64, f64) {
+    let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+    match metrics {
+        Some(m) => {
+            let (max_x, max_y) = m.max_scroll();
+            (x.min(max_x), y.min(max_y))
+        }
+        None => (x, y),
+    }
 }
 
 impl PageRuntime {
@@ -3492,7 +3633,14 @@ impl PageRuntime {
     /// keyboard, scrollbar, fragment): `scrollX/scrollY` and
     /// the bare globals read this on the next dispatch.
     pub fn set_scroll(&mut self, x: f64, y: f64) {
-        *self.scroll_pos.borrow_mut() = (x.max(0.0), y.max(0.0));
+        let next = (
+            if x.is_finite() { x.max(0.0) } else { 0.0 },
+            if y.is_finite() { y.max(0.0) } else { 0.0 },
+        );
+        if *self.scroll_pos.borrow() != next {
+            queue_scroll_event(&self.pending_scroll_events, None);
+        }
+        *self.scroll_pos.borrow_mut() = next;
         self.globals.declare("scrollX", Value::Num(x.max(0.0)));
         self.globals.declare("pageXOffset", Value::Num(x.max(0.0)));
         self.globals.declare("scrollY", Value::Num(y.max(0.0)));
@@ -3500,6 +3648,42 @@ impl PageRuntime {
     }
     pub fn scroll_pos(&self) -> (f64, f64) {
         *self.scroll_pos.borrow()
+    }
+    /// Live scroll position of the element at `path` (CSS px);
+    /// (0, 0) if it has never scrolled.
+    pub fn element_scroll(&self, path: &[usize]) -> (f64, f64) {
+        self.element_scroll
+            .borrow()
+            .get(path)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+    /// Tell the page where the shell scrolled an element to
+    /// (wheel, scrollbar drag/track, layout clamp): the next
+    /// `el.scrollTop` read sees it and a coalesced `scroll`
+    /// event queues for the next checkpoint (or an immediate
+    /// [`dispatch_scroll_events`] call).
+    pub fn set_element_scroll(&mut self, path: &[usize], x: f64, y: f64) {
+        let metrics = self.element_metrics.borrow().get(path).copied();
+        let next = clamp_scroll_offset(metrics, x, y);
+        if self.element_scroll(path) != next {
+            self.element_scroll.borrow_mut().insert(path.to_vec(), next);
+            queue_scroll_event(&self.pending_scroll_events, Some(path.to_vec()));
+        }
+    }
+    /// Sync one element's layout metrics after layout. If the
+    /// content shrank past the current offset, the offset
+    /// clamps and a scroll event queues, as in browsers.
+    pub fn set_element_scroll_metrics(&mut self, path: &[usize], metrics: ElementScrollMetrics) {
+        self.element_metrics
+            .borrow_mut()
+            .insert(path.to_vec(), metrics);
+        let (x, y) = self.element_scroll(path);
+        self.set_element_scroll(path, x, y);
+    }
+    /// Whether coalesced scroll events await a checkpoint.
+    pub fn has_pending_scroll_events(&self) -> bool {
+        !self.pending_scroll_events.borrow().is_empty()
     }
     pub fn listener_count(&self) -> usize {
         self.listeners.len()
@@ -3531,6 +3715,7 @@ struct WorkerRuntime {
     realm_id: u64,
     globals: EnvRef,
     listeners: Vec<Listener>,
+    next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
     session_storage: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
@@ -3704,6 +3889,11 @@ pub enum ScrollRequest {
     /// `element.scrollIntoView`: DOM path + block alignment
     /// ("start" | "center" | "end" | "nearest").
     IntoView { path: Vec<usize>, block: String },
+    /// Absolute CSS-px position for one element's scroll box
+    /// (`el.scrollTop =` / `el.scrollTo` / `el.scrollBy`).
+    /// The shell applies it to that box's [`crate::engine::ScrollState`]
+    /// entry (layout clamps again) and syncs the result back.
+    Element { path: Vec<usize>, x: f64, y: f64 },
 }
 
 /// Outcome of one shell-dispatched page event.
@@ -3714,6 +3904,26 @@ pub struct DispatchOutcome {
     pub alerts: Vec<String>,
     pub errors: Vec<String>,
     pub scroll_request: Option<ScrollRequest>,
+    /// Every programmatic scroll asked for during the dispatch,
+    /// in order (window and element scrolls alike). The shell
+    /// applies all of them; `scroll_request` is the last one,
+    /// kept for older callers.
+    pub scroll_requests: Vec<ScrollRequest>,
+}
+
+/// How one dispatch behaves: shell events take
+/// bubbles/cancelable from the type tables and are trusted;
+/// synthetic `dispatchEvent` events take them from the
+/// event init, reuse the script's event object, and are
+/// untrusted. `finalize` runs the outermost-dispatch
+/// checkpoint (microtasks/timers/scroll/messages).
+struct DispatchSpec {
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    trusted: bool,
+    event_object: Option<Value>,
+    finalize: bool,
 }
 
 /// One extra field for a dispatched event object
@@ -3755,6 +3965,7 @@ pub struct Interp<'d> {
     this_stack: Vec<Value>,
     detached: Vec<Element>,
     listeners: Vec<Listener>,
+    next_listener_id: u64,
     session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
     timers: Vec<Value>,
     microtasks: Vec<Microtask>,
@@ -3783,7 +3994,62 @@ pub struct Interp<'d> {
     modules: HashMap<String, Value>,
     current_module_url: Option<String>,
     scroll_pos: Rc<RefCell<(f64, f64)>>,
-    scroll_request: Option<ScrollRequest>,
+    element_scroll: ElementScrollMap,
+    element_metrics: ElementMetricsMap,
+    pending_scroll_events: PendingScrollEvents,
+    scroll_requests: Vec<ScrollRequest>,
+    /// Reentrancy guard while firing scroll checkpoints.
+    draining_scroll_events: bool,
+    /// Nested `dispatch_event` depth: only the outermost
+    /// dispatch finalizes its outcome (alerts/navigation/scroll
+    /// requests), so a scroll/click handler's effects are not
+    /// stolen by a nested dispatch's discarded outcome.
+    dispatch_depth: usize,
+}
+
+/// Parse `scrollTo/scroll/scrollBy` arguments: numeric
+/// `(x, y)` or options `({left, top, behavior})`. Missing
+/// axes keep the current position (absolute) or 0 (relative);
+/// non-finite values become 0. `behavior` is accepted and
+/// applied instantly (no scroll animation, labeled).
+fn parse_scroll_args(args: &[Value], current: (f64, f64), relative: bool) -> (f64, f64) {
+    let num = |v: Option<&Value>, fallback: f64| -> f64 {
+        match v {
+            Some(value) => {
+                let n = value.to_number();
+                if n.is_finite() {
+                    n
+                } else {
+                    0.0
+                }
+            }
+            None => fallback,
+        }
+    };
+    let (x, y) = match args.first() {
+        Some(Value::Object(_)) => {
+            let opts = args.first().unwrap();
+            (
+                num(
+                    object_get_own(opts, "left").as_ref(),
+                    if relative { 0.0 } else { current.0 },
+                ),
+                num(
+                    object_get_own(opts, "top").as_ref(),
+                    if relative { 0.0 } else { current.1 },
+                ),
+            )
+        }
+        _ => (
+            num(args.first(), if relative { 0.0 } else { current.0 }),
+            num(args.get(1), if relative { 0.0 } else { current.1 }),
+        ),
+    };
+    if relative {
+        (current.0 + x, current.1 + y)
+    } else {
+        (x, y)
+    }
 }
 
 impl<'d> Interp<'d> {
@@ -3792,14 +4058,79 @@ impl<'d> Interp<'d> {
     /// `scrollY` read in the same script sees it) and queue
     /// the request for the shell to apply/clamp.
     fn request_scroll_to(&mut self, x: f64, y: f64) {
-        let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
-        let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        let (x, y) = clamp_scroll_offset(None, x, y);
+        if *self.scroll_pos.borrow() != (x, y) {
+            queue_scroll_event(&self.pending_scroll_events, None);
+        }
         *self.scroll_pos.borrow_mut() = (x, y);
         self.globals.declare("scrollX", Value::Num(x));
         self.globals.declare("pageXOffset", Value::Num(x));
         self.globals.declare("scrollY", Value::Num(y));
         self.globals.declare("pageYOffset", Value::Num(y));
-        self.scroll_request = Some(ScrollRequest::To { x, y });
+        self.scroll_requests.push(ScrollRequest::To { x, y });
+    }
+
+    /// Record a programmatic element scroll: update the shared
+    /// position immediately (a following `el.scrollTop` read in
+    /// the same script sees it, clamped by synced metrics when
+    /// known), queue the coalesced scroll event, and queue the
+    /// request for the shell to apply to the laid-out box.
+    /// An unchanged position queues nothing.
+    fn request_element_scroll(&mut self, path: Vec<usize>, x: f64, y: f64) {
+        let metrics = self.element_metrics.borrow().get(&path).copied();
+        let next = clamp_scroll_offset(metrics, x, y);
+        let current = self
+            .element_scroll
+            .borrow()
+            .get(&path)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        if current == next {
+            return;
+        }
+        self.element_scroll.borrow_mut().insert(path.clone(), next);
+        queue_scroll_event(&self.pending_scroll_events, Some(path.clone()));
+        self.scroll_requests.push(ScrollRequest::Element {
+            path,
+            x: next.0,
+            y: next.1,
+        });
+    }
+
+    fn element_scroll_pos(&self, path: &[usize]) -> (f64, f64) {
+        self.element_scroll
+            .borrow()
+            .get(path)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Fire coalesced `scroll` (+ `scrollend`, since scrolling
+    /// here is instant) events for every target scrolled since
+    /// the last checkpoint. Bounded rounds: a handler that
+    /// scrolls again queues a fresh event for the next round;
+    /// past the bound the rest stay queued for the next
+    /// checkpoint instead of looping forever.
+    fn fire_scroll_events(&mut self, errors: &mut Vec<String>) {
+        if self.draining_scroll_events {
+            return;
+        }
+        self.draining_scroll_events = true;
+        for _ in 0..16 {
+            let pending: Vec<Option<Vec<usize>>> =
+                std::mem::take(&mut *self.pending_scroll_events.borrow_mut());
+            if pending.is_empty() {
+                break;
+            }
+            for target in pending {
+                for event in ["scroll", "scrollend"] {
+                    let outcome =
+                        self.dispatch_event_detailed(target.as_deref(), event, None, None, &[]);
+                    errors.extend(outcome.errors);
+                }
+            }
+        }
+        self.draining_scroll_events = false;
     }
 
     pub fn new(doc: &'d mut Document) -> Interp<'d> {
@@ -3837,6 +4168,7 @@ impl<'d> Interp<'d> {
             this_stack: vec![Value::Window],
             detached: Vec::new(),
             listeners: Vec::new(),
+            next_listener_id: 1,
             session_storage: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::BTreeMap::new(),
             )),
@@ -3854,7 +4186,12 @@ impl<'d> Interp<'d> {
             modules: HashMap::new(),
             current_module_url: None,
             scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
-            scroll_request: None,
+            element_scroll: Rc::new(RefCell::new(HashMap::new())),
+            element_metrics: Rc::new(RefCell::new(HashMap::new())),
+            pending_scroll_events: Rc::new(RefCell::new(Vec::new())),
+            scroll_requests: Vec::new(),
+            draining_scroll_events: false,
+            dispatch_depth: 0,
         };
         interp.install_globals();
         interp
@@ -3882,6 +4219,7 @@ impl<'d> Interp<'d> {
             realm_id: self.realm_id,
             globals: self.globals,
             listeners: self.listeners,
+            next_listener_id: self.next_listener_id,
             detached: self.detached,
             modules: self.modules,
             session_storage: self.session_storage,
@@ -3893,6 +4231,9 @@ impl<'d> Interp<'d> {
             next_anim_id: self.next_anim_id,
             timeline_facade: self.timeline_facade,
             scroll_pos: self.scroll_pos,
+            element_scroll: self.element_scroll,
+            element_metrics: self.element_metrics,
+            pending_scroll_events: self.pending_scroll_events,
         }
     }
 
@@ -3923,6 +4264,7 @@ impl<'d> Interp<'d> {
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
+            next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
             microtasks: Vec::new(),
@@ -3938,7 +4280,12 @@ impl<'d> Interp<'d> {
             modules: runtime.modules,
             current_module_url: None,
             scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
-            scroll_request: None,
+            element_scroll: Rc::new(RefCell::new(HashMap::new())),
+            element_metrics: Rc::new(RefCell::new(HashMap::new())),
+            pending_scroll_events: Rc::new(RefCell::new(Vec::new())),
+            scroll_requests: Vec::new(),
+            draining_scroll_events: false,
+            dispatch_depth: 0,
         }
     }
 
@@ -3947,6 +4294,7 @@ impl<'d> Interp<'d> {
             realm_id: self.realm_id,
             globals: self.globals,
             listeners: self.listeners,
+            next_listener_id: self.next_listener_id,
             detached: self.detached,
             modules: self.modules,
             session_storage: self.session_storage,
@@ -3975,6 +4323,7 @@ impl<'d> Interp<'d> {
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
+            next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
             microtasks: Vec::new(),
@@ -3990,7 +4339,12 @@ impl<'d> Interp<'d> {
             modules: runtime.modules,
             current_module_url: None,
             scroll_pos: runtime.scroll_pos,
-            scroll_request: None,
+            element_scroll: runtime.element_scroll,
+            element_metrics: runtime.element_metrics,
+            pending_scroll_events: runtime.pending_scroll_events,
+            scroll_requests: Vec::new(),
+            draining_scroll_events: false,
+            dispatch_depth: 0,
         }
     }
 
@@ -4000,13 +4354,107 @@ impl<'d> Interp<'d> {
             .unwrap_or_else(|| self.timeline_epoch.elapsed().as_secs_f64() * 1000.0)
     }
 
-    /// Dispatch one event at `target` (element path, or None
-    /// for document/window) with capture/bubble phases,
-    /// inline `on*` handlers, and `preventDefault` /
-    /// `stopPropagation` / `stopImmediatePropagation`.
-    /// `key` fills KeyboardEvent fields; `value` syncs a form
-    /// control's current value into the DOM before handlers
-    /// run (so `this.value` is what the user typed).
+    /// Register one listener (DOM `addEventListener`):
+    /// duplicate (target, type, callback, capture) is
+    /// ignored even if `once`/`passive` differ; `null`
+    /// callback is a no-op; a non-callable callback or a
+    /// non-`AbortSignal` `signal` option throws TypeError;
+    /// an already-aborted signal registers nothing, and a
+    /// later abort removes the listener.
+    fn add_listener(
+        &mut self,
+        target: ListenerTarget,
+        event: String,
+        handler: Value,
+        options: Option<&Value>,
+    ) -> JsResult<()> {
+        if !callback_kind(&handler)? {
+            return Ok(());
+        }
+        let opts = listener_options(options);
+        if let Some(signal) = &opts.signal {
+            if abort_state(signal).is_none() {
+                return Err(type_error(
+                    "addEventListener: signal is not an AbortSignal".into(),
+                ));
+            }
+            if signal_aborted(signal) {
+                return Ok(());
+            }
+        }
+        let duplicate = self.listeners.iter().any(|l| {
+            !l.property
+                && l.target == target
+                && l.event == event
+                && l.capture == opts.capture
+                && same_handler(&l.handler, &handler)
+        });
+        if duplicate {
+            return Ok(());
+        }
+        let id = self.next_listener_id;
+        self.next_listener_id += 1;
+        self.listeners.push(Listener {
+            id,
+            target,
+            event,
+            handler,
+            property: false,
+            once: opts.once,
+            capture: opts.capture,
+            passive: opts.passive,
+        });
+        if let Some(signal) = &opts.signal {
+            if let Some(state) = abort_state(signal) {
+                if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
+                    listeners.borrow_mut().push(Value::arr(vec![
+                        Value::Str("abort".into()),
+                        Value::native("abort-remove-listener", move |interp, _t, _a| {
+                            interp.listeners.retain(|l| l.id != id);
+                            Ok(Value::Undefined)
+                        }),
+                    ]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// DOM `removeEventListener`: only a registration with
+    /// the same capture flag is removed, and property
+    /// (`on*`) handlers are a separate registration that
+    /// this never removes. Removing during dispatch stops
+    /// a not-yet-invoked listener on the current node too
+    /// (dispatch checks registration identity per invoke).
+    fn remove_listener(
+        &mut self,
+        target: &ListenerTarget,
+        event: &str,
+        handler: &Value,
+        options: Option<&Value>,
+    ) -> JsResult<()> {
+        if !callback_kind(handler)? {
+            return Ok(());
+        }
+        let capture = listener_options(options).capture;
+        self.listeners.retain(|l| {
+            l.property
+                || !(l.target == *target
+                    && l.event == event
+                    && l.capture == capture
+                    && same_handler(&l.handler, handler))
+        });
+        Ok(())
+    }
+
+    /// Dispatch one shell event at `target` (element path,
+    /// or None for document/window) with capture/target/
+    /// bubble phases, inline `on*` handlers, and
+    /// `preventDefault` / `stopPropagation` /
+    /// `stopImmediatePropagation`. `key` fills KeyboardEvent
+    /// fields; `value` syncs a form control's current value
+    /// into the DOM before handlers run (so `this.value` is
+    /// what the user typed).
     pub fn dispatch_event(
         &mut self,
         target: Option<&[usize]>,
@@ -4027,8 +4475,111 @@ impl<'d> Interp<'d> {
         value: Option<&str>,
         detail: &[(String, EventDetailValue)],
     ) -> DispatchOutcome {
+        let target = match target {
+            Some(path) => ListenerTarget::Element(path.to_vec()),
+            None => ListenerTarget::Global,
+        };
+        self.dispatch_core(
+            target,
+            event_type,
+            key,
+            value,
+            detail,
+            DispatchSpec {
+                bubbles: event_bubbles(event_type),
+                cancelable: event_cancelable(event_type),
+                composed: false,
+                trusted: true,
+                event_object: None,
+                finalize: true,
+            },
+        )
+    }
+
+    /// Script `dispatchEvent(event)`: the same event object
+    /// reaches every handler with its init
+    /// (`bubbles`/`cancelable`/`composed`/`detail`), the
+    /// return value is `false` exactly when a cancelable
+    /// event was prevented, a non-Event argument throws
+    /// TypeError, and re-dispatching an event that is
+    /// currently being dispatched throws InvalidStateError
+    /// (instead of recursing until the stack gives out).
+    fn dispatch_synthetic(&mut self, target: ListenerTarget, event: &Value) -> JsResult<bool> {
+        let is_event = object_get_own(event, "__crabby_event")
+            .map(|v| v.truthy())
+            .unwrap_or(false);
+        if !is_event {
+            return Err(type_error("dispatchEvent: argument is not an Event".into()));
+        }
+        if object_get_own(event, "__crabby_dispatching")
+            .map(|v| v.truthy())
+            .unwrap_or(false)
+        {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "dispatchEvent: event is already being dispatched",
+            ));
+        }
+        let event_type = object_get_own(event, "type")
+            .map(|v| v.to_js_string())
+            .unwrap_or_default();
+        let flag = |name: &str| {
+            object_get_own(event, name)
+                .map(|v| v.truthy())
+                .unwrap_or(false)
+        };
+        let (bubbles, cancelable, composed) =
+            (flag("bubbles"), flag("cancelable"), flag("composed"));
+        object_set_own(event, "__crabby_dispatching", Value::Bool(true));
+        let outcome = self.dispatch_core(
+            target,
+            &event_type,
+            None,
+            None,
+            &[],
+            DispatchSpec {
+                bubbles,
+                cancelable,
+                composed,
+                trusted: false,
+                event_object: Some(event.clone()),
+                finalize: true,
+            },
+        );
+        object_set_own(event, "__crabby_dispatching", Value::Bool(false));
+        Ok(!(cancelable && outcome.default_prevented))
+    }
+
+    /// The DOM dispatch algorithm for this subset: capture
+    /// from the global node down through ancestors, target
+    /// listeners in registration order (capture and bubble
+    /// alike), then bubble back up when the event bubbles.
+    /// One event object is shared by every handler;
+    /// `currentTarget`/`eventPhase` move with the phase and
+    /// reset after dispatch, `composedPath()` is the full
+    /// propagation path during dispatch and empty after.
+    /// There is no shadow DOM in the engine yet, so there is
+    /// no retargeting: `target` is the real target at every
+    /// node and `composed` has nothing to cross.
+    /// Listener mutation follows "inner invoke": the list
+    /// is snapshotted per node, a listener removed before
+    /// its turn (even on the current node) does not run, a
+    /// listener added to the current node waits for the
+    /// next dispatch while one added to a not-yet-reached
+    /// node runs, and `once` listeners are removed before
+    /// they are invoked.
+    fn dispatch_core(
+        &mut self,
+        target: ListenerTarget,
+        event_type: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+        detail: &[(String, EventDetailValue)],
+        spec: DispatchSpec,
+    ) -> DispatchOutcome {
+        self.dispatch_depth += 1;
         let mut outcome = DispatchOutcome::default();
-        if let (Some(path), Some(value)) = (target, value) {
+        if let (ListenerTarget::Element(path), Some(value)) = (&target, value) {
             if let Some(el) = element_at_mut(&mut self.doc.root, path) {
                 if el.tag == "textarea" {
                     el.children = vec![Node::Text(value.to_string())];
@@ -4037,29 +4588,214 @@ impl<'d> Interp<'d> {
                 }
             }
         }
-        let prevented = std::rc::Rc::new(std::cell::Cell::new(false));
-        let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
-        let immediate = std::rc::Rc::new(std::cell::Cell::new(false));
-        let chain: Vec<Vec<usize>> = match target {
-            Some(path) => (0..path.len()).map(|n| path[..n].to_vec()).collect(),
-            None => Vec::new(),
+        // A re-dispatched synthetic event keeps its canceled
+        // flag; a fresh event starts unprevented.
+        let initially_prevented = match &spec.event_object {
+            Some(event) => match object_get_own(event, "__crabby_get_defaultPrevented") {
+                Some(getter) => self
+                    .call_value(&getter, event.clone(), &[])
+                    .map(|v| v.truthy())
+                    .unwrap_or(false),
+                None => object_get_own(event, "defaultPrevented")
+                    .map(|v| v.truthy())
+                    .unwrap_or(false),
+            },
+            None => false,
         };
-        let mut phases: Vec<(Option<Vec<usize>>, bool)> = Vec::new();
-        for ancestor in &chain {
-            phases.push((Some(ancestor.clone()), true));
+        let prevented = Rc::new(Cell::new(initially_prevented));
+        let stopped = Rc::new(Cell::new(false));
+        let immediate = Rc::new(Cell::new(false));
+        let passive_now = Rc::new(Cell::new(false));
+        // Ancestor element paths, root first, parent last.
+        // The tree root is the `#document` node: it is the
+        // document step of the path (the Global node), not
+        // an element ancestor, so it is excluded here.
+        let ancestors: Vec<Vec<usize>> = match &target {
+            ListenerTarget::Element(path) => (0..path.len())
+                .map(|n| path[..n].to_vec())
+                .filter(|ancestor| {
+                    element_at(&self.doc.root, ancestor)
+                        .map(|el| el.tag != "#document")
+                        .unwrap_or(false)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let composed_path: Vec<Value> = match &target {
+            ListenerTarget::Element(path) => {
+                let mut path_values = vec![Value::Element(path.clone())];
+                for ancestor in ancestors.iter().rev() {
+                    path_values.push(Value::Element(ancestor.clone()));
+                }
+                path_values.push(Value::Document);
+                path_values.push(Value::Window);
+                path_values
+            }
+            ListenerTarget::Detached(index) => vec![Value::Detached(*index)],
+            ListenerTarget::Global => vec![Value::Document, Value::Window],
+        };
+        let path_cell = Rc::new(RefCell::new(composed_path));
+        let event = spec
+            .event_object
+            .clone()
+            .unwrap_or_else(|| Value::obj(Vec::new()));
+        // `defaultPrevented`/`cancelBubble` are accessors,
+        // not data properties: drop any stale own data slot
+        // so the getters below are what script reads.
+        if let Value::Object(pairs) = &event {
+            pairs
+                .borrow_mut()
+                .retain(|(k, _)| k != "defaultPrevented" && k != "cancelBubble");
         }
-        phases.push((target.map(|t| t.to_vec()), false));
-        for ancestor in chain.iter().rev() {
-            phases.push((Some(ancestor.clone()), false));
+        let target_value = target.value();
+        object_set_own(&event, "type", Value::Str(event_type.to_string()));
+        object_set_own(&event, "target", target_value.clone());
+        object_set_own(&event, "srcElement", target_value.clone());
+        object_set_own(&event, "currentTarget", Value::Null);
+        object_set_own(&event, "eventPhase", Value::Num(0.0));
+        object_set_own(&event, "bubbles", Value::Bool(spec.bubbles));
+        object_set_own(&event, "cancelable", Value::Bool(spec.cancelable));
+        object_set_own(&event, "composed", Value::Bool(spec.composed));
+        object_set_own(&event, "isTrusted", Value::Bool(spec.trusted));
+        if spec.event_object.is_none() {
+            object_set_own(&event, "timeStamp", Value::Num(self.timeline_now_ms()));
         }
-        phases.push((None, false));
-        for (current, capture_phase) in phases {
-            if stopped.get() && current.as_deref() != target {
+        for (name, phase) in [
+            ("NONE", 0.0),
+            ("CAPTURING_PHASE", 1.0),
+            ("AT_TARGET", 2.0),
+            ("BUBBLING_PHASE", 3.0),
+        ] {
+            object_set_own(&event, name, Value::Num(phase));
+        }
+        let (p1, s1, s2, i1, passive_flag) = (
+            prevented.clone(),
+            stopped.clone(),
+            stopped.clone(),
+            immediate.clone(),
+            passive_now.clone(),
+        );
+        let cancelable = spec.cancelable;
+        object_set_own(
+            &event,
+            "__crabby_get_defaultPrevented",
+            Value::native("defaultPrevented", move |_i, _t, _a| {
+                Ok(Value::Bool(p1.get()))
+            }),
+        );
+        let prevented_setter = prevented.clone();
+        object_set_own(
+            &event,
+            "preventDefault",
+            Value::native("preventDefault", move |_i, _t, _a| {
+                // Passive listeners cannot cancel: the call
+                // is ignored, as in browsers.
+                if cancelable && !passive_flag.get() {
+                    prevented_setter.set(true);
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        object_set_own(
+            &event,
+            "stopPropagation",
+            Value::native("stopPropagation", move |_i, _t, _a| {
+                s1.set(true);
+                Ok(Value::Undefined)
+            }),
+        );
+        object_set_own(
+            &event,
+            "stopImmediatePropagation",
+            Value::native("stopImmediatePropagation", move |_i, _t, _a| {
+                i1.set(true);
+                s2.set(true);
+                Ok(Value::Undefined)
+            }),
+        );
+        let cancel_getter = stopped.clone();
+        object_set_own(
+            &event,
+            "__crabby_get_cancelBubble",
+            Value::native("cancelBubble", move |_i, _t, _a| {
+                Ok(Value::Bool(cancel_getter.get()))
+            }),
+        );
+        let cancel_setter = stopped.clone();
+        object_set_own(
+            &event,
+            "__crabby_set_cancelBubble",
+            Value::native("cancelBubble", move |_i, _t, args| {
+                if args.first().map(|v| v.truthy()).unwrap_or(false) {
+                    cancel_setter.set(true);
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        let path_for_method = path_cell.clone();
+        object_set_own(
+            &event,
+            "composedPath",
+            Value::native("composedPath", move |_i, _t, _a| {
+                Ok(Value::arr(path_for_method.borrow().clone()))
+            }),
+        );
+        if let Some(key) = key {
+            object_set_own(&event, "key", Value::Str(key.to_string()));
+            object_set_own(&event, "code", Value::Str(key.to_string()));
+        }
+        for (name, field) in detail {
+            object_set_own(
+                &event,
+                name,
+                match field {
+                    EventDetailValue::Str(v) => Value::Str(v.clone()),
+                    EventDetailValue::Num(n) => Value::Num(*n),
+                    EventDetailValue::Bool(b) => Value::Bool(*b),
+                },
+            );
+        }
+        // Propagation path as (node, eventPhase) steps.
+        let mut phases: Vec<(ListenerTarget, u8)> = Vec::new();
+        match &target {
+            ListenerTarget::Element(_) => {
+                phases.push((ListenerTarget::Global, 1));
+                for ancestor in &ancestors {
+                    phases.push((ListenerTarget::Element(ancestor.clone()), 1));
+                }
+                phases.push((target.clone(), 2));
+                if spec.bubbles {
+                    for ancestor in ancestors.iter().rev() {
+                        phases.push((ListenerTarget::Element(ancestor.clone()), 3));
+                    }
+                    phases.push((ListenerTarget::Global, 3));
+                }
+            }
+            ListenerTarget::Detached(_) | ListenerTarget::Global => {
+                phases.push((target.clone(), 2));
+            }
+        }
+        enum Snapshot {
+            Inline(String),
+            Listener {
+                id: u64,
+                handler: Value,
+                property: bool,
+                once: bool,
+                passive: bool,
+            },
+        }
+        for (current, phase) in phases {
+            // stopPropagation ends the walk between nodes --
+            // including capture stopping before the target --
+            // while remaining listeners on the same node have
+            // already run.
+            if stopped.get() {
                 break;
             }
-            let mut handlers: Vec<(Value, bool)> = Vec::new();
-            if !capture_phase {
-                if let Some(path) = &current {
+            let mut handlers: Vec<Snapshot> = Vec::new();
+            if phase != 1 {
+                if let ListenerTarget::Element(path) = &current {
                     if let Some(el) = element_at(&self.doc.root, path) {
                         if let Some(source) = el.attr(&format!("on{event_type}")) {
                             // CSP script-src-attr, checked at
@@ -4074,111 +4810,98 @@ impl<'d> Interp<'d> {
                                     source,
                                 )
                             {
-                                handlers.push((Value::Str(source.to_string()), true));
+                                handlers.push(Snapshot::Inline(source.to_string()));
                             }
                         }
                     }
                 }
             }
-            let mut once_indices: Vec<usize> = Vec::new();
-            for (index, listener) in self.listeners.iter().enumerate() {
-                if listener.event != event_type {
+            for listener in &self.listeners {
+                if listener.event != event_type || listener.target != current {
                     continue;
                 }
-                let at_node = match (&listener.target, &current) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                };
-                if !at_node {
+                if phase != 2 && listener.capture != (phase == 1) {
                     continue;
                 }
-                let is_target = current.as_deref() == target;
-                if !is_target && listener.capture != capture_phase {
-                    continue;
-                }
-                handlers.push((listener.handler.clone(), listener.property));
-                if listener.once {
-                    once_indices.push(index);
-                }
+                handlers.push(Snapshot::Listener {
+                    id: listener.id,
+                    handler: listener.handler.clone(),
+                    property: listener.property,
+                    once: listener.once,
+                    passive: listener.passive,
+                });
             }
-            for (handler, is_inline_or_property) in handlers {
+            for handler in handlers {
                 if immediate.get() {
                     break;
                 }
-                let (p1, s1, s2, i1) = (
-                    prevented.clone(),
-                    stopped.clone(),
-                    stopped.clone(),
-                    immediate.clone(),
-                );
-                let mut pairs: Vec<(String, Value)> = vec![
-                    ("type".into(), Value::Str(event_type.to_string())),
-                    (
-                        "target".into(),
-                        target
-                            .map(|t| Value::Element(t.to_vec()))
-                            .unwrap_or(Value::Document),
-                    ),
-                    (
-                        "currentTarget".into(),
-                        current
-                            .as_ref()
-                            .map(|t| Value::Element(t.clone()))
-                            .unwrap_or(Value::Document),
-                    ),
-                    ("bubbles".into(), Value::Bool(true)),
-                    ("cancelable".into(), Value::Bool(true)),
-                    (
-                        "preventDefault".into(),
-                        Value::native("preventDefault", move |_i, _t, _a| {
-                            p1.set(true);
-                            Ok(Value::Undefined)
-                        }),
-                    ),
-                    (
-                        "stopPropagation".into(),
-                        Value::native("stopPropagation", move |_i, _t, _a| {
-                            s1.set(true);
-                            Ok(Value::Undefined)
-                        }),
-                    ),
-                    (
-                        "stopImmediatePropagation".into(),
-                        Value::native("stopImmediatePropagation", move |_i, _t, _a| {
-                            i1.set(true);
-                            s2.set(true);
-                            Ok(Value::Undefined)
-                        }),
-                    ),
-                ];
-                if let Some(key) = key {
-                    pairs.push(("key".into(), Value::Str(key.to_string())));
-                    pairs.push(("code".into(), Value::Str(key.to_string())));
-                }
-                for (name, field) in detail {
-                    pairs.push((
-                        name.clone(),
-                        match field {
-                            EventDetailValue::Str(v) => Value::Str(v.clone()),
-                            EventDetailValue::Num(n) => Value::Num(*n),
-                            EventDetailValue::Bool(b) => Value::Bool(*b),
-                        },
-                    ));
-                }
-                let event = Value::obj(pairs);
-                let this = current
-                    .as_ref()
-                    .map(|p| Value::Element(p.clone()))
-                    .unwrap_or(Value::Document);
-                let result = if let Value::Str(source) = &handler {
-                    self.run_inline_handler(source, this, event)
-                } else {
-                    self.call_value(&handler, this, &[event])
+                let (handler_value, is_inline_or_property, passive) = match &handler {
+                    Snapshot::Inline(source) => {
+                        // An inline handler whose attribute was
+                        // removed/changed by an earlier handler
+                        // on this node no longer runs.
+                        let still_present = match &current {
+                            ListenerTarget::Element(path) => {
+                                element_at(&self.doc.root, path)
+                                    .and_then(|el| el.attr(&format!("on{event_type}")))
+                                    == Some(source.as_str())
+                            }
+                            _ => false,
+                        };
+                        if !still_present {
+                            continue;
+                        }
+                        (Value::Str(source.clone()), true, false)
+                    }
+                    Snapshot::Listener {
+                        id,
+                        handler,
+                        property,
+                        once,
+                        passive,
+                    } => {
+                        // Removed (or removed and re-added as
+                        // a new registration) since the
+                        // snapshot: does not run.
+                        if !self.listeners.iter().any(|l| l.id == *id) {
+                            continue;
+                        }
+                        if *once {
+                            let id = *id;
+                            self.listeners.retain(|l| l.id != id);
+                        }
+                        (handler.clone(), *property, *passive)
+                    }
                 };
+                passive_now.set(passive);
+                object_set_own(&event, "target", target_value.clone());
+                object_set_own(&event, "srcElement", target_value.clone());
+                object_set_own(&event, "currentTarget", current.value());
+                object_set_own(&event, "eventPhase", Value::Num(phase as f64));
+                let this = current.value();
+                let result = if let Value::Str(source) = &handler_value {
+                    self.run_inline_handler(source, this, event.clone())
+                } else if is_callable(&handler_value) {
+                    self.call_value(&handler_value, this, std::slice::from_ref(&event))
+                } else {
+                    // `handleEvent` listener object: `this`
+                    // is the object itself.
+                    match self.get_prop(&handler_value, "handleEvent") {
+                        Ok(method) => self.call_value(
+                            &method,
+                            handler_value.clone(),
+                            std::slice::from_ref(&event),
+                        ),
+                        Err(flow) => Err(flow),
+                    }
+                };
+                passive_now.set(false);
                 match result {
                     Ok(value) => {
-                        if is_inline_or_property && matches!(value, Value::Bool(false)) {
+                        if is_inline_or_property
+                            && spec.cancelable
+                            && matches!(value, Value::Bool(false))
+                        {
                             prevented.set(true);
                         }
                     }
@@ -4190,33 +4913,45 @@ impl<'d> Interp<'d> {
                     Err(_) => {}
                 }
             }
-            if !once_indices.is_empty() {
-                let mut kept = Vec::new();
-                for (index, listener) in self.listeners.drain(..).enumerate() {
-                    if !once_indices.contains(&index) {
-                        kept.push(listener);
-                    }
-                }
-                self.listeners = kept;
-            }
             if immediate.get() {
                 break;
             }
         }
-        for _ in 0..100 {
-            if !self.drain_round(&mut outcome.errors) {
-                break;
+        path_cell.borrow_mut().clear();
+        object_set_own(&event, "currentTarget", Value::Null);
+        object_set_own(&event, "eventPhase", Value::Num(0.0));
+        self.dispatch_depth -= 1;
+        // A scroll-checkpoint dispatch is nested inside whatever
+        // checkpoint fired it (load, an outer dispatch, or
+        // `dispatch_scroll_events`): it must not finalize/take
+        // the accumulated outcome itself.
+        if spec.finalize && self.dispatch_depth == 0 && !self.draining_scroll_events {
+            for _ in 0..100 {
+                if !self.drain_round(&mut outcome.errors) {
+                    break;
+                }
             }
-        }
-        // Shell-event checkpoint: worker mailbox messages
-        // queued while the page was idle deliver now.
-        if matches!(self.realm, Realm::Page) {
-            deliver_pending_page_messages(self);
+            // Shell-event checkpoint: worker mailbox messages
+            // queued while the page was idle deliver now, then
+            // coalesced scroll events fire (handlers may scroll
+            // again or queue timers; one more drain settles
+            // those before the outcome is finalized).
+            if matches!(self.realm, Realm::Page) {
+                deliver_pending_page_messages(self);
+            }
+            self.fire_scroll_events(&mut outcome.errors);
+            for _ in 0..100 {
+                if !self.drain_round(&mut outcome.errors) {
+                    break;
+                }
+            }
+            self.fire_scroll_events(&mut outcome.errors);
+            outcome.navigation = self.navigation.take();
+            outcome.alerts = std::mem::take(&mut self.alerts);
+            outcome.scroll_requests = std::mem::take(&mut self.scroll_requests);
+            outcome.scroll_request = outcome.scroll_requests.last().cloned();
         }
         outcome.default_prevented = prevented.get();
-        outcome.navigation = self.navigation.take();
-        outcome.alerts = std::mem::take(&mut self.alerts);
-        outcome.scroll_request = self.scroll_request.take();
         outcome
     }
 
@@ -4258,19 +4993,22 @@ impl<'d> Interp<'d> {
     pub fn finish_load(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         for event in ["DOMContentLoaded", "load"] {
-            let handlers: Vec<Value> = self
-                .listeners
-                .iter()
-                .filter(|l| l.target.is_none() && l.event == event)
-                .map(|l| l.handler.clone())
-                .collect();
-            for handler in handlers {
-                if let Err(flow) = self.call_value(&handler, Value::Document, &[]) {
-                    if let Flow::Throw(value) = flow {
-                        errors.push(format!("{event} handler: {}", describe_thrown(&value)));
-                    }
-                }
-            }
+            let outcome = self.dispatch_core(
+                ListenerTarget::Global,
+                event,
+                None,
+                None,
+                &[],
+                DispatchSpec {
+                    bubbles: event_bubbles(event),
+                    cancelable: false,
+                    composed: false,
+                    trusted: true,
+                    event_object: None,
+                    finalize: false,
+                },
+            );
+            errors.extend(outcome.errors);
         }
         // Worker mailbox + message tasks deliver after load
         // events, then the drain runs microtasks/tasks/timers
@@ -4279,6 +5017,12 @@ impl<'d> Interp<'d> {
             deliver_pending_page_messages(self);
         }
         errors.extend(self.drain_all());
+        // Load checkpoint: scrolls asked for during load (or by
+        // load/timer handlers) fire their coalesced events now;
+        // timers those handlers queue drain after.
+        self.fire_scroll_events(&mut errors);
+        errors.extend(self.drain_all());
+        self.fire_scroll_events(&mut errors);
         errors
     }
 
@@ -5410,14 +6154,20 @@ impl<'d> Interp<'d> {
             "Headers" => {
                 let mut entries: Vec<(String, String)> = Vec::new();
                 for (name, value) in pairs_from_init(&arg0).map_err(type_error)? {
-                    entries_append(EntryListKind::Headers, &mut entries, &name, &value);
+                    entries_append(EntryListKind::Headers, &mut entries, &name, &value)
+                        .map_err(type_error)?;
                 }
                 make_entry_list(EntryListKind::Headers, entries)
             }
             "URLSearchParams" => {
                 let entries = match &arg0 {
                     Value::Undefined | Value::Null => Vec::new(),
-                    Value::Str(text) => parse_urlencoded(text),
+                    // USVString init: strings parse as a query;
+                    // other primitives stringify first
+                    // (new URLSearchParams(123) is "123=").
+                    Value::Str(_) | Value::Num(_) | Value::Bool(_) => {
+                        parse_urlencoded(&arg0.to_js_string())
+                    }
                     other => pairs_from_init(other).map_err(type_error)?,
                 };
                 make_entry_list(EntryListKind::UrlSearchParams, entries)
@@ -5439,12 +6189,8 @@ impl<'d> Interp<'d> {
             }
             "Response" => {
                 // new Response(body?, {status, statusText, headers})
-                let body = match &arg0 {
-                    Value::Undefined | Value::Null => String::new(),
-                    other => other.to_js_string(),
-                };
                 let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let status = object_get_own(&init, "status")
+                let status = init_get(&init, "status")
                     .map(|v| v.to_number())
                     .filter(|n| n.is_finite())
                     .map(|n| n as i64)
@@ -5455,13 +6201,48 @@ impl<'d> Interp<'d> {
                         format!("Response constructor: status {status} is outside 200..599"),
                     ));
                 }
-                let status_text = object_get_own(&init, "statusText")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_else(|| status_text_for(status as u16).to_string());
-                let headers = match object_get_own(&init, "headers") {
+                let status_text = match init_get(&init, "statusText") {
+                    Some(value) => {
+                        let text = value.to_js_string();
+                        // ByteString reason phrase: CR/LF/NUL
+                        // would smuggle response headers.
+                        if text
+                            .chars()
+                            .any(|c| matches!(c, '\0' | '\n' | '\r') || c as u32 > 0xff)
+                        {
+                            return Err(type_error(format!(
+                                "Response constructor: invalid statusText {text:?}"
+                            )));
+                        }
+                        text
+                    }
+                    None => status_text_for(status as u16).to_string(),
+                };
+                let mut headers = match init_get(&init, "headers") {
                     Some(init_headers) => pairs_from_init(&init_headers).map_err(type_error)?,
                     None => Vec::new(),
                 };
+                for (name, value) in &headers {
+                    validate_header(name, value).map_err(type_error)?;
+                }
+                let body_init = body_init_value(&arg0);
+                if body_init.is_some() && matches!(status, 204 | 205 | 304) {
+                    return Err(type_error(format!(
+                        "Response constructor: status {status} cannot have a body"
+                    )));
+                }
+                let (body, content_type) = match body_init {
+                    Some((body, content_type)) => (body, content_type),
+                    None => (String::new(), None),
+                };
+                if let Some(content_type) = content_type {
+                    if !headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.push(("content-type".into(), content_type));
+                    }
+                }
                 response_object(
                     status as u16,
                     status_text,
@@ -5472,55 +6253,199 @@ impl<'d> Interp<'d> {
                 )
             }
             "Request" => {
-                // new Request(url|Request, {method, headers, body})
-                let (mut url, mut method, mut headers, mut body) = match &arg0 {
-                    Value::Object(_) if entry_list_type(&arg0).as_deref() == Some("Request") => (
-                        object_get_own(&arg0, "url")
-                            .map(|v| v.to_js_string())
-                            .unwrap_or_default(),
-                        object_get_own(&arg0, "method")
-                            .map(|v| v.to_js_string())
-                            .unwrap_or_else(|| "GET".into()),
-                        object_get_own(&arg0, "headers")
-                            .and_then(|h| pairs_from_init(&h).ok())
-                            .unwrap_or_default(),
-                        object_get_own(&arg0, "__crabby_body")
-                            .map(|v| v.to_js_string())
-                            .unwrap_or_default(),
-                    ),
-                    other => (
-                        resolve_url(&self.doc.base_url.clone(), &other.to_js_string())
-                            .unwrap_or_else(|| other.to_js_string()),
-                        "GET".to_string(),
-                        Vec::new(),
-                        String::new(),
-                    ),
-                };
-                let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                if let Some(m) = object_get_own(&init, "method") {
-                    method = m.to_js_string().to_ascii_uppercase();
+                // new Request(url|Request, init): full RequestInit
+                // validation (method normalization/forbidden,
+                // header validation + guard, mode/credentials/
+                // cache/redirect/referrerPolicy enums, GET/HEAD
+                // body ban), inheriting from a Request argument.
+                if args.is_empty() {
+                    return Err(type_error(
+                        "Failed to construct 'Request': 1 argument required".into(),
+                    ));
                 }
-                if let Some(h) = object_get_own(&init, "headers") {
+                let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let inherited = |name: &str| {
+                    if entry_list_type(&arg0).as_deref() == Some("Request") {
+                        object_get_own(&arg0, name).map(|v| v.to_js_string())
+                    } else {
+                        None
+                    }
+                };
+                let (mut url, mut method, mut headers, mut body, mut has_body) =
+                    match &arg0 {
+                        Value::Object(_)
+                            if entry_list_type(&arg0).as_deref() == Some("Request") =>
+                        {
+                            let body = object_get_own(&arg0, "__crabby_body")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default();
+                            (
+                                inherited("url").unwrap_or_default(),
+                                inherited("method").unwrap_or_else(|| "GET".into()),
+                                object_get_own(&arg0, "headers")
+                                    .and_then(|h| pairs_from_init(&h).ok())
+                                    .unwrap_or_default(),
+                                body.clone(),
+                                !body.is_empty(),
+                            )
+                        }
+                        other => (
+                            resolve_url(&self.doc.base_url.clone(), &other.to_js_string())
+                                .unwrap_or_else(|| other.to_js_string()),
+                            "GET".to_string(),
+                            Vec::new(),
+                            String::new(),
+                            false,
+                        ),
+                    };
+                if let Some(m) = init_get(&init, "method") {
+                    method = m.to_js_string();
+                }
+                method = normalize_method(&method).map_err(type_error)?;
+                let mut fields = RequestFields {
+                    mode: inherited("mode").unwrap_or_else(|| "cors".into()),
+                    destination: inherited("destination").unwrap_or_default(),
+                    credentials: inherited("credentials")
+                        .unwrap_or_else(|| "same-origin".into()),
+                    cache: inherited("cache").unwrap_or_else(|| "default".into()),
+                    redirect: inherited("redirect").unwrap_or_else(|| "follow".into()),
+                    referrer: inherited("referrer")
+                        .unwrap_or_else(|| "about:client".into()),
+                    referrer_policy: inherited("referrerPolicy").unwrap_or_default(),
+                    keepalive: matches!(
+                        object_get_own(&arg0, "keepalive"),
+                        Some(Value::Bool(true))
+                    ) && entry_list_type(&arg0).as_deref() == Some("Request"),
+                    integrity: inherited("integrity").unwrap_or_default(),
+                };
+                fields.mode = init_enum(
+                    &init,
+                    "mode",
+                    &["same-origin", "no-cors", "cors"],
+                    &fields.mode,
+                )
+                .map_err(|e| {
+                    if init_get(&init, "mode")
+                        .is_some_and(|v| v.to_js_string() == "navigate")
+                    {
+                        type_error("Request constructor: mode navigate is not allowed".into())
+                    } else {
+                        type_error(e)
+                    }
+                })?;
+                fields.credentials = init_enum(
+                    &init,
+                    "credentials",
+                    &["omit", "same-origin", "include"],
+                    &fields.credentials,
+                )
+                .map_err(type_error)?;
+                fields.cache = init_enum(
+                    &init,
+                    "cache",
+                    &[
+                        "default",
+                        "no-store",
+                        "reload",
+                        "no-cache",
+                        "force-cache",
+                        "only-if-cached",
+                    ],
+                    &fields.cache,
+                )
+                .map_err(type_error)?;
+                if fields.cache == "only-if-cached" && fields.mode != "same-origin" {
+                    return Err(type_error(
+                        "Request constructor: cache only-if-cached requires mode same-origin"
+                            .into(),
+                    ));
+                }
+                fields.redirect = init_enum(
+                    &init,
+                    "redirect",
+                    &["follow", "error", "manual"],
+                    &fields.redirect,
+                )
+                .map_err(type_error)?;
+                fields.referrer_policy = init_enum(
+                    &init,
+                    "referrerPolicy",
+                    &[
+                        "",
+                        "no-referrer",
+                        "no-referrer-when-downgrade",
+                        "same-origin",
+                        "origin",
+                        "strict-origin",
+                        "origin-when-cross-origin",
+                        "strict-origin-when-cross-origin",
+                        "unsafe-url",
+                    ],
+                    &fields.referrer_policy,
+                )
+                .map_err(type_error)?;
+                if let Some(referrer) = init_get(&init, "referrer") {
+                    fields.referrer = referrer.to_js_string();
+                }
+                if let Some(keepalive) = init_get(&init, "keepalive") {
+                    fields.keepalive = keepalive.truthy();
+                }
+                if let Some(integrity) = init_get(&init, "integrity") {
+                    fields.integrity = integrity.to_js_string();
+                }
+                let mut signal = if entry_list_type(&arg0).as_deref() == Some("Request") {
+                    object_get_own(&arg0, "__crabby_signal")
+                } else {
+                    None
+                };
+                if let Some(value) = init_get(&init, "signal") {
+                    if matches!(value, Value::Null) {
+                        signal = None;
+                    } else if abort_state(&value).is_some() {
+                        signal = Some(value);
+                    } else {
+                        return Err(type_error(
+                            "Request constructor: signal is not an AbortSignal".into(),
+                        ));
+                    }
+                }
+                if let Some(h) = init_get(&init, "headers") {
                     headers = pairs_from_init(&h).map_err(type_error)?;
                 }
-                if let Some(b) = object_get_own(&init, "body") {
-                    if !matches!(b, Value::Undefined | Value::Null) {
-                        body = b.to_js_string();
+                for (name, value) in &headers {
+                    validate_header(name, value).map_err(type_error)?;
+                }
+                if let Some(b) = init_get(&init, "body") {
+                    match body_init_value(&b) {
+                        Some((text, content_type)) => {
+                            body = text;
+                            has_body = true;
+                            if let Some(content_type) = content_type {
+                                if !headers
+                                    .iter()
+                                    .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                                {
+                                    headers.push(("content-type".into(), content_type));
+                                }
+                            }
+                        }
+                        None => {
+                            body = String::new();
+                            has_body = false;
+                        }
                     }
+                }
+                if has_body && matches!(method.as_str(), "GET" | "HEAD") {
+                    return Err(type_error(format!(
+                        "Request constructor: {method} requests cannot have a body"
+                    )));
                 }
                 if url.is_empty() {
                     url = self.doc.base_url.clone();
                 }
-                let request = request_object(&url, &method, headers, &body, "cors", "");
-                // referrer/referrerPolicy init (inherited from
-                // a Request argument, overridden by init).
-                for prop in ["referrer", "referrerPolicy"] {
-                    if let Some(value) = object_get_own(&arg0, prop) {
-                        object_set_own(&request, prop, value);
-                    }
-                    if let Some(value) = object_get_own(&init, prop) {
-                        object_set_own(&request, prop, value);
-                    }
+                let request = request_object(&url, &method, headers, &body, fields);
+                if let Some(signal) = signal {
+                    object_set_own(&request, "__crabby_signal", signal);
                 }
                 request
             }
@@ -6190,6 +7115,16 @@ impl<'d> Interp<'d> {
             )
             .map_err(|e| format!("module {url}: {e}"))?;
             if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
+                return Err(format!("module {url}: {reason}"));
+            }
+            // Module scripts load in CORS mode: a
+            // cross-origin module needs
+            // Access-Control-Allow-Origin (CORP alone does
+            // not approve it), which also satisfies COEP.
+            if let Some(reason) =
+                self.doc
+                    .embedding_block_for(&fetched.final_url, &fetched.headers, EmbedMode::Cors)
+            {
                 return Err(format!("module {url}: {reason}"));
             }
             if fetched.body.len() > MAX_SCRIPT_BYTES {
@@ -7452,51 +8387,90 @@ impl<'d> Interp<'d> {
         }
     }
 
-    /// All element paths matching a CSS selector (comma groups
-    /// supported), optionally scoped under a subtree path.
-    fn query_all(&self, scope: Option<&[usize]>, selector_text: &str) -> Vec<Vec<usize>> {
-        let selectors: Vec<Selector> = crate::engine::split_top_level(selector_text, ',')
-            .into_iter()
-            .filter_map(|part| crate::engine::parse_selector(part.trim()))
-            .collect();
-        if selectors.is_empty() {
-            return Vec::new();
+    /// All element paths matching a CSS selector list,
+    /// optionally scoped under a subtree path. An invalid
+    /// selector anywhere in the list is a SyntaxError (DOM
+    /// querySelector semantics), never a partial match. A
+    /// document query includes the root element; a scoped
+    /// query returns descendants only, but matching still
+    /// sees the full ancestor chain and `:scope` binds to
+    /// the scope element.
+    fn query_all(
+        &self,
+        scope: Option<&[usize]>,
+        selector_text: &str,
+    ) -> Result<Vec<Vec<usize>>, Flow> {
+        let mut selectors: Vec<Selector> = Vec::new();
+        for part in crate::engine::split_top_level(selector_text, ',') {
+            match crate::engine::parse_selector(part.trim()) {
+                Some(selector) => selectors.push(selector),
+                None => {
+                    return Err(throw_error(
+                        "SyntaxError",
+                        format!("'{selector_text}' is not a valid selector"),
+                    ));
+                }
+            }
         }
+        // Build the ancestor chain (root first) for the scope.
+        let scope_path: &[usize] = scope.unwrap_or(&[]);
+        let mut chain: Vec<&Element> = vec![&self.doc.root];
+        let mut el = &self.doc.root;
+        for &index in scope_path {
+            match el.children.get(index) {
+                Some(Node::Element(child)) => {
+                    el = child;
+                    chain.push(child);
+                }
+                _ => return Ok(Vec::new()),
+            }
+        }
+        // Document scope is the root element, past the
+        // #document wrapper; the wrapper itself is never a
+        // query candidate.
+        let scope_index = if scope.is_none() && chain[0].tag == "#document" {
+            1
+        } else {
+            chain.len() - 1
+        };
         let mut out = Vec::new();
-        // Ancestors are real references into the cloned tree so
-        // sibling/structural selector matching sees true sibling
-        // identity and position.
         fn walk<'a>(
             el: &'a Element,
             path: &mut Vec<usize>,
-            ancestors: &mut Vec<&'a Element>,
+            chain: &mut Vec<&'a Element>,
             selectors: &[Selector],
+            scope_index: usize,
+            include_self: bool,
             out: &mut Vec<Vec<usize>>,
         ) {
+            if include_self
+                && el.tag != "#document"
+                && selectors
+                    .iter()
+                    .any(|s| s.matches_scoped(chain, scope_index))
+            {
+                out.push(path.clone());
+            }
             for (index, child) in el.children.iter().enumerate() {
                 if let Node::Element(child_el) = child {
                     path.push(index);
-                    let mut chain: Vec<&Element> = ancestors.clone();
                     chain.push(child_el);
-                    if selectors.iter().any(|s| s.matches(&chain)) {
-                        out.push(path.clone());
-                    }
-                    ancestors.push(child_el);
-                    walk(child_el, path, ancestors, selectors, out);
-                    ancestors.pop();
+                    walk(child_el, path, chain, selectors, scope_index, true, out);
+                    chain.pop();
                     path.pop();
                 }
             }
         }
-        let (root, mut path) = match scope {
-            Some(scope) => match element_at(&self.doc.root, scope) {
-                Some(el) => (el.clone(), scope.to_vec()),
-                None => return Vec::new(),
-            },
-            None => (self.doc.root.clone(), Vec::new()),
-        };
-        walk(&root, &mut path, &mut Vec::new(), &selectors, &mut out);
-        out
+        walk(
+            el,
+            &mut scope_path.to_vec(),
+            &mut chain,
+            &selectors,
+            scope_index,
+            scope.is_none(),
+            &mut out,
+        );
+        Ok(out)
     }
 
     fn find_by_id(&self, id: &str) -> Option<Vec<usize>> {
@@ -7519,7 +8493,7 @@ impl<'d> Interp<'d> {
     }
 
     fn body_path(&self) -> Option<Vec<usize>> {
-        self.query_all(None, "body").into_iter().next()
+        self.query_all(None, "body").ok()?.into_iter().next()
     }
 
     // ---------------------------------------------------------- props
@@ -7868,6 +8842,9 @@ impl<'d> Interp<'d> {
                 Ok(())
             }
             Value::Document => {
+                if name.starts_with("on") && name.len() > 2 {
+                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
+                }
                 if name == "cookie" {
                     // Real jar write; HttpOnly from script refused.
                     set_document_cookie(&self.doc.source_url.clone(), &value.to_js_string());
@@ -7875,7 +8852,11 @@ impl<'d> Interp<'d> {
                 if name == "title" {
                     let title = value.to_js_string();
                     self.doc.title = title.clone();
-                    if let Some(path) = self.query_all(None, "title").into_iter().next() {
+                    if let Some(path) = self
+                        .query_all(None, "title")
+                        .ok()
+                        .and_then(|v| v.into_iter().next())
+                    {
                         if let Some(el) = element_at_mut(&mut self.doc.root, &path) {
                             el.children = vec![Node::Text(title)];
                         }
@@ -7886,6 +8867,9 @@ impl<'d> Interp<'d> {
             Value::Window => {
                 if name == "location" {
                     self.navigation = Some(value.to_js_string());
+                } else if name.starts_with("on") && name.len() > 2 {
+                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
+                    self.globals.declare(name, value);
                 } else {
                     self.globals.declare(name, value);
                 }
@@ -7966,18 +8950,59 @@ impl<'d> Interp<'d> {
             "body" => self.body_path().map(Value::Element).unwrap_or(Value::Null),
             "head" => self
                 .query_all(None, "head")
+                .unwrap_or_default()
                 .into_iter()
                 .next()
                 .map(Value::Element)
                 .unwrap_or(Value::Null),
             "documentElement" => self
                 .query_all(None, "html")
+                .unwrap_or_default()
                 .into_iter()
                 .next()
                 .map(Value::Element)
                 .unwrap_or(Value::Null),
             "cookie" => Value::Str(document_cookie(&self.doc.source_url.clone())),
             "referrer" => Value::Str(self.doc.referrer.clone()),
+            "permissionsPolicy" => {
+                let policy = self.doc.permissions_policy.clone();
+                let doc_url = self.doc.source_url.clone();
+                let policy_allows = policy.clone();
+                let doc_allows = doc_url.clone();
+                Value::obj(vec![
+                    (
+                        "allowsFeature".into(),
+                        Value::native("allowsFeature", move |_i, _t, args| {
+                            let feature =
+                                args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                            // Optional second argument: origin
+                            // asking (defaults to this document).
+                            let target = args
+                                .get(1)
+                                .map(|v| v.to_js_string())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| doc_allows.clone());
+                            Ok(Value::Bool(policy_allows.feature_allowed(
+                                &feature,
+                                &doc_allows,
+                                &target,
+                            )))
+                        }),
+                    ),
+                    (
+                        "allowedFeatures".into(),
+                        Value::native("allowedFeatures", move |_i, _t, _a| {
+                            Ok(Value::arr(
+                                policy
+                                    .allowed_features(&doc_url)
+                                    .into_iter()
+                                    .map(Value::Str)
+                                    .collect(),
+                            ))
+                        }),
+                    ),
+                ])
+            }
             "readyState" => Value::Str("complete".into()),
             "timeline" if matches!(self.realm, Realm::Page) => self.timeline_facade(),
             "getAnimations" if matches!(self.realm, Realm::Page) => {
@@ -7995,7 +9020,7 @@ impl<'d> Interp<'d> {
             "querySelector" => Value::native("querySelector", |interp, _t, args| {
                 let selector = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 Ok(interp
-                    .query_all(None, &selector)
+                    .query_all(None, &selector)?
                     .into_iter()
                     .next()
                     .map(Value::Element)
@@ -8003,12 +9028,12 @@ impl<'d> Interp<'d> {
             }),
             "querySelectorAll" => Value::native("querySelectorAll", |interp, _t, args| {
                 let selector = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                let found = interp.query_all(None, &selector);
+                let found = interp.query_all(None, &selector)?;
                 Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
             }),
             "getElementsByTagName" => Value::native("getElementsByTagName", |interp, _t, args| {
                 let tag = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                let found = interp.query_all(None, &tag);
+                let found = interp.query_all(None, &tag).unwrap_or_default();
                 Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
             }),
             "getElementsByClassName" => {
@@ -8016,10 +9041,10 @@ impl<'d> Interp<'d> {
                     let class = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                     let selector = class
                         .split_whitespace()
-                        .map(|c| format!(".{c}"))
+                        .map(|c| format!(".{}", crate::engine::css_escape(c)))
                         .collect::<Vec<_>>()
                         .join("");
-                    let found = interp.query_all(None, &selector);
+                    let found = interp.query_all(None, &selector).unwrap_or_default();
                     Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
                 })
             }
@@ -8055,28 +9080,31 @@ impl<'d> Interp<'d> {
             }),
             "addEventListener" => Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let (once, capture) = listener_options(args.get(2));
-                    interp.listeners.push(Listener {
-                        target: None,
-                        event: event.to_js_string(),
-                        handler: handler.clone(),
-                        property: false,
-                        once,
-                        capture,
-                    });
+                    interp.add_listener(
+                        ListenerTarget::Global,
+                        event.to_js_string(),
+                        handler.clone(),
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
             "removeEventListener" => Value::native("removeEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let event = event.to_js_string();
-                    interp.listeners.retain(|l| {
-                        !(l.target.is_none()
-                            && l.event == event
-                            && same_handler(&l.handler, handler))
-                    });
+                    interp.remove_listener(
+                        &ListenerTarget::Global,
+                        &event.to_js_string(),
+                        handler,
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
+            }),
+            "dispatchEvent" => Value::native("dispatchEvent", |interp, _t, args| {
+                let event = args.first().cloned().unwrap_or(Value::Undefined);
+                Ok(Value::Bool(
+                    interp.dispatch_synthetic(ListenerTarget::Global, &event)?,
+                ))
             }),
             _ => Value::Undefined,
         }
@@ -8277,6 +9305,11 @@ impl<'d> Interp<'d> {
             Value::Element(path) => Some(path.clone()),
             _ => None,
         };
+        let listener_target = match object {
+            Value::Element(path) => ListenerTarget::Element(path.clone()),
+            Value::Detached(index) => ListenerTarget::Detached(*index),
+            _ => ListenerTarget::Global,
+        };
         Ok(match name {
             "tagName" | "nodeName" => Value::Str(el.tag.to_ascii_uppercase()),
             "id" => Value::Str(el.attr("id").unwrap_or("").into()),
@@ -8422,7 +9455,7 @@ impl<'d> Interp<'d> {
                 let scope = path.clone();
                 Value::native(name, move |interp, _t, args| {
                     let selector = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                    let found = interp.query_all(scope.as_deref(), &selector);
+                    let found = interp.query_all(scope.as_deref(), &selector)?;
                     if all {
                         Ok(Value::arr(found.into_iter().map(Value::Element).collect()))
                     } else {
@@ -8435,51 +9468,62 @@ impl<'d> Interp<'d> {
                 })
             }
             "addEventListener" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("addEventListener", move |interp, _t, args| {
                     if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                        let (once, capture) = listener_options(args.get(2));
-                        interp.listeners.push(Listener {
-                            target: target.clone(),
-                            event: event.to_js_string(),
-                            handler: handler.clone(),
-                            property: false,
-                            once,
-                            capture,
-                        });
+                        interp.add_listener(
+                            target.clone(),
+                            event.to_js_string(),
+                            handler.clone(),
+                            args.get(2),
+                        )?;
                     }
                     Ok(Value::Undefined)
                 })
             }
             "removeEventListener" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("removeEventListener", move |interp, _t, args| {
                     if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                        let event = event.to_js_string();
-                        interp.listeners.retain(|l| {
-                            !(l.target == target
-                                && l.event == event
-                                && same_handler(&l.handler, handler))
-                        });
+                        interp.remove_listener(
+                            &target,
+                            &event.to_js_string(),
+                            handler,
+                            args.get(2),
+                        )?;
                     }
                     Ok(Value::Undefined)
                 })
             }
             "dispatchEvent" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("dispatchEvent", move |interp, _t, args| {
                     let event = args.first().cloned().unwrap_or(Value::Undefined);
-                    let event_type = object_get_own(&event, "type")
-                        .map(|v| v.to_js_string())
-                        .unwrap_or_default();
-                    let outcome = interp.dispatch_event(target.as_deref(), &event_type, None, None);
-                    Ok(Value::Bool(!outcome.default_prevented))
+                    Ok(Value::Bool(
+                        interp.dispatch_synthetic(target.clone(), &event)?,
+                    ))
                 })
             }
             "click" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("click", move |interp, _t, _args| {
-                    interp.dispatch_event(target.as_deref(), "click", None, None);
+                    // Synthetic click: untrusted, bubbles,
+                    // cancelable, as in browsers.
+                    interp.dispatch_core(
+                        target.clone(),
+                        "click",
+                        None,
+                        None,
+                        &[],
+                        DispatchSpec {
+                            bubbles: true,
+                            cancelable: true,
+                            composed: false,
+                            trusted: false,
+                            event_object: None,
+                            finalize: true,
+                        },
+                    );
                     Ok(Value::Undefined)
                 })
             }
@@ -8499,24 +9543,86 @@ impl<'d> Interp<'d> {
                             }
                             _ => "start".to_string(),
                         };
-                        interp.scroll_request = Some(ScrollRequest::IntoView { path, block });
+                        interp
+                            .scroll_requests
+                            .push(ScrollRequest::IntoView { path, block });
                     }
                     Ok(Value::Undefined)
                 })
             }
-            // Viewport scroll offsets on the root/body element;
-            // other elements report 0 (their own scroll boxes
-            // are shell state the interpreter does not own).
+            // Scroll offsets: root/body report the window
+            // position; other elements report their own scroll
+            // box position (programmatic writes and shell
+            // wheel/drag sync share this state).
             "scrollTop" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
                 self.scroll_pos.borrow().1
             } else {
-                0.0
+                path.as_deref()
+                    .map(|p| self.element_scroll_pos(p).1)
+                    .unwrap_or(0.0)
             }),
             "scrollLeft" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
                 self.scroll_pos.borrow().0
             } else {
-                0.0
+                path.as_deref()
+                    .map(|p| self.element_scroll_pos(p).0)
+                    .unwrap_or(0.0)
             }),
+            // Shell-synced layout metrics (0 until first sync;
+            // no forced layout on read, labeled in the header).
+            "clientWidth" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| self.element_metrics.borrow().get(p).map(|m| m.client_width))
+                    .unwrap_or(0.0),
+            ),
+            "clientHeight" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.client_height)
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "scrollWidth" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| self.element_metrics.borrow().get(p).map(|m| m.scroll_width))
+                    .unwrap_or(0.0),
+            ),
+            "scrollHeight" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.scroll_height)
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "scrollTo" | "scroll" | "scrollBy" => {
+                let relative = name == "scrollBy";
+                let target = path.clone();
+                let is_root = matches!(el.tag.as_str(), "html" | "body");
+                Value::native(name, move |interp, _t, args| {
+                    if is_root {
+                        let current = *interp.scroll_pos.borrow();
+                        let (x, y) = parse_scroll_args(args, current, relative);
+                        interp.request_scroll_to(x, y);
+                    } else if let Some(path) = target.clone() {
+                        let current = interp.element_scroll_pos(&path);
+                        let (x, y) = parse_scroll_args(args, current, relative);
+                        interp.request_element_scroll(path, x, y);
+                    }
+                    Ok(Value::Undefined)
+                })
+            }
+            _ if name.starts_with("on") && name.len() > 2 => self
+                .listeners
+                .iter()
+                .find(|l| l.property && l.target == listener_target && l.event == name[2..])
+                .map(|l| l.handler.clone())
+                .unwrap_or(Value::Null),
             "animate" if matches!(self.realm, Realm::Page) => {
                 let target = path.clone();
                 Value::native("animate", move |interp, _t, args| {
@@ -8614,6 +9720,28 @@ impl<'d> Interp<'d> {
         }
     }
 
+    /// `target.onscroll = fn` style property handler: replaces
+    /// any previous property handler for that event/target;
+    /// assigning a non-callable clears it.
+    fn set_property_handler(&mut self, target: ListenerTarget, event: &str, value: Value) {
+        self.listeners
+            .retain(|l| !(l.property && l.target == target && l.event == event));
+        if is_callable(&value) {
+            let id = self.next_listener_id;
+            self.next_listener_id += 1;
+            self.listeners.push(Listener {
+                id,
+                target,
+                event: event.to_string(),
+                handler: value,
+                property: true,
+                once: false,
+                capture: false,
+                passive: false,
+            });
+        }
+    }
+
     fn set_element_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
         match name {
             "scrollTop" | "scrollLeft" => {
@@ -8621,16 +9749,25 @@ impl<'d> Interp<'d> {
                     .handle_element(object)
                     .map(|el| matches!(el.tag.as_str(), "html" | "body"))
                     .unwrap_or(false);
+                let n = value.to_number();
+                let n = if n.is_finite() { n } else { 0.0 };
                 if is_root {
-                    let n = value.to_number();
-                    let n = if n.is_finite() { n } else { 0.0 };
                     let (x, y) = *self.scroll_pos.borrow();
                     if name == "scrollTop" {
                         self.request_scroll_to(x, n);
                     } else {
                         self.request_scroll_to(n, y);
                     }
+                } else if let Value::Element(path) = object {
+                    let path = path.clone();
+                    let (x, y) = self.element_scroll_pos(&path);
+                    if name == "scrollTop" {
+                        self.request_element_scroll(path, x, n);
+                    } else {
+                        self.request_element_scroll(path, n, y);
+                    }
                 }
+                // Detached elements have no scroll box: no-op.
             }
             "textContent" | "innerText" => {
                 let text = value.to_js_string();
@@ -8669,25 +9806,13 @@ impl<'d> Interp<'d> {
                 }
             }
             _ if name.starts_with("on") && name.len() > 2 => {
-                // Property event handler: replaces any previous
-                // property handler for this event on this element.
-                if let Value::Element(path) = object {
-                    let event = name[2..].to_string();
-                    self.listeners.retain(|l| {
-                        !(l.property
-                            && l.target.as_deref() == Some(path.as_slice())
-                            && l.event == event)
-                    });
-                    if is_callable(&value) {
-                        self.listeners.push(Listener {
-                            target: Some(path.clone()),
-                            event,
-                            handler: value,
-                            property: true,
-                            once: false,
-                            capture: false,
-                        });
-                    }
+                let target = match object {
+                    Value::Element(path) => Some(ListenerTarget::Element(path.clone())),
+                    Value::Detached(index) => Some(ListenerTarget::Detached(*index)),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    self.set_property_handler(target, &name[2..], value);
                 }
             }
             _ => {
@@ -10212,8 +11337,10 @@ fn ctor_object(name: &str, props: Vec<(String, Value)>) -> Value {
 // and spread by the existing __crabby_ filtering).
 // `entries()`/`keys()`/`values()` return real iterator
 // objects over a snapshot of the pair list, and the lists
-// themselves are iterable (entries). Honest limits: no
-// `Request` object yet (fetch takes url + init directly);
+// themselves are iterable (entries; Headers sort-and-combine,
+// FormData/URLSearchParams live). Headers validate names/values
+// and carry spec guards (request/response/request-no-cors);
+// Request/Response/fetch init validate methods and enums.
 // `Blob`/`File` bodies and `AbortSignal` are real (see the
 // webapi section); fetch is synchronous under the hood, so
 // the promise is already settled.
@@ -10236,11 +11363,151 @@ impl EntryListKind {
     fn normalize(self, name: &str) -> String {
         match self {
             // Header names are case-insensitive; the spec
-            // lowercases them in iteration too.
-            EntryListKind::Headers => name.trim().to_ascii_lowercase(),
+            // lowercases them in iteration too. No trimming:
+            // surrounding whitespace makes the name invalid
+            // (see normalize_header_name).
+            EntryListKind::Headers => name.to_ascii_lowercase(),
             _ => name.to_string(),
         }
     }
+}
+
+/// WHATWG Fetch header name: a non-empty RFC 9110 token,
+/// lowercased. Anything else (empty, whitespace, separators,
+/// non-ASCII) is a TypeError, never silently trimmed/fixed.
+fn normalize_header_name(name: &str) -> Result<String, String> {
+    fn is_token_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }
+    if name.is_empty() || !name.bytes().all(is_token_byte) {
+        return Err(format!("invalid header name: {name:?}"));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+/// WHATWG Fetch header value normalization: strip leading and
+/// trailing HTTP whitespace (tab/space); NUL/CR/LF and code
+/// points above U+00FF (ByteString conversion) are TypeErrors,
+/// so a value can never smuggle a second header line.
+fn normalize_header_value(value: &str) -> Result<String, String> {
+    let trimmed = value.trim_matches(['\t', ' ']);
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '\0' | '\n' | '\r') || c as u32 > 0xff)
+    {
+        return Err(format!("invalid header value: {value:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_header(name: &str, value: &str) -> Result<(String, String), String> {
+    Ok((
+        normalize_header_name(name)?,
+        normalize_header_value(value)?,
+    ))
+}
+
+/// Forbidden request-header name (lowercased input): script
+/// must never set these; the guard makes append/set/delete a
+/// silent no-op rather than an error, per spec.
+fn is_forbidden_request_header(name: &str) -> bool {
+    matches!(
+        name,
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "via"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("sec-")
+}
+
+fn is_forbidden_response_header(name: &str) -> bool {
+    matches!(name, "set-cookie" | "set-cookie2")
+}
+
+/// Whether a Headers guard permits mutating `name` (already
+/// normalized). `value` is None for delete, where the
+/// request-no-cors guard checks the name only.
+fn header_guard_allows(guard: &str, name: &str, value: Option<&str>) -> bool {
+    match guard {
+        "request" => !is_forbidden_request_header(name),
+        "response" => !is_forbidden_response_header(name),
+        "request-no-cors" => match value {
+            Some(value) => crate::web_security::is_safelisted_header(name, value),
+            None => matches!(
+                name,
+                "accept" | "accept-language" | "content-language" | "content-type" | "range"
+            ),
+        },
+        _ => true,
+    }
+}
+
+fn entry_list_guard(this: &Value) -> String {
+    match object_get_own(this, "__crabby_guard") {
+        Some(Value::Str(ref guard)) => guard.clone(),
+        _ => "none".to_string(),
+    }
+}
+
+/// Iteration view: Headers sort-and-combine (stable sort by
+/// name; values already combined on append, Set-Cookie stays
+/// as separate entries); other lists keep insertion order.
+fn entry_list_view(kind: EntryListKind, entries: &[(String, String)]) -> Vec<(String, String)> {
+    let mut view = entries.to_vec();
+    if kind == EntryListKind::Headers {
+        view.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    view
+}
+
+/// WHATWG Fetch method normalization: token validation,
+/// CONNECT/TRACE/TRACK forbidden (case-insensitive), and only
+/// DELETE/GET/HEAD/OPTIONS/POST/PUT uppercase -- PATCH and
+/// custom methods keep their case.
+fn normalize_method(method: &str) -> Result<String, String> {
+    let name = normalize_header_name(method)
+        .map_err(|_| format!("invalid method: {method:?}"))?;
+    if matches!(name.as_str(), "connect" | "trace" | "track") {
+        return Err(format!("forbidden method: {method}"));
+    }
+    Ok(match name.as_str() {
+        "delete" | "get" | "head" | "options" | "post" | "put" => name.to_ascii_uppercase(),
+        _ => method.to_string(),
+    })
 }
 
 fn entry_list_type(value: &Value) -> Option<String> {
@@ -10289,16 +11556,23 @@ fn entries_append(
     entries: &mut Vec<(String, String)>,
     name: &str,
     value: &str,
-) {
-    let name = kind.normalize(name);
+) -> Result<(), String> {
     if kind == EntryListKind::Headers {
-        if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-            slot.1.push_str(", ");
-            slot.1.push_str(value);
-            return;
+        let (name, value) = validate_header(name, value)?;
+        // Append combines with ", " -- except Set-Cookie, which
+        // stays as separate entries (see getSetCookie).
+        if name != "set-cookie" {
+            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
+                slot.1.push_str(", ");
+                slot.1.push_str(&value);
+                return Ok(());
+            }
         }
+        entries.push((name, value));
+        return Ok(());
     }
-    entries.push((name, value.to_string()));
+    entries.push((name.to_string(), value.to_string()));
+    Ok(())
 }
 
 fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value {
@@ -10314,41 +11588,95 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
             Value::native(name, move |interp, this, args| f(kind, interp, &this, args)),
         )
     };
+    // Required-argument and header validation shared by the
+    // mutators: WebIDL throws TypeError on a missing argument;
+    // Headers additionally validate name/value and then apply
+    // the guard (forbidden mutations are silent no-ops).
+    fn checked_pair(
+        kind: EntryListKind,
+        this: &Value,
+        args: &[Value],
+        what: &str,
+    ) -> JsResult<Option<(String, String)>> {
+        if args.len() < 2 {
+            return Err(type_error(format!(
+                "{} {what}: 2 arguments required",
+                kind.type_name()
+            )));
+        }
+        let name = args[0].to_js_string();
+        let value = args[1].to_js_string();
+        if kind == EntryListKind::Headers {
+            let (name, value) = validate_header(&name, &value).map_err(type_error)?;
+            if !header_guard_allows(&entry_list_guard(this), &name, Some(&value)) {
+                return Ok(None);
+            }
+            return Ok(Some((name, value)));
+        }
+        Ok(Some((name, value)))
+    }
+    fn checked_name(kind: EntryListKind, args: &[Value], what: &str) -> JsResult<String> {
+        if args.is_empty() {
+            return Err(type_error(format!(
+                "{} {what}: 1 argument required",
+                kind.type_name()
+            )));
+        }
+        let name = args[0].to_js_string();
+        if kind == EntryListKind::Headers {
+            return normalize_header_name(&name).map_err(type_error);
+        }
+        Ok(name)
+    }
     pairs.push(method("append", |kind, _i, this, args| {
         let mut entries =
             entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-        let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-        let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
-        entries_append(kind, &mut entries, &name, &value);
-        entry_list_store(this, &entries);
+        if let Some((name, value)) = checked_pair(kind, this, args, "append")? {
+            entries_append(kind, &mut entries, &name, &value).map_err(type_error)?;
+            entry_list_store(this, &entries);
+        }
         Ok(Value::Undefined)
     }));
     pairs.push(method("set", |kind, _i, this, args| {
         let mut entries =
             entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
-        let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
-        let mut replaced = false;
-        entries.retain(|(k, _)| {
-            if *k == name {
-                if replaced {
-                    return false;
+        if let Some((name, value)) = checked_pair(kind, this, args, "set")? {
+            let mut replaced = false;
+            entries.retain(|(k, _)| {
+                if *k == name {
+                    if replaced {
+                        return false;
+                    }
+                    replaced = true;
                 }
-                replaced = true;
+                true
+            });
+            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
+                slot.1 = value;
+            } else {
+                entries.push((name, value));
             }
-            true
-        });
-        if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-            slot.1 = value;
-        } else {
-            entries.push((name, value));
+            entry_list_store(this, &entries);
         }
-        entry_list_store(this, &entries);
         Ok(Value::Undefined)
     }));
     pairs.push(method("get", |kind, _i, this, args| {
         let entries = entry_list_entries(this).unwrap_or_default();
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
+        let name = checked_name(kind, args, "get")?;
+        if kind == EntryListKind::Headers {
+            // Combine every match with ", " (Set-Cookie entries
+            // included; getSetCookie is the uncombined view).
+            let values: Vec<&str> = entries
+                .iter()
+                .filter(|(k, _)| *k == name)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            return Ok(if values.is_empty() {
+                Value::Null
+            } else {
+                Value::Str(values.join(", "))
+            });
+        }
         Ok(entries
             .iter()
             .find(|(k, _)| *k == name)
@@ -10358,7 +11686,7 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
     if kind != EntryListKind::Headers {
         pairs.push(method("getAll", |kind, _i, this, args| {
             let entries = entry_list_entries(this).unwrap_or_default();
-            let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
+            let name = checked_name(kind, args, "getAll")?;
             Ok(Value::arr(
                 entries
                     .iter()
@@ -10367,12 +11695,28 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
                     .collect(),
             ))
         }));
+    } else {
+        pairs.push(method("getSetCookie", |_kind, _i, this, _args| {
+            let entries = entry_list_entries(this).unwrap_or_default();
+            Ok(Value::arr(
+                entries
+                    .iter()
+                    .filter(|(k, _)| k == "set-cookie")
+                    .map(|(_, v)| Value::Str(v.clone()))
+                    .collect(),
+            ))
+        }));
     }
     pairs.push(method("has", |kind, _i, this, args| {
         let entries = entry_list_entries(this).unwrap_or_default();
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
-        // URLSearchParams.has(name, value) checks the pair too.
-        let value = args.get(1).map(|v| v.to_js_string());
+        let name = checked_name(kind, args, "has")?;
+        // Only URLSearchParams.has(name, value) checks the pair;
+        // Headers/FormData ignore the extra argument.
+        let value = if kind == EntryListKind::UrlSearchParams {
+            args.get(1).map(|v| v.to_js_string())
+        } else {
+            None
+        };
         Ok(Value::Bool(entries.iter().any(|(k, v)| {
             *k == name && value.as_ref().is_none_or(|want| want == v)
         })))
@@ -10380,58 +11724,65 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
     pairs.push(method("delete", |kind, _i, this, args| {
         let mut entries =
             entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
-        let value = args.get(1).map(|v| v.to_js_string());
+        let name = checked_name(kind, args, "delete")?;
+        if kind == EntryListKind::Headers
+            && !header_guard_allows(&entry_list_guard(this), &name, None)
+        {
+            return Ok(Value::Undefined);
+        }
+        let value = if kind == EntryListKind::UrlSearchParams {
+            args.get(1).map(|v| v.to_js_string())
+        } else {
+            None
+        };
         entries.retain(|(k, v)| !(*k == name && value.as_ref().is_none_or(|want| want == v)));
         entry_list_store(this, &entries);
         Ok(Value::Undefined)
     }));
-    pairs.push(method("entries", |kind, _i, this, _args| {
-        Ok(make_iterator(
-            IterSource::Pairs(
-                entry_list_entries(this).unwrap_or_default(),
-                IterKind::Entries,
-            ),
-            match kind {
-                EntryListKind::Headers => "Headers Iterator",
-                EntryListKind::FormData => "FormData Iterator",
-                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
-            },
-        ))
-    }));
-    pairs.push(method("keys", |kind, _i, this, _args| {
-        Ok(make_iterator(
-            IterSource::Pairs(entry_list_entries(this).unwrap_or_default(), IterKind::Keys),
-            match kind {
-                EntryListKind::Headers => "Headers Iterator",
-                EntryListKind::FormData => "FormData Iterator",
-                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
-            },
-        ))
-    }));
-    pairs.push(method("values", |kind, _i, this, _args| {
-        Ok(make_iterator(
-            IterSource::Pairs(
-                entry_list_entries(this).unwrap_or_default(),
-                IterKind::Values,
-            ),
-            match kind {
-                EntryListKind::Headers => "Headers Iterator",
-                EntryListKind::FormData => "FormData Iterator",
-                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
-            },
-        ))
-    }));
-    pairs.push(method("forEach", |_kind, interp, this, args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
-        if let Some(callback) = args.first() {
-            for (name, value) in entries {
-                interp.call_value(
-                    callback,
-                    args.get(1).cloned().unwrap_or(Value::Undefined),
-                    &[Value::Str(value), Value::Str(name), this.clone()],
-                )?;
-            }
+    for (name, iter_kind) in [
+        ("entries", IterKind::Entries),
+        ("keys", IterKind::Keys),
+        ("values", IterKind::Values),
+    ] {
+        pairs.push((
+            name.into(),
+            Value::native(name, move |_i, this, _args| {
+                let source = if kind == EntryListKind::Headers {
+                    IterSource::Pairs(
+                        entry_list_view(
+                            kind,
+                            &entry_list_entries(&this).unwrap_or_default(),
+                        ),
+                        iter_kind,
+                    )
+                } else {
+                    IterSource::EntryList(this.clone(), iter_kind)
+                };
+                Ok(make_iterator(
+                    source,
+                    match kind {
+                        EntryListKind::Headers => "Headers Iterator",
+                        EntryListKind::FormData => "FormData Iterator",
+                        EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
+                    },
+                ))
+            }),
+        ));
+    }
+    pairs.push(method("forEach", |kind, interp, this, args| {
+        let Some(callback) = args.first().filter(|v| is_callable(v)) else {
+            return Err(type_error(format!(
+                "{} forEach: callback is not a function",
+                kind.type_name()
+            )));
+        };
+        let entries = entry_list_view(kind, &entry_list_entries(this).unwrap_or_default());
+        for (name, value) in entries {
+            interp.call_value(
+                callback,
+                args.get(1).cloned().unwrap_or(Value::Undefined),
+                &[Value::Str(value), Value::Str(name), this.clone()],
+            )?;
         }
         Ok(Value::Undefined)
     }));
@@ -10504,8 +11855,8 @@ fn pairs_from_init(value: &Value) -> Result<Vec<(String, String)>, String> {
                 match &item {
                     Value::Array(pair) => {
                         let pair = pair.borrow();
-                        if pair.len() < 2 {
-                            return Err("sequence entry must have two elements".into());
+                        if pair.len() != 2 {
+                            return Err("sequence entry must have exactly two elements".into());
                         }
                         out.push((pair[0].to_js_string(), pair[1].to_js_string()));
                     }
@@ -10520,8 +11871,14 @@ fn pairs_from_init(value: &Value) -> Result<Vec<(String, String)>, String> {
             Ok(out)
         }
         Value::Object(_) => {
-            if entry_list_type(value).is_some() {
-                return Ok(entry_list_entries(value).unwrap_or_default());
+            if let Some(kind) = entry_list_type(value) {
+                let entries = entry_list_entries(value).unwrap_or_default();
+                // Copying Headers iterates sort-and-combine.
+                return Ok(if kind == "Headers" {
+                    entry_list_view(EntryListKind::Headers, &entries)
+                } else {
+                    entries
+                });
             }
             let Value::Object(pairs) = value else {
                 unreachable!()
@@ -10629,6 +11986,93 @@ fn form_element_entries(form: &Element) -> Vec<(String, String)> {
     out
 }
 
+/// Extract a Request/Response body init: (body text, default
+/// Content-Type). URLSearchParams encodes urlencoded, FormData
+/// multipart, Blob/File/typed arrays contribute their bytes
+/// (lossy as text here -- the fetch path keeps real bytes),
+/// anything else stringifies as text/plain. None for
+/// null/undefined (no body).
+fn body_init_value(value: &Value) -> Option<(String, Option<String>)> {
+    match entry_list_type(value).as_deref() {
+        Some("URLSearchParams") => Some((
+            encode_entry_list(&entry_list_entries(value).unwrap_or_default()),
+            Some("application/x-www-form-urlencoded;charset=UTF-8".into()),
+        )),
+        Some("FormData") => {
+            let boundary = format!(
+                "----CrabbyFormBoundary{:016x}{:08x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                std::process::id()
+            );
+            let form_entries: Vec<crate::forms::FormEntry> =
+                entry_list_entries(value)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, value)| crate::forms::FormEntry {
+                        name,
+                        value,
+                        file: None,
+                    })
+                    .collect();
+            Some((
+                String::from_utf8_lossy(&crate::forms::encode_multipart(
+                    &form_entries,
+                    &boundary,
+                ))
+                .into_owned(),
+                Some(format!("multipart/form-data; boundary={boundary}")),
+            ))
+        }
+        _ => match value {
+            Value::Undefined | Value::Null => None,
+            other => {
+                if let Some(bytes) = view_bytes(other) {
+                    Some((
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                        object_get_own(other, "__crabby_blob_type")
+                            .map(|v| v.to_js_string())
+                            .filter(|t| !t.is_empty()),
+                    ))
+                } else {
+                    Some((
+                        other.to_js_string(),
+                        Some("text/plain;charset=UTF-8".into()),
+                    ))
+                }
+            }
+        },
+    }
+}
+
+/// Dictionary member lookup: an explicit `undefined` counts as
+/// absent, per WebIDL.
+fn init_get(init: &Value, name: &str) -> Option<Value> {
+    object_get_own(init, name).filter(|v| !matches!(v, Value::Undefined))
+}
+
+/// Validate a RequestInit/ResponseInit enum member.
+fn init_enum(
+    init: &Value,
+    name: &str,
+    allowed: &[&str],
+    inherited: &str,
+) -> Result<String, String> {
+    match init_get(init, name) {
+        None => Ok(inherited.to_string()),
+        Some(value) => {
+            let value = value.to_js_string();
+            if allowed.contains(&value.as_str()) {
+                Ok(value)
+            } else {
+                Err(format!("invalid {name}: {value}"))
+            }
+        }
+    }
+}
+
 /// The JS `Response` object over a settled engine fetch.
 /// Forbidden response headers (Set-Cookie) never reach script.
 fn response_object(
@@ -10649,8 +12093,17 @@ fn response_object(
         .collect();
     let mut header_entries: Vec<(String, String)> = Vec::new();
     for (name, value) in &visible {
-        entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+        // Invalid names/values from the network or init are
+        // dropped here; script init validates (and throws)
+        // before reaching this constructor path.
+        let _ = entries_append(EntryListKind::Headers, &mut header_entries, name, value);
     }
+    let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
+    object_set_own(
+        &headers_value,
+        "__crabby_guard",
+        Value::Str("response".into()),
+    );
     let text_used = used.clone();
     let text_body = body.clone();
     let json_used = used.clone();
@@ -10684,10 +12137,7 @@ fn response_object(
         ("statusText".into(), Value::Str(status_text)),
         ("url".into(), Value::Str(url)),
         ("redirected".into(), Value::Bool(redirected)),
-        (
-            "headers".into(),
-            make_entry_list(EntryListKind::Headers, header_entries),
-        ),
+        ("headers".into(), headers_value),
         (
             "__crabby_get_bodyUsed".into(),
             Value::native("bodyUsed", move |_i, _t, _a| {
@@ -11725,7 +13175,7 @@ fn listener_props(listeners: Rc<RefCell<Vec<MsgListener>>>) -> Vec<(String, Valu
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
                     if is_callable(handler) {
                         let event = event.to_js_string();
-                        let (once, _capture) = listener_options(args.get(2));
+                        let once = listener_options(args.get(2)).once;
                         let mut listeners = add_listeners.borrow_mut();
                         if !listeners
                             .iter()
@@ -12405,7 +13855,7 @@ fn deliver_one_task(interp: &mut Interp, task: MessageTask, errors: &mut Vec<Str
             let mut handlers: Vec<Value> = Vec::new();
             let mut kept = Vec::new();
             for listener in interp.listeners.drain(..) {
-                if listener.target.is_none() && listener.event == "message" {
+                if listener.target.is_global() && listener.event == "message" {
                     handlers.push(listener.handler.clone());
                     if !listener.once {
                         kept.push(listener);
@@ -12919,26 +14369,73 @@ fn rejected_named(name: &str, message: String) -> Value {
     ]))
 }
 
+/// Request fields beyond url/method/headers/body, carried
+/// through clone() and Request-from-Request inheritance.
+#[derive(Clone)]
+struct RequestFields {
+    mode: String,
+    destination: String,
+    credentials: String,
+    cache: String,
+    redirect: String,
+    referrer: String,
+    referrer_policy: String,
+    keepalive: bool,
+    integrity: String,
+}
+
+impl Default for RequestFields {
+    fn default() -> Self {
+        RequestFields {
+            mode: "cors".into(),
+            destination: String::new(),
+            credentials: "same-origin".into(),
+            cache: "default".into(),
+            redirect: "follow".into(),
+            referrer: "about:client".into(),
+            referrer_policy: String::new(),
+            keepalive: false,
+            integrity: String::new(),
+        }
+    }
+}
+
 /// The JS `Request` object (url/method/headers + hidden body).
+/// Its headers carry the request guard (request-no-cors in
+/// no-cors mode): forbidden names from init or the network
+/// never reach script and cannot be appended/set/deleted.
 fn request_object(
     url: &str,
     method: &str,
     headers: Vec<(String, String)>,
     body: &str,
-    mode: &str,
-    destination: &str,
+    fields: RequestFields,
 ) -> Value {
+    let guard = if fields.mode == "no-cors" {
+        "request-no-cors"
+    } else {
+        "request"
+    };
     let mut header_entries: Vec<(String, String)> = Vec::new();
     for (name, value) in &headers {
-        entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+        if let Ok((name, value)) = validate_header(name, value) {
+            if header_guard_allows(guard, &name, Some(&value)) {
+                let _ = entries_append(EntryListKind::Headers, &mut header_entries, &name, &value);
+            }
+        }
     }
+    let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
+    object_set_own(
+        &headers_value,
+        "__crabby_guard",
+        Value::Str(guard.into()),
+    );
     let clone_parts = (
         url.to_string(),
         method.to_string(),
         headers,
         body.to_string(),
-        mode.to_string(),
-        destination.to_string(),
+        fields.clone(),
     );
     let text_body = body.to_string();
     Value::obj(vec![
@@ -12946,15 +14443,28 @@ fn request_object(
         ("__crabby_body".into(), Value::Str(body.to_string())),
         ("url".into(), Value::Str(url.to_string())),
         ("method".into(), Value::Str(method.to_string())),
-        ("mode".into(), Value::Str(mode.to_string())),
-        ("destination".into(), Value::Str(destination.to_string())),
-        ("credentials".into(), Value::Str("same-origin".into())),
-        ("referrer".into(), Value::Str("about:client".into())),
-        ("referrerPolicy".into(), Value::Str(String::new())),
+        ("mode".into(), Value::Str(fields.mode.clone())),
         (
-            "headers".into(),
-            make_entry_list(EntryListKind::Headers, header_entries),
+            "destination".into(),
+            Value::Str(fields.destination.clone()),
         ),
+        (
+            "credentials".into(),
+            Value::Str(fields.credentials.clone()),
+        ),
+        ("cache".into(), Value::Str(fields.cache.clone())),
+        ("redirect".into(), Value::Str(fields.redirect.clone())),
+        ("referrer".into(), Value::Str(fields.referrer.clone())),
+        (
+            "referrerPolicy".into(),
+            Value::Str(fields.referrer_policy.clone()),
+        ),
+        ("keepalive".into(), Value::Bool(fields.keepalive)),
+        (
+            "integrity".into(),
+            Value::Str(fields.integrity.clone()),
+        ),
+        ("headers".into(), headers_value),
         (
             "text".into(),
             Value::native("text", move |_i, _t, _a| {
@@ -12964,15 +14474,8 @@ fn request_object(
         (
             "clone".into(),
             Value::native("clone", move |_i, _t, _a| {
-                let (url, method, headers, body, mode, destination) = clone_parts.clone();
-                Ok(request_object(
-                    &url,
-                    &method,
-                    headers,
-                    &body,
-                    &mode,
-                    &destination,
-                ))
+                let (url, method, headers, body, fields) = clone_parts.clone();
+                Ok(request_object(&url, &method, headers, &body, fields))
             }),
         ),
     ])
@@ -13178,7 +14681,7 @@ fn deliver_pending_page_messages(interp: &mut Interp) {
             let mut handlers: Vec<Value> = Vec::new();
             let mut kept = Vec::new();
             for listener in interp.listeners.drain(..) {
-                if listener.target.is_none() && listener.event == message.kind {
+                if listener.target.is_global() && listener.event == message.kind {
                     handlers.push(listener.handler.clone());
                     if !listener.once {
                         kept.push(listener);
@@ -13740,7 +15243,7 @@ fn dispatch_worker_event(
     let mut handlers: Vec<Value> = Vec::new();
     let mut kept_listeners = Vec::new();
     for listener in interp.listeners.drain(..) {
-        if listener.target.is_none() && listener.event == event_type {
+        if listener.target.is_global() && listener.event == event_type {
             handlers.push(listener.handler.clone());
             if !listener.once {
                 kept_listeners.push(listener);
@@ -14058,8 +15561,11 @@ fn sw_fetch_interceptor(
         &request.method,
         headers,
         &String::from_utf8_lossy(&request.body),
-        if is_navigation { "navigate" } else { "cors" },
-        if is_navigation { "document" } else { "" },
+        RequestFields {
+            mode: if is_navigation { "navigate" } else { "cors" }.into(),
+            destination: if is_navigation { "document" } else { "" }.into(),
+            ..RequestFields::default()
+        },
     );
     // Navigation preload (Leap-18): when enabled, the preload
     // fetch runs before dispatch (synchronous engine, so no
@@ -14276,17 +15782,12 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
             "addEventListener".into(),
             Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    if is_callable(handler) {
-                        let (once, capture) = listener_options(args.get(2));
-                        interp.listeners.push(Listener {
-                            target: None,
-                            event: event.to_js_string(),
-                            handler: handler.clone(),
-                            property: false,
-                            once,
-                            capture,
-                        });
-                    }
+                    interp.add_listener(
+                        ListenerTarget::Global,
+                        event.to_js_string(),
+                        handler.clone(),
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
@@ -14295,12 +15796,12 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
             "removeEventListener".into(),
             Value::native("removeEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let event = event.to_js_string();
-                    interp.listeners.retain(|l| {
-                        !(l.target.is_none()
-                            && l.event == event
-                            && same_handler(&l.handler, handler))
-                    });
+                    interp.remove_listener(
+                        &ListenerTarget::Global,
+                        &event.to_js_string(),
+                        handler,
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
@@ -14562,7 +16063,7 @@ fn cache_object(origin: &str, name: &str, base_url: &str) -> Value {
             Value::native("keys", move |_i, _t, _a| {
                 let keys: Vec<Value> = sw::cache_keys(&o7, &n7)
                     .iter()
-                    .map(|url| request_object(url, "GET", Vec::new(), "", "cors", ""))
+                    .map(|url| request_object(url, "GET", Vec::new(), "", RequestFields::default()))
                     .collect();
                 Ok(resolved_promise(Value::arr(keys)))
             }),
@@ -14649,6 +16150,15 @@ impl<'d> Interp<'d> {
         set("globalThis", Value::Window);
         set("document", Value::Document);
         set("location", Value::Location);
+        // Secure-context / cross-origin-isolation state from
+        // the document response headers (COOP/COEP); see
+        // transport_security. Worker realms remove these
+        // below with the other window-only globals.
+        set("isSecureContext", Value::Bool(self.doc.is_secure_context()));
+        set(
+            "crossOriginIsolated",
+            Value::Bool(self.doc.cross_origin_isolated()),
+        );
         set("undefined", Value::Undefined);
         set("NaN", Value::Num(f64::NAN));
         set("Infinity", Value::Num(f64::INFINITY));
@@ -14831,51 +16341,12 @@ impl<'d> Interp<'d> {
         // ({left, top, behavior}) forms. Behavior is accepted;
         // smooth scrolling applies instantly (no scroll
         // animation in this engine slice, labeled in docs).
-        fn scroll_args(args: &[Value], current: (f64, f64), relative: bool) -> (f64, f64) {
-            let num = |v: Option<&Value>, fallback: f64| -> f64 {
-                match v {
-                    Some(value) => {
-                        let n = value.to_number();
-                        if n.is_finite() {
-                            n
-                        } else {
-                            0.0
-                        }
-                    }
-                    None => fallback,
-                }
-            };
-            let (x, y) = match args.first() {
-                Some(Value::Object(_)) => {
-                    let opts = args.first().unwrap();
-                    (
-                        num(
-                            object_get_own(opts, "left").as_ref(),
-                            if relative { 0.0 } else { current.0 },
-                        ),
-                        num(
-                            object_get_own(opts, "top").as_ref(),
-                            if relative { 0.0 } else { current.1 },
-                        ),
-                    )
-                }
-                _ => (
-                    num(args.first(), if relative { 0.0 } else { current.0 }),
-                    num(args.get(1), if relative { 0.0 } else { current.1 }),
-                ),
-            };
-            if relative {
-                (current.0 + x, current.1 + y)
-            } else {
-                (x, y)
-            }
-        }
         for (name, relative) in [("scrollTo", false), ("scroll", false), ("scrollBy", true)] {
             set(
                 name,
                 Value::native(name, move |interp, _t, args| {
                     let current = *interp.scroll_pos.borrow();
-                    let (x, y) = scroll_args(args, current, relative);
+                    let (x, y) = parse_scroll_args(args, current, relative);
                     interp.request_scroll_to(x, y);
                     Ok(Value::Undefined)
                 }),
@@ -15598,15 +17069,12 @@ impl<'d> Interp<'d> {
             "addEventListener",
             Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let (once, capture) = listener_options(args.get(2));
-                    interp.listeners.push(Listener {
-                        target: None,
-                        event: event.to_js_string(),
-                        handler: handler.clone(),
-                        property: false,
-                        once,
-                        capture,
-                    });
+                    interp.add_listener(
+                        ListenerTarget::Global,
+                        event.to_js_string(),
+                        handler.clone(),
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
@@ -15615,14 +17083,23 @@ impl<'d> Interp<'d> {
             "removeEventListener",
             Value::native("removeEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let event = event.to_js_string();
-                    interp.listeners.retain(|l| {
-                        !(l.target.is_none()
-                            && l.event == event
-                            && same_handler(&l.handler, handler))
-                    });
+                    interp.remove_listener(
+                        &ListenerTarget::Global,
+                        &event.to_js_string(),
+                        handler,
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
+            }),
+        );
+        set(
+            "dispatchEvent",
+            Value::native("dispatchEvent", |interp, _t, args| {
+                let event = args.first().cloned().unwrap_or(Value::Undefined);
+                Ok(Value::Bool(
+                    interp.dispatch_synthetic(ListenerTarget::Global, &event)?,
+                ))
             }),
         );
         // confirm/prompt cannot block the synchronous
@@ -15687,7 +17164,13 @@ impl<'d> Interp<'d> {
                     let prevented_getter = prevented.clone();
                     let prevented_setter = prevented.clone();
                     let mut pairs: Vec<(String, Value)> = vec![
+                        ("__crabby_event".into(), Value::Bool(true)),
                         ("type".into(), Value::Str(event_type)),
+                        ("eventPhase".into(), Value::Num(0.0)),
+                        ("NONE".into(), Value::Num(0.0)),
+                        ("CAPTURING_PHASE".into(), Value::Num(1.0)),
+                        ("AT_TARGET".into(), Value::Num(2.0)),
+                        ("BUBBLING_PHASE".into(), Value::Num(3.0)),
                         ("bubbles".into(), Value::Bool(init_bool("bubbles"))),
                         ("cancelable".into(), Value::Bool(cancelable)),
                         ("composed".into(), Value::Bool(init_bool("composed"))),
@@ -15820,7 +17303,21 @@ impl<'d> Interp<'d> {
                 let url =
                     resolve_url(&interp.doc.base_url.clone(), &raw).unwrap_or_else(|| raw.clone());
                 let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let init_prop = |name: &str| object_get_own(&init, name);
+                let init_prop = |name: &str| init_get(&init, name);
+                let request_prop = |name: &str| {
+                    request_arg
+                        .and_then(|req| object_get_own(req, name))
+                        .map(|v| v.to_js_string())
+                };
+                if init_prop("signal").is_none() {
+                    if let Some(signal) =
+                        request_arg.and_then(|req| object_get_own(req, "__crabby_signal"))
+                    {
+                        if signal_aborted(&signal) {
+                            return Ok(rejected_promise(signal_reason(&signal)));
+                        }
+                    }
+                }
                 if let Some(signal) = init_prop("signal") {
                     if !matches!(signal, Value::Undefined | Value::Null) {
                         if abort_state(&signal).is_none() {
@@ -15839,13 +17336,12 @@ impl<'d> Interp<'d> {
                             .map(|v| v.to_js_string())
                     })
                     .unwrap_or_else(|| "GET".into());
-                // Standard methods normalize to uppercase; custom
-                // methods keep their case, per spec.
-                let method = match method.to_ascii_uppercase().as_str() {
-                    "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH" => {
-                        method.to_ascii_uppercase()
-                    }
-                    _ => method,
+                // Spec normalization: only DELETE/GET/HEAD/
+                // OPTIONS/POST/PUT uppercase (PATCH/custom keep
+                // case); CONNECT/TRACE/TRACK and non-tokens fail.
+                let method = match normalize_method(&method) {
+                    Ok(method) => method,
+                    Err(e) => return reject(format!("fetch: {e}")),
                 };
                 let mut headers: Vec<(String, String)> = Vec::new();
                 if init_prop("headers").is_none() {
@@ -15854,7 +17350,16 @@ impl<'d> Interp<'d> {
                     {
                         if let Ok(pairs) = pairs_from_init(&req_headers) {
                             for (name, value) in pairs {
-                                entries_append(EntryListKind::Headers, &mut headers, &name, &value);
+                                if let Ok((name, value)) = validate_header(&name, &value) {
+                                    if !is_forbidden_request_header(&name) {
+                                        let _ = entries_append(
+                                            EntryListKind::Headers,
+                                            &mut headers,
+                                            &name,
+                                            &value,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -15863,7 +17368,21 @@ impl<'d> Interp<'d> {
                     match pairs_from_init(&headers_init) {
                         Ok(pairs) => {
                             for (name, value) in pairs {
-                                entries_append(EntryListKind::Headers, &mut headers, &name, &value);
+                                // Invalid names/values reject;
+                                // forbidden names are dropped by
+                                // the request guard, never sent.
+                                let (name, value) = match validate_header(&name, &value) {
+                                    Ok(pair) => pair,
+                                    Err(e) => return reject(format!("fetch headers: {e}")),
+                                };
+                                if !is_forbidden_request_header(&name) {
+                                    let _ = entries_append(
+                                        EntryListKind::Headers,
+                                        &mut headers,
+                                        &name,
+                                        &value,
+                                    );
+                                }
                             }
                         }
                         Err(e) => return reject(format!("fetch headers: {e}")),
@@ -15952,13 +17471,21 @@ impl<'d> Interp<'d> {
                         content_type = Some(value);
                     }
                 }
-                let redirect = match init_prop("redirect").map(|v| v.to_js_string()).as_deref() {
+                let redirect = match init_prop("redirect")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("redirect"))
+                    .as_deref()
+                {
+                    None | Some("follow") => RedirectMode::Follow,
                     Some("manual") => RedirectMode::Manual,
                     Some("error") => RedirectMode::Error,
-                    _ => RedirectMode::Follow,
+                    Some(other) => {
+                        return reject(format!("fetch: invalid redirect mode {other}"))
+                    }
                 };
                 let credentials = match init_prop("credentials")
                     .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("credentials"))
                     .as_deref()
                 {
                     None | Some("same-origin") => CredentialsMode::SameOrigin,
@@ -16013,12 +17540,40 @@ impl<'d> Interp<'d> {
                 };
                 let mode = init_prop("mode")
                     .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("mode"))
                     .unwrap_or_else(|| "cors".into());
-                if !matches!(
-                    mode.as_str(),
-                    "cors" | "same-origin" | "no-cors" | "navigate"
-                ) {
+                if mode == "navigate" {
+                    return reject("fetch: mode navigate is not allowed".into());
+                }
+                if !matches!(mode.as_str(), "cors" | "same-origin" | "no-cors") {
                     return reject(format!("fetch: invalid mode {mode}"));
+                }
+                let cache = init_prop("cache")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("cache"))
+                    .unwrap_or_else(|| "default".into());
+                if !matches!(
+                    cache.as_str(),
+                    "default"
+                        | "no-store"
+                        | "reload"
+                        | "no-cache"
+                        | "force-cache"
+                        | "only-if-cached"
+                ) {
+                    return reject(format!("fetch: invalid cache mode {cache}"));
+                }
+                if cache == "only-if-cached" && mode != "same-origin" {
+                    return reject(
+                        "fetch: cache only-if-cached requires mode same-origin".into(),
+                    );
+                }
+                // request-no-cors guard: only CORS-safelisted
+                // request headers survive.
+                if mode == "no-cors" {
+                    headers.retain(|(name, value)| {
+                        crate::web_security::is_safelisted_header(name, value)
+                    });
                 }
                 let document_url = interp.doc.source_url.clone();
                 // CSP connect-src + mixed content first: a
@@ -16073,6 +17628,8 @@ impl<'d> Interp<'d> {
                             credentials: CredentialsMode::Omit,
                             referrer_url: referrer_url.clone(),
                             referrer_policy: Some(referrer_policy),
+                            // Preflights are never cached.
+                            cache: crate::netstate::CacheMode::NoStore,
                         };
                         match fetch_api(&url, &document_url, &preflight) {
                             Ok(fetched) if (200..300).contains(&fetched.status) => {
@@ -16112,6 +17669,7 @@ impl<'d> Interp<'d> {
                     credentials,
                     referrer_url,
                     referrer_policy: Some(referrer_policy),
+                    cache: crate::netstate::CacheMode::parse(&cache).unwrap_or_default(),
                 };
                 match fetch_api(&url, &document_url, &request) {
                     Ok(fetched) => {
@@ -16740,6 +18298,8 @@ impl<'d> Interp<'d> {
             for name in [
                 "window",
                 "document",
+                "isSecureContext",
+                "crossOriginIsolated",
                 "innerWidth",
                 "innerHeight",
                 "devicePixelRatio",
@@ -16759,18 +18319,46 @@ impl<'d> Interp<'d> {
     }
 }
 
-fn listener_options(options: Option<&Value>) -> (bool, bool) {
+/// Parsed `addEventListener` options dictionary (DOM
+/// `AddEventListenerOptions`): the boolean form is
+/// `capture`; a non-object primitive converts to boolean
+/// capture, as the WebIDL union conversion does.
+struct ListenerOptions {
+    once: bool,
+    capture: bool,
+    passive: bool,
+    signal: Option<Value>,
+}
+
+fn listener_options(options: Option<&Value>) -> ListenerOptions {
+    let flag = |value: &Value, name: &str| {
+        object_get_own(value, name)
+            .map(|v| v.truthy())
+            .unwrap_or(false)
+    };
     match options {
-        Some(Value::Bool(capture)) => (false, *capture),
-        Some(value) => (
-            object_get_own(value, "once")
-                .map(|v| v.truthy())
-                .unwrap_or(false),
-            object_get_own(value, "capture")
-                .map(|v| v.truthy())
-                .unwrap_or(false),
-        ),
-        None => (false, false),
+        Some(Value::Object(_)) => {
+            let value = options.unwrap();
+            ListenerOptions {
+                once: flag(value, "once"),
+                capture: flag(value, "capture"),
+                passive: flag(value, "passive"),
+                signal: object_get_own(value, "signal")
+                    .filter(|v| !matches!(v, Value::Null | Value::Undefined)),
+            }
+        }
+        Some(value) => ListenerOptions {
+            once: false,
+            capture: value.truthy(),
+            passive: false,
+            signal: None,
+        },
+        None => ListenerOptions {
+            once: false,
+            capture: false,
+            passive: false,
+            signal: None,
+        },
     }
 }
 
@@ -16778,8 +18366,106 @@ fn same_handler(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Func(x), Value::Func(y)) => std::rc::Rc::ptr_eq(x, y),
         (Value::Native(x), Value::Native(y)) => std::rc::Rc::ptr_eq(x, y),
+        // `handleEvent` listener objects compare by identity.
+        (Value::Object(x), Value::Object(y)) => std::rc::Rc::ptr_eq(x, y),
         _ => false,
     }
+}
+
+/// Whether `handler` is a legal event callback: callable,
+/// or an object with a callable `handleEvent`. `null` /
+/// `undefined` are the legal no-op; anything else (a string,
+/// a number, a plain object) is a TypeError, as in browsers,
+/// instead of a silently dead registration.
+fn callback_kind(handler: &Value) -> Result<bool, Flow> {
+    match handler {
+        Value::Null | Value::Undefined => Ok(false),
+        _ if is_callable(handler) => Ok(true),
+        Value::Object(_) => {
+            let own = object_get_own(handler, "handleEvent");
+            let member = instance_class(handler)
+                .and_then(|class| lookup_member(&class, "handleEvent", false));
+            if own.map(|v| is_callable(&v)).unwrap_or(false) || member.is_some() {
+                Ok(true)
+            } else {
+                Err(type_error(
+                    "addEventListener: listener object has no callable handleEvent".into(),
+                ))
+            }
+        }
+        _ => Err(type_error(
+            "addEventListener: listener is not callable".into(),
+        )),
+    }
+}
+
+/// Bubbling for shell-dispatched event types (UI Events /
+/// HTML): `focus`/`blur`, `mouseenter`/`mouseleave` (and the
+/// pointer pair), `load`/`unload`, `resize`, `scroll` and
+/// friends do not bubble, though capture ancestors still see
+/// them. Unknown types bubble, matching the previous subset
+/// behavior for shell input. Synthetic `dispatchEvent`
+/// events use their own init instead of this table.
+fn event_bubbles(event_type: &str) -> bool {
+    !matches!(
+        event_type,
+        "scroll"
+            | "scrollend"
+            | "focus"
+            | "blur"
+            | "load"
+            | "unload"
+            | "abort"
+            | "error"
+            | "resize"
+            | "mouseenter"
+            | "mouseleave"
+            | "pointerenter"
+            | "pointerleave"
+            | "readystatechange"
+    )
+}
+
+/// Cancelability for shell-dispatched event types:
+/// `preventDefault` (and a property handler returning
+/// `false`) only counts for cancelable events -- `input`,
+/// `change`, `scroll`, `focus`, animation/transition events
+/// and the like cannot be canceled. Unknown types are
+/// cancelable, matching the previous subset behavior.
+fn event_cancelable(event_type: &str) -> bool {
+    !matches!(
+        event_type,
+        "scroll"
+            | "scrollend"
+            | "focus"
+            | "blur"
+            | "focusin"
+            | "focusout"
+            | "load"
+            | "unload"
+            | "abort"
+            | "error"
+            | "resize"
+            | "mouseenter"
+            | "mouseleave"
+            | "pointerenter"
+            | "pointerleave"
+            | "input"
+            | "change"
+            | "animationstart"
+            | "animationend"
+            | "animationiteration"
+            | "transitionrun"
+            | "transitionstart"
+            | "transitionend"
+            | "transitioncancel"
+            | "DOMContentLoaded"
+            | "readystatechange"
+            | "message"
+            | "hashchange"
+            | "popstate"
+            | "storage"
+    )
 }
 
 fn storage_object(
@@ -17037,8 +18723,11 @@ pub struct ScriptReport {
     /// `location.href = ...` target, if a script asked to navigate.
     /// The shell decides whether to follow it.
     pub navigation: Option<String>,
-    /// Programmatic scroll asked for during load, if any.
+    /// Programmatic scroll asked for during load, if any
+    /// (the last one; see `scroll_requests` for all of them).
     pub scroll_request: Option<ScrollRequest>,
+    /// Every programmatic scroll asked for during load, in order.
+    pub scroll_requests: Vec<ScrollRequest>,
 }
 
 impl ScriptReport {
@@ -17235,6 +18924,15 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                                 report.errors.push(format!("script {url}: {reason}"));
                                 continue;
                             }
+                            if let Some(reason) = interp.doc.embedding_block_for(
+                                &fetched.final_url,
+                                &fetched.headers,
+                                EmbedMode::NoCors,
+                            ) {
+                                report.skipped += 1;
+                                report.errors.push(format!("script {url}: {reason}"));
+                                continue;
+                            }
                             if let Some(integrity) = &script.integrity {
                                 if let Err(e) =
                                     crate::web_security::verify_integrity(integrity, &fetched.bytes)
@@ -17295,7 +18993,8 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
     report.alert_messages = interp.alerts.clone();
     report.listeners = interp.listener_count();
     report.navigation = interp.navigation.clone();
-    report.scroll_request = interp.scroll_request.clone();
+    report.scroll_requests = interp.scroll_requests.clone();
+    report.scroll_request = report.scroll_requests.last().cloned();
     let runtime = interp.into_runtime();
 
     // Reflect script effects: title element, new <style> blocks,
@@ -17586,17 +19285,36 @@ fn to_length_arg(value: Option<&Value>) -> f64 {
 
 /// Build a compiled pattern from constructor/test arguments:
 /// a pattern string (+ optional base) or an init dictionary.
+fn urlpattern_ignore_case(options: Option<&Value>) -> bool {
+    options
+        .and_then(|o| object_get_own(o, "ignoreCase"))
+        .map(|v| v.truthy())
+        .unwrap_or(false)
+}
+
 fn urlpattern_from_args(args: &[Value]) -> JsResult<crate::urlpattern::UrlPattern> {
     use crate::urlpattern::{UrlPattern, UrlPatternInit};
     let first = args.first().cloned().unwrap_or(Value::Undefined);
-    let base = match args.get(1) {
-        None | Some(Value::Undefined) => None,
-        Some(v) => Some(v.to_js_string()),
-    };
     let result = match &first {
-        Value::Str(text) => UrlPattern::from_string(text, base.as_deref()),
-        Value::Undefined => UrlPattern::from_init(&UrlPatternInit::default()),
+        Value::Str(text) => {
+            // (url, baseURL?, options?): an object second
+            // argument is a TypeError, not a base URL.
+            let base = match args.get(1) {
+                None | Some(Value::Undefined) => None,
+                Some(Value::Str(text)) => Some(text.clone()),
+                Some(_) => return Err(type_error("URLPattern: base URL must be a string".into())),
+            };
+            let ignore_case = urlpattern_ignore_case(args.get(2));
+            UrlPattern::from_string_with_options(text, base.as_deref(), ignore_case)
+        }
         other => {
+            // (init?, options?): a string second argument is
+            // a TypeError; the base belongs in init.baseURL.
+            if matches!(args.get(1), Some(Value::Str(_))) {
+                return Err(type_error(
+                    "URLPattern: base URL belongs in the init dictionary".into(),
+                ));
+            }
             let get = |name: &str| {
                 object_get_own(other, name)
                     .filter(|v| !matches!(v, Value::Undefined))
@@ -17611,7 +19329,8 @@ fn urlpattern_from_args(args: &[Value]) -> JsResult<crate::urlpattern::UrlPatter
                 pathname: get("pathname"),
                 search: get("search"),
                 hash: get("hash"),
-                base_url: get("baseURL").or(base),
+                base_url: get("baseURL"),
+                ignore_case: urlpattern_ignore_case(args.get(1)),
             };
             UrlPattern::from_init(&init)
         }
@@ -17630,6 +19349,10 @@ fn make_urlpattern(pattern: &crate::urlpattern::UrlPattern) -> Value {
         (
             "__crabby_has_regexp".into(),
             Value::Bool(pattern.has_regexp_groups),
+        ),
+        (
+            "__crabby_ignore_case".into(),
+            Value::Bool(pattern.ignore_case),
         ),
     ])
 }
@@ -17652,54 +19375,63 @@ fn urlpattern_of(value: &Value) -> Option<crate::urlpattern::UrlPattern> {
         search: get(6),
         hash: get(7),
         base_url: None,
+        ignore_case: matches!(
+            object_get_own(value, "__crabby_ignore_case"),
+            Some(Value::Bool(true))
+        ),
     })
     .ok()
 }
 
 /// Resolve test/exec input (URL string or init dictionary)
 /// to component strings + the inputs echo for the result.
-fn urlpattern_input(args: &[Value]) -> Option<(Vec<String>, Vec<String>)> {
+/// An init input together with a separate base argument is
+/// a TypeError; an unusable string/init input is `Ok(None)`
+/// (test returns false, exec returns null).
+fn urlpattern_input(args: &[Value]) -> Result<Option<(Vec<String>, Vec<Value>)>, String> {
+    use crate::urlpattern::UrlPatternInit;
     let first = args.first().cloned().unwrap_or(Value::Undefined);
-    let base = match args.get(1) {
-        None | Some(Value::Undefined) => None,
-        Some(v) => Some(v.to_js_string()),
-    };
     match &first {
         Value::Str(text) => {
-            let parts = crate::urlpattern::split_url(text, base.as_deref())?;
-            Some((parts, vec![text.clone()]))
+            let base = match args.get(1) {
+                None | Some(Value::Undefined) => None,
+                Some(v) => Some(v.to_js_string()),
+            };
+            Ok(crate::urlpattern::split_url(text, base.as_deref())
+                .map(|parts| (parts, vec![Value::Str(text.clone())])))
         }
         other => {
-            // Init dictionary: fill from baseURL/base, missing
-            // components are empty strings.
+            if matches!(args.get(1), Some(v) if !matches!(v, Value::Undefined)) {
+                return Err("URLPattern: base URL belongs in the init dictionary".into());
+            }
             let get = |name: &str| {
                 object_get_own(other, name)
                     .filter(|v| !matches!(v, Value::Undefined))
                     .map(|v| v.to_js_string())
             };
-            let base_url = get("baseURL").or(base);
-            let base_parts = base_url
-                .as_deref()
-                .and_then(|b| crate::urlpattern::split_url(b, None));
-            let mut parts = Vec::new();
-            for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
-                let value = get(name).unwrap_or_else(|| {
-                    base_parts
-                        .as_ref()
-                        .map(|p| p[index].clone())
-                        .unwrap_or_default()
-                });
-                parts.push(value);
-            }
-            if parts[5].is_empty() {
-                parts[5] = "/".to_string();
-            }
-            Some((parts, vec![String::new()]))
+            let init = UrlPatternInit {
+                protocol: get("protocol"),
+                username: get("username"),
+                password: get("password"),
+                hostname: get("hostname"),
+                port: get("port"),
+                pathname: get("pathname"),
+                search: get("search"),
+                hash: get("hash"),
+                base_url: get("baseURL"),
+                ignore_case: false,
+            };
+            let echo = if matches!(first, Value::Undefined) {
+                Value::obj(vec![])
+            } else {
+                first.clone()
+            };
+            Ok(crate::urlpattern::split_init_input(&init).map(|parts| (parts, vec![echo])))
         }
     }
 }
 
-fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch) -> Value {
+fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch, inputs: Vec<Value>) -> Value {
     let mut pairs: Vec<(String, Value)> = Vec::new();
     for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
         let component = &m.components[index];
@@ -17721,10 +19453,7 @@ fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch) -> Value {
             ]),
         ));
     }
-    pairs.push((
-        "inputs".into(),
-        Value::arr(m.inputs.iter().cloned().map(Value::Str).collect()),
-    ));
+    pairs.push(("inputs".into(), Value::arr(inputs)));
     Value::obj(pairs)
 }
 
@@ -18453,17 +20182,19 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
         ("URLPattern", "test") => Value::native("test", move |_i, _t, args| {
             let pattern = urlpattern_of(&this)
                 .ok_or_else(|| type_error("URLPattern.test: illegal invocation".into()))?;
-            Ok(Value::Bool(match urlpattern_input(args) {
-                Some((parts, inputs)) => pattern.exec_parts(parts, inputs).is_some(),
-                None => false,
-            }))
+            Ok(Value::Bool(
+                match urlpattern_input(args).map_err(type_error)? {
+                    Some((parts, _inputs)) => pattern.exec_parts(parts, Vec::new()).is_some(),
+                    None => false,
+                },
+            ))
         }),
         ("URLPattern", "exec") => Value::native("exec", move |_i, _t, args| {
             let pattern = urlpattern_of(&this)
                 .ok_or_else(|| type_error("URLPattern.exec: illegal invocation".into()))?;
-            Ok(match urlpattern_input(args) {
-                Some((parts, inputs)) => match pattern.exec_parts(parts, inputs) {
-                    Some(m) => urlpattern_result_value(&m),
+            Ok(match urlpattern_input(args).map_err(type_error)? {
+                Some((parts, inputs)) => match pattern.exec_parts(parts, Vec::new()) {
+                    Some(m) => urlpattern_result_value(&m, inputs),
                     None => Value::Null,
                 },
                 None => Value::Null,
@@ -20728,9 +22459,44 @@ pub fn drain_page_animations(
             interp.doc.title = title;
         }
     }
+    interp.fire_scroll_events(&mut outcome.errors);
     outcome.navigation = interp.navigation.take();
     outcome.alerts = std::mem::take(&mut interp.alerts);
-    outcome.scroll_request = interp.scroll_request.take();
+    outcome.scroll_requests = std::mem::take(&mut interp.scroll_requests);
+    outcome.scroll_request = outcome.scroll_requests.last().cloned();
+    let runtime = interp.into_runtime();
+    (outcome, runtime)
+}
+
+/// Shell entry: fire coalesced `scroll`/`scrollend` events
+/// queued by shell scrolls (wheel, scrollbar drag/track,
+/// keyboard, layout clamp) synced through
+/// [`PageRuntime::set_scroll`] / [`PageRuntime::set_element_scroll`].
+/// Handlers may scroll again; those requests return in the
+/// outcome for the shell to apply.
+pub fn dispatch_scroll_events(
+    doc: &mut Document,
+    runtime: PageRuntime,
+) -> (DispatchOutcome, PageRuntime) {
+    let mut interp = Interp::with_runtime(doc, runtime);
+    let mut outcome = DispatchOutcome::default();
+    interp.fire_scroll_events(&mut outcome.errors);
+    for _ in 0..100 {
+        if !interp.drain_round(&mut outcome.errors) {
+            break;
+        }
+    }
+    interp.fire_scroll_events(&mut outcome.errors);
+    if let Some(title_el) = interp.doc.root.find_first("title") {
+        let title = collapse_ws(&title_el.text_content());
+        if !title.is_empty() {
+            interp.doc.title = title;
+        }
+    }
+    outcome.navigation = interp.navigation.take();
+    outcome.alerts = std::mem::take(&mut interp.alerts);
+    outcome.scroll_requests = std::mem::take(&mut interp.scroll_requests);
+    outcome.scroll_request = outcome.scroll_requests.last().cloned();
     let runtime = interp.into_runtime();
     (outcome, runtime)
 }
@@ -21288,6 +23054,47 @@ mod tests {
     }
 
     #[test]
+    fn secure_context_isolation_and_permissions_policy_surface() {
+        let html = page(
+            "document.getElementById('h').textContent = \
+             [window.isSecureContext, window.crossOriginIsolated, \
+              document.permissionsPolicy.allowsFeature('camera'), \
+              document.permissionsPolicy.allowsFeature('geolocation'), \
+              document.permissionsPolicy.allowsFeature('camera', 'https://meet.example'), \
+              document.permissionsPolicy.allowedFeatures().includes('camera'), \
+              document.permissionsPolicy.allowedFeatures().includes('geolocation')].join('|');",
+        );
+        let mut doc = parse_html(&html, "https://example.com/page.html");
+        doc.apply_response_security_headers(&[
+            ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
+            (
+                "Cross-Origin-Embedder-Policy".into(),
+                "require-corp".into(),
+            ),
+            (
+                "Permissions-Policy".into(),
+                "camera=(self \"https://meet.example\"), geolocation=()".into(),
+            ),
+        ]);
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("true|true|true|false|true|true|false"),
+            "{text}"
+        );
+        // Without the headers: secure (https) but not
+        // isolated, camera default self-only.
+        let (doc, report) = run(&page(
+            "document.getElementById('h').textContent = \
+             [window.isSecureContext, window.crossOriginIsolated, \
+              document.permissionsPolicy.allowsFeature('camera', 'https://other.example')].join('|');",
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("true|false|false"), "{}", doc.plain_text());
+    }
+
+    #[test]
     fn modules_import_export_and_dynamic_import() {
         // data: module with named + default exports, imported by
         // an inline module; dynamic import() from a classic
@@ -21468,6 +23275,37 @@ mod tests {
     }
 
     #[test]
+    fn query_selector_scope_root_and_invalid_list() {
+        let html = r#"<html><body>
+            <div id="wrap"><p class="a">one</p><section><p class="a">two</p></section></div>
+            <h1 id="h">before</h1>
+            <script>
+              const wrap = document.getElementById("wrap");
+              const out = [
+                document.querySelector(":root").tagName,
+                document.querySelector("html > body") !== null,
+                document.querySelectorAll("*").length > 0,
+                wrap.querySelectorAll(":scope > p").length,
+                wrap.querySelectorAll(":scope p").length,
+                wrap.querySelectorAll("body p").length,
+                wrap.querySelector(":scope") === null,
+              ];
+              try { document.querySelectorAll("p, :bogus-pseudo"); out.push("no-throw"); }
+              catch (e) { out.push(e.name); }
+              try { wrap.querySelector("div >> p"); out.push("no-throw"); }
+              catch (e) { out.push(e.name); }
+              document.getElementById("h").textContent = out.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("HTML|true|true|1|2|2|true|SyntaxError|SyntaxError"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn match_media_and_viewport_globals_follow_media_env() {
         let mut doc = parse_html(
             &page(
@@ -21552,6 +23390,289 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn fetch_headers_urlsearchparams_request_spec_vectors() {
+        // WHATWG URL/Fetch vectors (AI-assisted): encoding edge
+        // cases, header normalization/combining/sort-and-combine,
+        // guards, method rules, hostile inputs failing explicitly.
+        let html = r#"<body><h1 id="h">before</h1><script>
+          const out = [];
+          const t = (label, fn) => {
+            try { out.push(label + "=" + fn()); }
+            catch (e) { out.push(label + "=!" + e.name); }
+          };
+          // URLSearchParams parsing/serialization.
+          t("parse", () => new URLSearchParams(
+            "a=%FF&b=%C3%28&c=%zz&d=%2&e=a+b&f=a%2Bb&g=%7E&h=1;h=2&i&&=empty&j=").toString());
+          t("encset", () => { const p = new URLSearchParams();
+            p.append("k", "~!*'() "); return p.toString(); });
+          t("unicode", () => { const p = new URLSearchParams();
+            p.append("é", "✓"); return p.toString(); });
+          t("ctorNum", () => new URLSearchParams(123).toString());
+          t("ctorBool", () => new URLSearchParams(true).toString());
+          t("ctorQ", () => new URLSearchParams("??a=1").toString());
+          t("pair3", () => new URLSearchParams([["a", "1", "x"]]).toString());
+          t("pair1", () => new URLSearchParams([["a"]]).toString());
+          t("record", () => new URLSearchParams({b: "2", a: "1"}).toString());
+          t("appendArg", () => { new URLSearchParams().append("x"); return "ok"; });
+          t("getArg", () => { new URLSearchParams().get(); return "ok"; });
+          t("hasArg", () => { new URLSearchParams().has(); return "ok"; });
+          t("sortStable", () => { const p = new URLSearchParams(
+            [["b", "1"], ["a", "2"], ["b", "0"]]); p.sort(); return p.toString(); });
+          t("hasPair", () => { const p = new URLSearchParams("a=1&a=2");
+            return [p.has("a", "2"), p.has("a", "3")].join(","); });
+          t("deletePair", () => { const p = new URLSearchParams("a=1&a=2&b=3");
+            p.delete("a", "1"); return p.toString(); });
+          t("liveIter", () => { const p = new URLSearchParams("a=1");
+            const it = p.entries(); const first = it.next().value.join("=");
+            p.append("b", "2"); const second = it.next();
+            return first + "," + (second.done ? "done" : second.value.join("=")); });
+          // Headers normalization, combining, sort-and-combine.
+          t("hSort", () => { const h = new Headers();
+            h.append("Zebra", "1"); h.append("apple", "2"); h.append("Mango", "3");
+            const keys = []; for (const [k] of h) keys.push(k);
+            return keys.join(","); });
+          t("hCombine", () => { const h = new Headers();
+            h.append("X-A", "  one\t"); h.append("x-a", "two");
+            return h.get("X-a"); });
+          t("hSet", () => { const h = new Headers([["x-a", "1"], ["x-a", "2"]]);
+            h.set("X-A", " three "); return h.get("x-a"); });
+          t("hToken", () => { const h = new Headers();
+            h.append("!#$%&'*+-.^_`|~", "v"); return h.get("!#$%&'*+-.^_`|~"); });
+          for (const bad of ["", "x y", "x:y", "é", " x", "x\ty", "x(y)"]) {
+            t("hBadName", () => { new Headers().append(bad, "v"); return "ok"; });
+          }
+          for (const bad of ["a\nb", "a\rb", "a\u0000b", "✓"]) {
+            t("hBadValue", () => { new Headers().append("x-a", bad); return "ok"; });
+          }
+          t("hLatin1", () => { const h = new Headers();
+            h.append("x-a", "café"); return h.get("x-a"); });
+          t("hGetBad", () => { new Headers().get("x y"); return "ok"; });
+          t("hHasBad", () => { new Headers().has(""); return "ok"; });
+          t("hDeleteBad", () => { new Headers().delete("x:y"); return "ok"; });
+          t("hAppendArg", () => { new Headers().append("x-a"); return "ok"; });
+          t("hPair3", () => new Headers([["a", "1", "x"]]).get("a"));
+          t("hHasExtra", () => { const h = new Headers({"x-a": "1"});
+            return h.has("x-a", "nope"); });
+          t("hPlainCookie", () => { const h = new Headers();
+            h.set("Cookie", "a=1"); const had = h.has("cookie");
+            h.delete("cookie"); return had + "," + h.has("cookie"); });
+          t("setCookie", () => { const h = new Headers();
+            h.append("b", "1"); h.append("Set-Cookie", "a=1");
+            h.append("set-cookie", "b=2"); h.append("a", "1");
+            const entries = []; for (const [k, v] of h) entries.push(k + ":" + v);
+            return h.getSetCookie().join(";") + "|" + h.get("set-cookie")
+              + "|" + entries.join(","); });
+          t("hCopySorted", () => { const h = new Headers(
+            new Headers([["b", "2"], ["a", "1"]]));
+            const keys = []; h.forEach((v, k) => keys.push(k));
+            return keys.join(","); });
+          t("fdHasExtra", () => { const fd = new FormData();
+            fd.append("a", "1"); return fd.has("a", "nope"); });
+          // Request init.
+          t("reqMethods", () => ["post", "patch", "custom", "delete", "options"]
+            .map(m => new Request("https://example.com/", {method: m}).method).join(","));
+          for (const m of ["connect", "TRACE", "Track", "GE T", ""]) {
+            t("reqBadMethod", () => new Request("https://example.com/", {method: m}).method);
+          }
+          t("reqGetBody", () => new Request("https://example.com/",
+            {method: "GET", body: "x"}).method);
+          t("reqHeadBody", () => new Request("https://example.com/",
+            {method: "head", body: "x"}).method);
+          t("reqForbidden", () => { const r = new Request("https://example.com/", {
+              headers: {"Cookie": "a=1", "Host": "evil", "Content-Length": "9",
+                "Sec-Foo": "1", "Proxy-Authorization": "x", "Origin": "https://evil",
+                "X-Ok": "yes"}});
+            r.headers.append("Referer", "https://evil/");
+            r.headers.set("Date", "today");
+            const keys = []; for (const [k] of r.headers) keys.push(k);
+            return keys.join(",") + "=" + r.headers.get("x-ok"); });
+          t("reqBadHeader", () => new Request("https://example.com/",
+            {headers: {"x y": "1"}}).method);
+          t("reqBadHeaderValue", () => new Request("https://example.com/",
+            {headers: {"x-a": "a\nb"}}).method);
+          t("reqEnums", () => { const r = new Request("https://example.com/", {
+              mode: "no-cors", credentials: "include", cache: "no-store",
+              redirect: "manual", referrerPolicy: "origin"});
+            return [r.mode, r.credentials, r.cache, r.redirect,
+              r.referrerPolicy].join(","); });
+          for (const init of [{mode: "bogus"}, {mode: "navigate"},
+              {credentials: "bogus"}, {cache: "bogus"}, {redirect: "bogus"},
+              {referrerPolicy: "bogus"}, {cache: "only-if-cached"}]) {
+            t("reqBadEnum", () => new Request("https://example.com/", init).method);
+          }
+          t("reqOnlyIfCached", () => new Request("https://example.com/",
+            {cache: "only-if-cached", mode: "same-origin"}).cache);
+          t("reqNoArgs", () => new Request().method);
+          t("reqInherit", () => { const a = new Request("https://example.com/a",
+              {method: "post", headers: {"x-a": "1"}, credentials: "omit"});
+            const b = new Request(a, {headers: {"x-b": "2"}});
+            return [b.method, b.credentials, b.headers.get("x-a"),
+              b.headers.get("x-b"), b.url].join(","); });
+          t("reqClone", () => { const r = new Request("https://example.com/",
+              {method: "post", mode: "same-origin", headers: {"x-a": "1"}});
+            const c = r.clone();
+            return [c.method, c.mode, c.headers.get("x-a")].join(","); });
+          // Response init.
+          t("resp204Body", () => new Response("x", {status: 204}).status);
+          t("resp304Body", () => new Response("x", {status: 304}).status);
+          t("resp204", () => new Response(null, {status: 204}).status);
+          t("respBadStatusText", () => new Response("x",
+            {statusText: "ok\nInjected: 1"}).status);
+          t("respGuard", () => { const r = new Response("x", {headers: {
+              "Set-Cookie": "a=1", "X-A": "1"}});
+            r.headers.append("set-cookie", "b=2");
+            return [r.headers.has("set-cookie"), r.headers.get("x-a"),
+              r.headers.getSetCookie().length].join(","); });
+          document.getElementById("h").textContent = out.join("|");
+        </script></body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        let expected = concat!(
+            "parse=a=%EF%BF%BD&b=%EF%BF%BD%28&c=%25zz&d=%252&e=a+b&f=a%2Bb",
+            "&g=%7E&h=1%3Bh%3D2&i=&=empty&j=",
+            "|encset=k=%7E%21*%27%28%29+",
+            "|unicode=%C3%A9=%E2%9C%93",
+            "|ctorNum=123=|ctorBool=true=|ctorQ=%3Fa=1",
+            "|pair3=!TypeError|pair1=!TypeError|record=b=2&a=1",
+            "|appendArg=!TypeError|getArg=!TypeError|hasArg=!TypeError",
+            "|sortStable=a=2&b=1&b=0|hasPair=true,false|deletePair=a=2&b=3",
+            "|liveIter=a=1,b=2",
+            "|hSort=apple,mango,zebra|hCombine=one, two|hSet=three",
+            "|hToken=v",
+            "|hBadName=!TypeError|hBadName=!TypeError|hBadName=!TypeError",
+            "|hBadName=!TypeError|hBadName=!TypeError|hBadName=!TypeError",
+            "|hBadName=!TypeError",
+            "|hBadValue=!TypeError|hBadValue=!TypeError",
+            "|hBadValue=!TypeError|hBadValue=!TypeError",
+            "|hLatin1=café|hGetBad=!TypeError|hHasBad=!TypeError",
+            "|hDeleteBad=!TypeError|hAppendArg=!TypeError|hPair3=!TypeError",
+            "|hHasExtra=true|hPlainCookie=true,false",
+            "|setCookie=a=1;b=2|a=1, b=2|a:1,b:1,set-cookie:a=1,set-cookie:b=2",
+            "|hCopySorted=a,b|fdHasExtra=true",
+            "|reqMethods=POST,patch,custom,DELETE,OPTIONS",
+            "|reqBadMethod=!TypeError|reqBadMethod=!TypeError",
+            "|reqBadMethod=!TypeError|reqBadMethod=!TypeError",
+            "|reqBadMethod=!TypeError",
+            "|reqGetBody=!TypeError|reqHeadBody=!TypeError",
+            "|reqForbidden=x-ok=yes",
+            "|reqBadHeader=!TypeError|reqBadHeaderValue=!TypeError",
+            "|reqEnums=no-cors,include,no-store,manual,origin",
+            "|reqBadEnum=!TypeError|reqBadEnum=!TypeError",
+            "|reqBadEnum=!TypeError|reqBadEnum=!TypeError",
+            "|reqBadEnum=!TypeError|reqBadEnum=!TypeError",
+            "|reqBadEnum=!TypeError",
+            "|reqOnlyIfCached=only-if-cached|reqNoArgs=!TypeError",
+            "|reqInherit=POST,omit,,2,https://example.com/a",
+            "|reqClone=POST,same-origin,1",
+            "|resp204Body=!TypeError|resp304Body=!TypeError|resp204=204",
+            "|respBadStatusText=!TypeError|respGuard=false,1,0",
+        );
+        assert!(text.contains(expected), "{text}");
+    }
+
+    #[test]
+    fn fetch_init_validation_and_forbidden_headers_not_sent() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let len = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                      Content-Length: 2\r\n\r\nok",
+                );
+            }
+            requests
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1><script>
+            async function main() {{
+              const out = [];
+              const t = async (label, fn) => {{
+                try {{ await fn(); out.push(label + "=ok"); }}
+                catch (e) {{ out.push(label + "=!" + e.name); }}
+              }};
+              await t("badMethod", () => fetch("http://127.0.0.1:{port}/a",
+                {{method: "TRACE"}}));
+              await t("badHeader", () => fetch("http://127.0.0.1:{port}/a",
+                {{headers: {{"x y": "1"}}}}));
+              await t("badValue", () => fetch("http://127.0.0.1:{port}/a",
+                {{headers: {{"x-a": "a\nb"}}}}));
+              await t("badRedirect", () => fetch("http://127.0.0.1:{port}/a",
+                {{redirect: "bogus"}}));
+              await t("navigate", () => fetch("http://127.0.0.1:{port}/a",
+                {{mode: "navigate"}}));
+              await t("badCache", () => fetch("http://127.0.0.1:{port}/a",
+                {{cache: "bogus"}}));
+              const uspReq = new Request("http://127.0.0.1:{port}/usp", {{
+                method: "post", body: new URLSearchParams([["q", "a b"]])}});
+              out.push("uspCt=" + uspReq.headers.get("content-type"));
+              out.push("uspBody=" + await uspReq.text());
+              await fetch("http://127.0.0.1:{port}/patch", {{
+                method: "patch", body: "x",
+                headers: {{"Cookie": "secret=1", "X-Ok": "yes",
+                  "Content-Length": "999"}}}});
+              await fetch(uspReq);
+              document.getElementById("h").textContent = out.join("|");
+            }}
+            main();
+            </script></body>"#
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/page.html"));
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(concat!(
+                "badMethod=!TypeError|badHeader=!TypeError|badValue=!TypeError",
+                "|badRedirect=!TypeError|navigate=!TypeError|badCache=!TypeError",
+                "|uspCt=application/x-www-form-urlencoded;charset=UTF-8",
+                "|uspBody=q=a+b",
+            )),
+            "{text}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        // Forbidden script headers never sent (the engine may
+        // still send its own jar Cookie). Wire method case is
+        // the engine HTTP layer's (it uppercases); the script-
+        // observable normalization is covered above.
+        assert!(requests[0].starts_with("PATCH /patch "), "{}", requests[0]);
+        assert!(!requests[0].contains("secret=1"), "{}", requests[0]);
+        assert!(!requests[0].contains("999"), "{}", requests[0]);
+        assert!(requests[0].to_ascii_lowercase().contains("x-ok: yes"), "{}", requests[0]);
+        assert!(requests[1].starts_with("POST /usp "), "{}", requests[1]);
+        assert!(requests[1].ends_with("q=a+b"), "{}", requests[1]);
     }
 
     #[test]
@@ -22278,6 +24399,355 @@ mod tests {
         assert_eq!(outcome.alerts, vec!["hi".to_string()]);
     }
 
+    // DOM event-dispatch ordering depth (WHATWG DOM "dispatch"
+    // / "inner invoke" examples): capture from window/document
+    // down, target listeners in registration order regardless
+    // of capture, bubble back up; one event object throughout.
+    #[test]
+    fn event_dispatch_phases_composed_path_and_identity() {
+        let html = r#"<html><body>
+            <div id="outer"><div id="mid"><button id="btn">Go</button></div></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const name = (e) => e.currentTarget === document ? "global"
+                : e.currentTarget.id;
+              const note = (label) => (e) =>
+                log.push(label + ":" + e.eventPhase + ":" + name(e));
+              window.addEventListener("click", note("win-cap"), true);
+              document.addEventListener("click", note("doc-cap"), true);
+              const outer = document.getElementById("outer");
+              const mid = document.getElementById("mid");
+              const btn = document.getElementById("btn");
+              outer.addEventListener("click", note("outer-cap"), true);
+              mid.addEventListener("click", note("mid-cap"), true);
+              btn.addEventListener("click", (e) => {
+                note("btn-bubble-reg")(e);
+                e.mark = 7;
+                window.__ev = e;
+                log.push("path:" + e.composedPath().map((n) =>
+                  n.id || (n.tagName ? n.tagName.toLowerCase()
+                    : n === document ? "document" : "window")).join(">"));
+                log.push("trusted:" + e.isTrusted + " bubbles:" + e.bubbles
+                  + " cancelable:" + e.cancelable);
+              });
+              btn.addEventListener("click", note("btn-capture-reg"), true);
+              mid.addEventListener("click", note("mid-bub"));
+              outer.addEventListener("click", (e) => {
+                note("outer-bub")(e);
+                log.push("mark:" + e.mark);
+              });
+              document.addEventListener("click", note("doc-bub"));
+              window.addEventListener("click", note("win-bub"));
+              btn.click();
+              log.push("after:" + window.__ev.currentTarget + ":"
+                + window.__ev.eventPhase + ":"
+                + window.__ev.composedPath().length + ":"
+                + window.__ev.target.id);
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        // window/document share one merged global node in this
+        // subset, so win-cap/doc-cap both fire on it in
+        // registration order (documented limit); every other
+        // step is the spec order.
+        assert!(
+            doc.plain_text().contains(
+                "win-cap:1:global|doc-cap:1:global|outer-cap:1:outer|mid-cap:1:mid|\
+                 btn-bubble-reg:2:btn|path:btn>mid>outer>body>html>document>window|\
+                 trusted:false bubbles:true cancelable:true|btn-capture-reg:2:btn|\
+                 mid-bub:3:mid|outer-bub:3:outer|mark:7|doc-bub:3:global|\
+                 win-bub:3:global|after:null:0:0:btn"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn event_stop_propagation_immediate_and_cancel_bubble() {
+        let html = r#"<html><body>
+            <div id="outer"><button id="btn">Go</button></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const btn = document.getElementById("btn");
+              // stopPropagation in capture: same-node listeners
+              // still run, target and bubble never see it.
+              outer.addEventListener("a", (e) => {
+                log.push("outer-cap-1"); e.stopPropagation();
+              }, true);
+              outer.addEventListener("a", () => log.push("outer-cap-2"), true);
+              btn.addEventListener("a", () => log.push("btn-a"));
+              outer.addEventListener("a", () => log.push("outer-bub-a"));
+              btn.dispatchEvent(new Event("a", {bubbles: true}));
+              // stopImmediatePropagation at target.
+              btn.addEventListener("b", (e) => {
+                log.push("btn-b-1"); e.stopImmediatePropagation();
+              });
+              btn.addEventListener("b", () => log.push("btn-b-2"));
+              outer.addEventListener("b", () => log.push("outer-bub-b"));
+              btn.dispatchEvent(new Event("b", {bubbles: true}));
+              // stopPropagation at target: sibling runs, no bubble.
+              btn.addEventListener("c", (e) => {
+                log.push("btn-c-1"); e.stopPropagation();
+              });
+              btn.addEventListener("c", () => log.push("btn-c-2"));
+              outer.addEventListener("c", () => log.push("outer-bub-c"));
+              btn.dispatchEvent(new Event("c", {bubbles: true}));
+              // Legacy cancelBubble setter/getter.
+              btn.addEventListener("d", (e) => {
+                e.cancelBubble = true;
+                log.push("btn-d:" + e.cancelBubble);
+              });
+              btn.addEventListener("d", () => log.push("btn-d-2"));
+              outer.addEventListener("d", () => log.push("outer-bub-d"));
+              btn.dispatchEvent(new Event("d", {bubbles: true}));
+              // preventDefault only counts when cancelable;
+              // dispatchEvent reports it.
+              btn.addEventListener("e", (e) => e.preventDefault());
+              log.push("ret-cancelable:" + btn.dispatchEvent(
+                new Event("e", {bubbles: true, cancelable: true})));
+              log.push("ret-plain:" + btn.dispatchEvent(
+                new Event("e", {bubbles: true})));
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains(
+                "outer-cap-1|outer-cap-2|btn-b-1|btn-c-1|btn-c-2|\
+                 btn-d:true|btn-d-2|ret-cancelable:false|ret-plain:true"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn event_listener_mutation_once_passive_dedup_signal() {
+        let html = r#"<html><body>
+            <div id="outer"><button id="btn">Go</button></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const btn = document.getElementById("btn");
+              // Duplicate registration (same capture) ignored;
+              // capture twin is a distinct listener.
+              const dup = () => log.push("dup");
+              btn.addEventListener("x", dup);
+              btn.addEventListener("x", dup);
+              btn.addEventListener("x", dup, {once: true, passive: true});
+              btn.addEventListener("x", dup, true);
+              btn.dispatchEvent(new Event("x"));
+              // removeEventListener must match capture.
+              const rem = () => log.push("rem");
+              btn.addEventListener("y", rem, true);
+              btn.removeEventListener("y", rem);
+              btn.dispatchEvent(new Event("y"));
+              btn.removeEventListener("y", rem, true);
+              btn.dispatchEvent(new Event("y"));
+              // Mutation during dispatch: removing a later
+              // same-node listener stops it; adding to the
+              // current node waits for the next dispatch;
+              // adding to a not-yet-reached ancestor fires.
+              const late = () => log.push("late");
+              btn.addEventListener("m", () => {
+                log.push("m-1");
+                btn.removeEventListener("m", late);
+                btn.addEventListener("m", () => log.push("added-current"));
+                outer.addEventListener("m", () => log.push("added-ancestor"));
+              });
+              btn.addEventListener("m", late);
+              btn.dispatchEvent(new Event("m", {bubbles: true}));
+              btn.dispatchEvent(new Event("m", {bubbles: true}));
+              // once: removed before invoke, so a re-entrant
+              // dispatch from inside cannot re-fire it.
+              let onceCount = 0;
+              btn.addEventListener("o", () => {
+                onceCount++;
+                btn.dispatchEvent(new Event("o"));
+              }, {once: true});
+              btn.dispatchEvent(new Event("o"));
+              btn.dispatchEvent(new Event("o"));
+              log.push("once:" + onceCount);
+              // passive: preventDefault is ignored.
+              btn.addEventListener("p", (e) => e.preventDefault(),
+                {passive: true});
+              btn.addEventListener("p", (e) =>
+                log.push("passive-prevented:" + e.defaultPrevented));
+              log.push("passive-ret:" + btn.dispatchEvent(
+                new Event("p", {cancelable: true})));
+              // AbortSignal option: abort removes, an
+              // already-aborted signal never registers, a
+              // non-signal fails explicitly.
+              const ctl = new AbortController();
+              btn.addEventListener("s", () => log.push("sig"),
+                {signal: ctl.signal});
+              ctl.abort();
+              btn.dispatchEvent(new Event("s"));
+              btn.addEventListener("s", () => log.push("sig2"),
+                {signal: ctl.signal});
+              btn.dispatchEvent(new Event("s"));
+              try {
+                btn.addEventListener("s", () => {}, {signal: {}});
+                log.push("bad-signal:accepted");
+              } catch (e) { log.push("bad-signal:" + e.name); }
+              // handleEvent objects and hostile callbacks.
+              const obj = {n: 0, handleEvent(e) {
+                this.n++; log.push("handleEvent:" + this.n + ":" + e.type);
+              }};
+              btn.addEventListener("h", obj);
+              btn.dispatchEvent(new Event("h"));
+              btn.removeEventListener("h", obj);
+              btn.dispatchEvent(new Event("h"));
+              btn.addEventListener("h", null);
+              try {
+                btn.addEventListener("h", "not-a-function");
+                log.push("bad-callback:accepted");
+              } catch (e) { log.push("bad-callback:" + e.name); }
+              // removeEventListener does not remove onclick.
+              btn.onclick = () => log.push("onclick");
+              btn.removeEventListener("click", btn.onclick);
+              btn.click();
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains(
+                "dup|dup|rem|m-1|added-ancestor|m-1|added-current|added-ancestor|added-ancestor|\
+                 once:1|passive-prevented:false|passive-ret:true|\
+                 bad-signal:TypeError|handleEvent:1:h|bad-callback:TypeError|onclick"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn event_synthetic_dispatch_semantics_and_hostile_inputs() {
+        let html = r#"<html><body>
+            <div id="outer"><button id="btn">Go</button></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const btn = document.getElementById("btn");
+              outer.addEventListener("ping", () => log.push("outer-ping"));
+              btn.addEventListener("ping", (e) => {
+                if (e !== ev) { log.push("btn-ping-plain"); return; }
+                log.push("btn-ping:" + e.detail + ":" + (e === ev) + ":"
+                  + e.eventPhase + ":" + (e.target === btn));
+                try {
+                  btn.dispatchEvent(ev);
+                  log.push("redispatch-live:accepted");
+                } catch (err) { log.push("redispatch-live:" + err.name); }
+              });
+              const ev = new CustomEvent("ping", {detail: 7});
+              btn.dispatchEvent(ev);
+              log.push("after:" + ev.currentTarget + ":" + ev.eventPhase
+                + ":" + ev.composedPath().length + ":" + (ev.target === btn));
+              // Re-dispatch after completion is legal.
+              btn.dispatchEvent(ev);
+              // Hostile dispatchEvent arguments fail explicitly.
+              for (const bad of [undefined, null, {type: "ping"}, "ping", 3]) {
+                try {
+                  btn.dispatchEvent(bad);
+                  log.push("bad:accepted");
+                } catch (err) { log.push("bad:" + err.name); }
+              }
+              // document/window/global dispatchEvent exist.
+              document.addEventListener("g", () => log.push("doc-g"));
+              document.dispatchEvent(new Event("g"));
+              window.dispatchEvent(new Event("g"));
+              dispatchEvent(new Event("g"));
+              // Detached nodes are their own target: listeners
+              // do not leak onto window, path is just the node.
+              const detached = document.createElement("div");
+              detached.addEventListener("ping", (e) => log.push(
+                "detached:" + (e.currentTarget === detached) + ":"
+                + e.composedPath().length));
+              detached.dispatchEvent(new Event("ping", {bubbles: true}));
+              btn.dispatchEvent(new Event("ping", {bubbles: true}));
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains(
+                "btn-ping:7:true:2:true|redispatch-live:InvalidStateError|\
+                 after:null:0:0:true|btn-ping:7:true:2:true|\
+                 redispatch-live:InvalidStateError|\
+                 bad:TypeError|bad:TypeError|bad:TypeError|bad:TypeError|bad:TypeError|\
+                 doc-g|doc-g|doc-g|detached:true:1|btn-ping-plain|outer-ping"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn shell_dispatch_non_bubbling_and_cancelable_table() {
+        // focus does not bubble (capture ancestors still see
+        // it) and is not cancelable; input bubbles but is not
+        // cancelable; shell events are trusted.
+        let html = r#"<html><body>
+            <div id="outer"><input id="field"></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const field = document.getElementById("field");
+              outer.addEventListener("focus", () => log.push("outer-focus-cap"), true);
+              outer.addEventListener("focus", () => log.push("outer-focus-bub"));
+              field.addEventListener("focus", (e) => {
+                e.preventDefault();
+                log.push("field-focus:" + e.bubbles + ":" + e.cancelable
+                  + ":" + e.isTrusted + ":" + e.defaultPrevented);
+              });
+              outer.addEventListener("input", () => log.push("outer-input"));
+              field.addEventListener("input", (e) => {
+                e.preventDefault();
+                log.push("field-input:" + e.bubbles + ":" + e.cancelable
+                  + ":" + e.defaultPrevented);
+              });
+              window.__log = log;
+              document.getElementById("btn2") ;
+            </script>
+            <button id="btn2">x</button>
+            <script>
+              document.getElementById("btn2").addEventListener("click", () => {
+                document.getElementById("out").textContent =
+                  window.__log.join("|");
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let field = path_of_id(&doc.root, "field", &mut Vec::new()).unwrap();
+        let (outcome, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&field), "focus", None, None);
+        assert!(!outcome.default_prevented);
+        let (outcome, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&field), "input", None, Some("v"));
+        assert!(!outcome.default_prevented);
+        let btn2 = path_of_id(&doc.root, "btn2", &mut Vec::new()).unwrap();
+        let (_outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn2), "click", None, None);
+        assert!(
+            doc.plain_text().contains(
+                "outer-focus-cap|field-focus:false:false:true:false|\
+                 field-input:true:false:false|outer-input"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
     #[test]
     fn programmatic_scrolling_reaches_shell() {
         // Load-time scrollTo (options form) + live reads.
@@ -22344,6 +24814,214 @@ mod tests {
         assert_eq!(
             report4.scroll_request,
             Some(ScrollRequest::To { x: 0.0, y: 0.0 })
+        );
+    }
+
+    #[test]
+    fn element_scroll_boxes_read_write_queue_and_events() {
+        // Element scrollTop/scrollLeft/scrollTo/scrollBy are real,
+        // every request queues (window + two elements), and scroll
+        // events coalesce to one per target at the checkpoint.
+        let html = r#"<html><body><p id="out">x</p>
+            <div id="a"></div><div id="b"></div><button id="btn">Go</button>
+            <script>
+              const a = document.getElementById("a");
+              const b = document.getElementById("b");
+              let events = [];
+              a.addEventListener("scroll", (e) => {
+                events.push("a:" + a.scrollTop + ":" + e.bubbles + ":" + e.cancelable);
+              });
+              a.addEventListener("scrollend", () => events.push("a-end"));
+              b.onscroll = () => events.push("b:" + b.scrollLeft);
+              window.addEventListener("scroll", () => events.push("win:" + scrollY));
+              a.scrollTop = 120;
+              a.scrollTop = 140;
+              a.scrollLeft = 30;
+              b.scrollBy({left: 15, top: 5});
+              b.scrollTo(20, 25);
+              window.scrollTo(0, 300);
+              a.scrollTop = 140;
+              document.getElementById("out").textContent =
+                a.scrollLeft + "/" + a.scrollTop + "/" + b.scrollLeft + "/" + b.scrollTop;
+              document.getElementById("btn").addEventListener("click", () => {
+                document.getElementById("out").textContent = events.join("|");
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("30/140/20/25"),
+            "{}",
+            doc.plain_text()
+        );
+        let a_path = path_of_id(&doc.root, "a", &mut Vec::new()).unwrap();
+        let b_path = path_of_id(&doc.root, "b", &mut Vec::new()).unwrap();
+        assert_eq!(runtime.element_scroll(&a_path), (30.0, 140.0));
+        assert_eq!(runtime.element_scroll(&b_path), (20.0, 25.0));
+        // Coalesced: a fires once with the final position (not per
+        // write, and the unchanged final write adds nothing), then
+        // scrollend; b and window fire once each.
+        assert_eq!(
+            report.scroll_requests,
+            vec![
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 0.0,
+                    y: 120.0
+                },
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 0.0,
+                    y: 140.0
+                },
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 30.0,
+                    y: 140.0
+                },
+                ScrollRequest::Element {
+                    path: b_path.clone(),
+                    x: 15.0,
+                    y: 5.0
+                },
+                ScrollRequest::Element {
+                    path: b_path.clone(),
+                    x: 20.0,
+                    y: 25.0
+                },
+                ScrollRequest::To { x: 0.0, y: 300.0 },
+            ]
+        );
+        let btn = path_of_id(&doc.root, "btn", &mut Vec::new()).unwrap();
+        let (outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            doc.plain_text()
+                .contains("a:140:false:false|a-end|b:20|win:300"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn element_scroll_metrics_clamp_and_shell_sync() {
+        // Shell-synced metrics drive client/scroll sizes and clamp
+        // programmatic writes; shell-synced positions (wheel/drag)
+        // read back and queue a scroll event for dispatch.
+        let html = r#"<html><body><div id="a"></div><button id="btn">Go</button>
+            <p id="out">x</p><button id="btn2">Read</button><script>
+              const a = document.getElementById("a");
+              let seen = [];
+              a.addEventListener("scroll", () => seen.push(a.scrollTop));
+              document.getElementById("btn").addEventListener("click", () => {
+                a.scrollTop = 9999;
+                a.scrollLeft = -5;
+                document.getElementById("out").textContent =
+                  a.clientWidth + "/" + a.clientHeight + "/" +
+                  a.scrollWidth + "/" + a.scrollHeight + "/" +
+                  a.scrollLeft + "/" + a.scrollTop;
+              });
+              document.getElementById("btn2").addEventListener("click", () => {
+                document.getElementById("out").textContent += "/" + seen.join(",");
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (_report, mut runtime) = run_document_scripts_with_runtime(&mut doc);
+        let a_path = path_of_id(&doc.root, "a", &mut Vec::new()).unwrap();
+        runtime.set_element_scroll_metrics(
+            &a_path,
+            ElementScrollMetrics {
+                client_width: 200.0,
+                client_height: 100.0,
+                scroll_width: 260.0,
+                scroll_height: 400.0,
+            },
+        );
+        // Wheel/drag sync: position moves, event queued, not yet fired.
+        runtime.set_element_scroll(&a_path, 10.0, 80.0);
+        assert_eq!(runtime.element_scroll(&a_path), (10.0, 80.0));
+        let (outcome, runtime) = dispatch_scroll_events(&mut doc, runtime);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let btn = path_of_id(&doc.root, "btn", &mut Vec::new()).unwrap();
+        let (outcome, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        // Clamped to scrollHeight-clientHeight=300. The click
+        // scroll event is async (checkpoint after the handler),
+        // so a second click observes both firings: the queued
+        // shell scroll (80) and the click scroll (300).
+        let btn2 = path_of_id(&doc.root, "btn2", &mut Vec::new()).unwrap();
+        let (outcome2, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn2), "click", None, None);
+        assert!(outcome2.errors.is_empty(), "{:?}", outcome2.errors);
+        assert!(
+            doc.plain_text().contains("200/100/260/400/0/300/80,300"),
+            "{}",
+            doc.plain_text()
+        );
+        assert_eq!(runtime.element_scroll(&a_path), (0.0, 300.0));
+        assert_eq!(
+            outcome.scroll_requests,
+            vec![
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 10.0,
+                    y: 300.0
+                },
+                ScrollRequest::Element {
+                    path: a_path,
+                    x: 0.0,
+                    y: 300.0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn scroll_events_capture_onscroll_and_handler_rescroll() {
+        // Capture ancestors see element scroll (no bubble to
+        // window), window.onscroll fires for window scroll, a
+        // scroll handler that scrolls again queues one more
+        // coalesced event, and detached elements are inert.
+        let html = r#"<html><body><div id="outer"><div id="a"></div></div>
+            <button id="btn">Go</button><p id="out">x</p><script>
+              const a = document.getElementById("a");
+              let log = [];
+              document.getElementById("outer").addEventListener("scroll",
+                () => log.push("outer-capture"), true);
+              document.getElementById("outer").addEventListener("scroll",
+                () => log.push("outer-bubble"));
+              window.addEventListener("scroll", () => log.push("win-bubble"));
+              window.onscroll = () => log.push("win-onscroll:" + scrollY);
+              let hops = 0;
+              a.addEventListener("scroll", () => {
+                log.push("a:" + a.scrollTop);
+                if (hops++ === 0) a.scrollTop = 50;
+              });
+              const detached = document.createElement("div");
+              detached.scrollTop = 99;
+              detached.scrollTo(10, 10);
+              a.scrollTop = 20;
+              window.scrollTo(0, 10);
+              document.getElementById("btn").addEventListener("click", () => {
+                document.getElementById("out").textContent =
+                  log.join("|") + "/" + detached.scrollTop + "/" + a.scrollTop;
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let btn = path_of_id(&doc.root, "btn", &mut Vec::new()).unwrap();
+        let (outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            doc.plain_text()
+                .contains("outer-capture|a:20|win-bubble|win-onscroll:10|outer-capture|a:50/0/50"),
+            "{}",
+            doc.plain_text()
         );
     }
 
@@ -23829,6 +26507,16 @@ mod tests {
             const init = new URLPattern({pathname: "/docs/:page",
                                          baseURL: "https://example.com/"});
             out.push(init.hostname, init.test("/docs/intro", "https://example.com/"));
+            const opt = new URLPattern({pathname: "/p/:id?"});
+            out.push(opt.test("https://x/p"), opt.test("https://x/p/"));
+            const ic = new URLPattern({pathname: "/Foo"}, {ignoreCase: true});
+            out.push(ic.test("https://x/foo"));
+            const rep = new URLPattern({pathname: "/p/:id+"});
+            out.push(rep.exec("https://x/p/a/b").pathname.groups.id);
+            out.push(new URLPattern({pathname: "/:id"})
+                .exec({pathname: "/42"}).pathname.groups.id);
+            out.push(new URLPattern("https://example.com/").port === "",
+                     new URLPattern("https://example.com").pathname);
             try { new URLPattern("not a url"); out.push("no-throw"); }
             catch (e) { out.push(e.name); }
             out.push(CSS.escape("a.b:c"), CSS.escape("1st"), CSS.escape("-"),
@@ -23861,7 +26549,7 @@ mod tests {
         let text = doc.plain_text();
         assert!(
             text.contains(
-                "true | https | *.example.com | true | true | false | api | 42 | /users/42 | null | example.com | true | TypeError | a\\.b\\:c | \\31 st | \\- | --x | true | false | false | true | true | true | 1 | true || start,load:hello reader:2,end,data:data:text/plain;base64,aGk="
+                "true | https | *.example.com | true | true | false | api | 42 | /users/42 | null | example.com | true | true | false | true | a/b | 42 | true | * | TypeError | a\\.b\\:c | \\31 st | \\- | --x | true | false | false | true | true | true | 1 | true || start,load:hello reader:2,end,data:data:text/plain;base64,aGk="
             ),
             "{text}"
         );

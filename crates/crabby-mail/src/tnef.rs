@@ -740,7 +740,13 @@ pub fn rtf_to_text(rtf: &str) -> String {
             _ => {
                 // Copy one UTF-8 char (RTF body bytes are
                 // usually ASCII / \'xx; lossy is fine here).
-                let rest = &rtf[i..];
+                // A control symbol or `\'x` escape can leave `i`
+                // inside a multi-byte char: skip that byte
+                // instead of slicing mid-char (which panics).
+                let Some(rest) = rtf.get(i..) else {
+                    i += 1;
+                    continue;
+                };
                 let ch_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                 if !skipping {
                     if pending_skip_chars > 0 {
@@ -1274,5 +1280,357 @@ mod tests {
         }
         assert!(decode_tnef(b"not tnef at all").is_err());
         assert!(!is_tnef(b"short"));
+    }
+
+    // ---- #760 mutation sweep -------------------------------------
+
+    /// Deterministic in-test PRNG (xorshift64*); no clock, no deps.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const TNEF_HEADER_LEN: usize = 6;
+    // level u8 + id u32 + len u32.
+    const ATTR_HEADER_LEN: usize = 9;
+
+    /// Split a well-formed stream into (level, id, value) so a
+    /// mutation can be applied *inside* a value and re-wrapped
+    /// with a valid checksum; raw byte-flips mostly die at the
+    /// checksum and never reach the MAPI / RTF parsers.
+    fn split_attrs(stream: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pos = TNEF_HEADER_LEN;
+        while pos < stream.len() {
+            let level = stream[pos];
+            let id = u32::from_le_bytes(stream[pos + 1..pos + 5].try_into().unwrap());
+            let len = u32::from_le_bytes(stream[pos + 5..pos + 9].try_into().unwrap()) as usize;
+            let start = pos + ATTR_HEADER_LEN;
+            out.push((level, id, stream[start..start + len].to_vec()));
+            pos = start + len + 2;
+        }
+        out
+    }
+
+    fn join_attrs(attrs: &[(u8, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = TNEF_SIGNATURE.to_le_bytes().to_vec();
+        out.extend_from_slice(&0x1234u16.to_le_bytes());
+        for (level, id, value) in attrs {
+            out.extend_from_slice(&attr(*level, *id, value));
+        }
+        out
+    }
+
+    fn mapi_long(id: u16, value: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(((id as u32) << 16) | 0x0003).to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out
+    }
+
+    fn sample_rtf_compressed() -> Vec<u8> {
+        compress_rtf_literal(b"{\\rtf1\\ansi Hello \\b team\\b0,\\par see attached.\\par}")
+    }
+
+    fn rtf_header(raw_size: u32, kind: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((body.len() + 12) as u32).to_le_bytes());
+        out.extend_from_slice(&raw_size.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn fixture_round_trips_through_split_and_join() {
+        let sample = sample_tnef();
+        assert_eq!(join_attrs(&split_attrs(&sample)), sample);
+    }
+
+    #[test]
+    fn seeded_raw_byte_flips_never_panic() {
+        let sample = sample_tnef();
+        let mut rng = Rng(0x0760_7e1f_0000_0001);
+        for _ in 0..2_000 {
+            let mut mutated = sample.clone();
+            for _ in 0..1 + rng.below(4) {
+                let i = rng.below(mutated.len());
+                mutated[i] ^= 1 << rng.below(8);
+            }
+            let _ = decode_tnef(&mutated);
+        }
+    }
+
+    #[test]
+    fn checksum_valid_value_mutations_never_panic() {
+        // Flip bytes inside each attribute value and re-wrap
+        // with a correct checksum, so the mutation reaches the
+        // MAPI property parser, the RTF decompressor and the
+        // RTF-to-text reducer instead of the checksum gate.
+        let attrs = split_attrs(&sample_tnef());
+        let mut rng = Rng(0x0760_ba5e_0000_0002);
+        let mut reached_mapi_warning = false;
+        for _ in 0..3_000 {
+            let mut mutated = attrs.clone();
+            let which = rng.below(mutated.len());
+            let value = &mut mutated[which].2;
+            if value.is_empty() {
+                continue;
+            }
+            for _ in 0..1 + rng.below(3) {
+                let i = rng.below(value.len());
+                value[i] = match rng.below(3) {
+                    0 => value[i] ^ (1 << rng.below(8)),
+                    1 => 0xff,
+                    _ => rng.next() as u8,
+                };
+            }
+            let msg = decode_tnef(&join_attrs(&mutated))
+                .expect("a well-framed TNEF stream decodes with warnings, not an error");
+            assert!(!msg.warnings.iter().any(|w| w.contains("checksum")));
+            assert!(msg.attachments.len() <= MAX_TNEF_ATTACHMENTS);
+            if let Some(rtf) = &msg.body_rtf {
+                assert!(rtf.len() <= MAX_RTF_BYTES);
+            }
+            reached_mapi_warning |= msg
+                .warnings
+                .iter()
+                .any(|w| w.contains("MAPI") || w.contains("RTF"));
+        }
+        assert!(
+            reached_mapi_warning,
+            "sweep never reached the inner parsers"
+        );
+    }
+
+    #[test]
+    fn checksum_valid_value_truncations_never_panic() {
+        // Every prefix of every attribute value, re-wrapped with
+        // a valid length and checksum.
+        let attrs = split_attrs(&sample_tnef());
+        for which in 0..attrs.len() {
+            for end in 0..attrs[which].2.len() {
+                let mut mutated = attrs.clone();
+                mutated[which].2.truncate(end);
+                let _ = decode_tnef(&join_attrs(&mutated)).expect("well-framed stream must decode");
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_rtf_prefixes_are_errors_and_flips_never_panic() {
+        let full = sample_rtf_compressed();
+        assert!(decompress_rtf(&full).is_ok());
+        for end in 0..full.len() {
+            assert!(
+                decompress_rtf(&full[..end]).is_err(),
+                "truncated compressed RTF ({end} of {} bytes) was accepted",
+                full.len()
+            );
+        }
+        let mut rng = Rng(0x0760_0c0d_0000_0003);
+        for _ in 0..2_000 {
+            let mut mutated = full.clone();
+            for _ in 0..1 + rng.below(3) {
+                let i = rng.below(mutated.len());
+                mutated[i] ^= 1 << rng.below(8);
+            }
+            let declared = u32::from_le_bytes(mutated[4..8].try_into().unwrap()) as usize;
+            if let Ok(out) = decompress_rtf(&mutated) {
+                assert!(out.len() <= declared);
+                assert!(out.len() <= MAX_RTF_BYTES);
+                let _ = rtf_to_text(&String::from_utf8_lossy(&out));
+            }
+        }
+    }
+
+    #[test]
+    fn rtf_to_text_never_splits_a_utf8_char() {
+        // A control symbol or `\'x` escape directly before a
+        // multi-byte char must not leave the cursor inside it.
+        for rtf in [
+            "{\\rtf1 a\\\u{e9}b}",
+            "{\\rtf1 \\'a\u{e9}b}",
+            "{\\rtf1 \\'\u{20ac}}",
+            "\\\u{1f980}",
+            "\\'",
+            "\\",
+        ] {
+            let _ = rtf_to_text(rtf);
+        }
+        // Reached from hostile TNEF: lossy-decoded RTF bytes.
+        let rtf = "{\\rtf1\\ansi \\\u{e9}t\u{e9}\\'4\u{e9}}";
+        let props = mapi_block(vec![mapi_binary(
+            PR_RTF_COMPRESSED,
+            &compress_rtf_literal(rtf.as_bytes()),
+        )]);
+        let mut stream = TNEF_SIGNATURE.to_le_bytes().to_vec();
+        stream.extend_from_slice(&0u16.to_le_bytes());
+        stream.extend_from_slice(&attr(LVL_MESSAGE, ATT_MAPI_PROPS, &props));
+        let msg = decode_tnef(&stream).unwrap();
+        assert_eq!(msg.body_rtf.as_deref(), Some(rtf));
+        assert!(msg.body_text.is_some());
+    }
+
+    /// A stream of back-references, each copying the maximum
+    /// 17 bytes from a dictionary position that is never the
+    /// write cursor (so it is never read as the end marker).
+    fn rtf_reference_bomb(raw_size: u32, references: usize) -> Vec<u8> {
+        const INIT_DICT_LEN: usize = 207;
+        const MAX_REF_LEN: usize = 17;
+        let mut body = Vec::new();
+        let mut write = INIT_DICT_LEN;
+        for n in 0..references {
+            if n % 8 == 0 {
+                body.push(0xff);
+            }
+            let offset = (write + 2048) & 4095;
+            body.push((offset >> 4) as u8);
+            body.push((((offset & 0xf) << 4) | (MAX_REF_LEN - 2)) as u8);
+            write = (write + MAX_REF_LEN) & 4095;
+        }
+        rtf_header(raw_size, 0x414c_454d, &body)
+    }
+
+    #[test]
+    fn rtf_expansion_bomb_output_is_capped() {
+        // Declared size above the cap is refused before any
+        // decompression or allocation, for both stream kinds.
+        let over = (MAX_RTF_BYTES + 1) as u32;
+        let err = decompress_rtf(&rtf_reference_bomb(over, 8)).unwrap_err();
+        assert!(err.contains("size cap"), "{err}");
+        let err = decompress_rtf(&rtf_header(over, 0x414c_454e, b"x")).unwrap_err();
+        assert!(err.contains("size cap"), "{err}");
+        assert!(decompress_rtf(&rtf_header(u32::MAX, 0x414c_454d, &[])).is_err());
+
+        // A stream that would expand to ~1.1 MiB stops exactly at
+        // a small declared size.
+        let bomb = rtf_reference_bomb(4096, 65_536);
+        let out = decompress_rtf(&bomb).unwrap();
+        assert_eq!(out.len(), 4096);
+
+        // At the cap itself the output is exactly the cap and
+        // never one byte more, even with input left over.
+        let refs = MAX_RTF_BYTES / 17 + 64;
+        let out = decompress_rtf(&rtf_reference_bomb(MAX_RTF_BYTES as u32, refs)).unwrap();
+        assert_eq!(out.len(), MAX_RTF_BYTES);
+
+        // Through decode_tnef the refused bomb is a named
+        // warning and no RTF body is kept.
+        let props = mapi_block(vec![mapi_binary(
+            PR_RTF_COMPRESSED,
+            &rtf_reference_bomb(over, 8),
+        )]);
+        let mut stream = TNEF_SIGNATURE.to_le_bytes().to_vec();
+        stream.extend_from_slice(&0u16.to_le_bytes());
+        stream.extend_from_slice(&attr(LVL_MESSAGE, ATT_MAPI_PROPS, &props));
+        let msg = decode_tnef(&stream).unwrap();
+        assert!(msg.body_rtf.is_none());
+        assert!(msg
+            .warnings
+            .iter()
+            .any(|w| w.contains("RTF body not recovered") && w.contains("size cap")));
+    }
+
+    fn attachment_stream(tail: &[u8]) -> Vec<u8> {
+        let mut out = TNEF_SIGNATURE.to_le_bytes().to_vec();
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&attr(
+            LVL_ATTACHMENT,
+            ATT_ATTACH_REND_DATA,
+            &[1, 0, 0, 0, 0, 0, 0, 0],
+        ));
+        out.extend_from_slice(&attr(LVL_ATTACHMENT, ATT_ATTACH_TITLE, b"liar.bin\0"));
+        out.extend_from_slice(tail);
+        out
+    }
+
+    fn lying_attr_header(id: u32, claimed_len: u32, carried: &[u8]) -> Vec<u8> {
+        let mut out = vec![LVL_ATTACHMENT];
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&claimed_len.to_le_bytes());
+        out.extend_from_slice(carried);
+        out
+    }
+
+    #[test]
+    fn attachment_data_length_longer_than_stream_is_refused() {
+        for claimed in [11u32, 4096, MAX_TNEF_BYTES as u32] {
+            let stream =
+                attachment_stream(&lying_attr_header(ATT_ATTACH_DATA, claimed, b"ten bytes!"));
+            let msg = decode_tnef(&stream).unwrap();
+            assert!(
+                msg.warnings
+                    .iter()
+                    .any(|w| w.contains("truncated TNEF attribute value")),
+                "{claimed}: {:?}",
+                msg.warnings
+            );
+            assert_eq!(msg.attachments.len(), 1);
+            assert!(msg.attachments[0].data.is_empty());
+            assert_eq!(msg.attachments[0].declared_size, 0);
+        }
+        let stream = attachment_stream(&lying_attr_header(ATT_ATTACH_DATA, u32::MAX, b"x"));
+        let msg = decode_tnef(&stream).unwrap();
+        assert!(msg.warnings.iter().any(|w| w.contains("size cap")));
+        assert!(msg.attachments[0].data.is_empty());
+    }
+
+    #[test]
+    fn mapi_attach_data_length_lies_are_refused() {
+        for claimed in [13u32, 4096, u32::MAX] {
+            let mut prop = Vec::new();
+            prop.extend_from_slice(&(((PR_ATTACH_DATA as u32) << 16) | 0x0102).to_le_bytes());
+            prop.extend_from_slice(&1u32.to_le_bytes());
+            prop.extend_from_slice(&claimed.to_le_bytes());
+            prop.extend_from_slice(b"ten bytes!\0\0");
+            let block = mapi_block(vec![prop]);
+            let stream = attachment_stream(&attr(LVL_ATTACHMENT, ATT_ATTACHMENT, &block));
+            let msg = decode_tnef(&stream).unwrap();
+            assert!(
+                msg.warnings
+                    .iter()
+                    .any(|w| w.contains("truncated") || w.contains("size cap")),
+                "{claimed}: {:?}",
+                msg.warnings
+            );
+            assert!(msg.attachments[0].data.is_empty());
+            assert_eq!(msg.attachments[0].declared_size, 0);
+        }
+    }
+
+    #[test]
+    fn declared_attach_size_never_overrides_carried_length() {
+        let data = attr(LVL_ATTACHMENT, ATT_ATTACH_DATA, b"ten bytes!");
+        let props = attr(
+            LVL_ATTACHMENT,
+            ATT_ATTACHMENT,
+            &mapi_block(vec![mapi_long(PR_ATTACH_SIZE, 1 << 30)]),
+        );
+        for tail in [[data.clone(), props.clone()], [props.clone(), data.clone()]] {
+            let msg = decode_tnef(&attachment_stream(&tail.concat())).unwrap();
+            assert_eq!(msg.attachments.len(), 1);
+            assert_eq!(msg.attachments[0].data, b"ten bytes!");
+            assert_eq!(msg.attachments[0].declared_size, 10);
+        }
+        // Negative sizes are never surfaced as a huge u64.
+        let props = attr(
+            LVL_ATTACHMENT,
+            ATT_ATTACHMENT,
+            &mapi_block(vec![mapi_long(PR_ATTACH_SIZE, -1)]),
+        );
+        let msg = decode_tnef(&attachment_stream(&props)).unwrap();
+        assert_eq!(msg.attachments[0].declared_size, 0);
     }
 }

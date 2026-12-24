@@ -9,9 +9,9 @@
 //! never credentials: any secret-like key or value in an
 //! import refuses the whole import, and exporting a set
 //! whose labels carry secret material refuses too.
-//! Importing records the set in this book only; it creates
-//! no job, writes no jobs file and runs no backup (job
-//! creation stays in the editor / jobs file). Persistence
+//! Importing records the set in this book only; real
+//! materialization into disabled jobs-file jobs lives in
+//! [`crate::job_materialize`] (`--set-apply`). Persistence
 //! is strict atomic owner-only (0600); symlink / corrupt /
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
@@ -54,7 +54,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "backup set {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("backup set {what} holds control characters"));
     }
     if let Some(marker) = secret_marker(text) {
@@ -135,20 +135,17 @@ impl SetJob {
                 "backup set job spec {spec:?} wants name|sources|destination|schedule|retention|exclusions"
             ));
         }
+        // Exact grammar (proof153): no trim repair, and an
+        // empty source segment poisons instead of being
+        // filtered away.
         let job = SetJob {
-            name: parts[0].trim().to_string(),
-            sources: parts[1]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            destination: parts[2].trim().to_string(),
-            schedule: parts[3].trim().to_string(),
-            retention: parts[4].trim().to_string(),
-            exclusions: parts[5]
-                .trim()
-                .parse()
-                .map_err(|_| format!("backup set job spec {spec:?} has a bad exclusion count"))?,
+            name: parts[0].to_string(),
+            sources: parts[1].split(',').map(str::to_string).collect(),
+            destination: parts[2].to_string(),
+            schedule: parts[3].to_string(),
+            retention: parts[4].to_string(),
+            exclusions: crate::parse_canonical_u64(parts[5])
+                .ok_or_else(|| format!("backup set job spec {spec:?} has a bad exclusion count"))?,
         };
         job.validate()?;
         Ok(job)
@@ -194,11 +191,10 @@ impl BackupSet {
         let name = parts
             .next()
             .ok_or_else(|| format!("backup set spec {spec:?} is empty"))?
-            .trim()
             .to_string();
         let mut jobs = Vec::new();
         for part in parts {
-            jobs.push(SetJob::parse_spec(part.trim())?);
+            jobs.push(SetJob::parse_spec(part)?);
         }
         let set = BackupSet { name, jobs };
         set.validate()?;
@@ -562,7 +558,7 @@ impl BackupSets {
             }
         }
         lines.push(
-            "Portable definitions only: secrets are excluded, importing creates no job and no backup runs."
+            "Portable definitions only: secrets are excluded; importing records the set, --set-apply materializes disabled jobs into the jobs file, and no backup runs."
                 .into(),
         );
         lines
@@ -578,7 +574,7 @@ impl BackupSets {
                     sources: vec!["~/Documents".into(), "~/Desktop".into()],
                     destination: "/media/backup/crabby".into(),
                     schedule: "daily 02:00".into(),
-                    retention: "gfs 7d/4w/6m".into(),
+                    retention: "keep 7/30".into(),
                     exclusions: 12,
                 },
                 SetJob {
@@ -586,7 +582,7 @@ impl BackupSets {
                     sources: vec!["~/Pictures".into()],
                     destination: "/media/backup/photos".into(),
                     schedule: "weekly 0 03:00".into(),
-                    retention: "gfs 4w/12m".into(),
+                    retention: "keep 4/365".into(),
                     exclusions: 3,
                 },
             ],
@@ -650,9 +646,8 @@ impl BackupSets {
                     destination: unesc(parts[2])?,
                     schedule: unesc(parts[3])?,
                     retention: unesc(parts[4])?,
-                    exclusions: parts[5]
-                        .parse()
-                        .map_err(|_| format!("backup set job record {line:?} has a bad count"))?,
+                    exclusions: crate::parse_canonical(parts[5])
+                        .ok_or_else(|| format!("backup set job record {line:?} has a bad count"))?,
                 });
             } else {
                 return Err(format!("backup sets file has an unknown record {line:?}"));
@@ -819,7 +814,11 @@ impl Json {
                                 Some('f') => out.push('\u{000c}'),
                                 Some('u') => {
                                     let hex: String = chars.iter().skip(*pos + 1).take(4).collect();
-                                    if hex.len() != 4 {
+                                    // Hex digits only: from_str_radix
+                                    // accepts a leading `+`, a spelling
+                                    // JSON never emits (proof100).
+                                    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                    {
                                         return Err(
                                             "backup set import has a bad unicode escape".into()
                                         );
@@ -855,9 +854,14 @@ impl Json {
                     return Err("backup set import numbers want unsigned integers; refusing".into());
                 }
                 let text: String = chars[start..*pos].iter().collect();
-                text.parse::<u64>()
+                // Canonical only (proof98): leading zeros are
+                // neither JSON nor an exporter spelling.
+                crate::parse_canonical_u64(&text)
                     .map(Json::UInt)
-                    .map_err(|_| "backup set import number is too large; refusing".to_string())
+                    .ok_or_else(|| {
+                        "backup set import number is not canonical or is too large; refusing"
+                            .to_string()
+                    })
             }
             _ => Err(
                 "backup set import JSON wants objects, arrays, strings and unsigned integers only"
@@ -899,27 +903,30 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of backup sets file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in backup sets file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in backup sets file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of backup_set file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return Err(format!("non-canonical escape {code:?} in backup_set file")),
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "backup sets file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn backup_sets_path(dir: &Path) -> PathBuf {
@@ -939,7 +946,8 @@ pub fn load_backup_sets(dir: &Path) -> Result<Option<BackupSets>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BACKUP_SETS_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -1089,5 +1097,25 @@ mod tests {
             assert!(save_backup_sets(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_backup_set_spec_exact_no_trim_repair() {
+        for bad in [
+            " Docs|~/Documents|/media/x|daily 02:00|keep 7|2",
+            "Docs| ~/Documents|/media/x|daily 02:00|keep 7|2",
+            "Docs|~/Documents,,~/Desktop|/media/x|daily 02:00|keep 7|2",
+            "Docs|~/Documents|/media/x|daily 02:00|keep 7| 2",
+            "Docs|~/Documents|/media/x|daily 02:00|keep 7|2 ",
+        ] {
+            assert!(SetJob::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(
+            BackupSet::parse_spec(" Home;Docs|~/Documents|/media/x|daily 02:00|keep 7|2").is_err()
+        );
+        assert!(
+            BackupSet::parse_spec("Home; Docs|~/Documents|/media/x|daily 02:00|keep 7|2").is_err()
+        );
+        assert!(SetJob::parse_spec("Docs|~/Documents|/media/x|daily 02:00|keep 7|2").is_ok());
     }
 }

@@ -18,7 +18,10 @@
 //! ```
 //! Unknown/malformed lines become repair notes on load (forward
 //! compatibility without silent data loss); only a missing or
-//! unsupported header, or an oversized file, is an error. Version
+//! unsupported header, or an oversized file, is an error. Records
+//! are exact writer grammar (proof156): LF-terminated, exact
+//! field counts, no CRLF repair, a torn final record is dropped
+//! with a note, and a foreign BOM is noted, never silent. Version
 //! 0 stores migrate forward; non-UTF-8 damage is recovered
 //! lossily with a note. Battery is deliberately NOT persisted:
 //! it is a live readout, and restoring a stale percentage would be
@@ -33,7 +36,6 @@ use crate::model::{DaySchedule, PowerProfile, QuickState, Slider, Toggle};
 
 /// Cap on persisted tray pins (service + object path pairs).
 pub const MAX_TRAY_PINS: usize = 128;
-const MAX_TRAY_ID_CHARS: usize = 256;
 
 fn esc_tray_id(s: &str) -> String {
     let mut out = String::new();
@@ -54,47 +56,58 @@ fn esc_tray_id(s: &str) -> String {
 }
 
 fn unesc_tray_id(s: &str) -> Option<String> {
+    // Strict inverse of esc_tray_id: only uppercase %XX escapes
+    // of a character esc() would escape (`%`, whitespace,
+    // control) decode. A foreign escape (%41, %C3%A9, lowercase
+    // %2f) must not launder into a service/path identity the
+    // writer never recorded.
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut escaped: Vec<bool> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = s.get(i + 1..i + 3)?;
+            if !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+            {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
+            escaped.push(true);
             i += 3;
         } else {
             out.push(bytes[i]);
+            escaped.push(false);
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    let text = String::from_utf8(out).ok()?;
+    let mut byte_idx = 0;
+    for c in text.chars() {
+        let n = c.len_utf8();
+        let esc_flags = &escaped[byte_idx..byte_idx + n];
+        let escapable = c == '%' || c.is_whitespace() || c.is_control();
+        if esc_flags.iter().all(|e| *e) {
+            if !escapable {
+                return None;
+            }
+        } else if esc_flags.iter().any(|e| *e) || escapable {
+            return None;
+        }
+        byte_idx += n;
+    }
+    Some(text)
 }
 
 fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
-    let ok = |v: &str| {
-        !v.is_empty()
-            && v.chars().take(MAX_TRAY_ID_CHARS + 1).count() <= MAX_TRAY_ID_CHARS
-            && !v.chars().any(|c| {
-                c.is_control()
-                    || matches!(
-                        c,
-                        '\u{00ad}' | '\u{061c}' | '\u{180b}'..='\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}'
-                        | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-                    )
-            })
-    };
-    // A pin is a D-Bus identity pair: it must be a possible
-    // bus name + object path (the same validators fetch /
-    // registration use), or it can never match a real item
-    // and only crowds the pin cap (proof15: space-bearing
-    // services and `//` paths filled all 128 slots).
-    let identity_ok =
-        crate::tray_dbus::valid_bus_name(service) && crate::tray_dbus::valid_object_path(path);
-    (ok(service) && ok(path) && identity_ok).then(|| (service.to_string(), path.to_string()))
+    // A pin is a tray identity, not a free-form label: only a
+    // D-Bus bus name + object path (the shapes the registry
+    // itself accepts) can ever match a real item, and anything
+    // else could spoof/collide with one in pin surfaces.
+    (crate::tray::valid_tray_bus_name(service) && crate::tray::valid_tray_object_path(path))
+        .then(|| (service.to_string(), path.to_string()))
 }
 
 /// Serialize the persistable part of `state`.
@@ -172,9 +185,22 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
     out
 }
 
+/// Canonical decimal as `serialize` writes it.
+fn canon_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 fn parse_on_off(s: Option<&str>) -> Option<bool> {
-    // Only the writer's spellings: true/1/false/0 aliases
-    // are not records this store produced.
+    // Canonical writer values only; true/1 aliases are
+    // malformed records, not a second spelling of a setting.
     match s {
         Some("on") => Some(true),
         Some("off") => Some(false),
@@ -214,11 +240,18 @@ pub fn deserialize_with_tray_pins(
             text.len()
         ));
     }
-    // Editors on other platforms may prepend a UTF-8 BOM.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut state = QuickState::default();
     let mut tray_pins: Vec<(String, String)> = Vec::new();
     let mut repairs = Vec::new();
+    // Editors on other platforms may prepend a UTF-8 BOM; the
+    // writer never does, so stripping it is a noted repair.
+    let text = match text.strip_prefix('\u{feff}') {
+        Some(rest) => {
+            repairs.push("UTF-8 BOM stripped from store header".into());
+            rest
+        }
+        None => text,
+    };
     let mut saw_header = false;
     let mut seen: Vec<String> = Vec::new();
     // First value wins: an appended duplicate record must
@@ -233,7 +266,17 @@ pub fn deserialize_with_tray_pins(
             false
         }
     };
-    for (lineno, raw) in text.lines().enumerate() {
+    // split('\n'), not lines(): lines() strips a trailing CR,
+    // laundering a CRLF file into canonical records. A final
+    // segment with no LF is a torn record, dropped with a note.
+    let mut raw_lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        raw_lines.pop();
+    } else if !text.is_empty() {
+        raw_lines.pop();
+        repairs.push("unterminated final record ignored (torn write?)".into());
+    }
+    for (lineno, raw) in raw_lines.into_iter().enumerate() {
         if lineno >= MAX_STORE_LINES {
             repairs.push(format!(
                 "store truncated at {MAX_STORE_LINES} lines; rest ignored"
@@ -244,37 +287,56 @@ pub fn deserialize_with_tray_pins(
             repairs.push(format!("line {} too long; ignored", lineno + 1));
             continue;
         }
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if raw.is_empty() {
+            repairs.push(format!("line {}: blank line ignored", lineno + 1));
             continue;
         }
-        if line.chars().any(|c| c.is_control()) {
+        if raw.starts_with('#') {
+            // Comments are allowed, but they do not bypass the
+            // canonical check: control/format payload in a
+            // comment spoofs the file a human reviews.
+            if raw
+                .chars()
+                .any(|c| (c.is_whitespace() && c != ' ') || crate::tray::is_format_spoof(c))
+            {
+                repairs.push(format!(
+                    "line {}: non-canonical comment ignored",
+                    lineno + 1
+                ));
+            }
+            continue;
+        }
+        // Canonical records only: single-space separated, no
+        // leading/trailing or non-space whitespace, no control
+        // or invisible-format payload. Anything else is a
+        // repair note, never a silently applied setting (and
+        // never echoed back into a status line).
+        if raw.trim() != raw
+            || raw.contains("  ")
+            || raw
+                .chars()
+                .any(|c| (c.is_whitespace() && c != ' ') || crate::tray::is_format_spoof(c))
+        {
             repairs.push(format!(
-                "line {} contains control characters; ignored",
+                "line {} is not a canonical record; ignored",
                 lineno + 1
             ));
             continue;
         }
-        // ASCII-space separators only (proof13): NBSP and
-        // other Unicode whitespace are field content, not
-        // separators this writer ever produced.
-        let parts: Vec<&str> = line.split(' ').filter(|p| !p.is_empty()).collect();
-        // Exact field counts: a record with trailing fields
-        // is malformed and does not apply (proof12; it used
-        // to apply with a note).
-        let exact = |expected: usize| parts.len() == expected;
+        let line = raw;
+        let parts: Vec<&str> = line.split_whitespace().collect();
         match parts[0] {
             "crabby-quicksettings" => {
                 if saw_header {
                     repairs.push("duplicate store header ignored".into());
                     continue;
                 }
-                match parts.get(1).copied() {
-                    Some("1") => {}
-                    Some("0") => {
+                match (parts.get(1).copied(), parts.len()) {
+                    (Some("1"), 2) => {}
+                    (Some("0"), 2) => {
                         repairs.push("migrated version 0 store (schedules default to off)".into())
                     }
-                    other => {
+                    (other, _) => {
                         return Err(format!(
                             "unsupported quick-settings store version {:?}",
                             other.unwrap_or("")
@@ -296,10 +358,14 @@ pub fn deserialize_with_tray_pins(
             _ if !saw_header => {
                 return Err("not a crabby-quicksettings store (header must come first)".into());
             }
-            "toggle" if exact(3) => {
+            "toggle" => {
                 match (
-                    parts.get(1).and_then(|id| Toggle::from_id(id)),
-                    parse_on_off(parts.get(2).copied()),
+                    (parts.len() == 3)
+                        .then(|| parts.get(1).and_then(|id| Toggle::from_id(id)))
+                        .flatten(),
+                    (parts.len() == 3)
+                        .then(|| parse_on_off(parts.get(2).copied()))
+                        .flatten(),
                 ) {
                     (Some(t), Some(on)) => {
                         if !is_duplicate(&format!("toggle {}", t.id()), &mut repairs) {
@@ -317,17 +383,18 @@ pub fn deserialize_with_tray_pins(
                     }
                 }
             }
-            "slider" if exact(3) => {
-                // Canonical in-range integer only: +250/0250/
-                // 999 refuse instead of clamping into a value
-                // the store never declared.
-                let value = parts.get(2).and_then(|v| {
-                    let canonical = !v.is_empty()
-                        && v.bytes().all(|b| b.is_ascii_digit())
-                        && !(v.len() > 1 && v.starts_with('0'));
-                    canonical.then(|| v.parse::<i64>().ok()).flatten()
-                });
-                match (parts.get(1).and_then(|id| Slider::from_id(id)), value) {
+            "slider" => {
+                match (
+                    (parts.len() == 3)
+                        .then(|| parts.get(1).and_then(|id| Slider::from_id(id)))
+                        .flatten(),
+                    (parts.len() == 3)
+                        .then(|| parts.get(2).and_then(|v| canon_i64(v)))
+                        .flatten(),
+                ) {
+                    // Proof12: out-of-range slider refuses
+                    // whole instead of clamping/wrapping
+                    // (v as u8) into a value never declared.
                     (Some(s), Some(v)) if v >= s.floor() as i64 && v <= 100 => {
                         if is_duplicate(&format!("slider {}", s.id()), &mut repairs) {
                             continue;
@@ -345,38 +412,55 @@ pub fn deserialize_with_tray_pins(
                     }
                 }
             }
-            "muted" if exact(2) => match parse_on_off(parts.get(1).copied()) {
-                Some(m) => {
-                    if !is_duplicate("muted", &mut repairs) {
-                        state.muted = m;
+            "muted" => {
+                match (parts.len() == 2)
+                    .then(|| parse_on_off(parts.get(1).copied()))
+                    .flatten()
+                {
+                    Some(m) => {
+                        if !is_duplicate("muted", &mut repairs) {
+                            state.muted = m;
+                        }
+                    }
+                    None => {
+                        // Malformed first record claims its key
+                        // (proof21): an appended valid duplicate
+                        // must not become the declared value.
+                        let _ = is_duplicate("muted", &mut repairs);
+                        repairs.push(format!(
+                            "line {}: malformed muted record ignored",
+                            lineno + 1
+                        ));
                     }
                 }
-                None => {
-                    let _ = is_duplicate("muted", &mut repairs);
-                    repairs.push(format!(
-                        "line {}: malformed muted record ignored",
-                        lineno + 1
-                    ));
-                }
-            },
-            "profile" if exact(2) => match parts.get(1).and_then(|id| PowerProfile::from_id(id)) {
-                Some(p) => {
-                    if !is_duplicate("profile", &mut repairs) {
-                        state.power_profile = p;
+            }
+            "profile" => {
+                match (parts.len() == 2)
+                    .then(|| parts.get(1).and_then(|id| PowerProfile::from_id(id)))
+                    .flatten()
+                {
+                    Some(p) => {
+                        if !is_duplicate("profile", &mut repairs) {
+                            state.power_profile = p;
+                        }
+                    }
+                    None => {
+                        let _ = is_duplicate("profile", &mut repairs);
+                        repairs.push(format!(
+                            "line {}: unknown power profile ignored",
+                            lineno + 1
+                        ));
                     }
                 }
-                None => {
-                    let _ = is_duplicate("profile", &mut repairs);
-                    repairs.push(format!(
-                        "line {}: unknown power profile ignored",
-                        lineno + 1
-                    ));
-                }
-            },
-            "saved-radios" if exact(3) => {
+            }
+            "saved-radios" => {
                 match (
-                    parse_on_off(parts.get(1).copied()),
-                    parse_on_off(parts.get(2).copied()),
+                    (parts.len() == 3)
+                        .then(|| parse_on_off(parts.get(1).copied()))
+                        .flatten(),
+                    (parts.len() == 3)
+                        .then(|| parse_on_off(parts.get(2).copied()))
+                        .flatten(),
                 ) {
                     (Some(w), Some(b)) => {
                         if !is_duplicate("saved-radios", &mut repairs) {
@@ -398,9 +482,9 @@ pub fn deserialize_with_tray_pins(
                     Some("dnd") => Some("dnd"),
                     _ => None,
                 };
-                let parsed = match (parts.get(2).copied(), parts.get(3).copied()) {
-                    (Some("off"), None) if parts.len() == 3 => Some(None),
-                    (Some(start), Some(end)) if parts.len() == 4 => {
+                let parsed = match (parts.get(2).copied(), parts.get(3).copied(), parts.len()) {
+                    (Some("off"), None, 3) => Some(None),
+                    (Some(start), Some(end), 4) => {
                         match (DaySchedule::parse_hhmm(start), DaySchedule::parse_hhmm(end)) {
                             (Some(a), Some(b)) if a != b => Some(Some(DaySchedule {
                                 start_min: a,
@@ -432,8 +516,11 @@ pub fn deserialize_with_tray_pins(
                     }
                 }
             }
-            "tray-pin" if exact(3) => {
-                let pin = match (parts.get(1), parts.get(2)) {
+            "tray-pin" => {
+                let pin = match (
+                    (parts.len() == 3).then(|| parts.get(1)).flatten(),
+                    (parts.len() == 3).then(|| parts.get(2)).flatten(),
+                ) {
                     (Some(svc), Some(path)) => match (unesc_tray_id(svc), unesc_tray_id(path)) {
                         (Some(svc), Some(path)) => clean_tray_pin(&svc, &path),
                         _ => None,
@@ -930,11 +1017,13 @@ future-thing xyz
         );
         // Records before the header are not a store we trust.
         assert!(deserialize("toggle dnd on\ncrabby-quicksettings 1\n").is_err());
-        // BOM + CRLF from a foreign editor still loads.
+        // BOM from a foreign editor loads as a noted repair;
+        // CRLF is not writer grammar and does not load (proof156).
         let (state, repairs) =
-            deserialize("\u{feff}crabby-quicksettings 1\r\ntoggle dnd on\r\n").unwrap();
+            deserialize("\u{feff}crabby-quicksettings 1\ntoggle dnd on\n").unwrap();
         assert!(state.dnd);
-        assert!(repairs.is_empty(), "{repairs:?}");
+        assert!(repairs.iter().any(|r| r.contains("BOM")), "{repairs:?}");
+        assert!(deserialize("crabby-quicksettings 1\r\ntoggle dnd on\r\n").is_err());
         // Duplicate header is a note, not a failure.
         let (_, repairs) = deserialize("crabby-quicksettings 1\ncrabby-quicksettings 1\n").unwrap();
         assert!(repairs.iter().any(|r| r.contains("duplicate store header")));
@@ -1028,6 +1117,28 @@ future-thing xyz
     }
 
     #[test]
+    fn proof41_tray_strict_escapes_slider_canonical_header_fields() {
+        let (_s, repairs, pins) = deserialize_with_tray_pins(
+            "crabby-quicksettings 1\nslider brightness +72\nslider volume 072\n\
+             tray-pin %41pp /x\ntray-pin svc %2fetc\ntray-pin caf%C3%A9 /x\n\
+             tray-pin a\u{200b}b /x\ntray-pin a%20b /ok\n",
+        )
+        .unwrap();
+        assert!(pins.is_empty(), "no free-form pin identities: {pins:?}");
+        let (state, repairs2) =
+            deserialize("crabby-quicksettings 1\nslider brightness +72\nslider volume 072\n")
+                .unwrap();
+        assert_eq!(state.brightness, 70);
+        assert_eq!(state.volume, 45);
+        assert!(repairs2.len() >= 2, "{repairs2:?}");
+        assert!(!repairs.is_empty(), "malformed records noted");
+        assert!(
+            deserialize("crabby-quicksettings 1 junk\n").is_err(),
+            "header trailing fields refused (proof156)"
+        );
+    }
+
+    #[test]
     fn default_store_path_absolute_bases_only() {
         assert_eq!(
             default_store_path_from(
@@ -1067,14 +1178,26 @@ future-thing xyz
         // object paths: refused outright (proof15), never
         // escaped into a pin that can never match an item.
         let state = QuickState::default();
-        let pins = vec![(
-            "svc\u{a0}name".to_string(),
-            "/Status\u{2003}Item".to_string(),
-        )];
+        // Unicode-whitespace identities are not bus names/paths:
+        // dropped, while a real identity round-trips exactly.
+        let pins = vec![
+            (
+                "svc\u{a0}name".to_string(),
+                "/Status\u{2003}Item".to_string(),
+            ),
+            (
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string(),
+            ),
+        ];
         let text = serialize_with_tray_pins(&state, &pins);
-        assert!(!text.contains("tray-pin "), "{text}");
+        assert_eq!(text.matches("tray-pin ").count(), 1, "{text}");
+        assert!(
+            text.contains("tray-pin org.example.App /StatusNotifierItem"),
+            "{text}"
+        );
         let (_back, _repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
-        assert!(back_pins.is_empty());
+        assert_eq!(back_pins, pins[1..].to_vec());
         let mut hostile = String::from("crabby-quicksettings 1\n");
         for i in 0..500 {
             hostile.push_str(&format!("bogus{i} x\n"));
@@ -1186,6 +1309,12 @@ mod proof12_tests {
 
     #[test]
     fn proof12_store_exact_records_no_alias_clamp_trailing() {
+        // Header with trailing junk refuses whole (main
+        // proof156, stricter than proof12 load-with-notes).
+        assert!(
+            deserialize("crabby-quicksettings 1 junk\ntoggle dnd on\n").is_err(),
+            "header trailing junk loaded"
+        );
         let (state, _) = deserialize("crabby-quicksettings 1\ntoggle bluetooth true extra\nslider volume +250 junk\nmuted 1\n").unwrap();
         assert!(
             !state.get(crate::model::Toggle::Bluetooth),
@@ -1342,5 +1471,107 @@ mod proof23_tests {
         assert!(!repairs.is_empty());
         let (state, _) = deserialize("crabby-quicksettings 1\nmuted on extra\nmuted on\n").unwrap();
         assert!(!state.muted, "appended twin stole the muted slot");
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_canonical_records_and_pin_identity() {
+        // Writer emits on/off only; aliases are malformed records.
+        let (state, repairs) = deserialize(
+            "crabby-quicksettings 1\ntoggle dnd true\nmuted 1\nsaved-radios true off\n",
+        )
+        .unwrap();
+        assert!(
+            !state.dnd && !state.muted && state.saved_radios().is_none(),
+            "{repairs:?}"
+        );
+        // Canonical spacing: indented/tabbed/double-spaced records
+        // are notes, not silently applied settings.
+        let (state, repairs) = deserialize(
+            "crabby-quicksettings 1\n toggle dnd on\ntoggle\twifi\toff\nslider  volume  30\n",
+        )
+        .unwrap();
+        assert!(
+            !state.dnd && state.wifi && state.volume == 45,
+            "{repairs:?}"
+        );
+        assert!(repairs.len() >= 3, "{repairs:?}");
+        // Pins are tray identities: a bus name + object path, never
+        // a free-form label that can spoof/collide with a real item.
+        let (_s, _r, pins) = deserialize_with_tray_pins(
+            "crabby-quicksettings 1\ntray-pin evil%20app /x\ntray-pin a /x\ntray-pin :01.42 /StatusNotifierItem\ntray-pin org.example.App /StatusNotifierItem\n").unwrap();
+        assert_eq!(
+            pins,
+            vec![(
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string()
+            )]
+        );
+        let text =
+            serialize_with_tray_pins(&QuickState::default(), &[("evil app".into(), "/x".into())]);
+        assert!(!text.contains("tray-pin"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_store_exact_writer_grammar() {
+        // CRLF is not the writer grammar: lines() used to strip
+        // the CR and apply every record with no repair note.
+        assert!(
+            deserialize("crabby-quicksettings 1\r\ntoggle dnd on\r\n").is_err(),
+            "CRLF store must not load as canonical"
+        );
+        // BOM loads only as a noted repair, never silently.
+        let (state, repairs) =
+            deserialize("\u{feff}crabby-quicksettings 1\ntoggle dnd on\n").unwrap();
+        assert!(state.dnd);
+        assert!(
+            repairs.iter().any(|r| r.contains("BOM")),
+            "BOM repair noted: {repairs:?}"
+        );
+        // Extra fields poison the record whole: a setting the
+        // writer never wrote must not apply on a prefix match.
+        for text in [
+            "crabby-quicksettings 1 extra\ntoggle dnd on\n",
+            "crabby-quicksettings 1\ntoggle dnd on junk\n",
+            "crabby-quicksettings 1\nslider volume 33 junk\n",
+            "crabby-quicksettings 1\nmuted on junk\n",
+            "crabby-quicksettings 1\nprofile performance junk\n",
+            "crabby-quicksettings 1\nsaved-radios on on junk\n",
+            "crabby-quicksettings 1\nschedule dnd off 01:00 02:00\n",
+            "crabby-quicksettings 1\nschedule dnd 01:00 02:00 junk\n",
+        ] {
+            match deserialize(text) {
+                Ok((state, repairs)) => {
+                    assert_eq!(state, QuickState::default(), "{text:?} applied");
+                    assert!(!repairs.is_empty(), "{text:?} silent");
+                }
+                Err(_) => {}
+            }
+        }
+        let (_s, _r, pins) = deserialize_with_tray_pins(
+            "crabby-quicksettings 1\ntray-pin org.example.App /StatusNotifierItem junk\n",
+        )
+        .unwrap();
+        assert!(
+            pins.is_empty(),
+            "tray-pin with extra field pinned: {pins:?}"
+        );
+        // A torn final record (no LF) is not applied.
+        let (state, repairs) = deserialize("crabby-quicksettings 1\ntoggle dnd on").unwrap();
+        assert!(!state.dnd, "unterminated record applied");
+        assert!(!repairs.is_empty(), "torn record silent: {repairs:?}");
+        // Blank lines and spoof-bearing comments are noted,
+        // not silently skipped past the canonical check.
+        let (_state, repairs) =
+            deserialize("crabby-quicksettings 1\n\n# note\u{202e}evil\ntoggle dnd on\n").unwrap();
+        assert!(repairs.len() >= 2, "blank/spoof-comment noted: {repairs:?}");
     }
 }

@@ -43,9 +43,9 @@
 use crate::migration::{draw_button, draw_modal_frame, draw_segment, modal_rect};
 use crate::*;
 use crabby_core::opjournal::{
-    assess_step, execute_recovery, execute_redo, execute_undo, plan_recovery, plan_redo, plan_undo,
-    probe_existence, Journal, JournalStep, JournalStepKind, JournalStore, RecoveryDirection,
-    StepState, StepVerdict, TransactionState,
+    assess_step, execute_recovery_routed, execute_redo_routed, execute_undo_routed, plan_recovery,
+    plan_redo, plan_undo, probe_existence, Journal, JournalStep, JournalStepKind, JournalStore,
+    RecoveryDirection, StepState, StepVerdict, TransactionState,
 };
 
 /// Transactions retained on disk. Matches the in-memory undo
@@ -179,7 +179,13 @@ impl JournalService {
 /// Journal steps for an in-memory undo action, or `None` for
 /// actions the journal cannot represent (chmod: no step kind;
 /// the mode pair is not a path pair and inventing one would
-/// make recovery probe nonsense).
+/// make recovery probe nonsense; replace/merge copies and
+/// moves: the journal's occupancy assessment fails closed on
+/// a copy landing where a staged item was removed from, so
+/// journaling them would record an undo that can only demand
+/// manual review — in-memory undo still restores the replaced
+/// item exactly, and after a restart the `.crabby-replaced-*`
+/// stash next to the destination holds it for manual restore).
 fn steps_for_undo(action: &ops::UndoAction) -> Option<Vec<JournalStep>> {
     let done = |kind: JournalStepKind| JournalStep::done(kind);
     match action {
@@ -187,11 +193,19 @@ fn steps_for_undo(action: &ops::UndoAction) -> Option<Vec<JournalStep>> {
             from: from.clone(),
             to: to.clone(),
         })]),
-        ops::UndoAction::Move { from, to } => Some(vec![done(JournalStepKind::Move {
+        ops::UndoAction::Move {
+            from,
+            to,
+            replaced: None,
+        } => Some(vec![done(JournalStepKind::Move {
             from: from.clone(),
             to: to.clone(),
         })]),
-        ops::UndoAction::Copy { from, to } => Some(vec![done(JournalStepKind::Copy {
+        ops::UndoAction::Copy {
+            from,
+            to,
+            replaced: None,
+        } => Some(vec![done(JournalStepKind::Copy {
             from: from.clone(),
             to: to.clone(),
         })]),
@@ -210,7 +224,15 @@ fn steps_for_undo(action: &ops::UndoAction) -> Option<Vec<JournalStep>> {
                 })
                 .collect(),
         ),
-        ops::UndoAction::Chmod { .. } | ops::UndoAction::ChmodBatch { .. } => None,
+        ops::UndoAction::Chmod { .. }
+        | ops::UndoAction::ChmodBatch { .. }
+        | ops::UndoAction::Move {
+            replaced: Some(_), ..
+        }
+        | ops::UndoAction::Copy {
+            replaced: Some(_), ..
+        }
+        | ops::UndoAction::CopyMerge { .. } => None,
     }
 }
 
@@ -555,8 +577,7 @@ impl App {
     pub(crate) fn journal_undo(&mut self) -> Option<Result<String, String>> {
         let plan = plan_undo(&self.journal.journal, &probe_existence)?;
         let description = plan.description.clone();
-        let trash = ops::trash_dir();
-        match execute_undo(&mut self.journal.journal, &plan, Some(&trash)) {
+        match execute_undo_routed(&mut self.journal.journal, &plan) {
             Ok(report) => {
                 self.journal.save();
                 if report.succeeded() {
@@ -572,8 +593,7 @@ impl App {
     pub(crate) fn journal_redo(&mut self) -> Option<Result<String, String>> {
         let plan = plan_redo(&self.journal.journal, &probe_existence)?;
         let description = plan.description.clone();
-        let trash = ops::trash_dir();
-        match execute_redo(&mut self.journal.journal, &plan, Some(&trash)) {
+        match execute_redo_routed(&mut self.journal.journal, &plan) {
             Ok(report) => {
                 self.journal.save();
                 if report.succeeded() {
@@ -725,8 +745,7 @@ impl App {
                 } else {
                     RecoveryDirection::RollForward
                 };
-                let trash = ops::trash_dir();
-                match execute_recovery(&mut self.journal.journal, direction, Some(&trash)) {
+                match execute_recovery_routed(&mut self.journal.journal, direction) {
                     Ok((_plan, report)) => {
                         self.journal.save();
                         self.reload();

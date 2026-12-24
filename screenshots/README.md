@@ -2,7 +2,12 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**3117 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes + Backup/Office/Store, 2667) with chief/shell-next37 Shell stack (2604) over the shared 2154 base (2667 + 2604 - 2154 = 3117); img refs == disk PNGs == TOC == 3117 in the merge worktree (no duplicate or missing refs; TOC settings 426 to 621 for the Shell stack's Settings cards, all other TOC per-directory counts already exact).
+**3141 screenshots.** Paint fractional-scale QA added six demo-artwork captures at 125% and 150% from `b1d8dbc7` on Linux/X11. Paint now has 84 indexed screenshots. All six default-window captures were visually checked, with no clipped or overlapping UI text observed.
+**3135 screenshots.** Arabic and German Files and Settings → About QA added 12 Light/Dark/Glass captures on 2026-12-24 ([#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)).
+
+Previously **3123 screenshots.** Mail fractional-scale QA added six demo inbox captures at 125% and 150% from `45c79b50` on Linux/X11. Mail now has 145 indexed screenshots.
+
+Previously **3117 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes + Backup/Office/Store, 2667) with chief/shell-next37 Shell stack (2604) over the shared 2154 base (2667 + 2604 - 2154 = 3117); img refs == disk PNGs == TOC == 3117 in the merge worktree (no duplicate or missing refs; TOC settings 426 to 621 for the Shell stack's Settings cards, all other TOC per-directory counts already exact).
 
 Previously **2667 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes, 2391) with chief/bos-next32 Backup/Office/Store Leap-27..47 (2442) over the shared 2163 base, less the store-batch Light/Dark/Glass trio both sides added (2391 + 2442 - 2163 - 3 = 2667); img refs == disk PNGs == TOC == 2667 in the merge worktree (no duplicate or missing refs; TOC apps/backup 132, apps/office 189 and apps/store 135), integrator to recount after the Shell merge.
 
@@ -51,7 +56,7 @@ Office Leap-1 union with main (2026-12-17, Archive Leap-1 #249): gallery 1895 ex
 
 Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exact, refs == disk.
 
-- [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
+- [accessibility-i18n](#accessibilityi18n) — 35 shots. Accessibility themes and internationalization (Arabic, German, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 85 shots. Crabby Archive manager
@@ -70,12 +75,12 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
-- [apps/mail](#appsmail) — 139 shots. Crabby Mail inbox, compose and account setup
+- [apps/mail](#appsmail) — 145 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 70 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 99 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 18 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 189 shots. Apps Office screenshots (Light/Dark/Glass where captured)
-- [apps/paint](#appspaint) — 78 shots. Crabby Paint
+- [apps/paint](#appspaint) — 84 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 87 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 12 shots. Crabby Quick Settings
 - [apps/recovery](#appsrecovery) — 12 shots. Crabby Recovery
@@ -190,6 +195,42 @@ Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portugues
 
 ### i18n-pt-settings.png
 <img src="accessibility-i18n/i18n-pt-settings.png" width="720" alt="i18n-pt-settings.png">
+
+### i18n-qa-2026-12-24-ar-main-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-main-light.png" width="720" alt="i18n-qa-2026-12-24-ar-main-light.png">
+
+### i18n-qa-2026-12-24-ar-main-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-main-dark.png" width="720" alt="i18n-qa-2026-12-24-ar-main-dark.png">
+
+### i18n-qa-2026-12-24-ar-main-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-main-glass.png" width="720" alt="i18n-qa-2026-12-24-ar-main-glass.png">
+
+### i18n-qa-2026-12-24-ar-settings-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-settings-light.png" width="720" alt="i18n-qa-2026-12-24-ar-settings-light.png">
+
+### i18n-qa-2026-12-24-ar-settings-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-settings-dark.png" width="720" alt="i18n-qa-2026-12-24-ar-settings-dark.png">
+
+### i18n-qa-2026-12-24-ar-settings-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-ar-settings-glass.png" width="720" alt="i18n-qa-2026-12-24-ar-settings-glass.png">
+
+### i18n-qa-2026-12-24-de-main-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-main-light.png" width="720" alt="i18n-qa-2026-12-24-de-main-light.png">
+
+### i18n-qa-2026-12-24-de-main-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-main-dark.png" width="720" alt="i18n-qa-2026-12-24-de-main-dark.png">
+
+### i18n-qa-2026-12-24-de-main-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-main-glass.png" width="720" alt="i18n-qa-2026-12-24-de-main-glass.png">
+
+### i18n-qa-2026-12-24-de-settings-light.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-settings-light.png" width="720" alt="i18n-qa-2026-12-24-de-settings-light.png">
+
+### i18n-qa-2026-12-24-de-settings-dark.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-settings-dark.png" width="720" alt="i18n-qa-2026-12-24-de-settings-dark.png">
+
+### i18n-qa-2026-12-24-de-settings-glass.png
+<img src="accessibility-i18n/i18n-qa-2026-12-24-de-settings-glass.png" width="720" alt="i18n-qa-2026-12-24-de-settings-glass.png">
 
 ### i18n-zh-settings.png
 <img src="accessibility-i18n/i18n-zh-settings.png" width="720" alt="i18n-zh-settings.png">
@@ -2906,6 +2947,25 @@ Crabby Login greeter. Suite polish round 2: `login-light/dark/glass.png` regener
 
 Crabby Mail inbox, compose and account setup. Suite polish round 2: `mail-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh mail`.
 
+The fractional-scale captures show the demo inbox at its default window size on Linux/X11. In every theme, Spam and Trash overlap tool buttons, and the rules/outbox summary overlaps the bottom controls. [#855](https://github.com/crabbyfiles/crabbyfiles/issues/855)
+
+### mail-scale125-light.png
+<img src="apps/mail/mail-scale125-light.png" width="720" alt="Crabby Mail demo inbox at 125% in Light theme">
+
+### mail-scale125-dark.png
+<img src="apps/mail/mail-scale125-dark.png" width="720" alt="Crabby Mail demo inbox at 125% in Dark theme">
+
+### mail-scale125-glass.png
+<img src="apps/mail/mail-scale125-glass.png" width="720" alt="Crabby Mail demo inbox at 125% in Glass theme">
+
+### mail-scale150-light.png
+<img src="apps/mail/mail-scale150-light.png" width="720" alt="Crabby Mail demo inbox at 150% in Light theme">
+
+### mail-scale150-dark.png
+<img src="apps/mail/mail-scale150-dark.png" width="720" alt="Crabby Mail demo inbox at 150% in Dark theme">
+
+### mail-scale150-glass.png
+<img src="apps/mail/mail-scale150-glass.png" width="720" alt="Crabby Mail demo inbox at 150% in Glass theme">
 
 ### mail-autocrypt-dark.png
 <img src="apps/mail/mail-autocrypt-dark.png" width="720" alt="mail-autocrypt-dark.png">
@@ -4665,6 +4725,24 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ### paint-selection-light.png
 <img src="apps/paint/paint-selection-light.png" width="720" alt="paint-selection-light.png">
+
+### paint-scale125-dark.png
+<img src="apps/paint/paint-scale125-dark.png" width="720" alt="paint-scale125-dark.png">
+
+### paint-scale125-glass.png
+<img src="apps/paint/paint-scale125-glass.png" width="720" alt="paint-scale125-glass.png">
+
+### paint-scale125-light.png
+<img src="apps/paint/paint-scale125-light.png" width="720" alt="paint-scale125-light.png">
+
+### paint-scale150-dark.png
+<img src="apps/paint/paint-scale150-dark.png" width="720" alt="paint-scale150-dark.png">
+
+### paint-scale150-glass.png
+<img src="apps/paint/paint-scale150-glass.png" width="720" alt="paint-scale150-glass.png">
+
+### paint-scale150-light.png
+<img src="apps/paint/paint-scale150-light.png" width="720" alt="paint-scale150-light.png">
 
 ### paint-shapes-dark.png
 <img src="apps/paint/paint-shapes-dark.png" width="720" alt="paint-shapes-dark.png">

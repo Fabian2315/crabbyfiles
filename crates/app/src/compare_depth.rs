@@ -444,6 +444,17 @@ impl App {
                                     )],
                                 ));
                             }
+                            if !report.normalization_collisions.is_empty() {
+                                status.push_str(&i18n::tf(
+                                    "cmp.normalization_suffix",
+                                    &[(
+                                        "count",
+                                        &i18n::fmt_int(
+                                            report.normalization_collisions.len() as i64,
+                                        ),
+                                    )],
+                                ));
+                            }
                             if report.total_failures > 0 {
                                 status.push_str(&i18n::tf(
                                     "cmp.failures_suffix",
@@ -535,8 +546,13 @@ impl App {
                     entry.reason
                 ));
             }
-            for (side, paths) in &report.case_collisions {
-                out.push_str(&format!("case-collision\t{side}\t{}\n", paths.join(", ")));
+            for group in &report.name_collisions {
+                out.push_str(&format!(
+                    "{}-collision\t{}\t{}\n",
+                    group.kind.label(),
+                    group.side,
+                    group.paths.join(", ")
+                ));
             }
             for failure in &report.failures {
                 out.push_str(&format!(
@@ -1241,6 +1257,8 @@ fn na_tag_label(tag: &str) -> String {
         "empty-stem" => "na.tag_empty_stem",
         "component-too-long" => "na.tag_too_long",
         "path-too-long" => "na.tag_path_long",
+        "non-utf8-name" => "na.tag_non_utf8",
+        "normalization-collision" => "na.tag_normalization",
         _ => "na.tag_collision",
     })
 }
@@ -1399,8 +1417,8 @@ impl App {
     /// Rename the given rows to their suggestions. Each target is
     /// re-validated against the live folder: source must still
     /// exist with that exact name, destination must be free
-    /// (exact and Windows-equivalence), suggestion must itself
-    /// audit clean. Failures are counted, never overwritten.
+    /// (exact, Windows- and normalization-equivalence),
+    /// suggestion must itself audit clean. Failures are counted, never overwritten.
     /// Successful renames become one RenameBatch undo step.
     fn name_audit_fix_rows(&mut self, rows: Vec<NaRow>) {
         let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1415,17 +1433,28 @@ impl App {
                 continue;
             };
             let dest = parent.join(suggestion);
+            // Siblings stay raw: only the exact source name is
+            // exempt. A distinct non-UTF-8 sibling that merely
+            // lossy-decodes to the same display text as the row
+            // must not be exempted, and non-UTF-8 siblings take
+            // no part in the equivalence keys (the exact
+            // destination-exists check below covers them).
+            let source_name = row.path.file_name().map(|n| n.to_os_string());
             let siblings: Vec<String> = std::fs::read_dir(&parent)
                 .map(|rd| {
                     rd.filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .map(|e| e.file_name())
+                        .filter(|name| Some(name) != source_name.as_ref())
+                        .filter_map(|name| name.to_str().map(str::to_string))
                         .collect()
                 })
                 .unwrap_or_default();
-            let key = crabby_core::windows_equivalence_key(suggestion);
+            // Both equivalences: a destination that only differs
+            // from a sibling by normalization is taken on APFS
+            // even though the Windows key keeps it apart.
             let collides = siblings
                 .iter()
-                .any(|name| name != &row.name && crabby_core::windows_equivalence_key(name) == key);
+                .any(|name| crabby_core::names_collide(name, suggestion));
             if row.path.symlink_metadata().is_err()
                 || dest.symlink_metadata().is_ok()
                 || collides
@@ -2091,9 +2120,16 @@ mod tests {
     #[test]
     fn name_audit_dialog_fix_all_is_one_undo_step() {
         let base = temp_dir("na");
-        std::fs::write(base.join("CON.txt"), b"x").unwrap();
-        std::fs::write(base.join("bad:name.txt"), b"x").unwrap();
-        std::fs::write(base.join("trailing. "), b"x").unwrap();
+        // Names Windows itself cannot hold (colon = ADS syntax,
+        // trailing dot/space stripped on create) only exist on
+        // Unix; on Windows use flagged-but-creatable names.
+        #[cfg(not(windows))]
+        let bad_names = ["CON.txt", "bad:name.txt", "trailing. "];
+        #[cfg(windows)]
+        let bad_names = ["COM\u{00b9}.txt", " leading.txt", ".empty.txt"];
+        for name in bad_names {
+            std::fs::write(base.join(name), b"x").unwrap();
+        }
         std::fs::write(base.join("fine.txt"), b"x").unwrap();
         let mut app = App::new();
         app.navigate(base.clone());
@@ -2109,17 +2145,19 @@ mod tests {
         // First fix-all arms confirmation, second executes.
         app.name_audit_action("fixall", &mut window);
         assert!(app.name_audit.as_ref().unwrap().confirm_fix_all);
-        assert!(base.join("CON.txt").exists());
+        assert!(base.join(bad_names[0]).exists());
         app.name_audit_action("fixall", &mut window);
         wait_audit(&mut app);
-        assert!(!base.join("CON.txt").exists());
-        assert!(!base.join("bad:name.txt").exists());
+        for name in bad_names {
+            assert!(!base.join(name).exists(), "{name} still present");
+        }
         assert!(base.join("fine.txt").exists());
         assert_eq!(app.undo_stack.undo_depth(), 1);
         // One undo restores every original name.
         app.undo_stack.undo().unwrap();
-        assert!(base.join("CON.txt").exists());
-        assert!(base.join("bad:name.txt").exists());
+        for name in bad_names {
+            assert!(base.join(name).exists(), "{name} not restored");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }
