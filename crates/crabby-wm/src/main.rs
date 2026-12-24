@@ -56,10 +56,12 @@ enum View {
 
 impl View {
     fn from_str(s: &str) -> Option<View> {
-        match s.to_ascii_lowercase().as_str() {
+        // Exact documented tokens only (proof172): no case-fold
+        // or alias repair, so CLI/env/view: hit ids agree.
+        match s {
             "tiling" => Some(View::Tiling),
             "overview" => Some(View::Overview),
-            "alttab" | "alt-tab" => Some(View::AltTab),
+            "alttab" => Some(View::AltTab),
             "snap" => Some(View::Snap),
             _ => None,
         }
@@ -72,6 +74,17 @@ impl View {
             View::Snap => "Snap",
         }
     }
+}
+
+/// Hit-id numeric suffix exactly as the writer formats it
+/// (`ws:{id}` / `win:{id}` / `snap-layout:{i}`): canonical
+/// decimal, no sign, padding or leading zeros (proof172).
+fn canonical_hit_id(n: &str) -> Option<u64> {
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || (n.len() > 1 && n.starts_with('0'))
+    {
+        return None;
+    }
+    n.parse().ok()
 }
 
 struct App {
@@ -243,7 +256,7 @@ impl App {
             return;
         }
         if let Some(n) = id.strip_prefix("ws:") {
-            if let Ok(ws) = n.parse::<u64>() {
+            if let Some(ws) = canonical_hit_id(n) {
                 let primary = self.primary_id();
                 if self.wm.switch_workspace(primary, ws).is_ok() {
                     let name = self
@@ -284,7 +297,7 @@ impl App {
             return;
         }
         if let Some(n) = id.strip_prefix("win:") {
-            if let Ok(wid) = n.parse::<u64>() {
+            if let Some(wid) = canonical_hit_id(n) {
                 if self.view == View::AltTab {
                     if let Some(session) = &mut self.alt_tab {
                         if let Some(pos) = session.order.iter().position(|x| *x == wid) {
@@ -304,7 +317,7 @@ impl App {
             return;
         }
         if let Some(n) = id.strip_prefix("snap-layout:") {
-            if let Ok(i) = n.parse::<usize>() {
+            if let Some(i) = canonical_hit_id(n).and_then(|i| usize::try_from(i).ok()) {
                 if let Some(layout) = SnapLayout::ALL.get(i).copied() {
                     let ws = self.active_workspace();
                     match self.wm.apply_snap_layout(ws, layout) {
@@ -1653,7 +1666,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
                     return Err("duplicate --view".into());
                 }
                 let v = value(&mut it, "--view")?;
-                if v.eq_ignore_ascii_case("dialog") {
+                if v == "dialog" {
                     a.dialog = true;
                     a.view = Some(View::Tiling);
                 } else {
@@ -1666,7 +1679,11 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
                 if a.render.is_some() {
                     return Err("duplicate --render".into());
                 }
-                a.render = Some(value(&mut it, "--render")?);
+                let v = value(&mut it, "--render")?;
+                if v.chars().any(char::is_control) {
+                    return Err(format!("invalid --render {v:?} (control characters)"));
+                }
+                a.render = Some(v);
             }
             "--list-windows" => {
                 no_value("--list-windows")?;
@@ -1727,8 +1744,16 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
                     return Err("duplicate --display".into());
                 }
                 let v = value(&mut it, "--display")?;
-                if v.chars().any(char::is_control) {
-                    return Err(format!("invalid --display {v:?} (control characters)"));
+                if v.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180b}'..='\u{180f}'
+                            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                }) {
+                    return Err(format!(
+                        "invalid --display {v:?} (whitespace/control/format characters)"
+                    ));
                 }
                 a.display = Some(v);
             }
@@ -1736,7 +1761,13 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, Strin
                 if a.publish_foreground_app.is_some() {
                     return Err("duplicate --publish-foreground-app".into());
                 }
-                a.publish_foreground_app = Some(value(&mut it, "--publish-foreground-app")?);
+                let v = value(&mut it, "--publish-foreground-app")?;
+                if v.chars().any(char::is_control) {
+                    return Err(format!(
+                        "invalid --publish-foreground-app {v:?} (control characters)"
+                    ));
+                }
+                a.publish_foreground_app = Some(v);
             }
             "--watch-secs" => {
                 if a.watch_secs.is_some() {
@@ -2228,9 +2259,18 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
     };
     if !yes {
         // Plan against a live snapshot when reachable so stale
-        // ids/desktops are caught in the dry run too.
-        let snap = crabby_wm::ewmh_list_windows(display).ok();
-        match crabby_wm::ewmh_plan(&req, &gate, true, snap.as_ref()) {
+        // ids/desktops are caught in the dry run too. Without
+        // a snapshot the dry run cannot validate the target,
+        // so it must not report a successful plan; a close
+        // dry-run likewise still needs --yes confirmation.
+        let snap = match crabby_wm::ewmh_list_windows(display) {
+            Ok(snap) => snap,
+            Err(e) => {
+                eprintln!("crabby-wm: cannot validate dry run: {e}");
+                return 1;
+            }
+        };
+        match crabby_wm::ewmh_plan(&req, &gate, false, Some(&snap)) {
             Ok(planned) => {
                 println!(
                     "DRY RUN (nothing sent): {} [{} data={:?}]",
@@ -2560,10 +2600,11 @@ fn main() {
                 .and_then(|v| View::from_str(&v))
         })
         .unwrap_or(View::Tiling);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_WM_RENDER").ok());
+    let render = args.render.clone().or_else(|| {
+        std::env::var("CRABBY_WM_RENDER")
+            .ok()
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+    });
     let mut app = App::new(kind, view, args.dialog);
     let text = Text::load();
 
@@ -2823,5 +2864,62 @@ mod cli_tests {
         ] {
             assert!(parse(&argv).is_err(), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn proof172_view_and_display_exact_grammar() {
+        for ok in ["tiling", "overview", "alttab", "snap", "dialog"] {
+            assert!(parse(&["--view", ok]).is_ok(), "{ok}");
+        }
+        for bad in [
+            "TILING", "Tiling", "Dialog", "DIALOG", "alt-tab", "AltTab", " tiling", "tiling ",
+        ] {
+            assert!(parse(&["--view", bad]).is_err(), "{bad:?}");
+            assert!(View::from_str(bad).is_none(), "{bad:?}");
+        }
+        for bad in [
+            " :0",
+            ":0 ",
+            ":0\u{200b}",
+            ":0\u{202e}",
+            "\u{00a0}:0",
+            ":0\t",
+        ] {
+            assert!(
+                parse(&["--list-windows", "--display", bad]).is_err(),
+                "display {bad:?}"
+            );
+        }
+        assert!(parse(&["--list-windows", "--display", ":0"]).is_ok());
+        assert!(parse(&["--render", "out\n.png"]).is_err());
+    }
+
+    #[test]
+    fn proof172_hit_ids_canonical_decimal_only() {
+        let mut app = App::new(ThemeKind::Light, View::Tiling, false);
+        let start = app.active_workspace();
+        for bad in ["ws:03", "ws:+3", "ws: 3", "ws:3 ", "ws:0x3"] {
+            app.activate(bad);
+            assert_eq!(app.active_workspace(), start, "{bad}");
+        }
+        app.activate("ws:3");
+        assert_ne!(app.active_workspace(), start);
+        let focused = app.wm.focused;
+        let other = app
+            .wm
+            .windows
+            .iter()
+            .map(|w| w.id)
+            .find(|id| Some(*id) != focused)
+            .expect("a non-focused window");
+        for bad in [format!("win:0{other}"), format!("win:+{other}")] {
+            app.activate(&bad);
+            assert_eq!(app.wm.focused, focused, "{bad}");
+        }
+        let status = app.status.clone();
+        app.activate("snap-layout:01");
+        assert_eq!(app.status, status);
+        app.activate("snap-layout:+1");
+        assert_eq!(app.status, status);
     }
 }

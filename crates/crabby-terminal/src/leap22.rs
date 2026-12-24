@@ -138,14 +138,7 @@ pub(crate) fn text_is_clean(text: &str, max_chars: usize) -> bool {
     }
     !text.chars().any(|c| {
         let n = c as u32;
-        n < 0x20
-            || (0x7f..=0x9f).contains(&n)
-            || (0x202a..=0x202e).contains(&n)
-            || (0x2066..=0x2069).contains(&n)
-            || n == 0x200b
-            || n == 0x200e
-            || n == 0x200f
-            || n == 0xfeff
+        n < 0x20 || (0x7f..=0x9f).contains(&n) || crate::proof3::is_spoof_format(c)
     })
 }
 
@@ -156,14 +149,7 @@ pub(crate) fn sanitise(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter(|&c| {
             let n = c as u32;
-            !(n < 0x20
-                || (0x7f..=0x9f).contains(&n)
-                || (0x202a..=0x202e).contains(&n)
-                || (0x2066..=0x2069).contains(&n)
-                || n == 0x200b
-                || n == 0x200e
-                || n == 0x200f
-                || n == 0xfeff)
+            !(n < 0x20 || (0x7f..=0x9f).contains(&n) || crate::proof3::is_spoof_format(c))
         })
         .take(max_chars)
         .collect()
@@ -872,6 +858,9 @@ pub mod osc3008_context {
     pub const MAX_NAME_CHARS: usize = 128;
     /// Longest cwd / commandline value, in chars.
     pub const MAX_VALUE_CHARS: usize = 1024;
+    /// Largest pid accepted (Linux pid_max ceiling); the
+    /// encoder applies the same cap as the parser.
+    pub const MAX_PID: u32 = 4_194_304;
 
     /// What a context brackets.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -950,7 +939,13 @@ pub mod osc3008_context {
         if value.is_empty() || !text_is_clean(value, MAX_NAME_CHARS) {
             return None;
         }
-        if value.chars().any(char::is_whitespace) {
+        // ';' and '=' are field syntax: a name carrying them
+        // would inject extra fields into an encoded sequence
+        // (and the parser refuses them in name fields too).
+        if value
+            .chars()
+            .any(|c| c.is_whitespace() || c == ';' || c == '=')
+        {
             return None;
         }
         Some(value.to_string())
@@ -971,10 +966,11 @@ pub mod osc3008_context {
     pub fn parse(bytes: &[u8]) -> Option<Event> {
         let payload = osc_payload(bytes, MAX_SEQUENCE_BYTES)?;
         let text = std::str::from_utf8(payload).ok()?;
-        let mut fields = text.split(';');
-        if fields.next()? != "3008" {
-            return None;
-        }
+        // One OSC grammar: leading zeros included (proof4).
+        let rest = crate::proof2::split_osc_command(text)
+            .filter(|(command, _)| *command == 3008)
+            .map(|(_, rest)| rest)?;
+        let fields = rest.split(';');
         let mut start: Option<String> = None;
         let mut end: Option<String> = None;
         let mut ctx = Context {
@@ -1038,7 +1034,7 @@ pub mod osc3008_context {
                     ctx.boot_id = Some(value.to_ascii_lowercase());
                 }
                 "pid" => {
-                    let pid = parse_dec_capped(value.as_bytes(), 4_194_304)?;
+                    let pid = parse_dec_capped(value.as_bytes(), MAX_PID as u64)?;
                     if pid == 0 {
                         return None;
                     }
@@ -1105,10 +1101,21 @@ pub mod osc3008_context {
         }
         push(&mut out, "user", &ctx.user, true);
         push(&mut out, "hostname", &ctx.hostname, true);
-        push(&mut out, "machineid", &ctx.machine_id, true);
-        push(&mut out, "bootid", &ctx.boot_id, true);
+        // Typed fields are revalidated with the parser grammar:
+        // encoding a value parse() would refuse (or another
+        // parser would read differently) is a false-ready.
+        if let Some(id) = &ctx.machine_id {
+            if valid_hex_id(id) {
+                out.push_str(&format!(";machineid={id}"));
+            }
+        }
+        if let Some(id) = &ctx.boot_id {
+            if valid_hex_id(id) {
+                out.push_str(&format!(";bootid={id}"));
+            }
+        }
         if let Some(pid) = ctx.pid {
-            if pid != 0 {
+            if pid != 0 && pid <= MAX_PID {
                 out.push_str(&format!(";pid={pid}"));
             }
         }
@@ -1128,6 +1135,9 @@ pub mod osc3008_context {
         }
         let mut out = format!("\x1b]3008;end={}", end.id);
         if let Some(status) = end.exit_status {
+            if status.unsigned_abs() > 65_535 {
+                return None;
+            }
             out.push_str(&format!(";exit-status={status}"));
         }
         if let Some(signal) = &end.exit_signal {
@@ -1598,10 +1608,12 @@ pub mod kitty_clipboard {
     /// Parse one complete OSC 5522 sequence.
     pub fn parse(bytes: &[u8]) -> Option<Message> {
         let payload = osc_payload(bytes, MAX_SEQUENCE_BYTES)?;
-        let mut parts = payload.splitn(3, |&b| b == b';');
-        if parts.next()? != b"5522" {
+        // One OSC grammar: leading zeros included (proof4).
+        let (command, rest) = crate::proof3::split_osc_bytes(payload)?;
+        if command != 5522 {
             return None;
         }
+        let mut parts = rest.splitn(2, |&b| b == b';');
         let metadata = std::str::from_utf8(parts.next()?).ok()?;
         let data_b64 = parts.next().unwrap_or(b"");
         let mut kind: Option<&str> = None;
@@ -3490,6 +3502,12 @@ pub mod tmux_format {
             depth: usize,
         ) -> Result<Option<String>, FormatError> {
             let bytes = inner.as_bytes();
+            // The delimiter must be one ASCII byte: taking a
+            // UTF-8 lead byte as a char and slicing inner[2..]
+            // panics inside a multibyte character.
+            if !bytes[1].is_ascii() {
+                return Ok(None);
+            }
             let delimiter = bytes[1] as char;
             if delimiter.is_ascii_alphanumeric() || delimiter == ':' {
                 return Ok(None);

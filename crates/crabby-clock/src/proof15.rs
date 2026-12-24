@@ -321,4 +321,242 @@ mod tests {
         let err = crate::persist::load_alarms(&path).unwrap_err();
         assert!(err.starts_with("newer crabby-clock"), "{err}");
     }
+
+    // ---- persist: recognised kind, unreadable version ----
+    // (cross-review #941: these fell open to generic
+    // corruption, so load recovered from the older backup
+    // and the next save overwrote the file)
+
+    fn assert_unrecognised_store(header: &str) {
+        let err = crate::persist::deserialize_store(header, 0).unwrap_err();
+        assert!(
+            err.starts_with("unrecognised crabby-clock"),
+            "header {header:?} gave generic corruption error: {err}"
+        );
+    }
+
+    #[test]
+    fn proof15_kind_with_unreadable_version_refused() {
+        for header in [
+            "crabby-clock-store",
+            "crabby-clock-store six",
+            "crabby-clock-store -6",
+            "crabby-clock-store .6",
+            "crabby-clock-store v",
+            "crabby-clock-alarms",
+            "crabby-clock-alarms two",
+        ] {
+            assert_unrecognised_store(header);
+        }
+        // Same in the alarms slot.
+        for header in ["crabby-clock-alarms", "crabby-clock-alarms -2"] {
+            let err = crate::persist::deserialize_alarms(header).unwrap_err();
+            assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        }
+    }
+
+    #[test]
+    fn proof15_unreadable_version_primary_not_recovered_or_overwritten() {
+        let path = temp_store("unreadable-version");
+        std::fs::write(&path, "crabby-clock-store six\n").unwrap();
+        write_valid_backup(&path);
+        let err = crate::persist::load_store(&path, 0).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        let store = crate::persist::Store::default();
+        let err = crate::persist::save_store_full(&store, 1000, &path).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "crabby-clock-store six\n"
+        );
+    }
+
+    #[test]
+    fn proof15_noncanonical_known_header_refused() {
+        // Known version, non-canonical spelling: refused by
+        // name, never recovered over.
+        for header in [
+            "crabby-clock-store  5",
+            "crabby-clock-store\t5",
+            "crabby-clock-store v5",
+            "crabby-clock-store 05",
+            "Crabby-Clock-Store 5",
+            "\u{feff}crabby-clock-store 5",
+            "crabby-clock-store 5 extra",
+        ] {
+            assert_unrecognised_store(header);
+        }
+        let path = temp_store("noncanonical-known");
+        std::fs::write(&path, "crabby-clock-store  5\n").unwrap();
+        write_valid_backup(&path);
+        let err = crate::persist::load_store(&path, 0).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+    }
+
+    #[test]
+    fn proof15_wrong_kind_header_refused_in_each_slot() {
+        // A store file in the alarms slot, and vice versa
+        // (the store slot accepts only the exact legacy v1
+        // alarms header, not other alarms versions/spellings).
+        let err = crate::persist::deserialize_alarms("crabby-clock-store 5\n").unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        assert_unrecognised_store("crabby-clock-alarms  1");
+        // On disk: save_alarms must not overwrite a store file.
+        let path = temp_store("wrong-kind-alarms-slot");
+        std::fs::write(&path, "crabby-clock-store 5\n").unwrap();
+        let err = crate::persist::save_alarms(&[], &path).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "crabby-clock-store 5\n"
+        );
+    }
+
+    #[test]
+    fn proof15_peek_long_separator_future_not_recovered() {
+        // Cross-review #941: the 512-byte peek saw only the
+        // kind plus separator padding, reported no refusal,
+        // and the oversized/non-UTF-8 future store was
+        // recovered over from the backup.
+        for (tag, body) in [
+            (
+                "long-sep-oversized",
+                vec![b'x'; crate::persist::MAX_STORE_BYTES as usize],
+            ),
+            ("long-sep-utf8", vec![0xff, 0xfe, 0x00]),
+        ] {
+            let path = temp_store(tag);
+            let mut bytes = format!("crabby-clock-store{}6\n", " ".repeat(600)).into_bytes();
+            bytes.extend_from_slice(&body);
+            std::fs::write(&path, &bytes).unwrap();
+            write_valid_backup(&path);
+            let err = crate::persist::load_store(&path, 0).unwrap_err();
+            assert!(err.starts_with("newer crabby-clock"), "{tag}: {err}");
+            // And a save must not overwrite it either.
+            let store = crate::persist::Store::default();
+            let err = crate::persist::save_store_full(&store, 1000, &path).unwrap_err();
+            assert!(err.starts_with("newer crabby-clock"), "{tag}: {err}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn proof15_peek_long_leading_and_trailing_mangling_refused() {
+        // Long leading padding before a future header, and
+        // long trailing padding hiding junk after a known
+        // version, both beyond the old 512-byte peek.
+        let path = temp_store("long-leading");
+        let mut bytes = format!("{}crabby-clock-store 6\n", " ".repeat(600)).into_bytes();
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, bytes).unwrap();
+        write_valid_backup(&path);
+        let err = crate::persist::load_store(&path, 0).unwrap_err();
+        assert!(err.starts_with("newer crabby-clock"), "{err}");
+
+        let path = temp_store("long-trailing");
+        let mut bytes = format!("crabby-clock-store 5{}extra\n", " ".repeat(600)).into_bytes();
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, bytes).unwrap();
+        write_valid_backup(&path);
+        let err = crate::persist::load_store(&path, 0).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+    }
+
+    #[test]
+    fn proof15_peek_unverifiable_file_fails_closed() {
+        // Cross-review #941: peek swallowed every I/O error,
+        // so an unreadable future primary/backup looked like
+        // "no refusal" and a save overwrote it. A path under
+        // a regular file fails open with ENOTDIR (not
+        // NotFound) on every platform/user, unlike chmod 000
+        // under root.
+        let path = temp_store("unverifiable");
+        std::fs::write(&path, "not a directory").unwrap();
+        let nested = path.join("clock.store");
+        let store = crate::persist::Store::default();
+        let err = crate::persist::save_store_full(&store, 1000, &nested).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        let err = crate::persist::save_alarms(&[], &nested).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        let err = crate::persist::load_alarms(&nested).unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        // Missing is still normal: first save in a fresh
+        // directory works, and a missing primary still
+        // recovers from its backup.
+        let fresh = temp_store("unverifiable-fresh");
+        crate::persist::save_store_full(&store, 1000, &fresh).unwrap();
+        std::fs::remove_file(&fresh).unwrap();
+        assert!(
+            crate::persist::load_store(&fresh, 1000)
+                .unwrap()
+                .recovered_from_backup
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof15_peek_unreadable_future_backup_blocks_save() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores mode bits; only seed where the file
+        // really is unreadable.
+        if std::fs::read("/proc/self/status")
+            .is_ok_and(|s| String::from_utf8_lossy(&s).contains("\nUid:\t0\t"))
+        {
+            return;
+        }
+        let path = temp_store("unreadable-backup");
+        let valid = crate::persist::serialize_store(&[], &[], None, 1000);
+        std::fs::write(&path, &valid).unwrap();
+        let backup = crate::persist::backup_path(&path);
+        std::fs::write(&backup, "crabby-clock-store 6\n").unwrap();
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let store = crate::persist::Store::default();
+        let result = crate::persist::save_store_full(&store, 2000, &path);
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = result.unwrap_err();
+        assert!(err.starts_with("unrecognised crabby-clock"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "crabby-clock-store 6\n"
+        );
+    }
+
+    // ---- cheap cross-review notes ----
+
+    #[test]
+    fn proof15_bode_magnitude_huge_ratio_not_false_zero() {
+        // r = 1e160: r*r overflowed inside hypot's argument
+        // and the magnitude reported a false exact 0; the
+        // true value ~1/r^2 = 1e-320 is a representable
+        // subnormal.
+        let mag = crate::leap22b::bode_mag_second_order22(0.7, 1.0e-145, 1.0e15).unwrap();
+        assert!(mag > 0.0, "{mag}");
+        assert!((mag / 1.0e-320 - 1.0).abs() < 0.01, "{mag}");
+        // First-order sibling: x = w*tau = 1e27, x*x overflowed.
+        let mag = crate::leap22b::bode_mag_first_order22(1.0e12, 1.0e15).unwrap();
+        assert!((mag / 1.0e-27 - 1.0).abs() < 0.01, "{mag}");
+    }
+
+    #[test]
+    fn proof15_phase_noise_large_flat_table() {
+        // A full-size table (1,024 points) of flat -100
+        // dBc/Hz: integrated single-sideband power over
+        // 1-10 kHz is 1e-10 * 9000, whatever the breakpoint
+        // count.
+        let points: Vec<crate::leap15::PhaseNoisePoint15> = (0..1024)
+            .map(|i| crate::leap15::PhaseNoisePoint15 {
+                offset_hz: 100.0 * (1.01f64).powi(i),
+                dbc_per_hz: -100.0,
+            })
+            .collect();
+        let jitter =
+            crate::leap15::phase_noise_jitter15(&points, 1_000.0, 10_000.0, 10_000_000.0).unwrap();
+        let expected = 10.0 * (1.0e-10 * 9_000.0f64).log10();
+        assert!(
+            (jitter.integrated_dbc - expected).abs() < 0.01,
+            "{} vs {expected}",
+            jitter.integrated_dbc
+        );
+    }
 }

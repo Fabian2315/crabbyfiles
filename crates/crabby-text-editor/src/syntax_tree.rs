@@ -145,7 +145,6 @@ const KEYWORDS: &[&str] = &[
     "final",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub kind: NodeKind,
     pub start: usize,
@@ -153,6 +152,98 @@ pub struct Node {
     pub children: Vec<Node>,
     /// True when this subtree contains an `Error` node.
     pub has_error: bool,
+}
+
+// Manual Clone/PartialEq/Debug/Drop: derived impls and the
+// implicit drop recursed per nesting level, overflowing the
+// stack on a forged deep pub-field tree. Clone/equality are
+// exact and iterative; Debug keeps the derived format but
+// truncates past a depth cap.
+impl Clone for Node {
+    fn clone(&self) -> Node {
+        let mut stack: Vec<(&Node, bool)> = vec![(self, false)];
+        let mut done: Vec<Node> = Vec::new();
+        while let Some((node, visited)) = stack.pop() {
+            if visited {
+                let children = done.split_off(done.len() - node.children.len());
+                done.push(Node {
+                    kind: node.kind,
+                    start: node.start,
+                    end: node.end,
+                    children,
+                    has_error: node.has_error,
+                });
+            } else {
+                stack.push((node, true));
+                for child in node.children.iter().rev() {
+                    stack.push((child, false));
+                }
+            }
+        }
+        done.pop()
+            .unwrap_or_else(|| Node::leaf(NodeKind::Error, 0, 0))
+    }
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Node) -> bool {
+        let mut stack: Vec<(&Node, &Node)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.kind != b.kind
+                || a.start != b.start
+                || a.end != b.end
+                || a.has_error != b.has_error
+                || a.children.len() != b.children.len()
+            {
+                return false;
+            }
+            stack.extend(a.children.iter().zip(b.children.iter()));
+        }
+        true
+    }
+}
+impl Eq for Node {}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let _guard = Guard;
+        if depth >= 64 {
+            return f.write_str("Node { … }");
+        }
+        f.debug_struct("Node")
+            .field("kind", &self.kind)
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("children", &self.children)
+            .field("has_error", &self.has_error)
+            .finish()
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // Drain children iteratively; each drained node is
+        // childless by the time it drops, so its own drop is
+        // shallow.
+        let mut stack: Vec<Node> = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
 }
 
 impl Node {
@@ -231,10 +322,7 @@ impl Node {
         let mut stack: Vec<(&Node, usize)> = vec![(self, 0)];
         while let Some((node, depth)) = stack.pop() {
             count += 1;
-            // Parser punctuation children are not bump-counted, so a
-            // legit tree can hold a few times MAX_NODES nodes; the
-            // cap here only bounds forged-tree validation work.
-            if count > MAX_NODES.saturating_mul(4) {
+            if count > MAX_NODES {
                 return Err("tree node count exceeds cap".to_string());
             }
             if depth > MAX_VALIDATE_DEPTH {
@@ -352,8 +440,18 @@ impl<'a> Parser<'a> {
         self.text.get(at..)?.chars().next()
     }
     fn bump(&mut self) -> bool {
-        self.nodes = self.nodes.saturating_add(1);
-        self.nodes <= MAX_NODES
+        // Reserve headroom for the root, the error leaf a
+        // failed bump produces, and closing punctuation of
+        // enclosing groups, so the finished tree (root
+        // included) never exceeds MAX_NODES (proof16:
+        // group punctuation was never bumped and trees held
+        // ~3x the cap).
+        const LIMIT: usize = MAX_NODES - 2 * MAX_DEPTH - 2;
+        if self.nodes >= LIMIT {
+            return false;
+        }
+        self.nodes += 1;
+        true
     }
 
     /// Parse a sequence until `close` (consumed by caller) or EOF.
@@ -397,11 +495,13 @@ impl<'a> Parser<'a> {
                 self.bytes.len(),
             );
         }
+        self.bump(); // opening punctuation
         let mut children = vec![Node::leaf(NodeKind::Punctuation, pos, pos + 1)];
         let (inner, after) = self.seq(pos + 1, Some(close), depth + 1);
         children.extend(inner);
         let mut has_error = children.iter().any(|c| c.has_error);
         let end = if after < self.bytes.len() && self.bytes[after] == close {
+            self.bump(); // closing punctuation
             children.push(Node::leaf(NodeKind::Punctuation, after, after + 1));
             after + 1
         } else {
@@ -846,11 +946,17 @@ impl Tree {
         let mut after: Vec<Node> = Vec::new();
         let mut damaged_start: Option<usize> = None;
         for child in &self.root.children {
-            if child.end <= edit.start {
+            // A child touching the edit boundary is not reused:
+            // deleting the separator in "a b" -> "ab" left two
+            // identifier leaves where a full parse has one, and
+            // losslessness could not detect the wrong shape
+            // (proof14). Boundary neighbours reparse with the
+            // damaged region; interior children still reuse.
+            if child.end < edit.start {
                 reused_nodes += child.node_count();
                 reused_bytes += child.len();
                 children.push(child.clone());
-            } else if child.start >= edit.old_end {
+            } else if child.start > edit.old_end {
                 let mut shifted = child.clone();
                 shifted.shift(delta);
                 reused_nodes += shifted.node_count();
@@ -883,8 +989,28 @@ impl Tree {
         // Reparse only the damaged region as a fragment. Offsets in
         // the fragment are relative; shift them into place.
         let fragment = &new_text[region_start..region_end];
-        let frag_tree = parse(fragment)?;
-        for mut child in frag_tree.root.children {
+        let mut frag_tree = parse(fragment)?;
+        // An error node touching a reuse boundary means a
+        // construct may span it (e.g. the edit opened an
+        // unclosed block comment that a full parse would
+        // extend over the reused suffix, or the reused
+        // prefix ends inside one the edit closes).
+        // Losslessness/partition checks cannot detect that,
+        // so fall back to a full parse.
+        let boundary_error = children.last().is_some_and(|c| c.has_error)
+            || (!after.is_empty() && frag_tree.root.children.last().is_some_and(|c| c.has_error))
+            || (region_start > 0 && frag_tree.root.children.first().is_some_and(|c| c.has_error));
+        if boundary_error {
+            let full = parse(new_text)?;
+            let stats = ReuseStats {
+                reused_nodes: 0,
+                reused_bytes: 0,
+                reparsed_bytes: new_text.len(),
+                total_nodes: full.root.node_count(),
+            };
+            return Ok((full, stats));
+        }
+        for mut child in std::mem::take(&mut frag_tree.root.children) {
             child.shift(region_start as isize);
             children.push(child);
         }
@@ -1259,5 +1385,88 @@ mod tests {
         let chain = t.ancestors_at(8);
         assert_eq!(chain.first().unwrap().kind, NodeKind::Root);
         assert!(chain.iter().any(|n| n.kind == NodeKind::Block));
+    }
+
+    #[test]
+    fn proof6_apply_edit_opened_comment_swallows_suffix() {
+        // The fragment /*x is an unclosed comment; reusing
+        // the suffix kept `c` as an identifier a full parse
+        // does not produce.
+        let old = "a b c";
+        let t = parse(old).unwrap();
+        let new = "a /*x c";
+        let (t2, stats) = t
+            .apply_edit(
+                Edit {
+                    start: 2,
+                    old_end: 3,
+                    new_end: 5,
+                },
+                new,
+            )
+            .unwrap();
+        let full = parse(new).unwrap();
+        let kinds = |t: &Tree| {
+            t.root
+                .children
+                .iter()
+                .map(|c| c.kind.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&t2), kinds(&full));
+        assert_eq!(stats.reused_bytes, 0);
+    }
+    #[test]
+    fn proof7_node_forged_depth_clone_eq_debug_drop() {
+        // Derived Clone/Debug/PartialEq and the implicit Drop
+        // recursed per level on a forged pub-field tree.
+        let mut node = Node::leaf(NodeKind::Identifier, 0, 1);
+        for _ in 0..50_000 {
+            node = Node {
+                kind: NodeKind::Block,
+                start: 0,
+                end: 1,
+                children: vec![node],
+                has_error: false,
+            };
+        }
+        let cloned = node.clone();
+        assert!(cloned == node);
+        assert!(format!("{node:?}").len() < 100_000);
+        drop(cloned);
+        drop(node);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_apply_edit_boundary_tokens_merge() {
+        let tree = parse("a b").unwrap();
+        let (tree, _) = tree
+            .apply_edit(
+                Edit {
+                    start: 1,
+                    old_end: 2,
+                    new_end: 1,
+                },
+                "ab",
+            )
+            .unwrap();
+        assert_eq!(tree.leaves(), parse("ab").unwrap().leaves());
+        // Deleting a separator between numbers merges too.
+        let tree = parse("1 2").unwrap();
+        let (tree, _) = tree
+            .apply_edit(
+                Edit {
+                    start: 1,
+                    old_end: 2,
+                    new_end: 1,
+                },
+                "12",
+            )
+            .unwrap();
+        assert_eq!(tree.leaves(), parse("12").unwrap().leaves());
     }
 }
