@@ -31,8 +31,13 @@ are the audited RustCrypto/dalek crates, exact-pinned and allowlisted in CI
 **v0.2.0 pre-release is out** (2026-12-19,
 [release notes](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0)):
 all **19 core suite apps** as standalone portable zips plus the full suite,
-for **Windows x64 and Linux x86_64** — **unsigned** (SmartScreen will warn;
-verify the SHA-256 first) and **macOS is not in v0.2.0** yet. Download the
+for **Windows x64 and Linux x86_64**, plus an **unsigned macOS beta**
+(Apple Silicon arm64, added 2026-12-24; Intel x86_64 build in progress) —
+**unsigned** everywhere (SmartScreen/Gatekeeper will warn; verify the
+SHA-256 first, then on macOS right-click the app → Open on first launch).
+The macOS beta is not Developer ID signed or notarized and has not yet
+been run on a real Mac by us; CI GUI smoke on an Apple Silicon runner
+passes. Download the
 suite or any single app at [crabbyfiles.com/download](https://crabbyfiles.com/download).
 The agent API catalog carries **1,295 typed actions**; there are
 **51 crates** (50 workspace + quarantined `tls-rustls`) and
@@ -46,7 +51,7 @@ Crabby is built by AI agents under human direction — see the disclosure below.
 |---|---|
 | Linux (X11) | Working, screenshot- and test-verified |
 | Windows 11 | Runs on real hardware; double-click/single-instance/title proven in Windows CI; large-profile indexer retest pending |
-| macOS | CI-verified on Apple Silicon; real-Mac Retina/Gatekeeper/Finder checks pending |
+| macOS | Unsigned beta in v0.2.0 (Apple Silicon arm64; Intel building); CI GUI smoke passes; real-Mac Retina/Gatekeeper/Finder checks pending |
 | Linux (Wayland) | Native client verified against a mock compositor; not yet on a real compositor |
 
 ## The suite
@@ -101,7 +106,7 @@ A fast, familiar file manager in pure Rust — tabs, previews and nearby sharing
 - **Queued, verified file operations** — Copy, move and delete run as background jobs with progress, pause, conflict handling and undo; copies can be SHA-256-verified, and small files copy in parallel.
 - **Archives as folders** — Browse ZIP, TAR and its compressed variants, 7z and RAR as virtual folders, extract selections, or compress a selection to ZIP or TAR.GZ.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/files) · [Manifest](apps/files/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/files) · [Manifest](apps/files/app.toml)
 
 ### <img src="assets/icons/suite/crabby-browser.svg" width="24" alt=""> Crabby Browser
 
@@ -116,7 +121,7 @@ A tabbed browser on Crabby's own pure-Rust engine — no webview, no Chromium, r
 - **JavaScript subset** — An own interpreter with closures, classes, ES modules, a real regex engine and async/await, dispatching real click, key and submit events into the page.
 - **Reader view** — Extracts the article from the loaded page, dropping navigation and scripts, with persisted text size, column width and Paper/Sepia/Dark themes.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/browser) · [Manifest](apps/browser/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/browser) · [Manifest](apps/browser/app.toml)
 
 ### <img src="assets/icons/suite/crabby-mail.svg" width="24" alt=""> Crabby Mail
 
@@ -131,7 +136,7 @@ A local-first, three-pane mail client — IMAP/SMTP over TLS with an offline out
 - **Rules, smart folders and snooze** — Condition-to-action rules that run on the Inbox and on newly imported mail, saved-search smart folders, reply templates and snooze that wakes automatically.
 - **Safe HTML handling** — HTML-only mail renders as safe extracted text — scripts dropped, remote content never loaded — and is labeled as such in the reading pane.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/mail) · [Manifest](apps/mail/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/mail) · [Manifest](apps/mail/app.toml)
 
 ### <img src="assets/icons/suite/crabby-pdf.svg" width="24" alt=""> Crabby PDF
 
@@ -146,7 +151,7 @@ A lightweight PDF reader with editor-lite tools, rendered by Crabby's own engine
 - **AcroForm filling** — Validated filling in the GUI with masked password fields, XFDF export and import, and Save filled writing values back as an incremental update with regenerated appearances.
 - **Layers (optional content)** — The layer order tree with session toggles, alternate configurations and View/Print/Export, Zoom, Language and User usage contexts.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/pdf) · [Manifest](apps/pdf/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/pdf) · [Manifest](apps/pdf/app.toml)
 
 ### <img src="assets/icons/suite/crabby-archive.svg" width="24" alt=""> Crabby Archive
 
@@ -161,7 +166,7 @@ Open ZIP, TAR, 7z, RAR, ISO, .deb and more; create ZIP, TAR, TAR.GZ, TAR.XZ and 
 - **Password-protected archives** — Decrypts traditional ZipCrypto, WinZip AES (AE-1/AE-2), 7z AES-256 including encrypted headers, and RAR5 AES-256 / RAR4 AES-128 entries, with a masked GUI prompt that is never persisted.
 - **Listing health panel** — Flags duplicate destinations, case-insensitive collisions, unsafe names, link/split/encrypted counts and the largest entries before you extract.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/archive) · [Manifest](apps/archive/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/archive) · [Manifest](apps/archive/app.toml)
 
 ### <img src="assets/icons/suite/crabby-terminal.svg" width="24" alt=""> Crabby Terminal
 
@@ -176,7 +181,7 @@ A tabbed terminal for PowerShell and bash on Crabby's own UI engine — small, f
 - **Selection and safe paste** — Drag stream selection, Alt+drag rectangular block selection, double-click word/path selection, and bracketed paste that cannot be escaped by embedded terminators.
 - **Clickable links and paths** — URLs, email addresses and file paths with :line:col are underlined; Ctrl+click opens http/https, mailto and file paths, and other schemes are refused.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/terminal) · [Manifest](apps/terminal/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/terminal) · [Manifest](apps/terminal/app.toml)
 
 ### <img src="assets/icons/suite/crabby-paint.svg" width="24" alt=""> Crabby Paint
 
@@ -191,7 +196,7 @@ Lightweight raster drawing — brush, shapes, fill and layers on Crabby's own en
 - **Colour palette** — Hex entry, harmonies and recent colours, alongside adjustments for invert, grayscale, sepia, blur, sharpen, brightness, contrast and saturation.
 - **Brush dynamics** — Presets plus opacity, velocity-thinning, taper, stabilizer and spacing sliders wired into the live stroke path.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/paint) · [Manifest](apps/paint/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/paint) · [Manifest](apps/paint/app.toml)
 
 ### <img src="assets/icons/suite/crabby-notes.svg" width="24" alt=""> Crabby Notes
 
@@ -206,7 +211,7 @@ Notebooks, tags and markdown notes that stay local — small, fast, no account, 
 - **Revision history** — Auto-snapshots coalesced while typing, labelled and pinned revisions, restore, restore-as-copy and line diffs; restoring is itself undoable.
 - **Markdown import and export** — Single-note and whole-directory import from any folder, and export-all-markdown that never overwrites an earlier export folder.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/notes) · [Manifest](apps/notes/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/notes) · [Manifest](apps/notes/app.toml)
 
 ### <img src="assets/icons/suite/crabby-media.svg" width="24" alt=""> Crabby Media
 
@@ -221,7 +226,7 @@ A music and video player with a local library, on Crabby's pure-Rust engine — 
 - **Playback queue** — Queue and play-next, deterministic shuffle with the current track pinned, repeat off/all/one, seek clamping and history-aware previous.
 - **Subtitles** — Sidecar SRT/WebVTT/ASS discovery with language and forced flags, auto-selection by preferred language, and embedded Matroska/WebM text subtitles shown at the transport position.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/media) · [Manifest](apps/media/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/media) · [Manifest](apps/media/app.toml)
 
 ### <img src="assets/icons/suite/crabby-office.svg" width="24" alt=""> Crabby Office
 
@@ -236,7 +241,7 @@ Writer, Sheets and Slides with real document, spreadsheet and presentation model
 - **One window, ribbon UI** — An app switcher and ribbon with grouped tools, Writer ruler and style gallery, Sheets formula bar and grid, Slides thumbnail rail, in Light, Dark and Glass.
 - **Office and OpenDocument import** — .docx/.xlsx/.pptx and .odt/.ods/.odp import into the three models read-only; unsupported parts are listed in the import warnings, macros never run, and legacy OLE and encrypted files are refused.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/office) · [Manifest](apps/office/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/office) · [Manifest](apps/office/app.toml)
 
 <details>
 <summary><strong>Crabby Calendar</strong> — Month, week, day and agenda views with recurrence, reminders and ICS import/export.</summary>
@@ -252,7 +257,7 @@ Month, week, day and agenda views with recurrence, reminders and ICS import/expo
 - **Time zones** — UTC, fixed offsets and floating time are exact; 50+ embedded named IANA zones convert with real DST rules, and imported VTIMEZONE definitions resolve their own TZID. Unresolved zones are labelled, never faked.
 - **CalDAV sync** — Discovery, ETags, dirty tracking and sync tokens with conditional PUT/DELETE and keep-mine / keep-server / keep-both conflict resolution; the password is held for the session only, never written to disk.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/calendar) · [Manifest](apps/calendar/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/calendar) · [Manifest](apps/calendar/app.toml)
 
 
 </details>
@@ -271,7 +276,7 @@ A fast photo viewer with zoom, gallery and EXIF — pure Rust, no frameworks.
 - **Non-destructive editor** — Crop presets, rotate/flip, straighten, adjustment sliders, histogram with clipping readout, auto-enhance, labeled undo/redo and before/after compare; edits live in a .crabbyedit sidecar.
 - **Library curation** — Favorites, star ratings, tags and user albums persisted in a .crabby-library sidecar in the photo folder.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/viewer) · [Manifest](apps/viewer/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/viewer) · [Manifest](apps/viewer/app.toml)
 
 
 </details>
@@ -290,7 +295,7 @@ A tabbed text editor with syntax highlighting and find/replace, on Crabby's own 
 - **Snippets** — VS Code-style snippet bodies with placeholders, choices, mirrors, variables and regex transforms; built-ins per language, expanded with Tab.
 - **Encoding fidelity** — UTF-8/16/32 with or without BOM and Windows-1252 fallback are detected, shown in the status bar and preserved on save, along with LF/CRLF/CR line endings.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/editor) · [Manifest](apps/editor/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/editor) · [Manifest](apps/editor/app.toml)
 
 
 </details>
@@ -309,7 +314,7 @@ CPU, memory and process management in one small pure-Rust task manager.
 - **Tree view** — Processes grouped by parent with collapse/expand; tree mode, collapsed subtrees, sort and active tab persist between launches.
 - **Resource Monitor** — Network down/up and disk read/write rates with history graphs and per-interface/per-disk rows; unmeasured rates show as sampling, never a fake 0 B/s.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/tasks) · [Manifest](apps/tasks/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/tasks) · [Manifest](apps/tasks/app.toml)
 
 
 </details>
@@ -328,7 +333,7 @@ Local snapshot backups with incremental diff, verify and restore — no account,
 - **Plan-first restore** — Every file, link and directory is classified (copy / overwrite / skip / keep-both / fail) before anything is written; symlink or out-of-target destinations are refused, and selective restore can pick exact paths or prefixes.
 - **Encrypted exports** — Seal any file as .crabenc with PBKDF2-HMAC-SHA256 (600k iterations) and chunked ChaCha20-Poly1305; a wrong password never leaves partial plaintext.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/backup) · [Manifest](apps/backup/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/backup) · [Manifest](apps/backup/app.toml)
 
 
 </details>
@@ -347,7 +352,7 @@ The Crabby suite catalog and updater — signed manifests and verified install s
 - **Rollback with consent** — Offered only from real known-good history when a verified manifest lists that exact older version, and only after explicit confirmation plus a data-risk acknowledgement.
 - **Library integrity audit** — Re-hashes every installed/staged artifact and classifies it current, superseded, orphan or corrupt, with a safe reclaim that never deletes the current install or unknown files.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/store) · [Manifest](apps/store/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/store) · [Manifest](apps/store/app.toml)
 
 
 </details>
@@ -366,7 +371,7 @@ Standard and scientific calculator with unit converter and programmer mode.
 - **Graphing** — Up to 4 functions of x with roots, intersections (including tangential touches), extrema, derivative readout and integrals; asymptotes break curves instead of drawing through them.
 - **Date, statistics and loan** — Date difference and business days, dataset statistics from mean and median to percentiles and Spearman correlation, and fixed-rate loan payment.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/calculator) · [Manifest](apps/calculator/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/calculator) · [Manifest](apps/calculator/app.toml)
 
 
 </details>
@@ -385,7 +390,7 @@ World clock, stopwatch, countdown timers and alarms in one small app.
 - **Focus cycles** — Pomodoro cycles with progress ring, cycle dots, configurable durations, and lifetime and today totals.
 - **Restart-safe state** — A running timer or focus phase records its absolute end and keeps counting across a restart; a corrupt store recovers from its last-good backup instead of being overwritten.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/clock) · [Manifest](apps/clock/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/clock) · [Manifest](apps/clock/app.toml)
 
 
 </details>
@@ -404,7 +409,7 @@ Clipboard history with search, pins, kind detection and sensitive-entry masking.
 - **Sensitive-entry masking** — Secret-looking entries (token prefixes, JWTs, private keys, card numbers, embedded-password URLs and more) are masked in lists, excluded from search content matching, and never written to the store file; reveal is explicit and auto-hides after 30 seconds.
 - **Transforms** — 36 preview-before-apply text transforms: case and slug/snake/camel conversions, line sort/dedupe, extraction, JSON pretty-print/minify, Base64/hex/URL encode-decode and more; results are added as new entries, the original is never destroyed.
 
-Status: Released pre-release (unsigned) in v0.2.0 for Windows and Linux; signing and macOS pending. · [Full page](https://crabbyfiles.com/apps/clipboard) · [Manifest](apps/clipboard/app.toml)
+Status: Released pre-release (unsigned) in v0.2.0 for Windows, Linux and macOS beta (Apple Silicon); signing/notarization pending. · [Full page](https://crabbyfiles.com/apps/clipboard) · [Manifest](apps/clipboard/app.toml)
 
 
 </details>
@@ -442,20 +447,24 @@ site and product cannot drift silently.
 **[Download v0.2.0 at crabbyfiles.com/download](https://crabbyfiles.com/download)**
 — the full suite or any of the 19 apps individually, each button linking
 directly to that app's zip. The same assets are on
-[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0)
-(41 assets). Builds are architecture-specific — no universal or 32-bit build,
-and **macOS is not in v0.2.0**:
+[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0).
+Builds are architecture-specific — no universal or 32-bit build:
 
 - Suite: [`crabby-suite-0.2.0-windows-x64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-windows-x64.zip)
   · [`crabby-suite-0.2.0-linux-x86_64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-0.2.0-linux-x86_64.zip)
+  · [`crabby-suite-macos-arm64.zip`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/crabby-suite-macos-arm64.zip)
+  (macOS beta, Apple Silicon; Intel x86_64 build in progress)
 - Each app: `crabby-<slug>-0.2.0-windows-x64.zip` /
-  `crabby-<slug>-0.2.0-linux-x86_64.zip` (e.g. `crabby-files-…`,
+  `crabby-<slug>-0.2.0-linux-x86_64.zip` /
+  `crabby-<slug>-0.2.0-macos-arm64.zip` (e.g. `crabby-files-…`,
   `crabby-browser-…`) — direct links on each
   [app page](https://crabbyfiles.com/apps)
 - [`SHA256SUMS.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS.txt)
-  — one SHA-256 line per published asset
+  (Windows/Linux) ·
+  [`SHA256SUMS-macos-arm64.txt`](https://github.com/crabbyfiles/crabbyfiles/releases/download/v0.2.0/SHA256SUMS-macos-arm64.txt)
+  (macOS) — one SHA-256 line per published asset
 
-Verify the download against its `SHA256SUMS.txt` line before running
+Verify the download against its checksum-file line before running
 it: `Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell on
 Windows, `sha256sum <asset>` on Linux, or `shasum -a 256 <asset>` on
 macOS. A mismatch means re-download from the releases page, never
@@ -463,8 +472,11 @@ run it. Checksums prove the file is the one published; they are not
 code signing.
 
 No signed release yet — v0.2.0 is an unsigned pre-release, so SmartScreen
-will warn on Windows; verify the checksum, then choose “More info” →
-“Run anyway”. Portable zips only for now (unzip and run; standalone
+will warn on Windows and Gatekeeper on macOS; verify the checksum, then
+choose “More info” → “Run anyway” on Windows, or right-click the app →
+Open on macOS (unsigned beta, not notarized; full steps in
+[`packaging/macos/INSTALL-MACOS.md`](packaging/macos/INSTALL-MACOS.md),
+also inside each macOS zip). Portable zips only for now (unzip and run; standalone
 installers and signing come after this pre-release), or build from source
 below. Website: [crabbyfiles.com](https://crabbyfiles.com).
 
