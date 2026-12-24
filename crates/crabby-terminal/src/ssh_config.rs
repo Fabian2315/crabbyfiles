@@ -920,7 +920,11 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
         port: 22,
         ..Default::default()
     };
-    let mut seen: Vec<String> = Vec::new();
+    // proof21: HashSet, not a linear Vec scan per option
+    // (forged configs: caps are per-block, the product was
+    // quadratic), plus an aggregate examined-options cap.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut examined_options = 0usize;
     // Forged configs are bounded like parsed ones: past
     // the block cap the rest is not examined (proof 13).
     if config.blocks.len() > MAX_BLOCKS {
@@ -947,6 +951,20 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
             ));
         }
         for option in block.options.iter().take(MAX_OPTIONS_PER_BLOCK) {
+            examined_options += 1;
+            if examined_options > 16_384 {
+                if !eff
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("aggregate option cap"))
+                {
+                    eff.warnings.push(
+                        "aggregate option cap (16384) reached; later options not examined"
+                            .to_string(),
+                    );
+                }
+                break;
+            }
             let key = option.keyword.as_str();
             // The parser lower-cases keywords; a forged
             // non-canonical keyword must not silently land
@@ -965,11 +983,8 @@ pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> Effecti
                 }
                 continue;
             }
-            if !is_cumulative(key) {
-                if seen.iter().any(|s| s == key) {
-                    continue; // first obtained value wins
-                }
-                seen.push(key.to_string());
+            if !is_cumulative(key) && !seen.insert(key.to_string()) {
+                continue; // first obtained value wins
             }
             match key {
                 "hostname" => eff.hostname = option.value.clone(),
@@ -1356,41 +1371,57 @@ pub fn plan_connection(
                 .to_string(),
         );
     }
-    // Walk the jump chain breadth-first from the target's
-    // ProxyJump list; each hop may itself declare jumps,
-    // which precede it (ssh connects outermost-first).
-    let mut pending: Vec<String> = match &target.proxy_jump {
-        Some(list) => list.split(',').map(str::to_string).collect(),
+    // Walk the jump chain depth-first, outermost first
+    // (proof21): a hop's own ProxyJump list precedes the hop
+    // itself, because ssh must connect through the outer
+    // hops to reach it. The previous breadth-first walk
+    // pushed each hop before processing its nested jumps,
+    // dialling nested chains in reverse.
+    let mut stack: Vec<(String, bool)> = match &target.proxy_jump {
+        Some(list) => list
+            .split(',')
+            .map(|e| (e.to_string(), false))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect(),
         None => Vec::new(),
     };
     let mut guard = 0usize;
-    while let Some(element) = pending.first().cloned() {
-        pending.remove(0);
-        guard += 1;
-        if guard > MAX_JUMP_HOPS || hops.len() >= MAX_JUMP_HOPS {
-            return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
-        }
+    while let Some((element, expanded)) = stack.pop() {
         let Some((user, host, port)) = parse_jump_element(&element) else {
             return Err(format!(
                 "malformed ProxyJump element '{}'",
                 note_safe(&element)
             ));
         };
-        if chain.iter().any(|seen| seen == &host) {
-            return Err(format!("ProxyJump cycle through '{}'", note_safe(&host)));
+        if !expanded {
+            guard += 1;
+            if guard > MAX_JUMP_HOPS {
+                return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
+            }
+            if chain.iter().any(|seen| seen == &host) {
+                return Err(format!("ProxyJump cycle through '{}'", note_safe(&host)));
+            }
+            chain.push(host.clone());
+            let hop_eff = resolve(config, &host, ctx);
+            if hop_eff.proxy_command.is_some() && blocked.is_none() {
+                blocked = Some(format!(
+                    "jump host '{host}' uses ProxyCommand; not planned into argv"
+                ));
+            }
+            stack.push((element, true));
+            if let Some(nested) = &hop_eff.proxy_jump {
+                for nested_element in nested.split(',').collect::<Vec<_>>().into_iter().rev() {
+                    stack.push((nested_element.to_string(), false));
+                }
+            }
+            continue;
         }
-        chain.push(host.clone());
+        if hops.len() >= MAX_JUMP_HOPS {
+            return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
+        }
         let hop_eff = resolve(config, &host, ctx);
-        if hop_eff.proxy_command.is_some() && blocked.is_none() {
-            blocked = Some(format!(
-                "jump host '{host}' uses ProxyCommand; not planned into argv"
-            ));
-        }
-        if let Some(nested) = &hop_eff.proxy_jump {
-            let mut nested: Vec<String> = nested.split(',').map(str::to_string).collect();
-            nested.extend(pending);
-            pending = nested;
-        }
         let hop = JumpHop {
             alias: host,
             user: user.unwrap_or(hop_eff.user),

@@ -79,7 +79,7 @@ pub enum MouseEncoding {
 }
 
 /// Per-pane input-mode state set by program output.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputModes {
     pub mouse_tracking: MouseTracking,
     pub mouse_encoding: MouseEncoding,
@@ -112,6 +112,33 @@ pub struct InputModes {
     /// drop to legacy while a mode is still set.
     tracking_stack: [Option<MouseTracking>; 3],
     encoding_stack: [Option<MouseEncoding>; 4],
+    /// Set-order stack for alternate-screen modes 47/1047/
+    /// 1049 (proof21: they shared one bool, so resetting 47
+    /// dropped a still-set 1049).
+    alt_stack: [Option<u32>; 3],
+}
+
+impl Default for InputModes {
+    fn default() -> Self {
+        // proof21: derived Default had cursor_visible=false,
+        // contradicting power-on/new().
+        InputModes {
+            mouse_tracking: MouseTracking::default(),
+            mouse_encoding: MouseEncoding::default(),
+            focus_reporting: false,
+            bracketed_paste: false,
+            synchronized_output: false,
+            cursor_keys_application: false,
+            keypad_application: false,
+            alternate_screen: false,
+            cursor_visible: true,
+            alternate_scroll: false,
+            modify_other_keys: 0,
+            tracking_stack: [None; 3],
+            encoding_stack: [None; 4],
+            alt_stack: [None; 3],
+        }
+    }
 }
 
 /// Push `value` on top of a fixed set-order stack (moving
@@ -150,7 +177,10 @@ impl InputModes {
         match mode {
             1 => self.cursor_keys_application = set,
             25 => self.cursor_visible = set,
-            47 | 1047 | 1049 => self.alternate_screen = set,
+            47 | 1047 | 1049 => {
+                stack_apply(&mut self.alt_stack, mode, set);
+                self.alternate_screen = self.alt_stack.iter().any(|slot| slot.is_some());
+            }
             1000 => self.set_tracking(MouseTracking::Normal, set),
             1002 => self.set_tracking(MouseTracking::ButtonEvent, set),
             1003 => self.set_tracking(MouseTracking::AnyEvent, set),
@@ -194,21 +224,44 @@ impl InputModes {
         let state = match mode {
             1 => Some(self.cursor_keys_application),
             25 => Some(self.cursor_visible),
-            47 | 1047 | 1049 => Some(self.alternate_screen),
-            1000 => Some(self.tracking_stack.contains(&Some(MouseTracking::Normal))),
+            47 | 1047 | 1049 => Some(
+                self.alt_stack.contains(&Some(mode))
+                    || (self.alternate_screen && self.alt_stack.iter().all(|s| s.is_none())),
+            ),
+            // proof21: forged pub mouse fields desynced
+            // DECRQM from the encoder; the pub field is part
+            // of the state the encoder trusts, so report it.
+            1000 => Some(
+                self.tracking_stack.contains(&Some(MouseTracking::Normal))
+                    || self.mouse_tracking == MouseTracking::Normal,
+            ),
             1002 => Some(
                 self.tracking_stack
-                    .contains(&Some(MouseTracking::ButtonEvent)),
+                    .contains(&Some(MouseTracking::ButtonEvent))
+                    || self.mouse_tracking == MouseTracking::ButtonEvent,
             ),
-            1003 => Some(self.tracking_stack.contains(&Some(MouseTracking::AnyEvent))),
+            1003 => Some(
+                self.tracking_stack.contains(&Some(MouseTracking::AnyEvent))
+                    || self.mouse_tracking == MouseTracking::AnyEvent,
+            ),
             1004 => Some(self.focus_reporting),
-            1005 => Some(self.encoding_stack.contains(&Some(MouseEncoding::Utf8))),
-            1006 => Some(self.encoding_stack.contains(&Some(MouseEncoding::Sgr))),
+            1005 => Some(
+                self.encoding_stack.contains(&Some(MouseEncoding::Utf8))
+                    || self.mouse_encoding == MouseEncoding::Utf8,
+            ),
+            1006 => Some(
+                self.encoding_stack.contains(&Some(MouseEncoding::Sgr))
+                    || self.mouse_encoding == MouseEncoding::Sgr,
+            ),
             1007 => Some(self.alternate_scroll),
-            1015 => Some(self.encoding_stack.contains(&Some(MouseEncoding::Urxvt))),
+            1015 => Some(
+                self.encoding_stack.contains(&Some(MouseEncoding::Urxvt))
+                    || self.mouse_encoding == MouseEncoding::Urxvt,
+            ),
             1016 => Some(
                 self.encoding_stack
-                    .contains(&Some(MouseEncoding::SgrPixels)),
+                    .contains(&Some(MouseEncoding::SgrPixels))
+                    || self.mouse_encoding == MouseEncoding::SgrPixels,
             ),
             2004 => Some(self.bracketed_paste),
             2026 => Some(self.synchronized_output),

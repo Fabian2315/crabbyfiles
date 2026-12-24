@@ -741,11 +741,32 @@ fn representable(entry: &HistoryEntry, target: HistoryFormat) -> bool {
     if command.trim().is_empty() || command.ends_with(['\n', '\r']) {
         return false;
     }
+    // proof21: past the parser's command/line caps the entry
+    // reparsed truncated or not at all, while export_plan
+    // counted it representable.
+    if command.chars().take(MAX_COMMAND_CHARS + 1).count() > MAX_COMMAND_CHARS
+        || command.len() > MAX_LINE_BYTES.saturating_sub(64)
+    {
+        return false;
+    }
     match target {
-        HistoryFormat::Bash => !command.lines().any(|line| bash_timestamp(line).is_some()),
+        // proof21: bash plain has no multiline escaping in
+        // this parser; a two-line command reparsed as two
+        // entries. CR is stripped by the line reader.
+        HistoryFormat::Bash => {
+            !command.contains(['\n', '\r'])
+                && !command.lines().any(|line| bash_timestamp(line).is_some())
+        }
         HistoryFormat::ZshPlain | HistoryFormat::ZshExtended => {
+            // proof21: a line ending in an odd number of
+            // backslashes before an embedded newline renders
+            // an even count, which the parser reads as not a
+            // continuation: the command split in two.
             !command.contains('\u{83}')
-                && command.chars().rev().take_while(|c| *c == '\\').count() % 2 == 0
+                && !command.contains('\r')
+                && command
+                    .split('\n')
+                    .all(|line| line.chars().rev().take_while(|c| *c == '\\').count() % 2 == 0)
         }
         HistoryFormat::Fish => {
             !command.starts_with(char::is_whitespace)

@@ -463,7 +463,7 @@ fn classify(col: usize, token: &str) -> Option<Link> {
     if let Some(link) = msvc_path(col, token) {
         return Some(link);
     }
-    let (path, line_no, column) = split_line_col(token);
+    let (path, line_no, column) = split_line_col(token)?;
     if is_path(path) {
         return Some(Link {
             col,
@@ -480,7 +480,9 @@ fn classify(col: usize, token: &str) -> Option<Link> {
 fn bare_host_port(col: usize, token: &str) -> Option<Link> {
     let (host, rest) = if let Some(r) = token.strip_prefix('[') {
         let (addr, tail) = r.split_once(']')?;
-        if !addr.contains(':') {
+        // proof21: a real IPv6 literal, as valid_authority
+        // already required; [::::] linked as a URL.
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
         (format!("[{addr}]"), tail.strip_prefix(':')?)
@@ -529,6 +531,10 @@ fn bare_host_port(col: usize, token: &str) -> Option<Link> {
 fn msvc_path(col: usize, token: &str) -> Option<Link> {
     let inner = token.strip_suffix(')')?;
     let (path, nums) = inner.rsplit_once('(')?;
+    // proof21: an overflowing or zero line/col was consumed
+    // into the span but silently dropped to None; refuse the
+    // link instead of landing without its location.
+    let pos = |s: &str| s.parse::<usize>().ok().filter(|n| *n >= 1);
     let (line_no, column) = match nums.split_once(',') {
         Some((l, c))
             if !l.is_empty()
@@ -536,10 +542,10 @@ fn msvc_path(col: usize, token: &str) -> Option<Link> {
                 && l.bytes().all(|b| b.is_ascii_digit())
                 && c.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            (l.parse().ok(), c.parse().ok())
+            (Some(pos(l)?), Some(pos(c)?))
         }
         None if !nums.is_empty() && nums.bytes().all(|b| b.is_ascii_digit()) => {
-            (nums.parse().ok(), None)
+            (Some(pos(nums)?), None)
         }
         _ => return None,
     };
@@ -558,25 +564,28 @@ fn msvc_path(col: usize, token: &str) -> Option<Link> {
 
 /// Split `path:line:col` / `path:line` suffixes. A Windows drive
 /// colon (`C:\…`) is not a line suffix.
-fn split_line_col(token: &str) -> (&str, Option<usize>, Option<usize>) {
+fn split_line_col(token: &str) -> Option<(&str, Option<usize>, Option<usize>)> {
     let mut parts: Vec<&str> = token.rsplitn(3, ':').collect();
     parts.reverse();
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // proof21: overflowing/zero line:col refuses the link
+    // (None) instead of consuming the suffix and dropping it.
+    let pos = |s: &str| s.parse::<usize>().ok().filter(|n| *n >= 1);
     match parts.len() {
-        3 if numeric(parts[1]) && numeric(parts[2]) && !parts[0].is_empty() => (
+        3 if numeric(parts[1]) && numeric(parts[2]) && !parts[0].is_empty() => Some((
             // Rejoin: the path itself may contain the first colon
             // only via rsplitn(3) semantics when there were >2.
             &token[..token.len() - parts[1].len() - parts[2].len() - 2],
-            parts[1].parse().ok(),
-            parts[2].parse().ok(),
-        ),
+            Some(pos(parts[1])?),
+            Some(pos(parts[2])?),
+        )),
         _ => {
             if let Some((path, tail)) = token.rsplit_once(':') {
                 if numeric(tail) && !path.is_empty() && path.len() > 1 {
-                    return (path, tail.parse().ok(), None);
+                    return Some((path, Some(pos(tail)?), None));
                 }
             }
-            (token, None, None)
+            Some((token, None, None))
         }
     }
 }
@@ -724,12 +733,33 @@ pub fn is_openable_uri(uri: &str) -> bool {
     {
         // Authority must name a real host (proof15).
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        // proof21: password-bearing userinfo is not openable
+        // without the policy layer's confirmation.
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') {
+                return false;
+            }
+        }
         return valid_authority(authority);
     }
     if let Some(rest) = lower.strip_prefix("file://") {
-        return rest.starts_with('/') || rest.contains('/');
+        if !(rest.starts_with('/') || rest.contains('/')) {
+            return false;
+        }
+        // proof21: executable/network file URIs confirm first
+        // in link_policy; this predicate must not green-light
+        // them past that layer.
+        let plan = crate::link_policy::plan_link_open(uri, "");
+        return !plan
+            .risks
+            .contains(&crate::link_policy::Risk::FileExecutableOrNetwork);
     }
     if let Some(rest) = lower.strip_prefix("mailto:") {
+        // proof21: header-bearing mailto confirms first in
+        // link_policy (MailtoWithHeaders).
+        if rest.contains('?') {
+            return false;
+        }
         let address = rest.split('?').next().unwrap_or("");
         // Same address shape find_links requires: a@b and
         // a@b..co are not openable mail targets (proof 20).

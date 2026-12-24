@@ -209,9 +209,32 @@ fn normalise_c1_osc(text: &str) -> String {
 /// A clipboard tail past the hold cap is dropped
 /// incrementally: only the dropping state is carried, not
 /// its payload.
-fn scrub_partial(output: &str, final_chunk: bool, mut dropping: bool) -> (String, String, bool) {
+fn scrub_partial(
+    output: &str,
+    final_chunk: bool,
+    mut dropping: bool,
+) -> (String, String, bool, bool) {
     const WINDOW: usize = 64 * 1024;
     const HOLD_CAP: usize = 8192;
+    // proof21: an over-cap non-clipboard string tail was held
+    // whole and re-copied/rescanned every window (quadratic).
+    // Past the hold cap it streams: emitted window by window
+    // for a final chunk (scrub_osc52 pass-through), discarded
+    // window by window for the recorder (which latches
+    // truncation on the overlong flag), scanning only for the
+    // terminator/abort that ends the string.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stream {
+        None,
+        /// Inside an OSC (bel terminates) or DCS/APC/PM/SOS.
+        String {
+            bel: bool,
+        },
+        /// Inside a CSI parameter/intermediate run.
+        Csi,
+    }
+    let mut stream = Stream::None;
+    let mut overlong = false;
     let mut out = String::new();
     let mut pending = String::new();
     let mut offset = 0usize;
@@ -226,43 +249,75 @@ fn scrub_partial(output: &str, final_chunk: bool, mut dropping: bool) -> (String
         let is_final_window = end == output.len();
         let mut rest = &output[offset..end];
         offset = end;
-        if dropping {
-            // Inside an over-cap clipboard string: discard
-            // until its terminator or an aborting sequence.
+        if dropping || stream != Stream::None {
+            // Inside a dropped clipboard string, or streaming
+            // an over-cap string/CSI: scan only for its end.
             let bytes = rest.as_bytes();
             let mut resume = None;
+            let mut emit_upto = 0usize;
             let mut i = 0usize;
             while i < bytes.len() {
-                match bytes[i] {
-                    0x07 => {
-                        resume = Some(i + 1);
-                        break;
-                    }
-                    0x1b => {
-                        if bytes.get(i + 1) == Some(&b'\\') {
-                            resume = Some(i + 2);
-                        } else {
-                            resume = Some(i);
+                let done = match stream {
+                    Stream::Csi => match bytes[i] {
+                        0x40..=0x7E => Some((i + 1, i + 1)),
+                        0x1B | 0x18 | 0x1A => Some((i, i)),
+                        0x00..=0x1F => Some((i, i)),
+                        _ => None,
+                    },
+                    _ => match bytes[i] {
+                        0x07 if dropping || stream == Stream::String { bel: true } => {
+                            Some((i + 1, i + 1))
                         }
+                        0x1B => {
+                            if bytes.get(i + 1) == Some(&b'\\') {
+                                Some((i + 2, i + 2))
+                            } else if i + 1 == bytes.len() && !is_final_window {
+                                // Split terminator/abort: hold
+                                // the ESC for the next window.
+                                Some((i, i))
+                            } else {
+                                Some((i, i))
+                            }
+                        }
+                        0x18 | 0x1A => Some((i, i)),
+                        0xC2 if bytes.get(i + 1) == Some(&0x9C) => Some((i + 2, i + 2)),
+                        _ => None,
+                    },
+                };
+                match done {
+                    Some((emit, at)) => {
+                        emit_upto = emit;
+                        resume = Some(at);
                         break;
                     }
-                    0x18 | 0x1a => {
-                        resume = Some(i);
-                        break;
-                    }
-                    0xc2 if bytes.get(i + 1) == Some(&0x9c) => {
-                        resume = Some(i + 2);
-                        break;
-                    }
-                    _ => i += 1,
+                    None => i += 1,
                 }
             }
             match resume {
                 Some(at) => {
+                    if !dropping && final_chunk {
+                        out.push_str(&rest[..emit_upto]);
+                    }
+                    let held_esc = at < rest.len()
+                        && rest.as_bytes()[at] == 0x1B
+                        && emit_upto == at
+                        && at + 1 == rest.len()
+                        && !is_final_window;
                     dropping = false;
+                    stream = Stream::None;
+                    if held_esc {
+                        pending = "\u{1b}".to_string();
+                        if is_final_window {
+                            break;
+                        }
+                        continue;
+                    }
                     rest = &rest[at..];
                 }
                 None => {
+                    if !dropping && final_chunk {
+                        out.push_str(rest);
+                    }
                     if is_final_window {
                         break;
                     }
@@ -296,6 +351,23 @@ fn scrub_partial(output: &str, final_chunk: bool, mut dropping: bool) -> (String
                     // dropped from its start.
                 } else if is_final_window && final_chunk {
                     out.push_str(tail);
+                } else if tail.len() > HOLD_CAP && !is_final_window {
+                    // Over-cap string/CSI tail: stream it
+                    // (proof21) instead of holding it whole.
+                    let intro = tail.as_bytes().get(1).copied();
+                    stream = match intro {
+                        Some(b']') => Stream::String { bel: true },
+                        Some(b'P' | b'X' | b'^' | b'_') => Stream::String { bel: false },
+                        Some(b'[') => Stream::Csi,
+                        _ => Stream::None,
+                    };
+                    if stream == Stream::None {
+                        pending = tail.to_string();
+                    } else if final_chunk {
+                        out.push_str(tail);
+                    } else {
+                        overlong = true;
+                    }
                 } else {
                     pending = tail.to_string();
                 }
@@ -310,7 +382,7 @@ fn scrub_partial(output: &str, final_chunk: bool, mut dropping: bool) -> (String
             break;
         }
     }
-    (out, pending, dropping)
+    (out, pending, dropping, overlong)
 }
 
 /// Remove OSC 52 sequences (clipboard set/query) from output
@@ -466,10 +538,10 @@ impl Recorder {
         // so its payload cannot leak as text (proof 11).
         let mut combined = std::mem::take(&mut self.pending_output);
         combined.push_str(output);
-        let (scrubbed, tail, dropping) =
+        let (scrubbed, tail, dropping, overlong) =
             scrub_partial(&combined, false, self.pending_clipboard_drop);
         self.pending_clipboard_drop = dropping;
-        if tail.len() > 8192 {
+        if overlong || tail.len() > 8192 {
             // A non-clipboard string that never terminates
             // cannot be held forever; stop recording rather
             // than leak or grow — but keep the complete
@@ -557,13 +629,21 @@ impl Recorder {
     pub fn export_asciicast(&self) -> String {
         let mut out = String::new();
         let mut header = header_json(&self.header);
-        if self.truncated || self.dropped_events > 0 || !self.pending_output.is_empty() {
+        // proof21: mid-clipboard-string dropping state was
+        // invisible here and in summary(): both claimed a
+        // complete cast while output was being discarded.
+        if self.truncated
+            || self.dropped_events > 0
+            || !self.pending_output.is_empty()
+            || self.pending_clipboard_drop
+        {
             header.pop(); // closing brace
             header.push_str(&format!(
-                ",\"crabby_truncated\":{},\"crabby_dropped_events\":{},\"crabby_pending_bytes\":{}}}",
-                self.truncated,
+                ",\"crabby_truncated\":{},\"crabby_dropped_events\":{},\"crabby_pending_bytes\":{},\"crabby_pending_clipboard_drop\":{}}}",
+                self.truncated || self.pending_clipboard_drop,
                 self.dropped_events,
-                self.pending_output.len()
+                self.pending_output.len(),
+                self.pending_clipboard_drop
             ));
         }
         out.push_str(&header);
@@ -577,7 +657,7 @@ impl Recorder {
 
     pub fn summary(&self) -> CastSummary {
         let mut summary = summarize(&self.events);
-        summary.truncated = self.truncated;
+        summary.truncated = self.truncated || self.pending_clipboard_drop;
         summary.dropped_events = self.dropped_events;
         summary.pending_bytes = self.pending_output.len();
         summary
@@ -726,6 +806,16 @@ pub struct ParsedCast {
     pub events: Vec<CastEvent>,
     /// Event lines with unknown codes, skipped.
     pub skipped_events: usize,
+    /// The export declared itself truncated
+    /// (`crabby_truncated`): reimporting it previously kept
+    /// no trace, a round-trip false-ready (proof21).
+    pub truncated: bool,
+    /// Declared dropped-event count (`crabby_dropped_events`).
+    pub dropped_events: usize,
+    /// Declared held-tail bytes (`crabby_pending_bytes`).
+    pub pending_bytes: usize,
+    /// Declared mid-clipboard-string dropping state.
+    pub pending_clipboard_drop: bool,
 }
 
 /// Parse asciicast v2 text. Hostile-input discipline: total
@@ -740,7 +830,7 @@ pub fn parse_asciicast(text: &str) -> Result<ParsedCast, String> {
     }
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header_line = lines.next().ok_or("empty cast")?;
-    let header = parse_header(header_line)?;
+    let (header, declared) = parse_header(header_line)?;
     let mut events = Vec::new();
     let mut skipped = 0usize;
     let mut last_ms = 0u64;
@@ -766,6 +856,10 @@ pub fn parse_asciicast(text: &str) -> Result<ParsedCast, String> {
         header,
         events,
         skipped_events: skipped,
+        truncated: declared.0,
+        dropped_events: declared.1,
+        pending_bytes: declared.2,
+        pending_clipboard_drop: declared.3,
     })
 }
 
@@ -871,7 +965,7 @@ fn header_fields(line: &str) -> Option<Vec<(String, String)>> {
     }
 }
 
-fn parse_header(line: &str) -> Result<CastHeader, String> {
+fn parse_header(line: &str) -> Result<(CastHeader, (bool, usize, usize, bool)), String> {
     let line = line.trim();
     let fields = header_fields(line).ok_or("header is not a JSON object")?;
     // Duplicate keys are ambiguous evidence (which copy did
@@ -943,11 +1037,39 @@ fn parse_header(line: &str) -> Result<CastHeader, String> {
     };
     header.title = text_field("title")?;
     header.command = text_field("command")?;
+    // Declared truncation metadata (proof21): wrong-typed
+    // values refuse rather than defaulting to "complete".
+    let declared_bool = |key: &str| -> Result<bool, String> {
+        match get(key) {
+            None => Ok(false),
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(_) => Err(format!("header {key} is not a boolean")),
+        }
+    };
+    let declared_count = |key: &str, cap: i64| -> Result<usize, String> {
+        match get(key) {
+            None => Ok(0),
+            Some(_) => {
+                let value = integer(key).ok_or(format!("header {key} is not an integer"))?;
+                if !(0..=cap).contains(&value) {
+                    return Err(format!("header {key} out of range"));
+                }
+                Ok(value as usize)
+            }
+        }
+    };
+    let declared = (
+        declared_bool("crabby_truncated")?,
+        declared_count("crabby_dropped_events", MAX_EVENTS as i64)?,
+        declared_count("crabby_pending_bytes", MAX_RECORDING_BYTES as i64)?,
+        declared_bool("crabby_pending_clipboard_drop")?,
+    );
     // Env is intentionally not imported: replay does not need
     // the recorder's environment, and echoing it back into a
     // UI invites leaking whatever the file contains.
     header.env.clear();
-    Ok(header)
+    Ok((header, declared))
 }
 
 /// Parse a JSON string at the start of `input`; returns the

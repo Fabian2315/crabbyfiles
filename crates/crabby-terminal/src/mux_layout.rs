@@ -1333,41 +1333,75 @@ pub fn resize_pane(root: &mut Node, target: u32, dir: FocusDir, delta: i32) -> R
         .into_iter()
         .filter_map(|id| root.find(id).map(|r| (id, r)))
         .collect();
-    let mut next = root.clone();
-    if !resize_in(&mut next, target, dir, delta) {
-        return Err("no border to move in that direction".into());
-    }
-    relayout_inner(&mut next, area)?;
-    validate_tiling(&next)?;
-    // Partial-delta honesty (proof 20): the applied delta
-    // was clamped to neighbour slack (and nested relayout
-    // could shrink the leaf's gain further) while Ok
-    // claimed the full move. Refuse atomically unless the
-    // target leaf moved by exactly `delta`, and no leaf
-    // that met the minimum fell below it.
-    let after = next.find(target).map(axis_size).unwrap_or(before);
-    if after - before != delta {
-        return Err(format!(
-            "border can move {} cells, not {delta}",
-            after - before
-        ));
-    }
-    for (id, rect) in before_leaves {
-        if rect.w >= MIN_PANE_CELLS && rect.h >= MIN_PANE_CELLS {
-            if let Some(now) = next.find(id) {
-                if now.w < MIN_PANE_CELLS || now.h < MIN_PANE_CELLS {
-                    return Err(format!(
-                        "resize would leave pane {id} below the {MIN_PANE_CELLS}-cell minimum"
-                    ));
+    // proof21: try each ancestor border on the path, deepest
+    // first. The deepest border may only move partially
+    // (neighbour slack) while an ancestor border moves the
+    // target by exactly delta; proof20 refused outright
+    // instead of falling back.
+    fn collect_depths(node: &Node, target: u32, depth: usize, out: &mut Vec<usize>) {
+        if let Node::Split { children, .. } = node {
+            if node.find(target).is_some() {
+                out.push(depth);
+                for child in children {
+                    collect_depths(child, target, depth + 1, out);
                 }
             }
         }
     }
-    *root = next;
-    Ok(())
+    let mut depths = Vec::new();
+    collect_depths(root, target, 0, &mut depths);
+    let mut last_error = "no border to move in that direction".to_string();
+    for handle_depth in depths.iter().rev() {
+        let mut next = root.clone();
+        if !resize_in(&mut next, target, dir, delta, 0, *handle_depth) {
+            continue;
+        }
+        if let Err(e) = relayout_inner(&mut next, area) {
+            last_error = e;
+            continue;
+        }
+        if let Err(e) = validate_tiling(&next) {
+            last_error = e;
+            continue;
+        }
+        // Partial-delta honesty (proof 20): refuse unless the
+        // target leaf moved by exactly `delta`, and no leaf
+        // that met the minimum fell below it.
+        let after = next.find(target).map(axis_size).unwrap_or(before);
+        if after - before != delta {
+            last_error = format!("border can move {} cells, not {delta}", after - before);
+            continue;
+        }
+        let mut below_min = None;
+        for (id, rect) in &before_leaves {
+            if rect.w >= MIN_PANE_CELLS && rect.h >= MIN_PANE_CELLS {
+                if let Some(now) = next.find(*id) {
+                    if now.w < MIN_PANE_CELLS || now.h < MIN_PANE_CELLS {
+                        below_min = Some(*id);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(id) = below_min {
+            last_error =
+                format!("resize would leave pane {id} below the {MIN_PANE_CELLS}-cell minimum");
+            continue;
+        }
+        *root = next;
+        return Ok(());
+    }
+    Err(last_error)
 }
 
-fn resize_in(node: &mut Node, target: u32, dir: FocusDir, delta: i32) -> bool {
+fn resize_in(
+    node: &mut Node,
+    target: u32,
+    dir: FocusDir,
+    delta: i32,
+    depth: usize,
+    handle_depth: usize,
+) -> bool {
     let Node::Split {
         dir: node_dir,
         children,
@@ -1377,12 +1411,15 @@ fn resize_in(node: &mut Node, target: u32, dir: FocusDir, delta: i32) -> bool {
         return false;
     };
     let node_dir = *node_dir;
-    // Deepest container first: try children before handling
-    // at this level, so nested borders win.
-    for child in children.iter_mut() {
-        if child.find(target).is_some() && resize_in(child, target, dir, delta) {
-            return true;
+    if depth != handle_depth {
+        for child in children.iter_mut() {
+            if child.find(target).is_some()
+                && resize_in(child, target, dir, delta, depth + 1, handle_depth)
+            {
+                return true;
+            }
         }
+        return false;
     }
     let axis_matches = matches!(
         (node_dir, dir),
@@ -1568,6 +1605,12 @@ impl Session {
             return Err("cannot kill the last window of a session".into());
         }
         self.windows.remove(index);
+        // proof21: killing a window left of the active one
+        // must shift the index with it, not silently activate
+        // the next window.
+        if index < self.active_window {
+            self.active_window -= 1;
+        }
         if self.active_window >= self.windows.len() {
             self.active_window = self.windows.len() - 1;
         }

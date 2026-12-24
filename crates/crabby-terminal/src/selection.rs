@@ -373,11 +373,19 @@ impl Selection {
                 *truncated = true;
             }
             let take = width.min(MAX_EXTRACT_COLS);
-            // Charge the real skip: charging
-            // min(first_col, cap) undercounted the iterated
-            // prefix ~6x and the aggregate budget never
-            // tripped (proof 18).
-            let examined = first_col.saturating_add(take);
+            // Charge the real skip (proof 18), but only what
+            // iteration actually reaches (proof21): a short
+            // row at a huge first_col was charged first_col
+            // examined chars although skip() stops at the
+            // line end. Counting is capped at the budget.
+            let examined = line
+                .chars()
+                .take(
+                    first_col
+                        .saturating_add(take)
+                        .min(MAX_EXTRACT_EXAMINED_CHARS + 1),
+                )
+                .count();
             let row: String = line.chars().skip(first_col).take(take).collect();
             return (row.trim_end().to_string(), examined);
         }

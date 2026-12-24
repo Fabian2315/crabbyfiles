@@ -80,10 +80,22 @@ fn host_ok(host: &str) -> bool {
     // metacharacters, whitespace and controls are refused: the
     // host lands in argv and in firewall notes.
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return !inner.is_empty()
-            && inner
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'));
+        // proof21: a real IPv6 literal (optional %zone), not
+        // a charset check: [:], [%], [12345::] parsed ready.
+        let addr = match inner.split_once('%') {
+            Some((addr, zone)) => {
+                if zone.is_empty()
+                    || !zone
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+                {
+                    return false;
+                }
+                addr
+            }
+            None => inner,
+        };
+        return addr.parse::<std::net::Ipv6Addr>().is_ok();
     }
     host.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))

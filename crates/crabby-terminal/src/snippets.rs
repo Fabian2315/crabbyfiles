@@ -635,9 +635,12 @@ impl SnippetLibrary {
                 }
                 out.push_str(line);
             }
-            if !s.body.ends_with('\n') {
-                out.push('\n');
-            }
+            // proof21: exactly one record-terminator newline
+            // after the verbatim body, always. Previously a
+            // body ending in newlines lost them on reload
+            // (lines() + pop), turning a submit-twice body
+            // into unsubmitted text.
+            out.push('\n');
         }
         out
     }
@@ -722,10 +725,11 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
     while i < lines.len() {
         let line = lines[i];
         if line.trim() == "body:" {
-            // Body is verbatim to the end of the record; one
-            // trailing newline (the record terminator) is not
-            // part of it.
-            let mut text = lines[i + 1..]
+            // Body is verbatim to the end of the record; the
+            // writer's single terminator newline is not a
+            // line here (lines() already dropped it), so no
+            // trailing newline is popped (proof21).
+            let text = lines[i + 1..]
                 .iter()
                 .map(|line| {
                     // Inverse of to_text's separator escape.
@@ -738,9 +742,6 @@ fn parse_record(lines: &[&str]) -> Result<Snippet, String> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if text.ends_with('\n') {
-                text.pop();
-            }
             body = Some(text);
             break;
         }

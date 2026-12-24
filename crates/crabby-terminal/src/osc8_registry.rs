@@ -456,13 +456,12 @@ impl Osc8Registry {
                 a.start_row -= first_kept_row;
             }
         }
-        let live_groups: std::collections::HashSet<u64> =
-            self.spans.iter().map(|s| s.group).collect();
-        self.explicit_groups.retain(|_, g| {
-            live_groups.contains(g) || self.active.as_ref().map(|a| a.group) == Some(*g)
-        });
-        self.explicit_order
-            .retain(|k| self.explicit_groups.contains_key(k));
+        // proof21: explicit-group mappings are capped
+        // (MAX_EXPLICIT_GROUPS, oldest-first on open) and a
+        // zero-width link has no span: pruning mappings with
+        // no live span destroyed grouping on a no-op
+        // evict_before(0). Keep mappings; their URIs are
+        // interned live below so remapping preserves them.
         // Interned URIs evict with their spans (proof 20):
         // they previously accumulated to MAX_URIS and then
         // rejected every new link forever. Rebuild the
@@ -486,6 +485,16 @@ impl Osc8Registry {
         }
         if let Some(active) = &mut self.active {
             active.uri_id = intern_live(active.uri_id, &mut uris);
+        }
+        // Explicit-group URIs stay interned with their
+        // mappings (proof21).
+        let explicit_uri_ids: Vec<u32> = self
+            .explicit_groups
+            .keys()
+            .map(|(_, uri_id)| *uri_id)
+            .collect();
+        for uri_id in explicit_uri_ids {
+            intern_live(uri_id, &mut uris);
         }
         self.uri_index = uris
             .iter()
@@ -539,7 +548,9 @@ impl Osc8Registry {
             // match within a plausible terminal width; exact
             // spans keep their recorded end.
             let end = if s.col_end == usize::MAX / 2 {
-                SENTINEL_COL_CAP.max(s.col_start)
+                // proof21: a sentinel span starting past the
+                // cap matched nowhere, not even its start.
+                SENTINEL_COL_CAP.max(s.col_start.saturating_add(1))
             } else {
                 s.col_end
             };
@@ -863,8 +874,8 @@ mod tests {
                 uri: "mailto:alice@example.com?subject=hi",
                 scheme: SchemeClass::Mailto,
                 open_accepted: true,
-                openable: true,
-                rationale: "mailto with query headers",
+                openable: false,
+                rationale: "mailto with query headers refused (proof21 chief-call)",
             },
             // Dangerous / disallowed / unknown schemes (never clickable)
             Case {

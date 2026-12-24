@@ -520,6 +520,23 @@ impl Parser {
                     data.kinds.push((kind, true));
                     continue;
                 }
+                // proof21: a POSIX-shaped class that is not a
+                // known kind ([[:^alpha:]], [[:foo:]]) silently
+                // became a literal class; refuse it honestly.
+                let mut i = self.pos + 2;
+                if self.chars.get(i) == Some(&'^') {
+                    i += 1;
+                }
+                let name_start = i;
+                while self.chars.get(i).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    i += 1;
+                }
+                if i > name_start
+                    && self.chars.get(i) == Some(&':')
+                    && self.chars.get(i + 1) == Some(&']')
+                {
+                    return Err(err("unknown or negated POSIX character class", start));
+                }
             }
             let lo = match self.parse_class_char(start, &mut data)? {
                 Some(ch) => ch,

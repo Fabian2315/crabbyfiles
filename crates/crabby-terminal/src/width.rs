@@ -92,7 +92,12 @@ pub fn cluster_width(cluster: &str, ambiguous: Ambiguous) -> usize {
     };
     let rest: Vec<char> = chars.collect();
     let has_vs16 = rest.iter().any(|&c| c == '\u{FE0F}');
-    let has_zwj = rest.iter().any(|&c| c == '\u{200D}');
+    // proof21: a trailing ZWJ joins nothing; only a ZWJ
+    // followed by another scalar in the cluster is a join.
+    let has_zwj = rest
+        .iter()
+        .enumerate()
+        .any(|(i, &c)| c == '\u{200D}' && i + 1 < rest.len());
     let has_modifier = rest
         .iter()
         .any(|&c| (0x1F3FB..=0x1F3FF).contains(&(c as u32)));

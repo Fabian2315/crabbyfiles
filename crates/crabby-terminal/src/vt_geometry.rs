@@ -896,6 +896,19 @@ impl VtGeometry {
             }
             i += 1;
             if i > 512 {
+                // proof21: consume the rest of the sequence
+                // (params, intermediates, final) before
+                // refusing; returning mid-sequence resynced
+                // the remaining digits/final as printable text.
+                while i < rest.len() && (0x30..=0x3F).contains(&rest[i]) {
+                    i += 1;
+                }
+                while i < rest.len() && (0x20..=0x2F).contains(&rest[i]) {
+                    i += 1;
+                }
+                if i < rest.len() && (0x40..=0x7E).contains(&rest[i]) {
+                    i += 1;
+                }
                 self.ops_rejected = self.ops_rejected.saturating_add(1);
                 return (Outcome::Rejected, i);
             }

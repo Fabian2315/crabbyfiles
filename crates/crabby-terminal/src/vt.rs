@@ -658,6 +658,13 @@ impl Sequence {
                 | SequenceKind::Notification
                 | SequenceKind::HostCommand
                 | SequenceKind::OscOther
+                // proof21: OSC sequences classified Query
+                // (colour query), Mode (progress) or Sgr
+                // (text size) are string sequences too; their
+                // payload read as empty.
+                | SequenceKind::Query
+                | SequenceKind::Mode
+                | SequenceKind::Sgr
                 | SequenceKind::Dcs
                 | SequenceKind::Apc
                 | SequenceKind::StringOther

@@ -32,7 +32,7 @@
 //! and answers colour queries from [`HostColors`].
 
 use crate::color_scheme::Rgb;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 /// Title cap (chars) after sanitising.
 pub const MAX_TITLE_CHARS: usize = 128;
@@ -481,8 +481,12 @@ fn notification_is_valid(notification: &Notification) -> bool {
     match &notification.id {
         None => true,
         Some(id) => {
+            // Byte-length guard first: a forged mega-id was
+            // counted whole before the <=64 check rejected it
+            // (proof 21). 64 chars are at most 256 bytes.
             !id.is_empty()
-                && id.chars().count() <= 64
+                && id.len() <= 256
+                && id.chars().take(65).count() <= 64
                 && !id
                     .chars()
                     .any(|c| c.is_control() || c.is_whitespace() || is_hidden_format(c))
@@ -540,6 +544,12 @@ pub struct NotificationGate {
     /// string size, and the store is large enough that
     /// rotation cannot evict an unexpired identity.
     recent: VecDeque<((u64, u64), u64)>,
+    /// Membership mirror of `recent` (proof 21): duplicate
+    /// lookup and expiry were O(store) per evaluate, so a
+    /// distinct-critical fill was quadratic. Timestamps in
+    /// `recent` are non-decreasing (high-water clock), so
+    /// expiry pops from the front.
+    recent_ids: HashSet<(u64, u64)>,
     /// Highest clock reading seen; a clock stepping backwards
     /// must not freeze the rate/coalesce windows.
     high_water_ms: u64,
@@ -554,6 +564,7 @@ impl Default for NotificationGate {
             max_per_window: DEFAULT_MAX_PER_WINDOW,
             sent_ms: VecDeque::new(),
             recent: VecDeque::new(),
+            recent_ids: HashSet::new(),
             high_water_ms: 0,
             refused: 0,
         }
@@ -586,8 +597,14 @@ impl NotificationGate {
         // store is bounded by refusing new identities when
         // full of unexpired ones, never by evicting — eviction
         // let a 17-identity rotation defeat coalescing.
-        self.recent
-            .retain(|(_, at)| now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS);
+        while let Some((identity, at)) = self.recent.front() {
+            if now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS {
+                break;
+            }
+            let identity = *identity;
+            self.recent.pop_front();
+            self.recent_ids.remove(&identity);
+        }
         let refusal = if !notification_is_valid(notification) {
             Some(NotificationRefusal::Invalid)
         } else if !self.enabled {
@@ -614,18 +631,19 @@ impl NotificationGate {
                 if notification.urgency != Urgency::Critical {
                     self.sent_ms.push_back(now_ms);
                 }
-                self.recent
-                    .push_back((notification_identity(notification), now_ms));
+                let identity = notification_identity(notification);
+                self.recent_ids.insert(identity);
+                self.recent.push_back((identity, now_ms));
                 Ok(())
             }
         }
     }
 
-    fn is_duplicate(&self, notification: &Notification, now_ms: u64) -> bool {
-        let identity = notification_identity(notification);
-        self.recent.iter().any(|(stored, at)| {
-            *stored == identity && now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS
-        })
+    fn is_duplicate(&self, notification: &Notification, _now_ms: u64) -> bool {
+        // Expiry already ran at the top of evaluate(), so
+        // membership alone decides.
+        self.recent_ids
+            .contains(&notification_identity(notification))
     }
 
     fn sent_in_window(&mut self, now_ms: u64) -> usize {

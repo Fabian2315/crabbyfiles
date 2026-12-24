@@ -153,29 +153,42 @@ impl CommandReport {
     /// counts are clamped to the report's own total and
     /// the permille to 1000 (proof 16).
     pub fn summary(&self) -> String {
-        let success = match self.success_permille {
-            Some(p) => {
-                let p = p.min(1000);
-                format!("{}.{}% success", p / 10, p % 10)
-            }
-            None => "no exit codes reported".into(),
+        // proof21: counts were clamped to total independently
+        // (their sum could exceed it) and the forged permille
+        // / durations echoed verbatim, so a report could read
+        // "0 succeeded, 10 failed (100.0% success)". Clamp
+        // sequentially, derive the permille from the clamped
+        // counts, and bound durations by max_ms.
+        let succeeded = self.succeeded.min(self.total);
+        let failed = self.failed.min(self.total - succeeded);
+        let unknown = self.unknown_exit.min(self.total - succeeded - failed);
+        let known = succeeded + failed;
+        let success = if known > 0 {
+            let p = (succeeded as u64 * 1000 / known as u64) as u32;
+            format!("{}.{}% success", p / 10, p % 10)
+        } else {
+            "no exit codes reported".into()
         };
         let duration = match &self.durations {
-            Some(d) => format!(
-                ", median {} ms, p90 {} ms, {} slow",
-                d.median_ms,
-                d.p90_ms,
-                self.slow_blocks.len().min(self.total)
-            ),
+            Some(d) => {
+                let median = d.median_ms.min(d.max_ms);
+                let p90 = d.p90_ms.clamp(median, d.max_ms.max(median));
+                format!(
+                    ", median {} ms, p90 {} ms, {} slow",
+                    median,
+                    p90,
+                    self.slow_blocks.len().min(self.total).min(d.count)
+                )
+            }
             None => String::new(),
         };
         let mut text = format!(
             "{} command(s): {} succeeded, {} failed, {} unknown exit ({}){}; \
              longest failure streak {}, current {}",
             self.total,
-            self.succeeded.min(self.total),
-            self.failed.min(self.total),
-            self.unknown_exit.min(self.total),
+            succeeded,
+            failed,
+            unknown,
             success,
             duration,
             self.longest_failure_streak.min(self.total),
