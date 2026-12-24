@@ -152,7 +152,10 @@ pub fn pendulum_bph18(period_s: f64) -> Option<f64> {
     if !positive18(period_s, 3_600.0) {
         return None;
     }
-    Some(7_200.0 / period_s)
+    // Subnormal periods overflow the reciprocal: refuse
+    // instead of reporting Some(inf) (proof round 12).
+    let bph = 7_200.0 / period_s;
+    bph.is_finite().then_some(bph)
 }
 
 /// Circular-error factor: a pendulum swinging with
@@ -182,7 +185,11 @@ pub fn rate_secs_per_day18(period_ratio: f64) -> Option<f64> {
     if !positive18(period_ratio, 1e6) {
         return None;
     }
-    Some(86_400.0 * (1.0 / period_ratio - 1.0))
+    // (1 - ratio)/ratio: no reciprocal-minus-one
+    // cancellation near ratio 1, and a subnormal ratio
+    // refuses instead of reporting Some(inf).
+    let rate = 86_400.0 * (1.0 - period_ratio) / period_ratio;
+    rate.is_finite().then_some(rate)
 }
 
 /// Rate change (s/day) from a fractional length change:
@@ -191,7 +198,10 @@ pub fn rate_from_length_frac18(frac: f64) -> Option<f64> {
     if !finite_in18(frac, -0.99, 1e6) {
         return None;
     }
-    rate_secs_per_day18((1.0 + frac).sqrt())
+    // 86400 * (1/sqrt(1+frac) - 1) via log1p/expm1:
+    // 1 + frac cancels for tiny frac, reading a real
+    // rate change as exactly zero.
+    Some(86_400.0 * (-0.5 * frac.ln_1p()).exp_m1())
 }
 
 /// Thermal rate error (s/day) for a pendulum rod with
@@ -237,9 +247,9 @@ pub fn length_frac_to_correct18(rate_s_per_day: f64) -> Option<f64> {
     }
     // Displayed rate r means period ratio q with
     // r = 86400(1/q - 1); correcting needs period scaled by
-    // 1/q, i.e. length scaled by 1/q^2.
-    let q = 1.0 / (1.0 + rate_s_per_day / 86_400.0);
-    Some(1.0 / (q * q) - 1.0)
+    // 1/q, i.e. length scaled by 1/q^2 = (1 + r/86400)^2.
+    // log1p/expm1 keeps tiny rates from cancelling to 0.
+    Some((2.0 * (rate_s_per_day / 86_400.0).ln_1p()).exp_m1())
 }
 
 /// Rating-nut turns to correct a rate error: positive turns
@@ -266,7 +276,15 @@ pub fn amplitude_decay_q18(a_start: f64, a_end: f64, cycles: f64) -> Option<f64>
     if !positive18(cycles, 1e9) {
         return None;
     }
-    Some(std::f64::consts::PI * cycles / (a_start / a_end).ln())
+    // ln(a_start/a_end) without forming the ratio, which
+    // overflows to inf (Q = 0) for extreme decays;
+    // log1p form when the ratio is near 1.
+    let log_ratio = if a_start <= 2.0 * a_end {
+        ((a_start - a_end) / a_end).ln_1p()
+    } else {
+        a_start.ln() - a_end.ln()
+    };
+    Some(std::f64::consts::PI * cycles / log_ratio)
 }
 
 // ---------- horology: balance & escapement ----------
@@ -293,7 +311,8 @@ pub fn beat_interval18(bph: f64) -> Option<f64> {
     if !positive18(bph, 1e7) {
         return None;
     }
-    Some(3_600.0 / bph)
+    let interval = 3_600.0 / bph;
+    interval.is_finite().then_some(interval)
 }
 
 /// Signed beat error in milliseconds from alternating
@@ -386,16 +405,30 @@ pub fn gear_train_ratio18(pairs: &[GearPair18]) -> Option<(i128, i128)> {
     if pairs.is_empty() || pairs.len() > MAX_GEAR_PAIRS18 {
         return None;
     }
-    let (mut num, mut den): (i128, i128) = (1, 1);
-    for p in pairs {
-        if !valid_pair18(p) {
-            return None;
+    if pairs.iter().any(|p| !valid_pair18(p)) {
+        return None;
+    }
+    // Cancel every driver against every driven before
+    // multiplying anything: reducing only the running
+    // fraction made the ordering alone overflow i128 for
+    // an exact 1:1 train (seven 1e6:1 meshes, then seven
+    // 1:1e6). At most 64 pairs, so the pairwise gcd scan
+    // is bounded and small.
+    let mut drivers: Vec<i128> = pairs.iter().map(|p| p.driver as i128).collect();
+    let mut drivens: Vec<i128> = pairs.iter().map(|p| p.driven as i128).collect();
+    for driver in &mut drivers {
+        for driven in &mut drivens {
+            let g = gcd128_18(*driver, *driven).max(1);
+            *driver /= g;
+            *driven /= g;
         }
-        num = num.checked_mul(p.driver as i128)?;
-        den = den.checked_mul(p.driven as i128)?;
-        let g = gcd128_18(num, den).max(1);
-        num /= g;
-        den /= g;
+    }
+    let (mut num, mut den): (i128, i128) = (1, 1);
+    for driver in drivers {
+        num = num.checked_mul(driver)?;
+    }
+    for driven in drivens {
+        den = den.checked_mul(driven)?;
     }
     Some((num, den))
 }
@@ -587,23 +620,38 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
         .iter()
         .map(|&(t, _)| (t as i128 - t0 as i128) as f64 / 86_400.0)
         .collect();
-    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+    // Centered sums. The uncentered normal equations
+    // (n*Sxx - Sx^2, n*Sxy - Sx*Sy) cancel catastrophically
+    // when the errors carry a large common offset: a
+    // 0.01 s/day slope on a 1e9 s offset was lost in the
+    // ~1e9-magnitude cross terms. Shifting y by the first
+    // observation and centering both axes on their means
+    // keeps every accumulated term at the scale of the
+    // variation, not the offset.
+    let y0 = pts[0].1;
+    let mean_x = xs.iter().sum::<f64>() / n;
+    let mean_dy = pts.iter().map(|&(_, y)| y - y0).sum::<f64>() / n;
+    let (mut sxx, mut sxy) = (0.0, 0.0);
     for (i, &(_, y)) in pts.iter().enumerate() {
-        sx += xs[i];
-        sy += y;
-        sxx += xs[i] * xs[i];
-        sxy += xs[i] * y;
+        let dx = xs[i] - mean_x;
+        sxx += dx * dx;
+        sxy += dx * ((y - y0) - mean_dy);
     }
-    let denom = n * sxx - sx * sx;
-    if denom <= 0.0 || !denom.is_finite() {
+    if sxx <= 0.0 || !sxx.is_finite() || !sxy.is_finite() {
         return None;
     }
-    let slope = (n * sxy - sx * sy) / denom;
-    let intercept = (sy - slope * sx) / n;
+    let slope = sxy / sxx;
+    // Fitted error at x = 0 (the first observation).
+    let intercept = y0 + (mean_dy - slope * mean_x);
     let mut ss = 0.0;
     for (i, &(_, y)) in pts.iter().enumerate() {
-        let r = y - (intercept + slope * xs[i]);
+        // Residual in shifted/centered coordinates, so a
+        // large common offset does not cancel here either.
+        let r = ((y - y0) - mean_dy) - slope * (xs[i] - mean_x);
         ss += r * r;
+    }
+    if !slope.is_finite() || !intercept.is_finite() || !ss.is_finite() {
+        return None;
     }
     let mean_variation = if pts.len() >= 3 {
         let mut daily: Vec<f64> = Vec::new();
@@ -616,8 +664,17 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
         if daily.is_empty() {
             None
         } else {
-            let mean = daily.iter().sum::<f64>() / daily.len() as f64;
-            Some(daily.iter().map(|d| (d - mean).abs()).sum::<f64>() / daily.len() as f64)
+            // Shift by the first daily rate before averaging,
+            // for the same offset-cancellation reason.
+            let shift = daily[0];
+            let mean_shift = daily.iter().map(|d| d - shift).sum::<f64>() / daily.len() as f64;
+            Some(
+                daily
+                    .iter()
+                    .map(|d| ((d - shift) - mean_shift).abs())
+                    .sum::<f64>()
+                    / daily.len() as f64,
+            )
         }
     } else {
         None
@@ -631,23 +688,46 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
     })
 }
 
+/// Whether a (possibly hand-built) fit could have come
+/// from [`fit_rate18`]: field ranges are generous margins
+/// over what that function can produce from observations
+/// with |error| <= 1e9 s at distinct instants at least a
+/// second apart (rate at most ~7.8e15 s/day, intercept at
+/// most ~6.5e10 s, RMS residual at most 1e9 s, mean
+/// variation at most ~3.5e14 s/day). A forged fit outside
+/// them — e.g. a 1e308 s/day rate, which projected to
+/// `Some(inf)` — is refused by every reader instead of
+/// being extrapolated.
+fn valid_rate_fit18(fit: &RateFit18) -> bool {
+    (2..=MAX_RATE_OBS18).contains(&fit.observations)
+        && finite_in18(fit.rate_s_per_day, -1e16, 1e16)
+        && finite_in18(fit.error_at_first_secs, -1e12, 1e12)
+        && finite_in18(fit.rms_residual_secs, 0.0, 2e9)
+        && match fit.mean_variation_s_per_day {
+            None => true,
+            Some(variation) => fit.observations >= 3 && finite_in18(variation, 0.0, 1e15),
+        }
+}
+
 /// Projected clock error (seconds) `days` after the first
 /// observation, from a rate fit.
 pub fn project_error18(fit: &RateFit18, days: f64) -> Option<f64> {
-    if !finite_in18(days, -1e7, 1e7)
-        || !fit.rate_s_per_day.is_finite()
-        || !fit.error_at_first_secs.is_finite()
-    {
+    if !finite_in18(days, -1e7, 1e7) || !valid_rate_fit18(fit) {
         return None;
     }
-    Some(fit.error_at_first_secs + fit.rate_s_per_day * days)
+    let projected = fit.error_at_first_secs + fit.rate_s_per_day * days;
+    if projected.is_finite() {
+        Some(projected)
+    } else {
+        None
+    }
 }
 
 /// Days from the first observation until the projected
 /// error crosses zero (`None` if the rate is zero or the
 /// crossing is in the past).
 pub fn days_until_zero_error18(fit: &RateFit18) -> Option<f64> {
-    if !fit.rate_s_per_day.is_finite() || fit.rate_s_per_day == 0.0 {
+    if !valid_rate_fit18(fit) || fit.rate_s_per_day == 0.0 {
         return None;
     }
     let d = -fit.error_at_first_secs / fit.rate_s_per_day;
@@ -950,11 +1030,15 @@ pub fn next_aztec_reading18(
     let first = anchor_days.checked_add(offset)?;
     // Advance by whole Calendar Rounds to reach `from`.
     let diff = from_days.checked_sub(first)?;
-    let rounds = if diff <= 0 {
-        diff.div_euclid(CALENDAR_ROUND_DAYS18)
-    } else {
-        (diff + CALENDAR_ROUND_DAYS18 - 1) / CALENDAR_ROUND_DAYS18
-    };
+    // Ceiling division for every sign: `first` may lie after
+    // `from` (rounds 0 or negative when a whole round fits
+    // before it), and an occurrence exactly at `from` must
+    // be chosen, not one round either side (proof round 7:
+    // the old `diff <= 0` branch returned a date 52 years
+    // before `from` for the day before the anchor).
+    let rounds = (diff as i128 + CALENDAR_ROUND_DAYS18 as i128 - 1)
+        .div_euclid(CALENDAR_ROUND_DAYS18 as i128);
+    let rounds = i64::try_from(rounds).ok()?;
     let target = first.checked_add(rounds.checked_mul(CALENDAR_ROUND_DAYS18)?)?;
     date_from_days18(target)
 }
@@ -1101,6 +1185,8 @@ impl Pawukon18 {
             || self.pancawara >= 5
             || self.wuku != (self.position / 7) as usize
             || self.saptawara != (self.position % 7) as usize
+            || self.pancawara != ((self.position + 1) % 5) as usize
+            || self.neptu != SAPTA_NEPTU18[self.saptawara] + PANCA_NEPTU18[self.pancawara]
         {
             return None;
         }
@@ -1349,11 +1435,20 @@ pub fn transits_between18(
     }
     let mut epoch = nearest_epoch18(eph, start_unix)?;
     // Step back while the previous transit is still inside.
-    while let Some(t) = transit_time18(eph, epoch - 1) {
-        if t >= start_unix {
-            epoch -= 1;
-        } else {
-            break;
+    // Bounded: with a period below the f64 spacing at t0,
+    // transit_time rounds to the same instant for ~1e9
+    // epochs and an unbounded scan is amplification.
+    let mut stepped = 0usize;
+    while let Some(prev) = epoch.checked_sub(1) {
+        match transit_time18(eph, prev) {
+            Some(t) if t >= start_unix => {
+                epoch = prev;
+                stepped += 1;
+                if stepped > MAX_TRANSITS18 {
+                    return None;
+                }
+            }
+            _ => break,
         }
     }
     let mut out = Vec::new();
@@ -1380,7 +1475,7 @@ pub fn transit_phase18(eph: &TransitEphemeris18, unix: f64) -> Option<f64> {
         return None;
     }
     let p = ((unix - eph.t0_unix) / eph.period_secs).rem_euclid(1.0);
-    Some(p)
+    (p.is_finite() && (0.0..1.0).contains(&p)).then_some(p)
 }
 
 /// Signed seconds from `unix` to the nearest mid-transit
@@ -1423,31 +1518,47 @@ pub fn fit_ephemeris18(timed: &[TimedTransit18]) -> Option<EphemerisFit18> {
     if timed.len() < 2 || timed.len() > MAX_TIMED_TRANSITS18 {
         return None;
     }
+    if timed.iter().any(|t| !valid_timed18(t)) {
+        return None;
+    }
+    // Centre on the first point and scale weights by the
+    // smallest sigma: uncentred normal equations cancel
+    // to denom 0 at epoch ~1e9, and 1/sigma^2 overflows
+    // for tiny sigma. Variances below undo both shifts.
+    let x0 = timed[0].epoch as f64;
+    let y0 = timed[0].unix;
+    let sigma_ref = timed
+        .iter()
+        .map(|t| t.sigma_secs)
+        .fold(f64::INFINITY, f64::min);
     let (mut sw, mut swx, mut swy, mut swxx, mut swxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for t in timed {
-        if !valid_timed18(t) {
-            return None;
-        }
-        let w = 1.0 / (t.sigma_secs * t.sigma_secs);
-        let x = t.epoch as f64;
+        let ratio = sigma_ref / t.sigma_secs;
+        let w = ratio * ratio;
+        let x = t.epoch as f64 - x0;
+        let y = t.unix - y0;
         sw += w;
         swx += w * x;
-        swy += w * t.unix;
+        swy += w * y;
         swxx += w * x * x;
-        swxy += w * x * t.unix;
+        swxy += w * x * y;
     }
     let denom = sw * swxx - swx * swx;
     if denom <= 0.0 || !denom.is_finite() {
         return None;
     }
     let period = (sw * swxy - swx * swy) / denom;
-    let t0 = (swy - period * swx) / sw;
+    let intercept = (swy - period * swx) / sw;
+    let t0 = y0 + intercept - period * x0;
     if !positive18(period, 1e12) || !t0.is_finite() {
         return None;
     }
-    let var_t0 = swxx / denom;
-    let var_p = sw / denom;
-    let cov = -swx / denom;
+    let ref2 = sigma_ref * sigma_ref;
+    let var_p = ref2 * sw / denom;
+    let var_intercept = ref2 * swxx / denom;
+    let cov_intercept = -ref2 * swx / denom;
+    let var_t0 = (var_intercept + x0 * x0 * var_p - 2.0 * x0 * cov_intercept).max(0.0);
+    let cov = cov_intercept - x0 * var_p;
     let eph = TransitEphemeris18 {
         t0_unix: t0,
         period_secs: period,
@@ -1457,6 +1568,15 @@ pub fn fit_ephemeris18(timed: &[TimedTransit18]) -> Option<EphemerisFit18> {
         let model = transit_time18(&eph, t.epoch)?;
         let r = (t.unix - model) / t.sigma_secs;
         chi2 += r * r;
+    }
+    // Absurdly small sigmas overflow chi2 to inf even for
+    // an exact fit (rounding-level residuals); saturate
+    // chi2 at f64::MAX instead of reporting Some(inf) or
+    // refusing a good fit (proof 14; proof 11 pinned the
+    // exact-fit case). Non-finite variances still refuse.
+    let chi2 = chi2.min(f64::MAX);
+    if !var_t0.is_finite() || !var_p.is_finite() || !cov.is_finite() {
+        return None;
     }
     Some(EphemerisFit18 {
         ephemeris: eph,
@@ -1476,6 +1596,12 @@ pub fn predicted_transit_sigma18(fit: &EphemerisFit18, epoch: i64) -> Option<f64
         || !fit.t0_sigma_secs.is_finite()
         || !fit.period_sigma_secs.is_finite()
         || !fit.covariance.is_finite()
+        // Forged fits: sigmas are non-negative and the
+        // covariance cannot exceed the sigma product
+        // (Cauchy-Schwarz); squaring hid both (proof 14).
+        || fit.t0_sigma_secs < 0.0
+        || fit.period_sigma_secs < 0.0
+        || fit.covariance.abs() > fit.t0_sigma_secs * fit.period_sigma_secs
     {
         return None;
     }
@@ -1572,12 +1698,21 @@ pub fn fit_quadratic_ephemeris18(timed: &[TimedTransit18]) -> Option<QuadraticFi
     }
     let centre = timed.iter().map(|t| t.epoch as f64).sum::<f64>() / timed.len() as f64;
     // Normal equations for basis [1, u, u^2], u = epoch-centre.
+    // Weights are scaled by the smallest sigma: the raw
+    // 1/sigma^2 overflows for sigma below ~1e-154 although
+    // the fit itself is perfectly tame. A common weight
+    // factor does not change the solution.
+    let sigma_min = timed
+        .iter()
+        .map(|t| t.sigma_secs)
+        .fold(f64::INFINITY, f64::min);
     let mut ata = vec![vec![0.0; 3]; 3];
     let mut atb = vec![0.0; 3];
     for t in timed {
         let u = t.epoch as f64 - centre;
         let basis = [1.0, u, u * u];
-        let w = 1.0 / (t.sigma_secs * t.sigma_secs);
+        let ratio = sigma_min / t.sigma_secs;
+        let w = ratio * ratio;
         for i in 0..3 {
             for j in 0..3 {
                 ata[i][j] += w * basis[i] * basis[j];
@@ -1600,6 +1735,8 @@ pub fn fit_quadratic_ephemeris18(timed: &[TimedTransit18]) -> Option<QuadraticFi
         let r = (t.unix - model) / t.sigma_secs;
         chi2 += r * r;
     }
+    // Saturate like the linear fit (see above).
+    let chi2 = chi2.min(f64::MAX);
     Some(QuadraticFit18 {
         t0_unix: t0,
         period_secs: period,
@@ -1772,14 +1909,18 @@ fn valid_samples18(samples: &[TimeSample18]) -> Option<(f64, f64)> {
     if samples.len() < 4 || samples.len() > MAX_SPECTRAL_SAMPLES18 {
         return None;
     }
+    // Mean centred on the first sample: a plain sum at
+    // magnitude 1e12 rounds at ulp(offset) and inflates
+    // the variance computed around it.
+    let shift = samples[0].y;
     let mut mean = 0.0;
     for s in samples {
         if !finite_in18(s.t, -1e12, 1e12) || !finite_in18(s.y, -1e12, 1e12) {
             return None;
         }
-        mean += s.y;
+        mean += s.y - shift;
     }
-    mean /= samples.len() as f64;
+    let mean = shift + mean / samples.len() as f64;
     let mut var = 0.0;
     for s in samples {
         var += (s.y - mean) * (s.y - mean);
@@ -1919,9 +2060,17 @@ pub fn false_alarm_prob18(power: f64, independent_freqs: f64) -> Option<f64> {
     if !finite_in18(power, 0.0, 1e9) || !positive18(independent_freqs, 1e12) {
         return None;
     }
-    let p_single = (-power).exp();
-    // 1 - (1-p)^M, computed stably for small p*M.
-    let fap = -((independent_freqs * (1.0 - p_single).ln()).exp_m1());
+    // 1 - (1-p)^M with p = exp(-power). ln(1-p) must not
+    // be formed as ln(1 - exp(-power)) directly: for tiny
+    // power exp(-power) rounds to 1 and the whole result
+    // vanishes (proof round 7). For large power the expm1
+    // form rounds the other way, so switch forms.
+    let ln_1mp = if power < 0.5 {
+        (-(-power).exp_m1()).ln()
+    } else {
+        (-(-power).exp()).ln_1p()
+    };
+    let fap = -((independent_freqs * ln_1mp).exp_m1());
     Some(fap.clamp(0.0, 1.0))
 }
 
@@ -1981,10 +2130,17 @@ pub fn phase_fold18(samples: &[TimeSample18], period: f64, epoch: f64) -> Option
     if !positive18(period, 1e12) || !finite_in18(epoch, -1e12, 1e12) {
         return None;
     }
-    let mut out: Vec<(f64, f64)> = samples
-        .iter()
-        .map(|s| (((s.t - epoch) / period).rem_euclid(1.0), s.y))
-        .collect();
+    // A non-finite quotient (tiny period, distant epoch)
+    // has no meaningful phase; refuse rather than emit
+    // NaN phases that sort arbitrarily.
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(samples.len());
+    for s in samples {
+        let quotient = (s.t - epoch) / period;
+        if !quotient.is_finite() {
+            return None;
+        }
+        out.push((quotient.rem_euclid(1.0), s.y));
+    }
     out.sort_by(|a, b| cmp_f64_18(a.0, b.0));
     Some(out)
 }
@@ -2011,14 +2167,35 @@ pub fn binned_fold18(
         return None;
     }
     let folded = phase_fold18(samples, period, epoch)?;
+    let bin_of = |phase: f64| ((phase * n_bins as f64) as usize).min(n_bins - 1);
+    // Two-pass, centred on each bin's first sample:
+    // E[y^2] - mean^2 cancels to sem 0 for tight bins at
+    // a large offset (samples 2^-12 apart at 1e12).
+    let mut shifts = vec![0.0; n_bins];
     let mut sums = vec![0.0; n_bins];
-    let mut sums2 = vec![0.0; n_bins];
     let mut counts = vec![0usize; n_bins];
-    for (phase, y) in folded {
-        let bin = ((phase * n_bins as f64) as usize).min(n_bins - 1);
-        sums[bin] += y;
-        sums2[bin] += y * y;
+    for &(phase, y) in &folded {
+        let bin = bin_of(phase);
+        if counts[bin] == 0 {
+            shifts[bin] = y;
+        }
+        sums[bin] += y - shifts[bin];
         counts[bin] += 1;
+    }
+    let means: Vec<f64> = (0..n_bins)
+        .map(|bin| {
+            if counts[bin] == 0 {
+                0.0
+            } else {
+                shifts[bin] + sums[bin] / counts[bin] as f64
+            }
+        })
+        .collect();
+    let mut m2 = vec![0.0; n_bins];
+    for &(phase, y) in &folded {
+        let bin = bin_of(phase);
+        let d = y - means[bin];
+        m2[bin] += d * d;
     }
     let mut out = Vec::with_capacity(n_bins);
     for bin in 0..n_bins {
@@ -2026,14 +2203,12 @@ pub fn binned_fold18(
         let (mean, sem) = if count == 0 {
             (0.0, 0.0)
         } else {
-            let mean = sums[bin] / count as f64;
             let sem = if count > 1 {
-                let var = (sums2[bin] / count as f64 - mean * mean).max(0.0);
-                (var / count as f64).sqrt()
+                ((m2[bin] / count as f64) / count as f64).sqrt()
             } else {
                 0.0
             };
-            (mean, sem)
+            (means[bin], sem)
         };
         out.push(PhaseBin18 {
             phase_centre: (bin as f64 + 0.5) / n_bins as f64,
@@ -2259,10 +2434,6 @@ fn valid_flow_jobs18(jobs: &[FlowJob18]) -> Option<usize> {
     Some(machines)
 }
 
-fn job_index18(jobs: &[FlowJob18], id: u32) -> Option<usize> {
-    jobs.iter().position(|j| j.id == id)
-}
-
 /// Completion-time matrix for a permutation order (job ids
 /// in sequence): `result[i][m]` is when the i-th job
 /// finishes on machine m. The order must be a permutation
@@ -2277,9 +2448,11 @@ pub fn flowshop_completion18(jobs: &[FlowJob18], order: &[u32]) -> Option<Vec<Ve
     if seen.windows(2).any(|w| w[0] == w[1]) {
         return None;
     }
+    let index_map: std::collections::HashMap<u32, usize> =
+        jobs.iter().enumerate().map(|(i, j)| (j.id, i)).collect();
     let mut rows: Vec<Vec<i64>> = Vec::with_capacity(order.len());
     for (i, &id) in order.iter().enumerate() {
-        let job = &jobs[job_index18(jobs, id)?];
+        let job = &jobs[*index_map.get(&id)?];
         let mut row = vec![0i64; machines];
         for m in 0..machines {
             let prev_job = if i == 0 { 0 } else { rows[i - 1][m] };
@@ -2306,11 +2479,25 @@ pub fn johnson_order18(jobs: &[FlowJob18]) -> Option<Vec<u32>> {
     if machines != 2 {
         return None;
     }
-    let mut front: Vec<&FlowJob18> = jobs.iter().filter(|j| j.times[0] <= j.times[1]).collect();
-    let mut back: Vec<&FlowJob18> = jobs.iter().filter(|j| j.times[0] > j.times[1]).collect();
-    front.sort_by(|a, b| a.times[0].cmp(&b.times[0]).then(a.id.cmp(&b.id)));
-    back.sort_by(|a, b| b.times[1].cmp(&a.times[1]).then(a.id.cmp(&b.id)));
-    Some(front.iter().chain(back.iter()).map(|j| j.id).collect())
+    let pairs: Vec<(u32, i128, i128)> = jobs
+        .iter()
+        .map(|j| (j.id, j.times[0] as i128, j.times[1] as i128))
+        .collect();
+    Some(johnson_order_pairs18(&pairs))
+}
+
+/// Johnson's rule on `(id, machine1, machine2)` triples.
+/// CDS virtual jobs aggregate several machines, so their
+/// times legitimately exceed the per-machine cap
+/// `valid_flow_jobs18` enforces on real jobs; revalidating
+/// them through `johnson_order18` refused valid inputs
+/// (proof round 7).
+fn johnson_order_pairs18(pairs: &[(u32, i128, i128)]) -> Vec<u32> {
+    let mut front: Vec<&(u32, i128, i128)> = pairs.iter().filter(|p| p.1 <= p.2).collect();
+    let mut back: Vec<&(u32, i128, i128)> = pairs.iter().filter(|p| p.1 > p.2).collect();
+    front.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    back.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    front.iter().chain(back.iter()).map(|p| p.0).collect()
 }
 
 /// NEH heuristic order for a general permutation flow
@@ -2368,14 +2555,17 @@ pub fn cds_order18(jobs: &[FlowJob18]) -> Option<(Vec<u32>, i64)> {
     }
     let mut best: Option<(Vec<u32>, i64)> = None;
     for k in 1..machines {
-        let virtual_jobs: Vec<FlowJob18> = jobs
+        let virtual_pairs: Vec<(u32, i128, i128)> = jobs
             .iter()
-            .map(|j| FlowJob18 {
-                id: j.id,
-                times: vec![j.times[..k].iter().sum(), j.times[k..].iter().sum()],
+            .map(|j| {
+                (
+                    j.id,
+                    j.times[..k].iter().map(|&t| t as i128).sum(),
+                    j.times[k..].iter().map(|&t| t as i128).sum(),
+                )
             })
             .collect();
-        let order = johnson_order18(&virtual_jobs)?;
+        let order = johnson_order_pairs18(&virtual_pairs);
         let makespan = flowshop_makespan18(jobs, &order)?;
         if best.as_ref().map_or(true, |(_, m)| makespan < *m) {
             best = Some((order, makespan));
@@ -2523,6 +2713,11 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
         if edges > MAX_PERT_EDGES18 {
             return None;
         }
+        let mut preds = t.predecessors.clone();
+        preds.sort_unstable();
+        if preds.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
         for &p in &t.predecessors {
             if p == t.id || ids.binary_search(&p).is_err() {
                 return None;
@@ -2530,7 +2725,12 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
         }
     }
     let n = tasks.len();
-    let index_of = |id: u32| tasks.iter().position(|t| t.id == id);
+    // Id -> index map: a linear position() per edge is
+    // quadratic on a hostile network (1024 tasks x 16384
+    // edges). Ids are already proven unique above.
+    let index_map: std::collections::HashMap<u32, usize> =
+        tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let index_of = |id: u32| index_map.get(&id).copied();
     // Kahn topological sort.
     let mut indegree: Vec<usize> = tasks.iter().map(|t| t.predecessors.len()).collect();
     let mut successors: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -2673,7 +2873,16 @@ pub fn pert_completion_prob18(result: &PertResult18, deadline: f64) -> Option<f6
             0.0
         });
     }
-    normal_cdf18((deadline - result.expected_duration) / result.std_dev)
+    // Saturate far tails: a deadline many sigma out is
+    // the easiest case, not a refusal (proof round 12).
+    let z = (deadline - result.expected_duration) / result.std_dev;
+    if z >= 40.0 {
+        return Some(1.0);
+    }
+    if z <= -40.0 {
+        return Some(0.0);
+    }
+    normal_cdf18(z)
 }
 
 /// Deadline achieving a target completion probability

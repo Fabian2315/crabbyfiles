@@ -151,11 +151,18 @@ impl AlacConfig {
                     "alac: chan section declares {size} bytes, expected 24"
                 ));
             }
+            if rest[8..12] != [0, 0, 0, 0] || rest[16..24] != [0; 8] {
+                return Err(
+                    "alac: chan section version/flags and reserved words must be zero".to_string(),
+                );
+            }
             let tag = u32::from_be_bytes([rest[12], rest[13], rest[14], rest[15]]);
-            return Ok(AlacConfig {
+            let config = AlacConfig {
                 channel_layout_tag: Some(tag),
                 ..config
-            });
+            };
+            config.validate()?;
+            return Ok(config);
         }
         Err(format!(
             "alac: {} unexpected trailing magic-cookie bytes after ALACSpecificConfig",
@@ -188,8 +195,31 @@ impl AlacConfig {
                 self.channels
             ));
         }
-        if self.sample_rate == 0 {
-            return Err("alac: sample rate is zero".to_string());
+        if self.sample_rate == 0 || self.sample_rate > 768_000 {
+            return Err(format!(
+                "alac: sample rate {} is out of range (1..=768000)",
+                self.sample_rate
+            ));
+        }
+        // kb bounds the Rice parameter; zero (or an absurd
+        // limit) makes residual decoding impossible, so the
+        // cookie must not probe as playable.
+        if self.kb == 0 || self.kb > 32 {
+            return Err(format!(
+                "alac: Rice parameter limit kb {} is out of range (1..=32)",
+                self.kb
+            ));
+        }
+        // A layout tag describing a different channel count
+        // than the config is a false layout claim.
+        if let Some(tag) = self.channel_layout_tag {
+            if tag & 0xFFFF != self.channels as u32 {
+                return Err(format!(
+                    "alac: channel layout tag describes {} channels, config has {}",
+                    tag & 0xFFFF,
+                    self.channels
+                ));
+            }
         }
         Ok(())
     }
@@ -233,6 +263,12 @@ fn unwrap_cookie(data: &[u8]) -> Result<&[u8], String> {
     // format 'alac'), then the alac atom, then a
     // terminator atom (size 8, type 0).
     if data.len() >= 12 && &data[4..8] == b"frma" {
+        let frma_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        if frma_len != 12 {
+            return Err(format!(
+                "alac: frma atom declares {frma_len} bytes, expected 12"
+            ));
+        }
         if &data[8..12] != b"alac" {
             return Err(format!(
                 "alac: frma atom names format '{}', not 'alac'",
@@ -240,45 +276,51 @@ fn unwrap_cookie(data: &[u8]) -> Result<&[u8], String> {
             ));
         }
         let rest = &data[12..];
-        let inner = unwrap_cookie(rest)?;
-        // `inner` is a suffix of `rest`; anything after it
-        // must be the terminator atom alone.
-        let consumed = rest.len() - inner.len();
+        let (inner, consumed) = unwrap_alac_atom(rest)?;
         let tail = &rest[consumed..];
-        // The alac atom's declared size bounds the config;
-        // unwrap_cookie already sliced to it, so recompute
-        // the tail from the atom header when present.
-        let tail = if rest.len() >= 8 && &rest[4..8] == b"alac" {
-            let atom_len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-            if atom_len <= rest.len() {
-                &rest[atom_len..]
-            } else {
-                tail
-            }
-        } else {
-            tail
-        };
         if !tail.is_empty() && tail != [0, 0, 0, 8, 0, 0, 0, 0] {
             return Err(format!(
-                "alac: {} unexpected bytes after the alac atom in legacy magic cookie",
+                "alac: {} unexpected trailing bytes after the alac atom in legacy magic cookie",
                 tail.len()
             ));
         }
         return Ok(inner);
     }
     // Whole alac atom: size + 'alac' + version/flags +
-    // config. The declared size must fit the buffer.
+    // config, with nothing after the atom.
     if data.len() >= 8 && &data[4..8] == b"alac" {
-        let atom_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        if atom_len < 8 || atom_len > data.len() {
+        let (inner, consumed) = unwrap_alac_atom(data)?;
+        if consumed != data.len() {
             return Err(format!(
-                "alac: alac atom declares {atom_len} bytes, cookie has {}",
-                data.len()
+                "alac: {} unexpected trailing bytes after the alac atom in magic cookie",
+                data.len() - consumed
             ));
         }
-        return Ok(&data[8..atom_len]);
+        return Ok(inner);
     }
     Ok(data)
+}
+
+/// Unwrap one `alac` atom at the start of `data`, returning
+/// its body (version/flags + config) and the atom's total
+/// declared length. The version/flags word must be zero:
+/// a non-zero version is a different cookie syntax, not a
+/// frame length to reinterpret.
+fn unwrap_alac_atom(data: &[u8]) -> Result<(&[u8], usize), String> {
+    if data.len() < 8 || &data[4..8] != b"alac" {
+        return Err("alac: legacy magic cookie has no alac atom after frma".to_string());
+    }
+    let atom_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if atom_len < 12 || atom_len > data.len() {
+        return Err(format!(
+            "alac: alac atom declares {atom_len} bytes, cookie has {}",
+            data.len()
+        ));
+    }
+    if data[8..12] != [0, 0, 0, 0] {
+        return Err("alac: alac atom version/flags must be zero".to_string());
+    }
+    Ok((&data[8..atom_len], atom_len))
 }
 
 // ------------------------------------------------------------------
@@ -758,7 +800,14 @@ pub(crate) fn decode_packet(
                 }
                 let mut count = reader.read(4)? as usize;
                 if count == 15 {
-                    count += reader.read(8)? as usize - 1;
+                    // Extension byte 0 would underflow the
+                    // `15 + ext - 1` arithmetic (and encodes a
+                    // non-canonical 14 that fits the nibble).
+                    let ext = reader.read(8)? as usize;
+                    if ext == 0 {
+                        return Err("alac: FIL extension count 0".to_string());
+                    }
+                    count += ext - 1;
                 }
                 reader.skip(count * 8)?;
             }
@@ -1118,6 +1167,69 @@ mod tests {
         assert!(AlacConfig::parse_magic_cookie(&bad)
             .unwrap_err()
             .contains("trailing"));
+    }
+
+    #[test]
+    fn cookie_layout_and_wrapper_mismatches_are_refused() {
+        // chan tag describing a different channel count than
+        // the config must not be claimed as the layout.
+        let mut cookie = alac_config_bytes(4096, 16, 2, 0, 0, 44_100);
+        cookie.extend(alac_chan_section((124 << 16) | 6));
+        assert!(AlacConfig::parse_magic_cookie(&cookie)
+            .unwrap_err()
+            .contains("channel"));
+        // chan version/flags and reserved words must be zero.
+        let mut cookie = alac_config_bytes(4096, 16, 2, 0, 0, 44_100);
+        let mut chan = alac_chan_section((101 << 16) | 2);
+        chan[8] = 1;
+        cookie.extend(chan);
+        assert!(AlacConfig::parse_magic_cookie(&cookie).is_err());
+        let mut cookie = alac_config_bytes(4096, 16, 2, 0, 0, 44_100);
+        let mut chan = alac_chan_section((101 << 16) | 2);
+        chan[23] = 1;
+        cookie.extend(chan);
+        assert!(AlacConfig::parse_magic_cookie(&cookie).is_err());
+        // Trailing junk after a whole alac atom is not part
+        // of the cookie and must not be silently dropped.
+        let bare = stereo_24();
+        let mut atom = ((12 + bare.len()) as u32).to_be_bytes().to_vec();
+        atom.extend_from_slice(b"alac");
+        atom.extend_from_slice(&[0; 4]);
+        atom.extend_from_slice(&bare);
+        atom.extend_from_slice(b"junk");
+        assert!(AlacConfig::parse_magic_cookie(&atom)
+            .unwrap_err()
+            .contains("trailing"));
+        // Non-zero version/flags inside the alac atom.
+        let mut atom = ((12 + bare.len()) as u32).to_be_bytes().to_vec();
+        atom.extend_from_slice(b"alac");
+        atom.extend_from_slice(&[0, 0, 0, 1]);
+        atom.extend_from_slice(&bare);
+        assert!(AlacConfig::parse_magic_cookie(&atom).is_err());
+        // frma atom must declare its real size (12).
+        let mut legacy = 99u32.to_be_bytes().to_vec();
+        legacy.extend_from_slice(b"frma");
+        legacy.extend_from_slice(b"alac");
+        let mut atom = ((12 + bare.len()) as u32).to_be_bytes().to_vec();
+        atom.extend_from_slice(b"alac");
+        atom.extend_from_slice(&[0; 4]);
+        atom.extend_from_slice(&bare);
+        legacy.extend_from_slice(&atom);
+        assert!(AlacConfig::parse_magic_cookie(&legacy)
+            .unwrap_err()
+            .contains("frma"));
+        // kb = 0 makes Rice decoding impossible; an absurd
+        // sample rate makes every duration a lie.
+        let mut bad = stereo_24();
+        bad[8] = 0;
+        assert!(AlacConfig::parse_magic_cookie(&bad)
+            .unwrap_err()
+            .contains("kb"));
+        let mut bad = stereo_24();
+        bad[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(AlacConfig::parse_magic_cookie(&bad)
+            .unwrap_err()
+            .contains("sample rate"));
     }
 
     // ---- synthesis: ffmpeg fixtures ----
@@ -1589,5 +1701,19 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_fil_zero_extension_rejected_not_underflow() {
+        let config = AlacConfig::parse_magic_cookie(&test_fixtures::alac_config_bytes(
+            4096, 16, 1, 0, 0, 44100,
+        ))
+        .unwrap();
+        // FIL tag 110, count 1111, extension byte 0x00.
+        assert!(decode_packet(&config, &[0xDE, 0x00], None).is_err());
     }
 }

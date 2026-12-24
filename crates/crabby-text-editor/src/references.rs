@@ -38,6 +38,10 @@ use crate::Language;
 pub const MAX_IDENTIFIER_CHARS: usize = 256;
 /// Cap on references returned by one scan.
 pub const MAX_REFERENCES: usize = 10_000;
+/// Cap on bytes one reference scan examines; beyond it the
+/// report is truncated (and rename refuses) instead of
+/// classifying an unbounded document per byte.
+pub const MAX_REFERENCE_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 /// Where an occurrence sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,8 +195,12 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
     );
     let mut i = 0usize;
     let mark = |regions: &mut Vec<Region>, from: usize, to: usize, region: Region| {
-        for slot in regions.iter_mut().take(to.min(text.len())).skip(from) {
-            *slot = region;
+        // Slice fill, not take/skip from the start: the old
+        // form rescanned the prefix for every string/comment
+        // span, quadratic on span-dense text.
+        let to = to.min(text.len());
+        if from < to {
+            regions[from..to].fill(region);
         }
     };
     while i < text.len() {
@@ -210,11 +218,14 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             let end = if lang == Language::Rust {
                 let mut depth = 0usize;
                 let mut j = i;
+                // Compare bytes, never text[j..]: j advances
+                // bytewise through multibyte chars inside the
+                // comment, where slicing panics mid-char.
                 while j < text.len() {
-                    if text[j..].starts_with("/*") {
+                    if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
                         depth += 1;
                         j += 2;
-                    } else if text[j..].starts_with("*/") {
+                    } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
                         depth -= 1;
                         j += 2;
                         if depth == 0 {
@@ -257,11 +268,22 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             let after = &rest[1..];
             let hashes = after.bytes().take_while(|b| *b == b'#').count();
             if after[hashes..].starts_with('"') {
-                let closer = format!("\"{}", "#".repeat(hashes));
                 let body_start = i + 1 + hashes + 1;
-                let end = text[body_start..]
-                    .find(&closer)
-                    .map_or(text.len(), |j| body_start + j + closer.len());
+                // Find quote + `hashes` '#' by byte scan:
+                // building/searching a closer string of hostile
+                // length (r####...#) was unbounded allocation.
+                let bytes = text.as_bytes();
+                let mut end = text.len();
+                let mut j = body_start;
+                while j < text.len() {
+                    if bytes[j] == b'"'
+                        && bytes[j + 1..].iter().take_while(|b| **b == b'#').count() >= hashes
+                    {
+                        end = j + 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
                 mark(&mut regions, i, end, Region::Str);
                 i = end;
                 continue;
@@ -283,6 +305,90 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
                 mark(&mut regions, i, end, Region::Str);
                 i = end;
                 continue;
+            }
+            i += 1;
+            continue;
+        }
+        // JS/TS regex literals: classified as code, rename
+        // rewrote /count/ and a quote inside a regex opened a
+        // phantom string (proof13). A `/` starts a regex
+        // only in expression position: after an operator,
+        // opener, comma/semicolon, or a keyword like return;
+        // after an identifier/number/closer it is division.
+        if matches!(lang, Language::JavaScript | Language::TypeScript) && ch == '/' {
+            let before = text[..i].trim_end();
+            let prev_word: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let expression_position = before.is_empty()
+                || matches!(
+                    prev_word.as_str(),
+                    "return"
+                        | "typeof"
+                        | "case"
+                        | "in"
+                        | "of"
+                        | "new"
+                        | "delete"
+                        | "void"
+                        | "instanceof"
+                        | "yield"
+                        | "await"
+                        | "else"
+                        | "do"
+                )
+                || (prev_word.is_empty()
+                    && !before.ends_with("++")
+                    && !before.ends_with("--")
+                    && before
+                        .chars()
+                        .last()
+                        .is_some_and(|c| !matches!(c, ')' | ']' | '}')));
+            if expression_position {
+                // Scan to the closing unescaped `/` outside a
+                // character class; a newline ends it
+                // (unterminated regex is not a literal).
+                let mut j = i + 1;
+                let mut in_class = false;
+                let mut closed = false;
+                while j < text.len() {
+                    let c = text[j..].chars().next().unwrap();
+                    match c {
+                        '\\' => {
+                            j += 1 + text[j + 1..].chars().next().map_or(0, |c| c.len_utf8());
+                            continue;
+                        }
+                        '[' => in_class = true,
+                        ']' => in_class = false,
+                        '/' if !in_class => {
+                            j += 1;
+                            closed = true;
+                            break;
+                        }
+                        '\n' => break,
+                        _ => {}
+                    }
+                    j += c.len_utf8();
+                }
+                if closed {
+                    // Flags.
+                    while j < text.len()
+                        && text[j..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        j += 1;
+                    }
+                    mark(&mut regions, i, j.min(text.len()), Region::Str);
+                    i = j.min(text.len());
+                    continue;
+                }
             }
             i += 1;
             continue;
@@ -344,11 +450,15 @@ fn rust_char_literal_end(text: &str, i: usize) -> Option<usize> {
         let (_, second) = chars.next()?;
         let mut end = i + 1 + 1 + second.len_utf8();
         if second == 'u' && text[end..].starts_with('{') {
-            end += text[end..].find('}').map(|j| j + 1)?;
+            // Bounded: a real \u{…} escape is at most 8 bytes;
+            // searching to EOF per '\u{' was quadratic, and
+            // slicing past EOF panicked on truncated input.
+            let window = &text[end..(end + 10).min(text.len())];
+            end += window.find('}').map(|j| j + 1)?;
         } else if second == 'x' {
             end += 2;
         }
-        if text[end..].starts_with('\'') {
+        if end <= text.len() && text[end..].starts_with('\'') {
             Some(end + 1)
         } else {
             None
@@ -388,29 +498,19 @@ const DEFINITION_KEYWORDS: &[&str] = &[
     "mut",
 ];
 
-fn is_definition_guess(text: &str, start: usize) -> bool {
-    // The identifier-ish word immediately before, skipping
-    // whitespace and a `mut`/`pub`-style qualifier chain is
-    // overkill; one word back is the honest heuristic, plus
-    // `name:` / `name =` at line start for Python/YAML-ish
-    // assignment definitions.
-    let before = text[..start].trim_end();
-    let prev_word: String = before
-        .chars()
-        .rev()
-        .take_while(|c| is_identifier_char(*c))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if DEFINITION_KEYWORDS.contains(&prev_word.as_str()) {
+fn is_definition_guess(text: &str, start: usize, prev_word: &str, line_has_non_ws: bool) -> bool {
+    // The identifier-ish word immediately before, plus
+    // `name =` at line start for Python/YAML-ish assignment
+    // definitions. Both facts come from the caller's
+    // incremental cursor: rescanning the whitespace run
+    // before each reference (trim_end + line-prefix trim)
+    // was quadratic on a space flood with many references.
+    if DEFINITION_KEYWORDS.contains(&prev_word) {
         return true;
     }
     // `pub fn name` — prev word is fn, covered. `let mut name`
     // — prev is mut, covered.
-    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-    let at_line_start = text[line_start..start].trim().is_empty();
-    if at_line_start {
+    if !line_has_non_ws {
         let after = text[start..]
             .trim_start_matches(is_identifier_char)
             .trim_start();
@@ -430,8 +530,29 @@ pub fn find_references(text: &str, name: &str, lang: Language) -> ReferenceRepor
     if name.is_empty() || name.chars().count() > MAX_IDENTIFIER_CHARS {
         return report;
     }
+    let scan_end = {
+        let mut end = text.len().min(MAX_REFERENCE_SCAN_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    };
+    if scan_end < text.len() {
+        report.truncated = true;
+    }
+    let text = &text[..scan_end];
     let regions = classify(text, lang);
     let mut search_from = 0usize;
+    // Incremental (byte pos, line, col, line_start) cursor:
+    // recounting newlines/columns over the whole prefix per
+    // reference was quadratic.
+    let mut cursor = (0usize, 0usize, 0usize, 0usize);
+    // Definition-guess facts maintained by the same cursor:
+    // whether the current line has non-whitespace before the
+    // cursor, and the last completed identifier word.
+    let mut line_has_non_ws = false;
+    let mut last_word = String::new();
+    let mut current_word = String::new();
     while let Some(found) = text[search_from..].find(name) {
         let start = search_from + found;
         let end = start + name.len();
@@ -456,15 +577,36 @@ pub fn find_references(text: &str, name: &str, lang: Language) -> ReferenceRepor
             Some(Region::Comment) => ReferenceKind::InComment,
             _ => ReferenceKind::Code,
         };
-        let line = text[..start].bytes().filter(|b| *b == b'\n').count();
-        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
-        let col = text[line_start..start].chars().count();
+        while cursor.0 < start {
+            let ch = text[cursor.0..].chars().next().unwrap_or('\0');
+            cursor.0 += ch.len_utf8();
+            if is_identifier_char(ch) {
+                if current_word.len() < 64 {
+                    current_word.push(ch);
+                }
+            } else if !current_word.is_empty() {
+                last_word = std::mem::take(&mut current_word);
+            }
+            if ch == '\n' {
+                cursor.1 += 1;
+                cursor.2 = 0;
+                cursor.3 = cursor.0;
+                line_has_non_ws = false;
+            } else {
+                cursor.2 += 1;
+                if !ch.is_whitespace() {
+                    line_has_non_ws = true;
+                }
+            }
+        }
+        let (line, col, _line_start) = (cursor.1, cursor.2, cursor.3);
         report.references.push(Reference {
             range: (start, end),
             line,
             col,
             kind,
-            is_definition_guess: kind == ReferenceKind::Code && is_definition_guess(text, start),
+            is_definition_guess: kind == ReferenceKind::Code
+                && is_definition_guess(text, start, &last_word, line_has_non_ws),
         });
     }
     report
@@ -502,6 +644,9 @@ pub fn prev_reference<'a>(report: &'a ReferenceReport, offset: usize) -> Option<
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameError {
+    InvalidOldName,
+    KeywordOldName,
+    NameCollision,
     InvalidNewName,
     KeywordNewName,
     SameName,
@@ -512,6 +657,9 @@ pub enum RenameError {
 impl std::fmt::Display for RenameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
+            RenameError::InvalidOldName => "old name is not a valid identifier",
+            RenameError::KeywordOldName => "old name is a keyword in this language",
+            RenameError::NameCollision => "new name already exists as an identifier in the text",
             RenameError::InvalidNewName => "new name is not a valid identifier",
             RenameError::KeywordNewName => "new name is a keyword in this language",
             RenameError::SameName => "new name is the same as the old name",
@@ -547,6 +695,16 @@ pub fn rename_preview(
     if old == new {
         return Err(RenameError::SameName);
     }
+    // The old name needs the same validation as the new:
+    // renaming a keyword or a phrase rewrote syntax, not a
+    // symbol. (Searching for a keyword stays legal in
+    // find_references; only rename refuses it.)
+    if lang.keywords().contains(&old) {
+        return Err(RenameError::KeywordOldName);
+    }
+    if !is_valid_identifier(old, lang) {
+        return Err(RenameError::InvalidOldName);
+    }
     if lang.keywords().contains(&new) {
         return Err(RenameError::KeywordNewName);
     }
@@ -564,6 +722,20 @@ pub fn rename_preview(
         .collect();
     if code.is_empty() {
         return Err(RenameError::NoCodeReferences);
+    }
+    // Renaming onto an existing code identifier would create
+    // duplicate/captured bindings; this lexical preview
+    // cannot prove the scopes are disjoint, so refuse.
+    let collision = find_references(text, new, lang);
+    if collision
+        .references
+        .iter()
+        .any(|r| r.kind == ReferenceKind::Code)
+    {
+        return Err(RenameError::NameCollision);
+    }
+    if collision.truncated {
+        return Err(RenameError::TooManyReferences);
     }
     let mut new_text = String::with_capacity(text.len() + code.len() * new.len());
     let mut cursor = 0usize;
@@ -754,5 +926,84 @@ mod tests {
             rename_preview(&text, "x", "y", Language::Plain),
             Err(RenameError::TooManyReferences)
         );
+    }
+    #[test]
+    fn proof4_truncated_char_literal_and_scan_cap() {
+        // '\x at EOF used to slice past the end.
+        let r = find_references("let c = '\\x", "c", Language::Rust);
+        assert_eq!(r.code_count(), 1);
+        let r = find_references("let c = '\\u{", "c", Language::Rust);
+        assert_eq!(r.code_count(), 1);
+        // Scan is capped and truncation is explicit, so rename refuses.
+        let mut text = "count ".to_string();
+        text.push_str(&"x ".repeat(3_000_000));
+        text.push_str("count");
+        let r = find_references(&text, "count", Language::Rust);
+        assert!(r.truncated);
+        assert_eq!(
+            rename_preview(&text, "count", "total", Language::Rust),
+            Err(RenameError::TooManyReferences)
+        );
+    }
+    #[test]
+    fn proof7_block_comment_multibyte_does_not_panic() {
+        // The nested-block-comment scan advanced byte-by-byte and
+        // sliced text[j..], panicking mid-char on any multibyte
+        // char inside a Rust block comment.
+        let r = find_references(
+            "/* café 🦀 /* nested é */ still */ count",
+            "count",
+            Language::Rust,
+        );
+        assert_eq!(r.code_count(), 1);
+        let r = find_references("/* ééé count */ count", "count", Language::Rust);
+        assert_eq!((r.code_count(), r.comment_count()), (1, 1));
+    }
+    #[test]
+    fn proof8_references_space_flood_and_rename_old_validation() {
+        // Definition guess rescanned the leading-whitespace
+        // run (and trim_end over it) per reference.
+        let text = " ".repeat(2_000_000) + &"count ".repeat(10_000);
+        let report = find_references(&text, "count", Language::Rust);
+        assert_eq!(report.references.len(), 10_000);
+        // Rename validated only the new name: keywords and
+        // phrases as `old` were rewritten, and renaming onto
+        // an existing identifier succeeded.
+        assert!(rename_preview("fn main() {}", "fn", "go", Language::Rust).is_err());
+        assert!(rename_preview("let count = 1;", "let count", "var", Language::Rust).is_err());
+        assert!(rename_preview(
+            "let count = 1; let total = 2; count;",
+            "count",
+            "total",
+            Language::Rust
+        )
+        .is_err());
+        assert!(rename_preview("let count = 1; count;", "count", "total", Language::Rust).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_js_regex_literal_not_renamed() {
+        let preview = rename_preview(
+            "let r = /count/; count;",
+            "count",
+            "total",
+            Language::JavaScript,
+        )
+        .unwrap();
+        assert_eq!(preview.edits.len(), 1, "{preview:?}");
+        assert_eq!(preview.new_text, "let r = /count/; total;");
+        // Division is still code.
+        let preview = rename_preview(
+            "let q = total / count; count;",
+            "count",
+            "n",
+            Language::JavaScript,
+        )
+        .unwrap();
+        assert_eq!(preview.new_text, "let q = total / n; n;");
     }
 }

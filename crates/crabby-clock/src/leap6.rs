@@ -179,6 +179,9 @@ pub fn movable_feasts(year: i64) -> Option<Vec<(MovableFeast, CivilDate)>> {
 /// Next Western Easter strictly after `date` (searches at
 /// most two years forward, which always suffices).
 pub fn next_western_easter(date: CivilDate) -> Option<CivilDate> {
+    if !date.is_valid() {
+        return None;
+    }
     for year in date.year..=date.year.saturating_add(1) {
         if let Some(easter) = western_easter(year) {
             if easter > date {
@@ -267,9 +270,18 @@ impl FiscalCalendar {
         }
     }
 
+    fn is_valid(&self) -> bool {
+        (1..=12).contains(&self.start_month)
+            && self.start_day >= 1
+            && self.start_day <= days_in_month(2024, self.start_month)
+    }
+
     /// First day of the fiscal year that starts in calendar
     /// `start_year`.
     pub fn year_start(&self, start_year: i64) -> Option<CivilDate> {
+        if !self.is_valid() {
+            return None;
+        }
         let day = self
             .start_day
             .min(days_in_month(start_year, self.start_month));
@@ -310,6 +322,9 @@ impl FiscalCalendar {
 
     /// Fiscal position of `date`.
     pub fn position(&self, date: CivilDate) -> Option<FiscalPosition> {
+        if !date.is_valid() {
+            return None;
+        }
         let this_start = self.year_start(date.year)?;
         let start_year = if date >= this_start {
             date.year
@@ -356,9 +371,19 @@ impl FiscalCalendar {
         if !(1..=12).contains(&period) || day == 0 {
             return None;
         }
-        let (start, _) = self.year_bounds(fiscal_year)?;
+        let (start, end) = self.year_bounds(fiscal_year)?;
         let month_anchor = start.add_months((period - 1) as i64, MonthEndPolicy::Clamp)?;
-        CivilDate::new(month_anchor.year, month_anchor.month, day)
+        let result = CivilDate::new(month_anchor.year, month_anchor.month, day)?;
+        // The named day must lie inside this fiscal year; a
+        // mid-month start makes early period-1 days belong
+        // to the previous year. It must also sit in the
+        // named period: with an Oct 15 start, "period 2,
+        // day 1" (Nov 1) is period 1 by `position`, so
+        // returning it made this a false inverse (proof 13).
+        (result >= start
+            && result <= end
+            && self.position(result).map(|p| p.period) == Some(period))
+        .then_some(result)
     }
 }
 
@@ -425,6 +450,9 @@ pub struct Retail445Position {
 
 /// 4-4-5 position of `date`.
 pub fn retail_445_position(date: CivilDate) -> Option<Retail445Position> {
+    if !date.is_valid() {
+        return None;
+    }
     // The fiscal year containing `date` is labelled by the
     // Jan-31 year at its end; try the two candidates.
     for fiscal_year in [date.year, date.year.checked_add(1)?] {
@@ -513,7 +541,11 @@ impl TimeInterval {
     }
 
     pub fn len_secs(self) -> i64 {
-        self.end.saturating_sub(self.start)
+        self.end.saturating_sub(self.start).max(0)
+    }
+
+    fn is_valid(self) -> bool {
+        self.start < self.end
     }
 
     pub fn contains(self, unix: i64) -> bool {
@@ -535,14 +567,22 @@ impl TimeInterval {
 
     /// Union when touching/overlapping, else `None`.
     pub fn union(self, other: TimeInterval) -> Option<TimeInterval> {
-        self.touches_or_overlaps(other).then_some(TimeInterval {
-            start: self.start.min(other.start),
-            end: self.end.max(other.end),
-        })
+        (self.is_valid() && other.is_valid() && self.touches_or_overlaps(other)).then_some(
+            TimeInterval {
+                start: self.start.min(other.start),
+                end: self.end.max(other.end),
+            },
+        )
     }
 
     /// `self` minus `other`: 0, 1 or 2 intervals, in order.
     pub fn subtract(self, other: TimeInterval) -> Vec<TimeInterval> {
+        if !self.is_valid() {
+            return Vec::new();
+        }
+        if !other.is_valid() {
+            return vec![self];
+        }
         let mut out = Vec::with_capacity(2);
         if let Some(left) = TimeInterval::new(self.start, self.end.min(other.start)) {
             if other.start > self.start {
@@ -595,13 +635,14 @@ impl TimeInterval {
 
     /// Fraction of this interval elapsed at `unix`, 0..=1.
     pub fn progress(self, unix: i64) -> f64 {
-        if unix <= self.start {
+        if self.start >= self.end || unix <= self.start {
             return 0.0;
         }
         if unix >= self.end {
             return 1.0;
         }
-        (unix - self.start) as f64 / self.len_secs() as f64
+        // i128: a MIN..MAX span overflows i64 subtraction.
+        (unix as i128 - self.start as i128) as f64 / (self.end as i128 - self.start as i128) as f64
     }
 }
 
@@ -610,7 +651,12 @@ impl TimeInterval {
 /// truncated to the first that many (documented cap, never a
 /// panic or unbounded allocation beyond the input itself).
 pub fn merge_intervals(intervals: &[TimeInterval]) -> Vec<TimeInterval> {
-    let mut sorted: Vec<TimeInterval> = intervals.iter().take(MAX_INTERVALS).copied().collect();
+    let mut sorted: Vec<TimeInterval> = intervals
+        .iter()
+        .take(MAX_INTERVALS)
+        .copied()
+        .filter(|iv| iv.is_valid())
+        .collect();
     sorted.sort();
     let mut out: Vec<TimeInterval> = Vec::with_capacity(sorted.len());
     for iv in sorted {
@@ -656,21 +702,40 @@ pub fn interval_gaps(window: TimeInterval, intervals: &[TimeInterval]) -> Vec<Ti
 
 /// `base` with every interval in `cutters` removed.
 pub fn subtract_intervals(base: &[TimeInterval], cutters: &[TimeInterval]) -> Vec<TimeInterval> {
-    let mut current = merge_intervals(base);
-    for cutter in cutters.iter().take(MAX_INTERVALS) {
-        let mut next = Vec::with_capacity(current.len() + 1);
-        for iv in current {
-            next.extend(iv.subtract(*cutter));
-            if next.len() > MAX_INTERVALS {
+    // Two-pointer sweep over the merged (sorted, disjoint)
+    // base and cutter lists: O(n + m), no per-pair
+    // allocation, and no piece is dropped at the cap (the
+    // result can exceed MAX_INTERVALS by at most the number
+    // of cutters, both already capped on input).
+    let bases = merge_intervals(base);
+    let cuts = merge_intervals(cutters);
+    let mut out: Vec<TimeInterval> = Vec::new();
+    let mut ci = 0usize;
+    for iv in bases {
+        let mut cursor = iv.start;
+        while ci < cuts.len() && cuts[ci].end <= cursor {
+            ci += 1;
+        }
+        let mut j = ci;
+        while j < cuts.len() && cuts[j].start < iv.end {
+            if cuts[j].start > cursor {
+                if let Some(piece) = TimeInterval::new(cursor, cuts[j].start.min(iv.end)) {
+                    out.push(piece);
+                }
+            }
+            cursor = cursor.max(cuts[j].end);
+            if cursor >= iv.end {
                 break;
             }
+            j += 1;
         }
-        current = next;
-        if current.is_empty() {
-            break;
+        if cursor < iv.end {
+            if let Some(piece) = TimeInterval::new(cursor, iv.end) {
+                out.push(piece);
+            }
         }
     }
-    current
+    out
 }
 
 /// Longest free gap inside `window` (earliest on ties).
@@ -741,7 +806,7 @@ pub struct Rrule {
     pub by_month: Vec<u32>,
     /// BYSETPOS values (1-based, negative from the end)
     /// applied within each frequency period.
-    pub by_set_pos: Vec<i8>,
+    pub by_set_pos: Vec<i16>,
     /// Week start, 0=Sunday..6=Saturday (WKST, default Monday
     /// per RFC 5545).
     pub week_start: u32,
@@ -761,7 +826,9 @@ fn weekday_code(code: &str) -> Option<u32> {
 }
 
 fn parse_bounded_i64(text: &str, lo: i64, hi: i64) -> Option<i64> {
-    if text.is_empty() || text.len() > 12 {
+    // Unsigned decimal with an optional minus only: a leading
+    // `+` (`INTERVAL=+2`) is not RFC 5545 integer syntax.
+    if text.is_empty() || text.len() > 12 || text.starts_with('+') {
         return None;
     }
     let v: i64 = text.parse().ok()?;
@@ -822,6 +889,9 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
         return Err("RRULE too long or contains control characters".into());
     }
     let body = text.trim();
+    if body.chars().any(|c| c.is_whitespace()) {
+        return Err("RRULE must not contain whitespace".into());
+    }
     let body = body
         .strip_prefix("RRULE:")
         .or_else(|| body.strip_prefix("rrule:"))
@@ -836,7 +906,7 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
     let mut by_day: Vec<ByDay> = Vec::new();
     let mut by_month_day: Vec<i8> = Vec::new();
     let mut by_month: Vec<u32> = Vec::new();
-    let mut by_set_pos: Vec<i8> = Vec::new();
+    let mut by_set_pos: Vec<i16> = Vec::new();
     let mut week_start: Option<u32> = None;
     let mut seen: Vec<String> = Vec::new();
     for part in body.split(';') {
@@ -848,10 +918,13 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
         if value.is_empty() {
             return Err(format!("RRULE part {key} has no value"));
         }
-        if seen.contains(&key) {
+        // BYWEEKDAY is the RFC alias of BYDAY; both together
+        // are a duplicate part, not two lists to merge.
+        let canonical = if key == "BYWEEKDAY" { "BYDAY" } else { &key };
+        if seen.iter().any(|k| k == canonical) {
             return Err(format!("duplicate RRULE part {key}"));
         }
-        seen.push(key.clone());
+        seen.push(canonical.to_string());
         match key.as_str() {
             "FREQ" => {
                 freq = Some(match value.as_str() {
@@ -884,6 +957,9 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
                     if item.len() < 2 {
                         return Err(format!("bad BYDAY entry {item:?}"));
                     }
+                    if !item.is_char_boundary(item.len() - 2) {
+                        return Err(format!("bad BYDAY entry {item:?}"));
+                    }
                     let (num, code) = item.split_at(item.len() - 2);
                     let weekday =
                         weekday_code(code).ok_or_else(|| format!("bad BYDAY entry {item:?}"))?;
@@ -897,7 +973,11 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
                                 as i8,
                         )
                     };
-                    by_day.push(ByDay { weekday, ordinal });
+                    let entry = ByDay { weekday, ordinal };
+                    if by_day.contains(&entry) {
+                        return Err("duplicate BYDAY entry".into());
+                    }
+                    by_day.push(entry);
                 }
             }
             "BYMONTHDAY" => {
@@ -908,6 +988,9 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
                     let v = parse_bounded_i64(item.trim(), -31, 31)
                         .filter(|v| *v != 0)
                         .ok_or_else(|| format!("bad BYMONTHDAY entry {item:?}"))?;
+                    if by_month_day.contains(&(v as i8)) {
+                        return Err("duplicate BYMONTHDAY entry".into());
+                    }
                     by_month_day.push(v as i8);
                 }
             }
@@ -918,6 +1001,9 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
                     }
                     let v = parse_bounded_i64(item.trim(), 1, 12)
                         .ok_or_else(|| format!("bad BYMONTH entry {item:?}"))?;
+                    if by_month.contains(&(v as u32)) {
+                        return Err("duplicate BYMONTH entry".into());
+                    }
                     by_month.push(v as u32);
                 }
             }
@@ -929,7 +1015,10 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
                     let v = parse_bounded_i64(item.trim(), -366, 366)
                         .filter(|v| *v != 0)
                         .ok_or_else(|| format!("bad BYSETPOS entry {item:?}"))?;
-                    by_set_pos.push(v as i8);
+                    if by_set_pos.contains(&(v as i16)) {
+                        return Err("duplicate BYSETPOS entry".into());
+                    }
+                    by_set_pos.push(v as i16);
                 }
             }
             "WKST" => {
@@ -946,6 +1035,17 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
     {
         return Err("BYSETPOS needs another BYxxx part".into());
     }
+    // Ordinal BYDAY is only meaningful within a month:
+    // DAILY/WEEKLY ordinals and magnitudes beyond the fifth
+    // weekday of a month (year-scope ordinals like 20MO) are
+    // refused instead of being silently ignored/misread.
+    for entry in &by_day {
+        if let Some(ordinal) = entry.ordinal {
+            if matches!(freq, RruleFreq::Daily | RruleFreq::Weekly) || ordinal.abs() > 5 {
+                return Err("ordinal BYDAY is only supported within a month".into());
+            }
+        }
+    }
     Ok(Rrule {
         freq,
         interval: interval.unwrap_or(1),
@@ -959,10 +1059,162 @@ pub fn parse_rrule(text: &str) -> Result<Rrule, String> {
     })
 }
 
+/// Whether a (possibly hand-built) rule is inside the
+/// supported subset. `expand_rrule` refuses hostile structs
+/// (COUNT=0, INTERVAL=0/u32::MAX, weekday 99, ordinal
+/// i8::MIN, COUNT+UNTIL, duplicate BYxxx entries) instead of
+/// panicking or guessing. Duplicate entries are refused
+/// here for the same reason [`parse_rrule`] refuses them in
+/// text: a hand-built rule must not be "more valid" than the
+/// text form it would format to. COUNT+UNTIL is likewise
+/// refused here because RFC 5545 and [`parse_rrule`] forbid
+/// the combination.
+fn rrule_is_valid(rule: &Rrule) -> bool {
+    fn has_duplicates<T: PartialEq>(items: &[T]) -> bool {
+        items
+            .iter()
+            .enumerate()
+            .any(|(i, item)| items[..i].contains(item))
+    }
+    // Length caps first: the duplicate scan below is O(n^2),
+    // so a hostile hand-built rule with a huge distinct list
+    // must be refused by size before it is scanned. With the
+    // caps ahead, the scan only ever sees <=64 entries.
+    if !(1..=366).contains(&rule.interval)
+        || rule
+            .count
+            .map(|c| !(1..=100_000).contains(&c))
+            .unwrap_or(false)
+        || (rule.count.is_some() && rule.until_unix.is_some())
+        || rule.week_start > 6
+        || rule.by_day.len() > 64
+        || rule.by_month_day.len() > 64
+        || rule.by_month.len() > 12
+        || rule.by_set_pos.len() > 64
+    {
+        return false;
+    }
+    if has_duplicates(&rule.by_day)
+        || has_duplicates(&rule.by_month_day)
+        || has_duplicates(&rule.by_month)
+        || has_duplicates(&rule.by_set_pos)
+    {
+        return false;
+    }
+    if rule.by_month.iter().any(|m| !(1..=12).contains(m))
+        || rule
+            .by_month_day
+            .iter()
+            .any(|d| *d == 0 || !(-31..=31).contains(d))
+        || rule
+            .by_set_pos
+            .iter()
+            .any(|d| *d == 0 || !(-366..=366).contains(d))
+    {
+        return false;
+    }
+    if !rule.by_set_pos.is_empty()
+        && rule.by_day.is_empty()
+        && rule.by_month_day.is_empty()
+        && rule.by_month.is_empty()
+    {
+        return false;
+    }
+    rule.by_day.iter().all(|entry| {
+        entry.weekday <= 6
+            && entry
+                .ordinal
+                .map(|o| {
+                    o != 0
+                        && (-5..=5).contains(&o)
+                        && matches!(rule.freq, RruleFreq::Monthly | RruleFreq::Yearly)
+                })
+                .unwrap_or(true)
+    })
+}
+
 /// Render a parsed rule back to canonical RRULE text
 /// (round-trips through [`parse_rrule`]).
+///
+/// Hand-built rules are sanitised so the output always
+/// parses back: out-of-range entries are dropped, scalar
+/// fields clamped into the supported ranges, and every
+/// BYxxx list is de-duplicated (first occurrence wins, order
+/// otherwise preserved; BYDAY entries de-duplicate on the
+/// exact weekday+ordinal pair, so `TU` and `2TU` both stay).
+/// That matters because [`parse_rrule`] refuses duplicate
+/// entries: emitting `BYDAY=MO,MO` would not parse back.
+///
+/// COUNT+UNTIL: the combination is invalid (RFC 5545;
+/// [`parse_rrule`] refuses it and `rrule_is_valid` refuses
+/// such a struct, so `expand_rrule` returns `None`). For
+/// formatting such an invalid hand-built rule, a valid COUNT
+/// wins and UNTIL is dropped, rather than emitting text the
+/// parser would refuse; a rule with only an out-of-range
+/// COUNT falls through to UNTIL. Valid rules (at most one of
+/// COUNT/UNTIL) round-trip exactly.
 pub fn format_rrule(rule: &Rrule) -> String {
     const CODES: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+    fn dedup_preserve<T: Copy + PartialEq>(items: impl Iterator<Item = T>, limit: usize) -> Vec<T> {
+        // Stop at the output limit: scanning a hostile
+        // million-entry list against every distinct value
+        // seen so far is quadratic amplification for output
+        // that would be truncated away anyway.
+        let mut out: Vec<T> = Vec::new();
+        for item in items {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
+    }
+    // Sanitise hand-built hostile fields so the output always
+    // parses back: out-of-range entries are dropped, lists
+    // de-duplicated and capped at the parser's limits, scalar
+    // fields clamped into the supported ranges.
+    let by_month: Vec<u32> = dedup_preserve(
+        rule.by_month
+            .iter()
+            .copied()
+            .filter(|m| (1..=12).contains(m)),
+        12,
+    );
+    let mut by_day: Vec<ByDay> = dedup_preserve(
+        rule.by_day.iter().copied().filter(|d| {
+            d.weekday <= 6
+                && d.ordinal
+                    .map(|o| {
+                        o != 0
+                            && (-5..=5).contains(&o)
+                            && matches!(rule.freq, RruleFreq::Monthly | RruleFreq::Yearly)
+                    })
+                    .unwrap_or(true)
+        }),
+        64,
+    );
+    by_day.truncate(64);
+    let mut by_month_day: Vec<i8> = dedup_preserve(
+        rule.by_month_day
+            .iter()
+            .copied()
+            .filter(|d| *d != 0 && (-31..=31).contains(d)),
+        64,
+    );
+    by_month_day.truncate(64);
+    let mut by_set_pos: Vec<i16> = dedup_preserve(
+        rule.by_set_pos
+            .iter()
+            .copied()
+            .filter(|d| *d != 0 && (-366..=366).contains(d)),
+        64,
+    );
+    by_set_pos.truncate(64);
+    if by_day.is_empty() && by_month_day.is_empty() && by_month.is_empty() {
+        by_set_pos.clear();
+    }
     let mut parts = vec![format!(
         "FREQ={}",
         match rule.freq {
@@ -972,44 +1224,46 @@ pub fn format_rrule(rule: &Rrule) -> String {
             RruleFreq::Yearly => "YEARLY",
         }
     )];
-    if rule.interval != 1 {
-        parts.push(format!("INTERVAL={}", rule.interval));
+    let interval = rule.interval.clamp(1, 366);
+    if interval != 1 {
+        parts.push(format!("INTERVAL={interval}"));
     }
-    if let Some(count) = rule.count {
+    // COUNT+UNTIL is invalid (see doc comment): COUNT wins.
+    if let Some(count) = rule.count.filter(|c| (1..=100_000).contains(c)) {
         parts.push(format!("COUNT={count}"));
-    }
-    if let Some(until) = rule.until_unix {
+    } else if let Some(until) = rule.until_unix {
         let c = civil_from_unix(until, 0);
-        parts.push(format!(
-            "UNTIL={:04}{:02}{:02}T{:02}{:02}{:02}Z",
-            c.year, c.month, c.day, c.hour, c.minute, c.second
-        ));
+        if (0..=9999).contains(&c.year) {
+            parts.push(format!(
+                "UNTIL={:04}{:02}{:02}T{:02}{:02}{:02}Z",
+                c.year, c.month, c.day, c.hour, c.minute, c.second
+            ));
+        }
     }
-    if !rule.by_month.is_empty() {
-        let v: Vec<String> = rule.by_month.iter().map(|m| m.to_string()).collect();
+    if !by_month.is_empty() {
+        let v: Vec<String> = by_month.iter().map(|m| m.to_string()).collect();
         parts.push(format!("BYMONTH={}", v.join(",")));
     }
-    if !rule.by_day.is_empty() {
-        let v: Vec<String> = rule
-            .by_day
+    if !by_day.is_empty() {
+        let v: Vec<String> = by_day
             .iter()
             .map(|d| match d.ordinal {
-                Some(o) => format!("{o}{}", CODES[d.weekday.min(6) as usize]),
-                None => CODES[d.weekday.min(6) as usize].to_string(),
+                Some(o) => format!("{o}{}", CODES[d.weekday as usize]),
+                None => CODES[d.weekday as usize].to_string(),
             })
             .collect();
         parts.push(format!("BYDAY={}", v.join(",")));
     }
-    if !rule.by_month_day.is_empty() {
-        let v: Vec<String> = rule.by_month_day.iter().map(|d| d.to_string()).collect();
+    if !by_month_day.is_empty() {
+        let v: Vec<String> = by_month_day.iter().map(|d| d.to_string()).collect();
         parts.push(format!("BYMONTHDAY={}", v.join(",")));
     }
-    if !rule.by_set_pos.is_empty() {
-        let v: Vec<String> = rule.by_set_pos.iter().map(|d| d.to_string()).collect();
+    if !by_set_pos.is_empty() {
+        let v: Vec<String> = by_set_pos.iter().map(|d| d.to_string()).collect();
         parts.push(format!("BYSETPOS={}", v.join(",")));
     }
-    if rule.week_start != 1 {
-        parts.push(format!("WKST={}", CODES[rule.week_start.min(6) as usize]));
+    if rule.week_start <= 6 && rule.week_start != 1 {
+        parts.push(format!("WKST={}", CODES[rule.week_start as usize]));
     }
     parts.join(";")
 }
@@ -1025,10 +1279,11 @@ fn month_day_matches(date: CivilDate, by_month_day: &[i8]) -> bool {
     })
 }
 
-/// Candidate dates of one month under BYDAY/BYMONTHDAY
-/// (union when both present, per RFC expansion within a
-/// month for MONTHLY/YEARLY; all days when neither present
-/// only if `all_days`).
+/// Candidate dates of one month under BYDAY/BYMONTHDAY.
+/// When both are present BYDAY limits BYMONTHDAY (RFC 5545
+/// "Friday the 13th": FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13),
+/// it does not union every Friday with every 13th
+/// (proof round 13).
 fn month_candidates(
     year: i64,
     month: u32,
@@ -1059,17 +1314,19 @@ fn month_candidates(
             match bd.ordinal {
                 None => true,
                 Some(o) if o > 0 => (day - 1) / 7 + 1 == o as u32,
-                Some(o) => (last - day) / 7 + 1 == (-o) as u32,
+                Some(o) => (last - day) / 7 + 1 == (-(o as i32)) as u32,
             }
         });
-        if by_md || by_wd {
+        let md_ok = rule.by_month_day.is_empty() || by_md;
+        let wd_ok = rule.by_day.is_empty() || by_wd;
+        if md_ok && wd_ok {
             out.push(date);
         }
     }
     out
 }
 
-fn apply_set_pos(mut dates: Vec<CivilDate>, by_set_pos: &[i8]) -> Vec<CivilDate> {
+fn apply_set_pos(mut dates: Vec<CivilDate>, by_set_pos: &[i16]) -> Vec<CivilDate> {
     if by_set_pos.is_empty() {
         return dates;
     }
@@ -1110,7 +1367,33 @@ pub fn expand_rrule(
     offset_min: i32,
     exdates: &[i64],
 ) -> Option<Vec<i64>> {
-    if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min) {
+    expand_rrule_window(
+        rule,
+        dtstart_unix,
+        offset_min,
+        exdates,
+        i64::MIN,
+        i64::MAX,
+        MAX_RRULE_OCCURRENCES,
+    )
+}
+
+/// Windowed expansion: occurrences before `from_unix` still
+/// count toward COUNT/UNTIL but are not retained, so a
+/// window far past DTSTART is not starved by the retained
+/// cap (proof round 12: a daily COUNT=10000 event queried
+/// 600 days out returned nothing). At most `max` in-window
+/// occurrences are retained.
+pub(crate) fn expand_rrule_window(
+    rule: &Rrule,
+    dtstart_unix: i64,
+    offset_min: i32,
+    exdates: &[i64],
+    from_unix: i64,
+    to_unix_window: i64,
+    max: usize,
+) -> Option<Vec<i64>> {
+    if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min) || !rrule_is_valid(rule) {
         return None;
     }
     let local = civil_from_unix(dtstart_unix, offset_min);
@@ -1122,12 +1405,12 @@ pub fn expand_rrule(
             .checked_add(secs_of_day)?
             .checked_sub(offset_min as i64 * 60)
     };
-    let limit = rule
-        .count
-        .map(|c| (c as usize).min(MAX_RRULE_OCCURRENCES))
-        .unwrap_or(MAX_RRULE_OCCURRENCES);
+    let count_limit = rule.count.map(|c| c as usize).unwrap_or(usize::MAX);
+    let retain_limit = max.min(MAX_RRULE_OCCURRENCES);
     let mut raw: Vec<i64> = Vec::new();
-    let push = |date: CivilDate, raw: &mut Vec<i64>| -> bool {
+    let mut seen_count = 0usize;
+    let mut last_seen: Option<i64> = None;
+    let mut push = |date: CivilDate, raw: &mut Vec<i64>| -> bool {
         // Returns false when expansion should stop entirely.
         if date < start_date {
             return true;
@@ -1140,15 +1423,27 @@ pub fn expand_rrule(
                 return false;
             }
         }
-        if raw.last() != Some(&unix) {
+        if unix >= to_unix_window {
+            return false;
+        }
+        if last_seen == Some(unix) {
+            return true;
+        }
+        last_seen = Some(unix);
+        seen_count += 1;
+        if unix >= from_unix
+            && !exdates.iter().take(MAX_RRULE_EXDATES).any(|e| *e == unix)
+            && raw.last() != Some(&unix)
+        {
             raw.push(unix);
         }
-        raw.len() < limit
+        seen_count < count_limit && raw.len() < retain_limit
     };
-    // DTSTART first (see doc comment).
-    if !push(start_date, &mut raw) && raw.len() >= limit {
-        // fall through to filtering
-    } else {
+    // DTSTART first (see doc comment). When that push
+    // already exhausts COUNT (COUNT=1) or the retain cap,
+    // expansion is done: continuing minted a second
+    // occurrence for COUNT=1 (proof round 13).
+    if push(start_date, &mut raw) {
         let interval = rule.interval.max(1) as i64;
         match rule.freq {
             RruleFreq::Daily => {
@@ -1161,7 +1456,7 @@ pub fn expand_rrule(
                     if matches && day != start_date && !push(day, &mut raw) {
                         break;
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                     match day.add_days(interval) {
@@ -1202,7 +1497,7 @@ pub fn expand_rrule(
                             break 'weeks;
                         }
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                     match week.add_days(7 * interval) {
@@ -1224,7 +1519,7 @@ pub fn expand_rrule(
                             }
                         }
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                     anchor = first.add_months(interval, MonthEndPolicy::Clamp);
@@ -1256,7 +1551,7 @@ pub fn expand_rrule(
                             break 'years;
                         }
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                 }
@@ -1328,8 +1623,14 @@ impl DriftEstimate {
     /// Predicted offset (local - reference) at a reference
     /// instant.
     pub fn offset_at(&self, reference_unix_ms: i64) -> f64 {
-        self.offset_ms
-            + self.drift_ppm * 1e-6 * (reference_unix_ms as f64 - self.epoch_unix_ms as f64)
+        // Subtract in i128 before converting to f64: at a
+        // large epoch (e.g. 2^62) the f64 spacing is over a
+        // second, so converting each instant first would
+        // round a small elapsed time to that spacing. The
+        // i128 difference also cannot overflow for i64
+        // instants at opposite extremes.
+        let elapsed_ms = reference_unix_ms as i128 - self.epoch_unix_ms as i128;
+        self.offset_ms + self.drift_ppm * 1e-6 * elapsed_ms as f64
     }
 
     /// Correct a local reading to estimated reference time.
@@ -1413,22 +1714,24 @@ fn fit_drift(points: &[(f64, f64)], epoch: i64) -> Option<(f64, f64, f64, f64)> 
 /// reference times. One outlier-rejection pass drops samples
 /// whose residual exceeds max(4x RMS, 1 ms) when at least
 /// four samples remain, then refits. Inputs over
-/// [`MAX_DRIFT_SAMPLES`] are truncated after sorting by
-/// reference time.
+/// [`MAX_DRIFT_SAMPLES`] are refused before any copy or
+/// sort, so a hostile slice cannot force unbounded work.
 pub fn estimate_drift(samples: &[DriftSample]) -> Option<DriftEstimate> {
-    if samples.len() < 2 {
+    if samples.len() < 2 || samples.len() > MAX_DRIFT_SAMPLES {
         return None;
     }
     let mut sorted: Vec<DriftSample> = samples.to_vec();
     sorted.sort_by_key(|s| s.reference_unix_ms);
-    sorted.truncate(MAX_DRIFT_SAMPLES);
     let epoch = sorted.first()?.reference_unix_ms;
+    // Subtract in i128 before converting: i64 -> f64
+    // first erases sub-ulp offsets at large magnitudes
+    // (a 1000 ms offset at 2^62 read as 1024).
     let points: Vec<(f64, f64)> = sorted
         .iter()
         .map(|s| {
             (
-                s.reference_unix_ms as f64 - epoch as f64,
-                s.local_unix_ms as f64 - s.reference_unix_ms as f64,
+                (s.reference_unix_ms as i128 - epoch as i128) as f64,
+                (s.local_unix_ms as i128 - s.reference_unix_ms as i128) as f64,
             )
         })
         .collect();
@@ -1473,7 +1776,7 @@ pub fn median_offset_ms(samples: &[DriftSample]) -> Option<f64> {
     let mut offsets: Vec<f64> = samples
         .iter()
         .take(MAX_DRIFT_SAMPLES)
-        .map(|s| s.local_unix_ms as f64 - s.reference_unix_ms as f64)
+        .map(|s| (s.local_unix_ms as i128 - s.reference_unix_ms as i128) as f64)
         .collect();
     offsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = offsets.len();
@@ -1537,6 +1840,7 @@ fn valid_solar_inputs(lat_deg: f64, lon_deg: f64, date: CivilDate, offset_min: i
         && lat_deg.abs() <= 90.0
         && lon_deg.abs() <= 180.0
         && (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+        && date.is_valid()
         && (0..=9999).contains(&date.year)
 }
 
@@ -1985,7 +2289,13 @@ impl AnnouncementQueue {
         let Some(text) = sanitize_announcement(&announcement.text) else {
             return false;
         };
-        if announcement.expires_unix < now_unix {
+        if announcement.expires_unix < now_unix
+            || announcement.not_before_unix > announcement.expires_unix
+            || announcement
+                .key
+                .as_ref()
+                .is_some_and(|k| k.chars().count() > MAX_ANNOUNCEMENT_CHARS)
+        {
             return false;
         }
         announcement.text = text;
@@ -2000,13 +2310,13 @@ impl AnnouncementQueue {
                     .position(|a| a.priority == AnnouncementPriority::Polite)
                 {
                     self.queue.remove(pos);
-                    self.dropped += 1;
+                    self.dropped = self.dropped.saturating_add(1);
                 } else {
-                    self.dropped += 1;
+                    self.dropped = self.dropped.saturating_add(1);
                     return false;
                 }
             } else {
-                self.dropped += 1;
+                self.dropped = self.dropped.saturating_add(1);
                 return false;
             }
         }
@@ -2020,7 +2330,9 @@ impl AnnouncementQueue {
     pub fn take_due(&mut self, now_unix: i64) -> Vec<Announcement> {
         let before = self.queue.len();
         self.queue.retain(|a| a.expires_unix >= now_unix);
-        self.dropped += (before - self.queue.len()) as u64;
+        self.dropped = self
+            .dropped
+            .saturating_add((before - self.queue.len()) as u64);
         let mut due: Vec<Announcement> = Vec::new();
         let mut pending: Vec<Announcement> = Vec::new();
         for a in self.queue.drain(..) {
@@ -2083,6 +2395,9 @@ pub fn next_anniversary(
     after: CivilDate,
     policy: MonthEndPolicy,
 ) -> Option<(CivilDate, u32)> {
+    if !date.is_valid() || !after.is_valid() {
+        return None;
+    }
     for years in 1..=200i64 {
         if let Some(candidate) = date.add_years(years, policy) {
             if candidate > after {
@@ -2174,6 +2489,9 @@ pub fn countdown_progress(
 /// Whether `date` is a leap day, and the next leap day
 /// strictly after it.
 pub fn next_leap_day(after: CivilDate) -> Option<CivilDate> {
+    if !after.is_valid() {
+        return None;
+    }
     for year in after.year..=after.year.saturating_add(8) {
         if is_leap_year(year) {
             if let Some(feb29) = CivilDate::new(year, 2, 29) {
@@ -2195,6 +2513,9 @@ pub fn days_until_month_day(
     day: u32,
     policy: MonthEndPolicy,
 ) -> Option<(CivilDate, i64)> {
+    if !after.is_valid() {
+        return None;
+    }
     // Anchor via a leap year so Feb 29 is representable.
     let anchor = CivilDate::new(2024, month, day)?;
     for years in 0..=2i64 {
@@ -2938,5 +3259,345 @@ mod tests {
         assert_eq!(percent, 100.0);
         assert_eq!(crossed, vec![100]);
         assert_eq!(countdown_progress(1000, 0, 0, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    fn unix(y: i64, m: u32, d: u32, h: i64) -> i64 {
+        CivilDate::new(y, m, d).unwrap().to_days() * 86_400 + h * 3600
+    }
+
+    #[test]
+    fn proof_bysetpos_not_truncated() {
+        // RFC 5545 BYSETPOS runs -366..=366; values beyond i8
+        // must round-trip exactly, not wrap.
+        for text in [
+            "FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=366",
+            "FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-366",
+            "FREQ=YEARLY;BYMONTHDAY=1;BYSETPOS=200,-200",
+        ] {
+            let rule = parse_rrule(text).unwrap();
+            assert_eq!(parse_rrule(&format_rrule(&rule)).unwrap(), rule, "{text}");
+        }
+        let rule = parse_rrule("FREQ=YEARLY;BYDAY=SU;BYSETPOS=366").unwrap();
+        assert_eq!(rule.by_set_pos, vec![366]);
+    }
+
+    #[test]
+    fn proof_rrule_ordinal_and_duplicate_refusals() {
+        for bad in [
+            "FREQ=DAILY;BYDAY=2TU",   // ordinal meaningless daily
+            "FREQ=WEEKLY;BYDAY=-1FR", // ordinal meaningless weekly
+            "FREQ=MONTHLY;BYDAY=6TU", // no sixth Tuesday in a month
+            "FREQ=MONTHLY;BYDAY=-6TU",
+            "FREQ=YEARLY;BYDAY=20MO", // year-scope ordinal unsupported
+            "FREQ=YEARLY;BYMONTH=1;BYDAY=20MO",
+            "FREQ=WEEKLY;BYDAY=MO,MO", // duplicate entries
+            "FREQ=YEARLY;BYMONTH=1,1",
+            "FREQ=MONTHLY;BYMONTHDAY=1,1",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1,1",
+            "FREQ=WEEKLY;BYDAY=MO;BYWEEKDAY=TU", // alias duplicate part
+            "FREQ=DAILY;INTERVAL=+2",
+            "FREQ=DAILY;COUNT=+5",
+            "FREQ=MONTHLY;BYMONTHDAY=+5",
+            "FREQ=DAILY;BYSETPOS=367;BYDAY=MO",
+            "FREQ=DAILY;BYSETPOS=-367;BYDAY=MO",
+        ] {
+            assert!(parse_rrule(bad).is_err(), "{bad}");
+        }
+        // Supported ordinal shapes still parse and expand.
+        let rule = parse_rrule("FREQ=YEARLY;BYMONTH=11;BYDAY=4TH;COUNT=2").unwrap();
+        let occ = expand_rrule(&rule, unix(2026, 11, 26, 9), 0, &[]).unwrap();
+        assert_eq!(occ, vec![unix(2026, 11, 26, 9), unix(2027, 11, 25, 9)]);
+    }
+
+    #[test]
+    fn proof_hostile_rrule_struct_refused() {
+        let base = parse_rrule("FREQ=MONTHLY;BYDAY=2TU;COUNT=3").unwrap();
+        let start = unix(2026, 1, 13, 12);
+        let mut hostile = base.clone();
+        hostile.count = Some(0);
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.interval = 0;
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.interval = u32::MAX;
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.by_day = vec![ByDay {
+            weekday: 2,
+            ordinal: Some(i8::MIN),
+        }];
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.by_day = vec![ByDay {
+            weekday: 99,
+            ordinal: None,
+        }];
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.by_month = vec![99];
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.by_month_day = vec![0];
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.week_start = 99;
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        let mut hostile = base.clone();
+        hostile.count = Some(3);
+        hostile.until_unix = Some(start);
+        assert_eq!(expand_rrule(&hostile, start, 0, &[]), None);
+        // format_rrule sanitises hostile fields into a rule
+        // that parses back, instead of emitting INTERVAL=0 or
+        // a five-digit UNTIL year.
+        let hostile = Rrule {
+            freq: RruleFreq::Daily,
+            interval: 0,
+            count: Some(0),
+            until_unix: Some(i64::MIN),
+            by_day: vec![ByDay {
+                weekday: 99,
+                ordinal: Some(0),
+            }],
+            by_month_day: vec![0, 15],
+            by_month: vec![99, 1],
+            by_set_pos: vec![0],
+            week_start: 99,
+        };
+        let text = format_rrule(&hostile);
+        assert!(parse_rrule(&text).is_ok(), "{text}");
+        // Extreme DTSTART / exdates never panic.
+        for t in [i64::MIN, i64::MAX, -1, 0] {
+            let _ = expand_rrule(&base, t, 0, &[i64::MIN, i64::MAX]);
+            let _ = next_rrule_occurrence(&base, t, 0, i64::MAX, &[]);
+        }
+    }
+
+    #[test]
+    fn proof_rrule_duplicate_lists_deduped_and_refused() {
+        // Regression: parse_rrule refuses duplicate BYxxx
+        // entries, so format_rrule must de-duplicate every
+        // list (first occurrence wins) or its output would
+        // not parse back; rrule_is_valid must refuse the
+        // same duplicates in a hand-built struct.
+        let mo = ByDay {
+            weekday: 1,
+            ordinal: None,
+        };
+        let we = ByDay {
+            weekday: 3,
+            ordinal: None,
+        };
+        let dup = Rrule {
+            freq: RruleFreq::Monthly,
+            interval: 1,
+            count: Some(6),
+            until_unix: None,
+            // Exact-entry dedup: 2TU repeats, bare TU and
+            // -1TU are distinct entries and stay.
+            by_day: vec![
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(2),
+                },
+                mo,
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(2),
+                },
+                ByDay {
+                    weekday: 2,
+                    ordinal: None,
+                },
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(-1),
+                },
+                mo,
+                we,
+            ],
+            by_month_day: vec![15, 1, 15, -1, 1],
+            by_month: vec![12, 1, 12],
+            by_set_pos: vec![1, -1, 1, -1],
+            week_start: 1,
+        };
+        let text = format_rrule(&dup);
+        assert_eq!(
+            text,
+            "FREQ=MONTHLY;COUNT=6;BYMONTH=12,1;BYDAY=2TU,MO,TU,-1TU,WE;BYMONTHDAY=15,1,-1;BYSETPOS=1,-1"
+        );
+        let expected = Rrule {
+            by_day: vec![
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(2),
+                },
+                mo,
+                ByDay {
+                    weekday: 2,
+                    ordinal: None,
+                },
+                ByDay {
+                    weekday: 2,
+                    ordinal: Some(-1),
+                },
+                we,
+            ],
+            by_month_day: vec![15, 1, -1],
+            by_month: vec![12, 1],
+            by_set_pos: vec![1, -1],
+            ..dup.clone()
+        };
+        assert_eq!(parse_rrule(&text).unwrap(), expected);
+        // The plain Glint case: BYDAY=MO,MO must not be emitted.
+        let weekly_dup = Rrule {
+            freq: RruleFreq::Weekly,
+            by_day: vec![mo, mo],
+            by_month_day: Vec::new(),
+            by_month: Vec::new(),
+            by_set_pos: Vec::new(),
+            ..dup.clone()
+        };
+        assert_eq!(format_rrule(&weekly_dup), "FREQ=WEEKLY;COUNT=6;BYDAY=MO");
+        assert!(parse_rrule(&format_rrule(&weekly_dup)).is_ok());
+
+        // rrule_is_valid / expand refuse duplicates in each list.
+        let base = parse_rrule("FREQ=MONTHLY;BYDAY=2TU;BYMONTHDAY=15;COUNT=3").unwrap();
+        assert!(rrule_is_valid(&base));
+        let start = unix(2026, 1, 13, 12);
+        let mut dup_by_day = base.clone();
+        dup_by_day.by_day = vec![mo, mo];
+        let mut dup_by_month_day = base.clone();
+        dup_by_month_day.by_month_day = vec![15, 15];
+        let mut dup_by_month = base.clone();
+        dup_by_month.by_month = vec![1, 1];
+        let mut dup_by_set_pos = base.clone();
+        dup_by_set_pos.by_set_pos = vec![1, 1];
+        for rule in [dup_by_day, dup_by_month_day, dup_by_month, dup_by_set_pos] {
+            assert!(!rrule_is_valid(&rule), "{rule:?}");
+            assert_eq!(expand_rrule(&rule, start, 0, &[]), None, "{rule:?}");
+        }
+        // Distinct ordinal entries for one weekday stay valid.
+        let mut rule = base.clone();
+        rule.by_day = vec![
+            ByDay {
+                weekday: 2,
+                ordinal: Some(2),
+            },
+            ByDay {
+                weekday: 2,
+                ordinal: None,
+            },
+        ];
+        assert!(rrule_is_valid(&rule));
+    }
+
+    #[test]
+    fn proof_rrule_oversized_distinct_lists_refused_by_cap() {
+        // Regression (Glint re-review): the O(n^2) duplicate
+        // scan ran before the length caps, so a hostile
+        // hand-built rule with a huge *distinct* list forced
+        // quadratic work before being refused. Caps now run
+        // first; oversized distinct lists in every BYxxx
+        // field are refused (and expand to None) by size.
+        let base = parse_rrule("FREQ=MONTHLY;BYDAY=2TU;BYMONTHDAY=15;COUNT=3").unwrap();
+        let start = unix(2026, 1, 13, 12);
+        let mut big_by_set_pos = base.clone();
+        big_by_set_pos.by_set_pos = (1..=10_000).collect();
+        let mut big_by_month_day = base.clone();
+        big_by_month_day.by_month_day = (1..=100_000i32).map(|i| i as i8).collect();
+        let mut big_by_month = base.clone();
+        big_by_month.by_month = (1..=100_000).collect();
+        let mut big_by_day = base.clone();
+        big_by_day.by_day = (0..100_000)
+            .map(|i| ByDay {
+                weekday: (i % 7) as u32,
+                ordinal: Some((i / 7) as i8),
+            })
+            .collect();
+        for rule in [big_by_set_pos, big_by_month_day, big_by_month, big_by_day] {
+            assert!(!rrule_is_valid(&rule));
+            assert_eq!(expand_rrule(&rule, start, 0, &[]), None);
+        }
+        // At-cap distinct lists still validate: the cap is a
+        // size refusal, not a stricter validity rule.
+        let mut at_cap = base.clone();
+        at_cap.by_set_pos = (1..=64).collect();
+        assert!(rrule_is_valid(&at_cap));
+    }
+
+    #[test]
+    fn proof_rrule_count_and_until_pinned() {
+        // COUNT+UNTIL: RFC 5545 forbids it, so parse refuses
+        // the text and rrule_is_valid/expand refuse the
+        // struct. format_rrule of such an invalid hand-built
+        // rule emits COUNT only (UNTIL dropped) so the output
+        // still parses back; it never emits both.
+        assert!(parse_rrule("FREQ=DAILY;COUNT=5;UNTIL=20261231").is_err());
+        let mut rule = parse_rrule("FREQ=DAILY;COUNT=5").unwrap();
+        rule.until_unix = Some(unix(2026, 12, 31, 0));
+        assert!(!rrule_is_valid(&rule));
+        assert_eq!(expand_rrule(&rule, unix(2026, 1, 1, 9), 0, &[]), None);
+        let text = format_rrule(&rule);
+        assert_eq!(text, "FREQ=DAILY;COUNT=5");
+        assert!(!text.contains("UNTIL"), "{text}");
+        let reparsed = parse_rrule(&text).unwrap();
+        assert_eq!(reparsed.count, Some(5));
+        assert_eq!(reparsed.until_unix, None);
+        // UNTIL alone still round-trips exactly.
+        let until_only = parse_rrule("FREQ=DAILY;UNTIL=20261231T000000Z").unwrap();
+        assert!(rrule_is_valid(&until_only));
+        assert_eq!(parse_rrule(&format_rrule(&until_only)).unwrap(), until_only);
+    }
+
+    #[test]
+    fn proof_seeded_rrule_invariants() {
+        let mut seed = 0xFEED_FACE_1234_5678u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(97);
+            seed >> 33
+        };
+        let texts = [
+            "FREQ=DAILY;INTERVAL=3;COUNT=40",
+            "FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=40",
+            "FREQ=MONTHLY;BYDAY=-1FR;COUNT=24",
+            "FREQ=MONTHLY;BYMONTHDAY=1,15,-1;COUNT=36",
+            "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;COUNT=8",
+            "FREQ=DAILY;UNTIL=20271231",
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=SU;WKST=SU;COUNT=20",
+        ];
+        for text in texts {
+            let rule = parse_rrule(text).unwrap();
+            let start = unix(2026, 1, 5, 9) + (next() % 20) as i64 * 86_400;
+            let occ = expand_rrule(&rule, start, -300, &[]).unwrap();
+            assert!(occ.len() <= MAX_RRULE_OCCURRENCES, "{text}");
+            assert!(occ.windows(2).all(|w| w[0] < w[1]), "{text} {occ:?}");
+            if let Some(count) = rule.count {
+                assert!(occ.len() <= count as usize, "{text}");
+            }
+            if let Some(until) = rule.until_unix {
+                assert!(occ.iter().all(|t| *t <= until), "{text}");
+            }
+            // Excluding the first occurrence removes exactly it.
+            if let Some(first) = occ.first() {
+                let filtered = expand_rrule(&rule, start, -300, &[*first]).unwrap();
+                assert!(!filtered.contains(first), "{text}");
+                // Excluded occurrences do not eat the
+                // retained cap (proof round 12), so a capped
+                // expansion refills from later occurrences.
+                assert!(
+                    filtered.len() + 1 == occ.len()
+                        || (occ.len() == MAX_RRULE_OCCURRENCES && filtered.len() == occ.len()),
+                    "{text}"
+                );
+            }
+            // Round-trip through text is identity for parsed rules.
+            assert_eq!(parse_rrule(&format_rrule(&rule)).unwrap(), rule, "{text}");
+        }
     }
 }

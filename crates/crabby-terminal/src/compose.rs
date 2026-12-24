@@ -350,6 +350,12 @@ pub enum ComposeOutcome {
     /// Text to send to the PTY (may be several chars when a
     /// failed composition falls back to literal text).
     Emit(String),
+    /// Text to send, and a new composition is already
+    /// pending (dead key pressed over a dead key / compose
+    /// sequence). Carries the pending hint so a UI trusting
+    /// the outcome does not miss the armed state
+    /// (proof14 late audit; new variant — chief-call).
+    EmitPending { emit: String, hint: String },
     /// Composition is pending; nothing to send yet. Carries a
     /// display hint (the accent / partial sequence).
     Pending(String),
@@ -382,7 +388,12 @@ impl Composer {
         match &self.state {
             State::Idle => None,
             State::Dead(key) => Some(key.accent().to_string()),
-            State::Compose(seq) => Some(seq.iter().collect()),
+            // Display text only: never raw controls/spoof.
+            State::Compose(seq) => Some(
+                seq.iter()
+                    .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(**c))
+                    .collect(),
+            ),
         }
     }
 
@@ -398,11 +409,17 @@ impl Composer {
             State::Dead(prev) if prev == key => ComposeOutcome::Emit(key.accent().to_string()),
             State::Dead(prev) => {
                 self.state = State::Dead(key);
-                ComposeOutcome::Emit(prev.accent().to_string())
+                ComposeOutcome::EmitPending {
+                    emit: prev.accent().to_string(),
+                    hint: key.accent().to_string(),
+                }
             }
             State::Compose(seq) => {
                 self.state = State::Dead(key);
-                ComposeOutcome::Emit(seq.iter().collect())
+                ComposeOutcome::EmitPending {
+                    emit: seq.iter().collect(),
+                    hint: key.accent().to_string(),
+                }
             }
         }
     }
@@ -411,13 +428,37 @@ impl Composer {
     pub fn start_compose(&mut self) -> ComposeOutcome {
         match std::mem::replace(&mut self.state, State::Compose(Vec::new())) {
             State::Idle => ComposeOutcome::Pending(String::new()),
-            State::Dead(key) => ComposeOutcome::Emit(key.accent().to_string()),
-            State::Compose(seq) => ComposeOutcome::Emit(seq.iter().collect()),
+            State::Dead(key) => ComposeOutcome::EmitPending {
+                emit: key.accent().to_string(),
+                hint: String::new(),
+            },
+            State::Compose(seq) => ComposeOutcome::EmitPending {
+                emit: seq.iter().collect(),
+                hint: String::new(),
+            },
         }
     }
 
     /// A regular character was typed.
     pub fn feed_char(&mut self, c: char) -> ComposeOutcome {
+        // Controls/spoof-format in a pending state cancel
+        // (Escape cancels per module contract); they are
+        // never composed, hinted, or emitted raw.
+        if self.is_pending() && (c.is_control() || crate::proof3::is_spoof_format(c)) {
+            self.state = State::Idle;
+            return ComposeOutcome::Cancelled;
+        }
+        // Idle is not a raw-control channel either
+        // (proof15): ESC/DEL/C1/spoof-format fed as a
+        // "character" cancels instead of emitting to the
+        // PTY. Typed whitespace keys (tab/enter) still
+        // emit; dedicated paths own ESC/backspace.
+        if !self.is_pending()
+            && ((c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+                || crate::proof3::is_spoof_format(c))
+        {
+            return ComposeOutcome::Cancelled;
+        }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => ComposeOutcome::Emit(c.to_string()),
             State::Dead(key) => {
@@ -508,6 +549,7 @@ mod tests {
     fn emit(outcome: ComposeOutcome) -> String {
         match outcome {
             ComposeOutcome::Emit(s) => s,
+            ComposeOutcome::EmitPending { emit, .. } => emit,
             other => panic!("expected Emit, got {other:?}"),
         }
     }
