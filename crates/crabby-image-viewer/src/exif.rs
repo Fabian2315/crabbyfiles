@@ -1856,7 +1856,13 @@ mod hostile_exif_tests {
         jpeg.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
         jpeg.extend_from_slice(b"Exif\0\0");
         jpeg.extend_from_slice(tiff);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        // SOF0 + SOS + scan byte: a metadata claim needs an
+        // image to attach to (container_has_image), so a bare
+        // SOI+APP1+EOI stub now reports no EXIF by design.
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         jpeg
     }
 
