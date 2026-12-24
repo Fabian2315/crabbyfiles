@@ -247,7 +247,10 @@ impl Psf {
             return false;
         }
         let mass: f64 = self.kernel.iter().map(|&k| k as f64).sum();
-        mass > 0.0 && mass.is_finite()
+        // Constructors normalise mass to 1: a forged kernel
+        // with mass 100 amplified instead of blurring
+        // (proof16).
+        mass.is_finite() && (mass - 1.0).abs() <= 1e-3
     }
 }
 
@@ -279,9 +282,14 @@ fn channels(canvas: &Canvas) -> Option<(usize, usize, [Vec<f32>; 3])> {
     }
     let mut rgb = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
     for (i, &px) in canvas.pixels.iter().enumerate() {
-        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
-        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
-        rgb[2][i] = (px & 0xff) as f32 / 255.0;
+        // Premultiplied channels: restoration filters spread
+        // energy between neighbours, so stored RGB under
+        // alpha 0 must contribute nothing. `assemble`
+        // unpremultiplies by the template alpha.
+        let a = ((px >> 24) & 0xff) as f32 / 255.0;
+        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0 * a;
+        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0 * a;
+        rgb[2][i] = (px & 0xff) as f32 / 255.0 * a;
     }
     Some((canvas.width as usize, canvas.height as usize, rgb))
 }
@@ -296,7 +304,16 @@ fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3]) -> Canvas {
                 0
             }
         };
-        *px = (*px & 0xff00_0000) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i]);
+        let a = (*px >> 24) & 0xff;
+        if a == 0 {
+            *px = 0;
+        } else {
+            let un = 255.0 / a as f32;
+            *px = (*px & 0xff00_0000)
+                | (c(rgb[0][i] * un) << 16)
+                | (c(rgb[1][i] * un) << 8)
+                | c(rgb[2][i] * un);
+        }
     }
     out
 }
@@ -641,11 +658,17 @@ pub fn tv_denoise(canvas: &Canvas, lambda: f32, iterations: u32) -> Option<Canva
 pub fn adaptive_median(canvas: &Canvas, max_radius: u32) -> Option<Canvas> {
     let (w, h, rgb) = channels(canvas)?;
     let max_r = max_radius.clamp(1, 8) as i32;
-    let work = (w * h).checked_mul((2 * max_r as usize + 1).pow(2))?;
+    // Charge what actually runs (proof round 8): 3
+    // channels x every radius 1..=max_r (a flat image
+    // grows the window at every pixel), not one max-size
+    // window. The old charge undercounted by ~10x.
+    let window_taps: usize = (1..=max_r as usize).map(|r| (2 * r + 1).pow(2)).sum();
+    let work = (w * h).checked_mul(window_taps)?.checked_mul(3)?;
     if work > 268_435_456 {
         return None;
     }
     let mut out = rgb.clone();
+    let mut window: Vec<f32> = Vec::new();
     for ch in 0..3 {
         let field = &rgb[ch];
         for y in 0..h as i32 {
@@ -653,7 +676,7 @@ pub fn adaptive_median(canvas: &Canvas, max_radius: u32) -> Option<Canvas> {
                 let centre = field[y as usize * w + x as usize];
                 let mut r = 1i32;
                 loop {
-                    let mut window: Vec<f32> = Vec::new();
+                    window.clear();
                     for wy in (y - r).max(0)..=(y + r).min(h as i32 - 1) {
                         for wx in (x - r).max(0)..=(x + r).min(w as i32 - 1) {
                             window.push(field[wy as usize * w + wx as usize]);
@@ -1018,11 +1041,18 @@ mod tests {
             assert!(richardson_lucy(&a, psf, 10).is_none(), "{psf:?}");
             assert!(wiener_deconvolve(&a, psf, 1e-3).is_none(), "{psf:?}");
         }
-        // A hand-built but valid (unnormalised) kernel works.
-        let ok = Psf {
+        // A hand-built normalised kernel works; an
+        // unnormalised one (mass 9) refuses (proof16).
+        let unnormalised = Psf {
             width: 3,
             height: 3,
             kernel: vec![1.0; 9],
+        };
+        assert!(convolve_psf(&a, &unnormalised).is_none());
+        let ok = Psf {
+            width: 3,
+            height: 3,
+            kernel: vec![1.0 / 9.0; 9],
         };
         assert!(convolve_psf(&a, &ok).is_some());
         assert!(wiener_deconvolve(&a, &ok, 1e-3).is_some());

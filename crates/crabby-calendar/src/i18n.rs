@@ -131,6 +131,50 @@ pub struct LocaleNames {
     pub exception_word: &'static str,
     pub exceptions_word: &'static str,
     pub detach_cancel_hint: &'static str,
+    pub sharing_title: &'static str,
+    pub sharing_hint: &'static str,
+    pub share_btn: &'static str,
+    pub grantee_label: &'static str,
+    pub permission_label: &'static str,
+    pub expiry_label: &'static str,
+    pub grant_btn: &'static str,
+    pub revoke_btn: &'static str,
+    pub confirm_revoke: &'static str,
+    pub freebusy_heading: &'static str,
+    pub export_freebusy_btn: &'static str,
+    pub split_following: &'static str,
+    pub confirm_split: &'static str,
+    pub sharing_dialog: &'static str,
+    pub presence_title: &'static str,
+    pub presence_hint: &'static str,
+    pub publish_gates_btn: &'static str,
+    pub publish_export_btn: &'static str,
+    pub publish_preview_btn: &'static str,
+    pub presence_btn: &'static str,
+    pub tasks_title: &'static str,
+    pub tasks_hint: &'static str,
+    pub tasks_btn: &'static str,
+    pub journal_title: &'static str,
+    pub subscriptions_title: &'static str,
+    pub subscriptions_hint: &'static str,
+    pub subscriptions_btn: &'static str,
+    pub import_title: &'static str,
+    pub import_hint: &'static str,
+    pub import_btn: &'static str,
+    pub import_apply_btn: &'static str,
+    pub import_path_label: &'static str,
+    pub import_preview_btn: &'static str,
+    pub conflict_label: &'static str,
+    pub conflict_suggestions: &'static str,
+    pub conflict_none: &'static str,
+    pub feed_name_label: &'static str,
+    pub feed_url_label: &'static str,
+    pub subscribe_btn: &'static str,
+    pub refresh_btn: &'static str,
+    pub remove_btn: &'static str,
+    pub add_btn: &'static str,
+    pub complete_btn: &'static str,
+    pub publish_btn: &'static str,
     pub recurrence_summary_template: &'static str,
     pub month_days: &'static str,
     pub year_days: &'static str,
@@ -254,6 +298,7 @@ pub struct LocaleNames {
     pub keep_both: &'static str,
     pub discovery_hint: &'static str,
     pub conflicts_hint: &'static str,
+    pub components_hint: &'static str,
     pub password_entered_template: &'static str,
     pub calendar_needs_name: &'static str,
     pub saved_calendar_template: &'static str,
@@ -279,6 +324,10 @@ pub struct LocaleNames {
     pub no_calendar_to_save: &'static str,
     pub that_event_gone: &'static str,
     pub saved_template: &'static str,
+    pub drag_moved_template: &'static str,
+    pub drag_resized_template: &'static str,
+    pub drag_recurring_refused: &'static str,
+    pub drag_all_day_refused: &'static str,
     pub added_on_template: &'static str,
     pub saved_warnings_template: &'static str,
     pub cancelled_occurrence_template: &'static str,
@@ -454,6 +503,51 @@ const EN: LocaleNames = LocaleNames {
     exception_word: "exception",
     exceptions_word: "exceptions",
     detach_cancel_hint: "Detach or cancel one at a time",
+    sharing_title: "Sharing and delegation",
+    sharing_hint:
+        "Local grants decide what this client shows and exports. No server permission is changed.",
+    share_btn: "Share",
+    grantee_label: "Share with (email)",
+    permission_label: "Permission",
+    expiry_label: "Expires",
+    grant_btn: "Grant",
+    revoke_btn: "Revoke",
+    confirm_revoke: "Confirm revoke?",
+    freebusy_heading: "Free/busy, next 7 days",
+    export_freebusy_btn: "Export free/busy (.ics)",
+    split_following: "This and following",
+    confirm_split: "Confirm split?",
+    sharing_dialog: "Sharing dialog",
+    presence_title: "Presence and focus",
+    presence_hint: "Working location, out of office and focus time. Stored locally; nothing is declined or sent automatically.",
+    publish_gates_btn: "Publish gates",
+    publish_export_btn: "Export presence (.ics)",
+    publish_preview_btn: "Preview publish",
+    presence_btn: "Presence",
+    tasks_title: "Tasks and journal",
+    tasks_hint: "To-dos (VTODO) and journal entries (VJOURNAL), stored locally as ICS.",
+    tasks_btn: "Tasks",
+    journal_title: "Journal",
+    subscriptions_title: "Calendar subscriptions",
+    subscriptions_hint: "Published webcal/https feeds as read-only calendars. Refresh replaces their events; a failed fetch keeps the previous events.",
+    subscriptions_btn: "Feeds",
+    import_title: "Import preview",
+    import_hint: "Each incoming event is classified before anything changes. Choose per item or in bulk; nothing is overwritten silently.",
+    import_btn: "Import",
+    import_apply_btn: "Apply import",
+    import_path_label: "ICS file path",
+    import_preview_btn: "Preview",
+    conflict_label: "Conflict",
+    conflict_suggestions: "Free alternatives",
+    conflict_none: "No conflicts at this time",
+    feed_name_label: "Feed name",
+    feed_url_label: "Feed URL (webcal:// or https://)",
+    subscribe_btn: "Subscribe",
+    refresh_btn: "Refresh now",
+    remove_btn: "Remove",
+    add_btn: "Add",
+    complete_btn: "Complete",
+    publish_btn: "Publish",
     recurrence_summary_template: "Recurrence: {} recurring series, {} excluded occurrences",
     month_days: "Month days",
     year_days: "Year days",
@@ -579,6 +673,7 @@ const EN: LocaleNames = LocaleNames {
     keep_both: "Keep both",
     discovery_hint: "Discovery picks the first server calendar (name match preferred).",
     conflicts_hint: "Conflicts are never overwritten silently; you choose here.",
+    components_hint: "Tasks (VTODO) and journal (VJOURNAL) sync when the server collection supports them.",
     password_entered_template: "Password, {} characters entered, held for this session only",
     calendar_needs_name: "Calendar needs a name",
     saved_calendar_template: "Saved calendar \"{}\"",
@@ -604,6 +699,12 @@ const EN: LocaleNames = LocaleNames {
     no_calendar_to_save: "No calendar to save into",
     that_event_gone: "That event no longer exists",
     saved_template: "Saved \"{}\"",
+    drag_moved_template: "Moved \"{}\" to {} {}",
+    drag_resized_template: "Resized \"{}\" to end {}",
+    drag_recurring_refused:
+        "Recurring events cannot be dragged; open the event to edit the series or this occurrence",
+    drag_all_day_refused:
+        "All-day events cannot be dragged on the timeline; open the event to change its date",
     added_on_template: "Added \"{}\" on {}",
     saved_warnings_template: "Saved with warnings: {}",
     cancelled_occurrence_template: "Cancelled the {} occurrence - the series continues",
@@ -782,6 +883,50 @@ const ES: LocaleNames = LocaleNames {
     exception_word: "excepción",
     exceptions_word: "excepciones",
     detach_cancel_hint: "Desvincula o cancela de uno en uno",
+    sharing_title: "Compartir y delegar",
+    sharing_hint: "Los permisos locales deciden qué muestra y exporta este cliente. No se cambia ningún permiso del servidor.",
+    share_btn: "Compartir",
+    grantee_label: "Compartir con (correo)",
+    permission_label: "Permiso",
+    expiry_label: "Caduca",
+    grant_btn: "Conceder",
+    revoke_btn: "Revocar",
+    confirm_revoke: "¿Confirmar revocación?",
+    freebusy_heading: "Libre/ocupado, próximos 7 días",
+    export_freebusy_btn: "Exportar libre/ocupado (.ics)",
+    split_following: "Este y los siguientes",
+    confirm_split: "¿Confirmar división?",
+    sharing_dialog: "Diálogo de compartir",
+    presence_title: "Presencia y concentración",
+    presence_hint: "Lugar de trabajo, ausencia y tiempo de concentración. Local; nada se rechaza ni envía automáticamente.",
+    publish_gates_btn: "Publicación",
+    publish_export_btn: "Exportar presencia (.ics)",
+    publish_preview_btn: "Vista previa",
+    presence_btn: "Presencia",
+    tasks_title: "Tareas y diario",
+    tasks_hint: "Tareas (VTODO) y entradas de diario (VJOURNAL), guardadas localmente como ICS.",
+    tasks_btn: "Tareas",
+    journal_title: "Diario",
+    subscriptions_title: "Suscripciones de calendario",
+    subscriptions_hint: "Fuentes webcal/https publicadas como calendarios de solo lectura. Actualizar reemplaza sus eventos; un fallo conserva los anteriores.",
+    subscriptions_btn: "Fuentes",
+    import_title: "Vista previa de importación",
+    import_hint: "Cada evento entrante se clasifica antes de cambiar nada. Nada se sobrescribe en silencio.",
+    import_btn: "Importar",
+    import_apply_btn: "Aplicar importación",
+    import_path_label: "Ruta del archivo ICS",
+    import_preview_btn: "Vista previa",
+    conflict_label: "Conflicto",
+    conflict_suggestions: "Alternativas libres",
+    conflict_none: "Sin conflictos a esta hora",
+    feed_name_label: "Nombre de la fuente",
+    feed_url_label: "URL de la fuente (webcal:// o https://)",
+    subscribe_btn: "Suscribirse",
+    refresh_btn: "Actualizar ahora",
+    remove_btn: "Eliminar",
+    add_btn: "Añadir",
+    complete_btn: "Completar",
+    publish_btn: "Publicar",
     recurrence_summary_template: "Repetición: {} series recurrentes, {} ocurrencias excluidas",
     month_days: "Días del mes",
     year_days: "Días del año",
@@ -911,6 +1056,7 @@ const ES: LocaleNames = LocaleNames {
     discovery_hint:
         "El descubrimiento elige el primer calendario del servidor (preferencia por nombre).",
     conflicts_hint: "Los conflictos nunca se sobrescriben en silencio; tú eliges aquí.",
+    components_hint: "Tareas (VTODO) y diario (VJOURNAL) se sincronizan si la colección los admite.",
     password_entered_template: "Contraseña, {} caracteres introducidos, solo para esta sesión",
     calendar_needs_name: "El calendario necesita un nombre",
     saved_calendar_template: "Calendario \"{}\" guardado",
@@ -938,6 +1084,10 @@ const ES: LocaleNames = LocaleNames {
     no_calendar_to_save: "Sin calendario donde guardar",
     that_event_gone: "Ese evento ya no existe",
     saved_template: "\"{}\" guardado",
+    drag_moved_template: "\"{}\" movido al {} {}",
+    drag_resized_template: "\"{}\" ahora termina a las {}",
+    drag_recurring_refused: "Los eventos recurrentes no se pueden arrastrar; abre el evento para editar la serie o esta repetición",
+    drag_all_day_refused: "Los eventos de todo el día no se pueden arrastrar; abre el evento para cambiar su fecha",
     added_on_template: "\"{}\" añadido el {}",
     saved_warnings_template: "Guardado con avisos: {}",
     cancelled_occurrence_template: "Ocurrencia del {} cancelada - la serie continúa",
@@ -1107,6 +1257,50 @@ const FR: LocaleNames = LocaleNames {
     exception_word: "exception",
     exceptions_word: "exceptions",
     detach_cancel_hint: "Détacher ou annuler une à la fois",
+    sharing_title: "Partage et délégation",
+    sharing_hint: "Les autorisations locales décident ce que ce client affiche et exporte. Aucune permission serveur n'est modifiée.",
+    share_btn: "Partager",
+    grantee_label: "Partager avec (e-mail)",
+    permission_label: "Permission",
+    expiry_label: "Expire",
+    grant_btn: "Accorder",
+    revoke_btn: "Révoquer",
+    confirm_revoke: "Confirmer la révocation ?",
+    freebusy_heading: "Libre/occupé, 7 prochains jours",
+    export_freebusy_btn: "Exporter libre/occupé (.ics)",
+    split_following: "Celui-ci et les suivants",
+    confirm_split: "Confirmer la division ?",
+    sharing_dialog: "Dialogue de partage",
+    presence_title: "Présence et concentration",
+    presence_hint: "Lieu de travail, absence et temps de concentration. Local ; rien n'est refusé ni envoyé automatiquement.",
+    publish_gates_btn: "Publication",
+    publish_export_btn: "Exporter la présence (.ics)",
+    publish_preview_btn: "Aperçu",
+    presence_btn: "Présence",
+    tasks_title: "Tâches et journal",
+    tasks_hint: "Tâches (VTODO) et entrées de journal (VJOURNAL), stockées localement en ICS.",
+    tasks_btn: "Tâches",
+    journal_title: "Journal",
+    subscriptions_title: "Abonnements de calendrier",
+    subscriptions_hint: "Flux webcal/https publiés en calendriers en lecture seule. L'actualisation remplace leurs événements ; un échec conserve les précédents.",
+    subscriptions_btn: "Flux",
+    import_title: "Aperçu de l'import",
+    import_hint: "Chaque événement entrant est classé avant tout changement. Rien n'est écrasé en silence.",
+    import_btn: "Importer",
+    import_apply_btn: "Appliquer l'import",
+    import_path_label: "Chemin du fichier ICS",
+    import_preview_btn: "Aperçu",
+    conflict_label: "Conflit",
+    conflict_suggestions: "Alternatives libres",
+    conflict_none: "Aucun conflit à cette heure",
+    feed_name_label: "Nom du flux",
+    feed_url_label: "URL du flux (webcal:// ou https://)",
+    subscribe_btn: "S'abonner",
+    refresh_btn: "Actualiser",
+    remove_btn: "Retirer",
+    add_btn: "Ajouter",
+    complete_btn: "Terminer",
+    publish_btn: "Publier",
     recurrence_summary_template: "Répétition : {} séries récurrentes, {} occurrences exclues",
     month_days: "Jours du mois",
     year_days: "Jours de l'année",
@@ -1230,6 +1424,7 @@ const FR: LocaleNames = LocaleNames {
     keep_both: "Garder les deux",
     discovery_hint: "La découverte choisit le premier calendrier du serveur (nom correspondant préféré).",
     conflicts_hint: "Les conflits ne sont jamais écrasés en silence ; vous choisissez ici.",
+    components_hint: "Tâches (VTODO) et journal (VJOURNAL) se synchronisent si la collection les prend en charge.",
     password_entered_template: "Mot de passe, {} caractères saisis, pour cette session uniquement",
     calendar_needs_name: "Le calendrier a besoin d'un nom",
     saved_calendar_template: "Calendrier « {} » enregistré",
@@ -1255,6 +1450,10 @@ const FR: LocaleNames = LocaleNames {
     no_calendar_to_save: "Aucun calendrier où enregistrer",
     that_event_gone: "Cet événement n'existe plus",
     saved_template: "« {} » enregistré",
+    drag_moved_template: "« {} » déplacé au {} {}",
+    drag_resized_template: "« {} » se termine désormais à {}",
+    drag_recurring_refused: "Les événements récurrents ne peuvent pas être déplacés par glisser; ouvrez l'événement pour modifier la série ou cette occurrence",
+    drag_all_day_refused: "Les événements d'une journée entière ne peuvent pas être déplacés par glisser; ouvrez l'événement pour changer sa date",
     added_on_template: "« {} » ajouté le {}",
     saved_warnings_template: "Enregistré avec des avertissements : {}",
     cancelled_occurrence_template: "Occurrence du {} annulée - la série continue",
@@ -1428,6 +1627,50 @@ const DE: LocaleNames = LocaleNames {
     exception_word: "Ausnahme",
     exceptions_word: "Ausnahmen",
     detach_cancel_hint: "Einzeln abtrennen oder absagen",
+    sharing_title: "Freigabe und Delegation",
+    sharing_hint: "Lokale Berechtigungen entscheiden, was dieser Client zeigt und exportiert. Keine Serverberechtigung wird geändert.",
+    share_btn: "Freigeben",
+    grantee_label: "Freigeben für (E-Mail)",
+    permission_label: "Berechtigung",
+    expiry_label: "Läuft ab",
+    grant_btn: "Gewähren",
+    revoke_btn: "Widerrufen",
+    confirm_revoke: "Widerruf bestätigen?",
+    freebusy_heading: "Frei/belegt, nächste 7 Tage",
+    export_freebusy_btn: "Frei/belegt exportieren (.ics)",
+    split_following: "Dieser und folgende",
+    confirm_split: "Teilung bestätigen?",
+    sharing_dialog: "Freigabedialog",
+    presence_title: "Anwesenheit und Fokus",
+    presence_hint: "Arbeitsort, Abwesenheit und Fokuszeit. Lokal gespeichert; nichts wird automatisch abgelehnt oder gesendet.",
+    publish_gates_btn: "Veröffentlichung",
+    publish_export_btn: "Anwesenheit exportieren (.ics)",
+    publish_preview_btn: "Vorschau",
+    presence_btn: "Anwesenheit",
+    tasks_title: "Aufgaben und Journal",
+    tasks_hint: "Aufgaben (VTODO) und Journaleinträge (VJOURNAL), lokal als ICS gespeichert.",
+    tasks_btn: "Aufgaben",
+    journal_title: "Journal",
+    subscriptions_title: "Kalender-Abonnements",
+    subscriptions_hint: "Veröffentlichte Webcal/HTTPS-Feeds als schreibgeschützte Kalender. Aktualisieren ersetzt ihre Termine; bei einem Fehler bleiben die bisherigen erhalten.",
+    subscriptions_btn: "Feeds",
+    import_title: "Importvorschau",
+    import_hint: "Jedes eingehende Ereignis wird vor jeder Änderung klassifiziert. Nichts wird still überschrieben.",
+    import_btn: "Import",
+    import_apply_btn: "Import anwenden",
+    import_path_label: "ICS-Dateipfad",
+    import_preview_btn: "Vorschau",
+    conflict_label: "Konflikt",
+    conflict_suggestions: "Freie Alternativen",
+    conflict_none: "Keine Konflikte zu dieser Zeit",
+    feed_name_label: "Feed-Name",
+    feed_url_label: "Feed-URL (webcal:// oder https://)",
+    subscribe_btn: "Abonnieren",
+    refresh_btn: "Jetzt aktualisieren",
+    remove_btn: "Entfernen",
+    add_btn: "Hinzufügen",
+    complete_btn: "Erledigen",
+    publish_btn: "Veröffentlichen",
     recurrence_summary_template: "Wiederholung: {} wiederkehrende Serien, {} ausgeschlossene Vorkommen",
     month_days: "Monatstage",
     year_days: "Jahrestage",
@@ -1551,6 +1794,7 @@ const DE: LocaleNames = LocaleNames {
     keep_both: "Beide behalten",
     discovery_hint: "Die Erkennung wählt den ersten Serverkalender (Namensübereinstimmung bevorzugt).",
     conflicts_hint: "Konflikte werden nie still überschrieben; hier wird gewählt.",
+    components_hint: "Aufgaben (VTODO) und Journal (VJOURNAL) synchronisieren, wenn die Sammlung sie unterstützt.",
     password_entered_template: "Passwort, {} Zeichen eingegeben, nur für diese Sitzung",
     calendar_needs_name: "Kalender braucht einen Namen",
     saved_calendar_template: "Kalender „{}“ gespeichert",
@@ -1576,6 +1820,10 @@ const DE: LocaleNames = LocaleNames {
     no_calendar_to_save: "Kein Kalender zum Speichern",
     that_event_gone: "Dieser Termin existiert nicht mehr",
     saved_template: "„{}“ gespeichert",
+    drag_moved_template: "„{}“ auf {} {} verschoben",
+    drag_resized_template: "„{}“ endet jetzt um {}",
+    drag_recurring_refused: "Wiederkehrende Termine lassen sich nicht ziehen; öffnen Sie den Termin, um die Serie oder diesen Termin zu bearbeiten",
+    drag_all_day_refused: "Ganztägige Termine lassen sich nicht ziehen; öffnen Sie den Termin, um das Datum zu ändern",
     added_on_template: "„{}“ am {} hinzugefügt",
     saved_warnings_template: "Mit Warnungen gespeichert: {}",
     cancelled_occurrence_template: "Vorkommen am {} abgesagt - die Serie geht weiter",
@@ -1974,6 +2222,10 @@ mod tests {
             |l: LocaleNames| l.no_calendar_to_save,
             |l: LocaleNames| l.that_event_gone,
             |l: LocaleNames| l.saved_template,
+            |l: LocaleNames| l.drag_moved_template,
+            |l: LocaleNames| l.drag_resized_template,
+            |l: LocaleNames| l.drag_recurring_refused,
+            |l: LocaleNames| l.drag_all_day_refused,
             |l: LocaleNames| l.added_on_template,
             |l: LocaleNames| l.saved_warnings_template,
             |l: LocaleNames| l.cancelled_occurrence_template,
@@ -2103,5 +2355,435 @@ mod tests {
             );
             assert!(!filled.contains("{}"), "{tag}: {filled}");
         }
+    }
+}
+
+// ------------------------------------------------------------ Leap-30 strings
+
+/// Leap-30 chrome strings (polls, templates, occurrence
+/// scope) in en/es/fr/de, keyed like the mail catalog so the
+/// large `LocaleNames` struct does not grow per leap.
+/// Unknown keys return the key itself, never a blank label.
+pub fn leap30_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "polls" => ("Polls", "Encuestas", "Sondages", "Umfragen"),
+        "poll_title" => (
+            "Scheduling poll",
+            "Encuesta de horarios",
+            "Sondage d'horaires",
+            "Termin-Umfrage",
+        ),
+        "poll_hint" => (
+            "Candidate slots and votes are local records; nothing is sent. Finalizing creates a real event and closes the poll.",
+            "Los horarios y votos son locales; nada se envía. Finalizar crea un evento real y cierra la encuesta.",
+            "Les créneaux et votes sont locaux ; rien n'est envoyé. Finaliser crée un événement réel et ferme le sondage.",
+            "Zeiten und Stimmen sind lokal; nichts wird gesendet. Abschließen erstellt ein echtes Ereignis und schließt die Umfrage.",
+        ),
+        "poll_finalize" => (
+            "Finalize",
+            "Finalizar",
+            "Finaliser",
+            "Abschließen",
+        ),
+        "poll_vote_yes" => ("Yes", "Sí", "Oui", "Ja"),
+        "poll_vote_if_needed" => (
+            "If needed",
+            "Si hace falta",
+            "Si besoin",
+            "Falls nötig",
+        ),
+        "poll_vote_no" => ("No", "No", "Non", "Nein"),
+        "templates" => ("Templates", "Plantillas", "Modèles", "Vorlagen"),
+        "templates_title" => (
+            "Event templates",
+            "Plantillas de eventos",
+            "Modèles d'événements",
+            "Ereignisvorlagen",
+        ),
+        "templates_hint" => (
+            "Save an event as a template, apply it to a new event, or duplicate an event or series with a date shift.",
+            "Guarda un evento como plantilla, aplícala a un evento nuevo o duplica un evento o serie con cambio de fecha.",
+            "Enregistrez un événement comme modèle, appliquez-le ou dupliquez un événement ou une série avec décalage de date.",
+            "Ereignis als Vorlage speichern, anwenden oder Ereignis/Serie mit Datumsverschiebung duplizieren.",
+        ),
+        "template_apply" => (
+            "Apply template",
+            "Aplicar plantilla",
+            "Appliquer le modèle",
+            "Vorlage anwenden",
+        ),
+        "template_save" => (
+            "Save as template",
+            "Guardar como plantilla",
+            "Enregistrer comme modèle",
+            "Als Vorlage speichern",
+        ),
+        "duplicate_event" => (
+            "Duplicate +7 days",
+            "Duplicar +7 días",
+            "Dupliquer +7 jours",
+            "Duplizieren +7 Tage",
+        ),
+        "scope_title" => (
+            "Recurring occurrence",
+            "Ocurrencia recurrente",
+            "Occurrence récurrente",
+            "Wiederkehrender Termin",
+        ),
+        "scope_hint" => (
+            "Choose the scope before editing or deleting. Applying always needs confirmation; exceptions can be reverted.",
+            "Elige el alcance antes de editar o eliminar. Aplicar siempre necesita confirmación; las excepciones se pueden revertir.",
+            "Choisissez la portée avant de modifier ou supprimer. Appliquer exige toujours une confirmation ; les exceptions sont réversibles.",
+            "Umfang vor Bearbeiten oder Löschen wählen. Anwenden braucht immer Bestätigung; Ausnahmen sind umkehrbar.",
+        ),
+        "scope_this" => (
+            "This occurrence only",
+            "Solo esta ocurrencia",
+            "Cette occurrence seulement",
+            "Nur dieser Termin",
+        ),
+        "scope_following" => (
+            "This and following",
+            "Esta y las siguientes",
+            "Celle-ci et les suivantes",
+            "Dieser und folgende",
+        ),
+        "scope_series" => (
+            "Entire series",
+            "Serie completa",
+            "Série entière",
+            "Gesamte Serie",
+        ),
+        "scope_apply_edit" => (
+            "Apply edit",
+            "Aplicar edición",
+            "Appliquer la modification",
+            "Änderung anwenden",
+        ),
+        "scope_apply_delete" => (
+            "Apply delete",
+            "Aplicar eliminación",
+            "Appliquer la suppression",
+            "Löschen anwenden",
+        ),
+        "exception_revert" => (
+            "Revert exception",
+            "Revertir excepción",
+            "Annuler l'exception",
+            "Ausnahme zurücksetzen",
+        ),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap30_i18n_tests {
+    use super::leap30_str;
+
+    #[test]
+    fn leap30_strings_exist_in_every_locale() {
+        for key in [
+            "polls",
+            "poll_title",
+            "poll_hint",
+            "poll_finalize",
+            "templates",
+            "templates_title",
+            "templates_hint",
+            "scope_title",
+            "scope_hint",
+            "scope_this",
+            "scope_following",
+            "scope_series",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap30_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap30_str("en", "missing_key"), "missing_key");
+    }
+}
+
+/// Leap-31 strings (categories/sets, working hours/OOO/
+/// travel, agenda/birthdays). Same contract as `leap30_str`.
+pub fn leap31_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "categories" => ("Categories", "Categorías", "Catégories", "Kategorien"),
+        "categories_title" => (
+            "Categories and calendar sets",
+            "Categorías y conjuntos",
+            "Catégories et ensembles",
+            "Kategorien und Kalender-Sets",
+        ),
+        "categories_hint" => (
+            "Category colours are contrast-checked. Calendar sets switch visible calendars in one click; the colour-blind-safe palette is Okabe-Ito.",
+            "Los colores tienen contraste comprobado. Los conjuntos cambian los calendarios visibles con un clic; la paleta accesible es Okabe-Ito.",
+            "Les couleurs sont vérifiées en contraste. Les ensembles basculent les calendriers visibles en un clic ; palette daltonienne Okabe-Ito.",
+            "Kategoriefarben sind kontrastgeprüft. Kalender-Sets schalten sichtbare Kalender per Klick; farbenblinde Palette ist Okabe-Ito.",
+        ),
+        "category_add" => ("Add category", "Añadir categoría", "Ajouter une catégorie", "Kategorie hinzufügen"),
+        "palette_toggle" => ("Palette", "Paleta", "Palette", "Palette"),
+        "set_apply" => ("Apply set", "Aplicar conjunto", "Appliquer l'ensemble", "Set anwenden"),
+        "workhours" => ("Work hours", "Horario laboral", "Heures de travail", "Arbeitszeiten"),
+        "workhours_title" => (
+            "Working hours, away and travel",
+            "Horario, ausencia y viajes",
+            "Travail, absence et trajets",
+            "Arbeitszeiten, Abwesenheit und Wege",
+        ),
+        "workhours_hint" => (
+            "Per-calendar working hours, out-of-office decline plans, and travel buffers that widen events for conflict checks. Nothing is declined or sent automatically.",
+            "Horario por calendario, planes de ausencia y márgenes de viaje que amplían eventos para detectar conflictos. Nada se rechaza ni envía automáticamente.",
+            "Heures par calendrier, plans d'absence et marges de trajet qui élargissent les événements pour les conflits. Rien n'est refusé ni envoyé automatiquement.",
+            "Arbeitszeiten pro Kalender, Abwesenheitspläne und Wegepuffer, die Ereignisse für Konfliktprüfungen erweitern. Nichts wird automatisch abgelehnt oder gesendet.",
+        ),
+        "ooo_plan" => ("Away plan", "Plan de ausencia", "Plan d'absence", "Abwesenheitsplan"),
+        "agenda" => ("Agenda", "Agenda", "Agenda", "Agenda"),
+        "agenda_title" => (
+            "Agenda print and birthdays",
+            "Agenda para imprimir y cumpleaños",
+            "Agenda à imprimer et anniversaires",
+            "Agenda drucken und Geburtstage",
+        ),
+        "agenda_hint" => (
+            "Printable agenda grouped by day with all-day events first, text/HTML export, and birthday events generated from contact dates without duplicates.",
+            "Agenda imprimible agrupada por día, todo el día primero, exportación texto/HTML y cumpleaños desde contactos sin duplicados.",
+            "Agenda imprimable groupé par jour, journée entière d'abord, export texte/HTML et anniversaires depuis les contacts sans doublons.",
+            "Druckbare Agenda nach Tagen gruppiert, Ganztägiges zuerst, Text/HTML-Export und Geburtstage aus Kontaktdaten ohne Duplikate.",
+        ),
+        "agenda_export" => ("Export", "Exportar", "Exporter", "Exportieren"),
+        "birthdays_generate" => (
+            "Generate birthdays",
+            "Generar cumpleaños",
+            "Générer les anniversaires",
+            "Geburtstage erzeugen",
+        ),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap31_i18n_tests {
+    use super::leap31_str;
+
+    #[test]
+    fn leap31_strings_exist_in_every_locale() {
+        for key in [
+            "categories",
+            "categories_title",
+            "categories_hint",
+            "category_add",
+            "palette_toggle",
+            "set_apply",
+            "workhours",
+            "workhours_title",
+            "workhours_hint",
+            "ooo_plan",
+            "agenda",
+            "agenda_title",
+            "agenda_hint",
+            "agenda_export",
+            "birthdays_generate",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap31_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap31_str("en", "missing_key"), "missing_key");
+    }
+}
+
+/// Leap-32 strings (resources, sharing, year heatmap).
+/// Same contract as `leap31_str`.
+pub fn leap32_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "resources" => ("Resources", "Recursos", "Ressources", "Ressourcen"),
+        "resources_title" => ("Rooms and resources", "Salas y recursos", "Salles et ressources", "Räume und Ressourcen"),
+        "resources_hint" => (
+            "Local resource directory with bookings, conflict checks and availability. Booking requests are plans; nothing is sent automatically.",
+            "Directorio local de recursos con reservas, conflictos y disponibilidad. Las solicitudes son planes; nada se envía automáticamente.",
+            "Annuaire local de ressources avec réservations, conflits et disponibilité. Les demandes sont des plans ; rien n'est envoyé automatiquement.",
+            "Lokales Ressourcenverzeichnis mit Buchungen, Konfliktprüfung und Verfügbarkeit. Buchungsanfragen sind Pläne; nichts wird automatisch gesendet.",
+        ),
+        "resource_book" => ("Book resource", "Reservar recurso", "Réserver", "Ressource buchen"),
+        "resource_availability" => ("Availability", "Disponibilidad", "Disponibilité", "Verfügbarkeit"),
+        "sharing32" => ("Sharing", "Compartir", "Partage", "Freigabe"),
+        "sharing32_title" => ("Shared calendar permissions", "Permisos de calendario compartido", "Permissions du calendrier partagé", "Freigabe-Berechtigungen"),
+        "sharing32_hint" => (
+            "Owner, editor, viewer and free-busy-only roles with a decision preview. Free-busy hides titles. Local records only; no server sync and no invite is sent automatically.",
+            "Roles de propietario, editor, lector y solo libre/ocupado con vista previa. Libre/ocupado oculta títulos. Solo registros locales; sin sincronización ni invitaciones automáticas.",
+            "Rôles propriétaire, éditeur, lecteur et libre/occupé avec aperçu de décision. Libre/occupé masque les titres. Enregistrements locaux seulement ; aucune synchronisation ni invitation automatique.",
+            "Rollen Besitzer, Editor, Betrachter und Nur-Frei/Belegt mit Entscheidungsvorschau. Frei/Belegt verbirgt Titel. Nur lokale Einträge; keine Server-Sync, keine automatischen Einladungen.",
+        ),
+        "sharing_grant" => ("Grant role", "Conceder rol", "Accorder le rôle", "Rolle vergeben"),
+        "sharing_revoke" => ("Revoke", "Revocar", "Révoquer", "Widerrufen"),
+        "year32" => ("Year", "Año", "Année", "Jahr"),
+        "year32_title" => ("Year view and activity", "Vista anual y actividad", "Vue annuelle et activité", "Jahresansicht und Aktivität"),
+        "year32_hint" => (
+            "Twelve mini months with event density, today marker and an activity heatmap. Busiest day and streaks honour the category filter.",
+            "Doce mini meses con densidad de eventos, marcador de hoy y mapa de actividad. El día más ocupado y las rachas respetan el filtro de categoría.",
+            "Douze mini-mois avec densité d'événements, marqueur du jour et carte d'activité. Jour le plus chargé et séries respectent le filtre de catégorie.",
+            "Zwölf Mini-Monate mit Ereignisdichte, Heute-Markierung und Aktivitäts-Heatmap. Aktivster Tag und Serien beachten den Kategoriefilter.",
+        ),
+        "year_open_month" => ("Open month", "Abrir mes", "Ouvrir le mois", "Monat öffnen"),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap32_i18n_tests {
+    use super::leap32_str;
+
+    #[test]
+    fn leap32_strings_exist_in_every_locale() {
+        for key in [
+            "resources",
+            "resources_title",
+            "resources_hint",
+            "resource_book",
+            "resource_availability",
+            "sharing32",
+            "sharing32_title",
+            "sharing32_hint",
+            "sharing_grant",
+            "sharing_revoke",
+            "year32",
+            "year32_title",
+            "year32_hint",
+            "year_open_month",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap32_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap32_str("en", "missing_key"), "missing_key");
+    }
+}
+
+/// Leap-33 strings (picker/invitee, attachments, filters,
+/// planner, travel, escalation). Same contract as leap32.
+pub fn leap33_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "picker" => ("Book", "Reservar", "Réserver", "Buchen"),
+        "picker_title" => ("Book a resource for an event", "Reservar recurso para un evento", "Réserver une ressource", "Ressource für Ereignis buchen"),
+        "picker_hint" => ("Choose an event and a resource; conflicts are checked before you confirm. New invitees are local records; no invite is sent and owner cannot be granted.", "Elige evento y recurso; los conflictos se revisan antes de confirmar. Los invitados son registros locales; no se envía invitación ni se concede propietario.", "Choisissez événement et ressource ; conflits vérifiés avant confirmation. Invités locaux ; aucune invitation envoyée, propriétaire non accordé.", "Ereignis und Ressource wählen; Konflikte vor Bestätigung prüfen. Eingeladene sind lokale Einträge; keine Einladung, kein Besitzer."),
+        "attach" => ("Files", "Archivos", "Fichiers", "Dateien"),
+        "attach_title" => ("Event attachments and search", "Adjuntos y búsqueda de eventos", "Pièces jointes et recherche", "Anhänge und Ereignissuche"),
+        "attach_hint" => ("Attach file references or small inline files with caps; scan state stays unknown until a scanner reports. Advanced filters cover text, attendee, location, category and dates.", "Adjunta referencias o archivos pequeños con límites; el escaneo es desconocido hasta que un escáner informe. Filtros por texto, asistente, lugar, categoría y fechas.", "Références ou petits fichiers avec limites ; scan inconnu jusqu'au rapport. Filtres texte, participant, lieu, catégorie, dates.", "Referenzen oder kleine Dateien mit Limits; Scan unbekannt bis Bericht. Filter für Text, Teilnehmer, Ort, Kategorie, Daten."),
+        "planner" => ("Planner", "Planificador", "Planificateur", "Planer"),
+        "planner_title" => ("Week planner and travel", "Planificador semanal y viaje", "Planificateur et voyage", "Wochenplaner und Reise"),
+        "planner_hint" => ("Move or resize with conflict re-check, by drag plan or keyboard. Travel mode shows home and travel zones; all-day and floating times never shift.", "Mueve o redimensiona con revisión de conflictos, por arrastre o teclado. El modo viaje muestra zonas; todo el día y flotante no cambian.", "Déplacez avec revérification des conflits, par glisser ou clavier. Mode voyage : zones domicile et voyage ; journée entière inchangée.", "Verschieben mit Konfliktprüfung, per Drag-Plan oder Tastatur. Reisemodus zeigt Heimat- und Reisezone; Ganztag bleibt."),
+        "escalate" => ("Remind", "Recordar", "Rappels", "Erinnern"),
+        "escalate_title" => ("Reminder escalation", "Escalada de recordatorios", "Escalade des rappels", "Erinnerungs-Eskalation"),
+        "escalate_hint" => ("Every reminder per event with snooze, dismiss and overdue states. Snoozing raises the escalation level; dismissed reminders stay listed.", "Cada recordatorio con posponer, descartar y vencido. Posponer sube el nivel; los descartados siguen listados.", "Chaque rappel avec report, rejet et retard. Reporter augmente le niveau ; les rejetés restent listés.", "Jede Erinnerung mit Schlummern, Verwerfen und Überfällig. Schlummern erhöht die Stufe; Verworfene bleiben sichtbar."),
+        "picker_book" => ("Check and book", "Revisar y reservar", "Vérifier et réserver", "Prüfen und buchen"),
+        "invitee_add" => ("Add invitee", "Añadir invitado", "Ajouter un invité", "Einladen"),
+        "attach_add" => ("Attach file", "Adjuntar archivo", "Joindre un fichier", "Datei anhängen"),
+        "filter_save" => ("Save filter", "Guardar filtro", "Enregistrer le filtre", "Filter speichern"),
+        "planner_move" => ("Move later", "Mover después", "Déplacer plus tard", "Später verschieben"),
+        "travel_toggle" => ("Travel mode", "Modo viaje", "Mode voyage", "Reisemodus"),
+        "remind_snooze" => ("Snooze", "Posponer", "Reporter", "Schlummern"),
+        "remind_dismiss" => ("Dismiss", "Descartar", "Rejeter", "Verwerfen"),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+/// Leap-34 strings (load/focus-blocks/RSVP/series).
+pub fn leap34_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "load" => ("Load", "Carga", "Charge", "Last"),
+        "load_title" => ("Meeting load", "Carga de reuniones", "Charge de réunions", "Besprechungslast"),
+        "load_hint" => ("Meeting hours, back-to-back count and longest free gap per day on visible calendars. All-day and free events never count as load.", "Horas, reuniones seguidas y hueco libre por día en calendarios visibles. Todo el día y libre no cuentan.", "Heures, enchaînements et plus grand créneau libre par jour, calendriers visibles. Journée entière et libre exclus.", "Stunden, Back-to-back und längste freie Lücke pro Tag, sichtbare Kalender. Ganztag und frei zählen nicht."),
+        "focusblocks" => ("Focus", "Enfoque", "Focus", "Fokus"),
+        "focusblocks_title" => ("Focus blocks", "Bloques de enfoque", "Blocs de concentration", "Fokusblöcke"),
+        "focusblocks_hint" => ("Free blocks of two hours or more inside work hours, longest first. Booking re-checks the slot and needs confirmation.", "Bloques libres de dos horas o más en horario laboral. Reservar revisa el hueco y pide confirmación.", "Blocs libres de deux heures ou plus aux heures de travail. La réservation revérifie et demande confirmation.", "Freie Blöcke ab zwei Stunden in Arbeitszeit, längste zuerst. Buchen prüft erneut und braucht Bestätigung."),
+        "rsvp" => ("RSVP", "RSVP", "RSVP", "RSVP"),
+        "rsvp_title" => ("RSVP tracker", "Seguimiento RSVP", "Suivi des réponses", "RSVP-Tracker"),
+        "rsvp_hint" => ("Attendee responses from stored PARTSTATs; stale pending replies first. No reminder is sent here.", "Respuestas desde PARTSTAT guardado; pendientes vencidos primero. No se envía recordatorio.", "Réponses depuis les PARTSTAT stockés ; en attente périmés d'abord. Aucun rappel envoyé.", "Antworten aus gespeicherten PARTSTATs; veraltete ausstehende zuerst. Keine Erinnerung gesendet."),
+        "series" => ("Series", "Series", "Séries", "Serien"),
+        "series_title" => ("Series health", "Salud de series", "Santé des séries", "Seriengesundheit"),
+        "series_hint" => ("Orphan overrides, exception load and series ending within 30 days, from stored data only.", "Excepciones huérfanas, carga de excepciones y series que terminan en 30 días, solo datos guardados.", "Exceptions orphelines, charge d'exceptions et séries finissant sous 30 jours, données stockées seulement.", "Verwaiste Ausnahmen, Ausnahmelast und in 30 Tagen endende Serien, nur gespeicherte Daten."),
+        "focus_book" => ("Book 2h focus", "Reservar 2h enfoque", "Réserver 2h focus", "2h Fokus buchen"),
+        "alternatives" => ("Free alternatives", "Alternativas libres", "Créneaux libres", "Freie Alternativen"),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap33_i18n_tests {
+    use super::leap33_str;
+
+    #[test]
+    fn leap33_strings_exist_in_every_locale() {
+        for key in [
+            "picker",
+            "picker_title",
+            "picker_hint",
+            "attach",
+            "attach_title",
+            "attach_hint",
+            "planner",
+            "planner_title",
+            "planner_hint",
+            "escalate",
+            "escalate_title",
+            "escalate_hint",
+            "picker_book",
+            "invitee_add",
+            "attach_add",
+            "filter_save",
+            "planner_move",
+            "travel_toggle",
+            "remind_snooze",
+            "remind_dismiss",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap33_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap33_str("en", "missing_key"), "missing_key");
     }
 }

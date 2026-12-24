@@ -75,7 +75,30 @@ const MAX_LINE_BYTES: usize = 4 * MAX_ENTRY_BYTES + 1024;
 /// always exact even when the list is truncated.
 const MAX_REPORTED_SKIPS: usize = 100;
 
+/// Bidi/format characters that must not appear raw in
+/// the store file: they spoof editors, logs and `cat`
+/// output (Trojan-Source style) even though the text
+/// itself is legitimate clipboard content.
+fn is_format_spoof(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 fn escape(text: &str) -> String {
+    // Fast path: plain ASCII with nothing to escape is
+    // a copy, not a per-char rebuild (store-sized
+    // entries serialise through here).
+    if text.is_ascii() && !text.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -89,6 +112,9 @@ fn escape(text: &str) -> String {
             c if c.is_control() => {
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
+            c if is_format_spoof(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             _ => out.push(c),
         }
     }
@@ -100,6 +126,17 @@ fn unescape(text: &str) -> Result<String, String> {
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
+            // Raw control characters are never written by
+            // `escape`, so a line carrying one (e.g. a raw
+            // ESC colour sequence) is corrupt/forged, not
+            // text to load into history where it would
+            // spoof terminals and logs. Raw bidi/format
+            // chars are still accepted: stores written
+            // before they were escaped contain them, and
+            // the next save escapes them.
+            if c.is_control() {
+                return Err("raw control character in store line".into());
+            }
             out.push(c);
             continue;
         }
@@ -108,6 +145,28 @@ fn unescape(text: &str) -> Result<String, String> {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
+            Some('u') => {
+                // Only the bidi/format set is written this
+                // way (`\u{202e}`); anything else is a
+                // corrupt/hand-made line.
+                if chars.next() != Some('{') {
+                    return Err("bad escape \\u".into());
+                }
+                let mut hex = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(d) if d.is_ascii_hexdigit() && hex.len() < 6 => hex.push(d),
+                        _ => return Err("bad escape \\u{...}".into()),
+                    }
+                }
+                let code =
+                    u32::from_str_radix(&hex, 16).map_err(|_| "bad escape \\u{...}".to_string())?;
+                let c = char::from_u32(code)
+                    .filter(|c| is_format_spoof(*c))
+                    .ok_or_else(|| format!("bad escape \\u{{{hex}}}"))?;
+                out.push(c);
+            }
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
                 let byte =
@@ -132,12 +191,49 @@ pub fn serialize_history(history: &History) -> (String, usize) {
     let mut out = String::from(HEADER);
     out.push('\n');
     let mut withheld = 0;
-    for e in &history.entries {
+    // Only entries the loader would read back whole are
+    // written: a forged history (duplicate/zero ids,
+    // duplicate texts, empty/oversize entries, more
+    // entries/bytes than a load considers) must not
+    // serialise into a store that silently drops lines
+    // on reload, nor scan/escape unbounded text.
+    // Everything not written counts as withheld.
+    let mut ids = std::collections::HashSet::new();
+    let mut texts = std::collections::HashSet::new();
+    let mut written = 0usize;
+    for (index, e) in history.entries.iter().enumerate() {
+        // Examination cap, as in validate_writable: the
+        // unexamined tail counts as withheld without
+        // being scanned.
+        if index >= 20_000 {
+            withheld += history.entries.len() - index;
+            break;
+        }
+        if written >= MAX_STORE_ENTRIES
+            || e.id == 0
+            || e.id == u64::MAX
+            || e.text.trim().is_empty()
+            || e.text.len() > MAX_ENTRY_BYTES
+            || ids.contains(&e.id)
+            || texts.contains(e.text.as_str())
+        {
+            withheld += 1;
+            continue;
+        }
+        // Length refusal before the sensitivity scan
+        // and escape: the escaped line is never shorter
+        // than the text, so an entry that cannot fit
+        // under the store cap is withheld from its
+        // length alone.
+        if (out.len() + e.text.len()) as u64 > MAX_STORE_BYTES {
+            withheld += 1;
+            continue;
+        }
         if e.sensitive || looks_sensitive(&e.text) {
             withheld += 1;
             continue;
         }
-        out.push_str(&format!(
+        let line = format!(
             "entry {} {} {} {} {} {}\n",
             e.id,
             e.created_unix,
@@ -145,7 +241,15 @@ pub fn serialize_history(history: &History) -> (String, usize) {
             e.copy_count,
             e.source.token(),
             escape(&e.text)
-        ));
+        );
+        if (out.len() + line.len()) as u64 > MAX_STORE_BYTES {
+            withheld += 1;
+            continue;
+        }
+        ids.insert(e.id);
+        texts.insert(e.text.as_str());
+        written += 1;
+        out.push_str(&line);
     }
     (out, withheld)
 }
@@ -304,6 +408,11 @@ where
         primary_error: None,
     };
     let mut entries: Vec<Entry> = Vec::new();
+    // Every considered line counts toward the cap,
+    // sensitive ones included: they are the most
+    // expensive to scan, so exempting them bypassed the
+    // bound exactly where it matters.
+    let mut considered = 0usize;
     for (index, line) in lines.enumerate() {
         let line_no = index + 2;
         let skip = |report: &mut LoadReport| {
@@ -319,10 +428,11 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        if line.len() > MAX_LINE_BYTES || entries.len() >= MAX_STORE_ENTRIES {
+        if line.len() > MAX_LINE_BYTES || considered >= MAX_STORE_ENTRIES {
             skip(&mut report);
             continue;
         }
+        considered += 1;
         match parse_entry(line, version) {
             Some(entry) if entry.sensitive => {
                 // Never resurrect a secret from disk: the
@@ -395,9 +505,18 @@ fn validate_writable(history: &History) -> Result<(), String> {
     };
     let mut ids = std::collections::HashSet::new();
     let mut texts = std::collections::HashSet::new();
+    // A history far past any legitimate size (count cap
+    // plus pins) is refused from its length alone rather
+    // than sensitivity-scanned whole in validation and
+    // again in serialisation.
+    const MAX_SAVE_EXAMINED: usize = 20_000;
+    if history.entries.len() > MAX_SAVE_EXAMINED {
+        return refuse("more entries than a save will examine");
+    }
     let mut written = 0usize;
     let mut unpinned = 0usize;
     let mut unpinned_bytes = 0usize;
+    let mut pinned_bytes = 0usize;
     for e in &history.entries {
         if e.sensitive || looks_sensitive(&e.text) {
             continue;
@@ -412,19 +531,30 @@ fn validate_writable(history: &History) -> Result<(), String> {
             return refuse("duplicate entry ids or texts would merge on reload");
         }
         written += 1;
-        if !e.pinned {
-            unpinned += 1;
-            unpinned_bytes = unpinned_bytes.saturating_add(e.text.len());
+        if written > MAX_STORE_ENTRIES {
+            return refuse("more entries than a load will consider");
         }
-    }
-    if written > MAX_STORE_ENTRIES {
-        return refuse("more entries than a load will consider");
-    }
-    if unpinned > DEFAULT_CAP {
-        return refuse("more unpinned entries than the history cap keeps on reload");
-    }
-    if unpinned_bytes > DEFAULT_BYTE_BUDGET {
-        return refuse("more unpinned text bytes than the byte budget keeps on reload");
+        if e.pinned {
+            pinned_bytes = pinned_bytes.saturating_add(e.text.len());
+            // Pinned entries bypass the history caps, so
+            // their total alone can pass the store cap:
+            // refuse here, from lengths, instead of
+            // serialising the whole history first.
+            if pinned_bytes as u64 > MAX_STORE_BYTES {
+                return refuse(&format!(
+                    "pinned entries total {pinned_bytes} bytes, over the {MAX_STORE_BYTES}-byte store limit; nothing was written"
+                ));
+            }
+        } else {
+            unpinned += 1;
+            if unpinned > DEFAULT_CAP {
+                return refuse("more unpinned entries than the history cap keeps on reload");
+            }
+            unpinned_bytes = unpinned_bytes.saturating_add(e.text.len());
+            if unpinned_bytes > DEFAULT_BYTE_BUDGET {
+                return refuse("more unpinned text bytes than the byte budget keeps on reload");
+            }
+        }
     }
     Ok(())
 }
@@ -946,6 +1076,182 @@ mod tests {
         assert!(report.history.entries.is_empty());
     }
 
+    /// Entry texts at the edges of what the store must hold:
+    /// multi-script Unicode, embedded line breaks, NUL and
+    /// other controls, text that looks like an escape, and
+    /// one entry of exactly the size cap.
+    fn edge_entry_texts() -> Vec<String> {
+        vec![
+            "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{1f980}\u{200d}\u{1f525}".into(),
+            "line one\nline two\r\nline three\rend".into(),
+            "nul\u{0}in the middle\u{0}".into(),
+            "  leading and trailing spaces\t ".into(),
+            "looks escaped: \\n \\x41 \\\\ \\".into(),
+            "\u{1b}[31mansi\u{1b}[0m \u{7f} \u{85} \u{9b} \u{feff}bom".into(),
+            "x".repeat(MAX_ENTRY_BYTES),
+        ]
+    }
+
+    #[test]
+    fn edge_entries_roundtrip_exactly() {
+        let mut h = History::default();
+        for (i, text) in edge_entry_texts().iter().enumerate() {
+            let outcome = h.add(text, Source::Manual, 100 + i as i64);
+            assert!(matches!(outcome, AddOutcome::Added(_)), "{outcome:?}");
+        }
+        let (stored, withheld) = serialize_history(&h);
+        assert_eq!(withheld, 0);
+        // One line per entry: no raw line break leaks out of
+        // an entry body.
+        assert_eq!(stored.lines().count(), 1 + h.entries.len());
+        let report = deserialize_history_with_report(&stored).unwrap();
+        assert!(!report.dropped_anything(), "{report:?}");
+        let texts = |h: &History| h.entries.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&report.history), texts(&h));
+        assert_eq!(
+            serialize_history(&report.history).0,
+            stored,
+            "stable on re-save"
+        );
+    }
+
+    #[test]
+    fn oversize_entry_is_refused_at_the_cap() {
+        let mut h = History::default();
+        let at_cap = "y".repeat(MAX_ENTRY_BYTES);
+        assert!(matches!(
+            h.add(&at_cap, Source::Manual, 1),
+            AddOutcome::Added(_)
+        ));
+        let over = "z".repeat(MAX_ENTRY_BYTES + 1);
+        assert!(matches!(
+            h.add(&over, Source::Manual, 2),
+            AddOutcome::Rejected(_)
+        ));
+        // A multi-byte character that crosses the cap counts
+        // in bytes, not characters.
+        let crossing = format!("{}\u{e9}", "w".repeat(MAX_ENTRY_BYTES - 1));
+        assert!(matches!(
+            h.add(&crossing, Source::Manual, 3),
+            AddOutcome::Rejected(_)
+        ));
+        // A hand-made store line over the cap is skipped and
+        // counted; the entry at the cap beside it loads.
+        let stored =
+            format!("{HEADER}\nentry 1 1 0 0 manual {at_cap}\nentry 2 2 0 0 manual {over}\n");
+        let report = deserialize_history_with_report(&stored).unwrap();
+        assert_eq!(report.skipped_total, 1);
+        assert_eq!(report.skipped_lines, vec![3]);
+        assert_eq!(report.history.entries.len(), 1);
+        assert_eq!(report.history.entries[0].text, at_cap);
+    }
+
+    /// A store cut at every byte: never a panic. A cut in the
+    /// header is the fatal "bad header" error; otherwise every
+    /// entry on a complete line loads exactly, and the entry
+    /// on the cut line is either skipped and counted (a cut
+    /// field or escape) or loads with the start of its text,
+    /// the documented chance given to a torn final line.
+    #[test]
+    fn truncated_store_loads_complete_lines_and_never_panics() {
+        let mut h = History::default();
+        let texts = [
+            "first \u{1f980} entry",
+            "second\nwith a break",
+            "third\u{0}nul \\ slash",
+            "fourth \u{e9}t\u{e9}",
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            h.add(text, Source::Manual, 10 + i as i64);
+        }
+        let (stored, _) = serialize_history(&h);
+        let lines: Vec<&str> = stored.lines().collect();
+        for end in 0..=stored.len() {
+            if !stored.is_char_boundary(end) {
+                continue;
+            }
+            let cut = &stored[..end];
+            let Ok(report) = deserialize_history_with_report(cut) else {
+                assert!(
+                    end < HEADER.len(),
+                    "only a cut header is fatal (cut at {end})"
+                );
+                continue;
+            };
+            assert!(report.skipped_total <= 1, "cut at {end}: {report:?}");
+            let complete = cut.matches('\n').count();
+            let whole: Vec<String> = lines[1..complete.max(1)]
+                .iter()
+                .map(|l| {
+                    deserialize_history(&format!("{HEADER}\n{l}\n"))
+                        .unwrap()
+                        .entries[0]
+                        .text
+                        .clone()
+                })
+                .collect();
+            let torn = cut.rsplit('\n').next().filter(|_| !cut.ends_with('\n'));
+            for entry in &report.history.entries {
+                let full = whole.contains(&entry.text);
+                let partial =
+                    torn.is_some() && texts.iter().any(|t| t.starts_with(entry.text.as_str()));
+                assert!(full || partial, "cut at {end} loaded {:?}", entry.text);
+            }
+            for text in &whole {
+                assert!(
+                    report.history.entries.iter().any(|e| &e.text == text),
+                    "cut at {end} lost the complete entry {text:?}"
+                );
+            }
+        }
+    }
+
+    /// Single-byte flips anywhere in a store: an error (only
+    /// a broken header) or a load whose accounting adds up,
+    /// never a panic. Each entry line is loaded, skipped or
+    /// counted as a duplicate; nothing disappears silently.
+    #[test]
+    fn flipped_store_bytes_never_panic_and_drops_are_counted() {
+        let mut h = History::default();
+        for (i, text) in [
+            "alpha \u{e9}",
+            "beta\tgamma",
+            "delta\u{0}",
+            "epsilon \u{1f980}",
+        ]
+        .iter()
+        .enumerate()
+        {
+            h.add(text, Source::Captured, 50 + i as i64);
+        }
+        let (stored, _) = serialize_history(&h);
+        let bytes = stored.as_bytes();
+        for i in 0..bytes.len() {
+            for mask in [0x01u8, 0x20, 0x80] {
+                let mut flipped = bytes.to_vec();
+                flipped[i] ^= mask;
+                let text = String::from_utf8_lossy(&flipped);
+                let Ok(report) = deserialize_history_with_report(&text) else {
+                    // The header line, or the newline that ends it
+                    // (flipped, it joins the header to an entry).
+                    assert!(i <= HEADER.len(), "byte {i}: only the header is fatal");
+                    continue;
+                };
+                let entry_lines = text
+                    .lines()
+                    .skip(1)
+                    .filter(|l| !l.trim().is_empty())
+                    .count();
+                let accounted = report.history.entries.len()
+                    + report.skipped_total
+                    + report.sensitive_dropped
+                    + report.duplicates_dropped
+                    + report.cap_dropped;
+                assert_eq!(accounted, entry_lines, "byte {i} ^ {mask:#04x}: {report:?}");
+            }
+        }
+    }
+
     #[test]
     fn load_bounds_entries_and_reports_truncation() {
         let mut text = String::from(HEADER);
@@ -1205,8 +1511,13 @@ mod tests {
                 copy_count: 0,
             });
         }
-        let (text, _) = serialize_history(&h);
-        assert!(text.len() as u64 > MAX_STORE_BYTES);
+        // Proof12: serialize itself now stays inside the
+        // store cap (excess counted withheld); the save
+        // still refuses whole rather than writing a
+        // truncated store.
+        let (text, withheld) = serialize_history(&h);
+        assert!(text.len() as u64 <= MAX_STORE_BYTES);
+        assert!(withheld > 0);
         let err = save_history(&h, &path).unwrap_err();
         assert!(err.contains("nothing was written"), "{err}");
         assert_eq!(

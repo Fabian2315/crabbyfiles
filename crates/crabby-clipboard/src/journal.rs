@@ -36,6 +36,8 @@ pub const MAX_BULK_IDS: usize = 512;
 pub const MAX_JOURNAL_OPS: usize = 256;
 /// Snapshot text bytes retained across the journal.
 pub const MAX_JOURNAL_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+/// Most entries one cleared snapshot may hold.
+pub const MAX_JOURNAL_SNAPSHOT_ENTRIES: usize = 8_192;
 
 // ---------------------------------------------------------------------
 // Bulk curation planning
@@ -259,17 +261,33 @@ impl JournalOp {
     }
 
     fn snapshot_bytes(&self) -> usize {
+        // Per-entry overhead counts too: a snapshot of
+        // 200k one-byte entries is not 200 KB of journal.
+        const ENTRY_OVERHEAD: usize = 256;
         match self {
-            JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => entry.text.len(),
-            JournalOp::ClearedUnpinned { removed } => {
-                removed.iter().map(|(_, e)| e.text.len()).sum()
+            JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => {
+                entry.text.len().saturating_add(ENTRY_OVERHEAD)
             }
+            JournalOp::ClearedUnpinned { removed } => removed.iter().fold(0usize, |acc, (_, e)| {
+                acc.saturating_add(e.text.len().saturating_add(ENTRY_OVERHEAD))
+            }),
             _ => 0,
         }
     }
 
     fn validate_snapshot(&self) -> Result<(), String> {
         let check = |entry: &Entry| -> Result<(), String> {
+            // Model invariants: undo must not resurrect
+            // entries the model itself would refuse.
+            if entry.id == 0
+                || entry.text.trim().is_empty()
+                || entry.text.len() > crate::model::MAX_ENTRY_BYTES
+            {
+                return Err(format!(
+                    "entry {} violates model invariants; not snapshot",
+                    entry.id
+                ));
+            }
             if entry.is_sensitive() {
                 return Err(format!(
                     "entry {} is sensitive; the journal never snapshots secrets, \
@@ -282,8 +300,38 @@ impl JournalOp {
         match self {
             JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => check(entry),
             JournalOp::ClearedUnpinned { removed } => {
+                if removed.len() > MAX_JOURNAL_SNAPSHOT_ENTRIES {
+                    return Err(format!(
+                        "cleared snapshot holds {} entries; the limit is \
+                         {MAX_JOURNAL_SNAPSHOT_ENTRIES}",
+                        removed.len()
+                    ));
+                }
+                // Duplicate ids would half-apply undo/redo
+                // and wedge the op on the stack forever;
+                // duplicate texts wedge it the same way
+                // (apply_inverse refuses to restore a text
+                // already present), so both refuse here.
+                let mut seen = std::collections::HashSet::new();
+                let mut seen_texts = std::collections::HashSet::new();
                 for (_, entry) in removed {
                     check(entry)?;
+                    if entry.pinned {
+                        return Err(format!(
+                            "entry {} is pinned; a cleared-unpinned snapshot \
+                             cannot contain it",
+                            entry.id
+                        ));
+                    }
+                    if !seen.insert(entry.id) {
+                        return Err(format!(
+                            "duplicate entry id {} in cleared snapshot",
+                            entry.id
+                        ));
+                    }
+                    if !seen_texts.insert(entry.text.as_str()) {
+                        return Err("duplicate entry text in cleared snapshot".into());
+                    }
                 }
                 Ok(())
             }
@@ -295,15 +343,24 @@ impl JournalOp {
         match self {
             JournalOp::Added { entry, index } => insert_at(history, entry.clone(), *index),
             JournalOp::Removed { entry, .. } => remove_id(history, entry.id),
-            JournalOp::PinChanged { id, now, .. } => set_pinned(history, *id, *now),
-            JournalOp::Moved { id, to, .. } => move_id(history, *id, *to),
+            JournalOp::PinChanged { id, was, now } => set_pinned(history, *id, *was, *now),
+            JournalOp::Moved { id, from, to } => move_id(history, *id, *from, *to),
             JournalOp::ClearedUnpinned { removed } => {
-                for (_, entry) in removed {
-                    remove_id(history, entry.id)?;
+                // Batch: per-entry position scans are
+                // quadratic over a large snapshot.
+                let ids: std::collections::HashSet<u64> =
+                    removed.iter().map(|(_, e)| e.id).collect();
+                let present: std::collections::HashSet<u64> =
+                    history.entries.iter().map(|e| e.id).collect();
+                if !ids.is_subset(&present) {
+                    return Err("cleared entries not present; history diverged from journal".into());
                 }
+                history.entries.retain(|e| !ids.contains(&e.id));
                 Ok(())
             }
-            JournalOp::CopyCountChanged { id, now, .. } => set_copy_count(history, *id, *now),
+            JournalOp::CopyCountChanged { id, was, now } => {
+                set_copy_count(history, *id, *was, *now)
+            }
         }
     }
 
@@ -311,19 +368,63 @@ impl JournalOp {
         match self {
             JournalOp::Added { entry, .. } => remove_id(history, entry.id),
             JournalOp::Removed { entry, index } => insert_at(history, entry.clone(), *index),
-            JournalOp::PinChanged { id, was, .. } => set_pinned(history, *id, *was),
-            JournalOp::Moved { id, from, .. } => move_id(history, *id, *from),
+            JournalOp::PinChanged { id, was, now } => set_pinned(history, *id, *now, *was),
+            JournalOp::Moved { id, from, to } => move_id(history, *id, *to, *from),
             JournalOp::ClearedUnpinned { removed } => {
                 // Reinsert oldest index first so later
-                // indices still line up.
+                // indices still line up. Presence is
+                // pre-validated as a set: per-insert scans
+                // are quadratic over a large snapshot.
+                let present: std::collections::HashSet<u64> =
+                    history.entries.iter().map(|e| e.id).collect();
+                if removed.iter().any(|(_, e)| present.contains(&e.id)) {
+                    return Err(
+                        "cleared entry already present; history diverged from journal".into(),
+                    );
+                }
+                // Same text live again under another id (or
+                // twice in the snapshot): restoring would
+                // break the model's text uniqueness.
+                let live_texts: std::collections::HashSet<&str> =
+                    history.entries.iter().map(|e| e.text.as_str()).collect();
+                let mut snapshot_texts = std::collections::HashSet::new();
+                if removed.iter().any(|(_, e)| {
+                    live_texts.contains(e.text.as_str()) || !snapshot_texts.insert(e.text.as_str())
+                }) {
+                    return Err(
+                        "cleared text already present; history diverged from journal".into(),
+                    );
+                }
+                // The restored set alone must fit the cap
+                // and byte budget: protecting every
+                // restored id from eviction would otherwise
+                // report a restore that leaves history over
+                // both bounds.
+                let cap = history.cap.max(1);
+                let budget = history.byte_budget.max(crate::model::MAX_ENTRY_BYTES);
+                let restored_bytes: usize = removed
+                    .iter()
+                    .fold(0usize, |acc, (_, e)| acc.saturating_add(e.text.len()));
+                if removed.len() > cap || restored_bytes > budget {
+                    return Err(
+                        "cleared snapshot exceeds the history cap or byte budget;                          refusing to restore it whole"
+                            .into(),
+                    );
+                }
+                let restored: std::collections::HashSet<u64> =
+                    removed.iter().map(|(_, e)| e.id).collect();
                 let mut sorted: Vec<&(usize, Entry)> = removed.iter().collect();
                 sorted.sort_by_key(|(index, _)| *index);
                 for (index, entry) in sorted {
-                    insert_at(history, entry.clone(), *index)?;
+                    let at = (*index).min(history.entries.len());
+                    history.entries.insert(at, entry.clone());
                 }
+                enforce_cap_protecting(history, &restored);
                 Ok(())
             }
-            JournalOp::CopyCountChanged { id, was, .. } => set_copy_count(history, *id, *was),
+            JournalOp::CopyCountChanged { id, was, now } => {
+                set_copy_count(history, *id, *now, *was)
+            }
         }
     }
 }
@@ -335,9 +436,49 @@ fn insert_at(history: &mut History, entry: Entry, index: usize) -> Result<(), St
             entry.id
         ));
     }
+    // The same text may be live again under a different
+    // id (re-copied after the removal): restoring the
+    // snapshot would create duplicate-text entries,
+    // breaking the uniqueness the model maintains.
+    if history.entries.iter().any(|e| e.text == entry.text) {
+        return Err(format!(
+            "entry {} text already present; history diverged from journal",
+            entry.id
+        ));
+    }
+    let restored: std::collections::HashSet<u64> = [entry.id].into_iter().collect();
     let at = index.min(history.entries.len());
     history.entries.insert(at, entry);
+    // Undo/redo into a full history respects the cap:
+    // oldest unpinned entries are evicted, never the
+    // entry just restored (reporting a restore that was
+    // immediately evicted would be false-ready).
+    enforce_cap_protecting(history, &restored);
     Ok(())
+}
+
+/// Evict oldest unpinned entries until the unpinned
+/// count fits the history cap, protecting `restored`
+/// ids. Pinned entries are exempt, as in the model.
+fn enforce_cap_protecting(history: &mut History, restored: &std::collections::HashSet<u64>) {
+    let cap = history.cap.max(1);
+    let budget = history.byte_budget.max(crate::model::MAX_ENTRY_BYTES);
+    loop {
+        let unpinned = history.entries.iter().filter(|e| !e.pinned).count();
+        if unpinned <= cap && history.unpinned_bytes() <= budget {
+            return;
+        }
+        // Entries are newest-first: the oldest evictable
+        // entry is the last unpinned, non-restored one.
+        let Some(pos) = history
+            .entries
+            .iter()
+            .rposition(|e| !e.pinned && !restored.contains(&e.id))
+        else {
+            return;
+        };
+        history.entries.remove(pos);
+    }
 }
 
 fn remove_id(history: &mut History, id: u64) -> Result<(), String> {
@@ -350,12 +491,18 @@ fn remove_id(history: &mut History, id: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn set_pinned(history: &mut History, id: u64, pinned: bool) -> Result<(), String> {
+fn set_pinned(history: &mut History, id: u64, expected: bool, pinned: bool) -> Result<(), String> {
     let Some(entry) = history.entries.iter_mut().find(|e| e.id == id) else {
         return Err(format!(
             "entry {id} not present; history diverged from journal"
         ));
     };
+    // Divergence check: live state must be the state the
+    // journal recorded, or undo/redo would silently
+    // no-op and later resurrect a reverted state.
+    if entry.pinned != expected {
+        return Err(format!("entry {id} pin state diverged from journal"));
+    }
     if pinned && entry.is_sensitive() {
         return Err(format!("entry {id} is sensitive; refusing to pin it"));
     }
@@ -363,24 +510,45 @@ fn set_pinned(history: &mut History, id: u64, pinned: bool) -> Result<(), String
     Ok(())
 }
 
-fn move_id(history: &mut History, id: u64, to: usize) -> Result<(), String> {
+fn move_id(history: &mut History, id: u64, expected: usize, to: usize) -> Result<(), String> {
     let Some(pos) = history.entries.iter().position(|e| e.id == id) else {
         return Err(format!(
             "entry {id} not present; history diverged from journal"
         ));
     };
+    if pos != expected.min(history.entries.len().saturating_sub(1)) && pos != expected {
+        return Err(format!("entry {id} position diverged from journal"));
+    }
+    // Moving a sensitive entry (to the front or anywhere)
+    // keeps a secret prominent; bulk move withholds it
+    // and the journal must not be the way around that.
+    if history.entries[pos].is_sensitive() {
+        return Err(format!("entry {id} is sensitive; refusing to move it"));
+    }
     let entry = history.entries.remove(pos);
     let at = to.min(history.entries.len());
     history.entries.insert(at, entry);
     Ok(())
 }
 
-fn set_copy_count(history: &mut History, id: u64, count: u32) -> Result<(), String> {
+fn set_copy_count(history: &mut History, id: u64, expected: u32, count: u32) -> Result<(), String> {
     let Some(entry) = history.entries.iter_mut().find(|e| e.id == id) else {
         return Err(format!(
             "entry {id} not present; history diverged from journal"
         ));
     };
+    if entry.copy_count != expected {
+        return Err(format!("entry {id} copy count diverged from journal"));
+    }
+    // Rewriting a sensitive entry's copy count keeps it
+    // alive/prominent in frecency-style ranking; bulk
+    // mark-copied withholds it and the journal must not
+    // be the way around that.
+    if entry.is_sensitive() {
+        return Err(format!(
+            "entry {id} is sensitive; refusing to rewrite its copy count"
+        ));
+    }
     entry.copy_count = count;
     Ok(())
 }
@@ -422,8 +590,7 @@ impl Journal {
         self.undo_stack
             .iter()
             .chain(self.redo_stack.iter())
-            .map(JournalOp::snapshot_bytes)
-            .sum()
+            .fold(0usize, |acc, op| acc.saturating_add(op.snapshot_bytes()))
     }
 
     /// Record an operation that has just been applied to

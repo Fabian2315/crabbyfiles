@@ -117,11 +117,22 @@ impl UsageHistory {
             .fold(0.0f64, |acc, v| (acc + v).min(1e15))
     }
 
+    /// Wall-clock time covered by the retained points: latest
+    /// minus earliest timestamp. Points stay in arrival order,
+    /// and a wall-clock step backwards can put the earliest
+    /// sample anywhere in the ring, so the ends are not enough.
+    /// Computed over the stored points (bounded by
+    /// `MAX_HISTORY_POINTS`) rather than tracked incrementally:
+    /// evicting the current minimum or maximum would need this
+    /// same scan, and `points` is public, so a cached bound
+    /// could go stale.
     pub fn span_secs(&self) -> i64 {
-        match (self.points.front(), self.points.back()) {
-            (Some(a), Some(b)) => b.at_unix.saturating_sub(a.at_unix).max(0),
-            _ => 0,
-        }
+        let mut times = self.points.iter().map(|p| p.at_unix);
+        let Some(first) = times.next() else {
+            return 0;
+        };
+        let (lo, hi) = times.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        hi.saturating_sub(lo)
     }
 
     /// Record one refresh. `dt_secs` is the real interval the
@@ -894,5 +905,375 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("no-such-target"), &dangling).unwrap();
         assert!(load_history(&dangling).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- #773: boundary behaviour (synthetic samples only) ----
+
+    /// No `NaN`/`inf` text in anything a user or chart sees.
+    fn assert_no_non_finite_text(s: &str) {
+        let lower = s.to_lowercase();
+        assert!(
+            !lower.contains("nan") && !lower.contains("inf"),
+            "non-finite leaked: {s}"
+        );
+    }
+
+    #[test]
+    fn history_empty_accessors_are_defined_and_finite() {
+        let h = UsageHistory::default();
+        assert!(h.is_empty());
+        assert_eq!(h.total_cpu_secs(), 0.0);
+        assert_eq!(h.span_secs(), 0);
+        assert!(h.top("", usize::MAX).is_empty());
+        assert!(h.top("anything", 10).is_empty());
+        assert_eq!(
+            h.summary_label(),
+            "No usage recorded yet — recording runs while this app is open"
+        );
+        // Empty history still serialises to a loadable file.
+        let back = UsageHistory::parse(&h.serialize()).unwrap();
+        assert!(back.is_empty());
+        assert!(back.points.is_empty());
+        let csv = export_history_csv(&h);
+        assert_eq!(csv.lines().count(), 1, "header only: {csv}");
+        // A zero/non-finite denominator is a defined 0%, not NaN.
+        let a = AppUsage::default();
+        for total in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(a.cpu_share_pct(total), 0.0, "total={total}");
+        }
+        let label = app_usage_label(&a, h.total_cpu_secs());
+        assert_eq!(
+            label,
+            "0:00 CPU (0.0% of credited) · peak 0% · peak 0 · 0 samples"
+        );
+        assert_no_non_finite_text(&label);
+    }
+
+    #[test]
+    fn history_single_sample_is_complete_and_finite() {
+        let mut h = UsageHistory::default();
+        assert!(h.ingest(
+            &[row(7, "solo", 50.0, 2048, Some((10, 20)))],
+            12.5,
+            40.0,
+            0.5,
+            1_000,
+            1.0
+        ));
+        assert!(!h.is_empty());
+        assert_eq!(h.total_samples, 1);
+        assert_eq!(h.points.len(), 1);
+        assert_eq!(h.span_secs(), 0, "one point spans nothing");
+        assert_eq!(
+            h.points[0],
+            SystemPoint {
+                at_unix: 1_000,
+                cpu_pct: 12.5,
+                mem_pct: 40.0,
+                load1: 0.5,
+                processes: 1,
+            }
+        );
+        let a = &h.apps["solo"];
+        assert_eq!(a.samples, 1);
+        assert_eq!(a.cpu_secs, 0.5);
+        assert_eq!(a.peak_cpu_pct, 50.0);
+        assert_eq!((a.peak_rss_kb, a.last_rss_kb), (2048, 2048));
+        assert_eq!(a.peak_instances, 1);
+        // The first readable sample only sets the I/O baseline.
+        assert_eq!((a.io_read_bytes, a.io_write_bytes), (0, 0));
+        assert!(!a.io_partial);
+        assert_eq!((a.first_seen_unix, a.last_seen_unix), (1_000, 1_000));
+        assert_eq!(h.total_cpu_secs(), 0.5);
+        assert_eq!(a.cpu_share_pct(h.total_cpu_secs()), 100.0);
+        assert_eq!((h.gap_count, h.gap_secs), (0, 0.0));
+        assert_eq!(h.summary_label(), "1 samples · 1 apps · 0:00 CPU credited");
+        assert!(app_usage_label(a, h.total_cpu_secs()).ends_with(" · 1 sample"));
+        assert_no_non_finite_text(&export_history_csv(&h));
+    }
+
+    #[test]
+    fn history_all_same_samples_aggregate_without_drift() {
+        let mut h = UsageHistory::default();
+        let rows = [
+            row(1, "alpha", 25.0, 512, None),
+            row(2, "beta", 25.0, 512, None),
+        ];
+        for i in 0..10 {
+            assert!(h.ingest(&rows, 30.0, 50.0, 1.0, 100 + i * 2, 2.0));
+        }
+        assert_eq!(h.total_samples, 10);
+        assert_eq!(h.points.len(), 10);
+        assert!(h
+            .points
+            .iter()
+            .all(|p| p.cpu_pct == 30.0 && p.mem_pct == 50.0 && p.load1 == 1.0 && p.processes == 2));
+        assert_eq!(h.span_secs(), 18);
+        assert_eq!((h.gap_count, h.gap_secs), (0, 0.0));
+        for name in ["alpha", "beta"] {
+            let a = &h.apps[name];
+            assert_eq!(a.samples, 10);
+            // 25% of a core for 2s, ten times = 5 CPU-seconds.
+            assert_eq!(a.cpu_secs, 5.0);
+            assert_eq!(a.peak_cpu_pct, 25.0);
+            assert_eq!((a.peak_rss_kb, a.last_rss_kb), (512, 512));
+            assert_eq!(a.peak_instances, 1);
+            assert_eq!((a.first_seen_unix, a.last_seen_unix), (100, 118));
+            assert_eq!(a.cpu_share_pct(h.total_cpu_secs()), 50.0);
+        }
+        // Equal consumers tie-break by name, deterministically.
+        let names: Vec<_> = h.top("", 10).into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        assert_eq!(h.top("", 1).len(), 1);
+        assert!(h.top("", 0).is_empty());
+    }
+
+    #[test]
+    fn history_extreme_and_non_finite_inputs_never_leak() {
+        let mut h = UsageHistory::default();
+        let before = h.clone();
+        let rows = [row(1, "x", 1.0, 1, None)];
+        // Non-finite/non-positive intervals record nothing at all.
+        for dt in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!h.ingest(&rows, 1.0, 1.0, 1.0, 1, dt), "dt={dt}");
+        }
+        assert_eq!(h, before);
+
+        // Per-row CPU: f32::MAX clamps to 100_000, NaN/-inf and
+        // negatives credit 0; RSS saturates rather than wraps.
+        let rows = [
+            row(1, "hog", f32::MAX, u64::MAX, None),
+            row(2, "hog", f32::NAN, u64::MAX, None),
+            row(3, "hog", f32::NEG_INFINITY, 0, None),
+            row(4, "hog", -50.0, 0, None),
+        ];
+        assert!(h.ingest(&rows, f32::INFINITY, -5.0, f32::MAX, i64::MIN, f64::MAX));
+        let a = &h.apps["hog"];
+        assert_eq!(a.peak_cpu_pct, 100_000.0);
+        // Credit is capped at MAX_CREDIT_SECS whatever dt was.
+        assert_eq!(a.cpu_secs, 1_000.0 * MAX_CREDIT_SECS);
+        assert_eq!(a.peak_rss_kb, u64::MAX);
+        assert_eq!(a.peak_instances, 4);
+        let p = h.points[0];
+        assert_eq!((p.cpu_pct, p.mem_pct, p.load1), (0.0, 0.0, 100_000.0));
+        assert_eq!(h.gap_count, 1);
+        assert_eq!(h.gap_secs, 1e12, "gap seconds clamp, never inf");
+
+        // Opposite timestamp extremes: span saturates, no overflow.
+        assert!(h.ingest(&rows[..1], 1.0, 1.0, 1.0, i64::MAX, 1.0));
+        assert_eq!(h.span_secs(), i64::MAX);
+
+        // CPU seconds saturate at 1e15 instead of reaching inf.
+        h.apps.get_mut("hog").unwrap().cpu_secs = 1e15;
+        assert!(h.ingest(&rows[..1], 1.0, 1.0, 1.0, i64::MAX, 60.0));
+        assert_eq!(h.apps["hog"].cpu_secs, 1e15);
+
+        // An injected non-finite stored value is healed by the
+        // next sample, and never reaches labels or exports.
+        h.apps.get_mut("hog").unwrap().cpu_secs = f64::NAN;
+        h.apps.get_mut("hog").unwrap().peak_cpu_pct = f32::NAN;
+        let mut poisoned = h.clone();
+        poisoned.apps.get_mut("hog").unwrap().cpu_secs = f64::INFINITY;
+        assert_eq!(poisoned.total_cpu_secs(), 0.0);
+        assert_no_non_finite_text(&poisoned.summary_label());
+        assert_no_non_finite_text(&export_history_csv(&poisoned));
+        assert_eq!(poisoned.top("", 10).len(), 1);
+        assert!(h.ingest(
+            &[row(1, "hog", 100.0, 1, None)],
+            1.0,
+            1.0,
+            1.0,
+            i64::MAX,
+            1.0
+        ));
+        let a = &h.apps["hog"];
+        assert_eq!(a.cpu_secs, 1.0, "NaN restarts from 0, not NaN+x");
+        assert_eq!(a.peak_cpu_pct, 100.0);
+        assert!(h.total_cpu_secs().is_finite());
+        assert_no_non_finite_text(&h.summary_label());
+        assert_no_non_finite_text(&export_history_csv(&h));
+        for p in &h.points {
+            assert!(p.cpu_pct.is_finite() && p.mem_pct.is_finite() && p.load1.is_finite());
+        }
+    }
+
+    #[test]
+    fn history_gap_boundaries_are_exact_and_not_interpolated() {
+        let mut h = UsageHistory::default();
+        let rows = [row(1, "a", 100.0, 1, None)];
+        let mut t = 0;
+        let mut step = |h: &mut UsageHistory, dt: f64| {
+            t += dt as i64;
+            assert!(h.ingest(&rows, 1.0, 1.0, 1.0, t, dt));
+            (h.gap_count, h.gap_secs, h.apps["a"].cpu_secs)
+        };
+        // Exactly GAP_SECS is still a normal interval.
+        assert_eq!(step(&mut h, GAP_SECS), (0, 0.0, 15.0));
+        // Just over GAP_SECS is a counted gap, but while the
+        // interval is still fully credited no gap seconds accrue.
+        assert_eq!(step(&mut h, 16.0), (1, 0.0, 31.0));
+        assert_eq!(step(&mut h, MAX_CREDIT_SECS), (2, 0.0, 91.0));
+        // Beyond MAX_CREDIT_SECS the excess is gap time, not CPU.
+        assert_eq!(step(&mut h, MAX_CREDIT_SECS + 1.0), (3, 1.0, 151.0));
+        assert_eq!(step(&mut h, 600.0), (4, 541.0, 211.0));
+        // A gap adds exactly one point: nothing is synthesised
+        // to fill it, but the span covers the real wall time.
+        assert_eq!(h.points.len(), 5);
+        assert_eq!(h.span_secs(), 600 + 61 + 60 + 16);
+        assert!(h
+            .summary_label()
+            .contains("4 recording gaps (not interpolated)"));
+    }
+
+    #[test]
+    fn history_out_of_order_and_duplicate_timestamps_keep_arrival_order() {
+        // `at_unix` is wall-clock time while `dt_secs` comes from
+        // a monotonic clock, so a wall-clock step backwards shows
+        // up only in timestamps. Defined behaviour: samples are
+        // kept in arrival order, never sorted or deduplicated.
+        let mut h = UsageHistory::default();
+        let rows = [row(1, "a", 100.0, 1, None)];
+        for at in [100, 100, 90, 120] {
+            assert!(h.ingest(&rows, 1.0, 1.0, 1.0, at, 1.0));
+        }
+        let times: Vec<i64> = h.points.iter().map(|p| p.at_unix).collect();
+        assert_eq!(times, [100, 100, 90, 120], "duplicates and skew kept");
+        assert_eq!(h.total_samples, 4);
+        // Every sample is credited once for its real interval.
+        assert_eq!(h.apps["a"].samples, 4);
+        assert_eq!(h.apps["a"].cpu_secs, 4.0);
+        // Span is latest minus earliest timestamp (#783): the 90
+        // that arrived third counts, so 120 - 90, not 120 - 100.
+        assert_eq!(h.span_secs(), 30);
+        // first_seen is the first arrival; last_seen follows the
+        // latest arrival even when its clock went backwards.
+        let mut skewed = UsageHistory::default();
+        assert!(skewed.ingest(&rows, 1.0, 1.0, 1.0, 200, 1.0));
+        assert!(skewed.ingest(&rows, 1.0, 1.0, 1.0, 150, 1.0));
+        // Backwards order still covers 150..200 of wall time
+        // (#783); the old front/back reading clamped this to 0.
+        assert_eq!(skewed.span_secs(), 50, "backwards span is max - min");
+        let a = &skewed.apps["a"];
+        assert_eq!((a.first_seen_unix, a.last_seen_unix), (200, 150));
+    }
+
+    #[test]
+    fn history_span_after_backwards_clock_is_max_minus_min() {
+        // #783: a wall-clock step backwards puts the earliest
+        // sample in the middle of the ring, so the span must be
+        // measured from the earliest to the latest timestamp,
+        // not from the first to the last arrival.
+        let mut h = UsageHistory::default();
+        let rows = [row(1, "a", 100.0, 1, None)];
+        for at in [100, 200, 50, 150] {
+            assert!(h.ingest(&rows, 1.0, 1.0, 1.0, at, 1.0));
+        }
+        // Arrival order, crediting and gap accounting unchanged.
+        let times: Vec<i64> = h.points.iter().map(|p| p.at_unix).collect();
+        assert_eq!(times, [100, 200, 50, 150]);
+        assert_eq!(h.apps["a"].cpu_secs, 4.0);
+        assert_eq!((h.gap_count, h.gap_secs), (0, 0.0));
+        assert_eq!(h.span_secs(), 200 - 50);
+    }
+
+    #[test]
+    fn history_point_retention_cap_is_exact() {
+        let mut h = UsageHistory::default();
+        let rows = [row(1, "a", 1.0, 1, None)];
+        let push = |h: &mut UsageHistory, i: usize| {
+            assert!(h.ingest(&rows, 1.0, 1.0, 1.0, i as i64, 1.0));
+        };
+        for i in 0..MAX_HISTORY_POINTS {
+            push(&mut h, i);
+        }
+        assert_eq!(h.points.len(), MAX_HISTORY_POINTS);
+        assert_eq!(h.points.front().unwrap().at_unix, 0);
+        // A full-cap history round-trips through the strict parser.
+        let full = h.serialize();
+        assert_eq!(
+            UsageHistory::parse(&full).unwrap().points.len(),
+            MAX_HISTORY_POINTS
+        );
+        // One more than the cap is refused on load, not truncated.
+        let extra = "point\t9999\t1.00\t1.00\t1.000\t1\n";
+        let small = UsageHistory::default().serialize();
+        assert!(UsageHistory::parse(&format!("{small}{extra}")).is_ok());
+        assert!(UsageHistory::parse(&format!("{full}{extra}")).is_err());
+
+        push(&mut h, MAX_HISTORY_POINTS);
+        assert_eq!(h.points.len(), MAX_HISTORY_POINTS);
+        assert_eq!(h.points.front().unwrap().at_unix, 1, "oldest dropped");
+        assert_eq!(h.points.back().unwrap().at_unix, MAX_HISTORY_POINTS as i64);
+
+        for i in MAX_HISTORY_POINTS + 1..2 * MAX_HISTORY_POINTS {
+            push(&mut h, i);
+        }
+        assert_eq!(h.points.len(), MAX_HISTORY_POINTS);
+        let times: Vec<i64> = h.points.iter().map(|p| p.at_unix).collect();
+        let expected: Vec<i64> =
+            (MAX_HISTORY_POINTS as i64..2 * MAX_HISTORY_POINTS as i64).collect();
+        assert_eq!(times, expected, "exactly the newest cap points survive");
+        // Retention trims chart points only; totals keep counting.
+        assert_eq!(h.total_samples, 2 * MAX_HISTORY_POINTS as u64);
+        assert_eq!(h.apps["a"].samples, 2 * MAX_HISTORY_POINTS as u64);
+    }
+
+    #[test]
+    fn history_app_retention_cap_is_exact_and_prunes_smallest() {
+        let mut h = UsageHistory::default();
+        // App i uses (i + 1)% for 1s; all distinct, all > 0.
+        for i in 0..MAX_HISTORY_APPS {
+            let name = format!("app{i:04}");
+            let cpu = (i + 1) as f32;
+            assert!(h.ingest(&[row(1, &name, cpu, 1, None)], 1.0, 1.0, 1.0, i as i64, 1.0));
+        }
+        assert_eq!(h.apps.len(), MAX_HISTORY_APPS);
+        assert_eq!(h.pruned_apps, 0, "exactly at the cap prunes nothing");
+        assert!(UsageHistory::parse(&h.serialize()).is_ok());
+
+        // Cap + 1: the smallest CPU consumer (app0000) goes.
+        assert!(h.ingest(
+            &[row(1, "big", 10_000.0, 1, None)],
+            1.0,
+            1.0,
+            1.0,
+            9_000,
+            1.0
+        ));
+        assert_eq!(h.apps.len(), MAX_HISTORY_APPS);
+        assert_eq!(h.pruned_apps, 1);
+        assert!(!h.apps.contains_key("app0000"));
+        assert!(h.apps.contains_key("app0001") && h.apps.contains_key("big"));
+
+        // A newcomer that is itself the smallest is the victim.
+        assert!(h.ingest(&[row(1, "tiny", 0.0, 1, None)], 1.0, 1.0, 1.0, 9_001, 1.0));
+        assert_eq!(h.apps.len(), MAX_HISTORY_APPS);
+        assert_eq!(h.pruned_apps, 2);
+        assert!(!h.apps.contains_key("tiny"));
+        assert!(h.summary_label().contains("2 smallest apps pruned"));
+
+        // Equal CPU: the least recently seen app is dropped.
+        let mut tie = UsageHistory::default();
+        for i in 0..MAX_HISTORY_APPS {
+            let name = format!("t{i:04}");
+            assert!(tie.ingest(
+                &[row(1, &name, 0.0, 1, None)],
+                1.0,
+                1.0,
+                1.0,
+                1_000 - i as i64,
+                1.0
+            ));
+        }
+        assert!(tie.ingest(&[row(1, "fresh", 0.0, 1, None)], 1.0, 1.0, 1.0, 5_000, 1.0));
+        let oldest = format!("t{:04}", MAX_HISTORY_APPS - 1);
+        assert!(!tie.apps.contains_key(&oldest), "oldest last_seen pruned");
+        assert!(tie.apps.contains_key("fresh") && tie.apps.contains_key("t0000"));
+
+        // One app record over the cap is refused on load.
+        let extra = "app\textra\t1\t0.0000\t0.00\t0\t0\t1\t0\t0\t0\t1\t1\n";
+        let small = UsageHistory::default().serialize();
+        assert!(UsageHistory::parse(&format!("{small}{extra}")).is_ok());
+        assert!(UsageHistory::parse(&format!("{}{extra}", h.serialize())).is_err());
     }
 }

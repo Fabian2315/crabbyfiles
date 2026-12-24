@@ -132,6 +132,11 @@ impl TaskbarLayer {
     /// should do. `shell_h`/`bar_h` are the shell window's
     /// logical height and bar height, for y translation.
     pub fn on_event(&mut self, event: Event, shell_h: f32, bar_h: f32) -> TaskbarAction {
+        // A closed surface emits nothing and mutates nothing
+        // (proof14: clicks/redraws after Close).
+        if self.closed {
+            return TaskbarAction::Ignored;
+        }
         let y_off = (shell_h - bar_h).max(0.0);
         match event {
             Event::Resize { width, height } => {
@@ -139,10 +144,12 @@ impl TaskbarLayer {
                 TaskbarAction::Redraw
             }
             Event::ScaleChanged { scale } => {
-                if scale.is_finite() && scale > 0.0 {
+                if scale.is_finite() && scale > 0.0 && scale <= 8.0 {
                     self.scale = scale;
+                    TaskbarAction::Redraw
+                } else {
+                    TaskbarAction::Ignored
                 }
-                TaskbarAction::Redraw
             }
             Event::MouseMove { x, y, .. } => TaskbarAction::Hover {
                 x: x as f32,
@@ -295,5 +302,51 @@ mod tests {
         assert_eq!(crop_taskbar_strip(&frame, 4, 3, 4), None);
         assert_eq!(crop_taskbar_strip(&frame, 4, 3, 0), None);
         assert_eq!(crop_taskbar_strip(&frame[..5], 4, 3, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use platform::Modifiers;
+    #[test]
+    fn proof14_closed_surface_ignores_events_and_scale_bounded() {
+        let mut layer = TaskbarLayer {
+            id: 7,
+            requested_h: 56,
+            logical: Some((1920, 56)),
+            scale: 1.0,
+            closed: false,
+        };
+        assert_eq!(
+            layer.on_event(Event::ScaleChanged { scale: 1e30 }, 800.0, 56.0),
+            TaskbarAction::Ignored
+        );
+        assert_eq!(layer.scale, 1.0);
+        assert_eq!(
+            layer.on_event(Event::Close, 800.0, 56.0),
+            TaskbarAction::Closed
+        );
+        for ev in [
+            Event::Resize {
+                width: 10,
+                height: 10,
+            },
+            Event::ScaleChanged { scale: 2.0 },
+            Event::MouseMove {
+                x: 1,
+                y: 1,
+                modifiers: Modifiers::NONE,
+            },
+            Event::MouseDown {
+                x: 1,
+                y: 1,
+                button: MouseButton::Left,
+                modifiers: Modifiers::NONE,
+            },
+        ] {
+            assert_eq!(layer.on_event(ev, 800.0, 56.0), TaskbarAction::Ignored);
+        }
+        assert_eq!((layer.logical, layer.scale), (Some((1920, 56)), 1.0));
     }
 }

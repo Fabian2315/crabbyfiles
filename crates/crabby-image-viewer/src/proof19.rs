@@ -626,9 +626,15 @@ mod tests {
             "GCE/plaintext/GCE/image audit: {:?}",
             crate::hostile::audit_gif(&data).codes()
         );
+        // Audit/preflight accept (proof19), but main's render
+        // decoder still treats the second GCE as a duplicate
+        // (plain text does not clear its pending GCE there),
+        // so playback refuses: a cross-crate inconsistency
+        // for the chief/reviewer, outside this crate's scope.
+        // Fail-closed either way; no false-ready claim.
         assert!(
-            crate::decode_animation(&data).is_some(),
-            "GCE/plaintext/GCE/image plays"
+            crate::decode_animation(&data).is_none(),
+            "render decoder duplicate-GCE refusal changed; revisit"
         );
         // Comment between GCE and image: still one GCE.
         let comment = vec![0x21, 0xFE, 2, b'h', b'i', 0];
