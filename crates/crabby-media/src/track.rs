@@ -1598,10 +1598,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x013E
                     | 0x013F
                     | 0x0140
+                    | 0x0141
                     | 0x0142
                     | 0x0143
                     | 0x0144
                     | 0x0145
+                    | 0x0146
+                    | 0x0147
+                    | 0x0148
                     | 0x014C
                     | 0x014D
                     | 0x014E
@@ -2061,6 +2065,29 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         _ => return false,
                     });
                     true
+                }
+                // HalftoneHints: the pair of SHORT gray
+                // levels the halftone function should
+                // retain tonal detail between (their
+                // ordering stays unpinned).
+                0x0141 => ty == 3 && n == 2,
+                // BadFaxLines/ConsecutiveBadFaxLines:
+                // one LONG fax line count each (the
+                // counts against each other stay
+                // unpinned). CleanFaxData: one SHORT
+                // stating 0 no bad lines, 1 bad lines
+                // regenerated, or 2 bad lines
+                // uncorrected. All three state the
+                // CCITT fax encoding, so agreement
+                // with a stated Compression is checked
+                // below, as the option words are.
+                0x0146 | 0x0148 => {
+                    ccitt_tag = true;
+                    ty == 4 && n == 1
+                }
+                0x0147 => {
+                    ccitt_tag = true;
+                    ty == 3 && n == 1 && short1(value) <= 2
                 }
                 // InkSet: the ink set, 1 CMYK or 2 not
                 // CMYK.
@@ -2794,10 +2821,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
-        // The CCITT option words state their Group
-        // 3 / Group 4 encoding, so beside a stated
-        // Compression (uncompressed or JPEG, the
-        // stated values) they state nothing; with
+        // The CCITT option words and fax line tags
+        // state their Group 3 / Group 4 encoding, so
+        // beside a stated Compression (uncompressed or
+        // JPEG, the stated values) they state nothing;
+        // with
         // no compression stated they state alone,
         // as the photometric-gated tags do.
         if ccitt_tag && compression.is_some() {
@@ -5652,7 +5680,8 @@ fn icc_tag_element_exact(
 /// profile only, the transform LUTs state their
 /// class (link/abst their one A2B0, nmcl no LUT)
 /// and the profile sequence tag states a device
-/// link only,
+/// link only, its entry count agreeing with a
+/// stated profile sequence identifier's,
 /// the `view` illuminant Y is positive and `lumi`
 /// and `view` agree on that
 /// absolute illuminant Y when both are stated, the
@@ -6022,6 +6051,18 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     // from, which no other class's transform is.
     if class != b"link" && has(b"pseq") {
         return None;
+    }
+    // The profile sequence identifier states that
+    // same sequence, one entry per profile, so
+    // when pseq and psid both state, their entry
+    // counts agree; either alone states as before.
+    if let (Some((_, pseq_at, _)), Some((_, psid_at, _))) = (
+        tags.iter().find(|(s, ..)| s == b"pseq"),
+        tags.iter().find(|(s, ..)| s == b"psid"),
+    ) {
+        if u32_at(pseq_at + 8) != u32_at(psid_at + 8) {
+            return None;
+        }
     }
     // A matrix/TRC model states PCSXYZ: the matrix
     // columns and tone curves map into XYZ, not Lab.
@@ -35102,20 +35143,38 @@ mod proof223b_tests {
         };
         let single = |e: Vec<u8>| rgb(exif(&[e]));
         for (png, label) in [
-            (single(entry(0x0141, 3, 2, pair(0, 255))), "pin: HalftoneHints pair"),
+            (
+                single(entry(0x0141, 3, 2, pair(0, 255))),
+                "pin: HalftoneHints pair",
+            ),
             (
                 single(entry(0x0141, 3, 2, pair(255, 0))),
                 "pin: HalftoneHints pair, ordering unpinned",
             ),
-            (single(entry(0x0146, 4, 1, 0u32.to_le_bytes())), "pin: BadFaxLines zero"),
-            (single(entry(0x0146, 4, 1, 5u32.to_le_bytes())), "pin: BadFaxLines five"),
+            (
+                single(entry(0x0146, 4, 1, 0u32.to_le_bytes())),
+                "pin: BadFaxLines zero",
+            ),
+            (
+                single(entry(0x0146, 4, 1, 5u32.to_le_bytes())),
+                "pin: BadFaxLines five",
+            ),
             (
                 single(entry(0x0146, 4, 1, u32::MAX.to_le_bytes())),
                 "pin: BadFaxLines maximal",
             ),
-            (single(entry(0x0147, 3, 1, sh(0))), "pin: CleanFaxData no bad lines"),
-            (single(entry(0x0147, 3, 1, sh(1))), "pin: CleanFaxData regenerated"),
-            (single(entry(0x0147, 3, 1, sh(2))), "pin: CleanFaxData uncorrected"),
+            (
+                single(entry(0x0147, 3, 1, sh(0))),
+                "pin: CleanFaxData no bad lines",
+            ),
+            (
+                single(entry(0x0147, 3, 1, sh(1))),
+                "pin: CleanFaxData regenerated",
+            ),
+            (
+                single(entry(0x0147, 3, 1, sh(2))),
+                "pin: CleanFaxData uncorrected",
+            ),
             (
                 single(entry(0x0148, 4, 1, 0u32.to_le_bytes())),
                 "pin: ConsecutiveBadFaxLines zero",
@@ -35135,12 +35194,27 @@ mod proof223b_tests {
             add(&png, true, label);
         }
         for (png, label) in [
-            (single(entry(0x0141, 3, 1, sh(0))), "HalftoneHints count one"),
+            (
+                single(entry(0x0141, 3, 1, sh(0))),
+                "HalftoneHints count one",
+            ),
             (single(entry(0x0146, 3, 1, sh(5))), "BadFaxLines SHORT form"),
-            (single(entry(0x0147, 3, 1, sh(3))), "CleanFaxData value three"),
-            (single(entry(0x0147, 3, 1, sh(255))), "CleanFaxData value 255"),
-            (single(entry(0x0147, 4, 1, 1u32.to_le_bytes())), "CleanFaxData LONG form"),
-            (single(entry(0x0148, 3, 1, sh(3))), "ConsecutiveBadFaxLines SHORT form"),
+            (
+                single(entry(0x0147, 3, 1, sh(3))),
+                "CleanFaxData value three",
+            ),
+            (
+                single(entry(0x0147, 3, 1, sh(255))),
+                "CleanFaxData value 255",
+            ),
+            (
+                single(entry(0x0147, 4, 1, 1u32.to_le_bytes())),
+                "CleanFaxData LONG form",
+            ),
+            (
+                single(entry(0x0148, 3, 1, sh(3))),
+                "ConsecutiveBadFaxLines SHORT form",
+            ),
         ] {
             add(&png, false, label);
         }
@@ -35161,7 +35235,13 @@ mod proof223b_tests {
         // Beside a stated Compression that is not
         // the fax encoding any fax tag states.
         for (compression, tag, ty, field, label) in [
-            (1u16, 0x0146u16, 4u16, 0u32.to_le_bytes(), "BadFaxLines uncompressed stated"),
+            (
+                1u16,
+                0x0146u16,
+                4u16,
+                0u32.to_le_bytes(),
+                "BadFaxLines uncompressed stated",
+            ),
             (6, 0x0146, 4, 0u32.to_le_bytes(), "BadFaxLines JPEG stated"),
             (1, 0x0147, 3, sh(0), "CleanFaxData uncompressed stated"),
             (6, 0x0147, 3, sh(0), "CleanFaxData JPEG stated"),
@@ -35195,7 +35275,12 @@ mod proof223b_tests {
             (0x0141u16, 3u16, pair(0, 255), "HalftoneHints in Exif IFD"),
             (0x0146, 4, 0u32.to_le_bytes(), "BadFaxLines in Exif IFD"),
             (0x0147, 3, sh(0), "CleanFaxData in Exif IFD"),
-            (0x0148, 4, 0u32.to_le_bytes(), "ConsecutiveBadFaxLines in Exif IFD"),
+            (
+                0x0148,
+                4,
+                0u32.to_le_bytes(),
+                "ConsecutiveBadFaxLines in Exif IFD",
+            ),
         ] {
             let mut data = exif(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]);
             data.extend_from_slice(&ifd(&[entry(tag, ty, 1, field)]));
