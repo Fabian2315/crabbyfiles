@@ -161,6 +161,8 @@ mod proof21;
 #[cfg(test)]
 mod proof22;
 #[cfg(test)]
+mod proof23;
+#[cfg(test)]
 mod proof3;
 #[cfg(test)]
 mod proof4;
@@ -780,15 +782,22 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                         "cabinet LZX window parameter {param} is outside the defined 15-21 range"
                     ));
                 }
+                if (coff as usize) < coff_files {
+                    warnings.push(format!(
+                        "cabinet folder data offset {coff} points into the cabinet header/records"
+                    ));
+                }
                 data_starts.push(coff as usize);
                 let mut at = coff as usize;
                 let mut total_uncomp: u64 = 0;
+                let mut blocks_read = 0usize;
                 for _ in 0..blocks {
                     let (Some(checksum), Some(cb_data), Some(cb_uncomp)) =
                         (u32at(at), u16at(at + 4), u16at(at + 6))
                     else {
                         break;
                     };
+                    blocks_read += 1;
                     if cb_uncomp > 32768 {
                         warnings.push(format!(
                             "cabinet data block uncompressed size {cb_uncomp} exceeds the 32 KiB block maximum"
@@ -832,7 +841,19 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
                         break;
                     }
                 }
+                if blocks_read < blocks as usize {
+                    warnings.push(format!(
+                        "cabinet folder data block count {blocks} does not match the {blocks_read} block(s) present (truncated cabinet)"
+                    ));
+                }
                 folder_streams.push(total_uncomp);
+            }
+            let declared_uncomp: u64 = folder_streams.iter().sum();
+            if declared_uncomp > wrapper_decode_cap(data.len() as u64) {
+                warnings.push(format!(
+                    "cabinet declared uncompressed size {declared_uncomp} exceeds the decompression ratio budget for {} archive byte(s)",
+                    data.len()
+                ));
             }
             // File records tile from coffFiles to the first
             // data block; count what tiles, judge the rest.
@@ -1987,7 +2008,15 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                 == u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap())
         {
             streams += 1;
-            magic_positions.push(pos);
+            // Retain only the first positions plus the last
+            // (index tiling): a magic flood must not make
+            // the padding scan quadratic or the position
+            // list unbounded.
+            if magic_positions.len() < 64 {
+                magic_positions.push(pos);
+            } else if let Some(last) = magic_positions.last_mut() {
+                *last = pos;
+            }
             // Stream flags: first byte reserved-zero, second
             // is the check type (0 none, 1 CRC32, 4 CRC64,
             // 0x0a SHA-256); anything else is reserved.
@@ -2268,12 +2297,17 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
         }
     }
     // Stream padding between concatenated streams: zero
-    // bytes to a 4-byte boundary, nothing else.
+    // bytes to a 4-byte boundary, nothing else. The footer
+    // search is bounded to a window before each magic: a
+    // footer further back means the bytes between are not
+    // padding, and re-walking the whole file per magic
+    // was quadratic on a magic flood.
     for &magic_at in magic_positions.iter().skip(1) {
         // Find the preceding stream footer (valid CRC).
         let mut footer_end = None;
         if magic_at >= 12 {
-            for at in (12..=magic_at - 12).rev() {
+            let window_start = magic_at.saturating_sub(64 * 1024).max(12);
+            for at in (window_start..=magic_at - 12).rev() {
                 if &data[at + 10..at + 12] == b"YZ"
                     && crate::strict::crc32(&data[at + 4..at + 10])
                         == u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
@@ -2292,6 +2326,16 @@ pub(crate) fn xz_shape_warnings(data: &[u8]) -> Vec<String> {
                 ));
             }
         }
+    }
+    // One warning per hostile stream over a magic flood
+    // flooded every surface; cap with the tail counted.
+    const MAX_SHAPE_WARNINGS: usize = 32;
+    if warnings.len() > MAX_SHAPE_WARNINGS {
+        let more = warnings.len() - MAX_SHAPE_WARNINGS;
+        warnings.truncate(MAX_SHAPE_WARNINGS);
+        warnings.push(format!(
+            "... and {more} more xz shape warning(s) (truncated)"
+        ));
     }
     warnings
 }
@@ -2465,6 +2509,10 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                             "7z next-header CRC32 does not match the next header".to_string(),
                         );
                     }
+                    if next_header.first() == Some(&0x17) && next_header.get(1) != Some(&0x04) {
+                        warnings
+                            .push("7z encoded header does not open with streamsinfo".to_string());
+                    }
                     if !matches!(next_header.first(), Some(0x01) | Some(0x17)) {
                         warnings.push(format!(
                             "7z next header starts with unknown header id {:#04x}",
@@ -2489,6 +2537,82 @@ pub(crate) fn sevenzip_shape_warnings(data: &[u8]) -> Vec<String> {
                         }
                         if next_header.len() > 1 && next_header.last() != Some(&0x00) {
                             warnings.push("7z inner header lacks its end marker".to_string());
+                        }
+                        // Second-level structure ids: a
+                        // StreamsInfo must open with PackInfo/
+                        // UnpackInfo/SubStreamsInfo, and a
+                        // FilesInfo property walk must name
+                        // only defined property ids with a
+                        // plausible file count.
+                        fn read7z(data: &[u8], at: &mut usize) -> Option<u64> {
+                            let first = *data.get(*at)?;
+                            *at += 1;
+                            let mut mask = 0x80u8;
+                            let mut value = 0u64;
+                            for i in 0..8 {
+                                if first & mask == 0 {
+                                    value |= ((first & (mask - 1)) as u64) << (8 * i);
+                                    return Some(value);
+                                }
+                                let byte = *data.get(*at)?;
+                                *at += 1;
+                                value |= (byte as u64) << (8 * i);
+                                mask >>= 1;
+                            }
+                            Some(value)
+                        }
+                        match next_header.get(1) {
+                            Some(&0x04) => {
+                                if let Some(&sub) = next_header.get(2) {
+                                    if !matches!(sub, 0x00 | 0x06 | 0x07 | 0x08) {
+                                        warnings.push(format!(
+                                            "7z streamsinfo opens with unknown sub-structure id {sub:#04x}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Some(&0x05) => {
+                                let mut at = 2usize;
+                                match read7z(next_header, &mut at) {
+                                    Some(files) if files > 1_000_000 => {
+                                        warnings.push(format!(
+                                            "7z filesinfo declares {files} files, past the entry cap"
+                                        ));
+                                    }
+                                    Some(_) => {
+                                        for _ in 0..64 {
+                                            let Some(&prop) = next_header.get(at) else {
+                                                break;
+                                            };
+                                            at += 1;
+                                            if prop == 0x00 {
+                                                break;
+                                            }
+                                            if !matches!(prop, 0x0e..=0x19) {
+                                                warnings.push(format!(
+                                                    "7z filesinfo carries unknown property id {prop:#04x}"
+                                                ));
+                                                break;
+                                            }
+                                            let Some(size) = read7z(next_header, &mut at) else {
+                                                break;
+                                            };
+                                            at = at.saturating_add(size as usize);
+                                            if at > next_header.len() {
+                                                warnings.push(
+                                                    "7z filesinfo property runs past the header end"
+                                                        .to_string(),
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    None => warnings.push(
+                                        "7z filesinfo is truncated: no file count".to_string(),
+                                    ),
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2533,6 +2657,8 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         let mut saw_main = false;
         let mut first_block = true;
         let mut noncanonical = false;
+        let mut declared_unpacked: u64 = 0;
+        let mut declared_warned = false;
         for _ in 0..100_000 {
             let block_start = at;
             let Some(stored_crc) = data
@@ -2634,6 +2760,70 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     }
                 }
             }
+            if matches!(header_type, 2 | 3) {
+                // File/service header fields: file flags,
+                // unpacked size, attributes, optional mtime
+                // and data CRC, compression info, host OS,
+                // name length, name. Reserved values and a
+                // name length past the header were silent,
+                // and the declared unpacked size was never
+                // judged against the ratio budget.
+                let fields_end = header_end
+                    .saturating_sub(extra_size.unwrap_or(0) as usize)
+                    .min(header_end);
+                let mut f = fields;
+                let parsed = (|| {
+                    let file_flags = vint(data, &mut f, &mut noncanonical)?;
+                    let unpacked = vint(data, &mut f, &mut noncanonical)?;
+                    let _attributes = vint(data, &mut f, &mut noncanonical)?;
+                    if file_flags & 0x02 != 0 {
+                        f = f.checked_add(4)?;
+                    }
+                    if file_flags & 0x04 != 0 {
+                        f = f.checked_add(4)?;
+                    }
+                    let compression = vint(data, &mut f, &mut noncanonical)?;
+                    let host_os = vint(data, &mut f, &mut noncanonical)?;
+                    let name_len = vint(data, &mut f, &mut noncanonical)?;
+                    Some((file_flags, unpacked, compression, host_os, name_len, f))
+                })();
+                if let Some((file_flags, unpacked, compression, host_os, name_len, name_at)) =
+                    parsed
+                {
+                    if file_flags & !0x0f != 0 {
+                        warnings.push(format!("RAR file flags {file_flags:#x} set reserved bits"));
+                    }
+                    let method = (compression >> 7) & 0x07;
+                    if compression & 0x3f != 0 || method > 5 || compression >> 14 != 0 {
+                        warnings.push(format!(
+                            "RAR compression info {compression:#x} carries a reserved version/method value"
+                        ));
+                    }
+                    if host_os > 1 {
+                        warnings.push(format!(
+                            "RAR file header host operating system {host_os} is unassigned"
+                        ));
+                    }
+                    if name_at.saturating_add(name_len as usize) > fields_end || name_len > 4096 {
+                        warnings.push("RAR file name length runs past the header end".to_string());
+                    }
+                    if file_flags & 0x01 != 0 && data_size > 0 {
+                        warnings.push("RAR directory header carries data bytes".to_string());
+                    }
+                    if file_flags & 0x08 == 0 {
+                        declared_unpacked = declared_unpacked.saturating_add(unpacked);
+                        if !declared_warned
+                            && declared_unpacked > wrapper_decode_cap(data.len() as u64)
+                        {
+                            declared_warned = true;
+                            warnings.push(format!(
+                                "RAR declared unpacked size {declared_unpacked} exceeds the decompression ratio budget for {} archive byte(s)",
+                                data.len()
+                            ));
+                        }
+                    }
+                }
+            }
             if header_type == 5 {
                 if let Some(end_flags) = vint(data, &mut fields, &mut noncanonical) {
                     if end_flags & 0x01 != 0 {
@@ -2720,6 +2910,37 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                         .to_string(),
                 );
             }
+            if header_type == 0x74 && size >= 32 {
+                // File header fields after the common 7:
+                // pack/unpacked sizes, host OS, CRC, time,
+                // unpack version, method, name size,
+                // attributes, optional high sizes, name.
+                let f = at + 7;
+                let host_os = data[f + 8];
+                let unp_ver = data[f + 17];
+                let method = data[f + 18];
+                let name_size =
+                    u16::from_le_bytes(data[f + 19..f + 21].try_into().unwrap()) as usize;
+                if !(0x30..=0x35).contains(&method) {
+                    warnings.push(format!(
+                        "RAR file header method {method:#04x} is not store..best (0x30-0x35)"
+                    ));
+                }
+                if host_os > 5 {
+                    warnings.push(format!(
+                        "RAR file header host operating system {host_os} is unassigned"
+                    ));
+                }
+                if unp_ver > 29 {
+                    warnings.push(format!(
+                        "RAR file header unpack version {unp_ver} is unknown"
+                    ));
+                }
+                let name_at = f + 25 + if flags & 0x0100 != 0 { 8 } else { 0 };
+                if name_at.saturating_add(name_size) > at + size || name_size > 4096 {
+                    warnings.push("RAR file name size runs past the header end".to_string());
+                }
+            }
             if header_type == 0x7b && flags & 0x0001 != 0 {
                 warnings.push(
                     "RAR end block says more volumes follow; this file alone is incomplete"
@@ -2796,9 +3017,13 @@ pub(crate) fn deb_shape_warnings(data: &[u8]) -> Vec<String> {
         let Some(body_end) = body_at.checked_add(size).filter(|&e| e <= data.len()) else {
             break;
         };
+        if size % 2 == 1 && data.get(body_end) != Some(&b'\n') {
+            warnings.push("DEB member pad byte is not a newline".to_string());
+        }
         members.push((name, body_at, body_end));
         pos = body_end + (size % 2);
     }
+    let trailing_at = pos;
     if !members.iter().any(|(n, _, _)| n == "debian-binary") {
         return warnings;
     }
@@ -2854,7 +3079,7 @@ pub(crate) fn deb_shape_warnings(data: &[u8]) -> Vec<String> {
                 ));
             }
             "data"
-        } else if base.starts_with("_gpg") || base.starts_with("_") {
+        } else if matches!(base, "_gpgbuilder" | "_gpgorigin" | "_gpgmaint") {
             "signature"
         } else {
             warnings.push(format!(
@@ -2862,7 +3087,7 @@ pub(crate) fn deb_shape_warnings(data: &[u8]) -> Vec<String> {
             ));
             "unknown"
         };
-        if seen.contains(&kind) && kind != "signature" {
+        if seen.contains(&kind) {
             warnings.push(format!(
                 "DEB duplicate {kind} member {base:?} (readers split on which one counts)"
             ));
@@ -2884,6 +3109,12 @@ pub(crate) fn deb_shape_warnings(data: &[u8]) -> Vec<String> {
                     .to_string(),
             );
         }
+    }
+    if trailing_at < data.len() {
+        warnings.push(format!(
+            "{} trailing byte(s) past the last DEB member (not part of the package)",
+            data.len() - trailing_at
+        ));
     }
     warnings
 }
@@ -2918,6 +3149,17 @@ pub(crate) fn rpm_shape_warnings(data: &[u8]) -> Vec<String> {
                 .all(|b| b.is_ascii_graphic() || *b == b' ')
             {
                 warnings.push("RPM lead name field carries control/non-ASCII bytes".to_string());
+            }
+            if name_field[end + 1..].iter().any(|&b| b != 0) {
+                warnings.push(
+                    "RPM lead name field padding after the NUL is non-zero (hidden bytes)"
+                        .to_string(),
+                );
+            }
+            let name = &name_field[..end];
+            if name.contains(&b'/') || name.first() == Some(&b' ') || name.last() == Some(&b' ') {
+                warnings
+                    .push("RPM lead name is not a package name (slash or space edge)".to_string());
             }
         }
     }
@@ -2986,14 +3228,65 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                 .to_string(),
         );
     }
+    if volume_blocks == 0 {
+        warnings.push("ISO declared volume size is zero blocks".to_string());
+    }
+    if block_size != 0 && !block_size.is_power_of_two() {
+        warnings.push(format!(
+            "ISO logical block size {block_size} is not a power of two"
+        ));
+    }
+    // Volume set size / sequence number, both-endian.
+    let set_size = u16::from_le_bytes(data[at + 120..at + 122].try_into().unwrap());
+    let set_size_be = u16::from_be_bytes(data[at + 122..at + 124].try_into().unwrap());
+    let sequence = u16::from_le_bytes(data[at + 124..at + 126].try_into().unwrap());
+    let sequence_be = u16::from_be_bytes(data[at + 126..at + 128].try_into().unwrap());
+    if (set_size != 0 || set_size_be != 0) && set_size != set_size_be {
+        warnings.push("ISO volume set size little/big-endian fields disagree".to_string());
+    }
+    if (sequence != 0 || sequence_be != 0) && sequence != sequence_be {
+        warnings.push("ISO volume sequence little/big-endian fields disagree".to_string());
+    }
+    if set_size != 0 && sequence > set_size {
+        warnings.push(format!(
+            "ISO volume sequence {sequence} exceeds the volume set size {set_size}"
+        ));
+    }
+    // Path table locations must land inside the volume.
+    let path_loc = u32::from_le_bytes(data[at + 140..at + 144].try_into().unwrap()) as u64;
+    let path_loc_be = u32::from_be_bytes(data[at + 148..at + 152].try_into().unwrap()) as u64;
+    if path_loc != 0 && path_loc_be != 0 && path_loc != path_loc_be {
+        warnings.push("ISO path table location little/big-endian fields disagree".to_string());
+    }
+    if volume_blocks > 0 && path_loc >= volume_blocks {
+        warnings.push(format!(
+            "ISO path table location {path_loc} is past the declared volume"
+        ));
+    }
+    // Unused PVD fields are zero in every writer.
+    if data[at + 7] != 0
+        || data[at + 72..at + 80].iter().any(|&b| b != 0)
+        || data[at + 88..at + 120].iter().any(|&b| b != 0)
+    {
+        warnings.push("ISO primary volume descriptor unused fields are non-zero".to_string());
+    }
     // Descriptor set must end with a type-255 terminator
     // before the volume data area.
     let sectors_present = data.len() / SECTOR;
     let scan_end = sectors_present.min(17 + 256);
-    let has_terminator = (17..scan_end).any(|sector| {
+    let terminator_at = (17..scan_end).find(|sector| {
         let at = sector * SECTOR;
         data[at] == 255 && &data[at + 1..at + 6] == b"CD001"
     });
+    let has_terminator = terminator_at.is_some();
+    if let Some(sector) = terminator_at {
+        if data[sector * SECTOR + 6] != 1 {
+            warnings.push(format!(
+                "ISO volume descriptor terminator version {} is not 1",
+                data[sector * SECTOR + 6]
+            ));
+        }
+    }
     if !has_terminator {
         warnings.push("ISO volume descriptor set has no terminator descriptor".to_string());
     }
@@ -3251,8 +3544,8 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
     {
         let name = entry_name
             .replace('\\', "/")
-            .replace(['\u{ff0f}', '\u{ff3c}'], "/")
-            .replace('\u{ff1a}', ":");
+            .replace(['\u{ff0f}', '\u{ff3c}', '\u{fe68}'], "/")
+            .replace(['\u{ff1a}', '\u{fe55}'], ":");
         let bytes = name.as_bytes();
         if name.starts_with('/')
             || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
@@ -3266,9 +3559,10 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
     }
     let normalized = target
         .replace('\\', "/")
-        .replace(['\u{ff0f}', '\u{ff3c}'], "/")
-        .replace('\u{ff0e}', ".")
-        .replace('\u{ff1a}', ":");
+        .replace(['\u{ff0f}', '\u{ff3c}', '\u{fe68}'], "/")
+        .replace(['\u{ff0e}', '\u{fe52}', '\u{2024}'], ".")
+        .replace('\u{2025}', "..")
+        .replace(['\u{ff1a}', '\u{fe55}'], ":");
     let bytes = normalized.as_bytes();
     if normalized.starts_with('/')
         || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
@@ -3350,7 +3644,16 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
         if comp.is_empty() {
             continue;
         }
-        if comp.trim_end_matches(['.', ' ']).is_empty() {
+        let comp_trimmed = comp.trim_end_matches(|c: char| {
+            c == '.'
+                || c == ' '
+                || matches!(
+                    c,
+                    '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                        ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                )
+        });
+        if comp_trimmed.is_empty() {
             if comp.starts_with("..") {
                 depth -= 1;
                 if depth < 0 {
@@ -4107,7 +4410,22 @@ enum QueryToken {
 fn query_fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
+        // Invisible-format and Unicode-space characters do
+        // not hide an entry from the filter that names its
+        // plain spelling.
+        if is_invisible_format(c)
+            || matches!(
+                c,
+                '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                    ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            )
+        {
+            continue;
+        }
         match c {
+            '\u{00df}' => out.push_str("ss"),
+            '\u{0149}' => out.push_str("\u{02bc}n"),
+            '\u{0587}' => out.push_str("\u{0565}\u{0582}"),
             '\u{ff0e}' => out.push('.'),
             '\u{ff1a}' => out.push(':'),
             '\u{ff10}'..='\u{ff19}' => {
@@ -4146,7 +4464,28 @@ fn query_fold(text: &str) -> String {
             }
         }
     }
-    out
+    // Canonical combining-mark order, like the
+    // destination fold: cedilla-class marks sort before
+    // below/above marks however the name spelled them.
+    let mut chars: Vec<char> = out.chars().collect();
+    let class = |c: char| match c {
+        '\u{0321}' | '\u{0322}' | '\u{0327}' | '\u{0328}' => 202,
+        '\u{0316}'..='\u{0333}' => 220,
+        _ => 230,
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        if ('\u{0300}'..='\u{036f}').contains(&chars[i]) {
+            let start = i;
+            while i < chars.len() && ('\u{0300}'..='\u{036f}').contains(&chars[i]) {
+                i += 1;
+            }
+            chars[start..i].sort_by_key(|&c| class(c));
+        } else {
+            i += 1;
+        }
+    }
+    chars.into_iter().collect()
 }
 
 impl PreparedQuery {
@@ -4164,6 +4503,17 @@ impl PreparedQuery {
             .split_whitespace()
             .map(|raw| {
                 let token = query_fold(raw);
+                // A key token carrying invisible-format
+                // characters is malformed literal text, not
+                // a filter whose spelling was cleaned up.
+                if raw.chars().any(is_invisible_format)
+                    && (token.starts_with("ext:")
+                        || token.starts_with("type:")
+                        || token.starts_with("kind:")
+                        || token.starts_with("size:"))
+                {
+                    return QueryToken::Substring(token);
+                }
                 if let Some(ext) = token.strip_prefix("ext:") {
                     // One documented optional leading dot;
                     // further dots are part of the (never
@@ -4224,16 +4574,29 @@ impl PreparedQuery {
                 glob_match(pattern, &name) || glob_match(pattern, &query_fold(entry.file_name()))
             }
             QueryToken::Ext(ext) => {
+                // Judge the ADS stem (`a.txt:stream` is a
+                // .txt destination) with Unicode-space/dot
+                // edges trimmed; the stem before the
+                // extension must be a real name, not a
+                // hidden file. (Compound ext:tar.gz stays
+                // literal text per proof16.)
+                let folded = query_fold(entry.file_name());
+                let stem_name = folded.split(':').next().unwrap_or(&folded);
+                let stem_name = stem_name.trim_end_matches(|c: char| {
+                    c == '.'
+                        || c == ' '
+                        || matches!(
+                            c,
+                            '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                                ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                        )
+                });
                 !entry.is_dir
                     && !entry.is_refused_kind()
-                    && query_fold(entry.file_name())
-                        .trim_end_matches(['.', ' '])
-                        .rsplit_once('.')
-                        .is_some_and(|(stem, e)| {
-                            // A hidden file (`.txt`) has no
-                            // extension; its whole name is the stem.
-                            !stem.is_empty() && e == ext.as_str()
-                        })
+                    && stem_name
+                        .strip_suffix(ext.as_str())
+                        .and_then(|head| head.strip_suffix('.'))
+                        .is_some_and(|stem| !stem.is_empty() && stem != ".")
             }
             QueryToken::Kind(kind) => match *kind {
                 "dir" => entry.is_dir && !entry.is_refused_kind(),
@@ -4288,10 +4651,13 @@ fn parse_size_token(rest: &str) -> Option<(&'static str, u64, bool)> {
     } else if let Some(n) = rest.strip_prefix('=') {
         ("=", n)
     } else {
-        return None;
+        // No operator is exact equality, like `=`.
+        ("=", rest)
     };
-    let (digits, mult) = if let Some(n) = num.strip_suffix("tib").or_else(|| num.strip_suffix("tb"))
+    let (digits, mult) = if let Some(n) = num.strip_suffix("pib").or_else(|| num.strip_suffix("pb"))
     {
+        (n, 1u64 << 50)
+    } else if let Some(n) = num.strip_suffix("tib").or_else(|| num.strip_suffix("tb")) {
         (n, 1u64 << 40)
     } else if let Some(n) = num.strip_suffix("gib") {
         (n, 1u64 << 30)
@@ -4307,6 +4673,14 @@ fn parse_size_token(rest: &str) -> Option<(&'static str, u64, bool)> {
         (n, 1u64 << 10)
     } else if let Some(n) = num.strip_suffix('b') {
         (n, 1)
+    } else if let Some(n) = num.strip_suffix('k') {
+        (n, 1u64 << 10)
+    } else if let Some(n) = num.strip_suffix('m') {
+        (n, 1u64 << 20)
+    } else if let Some(n) = num.strip_suffix('g') {
+        (n, 1u64 << 30)
+    } else if let Some(n) = num.strip_suffix('t') {
+        (n, 1u64 << 40)
     } else {
         (num, 1)
     };
@@ -7686,6 +8060,24 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             })
             .collect();
     let name = cleaned.trim_end_matches(" (sample)");
+    // Trailing dots/spaces are stripped by the destination
+    // filesystem; judge the extension on the name that
+    // will actually land.
+    let name = name.trim_end_matches(['.', ' ']);
+    // A split-volume suffix (`.001`, `.part1`) is not part
+    // of the stem either.
+    let name = match name.rsplit_once('.') {
+        Some((head, tail))
+            if !head.is_empty()
+                && ((tail.len() >= 3 && tail.bytes().all(|b| b.is_ascii_digit()))
+                    || tail.strip_prefix("part").is_some_and(|n| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                    })) =>
+        {
+            head
+        }
+        _ => name,
+    };
     let lower = name.to_ascii_lowercase();
     let mut stem = name;
     for ext in [
@@ -7697,6 +8089,9 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
         ".tar.lz4",
         ".tar.br",
         ".tar.lzma",
+        ".tar.z",
+        ".tar.lzo",
+        ".tar.7z",
         ".tgz",
         ".txz",
     ] {
@@ -7738,6 +8133,14 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
     } else {
         stem
     };
+    // The reserved repair grows the stem; re-apply the
+    // component budget so the result always fits.
+    let mut stem = stem.to_string();
+    while stem.len() > budget {
+        stem.pop();
+    }
+    let stem = stem.trim_end_matches(['.', ' ']);
+    let stem = if stem.is_empty() { "archive" } else { stem };
     format!("{stem}{suffix}")
 }
 
@@ -8482,7 +8885,9 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
         load_failed: true,
         ..ArchivePrefs::default()
     };
-    if text.len() as u64 > MAX_PREFS_BYTES || text.contains('\0') {
+    if text.len() as u64 > MAX_PREFS_BYTES || text.contains('\0') || text.contains('\r') {
+        // CRLF is never emitted by the serializer; accepting
+        // it silently rewrote the file on the next save.
         return failed();
     }
     // A UTF-8 BOM (Windows editor) is not corruption.
@@ -8503,8 +8908,17 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
         {
             return failed();
         }
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
+        }
+        if line.starts_with('#') {
+            // Only the serializer's own header comment is
+            // canonical; any other comment would be dropped
+            // silently on the next save.
+            if line == "# Crabby Archive preferences" {
+                continue;
+            }
+            return failed();
         }
         if line.trim() != line {
             return failed();
@@ -8589,10 +9003,18 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                     || path.len() > 4096
                     || !Path::new(path).is_absolute()
                     || prefs.recent.len() >= MAX_RECENT_ARCHIVES
-                    || prefs
-                        .recent
-                        .iter()
-                        .any(|p| normalized_path_key(p) == normalized_path_key(Path::new(path)))
+                    || prefs.recent.iter().any(|p| {
+                        normalized_path_key(p) == normalized_path_key(Path::new(path))
+                            || crate::analysis::destination_fold(
+                                normalized_path_key(p)
+                                    .to_string_lossy()
+                                    .trim_start_matches('/'),
+                            ) == crate::analysis::destination_fold(
+                                normalized_path_key(Path::new(path))
+                                    .to_string_lossy()
+                                    .trim_start_matches('/'),
+                            )
+                    })
                 {
                     // Over-cap/duplicate recents fail closed like
                     // every other strict violation, instead of
@@ -8609,8 +9031,19 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                 if value.is_empty()
                     || prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES
                     || prefs.unknown_lines.iter().any(|l| {
-                        l.split_once('=')
-                            .is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))
+                        // Separator variants (`future.key` /
+                        // `future-key` / `future_key`) name one
+                        // future setting to readers that fold
+                        // separators; duplicates fail closed.
+                        l.split_once('=').is_some_and(|(k, _)| {
+                            let fold = |k: &str| {
+                                k.to_ascii_lowercase()
+                                    .chars()
+                                    .map(|c| if matches!(c, '-' | '_' | '.') { '-' } else { c })
+                                    .collect::<String>()
+                            };
+                            fold(k) == fold(key)
+                        })
                     })
                 {
                     return failed();
