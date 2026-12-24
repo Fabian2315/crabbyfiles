@@ -1829,7 +1829,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x013E | 0x013F => {
                     // WhitePoint / PrimaryChromaticities:
                     // CIE xy pairs (x + y at most one,
-                    // not the origin).
+                    // not the origin). The three primary
+                    // pairs span the gamut triangle, so
+                    // they neither coincide nor lie on
+                    // one line (nonzero signed area).
                     let r = rats(value);
                     ty == 5
                         && n == if tag == 0x013E { 2 } else { 6 }
@@ -1840,6 +1843,52 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                     + u128::from(y.0) * u128::from(x.1)
                                     <= u128::from(x.1) * u128::from(y.1)
                         })
+                        && (tag == 0x013E
+                            || (r.len() == 6 && {
+                                // Signed area of the three
+                                // rational points, exact in
+                                // i128 where it fits; past
+                                // that the f64 area decides
+                                // (a stated triangle that
+                                // small states no gamut a
+                                // decoder can use).
+                                let diff = |a: (u32, u32), b: (u32, u32)| {
+                                    (
+                                        i128::from(a.0) * i128::from(b.1)
+                                            - i128::from(b.0) * i128::from(a.1),
+                                        i128::from(a.1) * i128::from(b.1),
+                                    )
+                                };
+                                let (dx1, dx1d) = diff(r[2], r[0]);
+                                let (dy1, dy1d) = diff(r[3], r[1]);
+                                let (dx2, dx2d) = diff(r[4], r[0]);
+                                let (dy2, dy2d) = diff(r[5], r[1]);
+                                let exact = dx1
+                                    .checked_mul(dy2)
+                                    .and_then(|lhs| {
+                                        lhs.checked_mul(dy1d)
+                                            .and_then(|lhs| lhs.checked_mul(dx2d))
+                                            .map(|lhs| (lhs, dy1))
+                                    })
+                                    .and_then(|(lhs, dy1)| {
+                                        dy1.checked_mul(dx2)
+                                            .and_then(|rhs| rhs.checked_mul(dx1d))
+                                            .and_then(|rhs| rhs.checked_mul(dy2d))
+                                            .map(|rhs| lhs != rhs)
+                                    });
+                                exact.unwrap_or_else(|| {
+                                    let point = |i: usize| {
+                                        (
+                                            f64::from(r[2 * i].0) / f64::from(r[2 * i].1),
+                                            f64::from(r[2 * i + 1].0) / f64::from(r[2 * i + 1].1),
+                                        )
+                                    };
+                                    let (x1, y1) = point(0);
+                                    let (x2, y2) = point(1);
+                                    let (x3, y3) = point(2);
+                                    (x2 - x1) * (y3 - y1) != (y2 - y1) * (x3 - x1)
+                                })
+                            }))
                 }
                 0x0211 => {
                     // YCbCrCoefficients: the luma weights
@@ -4119,7 +4168,8 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// (`perc`/`relc`/`sat `/`absc`), `clro` a
 /// permutation of every channel, `chrm` one CIE xy
 /// pair per channel (a stated phosphor type's pairs
-/// are that standard set's primaries), and
+/// are that standard set's primaries, and three
+/// pairs span a nondegenerate gamut triangle), and
 /// `psid` a `psei` set of 16-byte profile IDs with
 /// mluc descriptions, `ps2s`/`psd0`..=`psd3` are
 /// `data` elements whose flag states ASCII (0,
@@ -4544,7 +4594,10 @@ fn icc_tag_element_exact(
             // that set's coordinates in R/G/B order, to
             // the u16Fixed16 encoding (either rounding)
             // of the stated thousandths; type 0 states
-            // its own pairs.
+            // its own pairs. Three pairs are the R/G/B
+            // primaries spanning the gamut triangle,
+            // so they neither coincide nor lie on one
+            // line (nonzero signed area).
             if kind != b"chrm" || element.len() < 12 {
                 return false;
             }
@@ -4572,6 +4625,18 @@ fn icc_tag_element_exact(
                             (x * 1000).abs_diff(want_x * 65536) <= 1000
                                 && (y * 1000).abs_diff(want_y * 65536) <= 1000
                         })
+                })
+                && (count != 3 || {
+                    let pair = |i: usize| {
+                        (
+                            i128::from(u32_at(12 + 8 * i)),
+                            i128::from(u32_at(16 + 8 * i)),
+                        )
+                    };
+                    let (x1, y1) = pair(0);
+                    let (x2, y2) = pair(1);
+                    let (x3, y3) = pair(2);
+                    (x2 - x1) * (y3 - y1) != (y2 - y1) * (x3 - x1)
                 })
         }
         b"clro" => {
@@ -31150,6 +31215,237 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf YCbCrCoefficients sum cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof265_heif_icc_chrm_primaries_nondegenerate() {
+        // The three CIE xy pairs of a three-channel
+        // chrm are the red, green, and blue primaries:
+        // they span the gamut triangle, so no two
+        // coincide and the three are not collinear (a
+        // stated phosphor type's standard row already
+        // satisfies this, proof264; type 0 states its
+        // own pairs and is held to the same geometry).
+        // resp/devs/bfd internals stay unpinned: no
+        // confirmable layout is stated in-repo, and
+        // tightening them would contradict the
+        // header-only forms pinned in proof246/260.
+        // The ICC version scope is already pinned
+        // (major 2/4/5 only), so no v6 chrm form
+        // arises.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != b"chrm");
+            tags.push((b"chrm", element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        // Coordinates in thousandths, R/G/B.
+        let chrm = |phosphor: u16, pairs: &[(u32, u32)]| {
+            let mut e = b"chrm".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&3u16.to_be_bytes());
+            e.extend_from_slice(&phosphor.to_be_bytes());
+            for (x, y) in pairs {
+                // Nearest u16Fixed16 encoding.
+                e.extend_from_slice(&((x * 65536 + 500) / 1000).to_be_bytes());
+                e.extend_from_slice(&((y * 65536 + 500) / 1000).to_be_bytes());
+            }
+            e
+        };
+        for (phosphor, pairs, label) in [
+            (
+                1u16,
+                &[(640, 330), (300, 600), (150, 60)][..],
+                "pin: chrm BT.709 triangle",
+            ),
+            (
+                0,
+                &[(100, 200), (300, 400), (200, 100)][..],
+                "pin: chrm unknown own triangle",
+            ),
+            (
+                0,
+                &[(100, 100), (200, 200), (300, 301)][..],
+                "pin: chrm near-collinear, nonzero area",
+            ),
+            (
+                0,
+                &[(700, 250), (200, 700), (100, 50)][..],
+                "pin: chrm wide-gamut triangle",
+            ),
+        ] {
+            add(&extra(chrm(phosphor, pairs)), true, label);
+        }
+        for (pairs, label) in [
+            (
+                &[(640, 330), (640, 330), (150, 60)][..],
+                "chrm unknown red states green",
+            ),
+            (
+                &[(640, 330), (300, 600), (300, 600)][..],
+                "chrm unknown green states blue",
+            ),
+            (
+                &[(300, 300), (300, 300), (300, 300)][..],
+                "chrm unknown all primaries coincide",
+            ),
+            (
+                &[(100, 100), (200, 200), (300, 300)][..],
+                "chrm unknown primaries collinear diagonal",
+            ),
+            (
+                &[(100, 200), (300, 200), (500, 200)][..],
+                "chrm unknown primaries collinear horizontal",
+            ),
+            (
+                &[(200, 100), (200, 300), (200, 500)][..],
+                "chrm unknown primaries collinear vertical",
+            ),
+            (
+                &[(125, 125), (250, 375), (375, 625)][..],
+                "chrm unknown primaries collinear midpoint",
+            ),
+        ] {
+            add(&extra(chrm(0, pairs)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC chrm nondegenerate-primaries cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof265_png_exif_primary_chromaticities_nondegenerate() {
+        // PrimaryChromaticities states the CIE xy
+        // pairs of the red, green, and blue primaries
+        // in order: they span the gamut triangle, so
+        // no two coincide and the three are not
+        // collinear. Predictor 2 over complex
+        // floating point stays unpinned: no
+        // confirmable rule for it is stated here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let case = |pairs: &[(u32, u32); 3]| {
+            // One main-IFD entry; its external value
+            // sits past the IFD0 ending at 26.
+            let mut exif = b"II*\0".to_vec();
+            exif.extend_from_slice(&8u32.to_le_bytes());
+            exif.extend_from_slice(&1u16.to_le_bytes());
+            exif.extend_from_slice(&0x013Fu16.to_le_bytes());
+            exif.extend_from_slice(&5u16.to_le_bytes());
+            exif.extend_from_slice(&6u32.to_le_bytes());
+            exif.extend_from_slice(&26u32.to_le_bytes());
+            exif.extend_from_slice(&0u32.to_le_bytes());
+            for (x, y) in pairs {
+                exif.extend_from_slice(&x.to_le_bytes());
+                exif.extend_from_slice(&1000u32.to_le_bytes());
+                exif.extend_from_slice(&y.to_le_bytes());
+                exif.extend_from_slice(&1000u32.to_le_bytes());
+            }
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        for (pairs, label) in [
+            (
+                [(640, 330), (300, 600), (150, 60)],
+                "pin: PrimaryChromaticities sRGB triangle",
+            ),
+            (
+                [(100, 200), (300, 400), (200, 100)],
+                "pin: PrimaryChromaticities own triangle",
+            ),
+            (
+                [(100, 100), (200, 200), (300, 301)],
+                "pin: PrimaryChromaticities near-collinear",
+            ),
+            (
+                [(700, 250), (200, 700), (100, 50)],
+                "pin: PrimaryChromaticities wide gamut",
+            ),
+        ] {
+            add(&case(&pairs), true, label);
+        }
+        for (pairs, label) in [
+            (
+                [(640, 330), (640, 330), (150, 60)],
+                "PrimaryChromaticities red states green",
+            ),
+            (
+                [(640, 330), (300, 600), (300, 600)],
+                "PrimaryChromaticities green states blue",
+            ),
+            (
+                [(300, 300), (300, 300), (300, 300)],
+                "PrimaryChromaticities all coincide",
+            ),
+            (
+                [(100, 100), (200, 200), (300, 300)],
+                "PrimaryChromaticities collinear diagonal",
+            ),
+            (
+                [(100, 200), (300, 200), (500, 200)],
+                "PrimaryChromaticities collinear horizontal",
+            ),
+            (
+                [(200, 100), (200, 300), (200, 500)],
+                "PrimaryChromaticities collinear vertical",
+            ),
+            (
+                [(100, 50), (300, 200), (500, 350)],
+                "PrimaryChromaticities collinear midpoint",
+            ),
+        ] {
+            add(&case(&pairs), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf PrimaryChromaticities nondegenerate cases wrong: {bad:?}"
         );
     }
 }
