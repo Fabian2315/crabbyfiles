@@ -60,7 +60,7 @@ pub const MAX_NAME_CHARS: usize = 48;
 pub const MAX_MACROS: usize = 128;
 
 /// One macro step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MacroStep {
     /// Type this text (never secret-bearing; may contain
     /// `\n`/`\t` via escapes, which the plan flags).
@@ -71,6 +71,66 @@ pub enum MacroStep {
     DelayMs(u64),
     /// Run one built-in terminal action.
     Action(Action),
+}
+
+// Debug carries lengths/counts only: macro text and names
+// are user content (proof 17).
+impl std::fmt::Debug for MacroStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MacroStep::Text(text) => f.debug_struct("Text").field("len", &text.len()).finish(),
+            MacroStep::Key(chord) => f.debug_tuple("Key").field(chord).finish(),
+            MacroStep::DelayMs(ms) => f.debug_tuple("DelayMs").field(ms).finish(),
+            MacroStep::Action(action) => f.debug_tuple("Action").field(action).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for MacroPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacroPlan")
+            .field("name_len", &self.name.len())
+            .field("has_trigger", &self.trigger.is_some())
+            .field("steps", &self.steps.len())
+            .field("total_text_bytes", &self.total_text_bytes)
+            .field("total_delay_ms", &self.total_delay_ms)
+            .field("submits_command", &self.submits_command)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MacroError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacroError")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MacroConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MacroConflict::DuplicateName(name) => f
+                .debug_struct("DuplicateName")
+                .field("name_len", &name.len())
+                .finish(),
+            MacroConflict::InvalidPlan { name, reason } => f
+                .debug_struct("InvalidPlan")
+                .field("name_len", &name.len())
+                .field("reason", reason)
+                .finish(),
+            MacroConflict::DuplicateTrigger { chord, .. } => f
+                .debug_struct("DuplicateTrigger")
+                .field("chord", chord)
+                .finish_non_exhaustive(),
+            MacroConflict::ShadowsBinding { chord, action, .. } => f
+                .debug_struct("ShadowsBinding")
+                .field("chord", chord)
+                .field("action", action)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl MacroStep {
@@ -87,7 +147,7 @@ impl MacroStep {
 }
 
 /// A validated macro, ready to execute step by step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MacroPlan {
     pub name: String,
     pub trigger: Option<Chord>,
@@ -110,13 +170,28 @@ impl MacroPlan {
             Some(chord) => format!(" on {}", chord.label()),
             None => String::new(),
         };
+        // Forged plans: name sanitised/bounded, totals
+        // recomputed from capped steps instead of echoing
+        // forged counters (proof16 supplement).
+        let name = crate::host_osc::sanitize_host_text(&self.name, MAX_NAME_CHARS);
+        let mut text_bytes = 0usize;
+        let mut delay_ms = 0u64;
+        for step in self.steps.iter().take(MAX_STEPS) {
+            match step {
+                MacroStep::Text(text) => {
+                    text_bytes = text_bytes.saturating_add(text.len().min(MAX_TEXT_BYTES));
+                }
+                MacroStep::DelayMs(ms) => delay_ms = delay_ms.saturating_add(*ms),
+                _ => {}
+            }
+        }
         format!(
             "macro '{}'{}: {} step(s), {} text byte(s), {} ms delay{}",
-            self.name,
+            name,
             trigger,
-            self.steps.len(),
-            self.total_text_bytes,
-            self.total_delay_ms,
+            self.steps.len().min(MAX_STEPS),
+            text_bytes.min(MAX_TEXT_BYTES),
+            delay_ms.min(MAX_TOTAL_DELAY_MS),
             if self.submits_command {
                 ", submits a command"
             } else {
@@ -128,7 +203,7 @@ impl MacroPlan {
 
 /// Why a definition was refused. Messages never echo macro
 /// text (it may be the secret we refused).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MacroError(pub String);
 
 impl std::fmt::Display for MacroError {
@@ -196,11 +271,13 @@ fn split_steps(body: &str) -> Result<Vec<String>, MacroError> {
     if in_quotes {
         return Err(err("unterminated quoted text in macro"));
     }
-    let tail = current.trim().to_string();
-    if !tail.is_empty() {
-        steps.push(tail);
+    steps.push(current.trim().to_string());
+    // Empty steps (`;;`, trailing `;`) are malformed, not
+    // silently dropped (proof 13).
+    if steps.iter().any(|s| s.is_empty()) {
+        return Err(err("macro has an empty step"));
     }
-    Ok(steps.into_iter().filter(|s| !s.is_empty()).collect())
+    Ok(steps)
 }
 
 /// Unquote a `text "..."` payload, resolving `\n`, `\t`,
@@ -244,10 +321,17 @@ fn parse_delay(raw: &str) -> Result<u64, MacroError> {
     } else {
         (raw, 1)
     };
-    let value: u64 = digits
-        .trim()
-        .parse()
-        .map_err(|_| err(format!("bad delay '{raw}' (use e.g. 250ms or 1s)")))?;
+    // Canonical decimal only: `+5`, `05`, `5 ms`, `5MS`
+    // and a zero delay are not spellings the grammar
+    // emits (proof 13).
+    let canonical = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !(digits.len() > 1 && digits.starts_with('0'));
+    let value: u64 = canonical
+        .then(|| digits.parse().ok())
+        .flatten()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| err(format!("bad delay '{raw}' (use e.g. 250ms or 1s)")))?;
     let ms = value.saturating_mul(multiplier);
     if ms > MAX_DELAY_MS {
         return Err(err(format!(
@@ -360,8 +444,42 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                 }
             }
             MacroStep::Key(chord) => {
-                if chord.key == crate::keybindings::Key::Enter {
+                // Ctrl+M / Ctrl+J type CR/LF: they submit
+                // exactly like Enter (proof round 6).
+                let ctrl_submit = chord.modifiers.ctrl
+                    && matches!(
+                        chord.key,
+                        crate::keybindings::Key::Char('m' | 'M' | 'j' | 'J')
+                    );
+                if chord.key == crate::keybindings::Key::Enter || ctrl_submit {
                     submits_command = true;
+                }
+                // Shell-control chords interrupt/EOF/suspend/
+                // erase: a plan that sends them is not a
+                // benign staging macro (proof round 9).
+                if chord.modifiers.ctrl
+                    && matches!(
+                        chord.key,
+                        crate::keybindings::Key::Char(
+                            'c' | 'C'
+                                | 'd'
+                                | 'D'
+                                | 'z'
+                                | 'Z'
+                                | 'u'
+                                | 'U'
+                                | 'w'
+                                | 'W'
+                                | 'k'
+                                | 'K'
+                                | '\\'
+                        )
+                    )
+                {
+                    warnings.push(
+                        "macro sends a shell control key (interrupt/EOF/suspend/erase);                          confirmation is advised"
+                            .into(),
+                    );
                 }
             }
             MacroStep::DelayMs(ms) => {
@@ -372,9 +490,71 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                     )));
                 }
             }
-            MacroStep::Action(_) => {}
+            MacroStep::Action(action) => {
+                // Actions with effects beyond staging text
+                // must be flagged like a submitting newline:
+                // paste can insert (and submit) clipboard
+                // text, close-tab/close-pane destroy state,
+                // splits/new tabs spawn shells (proof 9).
+                match action {
+                    Action::Paste => {
+                        submits_command = true;
+                        warnings.push(
+                            "macro pastes clipboard text, which may submit commands;                              confirmation is advised"
+                                .into(),
+                        );
+                    }
+                    Action::CloseTab | Action::ClosePane => {
+                        warnings.push(
+                            "macro performs a destructive action (closes a tab/pane);                              confirmation is advised"
+                                .into(),
+                        );
+                    }
+                    Action::NewTab
+                    | Action::DuplicateTab
+                    | Action::ReopenClosedTab
+                    | Action::SplitRight
+                    | Action::SplitDown
+                    | Action::ExportTranscript
+                    | Action::CopyLastCommandOutput
+                    | Action::Settings
+                    | Action::RenameTab => {
+                        warnings.push(format!(
+                            "macro runs the {} action; confirmation is advised",
+                            action.name()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
         }
         steps.push(step);
+    }
+    // A secret marker split across steps is still typed as
+    // one string — including character key steps between text
+    // steps (`text "API_"; key K; key E; key Y`) — so check
+    // the effective typed stream (proof round 9).
+    let mut typed = String::new();
+    for step in &steps {
+        match step {
+            MacroStep::Text(t) => typed.push_str(t),
+            MacroStep::Key(chord)
+                if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta =>
+            {
+                match chord.key {
+                    crate::keybindings::Key::Char(c) => typed.push(c),
+                    crate::keybindings::Key::Space => typed.push(' '),
+                    crate::keybindings::Key::Tab => typed.push('\t'),
+                    crate::keybindings::Key::Enter => typed.push('\n'),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if contains_secret_marker(&typed) {
+        return Err(err("macro text looks secret-bearing and was refused; \
+             macros must not store credentials"));
     }
     if total_delay_ms > 2_000 {
         warnings.push(format!(
@@ -397,9 +577,16 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
 }
 
 /// A conflict found by [`validate_set`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MacroConflict {
     DuplicateName(String),
+    /// A forged/mutated plan that `parse_definition` would
+    /// never have produced (proof 13). Reason never echoes
+    /// macro text.
+    InvalidPlan {
+        name: String,
+        reason: &'static str,
+    },
     DuplicateTrigger {
         chord: Chord,
         first: String,
@@ -414,14 +601,22 @@ pub enum MacroConflict {
 
 impl MacroConflict {
     pub fn describe(&self) -> String {
+        // Forged names are sanitised/bounded: this string
+        // reaches UI/audit surfaces (proof 17).
+        let clean = |name: &str| crate::host_osc::sanitize_host_text(name, MAX_NAME_CHARS);
         match self {
-            Self::DuplicateName(name) => format!("duplicate macro name '{name}'"),
+            Self::DuplicateName(name) => format!("duplicate macro name '{}'", clean(name)),
+            Self::InvalidPlan { name, reason } => {
+                format!("macro '{}' is not a valid plan: {reason}", clean(name))
+            }
             Self::DuplicateTrigger {
                 chord,
                 first,
                 second,
             } => format!(
-                "macros '{first}' and '{second}' share trigger {}",
+                "macros '{}' and '{}' share trigger {}",
+                clean(first),
+                clean(second),
                 chord.label()
             ),
             Self::ShadowsBinding {
@@ -429,11 +624,28 @@ impl MacroConflict {
                 macro_name,
                 action,
             } => format!(
-                "macro '{macro_name}' trigger {} shadows the {} binding",
+                "macro '{}' trigger {} shadows the {} binding",
+                clean(macro_name),
                 chord.label(),
                 action.name()
             ),
         }
+    }
+}
+
+/// A chord the parser could have produced: char keys are
+/// lowercase, printable, non-format (Space/Tab/Enter are
+/// their own keys), F-keys are 1..=24 (proof 17).
+fn canonical_chord(chord: Chord) -> bool {
+    match chord.key {
+        crate::keybindings::Key::Char(c) => {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !crate::proof3::is_spoof_format(c)
+                && !c.is_ascii_uppercase()
+        }
+        crate::keybindings::Key::F(n) => (1..=24).contains(&n),
+        _ => true,
     }
 }
 
@@ -449,13 +661,157 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
             "<set exceeds {MAX_MACROS} macros>"
         )));
     }
+    // Only the first MAX_MACROS are examined: pairwise
+    // enumeration over an unbounded forged slice is
+    // quadratic in time *and* in the conflict list it
+    // builds (proof round 6). The cap conflict above
+    // already says the set is unusable.
+    let macros = &macros[..macros.len().min(MAX_MACROS)];
+    // Revalidate each plan: pub fields let a forged plan
+    // carry a secret, an over-cap delay, a shell-reserved
+    // trigger or a lying `submits_command` past the parser
+    // (proof 13).
+    for plan in macros {
+        let invalid = |reason: &'static str| MacroConflict::InvalidPlan {
+            name: plan.name.chars().take(48).collect(),
+            reason,
+        };
+        if validate_name(&plan.name).is_err() {
+            conflicts.push(invalid("invalid macro name"));
+            continue;
+        }
+        if plan.trigger.is_some_and(|chord| chord.is_shell_reserved()) {
+            conflicts.push(invalid("trigger is shell-reserved"));
+            continue;
+        }
+        // A non-canonical trigger chord (uppercase/control
+        // char key, F(0)) can never fire for a real key
+        // event (proof 17).
+        if plan.trigger.is_some_and(|chord| !canonical_chord(chord)) {
+            conflicts.push(invalid("trigger chord is not canonical"));
+            continue;
+        }
+        // Warnings are displayed by the UI; forged ones were
+        // wholly unvalidated (proof 17). The parser emits at
+        // most a few short static strings.
+        if plan.warnings.len() > 8
+            || plan.warnings.iter().any(|w| {
+                w.chars().take(257).count() > 256
+                    || w.chars()
+                        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+                    || contains_secret_marker(w)
+            })
+        {
+            conflicts.push(invalid("warnings out of range"));
+            continue;
+        }
+        if plan.steps.is_empty() || plan.steps.len() > MAX_STEPS {
+            conflicts.push(invalid("step count out of range"));
+            continue;
+        }
+        let mut text_bytes = 0usize;
+        let mut delay_ms = 0u64;
+        let mut submits = false;
+        let mut typed = String::new();
+        let mut bad: Option<&'static str> = None;
+        for step in &plan.steps {
+            match step {
+                MacroStep::Text(text) => {
+                    // Bound before scanning/copying: a forged
+                    // oversized step was scanned whole and
+                    // copied into `typed` (proof 17).
+                    if text.len() > MAX_TEXT_BYTES {
+                        bad = Some("text step too long");
+                        text_bytes = text_bytes.saturating_add(text.len());
+                        continue;
+                    }
+                    text_bytes = text_bytes.saturating_add(text.len());
+                    if text.contains('\n') || text.contains('\r') {
+                        submits = true;
+                    }
+                    if text.is_empty()
+                        || text
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                    {
+                        bad = Some("text step is empty or carries controls");
+                    }
+                    if typed.len() <= MAX_TEXT_BYTES {
+                        typed.push_str(text);
+                    }
+                }
+                MacroStep::Key(chord) => {
+                    // Forged key steps the parser could never
+                    // produce: Char('\n') types a submit byte
+                    // while submits_command claims false
+                    // (proof 17).
+                    if !canonical_chord(*chord) {
+                        bad = Some("key step is not canonical");
+                    }
+                    let ctrl_submit = chord.modifiers.ctrl
+                        && matches!(
+                            chord.key,
+                            crate::keybindings::Key::Char('m' | 'M' | 'j' | 'J')
+                        );
+                    if chord.key == crate::keybindings::Key::Enter || ctrl_submit {
+                        submits = true;
+                    }
+                    if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta {
+                        match chord.key {
+                            crate::keybindings::Key::Char(c) => typed.push(c),
+                            crate::keybindings::Key::Space => typed.push(' '),
+                            crate::keybindings::Key::Tab => typed.push('\t'),
+                            crate::keybindings::Key::Enter => typed.push('\n'),
+                            _ => {}
+                        }
+                    }
+                }
+                MacroStep::DelayMs(ms) => {
+                    if *ms == 0 || *ms > MAX_DELAY_MS {
+                        bad = Some("delay step out of range");
+                    }
+                    delay_ms = delay_ms.saturating_add(*ms);
+                }
+                MacroStep::Action(action) => {
+                    if matches!(action, Action::JumpTab(n) if !(1..=9).contains(n)) {
+                        bad = Some("action step out of range");
+                    }
+                    if *action == Action::Paste {
+                        submits = true;
+                    }
+                }
+            }
+        }
+        if bad.is_none() && contains_secret_marker(&typed) {
+            bad = Some("macro text looks secret-bearing");
+        }
+        if bad.is_none()
+            && (text_bytes > MAX_TEXT_BYTES
+                || text_bytes != plan.total_text_bytes
+                || delay_ms > MAX_TOTAL_DELAY_MS
+                || delay_ms != plan.total_delay_ms
+                || submits != plan.submits_command)
+        {
+            bad = Some("plan totals/flags do not match its steps");
+        }
+        if let Some(reason) = bad {
+            conflicts.push(invalid(reason));
+        }
+    }
+    // One conflict per duplicated name / shared trigger, not
+    // one per pair: 128 same-name macros otherwise build
+    // ~8k identical conflicts.
+    let mut dup_names: Vec<&str> = Vec::new();
+    let mut dup_triggers: Vec<Chord> = Vec::new();
     for (i, a) in macros.iter().enumerate() {
         for b in &macros[i + 1..] {
-            if a.name == b.name {
+            if a.name == b.name && !dup_names.contains(&a.name.as_str()) {
+                dup_names.push(&a.name);
                 conflicts.push(MacroConflict::DuplicateName(a.name.clone()));
             }
             if let (Some(ca), Some(cb)) = (a.trigger, b.trigger) {
-                if ca == cb {
+                if ca == cb && !dup_triggers.contains(&ca) {
+                    dup_triggers.push(ca);
                     conflicts.push(MacroConflict::DuplicateTrigger {
                         chord: ca,
                         first: a.name.clone(),
@@ -465,6 +821,9 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
             }
         }
         if let Some(chord) = a.trigger {
+            // Cap examined bindings: a forged slice made
+            // this quadratic (proof 17).
+            let bindings = &bindings[..bindings.len().min(1024)];
             if let Some(action) = lookup(bindings, chord) {
                 conflicts.push(MacroConflict::ShadowsBinding {
                     chord,
@@ -484,6 +843,10 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
 pub fn parse_file(text: &str) -> (Vec<MacroPlan>, Vec<(usize, String)>) {
     let mut plans = Vec::new();
     let mut errors = Vec::new();
+    if text.len() > 256 * 1024 {
+        errors.push((0, "macro file too large".to_string()));
+        return (plans, errors);
+    }
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -497,6 +860,13 @@ pub fn parse_file(text: &str) -> (Vec<MacroPlan>, Vec<(usize, String)>) {
             Ok(plan) => plans.push(plan),
             Err(e) => errors.push((index + 1, e.0)),
         }
+    }
+    // Conflicting plans are not a clean file: duplicate
+    // names/triggers are reported here (shadowing existing
+    // keybindings remains `validate_set`'s job, as it needs
+    // the caller's bindings).
+    for conflict in validate_set(&plans, &[]) {
+        errors.push((0, conflict.describe()));
     }
     (plans, errors)
 }

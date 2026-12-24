@@ -123,8 +123,19 @@ fn channels(color: u32) -> (u8, u8, u8, u8) {
 }
 
 fn luma(color: u32) -> f64 {
-    let (_, r, g, b) = channels(color);
-    0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
+    // Premultiplied: stored RGB under alpha 0 is invisible
+    // and semi-transparent colour counts only in proportion
+    // to its alpha (proof round 5).
+    let (a, r, g, b) = channels(color);
+    (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) * a as f64 / 255.0
+}
+
+/// Luma composited over white: transparent pixels read
+/// white (no ink), alpha-1 white near-white. Ink/bar
+/// decisions must use this, not premultiplied luma, which
+/// reads transparent as black (proof16).
+fn luma_over_white(color: u32) -> f64 {
+    luma(color) + (255.0 - (color >> 24) as f64)
 }
 
 fn luma_field(canvas: &Canvas) -> Vec<f64> {
@@ -132,10 +143,11 @@ fn luma_field(canvas: &Canvas) -> Vec<f64> {
 }
 
 fn channel_field(canvas: &Canvas, shift: u32) -> Vec<f64> {
+    // Premultiplied channel, like `luma`.
     canvas
         .pixels
         .iter()
-        .map(|&p| ((p >> shift) & 0xff) as f64)
+        .map(|&p| ((p >> shift) & 0xff) as f64 * (p >> 24) as f64 / 255.0)
         .collect()
 }
 
@@ -299,15 +311,20 @@ impl SsimMap {
     /// Re-validate a (possibly hand-built) map before use.
     pub fn validate(&self) -> bool {
         let (w, h) = (self.width as usize, self.height as usize);
+        // Range and mean-consistency, not just finiteness:
+        // a forged mean=999 / values=[-50] map validated
+        // and to_canvas silently clamped it (proof 11).
         w >= 1
             && h >= 1
             && w.checked_mul(h)
                 .map_or(false, |n| n <= MAX_LEAP19_PIXELS && n == self.values.len())
-            && self.mean.is_finite()
-            && self.luminance.is_finite()
-            && self.contrast.is_finite()
-            && self.structure.is_finite()
-            && self.values.iter().all(|v| v.is_finite())
+            && (-1.0..=1.0).contains(&self.mean)
+            && (-1.0..=1.0).contains(&self.luminance)
+            && (-1.0..=1.0).contains(&self.contrast)
+            && (-1.0..=1.0).contains(&self.structure)
+            && self.values.iter().all(|v| (-1.0..=1.0).contains(v))
+            && (self.values.iter().sum::<f64>() / self.values.len() as f64 - self.mean).abs()
+                <= 1e-6
     }
 
     /// Fraction of pixels whose SSIM is below `threshold`
@@ -511,26 +528,40 @@ pub fn quality_report19(a: &Canvas, b: &Canvas) -> Option<QualityReport19> {
     let (mut abs_sum, mut sq_sum) = (0f64, 0f64);
     let mut max_abs = 0u32;
     let mut changed = 0usize;
+    // Error over premultiplied RGBA: alpha is part of the
+    // image (opaque black vs transparent black is a real
+    // change), and stored RGB under alpha 0 is invisible
+    // (proof round 5).
+    let premul = |px: u32| -> [f64; 4] {
+        let a = (px >> 24) as f64;
+        [
+            a,
+            ((px >> 16) & 0xff) as f64 * a / 255.0,
+            ((px >> 8) & 0xff) as f64 * a / 255.0,
+            (px & 0xff) as f64 * a / 255.0,
+        ]
+    };
     for (&pa, &pb) in a.pixels.iter().zip(b.pixels.iter()) {
+        let (ca, cb) = (premul(pa), premul(pb));
         let mut differs = false;
-        for shift in [16u32, 8, 0] {
-            let d = (((pa >> shift) & 0xff) as i32 - ((pb >> shift) & 0xff) as i32).abs();
-            abs_sum += d as f64;
-            sq_sum += (d * d) as f64;
-            max_abs = max_abs.max(d as u32);
-            differs |= d != 0;
+        for ch in 0..4 {
+            let d = (ca[ch] - cb[ch]).abs();
+            abs_sum += d;
+            sq_sum += d * d;
+            max_abs = max_abs.max(d.round() as u32);
+            differs |= d > 0.5;
         }
         if differs {
             changed += 1;
         }
     }
-    let mse = sq_sum / (3.0 * n);
+    let mse = sq_sum / (4.0 * n);
     let ssim = windowed_ssim(a, b)?.mean;
     let ch = channel_ssim(a, b)?;
     let (ms, scales) = ms_ssim(a, b)?;
     let (g, mean_gms) = gmsd(a, b)?;
     Some(QualityReport19 {
-        mae: abs_sum / (3.0 * n),
+        mae: abs_sum / (4.0 * n),
         rmse: mse.sqrt(),
         psnr_db: if mse <= 0.0 {
             None
@@ -880,9 +911,17 @@ pub fn apply_blue_noise_mask(canvas: &Canvas, mask: &BlueNoiseMask) -> Option<Ca
     for y in 0..h {
         for x in 0..w {
             let p = canvas.pixels[y * w + x];
+            if p >> 24 == 0 {
+                // Canonical transparent black, never
+                // alpha-0 white/black RGB (proof round 14).
+                pixels.push(0);
+                continue;
+            }
             let rank = mask.ranks[(y % size) * size + (x % size)] as f64;
             let threshold = (rank + 0.5) / n;
-            let ink = luma(p) / 255.0 < threshold;
+            // Composite over white: near-transparent pixels
+            // are near-white, not full ink.
+            let ink = (luma(p) + (255.0 - (p >> 24) as f64)) / 255.0 < threshold;
             let v = if ink { 0u32 } else { 0x00ff_ffff };
             pixels.push((p & 0xff00_0000) | v);
         }
@@ -894,7 +933,13 @@ pub fn apply_blue_noise_mask(canvas: &Canvas, mask: &BlueNoiseMask) -> Option<Ca
 /// luma below 128. `None` on an inconsistent canvas.
 pub fn ink_coverage19(canvas: &Canvas) -> Option<f64> {
     let (w, h) = valid_canvas(canvas)?;
-    let ink = canvas.pixels.iter().filter(|&&p| luma(p) < 128.0).count();
+    // Composite over white first: transparent pixels are
+    // no ink whatever RGB they store (proof round 14).
+    let ink = canvas
+        .pixels
+        .iter()
+        .filter(|&&p| luma(p) + (255.0 - (p >> 24) as f64) < 128.0)
+        .count();
     Some(ink as f64 / (w * h) as f64)
 }
 
@@ -1091,7 +1136,11 @@ pub fn direct_binary_search(
     if !work_ok(&[w, h, spec.passes as usize, footprint, moves_per_pixel]) {
         return None;
     }
-    let gray: Vec<f64> = source.pixels.iter().map(|&p| luma(p) / 255.0).collect();
+    let gray: Vec<f64> = source
+        .pixels
+        .iter()
+        .map(|&p| luma_over_white(p) / 255.0)
+        .collect();
     // Ink = 1.0 in the blurred field means "dark"; compare
     // against darkness (1 - gray) so both live in 0..=1.
     let darkness: Vec<f64> = gray.iter().map(|g| 1.0 - g).collect();
@@ -1099,7 +1148,7 @@ pub fn direct_binary_search(
         Some(init) => init
             .pixels
             .iter()
-            .map(|&p| if luma(p) < 128.0 { 1.0 } else { 0.0 })
+            .map(|&p| if luma_over_white(p) < 128.0 { 1.0 } else { 0.0 })
             .collect(),
         None => darkness
             .iter()
@@ -1176,6 +1225,9 @@ pub fn direct_binary_search(
         .iter()
         .zip(source.pixels.iter())
         .map(|(&v, &p)| {
+            if p >> 24 == 0 {
+                return 0;
+            }
             let rgb = if v > 0.5 { 0 } else { 0x00ff_ffff };
             (p & 0xff00_0000) | rgb
         })
@@ -1418,10 +1470,49 @@ impl LiveWireMap {
             Some(n) if n <= MAX_LEAP19_PIXELS => n,
             _ => return false,
         };
-        self.cost.len() == n
-            && self.parent.len() == n
-            && self.cost.iter().all(|c| !c.is_nan() && *c >= 0.0)
-            && self.parent.iter().all(|&p| (p as usize) < n)
+        if self.cost.len() != n || self.parent.len() != n {
+            return false;
+        }
+        // Structural consistency (proof round 8): shape
+        // checks alone let a forged map teleport across
+        // the grid at zero cost. The seed costs 0 and is
+        // its own parent; every other reached pixel has
+        // an adjacent parent with strictly lower cost
+        // (step costs are floored above zero), which
+        // also proves the chain terminates at the seed;
+        // unreached pixels are their own parent.
+        let seed_idx = self.seed.1 as usize * w + self.seed.0 as usize;
+        if self.cost[seed_idx] != 0.0 || self.parent[seed_idx] as usize != seed_idx {
+            return false;
+        }
+        for idx in 0..n {
+            let c = self.cost[idx];
+            if c.is_nan() || c < 0.0 {
+                return false;
+            }
+            let parent = self.parent[idx] as usize;
+            if parent >= n {
+                return false;
+            }
+            if idx == seed_idx {
+                continue;
+            }
+            if !c.is_finite() {
+                if parent != idx {
+                    return false;
+                }
+                continue;
+            }
+            if parent == idx || !self.cost[parent].is_finite() || self.cost[parent] >= c {
+                return false;
+            }
+            let (x, y) = ((idx % w) as i64, (idx / w) as i64);
+            let (px, py) = ((parent % w) as i64, (parent / w) as i64);
+            if (x - px).abs() > 1 || (y - py).abs() > 1 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Least-cost path from the seed to `(x, y)` inclusive,
@@ -1895,7 +1986,7 @@ pub fn barcode_scanline(canvas: &Canvas, y: u32) -> Option<Vec<bool>> {
     Some(
         canvas.pixels[y as usize * w..(y as usize + 1) * w]
             .iter()
-            .map(|&p| luma(p) < 128.0)
+            .map(|&p| luma_over_white(p) < 128.0)
             .collect(),
     )
 }
@@ -2277,9 +2368,19 @@ pub fn wls_smooth(canvas: &Canvas, spec: &WlsSpec) -> Option<WlsReport> {
     let mut change = 0f64;
     for i in 0..w * h {
         let src = canvas.pixels[i];
+        let alpha = src >> 24;
+        if alpha == 0 {
+            // Canonical transparent black; premultiplied
+            // solving must not resurrect stored RGB.
+            pixels.push(0);
+            continue;
+        }
         let mut px = src & 0xff00_0000;
         for (c, shift) in [16u32, 8, 0].iter().enumerate() {
-            let v = solved[c][i];
+            // Solved values are premultiplied; unpremultiply
+            // on write-back (proof round 8 -- semi-transparent
+            // pixels used to darken by their alpha factor).
+            let v = solved[c][i] * 255.0 / alpha as f64;
             let q = if v.is_finite() {
                 v.clamp(0.0, 255.0).round() as u32
             } else {
@@ -2309,6 +2410,10 @@ pub fn wls_detail_enhance(canvas: &Canvas, spec: &WlsSpec, gain: f64) -> Option<
     let mut pixels = Vec::with_capacity(w * h);
     for i in 0..w * h {
         let (src, bas) = (canvas.pixels[i], base.pixels[i]);
+        if src >> 24 == 0 {
+            pixels.push(0);
+            continue;
+        }
         let mut px = src & 0xff00_0000;
         for shift in [16u32, 8, 0] {
             let s = ((src >> shift) & 0xff) as f64;
@@ -2421,12 +2526,16 @@ pub fn domain_transform_smooth(
     let ratio = spec.sigma_s / spec.sigma_r;
     let mut ct_h = vec![0f64; w * h];
     let mut ct_v = vec![0f64; w * h];
+    // Premultiplied colour distance: stored RGB under
+    // alpha 0 is invisible and must not create guide
+    // edges (proof round 8).
     let colour_dist = |p: u32, q: u32| -> f64 {
-        let (_, pr, pg, pb) = channels(p);
-        let (_, qr, qg, qb) = channels(q);
-        (pr as f64 - qr as f64).abs()
-            + (pg as f64 - qg as f64).abs()
-            + (pb as f64 - qb as f64).abs()
+        let (pa, pr, pg, pb) = channels(p);
+        let (qa, qr, qg, qb) = channels(q);
+        let premul = |a: u8, c: u8| c as f64 * a as f64 / 255.0;
+        (premul(pa, pr) - premul(qa, qr)).abs()
+            + (premul(pa, pg) - premul(qa, qg)).abs()
+            + (premul(pa, pb) - premul(qa, qb)).abs()
     };
     for y in 0..h {
         for x in 0..w {
@@ -2467,9 +2576,15 @@ pub fn domain_transform_smooth(
     let mut pixels = Vec::with_capacity(w * h);
     for i in 0..w * h {
         let src = canvas.pixels[i];
+        let alpha = src >> 24;
+        if alpha == 0 {
+            pixels.push(0);
+            continue;
+        }
         let mut px = src & 0xff00_0000;
         for (c, shift) in [16u32, 8, 0].iter().enumerate() {
-            let v = solved[c][i];
+            // Unpremultiply on write-back (proof round 8).
+            let v = solved[c][i] * 255.0 / alpha as f64;
             let q = if v.is_finite() {
                 v.clamp(0.0, 255.0).round() as u32
             } else {
@@ -2577,18 +2692,81 @@ pub fn quality_verdict(report: &QualityReport19) -> Option<QualityVerdict> {
         && report.changed_fraction.is_finite()
         && report.channel_ssim.iter().all(|v| v.is_finite())
         && report.psnr_db.map_or(true, |v| v.is_finite());
+    // Cross-field consistency (proof round 11): the
+    // fields of an honest report constrain each other —
+    // mae <= max_abs, mae <= 255 * changed_fraction (only
+    // changed pixels contribute error), rmse <= max_abs,
+    // PSNR is infinite exactly when rmse is 0, and the
+    // SSIM-family fields live in their ranges. A forged
+    // report mixing Identical markers with huge errors
+    // previously earned Identical by early return.
+    // Tolerances reflect the producer: errors are
+    // premultiplied per channel, max_abs is rounded, and
+    // a pixel counts as changed only past 0.5, so
+    // unchanged pixels contribute at most 0.5 to mae.
+    let eps = 0.5 + 1e-6;
     if !finite
         || report.mae < 0.0
+        || report.mae > report.max_abs as f64 + eps
+        || report.mae > 255.0 * report.changed_fraction + eps
         || report.rmse < report.mae - 1e-9
+        || report.rmse > report.max_abs as f64 + eps
         || !(-1.0..=1.0).contains(&report.ssim)
+        || report
+            .channel_ssim
+            .iter()
+            .any(|v| !(-1.0..=1.0).contains(v))
         || !(0.0..=1.0).contains(&report.ms_ssim)
+        || report.ms_scales == 0
+        || report.ms_scales > 5
         || report.gmsd < 0.0
+        || report.gmsd > 1.0
+        || !(0.0..=1.0).contains(&report.mean_gms)
         || !(0.0..=1.0).contains(&report.changed_fraction)
         || report.max_abs > 255
+        || (report.rmse == 0.0) != report.psnr_db.is_none()
     {
         return None;
     }
-    if report.changed_fraction == 0.0 && report.max_abs == 0 {
+    // Perfect similarity markers cannot coexist with
+    // material error (proof round 13: SSIM/MS-SSIM/GMS
+    // all perfect with mae=rmse=max_abs=255 earned
+    // Excellent). Near-perfect honest reports have
+    // markers strictly below 1 or near-zero error.
+    let perfect_markers = report.ssim == 1.0
+        && report.channel_ssim.iter().all(|&v| v == 1.0)
+        && report.ms_ssim == 1.0
+        && report.gmsd == 0.0
+        && report.mean_gms == 1.0;
+    if perfect_markers && (report.mae > eps || report.rmse > eps || report.max_abs > 1) {
+        return None;
+    }
+    // Zero error with imperfect similarity markers is a
+    // forged mix, not an Excellent image (proof round 14:
+    // mean_gms=0 beside identical error fields).
+    if report.changed_fraction == 0.0
+        && report.max_abs == 0
+        && report.mae == 0.0
+        && report.rmse == 0.0
+        && !(report.ssim == 1.0
+            && report.channel_ssim.iter().all(|&v| v == 1.0)
+            && report.ms_ssim == 1.0
+            && report.gmsd == 0.0
+            && report.mean_gms == 1.0)
+    {
+        return None;
+    }
+    if report.changed_fraction == 0.0
+        && report.max_abs == 0
+        && report.mae == 0.0
+        && report.rmse == 0.0
+        && report.ssim == 1.0
+        && report.channel_ssim.iter().all(|&v| v == 1.0)
+        && report.ms_ssim == 1.0
+        && report.gmsd == 0.0
+        && report.mean_gms == 1.0
+    {
+        // Identical means every error field agrees.
         return Some(QualityVerdict::Identical);
     }
     let mut band = if report.ssim >= 0.99 {
@@ -2639,7 +2817,7 @@ pub fn dot_gain_simulate(halftone: &Canvas, gain: f64) -> Option<DotGainReport> 
     let ink: Vec<f64> = halftone
         .pixels
         .iter()
-        .map(|&p| if luma(p) < 128.0 { 1.0 } else { 0.0 })
+        .map(|&p| if luma_over_white(p) < 128.0 { 1.0 } else { 0.0 })
         .collect();
     let coverage_before = ink.iter().sum::<f64>() / ink.len() as f64;
     let blurred = psf_blur(&ink, w, h, &kernel, radius);
@@ -2649,6 +2827,9 @@ pub fn dot_gain_simulate(halftone: &Canvas, gain: f64) -> Option<DotGainReport> 
         .iter()
         .zip(halftone.pixels.iter())
         .map(|(&b, &p)| {
+            if p >> 24 == 0 {
+                return 0;
+            }
             let is_ink = b >= threshold;
             if is_ink {
                 ink_after += 1;

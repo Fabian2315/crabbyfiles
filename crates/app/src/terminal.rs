@@ -4465,7 +4465,7 @@ mod tests {
         let raw = [10u8, 20, 30];
         let mut zlib = vec![0x78, 0x01, 0x01, 3, 0, 0xfc, 0xff];
         zlib.extend_from_slice(&raw);
-        zlib.extend_from_slice(&[0, 0, 0, 0]); // adler (not verified by inflate)
+        zlib.extend_from_slice(&[0x00, 0x67, 0x00, 0x3d]); // Adler32 of [10, 20, 30]
         let mut g = TermGrid::new(40, 10);
         g.feed(&kitty("a=T,f=24,s=1,v=1,i=50,o=z", &zlib));
         assert_eq!(

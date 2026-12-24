@@ -48,18 +48,29 @@ impl ControlGate {
     /// gate). `all` = focus+move+state+workspace, never close.
     pub fn parse(spec: &str) -> Result<ControlGate, String> {
         let mut gate = ControlGate::default();
-        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            match token.to_ascii_lowercase().as_str() {
-                "focus" => gate.focus = true,
-                "move" | "move_resize" | "moveresize" => gate.move_resize = true,
-                "state" => gate.state = true,
-                "workspace" | "desktop" => gate.workspace = true,
-                "close" => gate.close = true,
+        if spec.is_empty() {
+            return Ok(gate);
+        }
+        for token in spec.split(',') {
+            // Empty/duplicate tokens are malformed gate specs,
+            // not silently normalised away.
+            // Exact tokens only (proof170): no trim, case-fold
+            // or alias repair on a capability gate.
+            let slot = match token {
+                "focus" => &mut gate.focus,
+                "move" => &mut gate.move_resize,
+                "state" => &mut gate.state,
+                "workspace" => &mut gate.workspace,
+                "close" => &mut gate.close,
                 "all" => {
+                    if gate.focus || gate.move_resize || gate.state || gate.workspace {
+                        return Err("duplicate EWMH control capability \"all\"".into());
+                    }
                     gate.focus = true;
                     gate.move_resize = true;
                     gate.state = true;
                     gate.workspace = true;
+                    continue;
                 }
                 other => {
                     return Err(format!(
@@ -67,7 +78,11 @@ impl ControlGate {
                          (focus|move|state|workspace|close|all)"
                     ))
                 }
+            };
+            if *slot {
+                return Err(format!("duplicate EWMH control capability {token:?}"));
             }
+            *slot = true;
         }
         Ok(gate)
     }
@@ -81,7 +96,10 @@ impl ControlGate {
 
     fn allows(&self, req: &ControlRequest) -> bool {
         match req {
-            ControlRequest::Activate { .. } | ControlRequest::Minimize { .. } => self.focus,
+            ControlRequest::Activate { .. } => self.focus,
+            // Minimize is a window-state change, not focus
+            // (the Wayland side already gates it as state).
+            ControlRequest::Minimize { .. } => self.state,
             ControlRequest::MoveResize { .. } => self.move_resize,
             ControlRequest::SetState { .. } => self.state,
             ControlRequest::MoveToDesktop { .. } | ControlRequest::SwitchDesktop { .. } => {
@@ -93,7 +111,8 @@ impl ControlGate {
 
     fn capability_name(req: &ControlRequest) -> &'static str {
         match req {
-            ControlRequest::Activate { .. } | ControlRequest::Minimize { .. } => "focus",
+            ControlRequest::Activate { .. } => "focus",
+            ControlRequest::Minimize { .. } => "state",
             ControlRequest::MoveResize { .. } => "move",
             ControlRequest::SetState { .. } => "state",
             ControlRequest::MoveToDesktop { .. } | ControlRequest::SwitchDesktop { .. } => {
@@ -120,9 +139,9 @@ impl StateAction {
         }
     }
     pub fn parse(s: &str) -> Option<StateAction> {
-        match s.to_ascii_lowercase().as_str() {
-            "remove" | "off" => Some(StateAction::Remove),
-            "add" | "on" => Some(StateAction::Add),
+        match s {
+            "remove" => Some(StateAction::Remove),
+            "add" => Some(StateAction::Add),
             "toggle" => Some(StateAction::Toggle),
             _ => None,
         }
@@ -156,13 +175,13 @@ impl WmState {
         }
     }
     pub fn parse(s: &str) -> Option<WmState> {
-        match s.to_ascii_lowercase().as_str() {
-            "maximized" | "maximize" => Some(WmState::Maximized),
+        match s {
+            "maximized" => Some(WmState::Maximized),
             "fullscreen" => Some(WmState::Fullscreen),
-            "above" | "always-on-top" => Some(WmState::Above),
+            "above" => Some(WmState::Above),
             "below" => Some(WmState::Below),
             "sticky" => Some(WmState::Sticky),
-            "urgent" | "demands-attention" => Some(WmState::DemandsAttention),
+            "demands-attention" => Some(WmState::DemandsAttention),
             _ => None,
         }
     }
@@ -264,6 +283,35 @@ pub fn plan(
         if window == 0 {
             return Err("window id 0 is not a window".into());
         }
+        if window > u64::from(u32::MAX) {
+            return Err(format!(
+                "window id 0x{window:x} exceeds the X11 32-bit id space"
+            ));
+        }
+    }
+    // Desktop indices are bounded well below overflow: a
+    // library caller passing usize::MAX must get an error,
+    // not a panic in `d + 1` description formatting.
+    let req_desktop = match req {
+        ControlRequest::MoveToDesktop { desktop, .. } => *desktop,
+        ControlRequest::SwitchDesktop { desktop } => Some(*desktop),
+        _ => None,
+    };
+    if req_desktop.is_some_and(|d| d >= 1024) {
+        return Err("desktop index implausibly large".into());
+    }
+    // Desktop bound holds even without a snapshot: an
+    // extreme index overflowed `d + 1` in descriptions and
+    // cast to a negative planned desktop.
+    let requested_desktop = match req {
+        ControlRequest::MoveToDesktop { desktop, .. } => *desktop,
+        ControlRequest::SwitchDesktop { desktop } => Some(*desktop),
+        _ => None,
+    };
+    if let Some(d) = requested_desktop {
+        if d >= 1024 {
+            return Err(format!("desktop {} out of range", d.saturating_add(1)));
+        }
     }
     if let Some(snap) = snapshot {
         if !snap.supported {
@@ -288,7 +336,7 @@ pub fn plan(
             if d >= snap.desktop_count.max(1) {
                 return Err(format!(
                     "desktop {} out of range ({} desktop(s))",
-                    d + 1,
+                    d.saturating_add(1),
                     snap.desktop_count
                 ));
             }
@@ -318,7 +366,9 @@ pub fn plan(
                     rect.w, rect.h
                 ));
             }
-            if rect.x.abs() > 32768 || rect.y.abs() > 32768 {
+            // unsigned_abs: rect comes from caller/CLI i32s, and
+            // i32::MIN.abs() panics in debug / wraps in release.
+            if rect.x.unsigned_abs() > 32768 || rect.y.unsigned_abs() > 32768 {
                 return Err(format!(
                     "move/resize origin {},{} is implausible",
                     rect.x, rect.y
@@ -368,7 +418,10 @@ pub fn plan(
             ],
             state_atoms: [None, None],
             description: match desktop {
-                Some(d) => format!("move window 0x{window:x} to desktop {}", d + 1),
+                Some(d) => format!(
+                    "move window 0x{window:x} to desktop {}",
+                    d.saturating_add(1)
+                ),
                 None => format!("make window 0x{window:x} sticky (all desktops)"),
             },
         },
@@ -377,7 +430,7 @@ pub fn plan(
             target_window: None,
             data: [desktop as i64, 0, 0, 0, 0],
             state_atoms: [None, None],
-            description: format!("switch to desktop {}", desktop + 1),
+            description: format!("switch to desktop {}", desktop.saturating_add(1)),
         },
         ControlRequest::Close { window } => PlannedMessage {
             message_type: "_NET_CLOSE_WINDOW",
@@ -391,13 +444,44 @@ pub fn plan(
 }
 
 fn parse_window_id(s: &str) -> Result<u64, String> {
-    let s = s.trim();
-    let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
+    // Canonical only: no sign, leading zeros, whitespace, zero,
+    // or ids outside the X11 32-bit space.
+    let bad = || format!("bad window id {s:?} (decimal or 0xHEX)");
+    let parsed = if let Some(hex) = s.strip_prefix("0x") {
+        if hex.is_empty()
+            || hex.len() > 8
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || (hex.len() > 1 && hex.starts_with('0'))
+        {
+            return Err(bad());
+        }
+        u64::from_str_radix(hex, 16).map_err(|_| bad())?
     } else {
-        s.parse::<u64>()
+        if s.is_empty()
+            || s.len() > 10
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(bad());
+        }
+        s.parse::<u64>().map_err(|_| bad())?
     };
-    parsed.map_err(|_| format!("bad window id {s:?} (decimal or 0xHEX)"))
+    if parsed == 0 || parsed > u64::from(u32::MAX) {
+        return Err(bad());
+    }
+    Ok(parsed)
+}
+
+fn parse_canon_i32(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// Parse the CLI spec (desktops are 1-based here, as users see
@@ -407,10 +491,19 @@ fn parse_window_id(s: &str) -> Result<u64, String> {
 pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let desktop_1based = |s: &str| -> Result<usize, String> {
+        if s.is_empty()
+            || s.len() > 4
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(format!("bad desktop {s:?} (1-based number)"));
+        }
         let n: usize = s
-            .trim()
             .parse()
             .map_err(|_| format!("bad desktop {s:?} (1-based number)"))?;
+        if n > 1024 {
+            return Err(format!("bad desktop {s:?} (1-based number)"));
+        }
         n.checked_sub(1)
             .ok_or_else(|| "desktops are 1-based; 0 is invalid".to_string())
     };
@@ -429,7 +522,7 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
         }),
         ["desktop", id, d] => Ok(ControlRequest::MoveToDesktop {
             window: parse_window_id(id)?,
-            desktop: if d.eq_ignore_ascii_case("sticky") || d.eq_ignore_ascii_case("all") {
+            desktop: if *d == "sticky" {
                 None
             } else {
                 Some(desktop_1based(d)?)
@@ -440,20 +533,24 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
             action: StateAction::parse(action)
                 .ok_or_else(|| format!("bad state action {action:?} (add|remove|toggle)"))?,
             state: WmState::parse(state).ok_or_else(|| {
-                format!("bad state {state:?} (maximized|fullscreen|above|below|sticky|urgent)")
+                format!("bad state {state:?} (maximized|fullscreen|above|below|sticky|demands-attention)")
             })?,
         }),
         ["moveresize", id, rect] => {
             let nums: Vec<i32> = rect
                 .split(',')
-                .map(|n| n.trim().parse::<i32>())
-                .collect::<Result<_, _>>()
-                .map_err(|_| format!("bad rect {rect:?} (x,y,w,h)"))?;
+                .map(parse_canon_i32)
+                .collect::<Option<_>>()
+                .ok_or_else(|| format!("bad rect {rect:?} (x,y,w,h)"))?;
             match nums.as_slice() {
-                [x, y, w, h] => Ok(ControlRequest::MoveResize {
-                    window: parse_window_id(id)?,
-                    rect: Geo::new(*x, *y, *w, *h),
-                }),
+                // Positive and bounded (proof11): a moveresize
+                // size no display reports is refused at parse.
+                [x, y, w, h] if *w >= 1 && *h >= 1 && *w <= 32768 && *h <= 32768 => {
+                    Ok(ControlRequest::MoveResize {
+                        window: parse_window_id(id)?,
+                        rect: Geo::new(*x, *y, *w, *h),
+                    })
+                }
                 _ => Err(format!("bad rect {rect:?} (x,y,w,h)")),
             }
         }
@@ -607,6 +704,25 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_minimize_is_state_not_focus() {
+        let req = ControlRequest::Minimize { window: 0x200 };
+        assert!(plan(
+            &req,
+            &ControlGate::parse("focus").unwrap(),
+            false,
+            Some(&snap())
+        )
+        .is_err());
+        assert!(plan(
+            &req,
+            &ControlGate::parse("state").unwrap(),
+            false,
+            Some(&snap())
+        )
+        .is_ok());
+    }
     use super::*;
     use crate::ewmh::EwmhWindow;
 
@@ -792,6 +908,19 @@ mod tests {
             None
         )
         .is_err());
+        // i32::MIN origin must refuse, not panic/wrap past.
+        for rect in [
+            Geo::new(i32::MIN, 0, 800, 600),
+            Geo::new(0, i32::MIN, 800, 600),
+        ] {
+            assert!(plan(
+                &ControlRequest::MoveResize { window: 1, rect },
+                &g,
+                false,
+                None
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -830,5 +959,193 @@ mod tests {
         assert!(parse_cli_spec("kill:0x200").is_err(), "no kill verb exists");
         assert!(parse_cli_spec("switch:0").is_err());
         assert!(parse_cli_spec("activate:xyz").is_err());
+    }
+    #[test]
+    fn proof62_control_canonical_ids_and_no_overflow() {
+        for bad in [
+            "activate:0",
+            "activate:+512",
+            "activate:0512",
+            "activate:0x0200",
+            "activate:0x+200",
+            "activate:4294967296",
+            "switch:+2",
+            "switch:02",
+            "switch:999999999",
+            "desktop:0x200:999999999",
+            "moveresize:0x200:+10,10,800,600",
+            "moveresize:0x200:010,10,800,600",
+            "moveresize:0x200:10,10,0,600",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad}");
+        }
+        // Library-constructed huge desktop must error, not overflow-panic.
+        let g = full_gate();
+        assert!(plan(
+            &ControlRequest::SwitchDesktop {
+                desktop: usize::MAX
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::MoveToDesktop {
+                window: 0x200,
+                desktop: Some(usize::MAX)
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::Activate {
+                window: 0x1_0000_0000
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(ControlGate::parse("focus,,close").is_err());
+        assert!(ControlGate::parse("focus,focus").is_err());
+        assert!(ControlGate::parse(",focus").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_ewmh_gate_state_and_cli_exact_grammar() {
+        for bad in [
+            " focus",
+            "focus ",
+            "FOCUS",
+            "move_resize",
+            "moveresize",
+            "desktop",
+            "focus,all",
+            "all,focus",
+            "focus,\u{a0}close",
+            "focus, close",
+        ] {
+            assert!(ControlGate::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(ControlGate::parse("focus,move,state,workspace,close").is_ok());
+        assert!(ControlGate::parse("all,close").is_ok());
+        for bad in ["on", "off", "Add", "ADD", " add"] {
+            assert_eq!(StateAction::parse(bad), None, "{bad:?}");
+        }
+        for bad in [
+            "maximize",
+            "always-on-top",
+            "urgent",
+            "Fullscreen",
+            "demands_attention",
+        ] {
+            assert_eq!(WmState::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            WmState::parse("demands-attention"),
+            Some(WmState::DemandsAttention)
+        );
+        for bad in [
+            "desktop:512:all",
+            "desktop:512:STICKY",
+            "state:512:on:fullscreen",
+            "state:512:add:urgent",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_desktop_extreme_refused_without_snapshot() {
+        let gate = ControlGate {
+            workspace: true,
+            ..Default::default()
+        };
+        assert!(plan(
+            &ControlRequest::SwitchDesktop {
+                desktop: usize::MAX
+            },
+            &gate,
+            true,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::MoveToDesktop {
+                window: 1,
+                desktop: Some(usize::MAX)
+            },
+            &gate,
+            true,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::SwitchDesktop { desktop: 3 },
+            &gate,
+            true,
+            None
+        )
+        .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_cli_spec_canonical_bounded_ids() {
+        assert!(parse_cli_spec("activate:0x200").is_ok());
+        assert!(parse_cli_spec("switch:2").is_ok());
+        for bad in [
+            "activate:0",
+            "activate:+512",
+            "activate:0512",
+            "activate:0x000200",
+            "activate:4294967296",
+            "switch:+2",
+            "switch:02",
+            "switch:999999999",
+            "moveresize:0x200:10,10,0,600",
+            "moveresize:0x200:10,10,-5,600",
+            "moveresize:0x200:+10,10,800,600",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_control_gate_canonical_tokens_only() {
+        assert!(ControlGate::parse("focus,close").unwrap().close);
+        for bad in [
+            "CLOSE",
+            " close ",
+            "focus,,close",
+            "focus,close,",
+            "move_resize",
+            "desktop",
+            "\u{a0}close\u{a0}",
+            "focus,focus",
+        ] {
+            assert!(
+                ControlGate::parse(bad).is_err(),
+                "{bad:?} granted a capability"
+            );
+        }
     }
 }

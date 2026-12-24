@@ -51,6 +51,11 @@ pub const MAX_CAP_NAME_CHARS: usize = 32;
 pub const MAX_CAP_VALUE_BYTES: usize = 4096;
 /// `use=` inheritance depth.
 pub const MAX_USE_DEPTH: usize = 8;
+/// Total `use=` resolution work (targets visited + caps
+/// examined). Depth alone does not bound a diamond/forged
+/// `use=` graph: 8 targets per entry at depth 8 re-clones
+/// caps exponentially without a budget (proof round 10).
+pub const MAX_USE_WORK: usize = 32_768;
 /// Entries in a fallback chain.
 pub const MAX_FALLBACK: usize = 12;
 /// Expanded `tparm` output cap.
@@ -388,8 +393,18 @@ fn parse_cap(field: &str, report: &mut ParseReport) {
                 .push(format!("bad capability name in {field:?}"));
             return;
         }
-        match value.trim().parse::<i64>() {
-            Ok(n) => {
+        // Only the spelling infocmp emits: optional `-`, then
+        // canonical decimal. `+80`, `080`, ` 80`, `-0` are
+        // hand-edited garbage, counted and skipped.
+        let canonical = {
+            let digits = value.strip_prefix('-').unwrap_or(value);
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && !(digits.len() > 1 && digits.starts_with('0'))
+                && value != "-0"
+        };
+        match canonical.then(|| value.parse::<i64>()).and_then(|r| r.ok()) {
+            Some(n) => {
                 if BOOL_CAPS.contains(&name) {
                     report
                         .issues
@@ -397,7 +412,7 @@ fn parse_cap(field: &str, report: &mut ParseReport) {
                 }
                 insert_cap(report, name, CapValue::Num(n));
             }
-            Err(_) => report
+            None => report
                 .issues
                 .push(format!("cap {name}: bad number {value:?}")),
         }
@@ -436,7 +451,16 @@ pub fn resolve_use(entry: &Entry, db: &BTreeMap<String, Entry>) -> (Entry, Vec<S
     let mut issues = Vec::new();
     let mut resolved = entry.clone();
     let mut visiting: Vec<String> = vec![entry.primary_name().to_string()];
-    resolve_into(&mut resolved, entry, db, 0, &mut visiting, &mut issues);
+    let mut work = 0usize;
+    resolve_into(
+        &mut resolved,
+        entry,
+        db,
+        0,
+        &mut visiting,
+        &mut issues,
+        &mut work,
+    );
     // Cancelled caps have done their work; drop them so callers
     // see plain absence.
     resolved.caps.retain(|_, v| *v != CapValue::Cancelled);
@@ -451,12 +475,20 @@ fn resolve_into(
     depth: usize,
     visiting: &mut Vec<String>,
     issues: &mut Vec<String>,
+    work: &mut usize,
 ) {
     if depth >= MAX_USE_DEPTH {
         issues.push("use= chain too deep; truncated".into());
         return;
     }
     for target in &from.uses {
+        *work = work.saturating_add(1);
+        if *work > MAX_USE_WORK {
+            if !issues.iter().any(|i| i.contains("budget")) {
+                issues.push("use= resolution work budget exceeded; truncated".into());
+            }
+            return;
+        }
         if visiting.iter().any(|name| name == target) {
             issues.push(format!("use= cycle through {target}; skipped"));
             continue;
@@ -466,13 +498,20 @@ fn resolve_into(
             continue;
         };
         for (name, value) in &base.caps {
+            *work = work.saturating_add(1);
+            if *work > MAX_USE_WORK {
+                if !issues.iter().any(|i| i.contains("budget")) {
+                    issues.push("use= resolution work budget exceeded; truncated".into());
+                }
+                return;
+            }
             // Own caps (including cancellations) always win.
             out.caps
                 .entry(name.clone())
                 .or_insert_with(|| value.clone());
         }
         visiting.push(target.clone());
-        resolve_into(out, base, db, depth + 1, visiting, issues);
+        resolve_into(out, base, db, depth + 1, visiting, issues, work);
         visiting.pop();
     }
 }
@@ -591,11 +630,9 @@ pub fn negotiate(entry: &Entry) -> Vec<FeatureVerdict> {
         verdict(Feature::AlternateScreen, has_str("smcup"), "smcup"),
         verdict(Feature::SynchronizedOutput, has_str("Sync"), "Sync"),
         verdict(Feature::KittyKeyboard, false, "not in terminfo"),
-        verdict(
-            Feature::ModifyOtherKeys,
-            has_str("kind") || has_str("kbs"),
-            "kind/kbs",
-        ),
+        // Neither `kbs` (backspace) nor `kind` (insert key)
+        // proves modifyOtherKeys; terminfo cannot express it.
+        verdict(Feature::ModifyOtherKeys, false, "not in terminfo"),
         verdict(Feature::KittyGraphics, false, "not in terminfo"),
         verdict(Feature::Sixel, false, "not in terminfo"),
         verdict(Feature::InlineImages, false, "not in terminfo"),
@@ -672,6 +709,14 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     .ok_or_else(|| format!("unterminated %{{ at offset {i}"))?;
                 let text = std::str::from_utf8(&rest[1..end])
                     .map_err(|_| format!("bad constant at offset {i}"))?;
+                // Canonical decimal only (`+5`/`05` refused).
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                if digits.is_empty()
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                    || (digits.len() > 1 && digits.starts_with('0'))
+                {
+                    return Err(format!("bad constant at offset {i}"));
+                }
                 let value: i64 = text
                     .parse()
                     .map_err(|_| format!("bad constant at offset {i}"))?;
@@ -692,18 +737,10 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     b'+' => a.saturating_add(b),
                     b'-' => a.saturating_sub(b),
                     b'*' => a.saturating_mul(b),
-                    b'/' => {
-                        if b == 0 {
-                            return Err("division by zero in tparm".into());
-                        }
-                        a / b
-                    }
-                    _ => {
-                        if b == 0 {
-                            return Err("modulo by zero in tparm".into());
-                        }
-                        a % b
-                    }
+                    // checked: i64::MIN / -1 overflows in
+                    // debug and release (proof round 4).
+                    b'/' => a.checked_div(b).ok_or("division overflow in tparm")?,
+                    _ => a.checked_rem(b).ok_or("modulo overflow in tparm")?,
                 };
                 stack.push(value);
                 i += 2;
@@ -747,7 +784,10 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     j += 1;
                 }
                 while j < rest.len() && rest[j].is_ascii_digit() {
-                    width = (width * 10 + usize::from(rest[j] - b'0')).min(64);
+                    width = width * 10 + usize::from(rest[j] - b'0');
+                    if width > 64 {
+                        return Err(format!("field width too large at offset {i}"));
+                    }
                     j += 1;
                 }
                 // Precision (.N) accepted and ignored for integers
@@ -756,7 +796,10 @@ pub fn expand(format: &[u8], params: &[i64]) -> Result<Vec<u8>, String> {
                     j += 1;
                     let mut precision: usize = 0;
                     while j < rest.len() && rest[j].is_ascii_digit() {
-                        precision = (precision * 10 + usize::from(rest[j] - b'0')).min(64);
+                        precision = precision * 10 + usize::from(rest[j] - b'0');
+                        if precision > 64 {
+                            return Err(format!("precision too large at offset {i}"));
+                        }
                         j += 1;
                     }
                     zero_pad = true;
@@ -805,7 +848,8 @@ pub fn summary(report: &ParseReport, term: &str) -> String {
     let chain = fallback_chain(term);
     format!(
         "terminfo {}: {} cap(s), {} colour(s), {}/{} feature(s) provable, {} issue(s), fallback {}",
-        entry.primary_name(),
+        // A forged entry's primary name is untrusted text.
+        crate::capabilities::sanitize_terminal_text(entry.primary_name()),
         entry.caps.len(),
         entry.colors(),
         supported,

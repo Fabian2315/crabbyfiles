@@ -52,7 +52,7 @@ pub const MAX_MODULES: usize = 128;
 pub const MAX_FIELD_CHARS: usize = 512;
 
 /// Git facts, gathered by the caller.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GitStatus {
     pub branch: String,
     pub ahead: u32,
@@ -66,7 +66,7 @@ pub struct GitStatus {
 
 /// Everything a prompt render may reference. All supplied,
 /// nothing probed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PromptContext {
     pub user: String,
     pub host: String,
@@ -88,6 +88,75 @@ pub struct PromptContext {
     pub os: String,
     /// `$custom:name` values.
     pub custom: BTreeMap<String, String>,
+}
+
+// Debug carries lengths/counts only: branch, user, host,
+// cwd, custom values and rendered text are user content;
+// Segment is recursive, so its Debug must not recurse on
+// a forged tree either (proof 17).
+impl std::fmt::Debug for GitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitStatus")
+            .field("branch_len", &self.branch.len())
+            .field("ahead", &self.ahead)
+            .field("behind", &self.behind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PromptContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptContext")
+            .field("user_len", &self.user.len())
+            .field("host_len", &self.host.len())
+            .field("cwd_len", &self.cwd.len())
+            .field("home_len", &self.home.len())
+            .field("is_root", &self.is_root)
+            .field("over_ssh", &self.over_ssh)
+            .field("exit_status", &self.exit_status)
+            .field("has_git", &self.git.is_some())
+            .field("custom", &self.custom.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Segment::Text(text) => f.debug_struct("Text").field("len", &text.len()).finish(),
+            Segment::Module(name) => f.debug_struct("Module").field("len", &name.len()).finish(),
+            Segment::Styled { children, style } => f
+                .debug_struct("Styled")
+                .field("children", &children.len())
+                .field("style", style)
+                .finish(),
+            Segment::Conditional(children) => f
+                .debug_struct("Conditional")
+                .field("children", &children.len())
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Rendered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rendered")
+            .field("plain_len", &self.plain.len())
+            .field("ansi_len", &self.ansi.len())
+            .field("width", &self.width)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Theme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Theme")
+            .field("name_len", &self.name.len())
+            .field("format_len", &self.format.len())
+            .field("right_format_len", &self.right_format.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +237,13 @@ fn parse_colour(text: &str) -> Option<Colour> {
         }
         return None;
     }
+    // Canonical decimal only (`+5`/`05` refused, proof 13).
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
     text.parse::<u8>().ok().map(Colour::Palette)
 }
 
@@ -175,34 +251,71 @@ fn parse_colour(text: &str) -> Option<Colour> {
 /// tokens are errors, not silently dropped: a theme author
 /// typo should be visible in the preview.
 pub fn parse_style(spec: &str) -> Result<Style, String> {
+    // Strict (proof 13): duplicate attributes/colours are
+    // errors, not last-wins; `none` only stands alone;
+    // errors never echo the hostile token.
     let mut style = Style::default();
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut mark = |seen: &mut Vec<&'static str>, name: &'static str| -> Result<(), String> {
+        if seen.contains(&name) {
+            return Err(format!("duplicate style token '{name}'"));
+        }
+        seen.push(name);
+        Ok(())
+    };
     for token in spec.split_whitespace() {
         match token {
-            "bold" => style.bold = true,
-            "dimmed" | "dim" => style.dimmed = true,
-            "italic" => style.italic = true,
-            "underline" | "underlined" => style.underline = true,
-            "strikethrough" => style.strikethrough = true,
-            "inverted" | "reverse" => style.inverted = true,
-            "none" => {}
+            "bold" => {
+                mark(&mut seen, "bold")?;
+                style.bold = true;
+            }
+            "dimmed" | "dim" => {
+                mark(&mut seen, "dimmed")?;
+                style.dimmed = true;
+            }
+            "italic" => {
+                mark(&mut seen, "italic")?;
+                style.italic = true;
+            }
+            "underline" | "underlined" => {
+                mark(&mut seen, "underline")?;
+                style.underline = true;
+            }
+            "strikethrough" => {
+                mark(&mut seen, "strikethrough")?;
+                style.strikethrough = true;
+            }
+            "inverted" | "reverse" => {
+                mark(&mut seen, "inverted")?;
+                style.inverted = true;
+            }
+            "none" => {
+                mark(&mut seen, "none")?;
+            }
             _ => {
                 if let Some(colour) = token.strip_prefix("fg:") {
+                    mark(&mut seen, "fg")?;
                     style.fg = Some(
-                        parse_colour(colour).ok_or_else(|| format!("unknown colour '{colour}'"))?,
+                        parse_colour(colour)
+                            .ok_or_else(|| "unknown foreground colour".to_string())?,
                     );
                 } else if let Some(colour) = token.strip_prefix("bg:") {
+                    mark(&mut seen, "bg")?;
                     style.bg = Some(
-                        parse_colour(colour).ok_or_else(|| format!("unknown colour '{colour}'"))?,
+                        parse_colour(colour)
+                            .ok_or_else(|| "unknown background colour".to_string())?,
                     );
                 } else if let Some(colour) = parse_colour(token) {
-                    // Bare colour name means foreground
-                    // (starship convention).
+                    mark(&mut seen, "fg")?;
                     style.fg = Some(colour);
                 } else {
-                    return Err(format!("unknown style token '{token}'"));
+                    return Err("unknown style token".to_string());
                 }
             }
         }
+    }
+    if seen.contains(&"none") && seen.len() > 1 {
+        return Err("'none' cannot combine with other style tokens".to_string());
     }
     Ok(style)
 }
@@ -325,7 +438,7 @@ fn palette_rgb(idx: u8) -> (u8, u8, u8) {
 }
 
 /// One node of a parsed format string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Segment {
     Text(String),
     Module(String),
@@ -502,7 +615,10 @@ pub fn parse_format(format: &str) -> Result<Vec<Segment>, String> {
     }
     // Control characters in a theme are an injection attempt
     // or a paste accident; either way they do not render.
-    if format.chars().any(|c| c.is_control() && c != '\n') {
+    if format
+        .chars()
+        .any(|c| (c.is_control() && c != '\n') || crate::proof3::is_spoof_format(c))
+    {
         return Err("format contains control characters".into());
     }
     let mut parser = FormatParser {
@@ -518,7 +634,7 @@ pub fn parse_format(format: &str) -> Result<Vec<Segment>, String> {
 fn sanitize(field: &str) -> String {
     field
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_FIELD_CHARS)
         .collect()
 }
@@ -700,7 +816,7 @@ pub fn render_module(
     Ok(text)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Rendered {
     pub plain: String,
     pub ansi: String,
@@ -838,7 +954,7 @@ pub fn validate_format(format: &str) -> Vec<String> {
 }
 
 /// A named theme: left format plus optional right format.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Theme {
     pub name: &'static str,
     pub format: &'static str,
@@ -882,6 +998,9 @@ pub fn layout_prompt(left: &str, right: &str, cols: usize, ambiguous: Ambiguous)
     if cols == 0 {
         return String::new();
     }
+    // A hostile geometry value must not become an unbounded
+    // gap allocation (proof round 7, same cap as width.rs).
+    let cols = cols.min(crate::width::MAX_LINE_CHARS);
     let left_width = str_width(left, ambiguous);
     let right_width = str_width(right, ambiguous);
     if !right.is_empty() && left_width + 1 + right_width <= cols {

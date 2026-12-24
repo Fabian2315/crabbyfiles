@@ -218,7 +218,7 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
                     String::new()
                 }
             };
-            if !path.is_absolute() {
+            if !path.has_root() {
                 errors.push(format!("SPICE unix socket path {s} must be absolute"));
             }
             if s.contains(',') || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -227,9 +227,13 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
                      character (the fragment must stay shell-unambiguous)"
                 ));
             }
-            if s.split('/').any(|part| part == "..") {
+            if s.starts_with("//")
+                || s.contains("//")
+                || s.split('/').any(|part| part == ".." || part == ".")
+            {
                 errors.push(format!(
-                    "SPICE unix socket path {s:?} must not contain .. components"
+                    "SPICE unix socket path {s:?} must be canonical \
+                     (no empty, '.' or '..' components)"
                 ));
             }
             if s.ends_with('/') || path.file_name().is_none() {
@@ -762,5 +766,22 @@ mod tests {
         std::fs::set_permissions(&ticket, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_ticket_file(&ticket).unwrap(), "correct-horse");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_socket_path_spelling_refused() {
+        for bad in ["//tmp/spice.sock", "/tmp/./spice.sock", "/tmp//spice.sock"] {
+            let req = SpiceRequest {
+                listen: SpiceListen::UnixSocket {
+                    path: PathBuf::from(bad),
+                },
+                ..SpiceRequest::default()
+            };
+            assert!(plan_spice(&req).is_err(), "{bad}");
+        }
     }
 }

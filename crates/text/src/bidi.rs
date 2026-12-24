@@ -59,14 +59,46 @@ pub fn bidi_class(ch: char) -> BidiClass {
         | 0x206A..=0x206F
         | 0xE0001
         | 0xE0020..=0xE007F
-        | 0xE0100..=0xE01EF => BidiClass::NSM,
-        0x0009 => BidiClass::S,
-        0x000A | 0x000D | 0x2029 => BidiClass::B,
-        0x0020 => BidiClass::WS,
-        0x0030..=0x0039 => BidiClass::EN,
-        0x002B | 0x002D => BidiClass::ES,
-        0x0023 | 0x0024 | 0x0025 | 0x00A2..=0x00A5 | 0x20A0..=0x20BF => BidiClass::ET,
-        0x002C | 0x002E | 0x002F | 0x003A => BidiClass::CS,
+        | 0xE0100..=0xE01EF
+        // BN noncharacters/reserved specials (proof115, canonical
+        // set parity): FDD0..FDEF must precede the FB50..FDFF AL
+        // arm below, which would otherwise swallow it.
+        | 0xFDD0..=0xFDEF
+        | 0xFFF0..=0xFFF8 => BidiClass::NSM,
+        // Plane noncharacters *FFFE/*FFFF are BN too (same
+        // (cp & 0xffff) >= 0xfffe form as fallback/font).
+        _ if (cp & 0xffff) >= 0xfffe => BidiClass::NSM,
+        // Egyptian hieroglyph format controls are Cf but their
+        // Bidi_Class is L (strong), not BN (proof115).
+        0x13430..=0x1343F => BidiClass::L,
+        0x0009 | 0x000B | 0x001F => BidiClass::S,
+        0x000A | 0x000D | 0x001C..=0x001E | 0x0085 | 0x2029 => BidiClass::B,
+        0x0020 | 0x1680 | 0x2000..=0x200A | 0x205F | 0x3000 => BidiClass::WS,
+        0x0030..=0x0039
+        | 0xFF10..=0xFF19
+        | 0x00B2
+        | 0x00B3
+        | 0x00B9
+        | 0x2070
+        | 0x2074..=0x2079
+        | 0x2080..=0x2089 => BidiClass::EN,
+        0x002B | 0x002D | 0x2212 | 0xFF0B | 0xFF0D => BidiClass::ES,
+        0x0023
+        | 0x0024
+        | 0x0025
+        | 0x00A2..=0x00A5
+        | 0x00B0
+        | 0x066A
+        | 0x2030
+        | 0x2031
+        | 0x2032..=0x2034
+        | 0x20A0..=0x20BF
+        | 0x2103
+        | 0x2109
+        | 0xFF04
+        | 0xFFE0..=0xFFE6 => BidiClass::ET,
+        0x002C | 0x002E | 0x002F | 0x003A | 0x00A0 | 0x060C | 0x066B | 0x066C | 0x202F | 0x2044
+        | 0x2215 | 0xFF0C | 0xFF0E | 0xFF0F | 0xFF1A => BidiClass::CS,
         // Hebrew block: letters R, points NSM.
         0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C7 => BidiClass::NSM,
         0x0590..=0x05FF => BidiClass::R,
@@ -74,7 +106,9 @@ pub fn bidi_class(ch: char) -> BidiClass {
         0xFB50..=0xFDFF | 0xFE70..=0xFEFF => BidiClass::AL,
         0x0660..=0x0669 => BidiClass::AN, // Arabic-Indic digits
         0x06F0..=0x06F9 => BidiClass::EN, // Extended Arabic-Indic (EN per UCD)
-        0x064B..=0x065F
+        0x0610..=0x061A
+        | 0x0640
+        | 0x064B..=0x065F
         | 0x0670
         | 0x06D6..=0x06DC
         | 0x06DF..=0x06E4
@@ -100,6 +134,40 @@ pub fn bidi_class(ch: char) -> BidiClass {
         | 0x1E900..=0x1E95F => BidiClass::R,
         // Combining marks (common blocks).
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F => {
+            BidiClass::NSM
+        }
+        // Decimal digits of LTR scripts are strong L.
+        0x0966..=0x096F
+        | 0x09E6..=0x09EF
+        | 0x0A66..=0x0A6F
+        | 0x0AE6..=0x0AEF
+        | 0x0B66..=0x0B6F
+        | 0x0BE6..=0x0BEF
+        | 0x0C66..=0x0C6F
+        | 0x0CE6..=0x0CEF
+        | 0x0D66..=0x0D6F
+        | 0x0DE6..=0x0DEF
+        | 0x0E50..=0x0E59
+        | 0x0ED0..=0x0ED9
+        | 0x0F20..=0x0F29
+        | 0x1040..=0x1049
+        | 0x17E0..=0x17E9
+        | 0x1810..=0x1819
+        | 0x1946..=0x194F
+        | 0x19D0..=0x19D9
+        | 0x1A80..=0x1A89
+        | 0x1A90..=0x1A99
+        | 0x1B50..=0x1B59
+        | 0x1BB0..=0x1BB9
+        | 0x1C40..=0x1C49
+        | 0xA620..=0xA629
+        | 0xA8D0..=0xA8D9
+        | 0xA900..=0xA909
+        | 0xA9D0..=0xA9D9
+        | 0xA9F0..=0xA9F9
+        | 0xAA50..=0xAA59
+        | 0xABF0..=0xABF9 => BidiClass::L,
+        _ if crate::segment::is_combining_mark(ch) || crate::segment::is_spacing_mark(ch) => {
             BidiClass::NSM
         }
         _ if ch.is_alphabetic() => BidiClass::L,
@@ -514,5 +582,73 @@ mod tests {
                 s.chars().count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_classification_depth() {
+        assert_eq!(bidi_class('\u{0640}'), BidiClass::NSM);
+        assert_eq!(bidi_class('\u{0610}'), BidiClass::NSM);
+        assert_eq!(bidi_class('\u{00A0}'), BidiClass::CS);
+        assert_eq!(bidi_class('\u{2003}'), BidiClass::WS);
+        assert_eq!(bidi_class('\u{0085}'), BidiClass::B);
+        assert_eq!(bidi_class('\u{FF15}'), BidiClass::EN);
+        assert_eq!(bidi_class('\u{096B}'), BidiClass::L);
+        assert_eq!(bidi_class('\u{093E}'), BidiClass::NSM);
+        assert_eq!(base_direction("\u{0610}abc"), BaseDirection::Ltr);
+        let levels = bidi_levels("\u{05D0} \u{0967}\u{0968} \u{05D0}", BaseDirection::Auto);
+        assert_eq!(levels[2], 2);
+    }
+}
+
+#[cfg(test)]
+mod proof115_tests {
+    use super::*;
+    #[test]
+    fn proof115_bidi_canonical_bn_noncharacters_and_specials() {
+        // DerivedBidiClass: FDD0..FDEF, FFF0..FFF8 and every plane
+        // *FFFE/*FFFF are BN. This subset maps BN to NSM (glued to
+        // neighbours); FDD0..FDEF must not fall into the FB50..FDFF
+        // AL arm, and the rest must not fall through to ON.
+        for c in [
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{1ffff}',
+            '\u{10fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(bidi_class(c), BidiClass::NSM, "{c:?}");
+        }
+        // BN glue: no RTL strength leaks from a noncharacter.
+        assert!(!contains_rtl("\u{fdd0}\u{fff0}\u{1fffe}"));
+    }
+    #[test]
+    fn proof115_bidi_egyptian_format_controls_are_strong_l() {
+        // DerivedBidiClass: 13430..1343F is L, not BN/NSM, despite
+        // being Cf format controls in the canonical refuse set.
+        for c in ['\u{13430}', '\u{13437}', '\u{1343f}'] {
+            assert_eq!(bidi_class(c), BidiClass::L, "{c:?}");
+        }
+        // Strong L in an RTL paragraph sits at level 2, unlike ON.
+        assert_eq!(bidi_levels("\u{13430}", BaseDirection::Rtl), vec![2]);
+    }
+    #[test]
+    fn proof115_bidi_correct_different_treatment_pins() {
+        // Already-correct neighbours of the canonical set: VS
+        // supplement is NSM, interlinear annotation / object
+        // replacement are ON (not BN), LRM/RLM stay strong.
+        assert_eq!(bidi_class('\u{e01ef}'), BidiClass::NSM);
+        assert_eq!(bidi_class('\u{fff9}'), BidiClass::ON);
+        assert_eq!(bidi_class('\u{fffc}'), BidiClass::ON);
+        assert_eq!(bidi_class('\u{200e}'), BidiClass::L);
+        assert_eq!(bidi_class('\u{200f}'), BidiClass::R);
     }
 }

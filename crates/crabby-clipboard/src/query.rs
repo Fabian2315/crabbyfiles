@@ -122,24 +122,126 @@ pub enum QueryNode {
 }
 
 impl QueryNode {
-    /// Leaf clauses under this node.
+    /// Leaf clauses under this node. Iterative: fields are
+    /// public, so a hand-built tree can be nested far past
+    /// the parser depth cap, and counting it must not
+    /// overflow the stack.
     pub fn clause_count(&self) -> usize {
-        match self {
-            QueryNode::Term(_)
-            | QueryNode::Prefix(_)
-            | QueryNode::Phrase(_)
-            | QueryNode::Field(_) => 1,
-            QueryNode::Not(inner) => inner.clause_count(),
-            QueryNode::And(nodes) | QueryNode::Or(nodes) => {
-                nodes.iter().map(QueryNode::clause_count).sum()
+        let mut count = 0usize;
+        let mut stack: Vec<&QueryNode> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                QueryNode::Term(_)
+                | QueryNode::Prefix(_)
+                | QueryNode::Phrase(_)
+                | QueryNode::Field(_) => count = count.saturating_add(1),
+                QueryNode::Not(inner) => stack.push(inner),
+                QueryNode::And(nodes) | QueryNode::Or(nodes) => stack.extend(nodes.iter()),
             }
         }
+        count
+    }
+
+    /// Re-validate a (possibly hand-built) tree against
+    /// the parser's rules: depth and clause caps, no empty
+    /// clauses or empty AND/OR groups (an empty AND would
+    /// match every entry), term byte cap, and no
+    /// sensitive-looking clause text (explanations and the
+    /// canonical rendering echo clause text). Iterative,
+    /// so validating a hostile tree is itself safe.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut clauses = 0usize;
+        let mut stack: Vec<(&QueryNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > MAX_QUERY_DEPTH {
+                return Err(format!("query nested deeper than {MAX_QUERY_DEPTH}"));
+            }
+            match node {
+                QueryNode::Term(text) | QueryNode::Prefix(text) | QueryNode::Phrase(text) => {
+                    // Representability: render() must
+                    // reparse to the same tree, so a term
+                    // carrying grammar (`a OR b`,
+                    // `kind:url`, quotes, parens) or a
+                    // phrase carrying a quote refuses
+                    // validation instead of silently
+                    // changing semantics when saved. A
+                    // colon is grammar only when the
+                    // parser would read it as a field
+                    // filter (or refuse the field value):
+                    // unknown `x:y` words are literal
+                    // terms (`12:30`, URLs), so those
+                    // validate and render as themselves.
+                    // The check runs on the rendered word
+                    // (prefixes gain their `*`), which is
+                    // what the parser would see.
+                    let representable = match node {
+                        QueryNode::Phrase(_) => !text.contains('"') && !text.contains('\\'),
+                        _ => {
+                            let rendered = match node {
+                                QueryNode::Prefix(_) => format!("{text}*"),
+                                _ => text.clone(),
+                            };
+                            let colon_is_literal = match rendered.split_once(':') {
+                                None => true,
+                                Some((field, value)) => {
+                                    matches!(parse_field(field, value), Ok(None))
+                                }
+                            };
+                            !text.contains(char::is_whitespace)
+                                && !text.contains(['"', '(', ')', '*'])
+                                && !text.starts_with('-')
+                                && colon_is_literal
+                                && !matches!(
+                                    text.to_ascii_uppercase().as_str(),
+                                    "AND" | "OR" | "NOT"
+                                )
+                        }
+                    };
+                    if !representable {
+                        return Err("query clause is not representable in the query grammar".into());
+                    }
+                    clauses += 1;
+                    if clauses > MAX_QUERY_CLAUSES {
+                        return Err(format!("query has more than {MAX_QUERY_CLAUSES} clauses"));
+                    }
+                    if text.trim().is_empty() {
+                        return Err("query clause is empty".into());
+                    }
+                    if text.len() > MAX_QUERY_TERM_BYTES {
+                        return Err(format!("query clause exceeds {MAX_QUERY_TERM_BYTES} bytes"));
+                    }
+                    if looks_sensitive(text) {
+                        return Err("query looks sensitive; refusing to evaluate or echo it".into());
+                    }
+                }
+                QueryNode::Field(_) => {
+                    clauses += 1;
+                    if clauses > MAX_QUERY_CLAUSES {
+                        return Err(format!("query has more than {MAX_QUERY_CLAUSES} clauses"));
+                    }
+                }
+                QueryNode::Not(inner) => stack.push((inner, depth + 1)),
+                QueryNode::And(nodes) | QueryNode::Or(nodes) => {
+                    if nodes.is_empty() {
+                        return Err("query group is empty".into());
+                    }
+                    stack.extend(nodes.iter().map(|n| (n, depth + 1)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Canonical rendering: explicit AND/OR, parentheses
     /// only where precedence needs them. Parsing the output
-    /// yields an equal tree.
+    /// yields an equal tree. An invalid hand-built tree
+    /// (over-deep, empty, sensitive clause) renders as the
+    /// empty string rather than recursing without bound
+    /// or echoing a secret.
     pub fn render(&self) -> String {
+        if self.validate().is_err() {
+            return String::new();
+        }
         match self {
             QueryNode::Term(t) => t.clone(),
             QueryNode::Prefix(t) => format!("{t}*"),
@@ -466,7 +568,21 @@ pub fn parse_query(input: &str) -> Result<QueryNode, String> {
 /// One hit: the entry id, its score, and which of the
 /// caller's clauses matched (query text only, never entry
 /// text).
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryHit")
+            .field("id", &self.id)
+            .field("score", &self.score)
+            .field("matched_clauses", &self.matched_clauses.len())
+            .field("pinned", &self.pinned)
+            .field("created_unix", &self.created_unix)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct QueryHit {
     pub id: u64,
     pub score: i64,
@@ -478,12 +594,26 @@ pub struct QueryHit {
 /// Search outcome. Sensitive entries are excluded before
 /// evaluation and are not counted anywhere in this struct:
 /// `scanned` counts only entries actually evaluated.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryReport")
+            .field("canonical_query_bytes", &self.canonical_query.len())
+            .field("hits", &self.hits.len())
+            .field("scanned", &self.scanned)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct QueryReport {
     pub canonical_query: String,
     pub hits: Vec<QueryHit>,
     pub scanned: usize,
-    /// Hits beyond `MAX_QUERY_HITS`, counted not dropped.
+    /// Hits beyond `MAX_QUERY_HITS` plus entries beyond
+    /// the scan cap, counted not silently dropped.
     pub truncated: usize,
 }
 
@@ -614,6 +744,7 @@ fn evaluate(node: &QueryNode, entry: &Entry, text_lower: &str) -> Eval {
 /// Evaluate a parsed query against one entry. Sensitive
 /// entries are refused outright.
 pub fn evaluate_entry(node: &QueryNode, entry: &Entry) -> Result<Option<QueryHit>, String> {
+    node.validate()?;
     if entry.is_sensitive() {
         return Err("sensitive entry withheld from query evaluation".into());
     }
@@ -642,12 +773,31 @@ pub fn search_history(history: &History, input: &str) -> Result<QueryReport, Str
 
 /// Run an already-parsed query over history.
 pub fn search_history_parsed(history: &History, node: &QueryNode) -> Result<QueryReport, String> {
-    if node.clause_count() > MAX_QUERY_CLAUSES {
-        return Err(format!("query has more than {MAX_QUERY_CLAUSES} clauses"));
-    }
+    node.validate()?;
     let mut hits = Vec::new();
     let mut scanned = 0usize;
-    for entry in history.entries.iter().take(MAX_QUERY_SCAN_ENTRIES) {
+    // Byte budget charged before the sensitivity scan /
+    // lowercasing: the entry-count cap alone let a
+    // forged history scan megabytes per query.
+    const MAX_QUERY_SCAN_BYTES: usize = 4 << 20;
+    let mut charged = 0usize;
+    let mut budget_truncated = 0usize;
+    for (position, entry) in history
+        .entries
+        .iter()
+        .take(MAX_QUERY_SCAN_ENTRIES)
+        .enumerate()
+    {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_QUERY_SCAN_BYTES
+        {
+            budget_truncated = MAX_QUERY_SCAN_ENTRIES.min(history.entries.len()) - position;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             continue;
         }
@@ -662,7 +812,11 @@ pub fn search_history_parsed(history: &History, node: &QueryNode) -> Result<Quer
             .then(b.created_unix.cmp(&a.created_unix))
             .then(b.id.cmp(&a.id))
     });
-    let truncated = hits.len().saturating_sub(MAX_QUERY_HITS);
+    // `truncated` counts both hits past the hit cap and
+    // entries past the scan cap that were never evaluated,
+    // so a partial scan never reads as a complete one.
+    let unscanned = history.entries.len().saturating_sub(MAX_QUERY_SCAN_ENTRIES);
+    let truncated = hits.len().saturating_sub(MAX_QUERY_HITS) + unscanned + budget_truncated;
     hits.truncate(MAX_QUERY_HITS);
     Ok(QueryReport {
         canonical_query: node.render(),

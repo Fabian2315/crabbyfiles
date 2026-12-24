@@ -182,39 +182,74 @@ impl Prefs {
         )
     }
     pub fn parse(text: &str) -> Prefs {
+        // First occurrence of each key wins: appended lines cannot
+        // rewrite earlier prefs. Invalid values are ignored, never
+        // coerced (junk problems_only must not flip the flag off, a
+        // bogus category must not widen to "all").
+        // Oversized input defaults whole: a truncated prefix must
+        // not parse as if it were the complete prefs file.
+        if text.len() > 64 * 1024 {
+            return Prefs::default();
+        }
         let mut p = Prefs::default();
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
-            let line = line.trim();
+            // Exact writer shape only: no surrounding whitespace,
+            // BOM or spaces around '=' are silently repaired.
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+            match (k, v) {
                 ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
-                ("locale", v) => {
+                ("locale", v @ ("en" | "fr" | "de" | "es")) => {
                     if let Some(l) = Locale::parse(v) {
                         p.locale = l;
                     }
                 }
                 ("category", "all") => p.category = None,
-                ("category", v) => p.category = Category::parse(v),
-                ("problems_only", v) => p.problems_only = v == "true",
+                ("category", v)
+                    if Category::all()
+                        .iter()
+                        .any(|c| c.short_label().to_ascii_lowercase() == v) =>
+                {
+                    if let Some(c) = Category::parse(v) {
+                        p.category = Some(c);
+                    }
+                }
+                ("problems_only", "true") => p.problems_only = true,
+                ("problems_only", "false") => p.problems_only = false,
                 _ => {}
             }
         }
         p
     }
     pub fn path_from_env() -> Option<PathBuf> {
+        // Absolute paths only: a relative env/XDG/HOME would resolve
+        // against the cwd, where a planted prefs file could be read
+        // (and overwritten on save).
         if let Ok(p) = std::env::var("CRABBY_DEVMGR_PREFS") {
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
+            let p = PathBuf::from(p);
+            if p.is_absolute() {
+                return Some(p);
             }
         }
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|h| h.is_absolute())
+                    .map(|h| h.join(".config"))
+            })?;
         Some(base.join("crabby/devmgr.conf"))
     }
     pub fn load() -> Prefs {
@@ -224,7 +259,7 @@ impl Prefs {
             .and_then(|f| {
                 use std::io::Read;
                 let mut buf = Vec::new();
-                f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+                f.take(64 * 1024 + 1).read_to_end(&mut buf).ok()?;
                 String::from_utf8(buf).ok()
             })
             .map(|t| Prefs::parse(&t))
@@ -493,5 +528,40 @@ mod tests {
         let tree = accessibility_tree(&ds, None, Some("pci:1"), Locale::En);
         assert!(tree.iter().any(|n| n.role == "listitem" && n.selected));
         assert!(announcement(&ds[0], Locale::En).contains("No driver"));
+    }
+    #[test]
+    fn proof38_prefs_first_wins_exact_values() {
+        let p = Prefs::parse("theme=dark\ntheme=light\nproblems_only=true\nproblems_only=junk\ncategory=usb\ncategory=bogus\nlocale=fr\nlocale=de\n");
+        assert_eq!(p.theme, "dark");
+        assert!(p.problems_only, "junk must not flip problems_only off");
+        assert_eq!(p.category, Some(Category::Usb));
+        assert_eq!(p.locale, Locale::Fr);
+        let p = Prefs::parse("problems_only=yes\ncategory=bogus\n");
+        assert!(!p.problems_only);
+        assert_eq!(p.category, None);
+    }
+}
+
+#[cfg(test)]
+mod proof72_tests {
+    use super::*;
+    #[test]
+    fn proof72_prefs_exact_writer_shape() {
+        for bad in [
+            " theme=dark\n",
+            "theme =dark\n",
+            "theme= dark\n",
+            "theme=dark \n",
+            "\u{feff}theme=dark\n",
+            "theme=dark\u{200b}\n",
+            "locale=fr-FR\n",
+            "locale=FR\n",
+        ] {
+            assert_eq!(Prefs::parse(bad), Prefs::default(), "{bad:?}");
+        }
+        // Oversized input defaults whole: no partial-prefix parse.
+        let big = format!("theme=dark\n{}", "#".repeat(70_000));
+        assert_eq!(Prefs::parse(&big), Prefs::default());
+        assert_eq!(Prefs::parse("theme=dark\nlocale=fr\n").theme, "dark");
     }
 }
