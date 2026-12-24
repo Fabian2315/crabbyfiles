@@ -582,22 +582,26 @@ fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
                     b'u' => {
                         let unit = parse_hex4(bytes, pos)?;
                         if (0xD800..0xDC00).contains(&unit) {
-                            // High surrogate: expect a low one.
-                            if bytes[*pos..].starts_with(b"\\u") {
-                                *pos += 2;
-                                let low = parse_hex4(bytes, pos)?;
-                                if (0xDC00..0xE000).contains(&low) {
-                                    let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                } else {
-                                    out.push('\u{FFFD}');
-                                    out.push(char::from_u32(low).unwrap_or('\u{FFFD}'));
-                                }
-                            } else {
-                                out.push('\u{FFFD}');
+                            // High surrogate: a low one must
+                            // follow immediately. An unpaired
+                            // surrogate is malformed JSON for
+                            // our purposes (proof24): degrading
+                            // it to U+FFFD inserted a character
+                            // the server never validly sent.
+                            if !bytes[*pos..].starts_with(b"\\u") {
+                                return Err("unpaired high surrogate in string".into());
                             }
+                            *pos += 2;
+                            let low = parse_hex4(bytes, pos)?;
+                            if !(0xDC00..0xE000).contains(&low) {
+                                return Err("unpaired high surrogate in string".into());
+                            }
+                            let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                            out.push(char::from_u32(cp).ok_or("bad surrogate pair")?);
+                        } else if (0xDC00..0xE000).contains(&unit) {
+                            return Err("unpaired low surrogate in string".into());
                         } else {
-                            out.push(char::from_u32(unit).unwrap_or('\u{FFFD}'));
+                            out.push(char::from_u32(unit).ok_or("bad \\u escape")?);
                         }
                     }
                     _ => return Err("invalid string escape".into()),
@@ -1046,6 +1050,16 @@ pub struct CompletionItem {
     /// is plain text.
     pub insert_text: String,
     pub kind: Option<i64>,
+    /// Range `insert_text` replaces, from `textEdit`: the
+    /// plain `range`, or an InsertReplaceEdit's `replace`
+    /// range. `None` when the item carried no `textEdit`
+    /// (accept then replaces the current word). Carried
+    /// rather than discarded (proof24): items differing
+    /// only by range are different edits.
+    pub edit_range: Option<Range>,
+    /// An InsertReplaceEdit's `insert` range, when present
+    /// (`edit_range` then holds its `replace` range).
+    pub insert_range: Option<Range>,
 }
 
 /// Most completion items kept from one response.
@@ -1098,13 +1112,70 @@ pub fn parse_completion(result: &Json) -> (Vec<CompletionItem>, bool) {
                 _ => continue,
             }
         }
+        // Likewise (proof24): a `command` would never run
+        // (the auto-import half of accepting the item), and
+        // insertTextMode 2 (adjustIndentation) is not
+        // honoured — mode 1/absent (asIs) only. Empty/absent
+        // command carries nothing to drop.
+        if let Some(command) = item.get("command") {
+            let empty = match command {
+                Json::Null => true,
+                Json::Str(s) => s.is_empty(),
+                Json::Array(items) => items.is_empty(),
+                Json::Object(fields) => fields.is_empty(),
+                _ => false,
+            };
+            if !empty {
+                continue;
+            }
+        }
+        if let Some(mode) = item.get("insertTextMode") {
+            if mode.as_i64() != Some(1) {
+                continue;
+            }
+        }
+        // textEdit is validated whole and its range(s)
+        // carried: a malformed edit (non-object, missing
+        // newText, missing/reversed range) presented as a
+        // plain insert would replace the wrong span.
+        let mut edit_range: Option<Range> = None;
+        let mut insert_range: Option<Range> = None;
+        let mut text_edit_text: Option<&str> = None;
+        if let Some(edit) = item.get("textEdit") {
+            if !matches!(edit, Json::Object(_)) {
+                continue;
+            }
+            let Some(new_text) = edit.get("newText").and_then(Json::as_str) else {
+                continue;
+            };
+            text_edit_text = Some(new_text);
+            let valid_range = |value: Option<&Json>| -> Option<Range> {
+                let range = Range::from_json(value?)?;
+                (range.end >= range.start).then_some(range)
+            };
+            match (edit.get("range"), edit.get("insert"), edit.get("replace")) {
+                (Some(range), None, None) => {
+                    let Some(range) = valid_range(Some(range)) else {
+                        continue;
+                    };
+                    edit_range = Some(range);
+                }
+                (None, Some(insert), Some(replace)) => {
+                    let (Some(insert), Some(replace)) =
+                        (valid_range(Some(insert)), valid_range(Some(replace)))
+                    else {
+                        continue;
+                    };
+                    insert_range = Some(insert);
+                    edit_range = Some(replace);
+                }
+                _ => continue,
+            }
+        }
         // Fallback is the sanitised label: inserting the raw
         // label put exactly the bidi/format characters the
         // display hid into the document.
-        let insert_text: &str = item
-            .get("textEdit")
-            .and_then(|edit| edit.get("newText"))
-            .and_then(Json::as_str)
+        let insert_text: &str = text_edit_text
             .or_else(|| item.get("insertText").and_then(Json::as_str))
             .unwrap_or(&label);
         if insert_text.len() > 65_536 {
@@ -1120,6 +1191,8 @@ pub fn parse_completion(result: &Json) -> (Vec<CompletionItem>, bool) {
                 .filter(|d| !d.is_empty()),
             insert_text,
             kind: item.get("kind").and_then(Json::as_i64),
+            edit_range,
+            insert_range,
         });
     }
     (parsed, incomplete)
@@ -3876,11 +3949,9 @@ mod tests {
             Json::parse(r#""\ud83e\udd80""#).unwrap(),
             Json::Str("🦀".into())
         );
-        // Lone surrogate degrades to replacement char, not a panic.
-        assert_eq!(
-            Json::parse(r#""\ud83e x""#).unwrap(),
-            Json::Str("\u{FFFD} x".into())
-        );
+        // Lone surrogate is rejected (proof24), not degraded
+        // to a replacement char the server never sent.
+        assert!(Json::parse(r#""\ud83e x""#).is_err());
         for bad in ["{", "[1,]", "\"unterminated", "tru", "{\"a\":}", "01x", ""] {
             assert!(Json::parse(bad).is_err(), "should reject {bad:?}");
         }
@@ -4154,7 +4225,7 @@ mod tests {
         assert!(parse_hover(&Json::Null).is_none());
 
         let list = Json::parse(
-            r#"{"isIncomplete":true,"items":[{"label":"open","detail":"fn","textEdit":{"newText":"open()"}},{"label":"close","insertText":"close()"},{"label":"plain"}]}"#,
+            r#"{"isIncomplete":true,"items":[{"label":"open","detail":"fn","textEdit":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"newText":"open()"}},{"label":"close","insertText":"close()"},{"label":"plain"}]}"#,
         )
         .unwrap();
         let (items, incomplete) = parse_completion(&list);

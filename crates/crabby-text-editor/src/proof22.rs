@@ -145,12 +145,14 @@ mod tests {
 
     #[test]
     fn proof22_crdt_merge_conflict_does_not_adopt_clock() {
-        use crate::crdt::{Crdt, Id, Integrated, Op};
+        use crate::crdt::{Crdt, Id, Integrated, Op, MAX_TS};
         // merge_state adopted other.clock unconditionally,
         // even when every op conflicted/was refused: a
         // bound-ts conflicting insert pinned the local clock
         // and disabled insert_local forever (proof14 guard
-        // bypassed via state sync).
+        // bypassed via state sync). Proof24 lowered the
+        // admission bound to MAX_TS, so the poison op now
+        // sits at that bound instead of u64::MAX - 1_000_000.
         let mut mine = Crdt::new(9);
         let op = Op::Insert {
             id: Id { actor: 1, seq: 1 },
@@ -164,7 +166,7 @@ mod tests {
             id: Id { actor: 1, seq: 1 },
             after: None,
             ch: 'b',
-            ts: u64::MAX - 1_000_000,
+            ts: MAX_TS,
         };
         assert_eq!(other.integrate(poison), Integrated::Applied);
         assert_eq!(mine.merge_state(&other), 0);

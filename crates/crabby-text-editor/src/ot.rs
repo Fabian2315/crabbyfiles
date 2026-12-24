@@ -462,14 +462,18 @@ impl Operation {
 
 /// Cursor over components with an intra-component char offset.
 ///
-/// Char lengths are cached up front and the insert byte
-/// offset advances monotonically: recounting an insert's
-/// chars (`char_len`) and `chars().skip(offset)` on every
-/// step made compose/transform quadratic when one large
-/// insert met many small components on the other side.
+/// The current component's char length is cached on entry
+/// and the insert byte offset advances monotonically:
+/// recounting an insert's chars (`char_len`) and
+/// `chars().skip(offset)` on every step made
+/// compose/transform quadratic when one large insert met
+/// many small components on the other side. (Caching every
+/// component's length up front allocated a Vec per cursor
+/// per transform — proof24 rebase measured that heavily.)
 struct Cursor<'a> {
     comps: &'a [Component],
-    char_lens: Vec<usize>,
+    /// Char length of `comps[idx]` (0 past the end).
+    cur_len: usize,
     idx: usize,
     offset: usize,
     /// Byte offset of `offset` inside an Insert component.
@@ -479,7 +483,7 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(comps: &'a [Component]) -> Cursor<'a> {
         Cursor {
-            char_lens: comps.iter().map(|c| c.char_len()).collect(),
+            cur_len: comps.first().map(|c| c.char_len()).unwrap_or(0),
             comps,
             idx: 0,
             offset: 0,
@@ -491,10 +495,7 @@ impl<'a> Cursor<'a> {
     }
     /// Remaining chars in the current component.
     fn take_len(&self) -> usize {
-        self.char_lens
-            .get(self.idx)
-            .map(|len| len.saturating_sub(self.offset))
-            .unwrap_or(0)
+        self.cur_len.saturating_sub(self.offset)
     }
     fn advance(&mut self, mut n: usize) {
         while n > 0 {
@@ -512,10 +513,11 @@ impl<'a> Cursor<'a> {
             }
             self.offset += step;
             n -= step;
-            if self.offset >= self.char_lens[self.idx] {
+            if self.offset >= self.cur_len {
                 self.idx += 1;
                 self.offset = 0;
                 self.byte_offset = 0;
+                self.cur_len = self.comps.get(self.idx).map(|c| c.char_len()).unwrap_or(0);
             }
         }
     }
@@ -553,6 +555,17 @@ pub fn transform(
 ) -> Result<(Operation, Operation), String> {
     a.validate()?;
     b.validate()?;
+    transform_validated(a, b, a_priority)
+}
+
+/// [`transform`] for already-validated ops. `rebase` uses
+/// it so the evolving `current` op (valid by construction)
+/// is not revalidated — a full component walk — per step.
+fn transform_validated(
+    a: &Operation,
+    b: &Operation,
+    a_priority: bool,
+) -> Result<(Operation, Operation), String> {
     // Identity fast path: transforming against an identity
     // otherwise clones/recounts the whole insert text, so
     // rebasing over many identity ops was ops x insert-size.
@@ -654,6 +667,10 @@ pub fn rebase(op: &Operation, over: &[Operation], op_priority: bool) -> Result<O
     op.validate()?;
     let mut work = 0usize;
     let mut current = op.clone();
+    // `current`'s insert chars are invariant under transform
+    // (a' keeps exactly a's inserts), so count once instead
+    // of rescanning its components per step.
+    let current_insert_chars = insert_chars(&current);
     for other in over {
         // Identity ops are O(1) here (proof15): routing them
         // through transform cloned/recounted the whole
@@ -672,12 +689,29 @@ pub fn rebase(op: &Operation, over: &[Operation], op_priority: bool) -> Result<O
             continue;
         }
         // Charge even when `current` is identity: transform
-        // still clones `other`'s insert text.
-        work = work.saturating_add(insert_chars(&current) + insert_chars(other));
+        // still clones `other`'s insert text. Component work
+        // too (proof24): validate/cursor/transform-loop/
+        // builder each walk both component lists per step,
+        // so a 10k-component op rebased over thousands of
+        // ops did ~10^8 component visits while charging
+        // only its handful of insert chars. Weight is in
+        // char-equivalents: a component visit (enum match,
+        // cursor advance, builder push/merge, allocation
+        // amortised) costs far more than copying one char
+        // — measured ~2.5ms CPU per 10k-component step
+        // unoptimised, so weight 4 still let ~1600 steps
+        // (~4s CPU) through the 64M budget.
+        const COMPONENT_WORK_WEIGHT: usize = 32;
+        work = work.saturating_add(
+            current_insert_chars
+                + insert_chars(other)
+                + (current.components.len() + other.components.len()) * COMPONENT_WORK_WEIGHT,
+        );
         if work > MAX_REBASE_WORK_CHARS {
             return Err("rebase work budget exceeded".to_string());
         }
-        let (rebased, _) = transform(&current, other, op_priority)?;
+        other.validate()?;
+        let (rebased, _) = transform_validated(&current, other, op_priority)?;
         current = rebased;
     }
     Ok(current)

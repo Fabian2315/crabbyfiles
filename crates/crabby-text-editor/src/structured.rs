@@ -1211,6 +1211,10 @@ pub fn parse_json(text: &str) -> Result<JsonValue, Diagnostic> {
 /// Validate JSON: syntax errors, plus duplicate-key warnings
 /// (legal JSON, almost always a bug) with key paths.
 pub fn validate_json(text: &str) -> StructuredReport {
+    // A leading BOM is stripped consistently with
+    // sniff_structured (proof24: sniff classified BOM JSON
+    // and this checker then rejected the same text).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sink = DiagSink::new(text);
     let mut stats = StructuredStats::default();
     if text.len() > MAX_STRUCTURED_BYTES {
@@ -1355,6 +1359,9 @@ fn check_xml_chars(sink: &mut DiagSink, chunk: &str, base: usize) {
 /// attributes, valid entity references, one root element,
 /// comments/CDATA/PI/DOCTYPE handled, depth/size capped.
 pub fn check_xml(text: &str) -> StructuredReport {
+    // Leading BOM stripped as in sniff_structured, so an
+    // XML declaration after a BOM is at offset 0 (proof24).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sink = DiagSink::new(text);
     let mut stats = StructuredStats::default();
     if text.len() > MAX_STRUCTURED_BYTES {
@@ -1824,7 +1831,7 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
     let mut prev_indent: Option<usize> = None;
     let mut offset = 0usize;
     let mut documents = 0usize;
-    let mut flow_depth: i64 = 0;
+    let mut flow_stack: Vec<u8> = Vec::new();
 
     for line in text.split('\n') {
         let line_start = offset;
@@ -1841,13 +1848,13 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
             // alias in document 2 must not resolve against a
             // document-1 anchor.
             anchors.clear();
-            if flow_depth > 0 {
+            if !flow_stack.is_empty() {
                 sink.error(
                     DiagKind::FlowImbalance,
                     line_start,
                     "unclosed flow collection at document end",
                 );
-                flow_depth = 0;
+                flow_stack.clear();
             }
             prev_indent = None;
             continue;
@@ -1856,13 +1863,13 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
             levels.clear();
             seen_indents.clear();
             anchors.clear();
-            if flow_depth > 0 {
+            if !flow_stack.is_empty() {
                 sink.error(
                     DiagKind::FlowImbalance,
                     line_start,
                     "unclosed flow collection at document end",
                 );
-                flow_depth = 0;
+                flow_stack.clear();
             }
             prev_indent = None;
             continue;
@@ -1977,11 +1984,12 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
         check_yaml_flow(
             content,
             line_start + indent_bytes,
-            &mut flow_depth,
+            &mut flow_stack,
             &mut sink,
         );
+        stats.max_depth = stats.max_depth.max(flow_stack.len());
     }
-    if flow_depth > 0 {
+    if !flow_stack.is_empty() {
         sink.error(
             DiagKind::FlowImbalance,
             text.len(),
@@ -2085,28 +2093,47 @@ fn scan_yaml_anchors(
     }
 }
 
-fn check_yaml_flow(content: &str, base: usize, depth: &mut i64, sink: &mut DiagSink) {
-    // Running depth across lines: multi-line flow is legal,
-    // but a collection still open at end of input (or at a
-    // document boundary) is an error, not a clean audit.
+fn check_yaml_flow(content: &str, base: usize, stack: &mut Vec<u8>, sink: &mut DiagSink) {
+    // Running bracket stack across lines (proof24): a
+    // single depth counter netted mismatched types (`[}`
+    // reported valid) and flow depth was never compared
+    // to MAX_STRUCTURED_DEPTH. Multi-line flow is legal,
+    // but a collection still open at end of input (or at
+    // a document boundary) is an error.
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     for (i, c) in content.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match c {
+            '\\' if in_double => escaped = true,
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double => break,
-            '[' | '{' if !in_single && !in_double => *depth += 1,
-            ']' | '}' if !in_single && !in_double => {
-                *depth -= 1;
-                if *depth < 0 {
+            '[' | '{' if !in_single && !in_double => {
+                stack.push(c as u8);
+                if stack.len() == MAX_STRUCTURED_DEPTH + 1 {
                     sink.error(
-                        DiagKind::FlowImbalance,
+                        DiagKind::TooDeep,
                         base + i,
-                        "flow collection closes more than it opens",
+                        "YAML flow collection nesting too deep",
                     );
-                    *depth = 0;
-                    return;
+                }
+            }
+            ']' | '}' if !in_single && !in_double => {
+                let want = if c == ']' { b'[' } else { b'{' };
+                match stack.pop() {
+                    Some(open) if open == want => {}
+                    _ => {
+                        sink.error(
+                            DiagKind::FlowImbalance,
+                            base + i,
+                            "flow collection closes with a mismatched bracket",
+                        );
+                    }
                 }
             }
             _ => {}

@@ -684,11 +684,47 @@ pub fn apply_editorconfig(text: &str, settings: &ResolvedSettings) -> String {
         .or(settings.tab_width)
         .unwrap_or(4)
         .clamp(1, 64);
-    let trailing_newline = text.ends_with('\n') || text.ends_with('\r');
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let mut line = line.to_string();
+    // Split into (content, original terminator) segments,
+    // recognising CRLF, LF and lone CR. `str::lines()` plus
+    // a "\n" join normalised every ending to LF and deleted
+    // a single-newline document outright, so apply with no
+    // mechanical settings was not the identity (proof24).
+    // Preserving each terminator makes no-settings apply
+    // exact, and settings that do not mention line endings
+    // no longer rewrite them as a side effect.
+    let mut segments: Vec<(&str, &str)> = Vec::new();
+    {
+        let bytes = text.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                    segments.push((&text[start..i], "\r\n"));
+                    i += 2;
+                    start = i;
+                }
+                b'\r' => {
+                    segments.push((&text[start..i], "\r"));
+                    i += 1;
+                    start = i;
+                }
+                b'\n' => {
+                    segments.push((&text[start..i], "\n"));
+                    i += 1;
+                    start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        if start < text.len() {
+            segments.push((&text[start..], ""));
+        }
+    }
+    let mut lines: Vec<(String, &str)> = segments
+        .into_iter()
+        .map(|(content, terminator)| {
+            let mut line = content.to_string();
             if let Some(style) = settings.indent_style {
                 let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
                 let (indent, rest) = line.split_at(indent_len);
@@ -710,22 +746,43 @@ pub fn apply_editorconfig(text: &str, settings: &ResolvedSettings) -> String {
             if settings.trim_trailing_whitespace == Some(true) {
                 line = line.trim_end_matches([' ', '\t']).to_string();
             }
-            line
+            (line, terminator)
         })
         .collect();
-    if settings.insert_final_newline == Some(false) {
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
+    match settings.insert_final_newline {
+        Some(false) => {
+            // Drop trailing empty lines, then the final
+            // terminator itself.
+            while lines.last().is_some_and(|(l, _)| l.is_empty()) {
+                lines.pop();
+            }
+            if let Some(last) = lines.last_mut() {
+                last.1 = "";
+            }
         }
+        Some(true) => {
+            // An already-terminated document (including the
+            // single-newline document "\n") is left alone;
+            // an unterminated one gains a terminator in the
+            // document's own style. Empty stays empty.
+            let style = lines
+                .iter()
+                .rev()
+                .map(|(_, t)| *t)
+                .find(|t| !t.is_empty())
+                .unwrap_or("\n");
+            if let Some(last) = lines.last_mut() {
+                if last.1.is_empty() {
+                    last.1 = style;
+                }
+            }
+        }
+        None => {}
     }
-    let mut out = lines.join("\n");
-    let want_final = match settings.insert_final_newline {
-        Some(true) => !out.is_empty(),
-        Some(false) => false,
-        None => trailing_newline && !out.is_empty(),
-    };
-    if want_final {
-        out.push('\n');
+    let mut out = String::with_capacity(text.len());
+    for (line, terminator) in &lines {
+        out.push_str(line);
+        out.push_str(terminator);
     }
     if let Some(eol) = settings.end_of_line {
         out = convert_line_endings(&out, eol).0;
