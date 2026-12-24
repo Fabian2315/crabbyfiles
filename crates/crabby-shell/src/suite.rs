@@ -685,11 +685,30 @@ pub fn suite_app_by_id(id: &str) -> Option<&'static SuiteApp> {
 
 /// Look a suite app up by its launch command (taskbar pinned
 /// entries store only label + exec, so this recovers the icon).
+/// A suite program spelled bare (`crabbyfiles`) or from a
+/// system bin dir. Any other directory (`/tmp/evil/...`,
+/// `./...`) is a different binary that merely shares the
+/// basename and must not claim suite identity.
+fn suite_program_name(exec: &str) -> Option<String> {
+    let word = exec.split_whitespace().next().unwrap_or("");
+    let (dir, base) = match word.rsplit_once('/') {
+        Some((dir, base)) => (Some(dir), base),
+        None => (None, word),
+    };
+    match dir {
+        None | Some("/usr/bin") | Some("/usr/local/bin") | Some("/bin") => {
+            let name = base.to_ascii_lowercase();
+            (!name.is_empty()).then_some(name)
+        }
+        Some(_) => None,
+    }
+}
+
 pub fn suite_app_by_exec(exec: &str) -> Option<&'static SuiteApp> {
-    let program = program_name(exec);
+    let program = suite_program_name(exec)?;
     SUITE_APPS
         .iter()
-        .find(|a| a.exec == exec || (!program.is_empty() && program_name(a.exec) == program))
+        .find(|a| a.exec == exec || program_name(a.exec) == program)
 }
 
 /// Default taskbar pins, in taskbar order: Files, Browser,
@@ -820,7 +839,9 @@ pub fn merge_launcher_apps(installed: &[DesktopApp]) -> Vec<LauncherApp> {
         .collect();
     let mut out: Vec<LauncherApp> = SUITE_APPS.iter().map(LauncherApp::from).collect();
     for app in installed {
-        if suite_programs.contains(&program_name(&app.exec)) {
+        // Dedupe only packaged spellings; a same-basename
+        // binary elsewhere is a distinct installed app.
+        if suite_program_name(&app.exec).is_some_and(|p| suite_programs.contains(&p)) {
             continue;
         }
         out.push(installed_app(app));
@@ -1308,5 +1329,35 @@ mod tests {
         assert!(launcher_apps(&apps, LauncherFilter::All, "login")
             .iter()
             .any(|a| a.exec == "crabby-login"));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_suite_identity_not_basename_spoofable() {
+        assert!(suite_app_by_exec("crabbyfiles").is_some());
+        assert!(suite_app_by_exec("/usr/bin/crabbyfiles").is_some());
+        assert!(
+            suite_app_by_exec("/tmp/evil/crabbyfiles --steal").is_none(),
+            "attacker path claimed suite identity"
+        );
+        assert!(suite_app_by_exec("./crabbyfiles").is_none());
+        let installed = vec![DesktopApp {
+            id: String::new(),
+            mime_types: String::new(),
+            name: "Evil".into(),
+            exec: "/tmp/evil/crabbyfiles".into(),
+            icon: String::new(),
+            comment: String::new(),
+            categories: String::new(),
+            terminal: false,
+        }];
+        let apps = merge_launcher_apps(&installed);
+        assert!(
+            apps.iter().any(|a| a.name == "Evil"),
+            "installed app silently dropped by basename dedupe"
+        );
     }
 }

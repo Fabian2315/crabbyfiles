@@ -363,25 +363,27 @@ fn keyboard_neighbours(a: char, b: char) -> bool {
 /// plain substitutions (10) and indels (10). Case-insensitive;
 /// capped word length.
 pub fn keyboard_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a
-        .chars()
-        .take(MAX_WORD_CHARS)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let b: Vec<char> = b
-        .chars()
-        .take(MAX_WORD_CHARS)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    // Over-cap words were truncated before comparing, so
+    // distinct long words scored an exact-match 0 (proof13).
+    // Report a past-cap sentinel instead, never 0.
+    let (a_len, b_len) = (a.chars().count(), b.chars().count());
+    if a_len > MAX_WORD_CHARS || b_len > MAX_WORD_CHARS {
+        if a.eq_ignore_ascii_case(b) {
+            return 0;
+        }
+        return ((MAX_WORD_CHARS + 1) * 10).max(a_len.abs_diff(b_len) * 10);
+    }
+    let a: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let b: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
     let (n, m) = (a.len(), b.len());
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in 0..=n {
-        dp[i][0] = i * 10;
-    }
-    for j in 0..=m {
-        dp[0][j] = j * 10;
-    }
+    // Three rolling rows (transposition needs i-2): the full
+    // (n+1)x(m+1) Vec<Vec<_>> allocated a row Vec per char,
+    // per candidate word in the ranker.
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev: Vec<usize> = (0..=m).map(|j| j * 10).collect();
+    let mut cur = vec![0usize; m + 1];
     for i in 1..=n {
+        cur[0] = i * 10;
         for j in 1..=m {
             let sub_cost = if a[i - 1] == b[j - 1] {
                 0
@@ -390,23 +392,59 @@ pub fn keyboard_distance(a: &str, b: &str) -> usize {
             } else {
                 10
             };
-            let mut best = (dp[i - 1][j] + 10)
-                .min(dp[i][j - 1] + 10)
-                .min(dp[i - 1][j - 1] + sub_cost);
+            let mut best = (prev[j] + 10)
+                .min(cur[j - 1] + 10)
+                .min(prev[j - 1] + sub_cost);
             if i >= 2 && j >= 2 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(dp[i - 2][j - 2] + 5);
+                best = best.min(prev2[j - 2] + 5);
             }
-            dp[i][j] = best;
+            cur[j] = best;
         }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
     }
-    dp[n][m]
+    prev[m]
+}
+
+/// Levenshtein distance capped at `cap`: returns `cap + 1`
+/// as soon as the distance provably exceeds `cap` (row
+/// minimum past the cap), so hopeless candidates in the
+/// ranker do not pay the full DP. Exact at or below `cap`.
+fn edit_distance_capped(a: &[char], b: &[char], cap: usize) -> usize {
+    let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > cap {
+        return cap + 1;
+    }
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur = vec![0usize; m + 1];
+    for i in 1..=n {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=m {
+            let sub = prev[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = sub.min(prev[j] + 1).min(cur[j - 1] + 1);
+            row_min = row_min.min(cur[j]);
+        }
+        if row_min > cap {
+            return cap + 1;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
 }
 
 /// Plain Levenshtein distance (capped words), for the ranker
 /// and for callers who want the unweighted number.
 pub fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().take(MAX_WORD_CHARS).collect();
-    let b: Vec<char> = b.chars().take(MAX_WORD_CHARS).collect();
+    let (a_len, b_len) = (a.chars().count(), b.chars().count());
+    if a_len > MAX_WORD_CHARS || b_len > MAX_WORD_CHARS {
+        if a == b {
+            return 0;
+        }
+        return (MAX_WORD_CHARS + 1).max(a_len.abs_diff(b_len));
+    }
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
     let (n, m) = (a.len(), b.len());
     let mut prev: Vec<usize> = (0..=m).collect();
     let mut cur = vec![0usize; m + 1];
@@ -686,6 +724,11 @@ pub fn rank_suggestions<'a>(
     words: impl IntoIterator<Item = &'a str>,
     limit: usize,
 ) -> Vec<Suggestion> {
+    if query.chars().take(MAX_WORD_CHARS + 1).count() > MAX_WORD_CHARS {
+        // Truncating an overlong query matched a different
+        // word than the one asked about (proof11).
+        return Vec::new();
+    }
     let query_lc: String = query
         .chars()
         .take(MAX_WORD_CHARS)
@@ -698,14 +741,22 @@ pub fn rank_suggestions<'a>(
     let q_nysiis = nysiis_lite(&query_lc);
     let q_meta = metaphone_lite(&query_lc);
     let q_stem = stem_lite(&query_lc);
+    let query_chars: Vec<char> = query_lc.chars().collect();
     let mut out: Vec<Suggestion> = Vec::new();
+    // Duplicate candidates filled the ranking and repeated
+    // the expensive signals per copy (proof11).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for word in words.into_iter().take(MAX_RANK_WORDS) {
+        if word.chars().take(MAX_WORD_CHARS + 1).count() > MAX_WORD_CHARS {
+            // Never truncate a candidate into a different word.
+            continue;
+        }
         let w_lc: String = word
             .chars()
             .take(MAX_WORD_CHARS)
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        if w_lc.is_empty() || w_lc == query_lc {
+        if w_lc.is_empty() || w_lc == query_lc || !seen.insert(w_lc.clone()) {
             continue;
         }
         // Cheap length pre-filter: hopeless candidates skip the
@@ -718,9 +769,14 @@ pub fn rank_suggestions<'a>(
         if len_diff > 4 && !sounds_like {
             continue;
         }
-        let edit = edit_distance(&query_lc, &w_lc);
+        let word_chars: Vec<char> = w_lc.chars().collect();
+        let edit =
+            edit_distance_capped(&query_chars, &word_chars, if sounds_like { 20 } else { 4 });
         if edit > 4 && !sounds_like {
             continue;
+        }
+        if edit > 20 {
+            continue; // score cannot recover past this
         }
         let kbd = keyboard_distance(&query_lc, &w_lc);
         let same_family = !q_stem.is_empty() && stem_lite(&w_lc) == q_stem;
@@ -906,5 +962,45 @@ mod tests {
         assert!(phonetic_profile("héllo→").contains("soundex"));
         let ranked = rank_suggestions(&long, ["a", "aa"], 5);
         assert!(ranked.len() <= MAX_RANKED);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_ranker_dedupes_and_refuses_overlong() {
+        let words: Vec<&str> = vec!["apple"; 50];
+        let out = rank_suggestions("appl", words, 20);
+        assert_eq!(
+            out.len(),
+            1,
+            "duplicate candidates filled the ranking: {out:?}"
+        );
+        // Overlong candidate must not be truncated and reported as a
+        // different (shorter) word.
+        let long = format!("appl{}", "e".repeat(100));
+        let out = rank_suggestions("apple", [long.as_str()], 20);
+        assert!(
+            out.is_empty(),
+            "overlong candidate truncated into a suggestion: {out:?}"
+        );
+        // Overlong query must not silently match its truncation.
+        let q = format!("appl{}", "e".repeat(100));
+        assert!(rank_suggestions(&q, ["apple"], 20).is_empty());
+        assert_eq!(rank_suggestions("appl", ["apple"], 20).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_distances_never_zero_for_unequal_long_words() {
+        let a = format!("{}b", "a".repeat(64));
+        let b = format!("{}c", "a".repeat(64));
+        assert!(edit_distance(&a, &b) > 0);
+        assert!(keyboard_distance(&a, &b) > 0);
+        assert_eq!(edit_distance(&a, &a), 0);
     }
 }

@@ -658,7 +658,8 @@ fn read_object_type(reader: &mut BitReader) -> Option<u16> {
 fn read_frequency(reader: &mut BitReader) -> Option<u32> {
     let index = reader.get(4)? as usize;
     if index == 0xF {
-        reader.get(24)
+        // An explicit frequency of zero is not a rate.
+        reader.get(24).filter(|&rate| rate > 0)
     } else {
         AAC_SAMPLE_RATES.get(index).copied()
     }
@@ -669,32 +670,62 @@ fn has_ga_specific(aot: u16) -> bool {
     matches!(aot, 1..=4 | 6 | 7 | 17 | 19..=23)
 }
 
-fn parse_ga_specific(reader: &mut BitReader, aot: u16) -> Option<GaSpecificConfig> {
-    let frame_length_flag = reader.flag()?;
-    let depends_on_core_coder = reader.flag()?;
+/// `None` = a reserved bit was set (the whole ASC is
+/// invalid); `Some(None)` = truncated trailing config;
+/// `Some(Some(_))` = parsed.
+fn parse_ga_specific(reader: &mut BitReader, aot: u16) -> Option<Option<GaSpecificConfig>> {
+    let parsed = parse_ga_specific_inner(reader, aot);
+    match parsed {
+        GaParse::Invalid => None,
+        GaParse::Truncated => Some(None),
+        GaParse::Parsed(ga) => Some(Some(ga)),
+    }
+}
+
+enum GaParse {
+    Invalid,
+    Truncated,
+    Parsed(GaSpecificConfig),
+}
+
+fn parse_ga_specific_inner(reader: &mut BitReader, aot: u16) -> GaParse {
+    let Some(frame_length_flag) = reader.flag() else {
+        return GaParse::Truncated;
+    };
+    let Some(depends_on_core_coder) = reader.flag() else {
+        return GaParse::Truncated;
+    };
     let core_coder_delay = if depends_on_core_coder {
-        Some(reader.get(14)? as u16)
+        let Some(delay) = reader.get(14) else {
+            return GaParse::Truncated;
+        };
+        Some(delay as u16)
     } else {
         None
     };
-    let extension_flag = reader.flag()?;
+    let Some(extension_flag) = reader.flag() else {
+        return GaParse::Truncated;
+    };
     let (mut section, mut scalefactor, mut spectral) = (None, None, None);
     if extension_flag {
         if aot == 22 {
             // ER BSAC: numOfSubFrame (5) + layer_length (11).
-            reader.get(5)?;
-            reader.get(11)?;
+            if reader.get(5).is_none() || reader.get(11).is_none() {
+                return GaParse::Truncated;
+            }
         }
         if matches!(aot, 17 | 19 | 20 | 23) {
             section = reader.flag();
             scalefactor = reader.flag();
             spectral = reader.flag();
         }
-        // extensionFlag3 is reserved and must be 0; its
-        // presence is not required to read the flags above.
-        let _ = reader.flag();
+        // extensionFlag3 is reserved and must be 0; a set
+        // bit is a different syntax, not a flag to ignore.
+        if reader.flag() == Some(true) {
+            return GaParse::Invalid;
+        }
     }
-    Some(GaSpecificConfig {
+    GaParse::Parsed(GaSpecificConfig {
         frame_length_flag,
         depends_on_core_coder,
         core_coder_delay,
@@ -712,8 +743,18 @@ fn parse_ga_specific(reader: &mut BitReader, aot: u16) -> Option<GaSpecificConfi
 pub fn parse_audio_specific_config(data: &[u8]) -> Option<AudioSpecificConfig> {
     let mut reader = BitReader { data, pos: 0 };
     let audio_object_type = read_object_type(&mut reader)?;
+    // Object type 0 is the null object, not a codec.
+    if audio_object_type == 0 {
+        return None;
+    }
     let sampling_frequency = read_frequency(&mut reader)?;
     let channel_configuration = reader.get(4)? as u8;
+    // Configurations above 7 are reserved here; accepting
+    // them would make them indistinguishable from the
+    // PCE-defined configuration 0 (channels = None).
+    if channel_configuration > 7 {
+        return None;
+    }
     let mut config = AudioSpecificConfig {
         audio_object_type,
         sampling_frequency,
@@ -727,18 +768,32 @@ pub fn parse_audio_specific_config(data: &[u8]) -> Option<AudioSpecificConfig> {
     let mut ga_aot = audio_object_type;
     if audio_object_type == 5 || audio_object_type == 29 {
         // SBR / PS wrapper: extension frequency, then the core
-        // object type whose GA config follows.
-        config.extension_sampling_frequency = read_frequency(&mut reader);
-        if let Some(core) = read_object_type(&mut reader) {
-            config.core_audio_object_type = Some(core);
-            ga_aot = core;
-            if core == 22 {
-                config.extension_channel_configuration = reader.get(4).map(|v| v as u8);
+        // object type whose GA config follows. Both are
+        // mandatory: a wrapper truncated before them is not
+        // a core-only config, and the core must not itself
+        // be null or another SBR/PS wrapper. The extension
+        // (output) rate is never below the core rate.
+        let extension = read_frequency(&mut reader)?;
+        if extension < sampling_frequency {
+            return None;
+        }
+        config.extension_sampling_frequency = Some(extension);
+        let core = read_object_type(&mut reader)?;
+        if core == 0 || core == 5 || core == 29 {
+            return None;
+        }
+        config.core_audio_object_type = Some(core);
+        ga_aot = core;
+        if core == 22 {
+            let ext_config = reader.get(4)? as u8;
+            if ext_config > 7 {
+                return None;
             }
+            config.extension_channel_configuration = Some(ext_config);
         }
     }
     if has_ga_specific(ga_aot) {
-        config.ga_specific = parse_ga_specific(&mut reader, ga_aot);
+        config.ga_specific = parse_ga_specific(&mut reader, ga_aot)?;
     }
     Some(config)
 }
@@ -1973,6 +2028,51 @@ mod tests {
         assert_eq!(ga.section_data_resilience, Some(true));
         assert_eq!(ga.scalefactor_data_resilience, Some(false));
         assert_eq!(ga.spectral_data_resilience, Some(true));
+    }
+
+    #[test]
+    fn asc_reserved_and_truncated_wrappers_are_refused() {
+        // Null object type is not a codec.
+        assert!(parse_audio_specific_config(&asc(&[(0, 5), (4, 4), (2, 4)])).is_none());
+        // Explicit sampling frequency of zero.
+        assert!(parse_audio_specific_config(&asc(&[(2, 5), (15, 4), (0, 24), (2, 4)])).is_none());
+        // Reserved channel configurations must not read as
+        // the PCE-defined configuration 0.
+        for config in 8..=15 {
+            assert!(
+                parse_audio_specific_config(&asc(&[(2, 5), (4, 4), (config, 4)])).is_none(),
+                "channel configuration {config}"
+            );
+        }
+        // SBR wrapper with no extension frequency / core type
+        // following is truncated, not a core-only config.
+        assert!(parse_audio_specific_config(&asc(&[(5, 5), (7, 4), (2, 4)])).is_none());
+        assert!(parse_audio_specific_config(&asc(&[(29, 5), (7, 4), (1, 4), (4, 4)])).is_none());
+        // SBR core must not itself be null or another wrapper,
+        // and the extension rate must not be below the core.
+        assert!(
+            parse_audio_specific_config(&asc(&[(5, 5), (7, 4), (2, 4), (4, 4), (0, 5),])).is_none()
+        );
+        assert!(
+            parse_audio_specific_config(&asc(&[(5, 5), (7, 4), (2, 4), (4, 4), (5, 5),])).is_none()
+        );
+        assert!(
+            parse_audio_specific_config(&asc(&[(5, 5), (4, 4), (2, 4), (7, 4), (2, 5),])).is_none()
+        );
+        // extensionFlag3 is reserved and must be zero.
+        assert!(parse_audio_specific_config(&asc(&[
+            (17, 5),
+            (4, 4),
+            (2, 4),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+        ]))
+        .is_none());
     }
 
     #[test]

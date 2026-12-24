@@ -128,7 +128,7 @@ fn jamo_class(c: char) -> Jamo {
 
 /// Spacing marks (GCB=SpacingMark, GB9a): mostly Indic vowel signs
 /// that occupy their own advance but stay in the cluster.
-fn is_spacing_mark(c: char) -> bool {
+pub(crate) fn is_spacing_mark(c: char) -> bool {
     matches!(c as u32,
         0x0903 | 0x093B | 0x093E..=0x0940 | 0x0949..=0x094C | 0x094E..=0x094F
         | 0x0982..=0x0983 | 0x09BE..=0x09C0 | 0x09C7..=0x09C8 | 0x09CB..=0x09CC
@@ -190,7 +190,7 @@ fn is_control(c: char) -> bool {
     matches!(c as u32, 0x0000..=0x0009 | 0x000B..=0x000C | 0x000E..=0x001F
         | 0x007F..=0x009F | 0x00AD | 0x061C | 0x180E | 0x200B | 0x200E..=0x200F
         | 0x2028..=0x2029 | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-        | 0xFEFF | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3
+        | 0xFEFF | 0xFFF0..=0xFFFB | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
         | 0x1D173..=0x1D17A | 0xE0001)
         && c != '\u{200D}'
 }
@@ -250,6 +250,10 @@ fn is_linker(c: char) -> bool {
     )
 }
 
+fn is_indic(c: char) -> bool {
+    matches!(c as u32, 0x0900..=0x0D7F)
+}
+
 /// Byte offsets of grapheme-cluster boundaries in `s`, including 0 and
 /// `s.len()`.
 pub fn grapheme_boundaries(s: &str) -> Vec<usize> {
@@ -275,6 +279,13 @@ pub fn grapheme_boundaries(s: &str) -> Vec<usize> {
         } else if is_prepend(prev) {
             false // GB9b
         } else if is_linker(prev)
+            && chars[..i - 1]
+                .iter()
+                .rev()
+                .find(|&&(_, p)| !is_combining_mark(p) && !is_spacing_mark(p))
+                .map_or(false, |&(_, p)| {
+                    is_indic(p) && matches!(p as u32 & 0x7F, 0x15..=0x39 | 0x58..=0x5F)
+                })
             && c.is_alphabetic()
             && matches!(c as u32, 0x0900..=0x0D7F | 0x0F00..=0x0FFF
                 | 0x1000..=0x109F | 0x1700..=0x17FF | 0x1A00..=0x1B7F
@@ -347,15 +358,45 @@ pub fn word_boundaries(s: &str) -> Vec<usize> {
         // Numeric separators inside numbers: 1.5, 1,000, 12:30, 1'000.
         if matches!(
             c,
-            '.' | ',' | ':' | '\u{00B7}' | '\u{0387}' | '\u{FE13}' | '\u{FE55}'
+            '.' | ','
+                | ':'
+                | '\u{00B7}'
+                | '\u{0387}'
+                | '\u{FE13}'
+                | '\u{FE55}'
+                | '\u{FF0C}'
+                | '\u{FF0E}'
+                | '\u{066B}'
+                | '\u{066C}'
+                | '\u{060C}'
+        ) && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].1.is_numeric()
+            && chars[i + 1].1.is_numeric()
+        {
+            return true;
+        }
+        // MidLetter/MidNumLet between letters does not split
+        // (example.com, a:b, e.g).
+        if matches!(
+            c,
+            '.' | ':'
+                | '\u{00B7}'
+                | '\u{0387}'
+                | '\u{FE13}'
+                | '\u{FE55}'
+                | '\u{FF1A}'
+                | '\u{FF0E}'
+                | '\u{05F4}'
         ) && i > 0
             && i + 1 < chars.len()
         {
-            return chars[i - 1].1.is_ascii_digit() && chars[i + 1].1.is_ascii_digit();
+            return chars[i - 1].1.is_alphabetic() && chars[i + 1].1.is_alphabetic();
         }
         // Katakana middle dot joins katakana runs.
-        if c == '\u{30FB}' && i > 0 && i + 1 < chars.len() {
-            let kata = |c: char| matches!(c as u32, 0x30A0..=0x30FF | 0x31F0..=0x31FF);
+        if (c == '\u{30FB}' || c == '\u{FF65}') && i > 0 && i + 1 < chars.len() {
+            let kata =
+                |c: char| matches!(c as u32, 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D);
             return kata(chars[i - 1].1) && kata(chars[i + 1].1);
         }
         false
@@ -374,7 +415,7 @@ pub fn words(s: &str) -> Vec<&str> {
     word_boundaries(s)
         .windows(2)
         .map(|w| &s[w[0]..w[1]])
-        .filter(|w| w.chars().any(is_word_char))
+        .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
         .collect()
 }
 
@@ -488,5 +529,80 @@ mod tests {
                 if s.is_empty() { None } else { Some(s.len()) }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_word_midletter_digits_underscore() {
+        assert_eq!(
+            words("example.com and e.g. this"),
+            vec!["example.com", "and", "e.g", "this"]
+        );
+        assert_eq!(words("a:b a\u{00B7}b"), vec!["a:b", "a\u{00B7}b"]);
+        assert_eq!(words("\u{0967}.\u{096B} x"), vec!["\u{0967}.\u{096B}", "x"]);
+        assert_eq!(words("___ _foo bar_"), vec!["_foo", "bar_"]);
+        assert_eq!(
+            words("\u{30AB}\u{FF65}\u{30AB}"),
+            vec!["\u{30AB}\u{FF65}\u{30AB}"]
+        );
+    }
+    #[test]
+    fn proof82_gb9c_requires_indic_consonant() {
+        assert_eq!(graphemes("a\u{094D}\u{0915}").len(), 2);
+        assert_eq!(graphemes("\u{0915}\u{094D}\u{0937}").len(), 1);
+        assert_eq!(graphemes("\u{0915}\u{093C}\u{094D}\u{0937}").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof115_tests {
+    use super::*;
+    #[test]
+    fn proof115_segment_egyptian_format_controls_are_gcb_control() {
+        // GraphemeBreakProperty: 13430..1343F is Control, like the
+        // already-listed FFF0..FFF8 specials: GB4/GB5 break around
+        // it, so a following combining mark does not attach to it.
+        for c in ['\u{13430}', '\u{1343f}', '\u{fff0}', '\u{fff8}'] {
+            assert!(is_control(c), "{c:?}");
+            assert!(!is_combining_mark(c), "{c:?}");
+        }
+        assert_eq!(
+            graphemes("a\u{13430}\u{301}b"),
+            vec!["a", "\u{13430}", "\u{301}", "b"]
+        );
+    }
+    #[test]
+    fn proof115_segment_noncharacters_are_gcb_other_pins() {
+        // FDD0..FDEF and plane *FFFE/*FFFF are GCB Other, not
+        // Extend/Control: they are not combining marks, and a
+        // following combining mark attaches to them. Widening
+        // is_combining_mark/is_control to the canonical refuse
+        // set would break UAX #29 here.
+        for c in [
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(!is_combining_mark(c), "{c:?}");
+            assert!(!is_control(c), "{c:?}");
+            assert!(!is_spacing_mark(c), "{c:?}");
+            assert!(!is_prepend(c), "{c:?}");
+        }
+        assert_eq!(
+            graphemes("a\u{fdd0}\u{301}b"),
+            vec!["a", "\u{fdd0}\u{301}", "b"]
+        );
+        assert_eq!(
+            graphemes("a\u{1fffe}\u{301}b"),
+            vec!["a", "\u{1fffe}\u{301}", "b"]
+        );
+        // Contrast: variation-selector supplement is Extend.
+        assert!(is_combining_mark('\u{e01ef}'));
     }
 }

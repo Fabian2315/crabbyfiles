@@ -549,6 +549,18 @@ pub fn collection_list_request(home_href: &str) -> CardDavResult<DavRequest> {
     )
 }
 
+/// Depth-0 PROPFIND on one collection for its sync token and
+/// CTag (Leap-27). Read before a full listing so changes after
+/// the capture replay on the next incremental round instead of
+/// being skipped past.
+pub fn collection_props_request(collection_href: &str) -> CardDavResult<DavRequest> {
+    propfind(
+        collection_href,
+        0,
+        "<D:resourcetype/><D:displayname/><CS:getctag/><D:sync-token/>",
+    )
+}
+
 /// Parse any of the discovery replies (principal, home set,
 /// collection list) into one `Discovery`; fields a given reply
 /// does not carry stay empty.
@@ -1212,7 +1224,14 @@ pub fn plan_carddav_sync(
             .map(|c| c.href.clone())
             .or_else(|| base.map(|e| e.href.clone()))
             .unwrap_or_default();
-        let etag = card.map(|c| c.etag.clone()).unwrap_or_default();
+        // Incremental listings omit unchanged cards: the base
+        // ETag is the one to condition an upload on, so a
+        // server edit racing us still fails with 412.
+        let etag = card
+            .map(|c| c.etag.clone())
+            .filter(|e| !e.is_empty())
+            .or_else(|| base.map(|b| b.etag.clone()))
+            .unwrap_or_default();
         let push = |actions: &mut Vec<CardDavAction>, kind, reason: &str| {
             actions.push(CardDavAction {
                 kind,

@@ -472,6 +472,8 @@ impl App {
         let file = settings::index_path();
         let mut skip_paths = self.settings.index_exclusion_paths();
         skip_paths.push(file.clone());
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        self.index_cancel = Some(cancel.clone());
         let (tx, rx) = std::sync::mpsc::channel::<IndexMsg>();
         self.index_rx = Some(rx);
         self.index_status = i18n::t("index.indexing");
@@ -483,7 +485,6 @@ impl App {
             let progress = |n: usize| {
                 let _ = tx.send(IndexMsg::Progress(n));
             };
-            let cancel = AtomicBool::new(false);
             let result = if full {
                 idx.refresh(&roots, &options, &progress, &cancel)
             } else {
@@ -506,6 +507,9 @@ impl App {
                     }
                     let _ = idx.save(&file);
                     msg
+                }
+                Err(e) if matches!(e, crabby_core::IndexError::Cancelled) => {
+                    i18n::t("idx.cancelled")
                 }
                 Err(e) => i18n::tf("index.failed", &[("error", &e.to_string())]),
             };

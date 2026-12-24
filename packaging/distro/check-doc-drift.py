@@ -51,6 +51,46 @@ import tempfile
 CURRENT_BLOCK = re.compile(
     r"<!-- current-state:start -->(.*?)<!-- current-state:end -->", re.S)
 
+
+def strip_html_comments(text):
+    """Visible prose only: a required claim (or a correct count)
+    hidden in an HTML comment is not current-state prose a
+    reader acts on. An unterminated comment hides the rest."""
+    out, rest = [], text
+    while True:
+        start = rest.find("<!--")
+        if start < 0:
+            out.append(rest)
+            return "".join(out)
+        out.append(rest[:start])
+        end = rest.find("-->", start + 4)
+        if end < 0:
+            return "".join(out)
+        rest = rest[end + 3:]
+
+
+def code_only(text):
+    """Shell/YAML code with comments removed (quote-aware for
+    inline comments): mechanism markers spelled in a header
+    comment prove nothing about what the script does."""
+    lines = []
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        quote, cut = None, len(line)
+        for i, ch in enumerate(line):
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "#" and i > 0 and line[i - 1] in " \t":
+                cut = i
+                break
+        lines.append(line[:cut])
+    return "\n".join(lines)
+
+
 STALE = [
     "two-boot",
     "guest-probe-owed",
@@ -152,11 +192,14 @@ def current_surfaces(root, problems=None):
             continue
         blocks = CURRENT_BLOCK.findall(text)
         surfaces.append((rel + " [current-state block]",
-                         "\n".join(blocks) if blocks else None))
+                         strip_html_comments("\n".join(blocks))
+                         if blocks else None))
     for rel in ("packaging/distro/README.md",
                 "packaging/distro/PERSISTENCE.md",
                 "packaging/distro/fixtures/README.md"):
-        surfaces.append((rel, read(root, rel, problems)))
+        text = read(root, rel, problems)
+        surfaces.append((rel, strip_html_comments(text)
+                         if text is not None else None))
     # Script headers are current-state prose too: harness usage,
     # ack values and marker contracts live there and drifted
     # before (stale ack value, stale PR numbers, two-boot).
@@ -200,7 +243,9 @@ def check(root):
         if text is None:
             fail(f"{name}: missing file or current-state block")
             continue
-        for claim in re.findall(r"(?<![0-9])([0-9]{1,9}) binaries(?![0-9])", text):
+        for claim in re.findall(
+                r"(?<![0-9])([0-9]{1,9})[ \t\r\n-]+binaries(?![0-9])",
+                text, re.I):
             if int(claim) != binaries:
                 fail(f"{name}: claims {claim} binaries, "
                      f"catalog has {binaries}")
@@ -211,8 +256,9 @@ def check(root):
 
     # At least one surface must state the count, so deleting the
     # claim cannot silently pass.
-    if not any(text and f"{binaries} binaries" in text
-               for _, text in surfaces):
+    if not any(text and re.search(
+            rf"(?<![0-9]){binaries}[ \t\r\n-]+binaries(?![0-9])",
+            text, re.I) for _, text in surfaces):
         fail(f"no current surface states the catalog count "
              f"({binaries} binaries)")
 
@@ -239,20 +285,25 @@ def check(root):
         if text is None:
             fail(f"{rel}: missing")
             continue
-        lowered = " ".join(text.lower().split())
+        lowered = " ".join(
+            strip_html_comments(text).lower().split())
         for needle in needles:
             if needle.lower() not in lowered:
                 fail(f"{rel}: required claim missing: {needle!r}")
 
     # --- claims backed by files / mechanism strings ---
-    hook = read(root, "packaging/distro/live-build/config/hooks/normal/"
-                      "0910-crabby-boot-menu.hook.binary", problems) or ""
+    hook = code_only(read(
+        root, "packaging/distro/live-build/config/hooks/normal/"
+        "0910-crabby-boot-menu.hook.binary", problems) or "")
     if "persistence persistence-encryption=luks" not in hook:
         fail("boot-menu hook no longer derives the LUKS persistent entry "
              "the docs describe")
-    probe = read(root, "packaging/distro/live-build/config/includes.chroot"
-                       "/usr/local/bin/crabby-boot-smoke", problems) or ""
+    probe = code_only(read(
+        root, "packaging/distro/live-build/config/includes.chroot"
+        "/usr/local/bin/crabby-boot-smoke", problems) or "")
     harness = read(root, "packaging/distro/qemu-persistence-test.sh", problems)
+    if harness is not None:
+        harness = code_only(harness)
     if harness is None:
         fail("packaging/distro/qemu-persistence-test.sh missing "
              "(docs name it as the persistence QEMU harness)")
@@ -286,7 +337,8 @@ def check(root):
             fail(f"{draft.relative_to(root)}: stale workflow draft; "
                  f"the landed workflow is the only copy")
 
-    workflow = read(root, ".github/workflows/distro-iso.yml", problems) or ""
+    workflow = code_only(
+        read(root, ".github/workflows/distro-iso.yml", problems) or "")
     if "workflow_dispatch" not in workflow:
         fail("distro-iso.yml is no longer manual-dispatch (docs say it is)")
     if "qemu-boot-test.sh" not in workflow:
@@ -308,7 +360,8 @@ def check(root):
                for p in pkg_lines):
             fail(f"package list ships {banned} (docs say it does not)")
 
-    build = read(root, "packaging/distro/build-iso.sh", problems) or ""
+    build = code_only(
+        read(root, "packaging/distro/build-iso.sh", problems) or "")
     bootappends = re.findall(r"--bootappend-live\s+\"([^\"]*)\"", build) + \
         re.findall(r"--bootappend-live\s+'([^']*)'", build)
     if any("persistence" in b or "crabby.smoke" in b for b in bootappends):
@@ -407,6 +460,42 @@ def self_test(root):
                 f"self-test missed fifo surface: {caught}"
             readme.unlink()
             readme.write_text(original)
+
+        # Mechanism markers in comments prove nothing: commenting
+        # out the LUKS derivation / probe emit lines (headers
+        # still spell the markers) must be caught.
+        hook = tree / ("packaging/distro/live-build/config/hooks/"
+                       "normal/0910-crabby-boot-menu.hook.binary")
+        hook_original = hook.read_text()
+        hook.write_text("\n".join(
+            "# " + line if "persistence persistence-encryption=luks"
+            in line else line
+            for line in hook_original.splitlines()) + "\n")
+        caught = check(tree)
+        assert any("LUKS" in p for p in caught), \
+            f"self-test missed commented-out LUKS derivation: {caught}"
+        hook.write_text(hook_original)
+
+        probe = tree / ("packaging/distro/live-build/config/"
+                        "includes.chroot/usr/local/bin/crabby-boot-smoke")
+        probe_original = probe.read_text()
+        probe.write_text("\n".join(
+            "# " + line if "emit_and_poweroff" in line
+            and "CRABBY_PERSIST" in line else line
+            for line in probe_original.splitlines()) + "\n")
+        caught = check(tree)
+        assert any("guest probe does not emit" in p for p in caught), \
+            f"self-test missed comment-only probe markers: {caught}"
+        probe.write_text(probe_original)
+
+        # A wrong count with doubled spacing / capitalised noun
+        # is still a wrong current-state claim.
+        readme.write_text(original + "\n999  Binaries shipped.\n")
+        caught = check(tree)
+        assert any("999" in p and "binaries" in p.lower()
+                   for p in caught), \
+            f"self-test missed respaced binary count: {caught}"
+        readme.write_text(original)
 
         draft = tree / "packaging/distro/ci-distro-iso.yml.draft"
         draft.write_text("name: stale draft\n")
