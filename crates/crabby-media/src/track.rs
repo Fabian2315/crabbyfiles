@@ -1306,7 +1306,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// overlapping no live range or other free block;
 /// Predictor states 1..=3 and ColorMap three SHORT
 /// planes of 2^BitsPerSample entries when both state
-/// (every stated sample depth agreeing).
+/// (every stated sample depth agreeing); ColorMap
+/// states a palette image, the YCbCr tags a YCbCr
+/// image, and ReferenceBlackWhite an RGB or YCbCr
+/// image, when PhotometricInterpretation states.
 /// TileWidth/TileLength are multiples of 16,
 /// StripOffsets states ceil(ImageLength /
 /// RowsPerStrip) strips (times SamplesPerPixel
@@ -1404,6 +1407,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
             (None::<u64>, None::<u64>, None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
             (None::<u16>, None::<u64>, None::<u64>);
+        let (mut ycbcr_tag, mut refbw_tag) = (false, false);
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
         for i in 0..count {
@@ -1800,11 +1804,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x0211 => {
                     // YCbCrCoefficients: luma weights, each
                     // at most one.
+                    ycbcr_tag = true;
                     ty == 5 && n == 3 && rats(value).iter().all(|r| r.0 <= r.1)
                 }
                 0x0214 => {
                     // ReferenceBlackWhite: black below
                     // white in each channel pair.
+                    refbw_tag = true;
                     let r = rats(value);
                     ty == 5
                         && n == 6
@@ -1869,6 +1875,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ty == 4 && n == 1
                 }
                 0x0212 => {
+                    ycbcr_tag = true;
                     ty == 3
                         && n == 2
                         && matches!(
@@ -1876,7 +1883,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             [1, 1] | [2, 1] | [2, 2] | [4, 1] | [4, 2]
                         )
                 }
-                0x0213 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
+                0x0213 => {
+                    ycbcr_tag = true;
+                    ty == 3 && n == 1 && matches!(short1(value), 1 | 2)
+                }
                 0x829A | 0x829D | 0x920A => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x8822 => ty == 3 && n == 1 && short1(value) <= 8,
                 0x8830 => ty == 3 && n == 1 && short1(value) <= 7,
@@ -2364,6 +2374,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 || components.is_some_and(|components| components != 3))
         {
             return false;
+        }
+        // Photometric-gated tags state their image
+        // kind when it is stated: ColorMap a palette
+        // image (3), the YCbCr tags a YCbCr image
+        // (6), ReferenceBlackWhite an RGB (2) or
+        // YCbCr (6) image.
+        if let Some(photo) = photometric {
+            if (cmap_count.is_some() && photo != 3)
+                || (ycbcr_tag && photo != 6)
+                || (refbw_tag && !matches!(photo, 2 | 6))
+            {
+                return false;
+            }
         }
         match (&strip_offsets, &strip_counts) {
             (None, None) => {}
@@ -3900,8 +3923,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// permutation of every channel, and
 /// `psid` a `psei` set of 16-byte profile IDs with
 /// mluc descriptions, `ps2s`/`psd0`..=`psd3` are
-/// `data` elements whose
-/// flag states ASCII (0) or binary (1) data. Tags without
+/// `data` elements whose flag states ASCII (0,
+/// PostScript text) or binary (1) data before a
+/// non-empty payload. Tags without
 /// a fixed form here (private tags) are opaque and
 /// need only a trailing-space-padded element type
 /// signature; no form is claimed for them.
@@ -4814,8 +4838,17 @@ fn icc_tag_element_exact(
         b"ps2s" | b"psd0" | b"psd1" | b"psd2" | b"psd3" => {
             // PostScript CSA/CRD tags: data elements
             // whose flag states ASCII (0) or binary
-            // (1) data before the payload.
-            kind == b"data" && element.len() >= 12 && u32_at(8) <= 1
+            // (1) data before a non-empty payload; an
+            // ASCII payload is PostScript text
+            // (printable, tab/CR/LF whitespace), as
+            // text elements state.
+            kind == b"data"
+                && element.len() > 12
+                && u32_at(8) <= 1
+                && (u32_at(8) == 1
+                    || element[12..]
+                        .iter()
+                        .all(|b| (0x20..=0x7E).contains(b) || matches!(b, b'\r' | b'\n' | b'\t')))
         }
         // Any other tag (private tags included) is
         // opaque beyond a trailing-space-padded
@@ -28371,5 +28404,230 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf tile count cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof258_heif_icc_ps_data_payload() {
+        // ps2s/psd0..=psd3 are data elements: the flag
+        // states ASCII (0) or binary (1) data before
+        // the payload (proof252). An ASCII payload is
+        // PostScript text -- printable, with tab/CR/LF
+        // whitespace as text elements state -- not
+        // high/control bytes; either flag with no
+        // payload states no CSA/CRD at all. A binary
+        // payload states any bytes.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let data = |flag: u32, payload: &[u8]| {
+            let mut e = b"data".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&flag.to_be_bytes());
+            e.extend_from_slice(payload);
+            e
+        };
+        add(
+            &extra(b"ps2s", data(0, b"[/CIEBasedABC]\n")),
+            true,
+            "pin: ps2s ASCII PostScript",
+        );
+        add(
+            &extra(b"psd0", data(0, b"\t{ } bind\r\n")),
+            true,
+            "pin: psd0 ASCII whitespace",
+        );
+        add(
+            &extra(b"psd1", data(1, &[0, 0xFF, 1, 0x80])),
+            true,
+            "pin: psd1 binary payload bytes",
+        );
+        add(&extra(b"psd3", data(1, b"ps")), true, "pin: psd3 binary");
+        for (sig, flag, payload, label) in [
+            (b"ps2s" as &[u8; 4], 0u32, &[0xFFu8][..], "ps2s ASCII 0xFF"),
+            (b"ps2s", 0, b"ps\x01", "ps2s ASCII control byte"),
+            (b"psd0", 0, b"ps\x7F", "psd0 ASCII DEL byte"),
+            (b"psd1", 0, b"p\0s", "psd1 ASCII interior NUL"),
+            (b"psd2", 0, &[0x80u8][..], "psd2 ASCII high byte"),
+            (b"ps2s", 0, &[][..], "ps2s ASCII no payload"),
+            (b"psd0", 1, &[][..], "psd0 binary no payload"),
+            (b"psd3", 0, &[][..], "psd3 ASCII no payload"),
+        ] {
+            add(&extra(sig, data(flag, payload)), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC ps data payload cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof258_png_exif_photometric_gating() {
+        // ColorMap states the palette of a palette-
+        // colour image (PhotometricInterpretation 3);
+        // the YCbCr tags (coefficients, subsampling,
+        // positioning) state a YCbCr image (6);
+        // ReferenceBlackWhite states the headroom/
+        // footroom of an RGB (2) or YCbCr (6) image.
+        // With no photometric stated the tags state
+        // alone, as ColorMap already does (proof255).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let rats = |pairs: &[(u32, u32)]| {
+            let mut v = Vec::new();
+            for (num, den) in pairs {
+                v.extend_from_slice(&num.to_le_bytes());
+                v.extend_from_slice(&den.to_le_bytes());
+            }
+            v
+        };
+        // The gated tag's value, external past the
+        // two-entry IFD0 ending at 38 where it does
+        // not fit inline.
+        let gated = |tag: u16| -> (u16, u32, [u8; 4], Vec<u8>) {
+            match tag {
+                0x0140 => (3, 6, lg(38), vec![0u8; 12]),
+                0x0211 => (5, 3, lg(38), rats(&[(299, 1000), (587, 1000), (114, 1000)])),
+                0x0212 => (3, 2, [2, 0, 1, 0], Vec::new()),
+                0x0213 => (3, 1, sh(1), Vec::new()),
+                _ => (
+                    5,
+                    6,
+                    lg(38),
+                    rats(&[(0, 1), (255, 1), (0, 1), (255, 1), (0, 1), (255, 1)]),
+                ),
+            }
+        };
+        let case = |photo: Option<u16>, tag: u16| {
+            let (ty, count, field, extra) = gated(tag);
+            let mut entries = Vec::new();
+            if let Some(photo) = photo {
+                entries.push(entry(0x0106, 3, 1, sh(photo)));
+            }
+            entries.push(entry(tag, ty, count, field));
+            rgb(exif(ifd(&entries, 0), &extra))
+        };
+        for (photo, tag, label) in [
+            (Some(3u16), 0x0140u16, "pin: ColorMap palette"),
+            (None, 0x0140, "pin: ColorMap no photometric"),
+            (Some(6), 0x0211, "pin: YCbCrCoefficients YCbCr"),
+            (None, 0x0211, "pin: YCbCrCoefficients no photometric"),
+            (Some(6), 0x0212, "pin: YCbCrSubSampling YCbCr"),
+            (Some(6), 0x0213, "pin: YCbCrPositioning YCbCr"),
+            (Some(2), 0x0214, "pin: ReferenceBlackWhite RGB"),
+            (Some(6), 0x0214, "pin: ReferenceBlackWhite YCbCr"),
+        ] {
+            // A lone gated tag's external value sits
+            // past the one-entry IFD0 ending at 26.
+            let value = if photo.is_none() {
+                let (ty, count, _, extra) = gated(tag);
+                let field = if extra.is_empty() {
+                    gated(tag).2
+                } else {
+                    lg(26)
+                };
+                rgb(exif(ifd(&[entry(tag, ty, count, field)], 0), &extra))
+            } else {
+                case(photo, tag)
+            };
+            add(&value, true, label);
+        }
+        for (photo, tag, label) in [
+            (0u16, 0x0140u16, "ColorMap white-is-zero"),
+            (1, 0x0140, "ColorMap black-is-zero"),
+            (2, 0x0140, "ColorMap RGB"),
+            (6, 0x0140, "ColorMap YCbCr"),
+            (2, 0x0211, "YCbCrCoefficients RGB"),
+            (3, 0x0211, "YCbCrCoefficients palette"),
+            (2, 0x0212, "YCbCrSubSampling RGB"),
+            (0, 0x0212, "YCbCrSubSampling gray"),
+            (2, 0x0213, "YCbCrPositioning RGB"),
+            (3, 0x0213, "YCbCrPositioning palette"),
+            (0, 0x0214, "ReferenceBlackWhite gray"),
+            (1, 0x0214, "ReferenceBlackWhite black-is-zero"),
+            (3, 0x0214, "ReferenceBlackWhite palette"),
+        ] {
+            add(&case(Some(photo), tag), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf photometric gating cases wrong: {bad:?}"
+        );
     }
 }
