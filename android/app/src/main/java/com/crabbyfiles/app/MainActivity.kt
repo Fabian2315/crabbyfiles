@@ -179,7 +179,8 @@ class MainActivity : Activity() {
         when {
             device == null -> status("Pick a device first")
             pickedFiles.isEmpty() -> status("Pick files first")
-            pin.length != 6 && !pin.startsWith("ct1_") -> status("Enter the receiver's 6-digit PIN")
+            !Protocol.isValidPinOrToken(pin) ->
+                status("Enter the receiver's 6-digit PIN or pairing token")
             else -> executor.execute {
                 try {
                     val files = Transfer.prepareOutgoing(contentResolver, pickedFiles)
@@ -241,7 +242,11 @@ class MainActivity : Activity() {
         val latch = java.util.concurrent.CountDownLatch(1)
         var accepted = false
         runOnUiThread {
-            val summary = files.joinToString("\n") { "${it.name} (${it.size} bytes)" }
+            // Bounded prompt: 100k names must not bury Accept.
+            val shown = files.take(20).joinToString("\n") { "${it.name} (${it.size} bytes)" }
+            val summary = if (files.size > 20) {
+                "$shown\n… and ${files.size - 20} more file(s)"
+            } else shown
             AlertDialog.Builder(this)
                 .setTitle("Receive from ${sender.name}?")
                 .setMessage("Key ${sender.fingerprint} · PIN verified · encrypted\n\n$summary")
@@ -275,10 +280,26 @@ class MainActivity : Activity() {
             Intent.ACTION_VIEW -> {
                 // crabby-share://pair?v=3&name=..&fp=..&tok=ct1_..&addr=host:port (legacy pin= still parses)
                 val uri = intent.data ?: return
-                (uri.getQueryParameter("tok") ?: uri.getQueryParameter("pin"))?.let { pinInput.setText(it) }
+                // Exact v3 link, exactly one credential, canonical
+                // secret: a v2/ambiguous/malformed link must not
+                // pre-fill a downgraded or weakened pairing.
+                val tok = uri.getQueryParameter("tok")
+                val legacyPin = uri.getQueryParameter("pin")
+                val credential = tok ?: legacyPin
+                val valid = uri.scheme == "crabby-share" && uri.host == "pair" &&
+                    uri.getQueryParameter("v") == Protocol.PROTOCOL_VERSION.toString() &&
+                    (tok == null) != (legacyPin == null) && credential != null &&
+                    runCatching { Protocol.validatePairingSecret(credential) }.isSuccess &&
+                    (legacyPin == null ||
+                        (legacyPin.length == 6 && legacyPin.all { it.isDigit() }))
+                if (!valid) {
+                    status("Invalid or outdated pairing link")
+                    return
+                }
+                pinInput.setText(credential)
                 val name = uri.getQueryParameter("name")
-                val addr = uri.getQueryParameter("addr")
-                status("Pairing link for $name at $addr — TODO preselect device")
+                    ?.takeIf { Protocol.validDisplayField(it, 128) }
+                status("Pairing link${name?.let { " for $it" } ?: ""} — pick the device to send")
             }
         }
     }

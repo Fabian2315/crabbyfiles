@@ -25,7 +25,7 @@
 //! when. No audio, no platform calls, no state beyond the
 //! queue the caller owns.
 
-use crate::model::Entry;
+use crate::model::{looks_sensitive, Entry};
 
 /// Events retained in one planning pass.
 pub const MAX_ANNOUNCE_EVENTS: usize = 512;
@@ -83,7 +83,39 @@ impl ShellSurface {
 /// What happened, in surface-neutral terms. Entry-carrying
 /// variants hold the entry so sensitivity is re-detected at
 /// render time, never trusted from a caller-supplied flag.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: caller strings (titles, labels,
+/// error messages) and entry payloads must never ride a
+/// `{:?}` into logs. Variant name and counts only.
+impl std::fmt::Debug for AnnounceEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            AnnounceEvent::Copied { .. } => "Copied",
+            AnnounceEvent::Pasted { .. } => "Pasted",
+            AnnounceEvent::Pinned { .. } => "Pinned",
+            AnnounceEvent::Unpinned { .. } => "Unpinned",
+            AnnounceEvent::Deleted { .. } => "Deleted",
+            AnnounceEvent::ClearedUnpinned { .. } => "ClearedUnpinned",
+            AnnounceEvent::ClearedSensitive { .. } => "ClearedSensitive",
+            AnnounceEvent::SearchResults { .. } => "SearchResults",
+            AnnounceEvent::TransformApplied { .. } => "TransformApplied",
+            AnnounceEvent::Exported { .. } => "Exported",
+            AnnounceEvent::Imported { .. } => "Imported",
+            AnnounceEvent::SettingToggled { .. } => "SettingToggled",
+            AnnounceEvent::WidgetUpdated { .. } => "WidgetUpdated",
+            AnnounceEvent::Locked => "Locked",
+            AnnounceEvent::Unlocked => "Unlocked",
+            AnnounceEvent::SignInFailed { .. } => "SignInFailed",
+            AnnounceEvent::WindowFocused { .. } => "WindowFocused",
+            AnnounceEvent::WindowClosed { .. } => "WindowClosed",
+            AnnounceEvent::Error { .. } => "Error",
+        };
+        f.debug_struct("AnnounceEvent")
+            .field("variant", &name)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub enum AnnounceEvent {
     Copied {
         entry: Option<Entry>,
@@ -187,9 +219,25 @@ impl AnnounceEvent {
 /// every caller-supplied label/title/message and to entry
 /// previews before they can reach a live region.
 pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut cleaned = String::with_capacity(text.len().min(1024));
+    let mut cleaned_chars = 0usize;
     let mut last_space = true; // also trims leading space
-    for c in text.chars() {
+                               // Bounded scan: a whitespace/control flood must not
+                               // be walked whole to reach spoken text past it.
+    let scan_cap = max_chars.saturating_mul(8).saturating_add(1024);
+    // Strip ANSI escape sequences whole first: removing
+    // only the ESC byte would leave `[31m` to be spoken.
+    let stripped;
+    let text = if text.contains('\u{1b}') {
+        stripped = crate::paste::strip_ansi_escapes(text).0;
+        &stripped
+    } else {
+        text
+    };
+    for c in text.chars().take(scan_cap) {
         let spoofing = c.is_control()
             || matches!(
                 c,
@@ -199,13 +247,15 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
         if spoofing || c.is_whitespace() {
             if !last_space {
                 cleaned.push(' ');
+                cleaned_chars += 1;
                 last_space = true;
             }
         } else {
             cleaned.push(c);
+            cleaned_chars += 1;
             last_space = false;
         }
-        if cleaned.chars().count() > max_chars.saturating_add(64) {
+        if cleaned_chars > max_chars.saturating_add(64) {
             break;
         }
     }
@@ -239,6 +289,54 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Caller-supplied strings (error messages, window
+/// titles, transform/setting/widget names) are spoken
+/// verbatim only when they do not look sensitive and
+/// carry no email address: an error like "sync failed
+/// for alice@example.com token …" must not be read
+/// aloud or land in a live-region log. Sensitive-looking
+/// strings collapse to a generic label.
+fn spoken_caller_string(text: &str, max_chars: usize, generic: &str) -> String {
+    // Check what will actually be spoken (the sanitised
+    // prefix) plus a bounded head of the original: a
+    // secret far past the truncation point is never
+    // spoken and must not collapse a benign label, and
+    // the detector never scans an unbounded caller
+    // string.
+    let spoken = sanitize_spoken(text, max_chars);
+    if spoken.is_empty() {
+        return generic.to_string();
+    }
+    let mut head_end = text.len().min(4096);
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    if looks_sensitive(&spoken)
+        || contains_email_shape(&spoken)
+        || looks_sensitive(&text[..head_end])
+        || contains_email_shape(&text[..head_end])
+    {
+        return generic.to_string();
+    }
+    spoken
+}
+
+fn contains_email_shape(text: &str) -> bool {
+    text.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@');
+        match token.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && domain.contains('.')
+                    && domain.rsplit_once('.').is_some_and(|(_, tld)| {
+                        tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                    })
+            }
+            None => false,
+        }
+    })
+}
+
 fn entry_label(entry: &Entry, verbosity: Verbosity) -> String {
     if entry.is_sensitive() {
         return "a sensitive entry".to_string();
@@ -246,6 +344,12 @@ fn entry_label(entry: &Entry, verbosity: Verbosity) -> String {
     match verbosity {
         Verbosity::Terse => format!("a {} entry", entry.kind.label().to_lowercase()),
         Verbosity::Standard | Verbosity::Verbose => {
+            // A non-sensitive preview can still be
+            // personal data (an email address is a normal
+            // clipboard entry); speak the kind only.
+            if contains_email_shape(&entry.preview()) {
+                return format!("a {} entry", entry.kind.label().to_lowercase());
+            }
             let preview = sanitize_spoken(&entry.preview(), 60);
             if preview.is_empty() {
                 format!("a {} entry", entry.kind.label().to_lowercase())
@@ -311,7 +415,7 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
             n => format!("{n} matching entries"),
         },
         AnnounceEvent::TransformApplied { label } => {
-            format!("Applied {}", sanitize_spoken(label, 60))
+            format!("Applied {}", spoken_caller_string(label, 60, "a transform"))
         }
         AnnounceEvent::Exported { count } => {
             format!("Exported {}", plural(*count, "entry", "entries"))
@@ -330,11 +434,11 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
         AnnounceEvent::SettingToggled { surface, name, on } => format!(
             "{}: {} {}",
             surface.label(),
-            sanitize_spoken(name, 60),
+            spoken_caller_string(name, 60, "a setting"),
             if *on { "on" } else { "off" }
         ),
         AnnounceEvent::WidgetUpdated { name } => {
-            format!("{} widget updated", sanitize_spoken(name, 60))
+            format!("{} widget updated", spoken_caller_string(name, 60, "a"))
         }
         AnnounceEvent::Locked => "Screen locked".to_string(),
         AnnounceEvent::Unlocked => "Screen unlocked".to_string(),
@@ -347,15 +451,15 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
             None => "Sign-in failed".to_string(),
         },
         AnnounceEvent::WindowFocused { title } => {
-            format!("{} window", sanitize_spoken(title, 80))
+            format!("{} window", spoken_caller_string(title, 80, "a"))
         }
         AnnounceEvent::WindowClosed { title } => {
-            format!("Closed {} window", sanitize_spoken(title, 80))
+            format!("Closed {} window", spoken_caller_string(title, 80, "a"))
         }
         AnnounceEvent::Error { surface, message } => format!(
             "{} error: {}",
             surface.label(),
-            sanitize_spoken(message, 160)
+            spoken_caller_string(message, 160, "an error occurred")
         ),
     };
     let text = if repeat > 1 {
@@ -376,13 +480,38 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
     sanitize_spoken(&text, MAX_ANNOUNCE_CHARS)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for TimedEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimedEvent")
+            .field("at_ms", &self.at_ms)
+            .field("event", &self.event)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct TimedEvent {
     pub at_ms: i64,
     pub event: AnnounceEvent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PlannedAnnouncement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedAnnouncement")
+            .field("speak_at_ms", &self.speak_at_ms)
+            .field("priority", &self.priority)
+            .field("text_bytes", &self.text.len())
+            .field("covers", &self.covers)
+            .field("involves_sensitive", &self.involves_sensitive)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct PlannedAnnouncement {
     pub speak_at_ms: i64,
     pub priority: Priority,
@@ -440,7 +569,26 @@ impl Default for AnnounceConfig {
 ///   queue stays bounded; the newest are kept verbatim.
 pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> AnnouncementPlan {
     let truncated = events.len().saturating_sub(MAX_ANNOUNCE_EVENTS);
-    let mut sorted: Vec<&TimedEvent> = events.iter().take(MAX_ANNOUNCE_EVENTS).collect();
+    // Assertive events are never dropped: selection for
+    // the cap is by priority first, so a safety event
+    // after 512 polite ones still plans. Polite events
+    // fill the remaining slots in input order.
+    // Selection is by priority, then time (stable for
+    // ties): input order must not decide which assertive
+    // event the cap discards (proof19).
+    let mut indexed: Vec<(usize, &TimedEvent)> = events.iter().enumerate().collect();
+    indexed.sort_by(|a, b| {
+        let rank = |e: &TimedEvent| match e.event.priority() {
+            Priority::Assertive => 0,
+            Priority::Polite => 1,
+        };
+        rank(a.1)
+            .cmp(&rank(b.1))
+            .then(a.1.at_ms.cmp(&b.1.at_ms))
+            .then(a.0.cmp(&b.0))
+    });
+    indexed.truncate(MAX_ANNOUNCE_EVENTS);
+    let mut sorted: Vec<&TimedEvent> = indexed.into_iter().map(|(_, e)| e).collect();
     sorted.sort_by_key(|e| e.at_ms);
 
     // Coalesce consecutive polite events sharing a key.
@@ -479,8 +627,12 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
         .filter(|g| g.last.event.priority() == Priority::Polite)
         .count();
     let mut dropped_polite = 0usize;
+    let mut dropped_sensitive = false;
     let mut summary_at: Option<i64> = None;
-    if polite_total > config.max_polite && config.max_polite > 0 {
+    // `max_polite: 0` means no polite announcement passes
+    // verbatim — all collapse into the summary. It must
+    // not disable rate limiting.
+    if polite_total > config.max_polite {
         let excess = polite_total - config.max_polite;
         let mut seen_polite = 0usize;
         let mut kept: Vec<Group> = Vec::with_capacity(groups.len());
@@ -489,6 +641,7 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
                 seen_polite += 1;
                 if seen_polite <= excess {
                     dropped_polite += group.count;
+                    dropped_sensitive |= group.sensitive;
                     summary_at = Some(group.last.at_ms);
                     continue;
                 }
@@ -513,7 +666,7 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
                 }
             ),
             covers: dropped_polite,
-            involves_sensitive: false,
+            involves_sensitive: dropped_sensitive,
         });
     }
     let mut next_polite_at: Option<i64> = None;
@@ -566,28 +719,35 @@ pub struct FocusAudit {
 }
 
 pub fn audit_focus_order(labels: &[&str]) -> FocusAudit {
-    let bounded = &labels[..labels.len().min(MAX_ANNOUNCE_EVENTS)];
+    // Every label is examined: stopping at a window and
+    // reporting `ok` would bless empty/duplicate stops
+    // beyond it. Reported lists are capped, the verdict
+    // is not.
     let mut empty_labels = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut duplicate_labels: Vec<String> = Vec::new();
-    for (i, label) in bounded.iter().enumerate() {
+    let mut any_empty = false;
+    let mut any_duplicate = false;
+    for (i, label) in labels.iter().enumerate() {
         let clean = sanitize_spoken(label, MAX_ANNOUNCE_CHARS);
         if clean.is_empty() {
-            empty_labels.push(i);
+            any_empty = true;
+            if empty_labels.len() < MAX_ANNOUNCE_EVENTS {
+                empty_labels.push(i);
+            }
             continue;
         }
         let key = clean.to_lowercase();
-        if seen.contains(&key) {
-            if !duplicate_labels.contains(&clean) {
+        if !seen.insert(key) {
+            any_duplicate = true;
+            if duplicate_labels.len() < MAX_ANNOUNCE_EVENTS && !duplicate_labels.contains(&clean) {
                 duplicate_labels.push(clean);
             }
-        } else {
-            seen.push(key);
         }
     }
     FocusAudit {
-        stops: bounded.len(),
-        ok: empty_labels.is_empty() && duplicate_labels.is_empty(),
+        stops: labels.len(),
+        ok: !any_empty && !any_duplicate,
         empty_labels,
         duplicate_labels,
     }

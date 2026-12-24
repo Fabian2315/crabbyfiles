@@ -22,7 +22,7 @@
 //! unsupported-position lists and Morse schedules are all
 //! capped; timing arithmetic is checked.
 
-use crate::model::Entry;
+use crate::model::{looks_sensitive, Entry};
 
 pub const MAX_TRANSCRIBE_BYTES: usize = 65_536;
 pub const MAX_TRANSCRIBE_OUTPUT_CHARS: usize = 262_144;
@@ -69,7 +69,21 @@ impl TranscribeMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for Transcription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transcription")
+            .field("mode", &self.mode)
+            .field("output_bytes", &self.output.len())
+            .field("input_chars", &self.input_chars)
+            .field("output_chars", &self.output_chars)
+            .field("unsupported", &self.unsupported)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Transcription {
     pub mode: TranscribeMode,
     pub output: String,
@@ -124,7 +138,7 @@ fn braille_letter(letter: char) -> Option<u8> {
     Some(dots(spec))
 }
 
-fn braille_punctuation(c: char, grade2: bool) -> Option<u8> {
+fn braille_punctuation(c: char, _grade2: bool) -> Option<u8> {
     let spec: &[u8] = match c {
         ',' => &[2],
         ';' => &[2, 3],
@@ -134,11 +148,13 @@ fn braille_punctuation(c: char, grade2: bool) -> Option<u8> {
         '!' => &[2, 3, 5],
         '\'' => &[3],
         '-' => &[3, 6],
-        // In grade 2 the dots-3-4 cell is the "st"
-        // groupsign, so slash is left unsupported there
-        // rather than colliding.
-        '/' if !grade2 => &[3, 4],
-        '&' if !grade2 => &[1, 2, 3, 4, 6],
+        // The dots-3-4 cell is the grade-2 "st" groupsign
+        // and dots-1-2-3-4-6 is the "and" contraction;
+        // from_braille takes no grade, so emitting either
+        // cell for '/' or '&' would silently read back as
+        // "st"/"and". Both are unsupported in both grades
+        // rather than colliding (proof19).
+        '/' | '&' => return None,
         _ => return None,
     };
     Some(dots(spec))
@@ -232,7 +248,16 @@ pub fn to_braille(text: &str, grade2: bool) -> Result<Transcription, String> {
                         out.push(cell_char(LETTER_SIGN));
                         in_number = false;
                     }
-                    if chars[i].is_ascii_uppercase() {
+                    // An all-caps contraction takes the
+                    // double capital sign, so back-
+                    // translation restores the whole word
+                    // (`THE`, not `The`).
+                    let matched_text = &chars[i..i + word.len()];
+                    if matched_text.len() > 1 && matched_text.iter().all(|c| c.is_ascii_uppercase())
+                    {
+                        out.push(cell_char(CAPITAL_SIGN));
+                        out.push(cell_char(CAPITAL_SIGN));
+                    } else if chars[i].is_ascii_uppercase() {
                         out.push(cell_char(CAPITAL_SIGN));
                     }
                     out.push(cell_char(dots(spec)));
@@ -345,7 +370,7 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
             if in_number {
                 in_number = false;
             }
-            push_cased(&mut out, word, capital_next || capital_word);
+            push_cased(&mut out, word, capital_next, capital_word);
             capital_next = false;
             i += 1;
             continue;
@@ -361,13 +386,13 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
                 out.push(digit);
             } else {
                 in_number = false;
-                push_cased(&mut out, &letter.to_string(), capital_next || capital_word);
+                push_cased(&mut out, &letter.to_string(), capital_next, capital_word);
             }
             capital_next = false;
             i += 1;
             continue;
         }
-        let punct = [',', ';', ':', '.', '?', '!', '\'', '-', '/']
+        let punct = [',', ';', ':', '.', '?', '!', '\'', '-']
             .into_iter()
             .find(|&p| braille_punctuation(p, false) == Some(bits));
         match punct {
@@ -375,6 +400,9 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
                 out.push(p);
                 in_number = false;
                 capital_next = false;
+                // Capital-word state ends at punctuation:
+                // the next word is a new word.
+                capital_word = false;
             }
             None => {
                 unsupported += 1;
@@ -388,7 +416,11 @@ pub fn from_braille(text: &str) -> Result<Transcription, String> {
     finish(TranscribeMode::Unbraille, text, out, unsupported, positions)
 }
 
-fn push_cased(out: &mut String, word: &str, capitalise: bool) {
+fn push_cased(out: &mut String, word: &str, capitalise: bool, all_caps: bool) {
+    if all_caps {
+        out.extend(word.chars().flat_map(|c| c.to_uppercase()));
+        return;
+    }
     if capitalise {
         let mut chars = word.chars();
         if let Some(first) = chars.next() {
@@ -503,11 +535,20 @@ pub fn from_morse(text: &str) -> Result<Transcription, String> {
     let mut out = String::new();
     let mut unsupported = 0usize;
     let mut positions: Vec<usize> = Vec::new();
-    for (word_index, word) in text.split('/').enumerate() {
-        if word_index > 0 && !out.is_empty() {
-            out.push(' ');
+    // Token-aware: a standalone "/" token is the word
+    // separator, while "-..-." is the slash character
+    // itself (splitting on every '/' corrupted it).
+    let mut first_word = true;
+    for token in text.split_whitespace() {
+        if token == "/" {
+            if !first_word && !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            first_word = false;
+            continue;
         }
-        for token in word.split_whitespace() {
+        first_word = false;
+        {
             let found = (0u8..128)
                 .map(|b| b as char)
                 .find(|&c| morse_code(c) == Some(token));
@@ -583,6 +624,18 @@ pub fn morse_timing(
         }
         schedule.push((down, ms));
     };
+    // Unsupported characters change the timing if
+    // silently dropped, and empty input has no schedule
+    // to report ready: refuse both.
+    if text
+        .chars()
+        .any(|c| !c.is_whitespace() && morse_code(c).is_none())
+    {
+        return Err("morse timing input has unsupported characters".into());
+    }
+    if !text.chars().any(|c| morse_code(c).is_some()) {
+        return Err("morse timing input has no encodable characters".into());
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     for (wi, word) in words.iter().enumerate() {
         if wi > 0 {
@@ -882,6 +935,13 @@ fn check_input(text: &str) -> Result<(), String> {
     if text.len() > MAX_TRANSCRIBE_BYTES {
         return Err("transcription input exceeds cap".into());
     }
+    // The text APIs follow the entry wrapper's rule:
+    // transcription must not launder a secret into
+    // another alphabet (or, decoding, back out of one —
+    // `finish` re-checks the output).
+    if looks_sensitive(text) {
+        return Err("refused: sensitive-looking text is never transcribed".into());
+    }
     Ok(())
 }
 
@@ -895,6 +955,9 @@ fn finish(
     let output_chars = output.chars().count();
     if output_chars > MAX_TRANSCRIBE_OUTPUT_CHARS {
         return Err("transcription output exceeds cap".into());
+    }
+    if looks_sensitive(&output) {
+        return Err("refused: transcription would reconstruct sensitive text".into());
     }
     Ok(Transcription {
         mode,

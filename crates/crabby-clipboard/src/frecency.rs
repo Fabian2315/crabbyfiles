@@ -172,7 +172,7 @@ pub fn score_entry(
     weights: &FrecencyWeights,
     now_unix: i64,
 ) -> Option<ScoreFactors> {
-    if entry.is_sensitive() {
+    if entry.is_sensitive() || weights.validate().is_err() {
         return None;
     }
     Some(score_factors(entry, weights, now_unix))
@@ -206,12 +206,33 @@ pub struct RankedEntry {
 }
 
 fn considered(history: &History) -> Vec<&Entry> {
-    history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_FRECENCY_ENTRIES)
-        .collect()
+    // Byte budget charged before the sensitivity scan:
+    // filter-then-take let a forged history scan
+    // megabytes before the entry cap tripped. The walk
+    // stops at the budget (a prefix of the history, like
+    // the other history scans).
+    const MAX_FRECENCY_SCAN_BYTES: usize = 4 << 20;
+    let mut charged = 0usize;
+    let mut out = Vec::new();
+    for entry in &history.entries {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_FRECENCY_SCAN_BYTES
+        {
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
+        if entry.is_sensitive() {
+            continue;
+        }
+        out.push(entry);
+        if out.len() >= MAX_FRECENCY_ENTRIES {
+            break;
+        }
+    }
+    out
 }
 
 fn rank_entries(
@@ -271,7 +292,10 @@ fn token_set(entry: &Entry) -> HashSet<String> {
     entry
         .text
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 2)
+        // Cap token bytes before lowercasing: one giant
+        // token is not a word and must not be copied
+        // whole into the similarity set.
+        .filter(|t| (2..=64).contains(&t.len()))
         .take(MAX_SIMILARITY_TOKENS)
         .map(|t| t.to_ascii_lowercase())
         .collect()
@@ -281,8 +305,12 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let inter = a.intersection(b).count() as f64;
-    let union = a.union(b).count() as f64;
+    // Count the intersection from the smaller set and
+    // derive the union arithmetically; building the
+    // union set per call dominated rank_diverse at caps.
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|t| large.contains(*t)).count() as f64;
+    let union = (a.len() + b.len()) as f64 - inter;
     if union == 0.0 {
         0.0
     } else {
@@ -336,44 +364,54 @@ pub fn rank_diverse(
         .iter()
         .filter_map(|r| by_id.get(&r.id).map(|e| (r.id, token_set(e))))
         .collect();
-    let mut remaining: Vec<&RankedEntry> = ranked.iter().collect();
+    // Incremental max-similarity: each candidate's
+    // similarity to the newest pick is folded in once,
+    // so the whole re-rank is O(pool^2) Jaccard calls.
+    // Recomputing against every picked entry per round
+    // was cubic at the pool/limit caps.
+    let similarity = |a_id: u64, b_id: u64| -> f64 {
+        let token_sim = match (tokens.get(&a_id), tokens.get(&b_id)) {
+            (Some(a), Some(b)) => jaccard(a, b),
+            _ => 0.0,
+        };
+        let kind_sim = match (by_id.get(&a_id), by_id.get(&b_id)) {
+            (Some(a), Some(b)) if a.kind == b.kind => 1.0,
+            _ => 0.0,
+        };
+        0.75 * token_sim + 0.25 * kind_sim
+    };
+    let mut remaining: Vec<usize> = (0..ranked.len()).collect();
+    let mut max_sims: Vec<f64> = vec![0.0; ranked.len()];
     let mut picked: Vec<DiverseRank> = Vec::new();
     while picked.len() < limit.min(MAX_FRECENCY_RANKS) && !remaining.is_empty() {
-        let mut best: Option<(usize, f64, f64)> = None; // idx, mmr, sim
-        for (i, cand) in remaining.iter().enumerate() {
-            let mut max_sim = 0.0f64;
-            for chosen in &picked {
-                let token_sim = match (tokens.get(&cand.id), tokens.get(&chosen.id)) {
-                    (Some(a), Some(b)) => jaccard(a, b),
-                    _ => 0.0,
-                };
-                let kind_sim = match (by_id.get(&cand.id), by_id.get(&chosen.id)) {
-                    (Some(a), Some(b)) if a.kind == b.kind => 1.0,
-                    _ => 0.0,
-                };
-                let sim = 0.75 * token_sim + 0.25 * kind_sim;
-                if sim > max_sim {
-                    max_sim = sim;
-                }
-            }
-            let mmr = lambda * (cand.score / max_score) - (1.0 - lambda) * max_sim;
+        let mut best: Option<(usize, f64)> = None; // position in remaining, mmr
+        for (pos, &idx) in remaining.iter().enumerate() {
+            let cand = &ranked[idx];
+            let mmr = lambda * (cand.score / max_score) - (1.0 - lambda) * max_sims[idx];
             let better = match best {
                 None => true,
-                Some((_, best_mmr, _)) => mmr > best_mmr,
+                Some((_, best_mmr)) => mmr > best_mmr,
             };
             if better {
-                best = Some((i, mmr, max_sim));
+                best = Some((pos, mmr));
             }
         }
-        let (idx, mmr, sim) = best.expect("remaining non-empty");
-        let cand = remaining.remove(idx);
+        let (pos, mmr) = best.expect("remaining non-empty");
+        let idx = remaining.remove(pos);
+        let cand = &ranked[idx];
         picked.push(DiverseRank {
             id: cand.id,
             rank: picked.len() + 1,
             score: cand.score,
             mmr,
-            max_similarity: sim,
+            max_similarity: max_sims[idx],
         });
+        for &other in &remaining {
+            let sim = similarity(ranked[other].id, cand.id);
+            if sim > max_sims[other] {
+                max_sims[other] = sim;
+            }
+        }
     }
     Ok(picked)
 }
@@ -537,8 +575,11 @@ pub fn staleness_report(
         })
         .collect();
     candidates.sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then(a.id.cmp(&b.id)));
-    candidates.truncate(MAX_FRECENCY_RANKS);
+    // Total over every candidate, not only the listed
+    // page: truncating first silently under-reported
+    // reclaimable bytes (proof19).
     let candidate_bytes = candidates.iter().map(|c| c.bytes as u64).sum();
+    candidates.truncate(MAX_FRECENCY_RANKS);
     Ok(StalenessReport {
         candidates,
         candidate_bytes,

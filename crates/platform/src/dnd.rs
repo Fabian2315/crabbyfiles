@@ -56,12 +56,33 @@ pub const MAX_DROP_PATH_BYTES: usize = 32 * 1024;
 pub const MAX_MIME_BYTES: usize = 256;
 
 pub fn accepts_type(mime: &str) -> bool {
-    // Mime types are case-insensitive and may carry parameters
-    // (`text/plain;charset=utf-8`); compare the essence only.
-    let essence = mime.split(';').next().unwrap_or("").trim();
-    ACCEPTED_TYPES
+    // Mime types are case-insensitive and may carry one
+    // parameter (`text/plain;charset=utf-8`). The essence is
+    // exact (a padded spelling is a different offer, proof149)
+    // and the only parameter we can honour is a utf-8 charset:
+    // a foreign/malformed charset must not be decoded as the
+    // UTF-8 payload we read.
+    let mut parts = mime.split(';');
+    let essence = parts.next().unwrap_or("");
+    if !ACCEPTED_TYPES
         .iter()
         .any(|t| t.eq_ignore_ascii_case(essence))
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(param) => {
+            if parts.next().is_some() {
+                return false;
+            }
+            let param = param.strip_prefix(' ').unwrap_or(param);
+            let Some((name, value)) = param.split_once('=') else {
+                return false;
+            };
+            name.eq_ignore_ascii_case("charset") && value.eq_ignore_ascii_case("utf-8")
+        }
+    }
 }
 
 // ---- XDND ClientMessage codecs -------------------------------------------
@@ -194,6 +215,22 @@ pub fn negotiate_action(suggested: Option<DropAction>, ctrl: bool, shift: bool) 
 /// and decoded NUL/control characters reject the whole path
 /// instead of lossily inventing a different one (a path with an
 /// embedded NUL or newline must never reach file operations).
+pub(crate) fn is_format_char(c: char) -> bool {
+    // Canonical extended set (proof93/94/95 parity): the narrower
+    // list let Mongolian separators, Hangul fillers, deprecated
+    // formats, tag chars and variation-selector supplement spoof
+    // an identity past this check.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -209,7 +246,7 @@ fn percent_decode(s: &str) -> Option<String> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    if decoded.chars().any(|c| c.is_control()) {
+    if decoded.chars().any(|c| c.is_control() || is_format_char(c)) {
         return None;
     }
     Some(decoded)
@@ -219,7 +256,7 @@ fn percent_encode_path(s: &str) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 out.push(b as char)
             }
             _ => out.push_str(&format!("%{b:02X}")),
@@ -239,7 +276,11 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
         if out.len() >= MAX_DROP_PATHS {
             break;
         }
-        let line = line.trim_end_matches('\r').trim();
+        let line = line.trim_end_matches('\r');
+        // Padded lines are not canonical uri-list entries.
+        if line != line.trim() {
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') || line.len() > MAX_DROP_PATH_BYTES {
             continue;
         }
@@ -264,16 +305,70 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                 && rest.as_bytes()[9] == b'/'
             {
                 &rest[9..]
+            } else if cfg!(windows) {
+                // file://server/share is a UNC path on Windows.
+                match rest.split_once('/') {
+                    Some((host, tail)) if !host.is_empty() => {
+                        if let Some(decoded) = percent_decode(&format!("{host}/{tail}")) {
+                            if decoded.len() <= MAX_DROP_PATH_BYTES {
+                                let p =
+                                    PathBuf::from(format!("\\\\{}", decoded.replace('/', "\\")));
+                                if !out.contains(&p) {
+                                    out.push(p);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
             } else {
                 continue; // remote host
             };
             if let Some(decoded) = percent_decode(path) {
-                if decoded.starts_with('/') && decoded.len() <= MAX_DROP_PATH_BYTES {
-                    out.push(PathBuf::from(decoded));
+                // `//host/share` (raw or %2F-encoded) is a UNC /
+                // remote shape smuggled past the empty-host check,
+                // never a local path.
+                if decoded.starts_with('/')
+                    && !decoded.starts_with("//")
+                    && decoded.len() <= MAX_DROP_PATH_BYTES
+                {
+                    // /C:/... is a Windows drive path in URI form.
+                    let b = decoded.as_bytes();
+                    if b.len() >= 4
+                        && b[1].is_ascii_alphabetic()
+                        && (b[2] == b':' || b[2] == b'|')
+                        && b[3] == b'/'
+                    {
+                        let p = PathBuf::from(format!(
+                            "{}:{}",
+                            b[1] as char,
+                            decoded[3..].replace('/', "\\")
+                        ));
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    } else {
+                        let p = PathBuf::from(decoded);
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
                 }
             }
-        } else if line.starts_with('/') && !line.chars().any(|c| c.is_control()) {
-            out.push(PathBuf::from(line)); // plain path fallback (text/plain)
+        } else if ((line.starts_with('/') && (cfg!(windows) || !line.starts_with("//")))
+            || (cfg!(windows)
+                && (line.starts_with("\\\\")
+                    || (line.len() >= 3
+                        && line.as_bytes()[0].is_ascii_alphabetic()
+                        && line.as_bytes()[1] == b':'
+                        && matches!(line.as_bytes()[2], b'\\' | b'/')))))
+            && !line.chars().any(|c| c.is_control() || is_format_char(c))
+        {
+            let p = PathBuf::from(line); // plain path fallback (text/plain)
+            if !out.contains(&p) {
+                out.push(p);
+            }
         }
     }
     out
@@ -287,16 +382,36 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
     // (correctly) read as a remote host. Skip those, NUL-bearing
     // and oversize entries, and cap the list.
     for p in paths.iter().take(MAX_DROP_PATHS) {
-        let text = p.to_string_lossy();
-        if !p.is_absolute() || text.contains('\0') || text.len() > MAX_DROP_PATH_BYTES {
+        // Non-UTF-8 paths would lossy-rewrite to a different file
+        // identity; control/format chars encode into entries a
+        // strict receiver (including ours) refuses. Skip both.
+        let Some(text) = p.to_str() else { continue };
+        if !p.is_absolute()
+            || text.len() > MAX_DROP_PATH_BYTES
+            || text.chars().any(|c| c.is_control() || is_format_char(c))
+        {
             continue;
         }
-        let encoded = percent_encode_path(&text);
-        if out.len() + encoded.len() + 9 > MAX_URI_LIST_BYTES {
+        // Windows shapes: C:\\a b -> file:///C:/a%20b and
+        // \\\\srv\\share -> file://srv/share. Percent-encoding the
+        // raw text would bury the drive colon/backslashes as
+        // %3A/%5C and no receiver could read it back.
+        let uri_path = if let Some(rest) = text.strip_prefix("\\\\") {
+            percent_encode_path(&rest.replace('\\', "/"))
+        } else if text.len() >= 3
+            && text.as_bytes()[0].is_ascii_alphabetic()
+            && text.as_bytes()[1] == b':'
+            && matches!(text.as_bytes()[2], b'\\' | b'/')
+        {
+            format!("/{}", percent_encode_path(&text.replace('\\', "/")))
+        } else {
+            percent_encode_path(&text)
+        };
+        if out.len() + uri_path.len() + 9 > MAX_URI_LIST_BYTES {
             break;
         }
         out.push_str("file://");
-        out.push_str(&encoded);
+        out.push_str(&uri_path);
         out.push_str("\r\n");
     }
     out
@@ -542,7 +657,9 @@ impl WaylandDragSource {
         // A peer-supplied mime is stored verbatim; cap it and
         // refuse control characters rather than echoing them into
         // logs/UI later.
-        let mime = mime.filter(|m| m.len() <= MAX_MIME_BYTES && !m.chars().any(|c| c.is_control()));
+        let mime = mime.filter(|m| {
+            m.len() <= MAX_MIME_BYTES && !m.chars().any(|c| c.is_control() || is_format_char(c))
+        });
         self.target_mime = mime.map(str::to_owned);
         self.phase = if mime.is_some() {
             WaylandDragPhase::Targeted
@@ -614,9 +731,15 @@ mod tests {
 
     #[test]
     fn uri_list_round_trip() {
+        #[cfg(not(windows))]
         let paths = vec![
             PathBuf::from("/home/user/My Documents/report #1.pdf"),
             PathBuf::from("/tmp/a+b.txt"),
+        ];
+        #[cfg(windows)]
+        let paths = vec![
+            PathBuf::from(r"C:\Users\user\My Documents\report #1.pdf"),
+            PathBuf::from(r"C:\tmp\a+b.txt"),
         ];
         let encoded = encode_uri_list(&paths);
         assert!(encoded.contains("%20") && encoded.contains("%23"));
@@ -626,10 +749,17 @@ mod tests {
     #[test]
     fn parse_skips_comments_and_remote() {
         let data = "# comment\r\nfile:///tmp/x.txt\r\nfile://otherhost/share/y\r\nhttps://example.com/z\r\n/plain/path\r\n";
-        assert_eq!(
-            parse_uri_list(data),
-            vec![PathBuf::from("/tmp/x.txt"), PathBuf::from("/plain/path")]
-        );
+        // A file:// host is a remote host on Unix (skipped)
+        // and a UNC share on Windows (kept as \\host\\share).
+        #[cfg(not(windows))]
+        let expected = vec![PathBuf::from("/tmp/x.txt"), PathBuf::from("/plain/path")];
+        #[cfg(windows)]
+        let expected = vec![
+            PathBuf::from("/tmp/x.txt"),
+            PathBuf::from(r"\\otherhost\share\y"),
+            PathBuf::from("/plain/path"),
+        ];
+        assert_eq!(parse_uri_list(data), expected);
         assert_eq!(
             parse_uri_list("file://localhost/tmp/a"),
             vec![PathBuf::from("/tmp/a")]
@@ -812,11 +942,24 @@ mod tests {
 
     #[test]
     fn uri_list_hostile_inputs() {
-        // Remote / lookalike hosts never become local paths.
-        assert!(parse_uri_list("file://evil.example/etc/passwd\r\n").is_empty());
-        assert!(parse_uri_list("file://localhostevil/etc/passwd\r\n").is_empty());
+        // Remote / lookalike hosts never become local paths
+        // on Unix. On Windows a file:// host is by definition
+        // a UNC share, so it stays an explicitly remote
+        // \\host\\share path, never a local one.
+        #[cfg(not(windows))]
+        {
+            assert!(parse_uri_list("file://evil.example/etc/passwd\r\n").is_empty());
+            assert!(parse_uri_list("file://localhostevil/etc/passwd\r\n").is_empty());
+            assert!(
+                parse_uri_list("file://\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}/etc/passwd\r\n").is_empty()
+            );
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            parse_uri_list("file://evil.example/etc/passwd\r\n"),
+            vec![PathBuf::from(r"\\evil.example\etc\passwd")]
+        );
         assert!(parse_uri_list("file://localhost\r\n").is_empty());
-        assert!(parse_uri_list("file://\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}/etc/passwd\r\n").is_empty());
         assert_eq!(
             parse_uri_list("file://LOCALHOST/tmp/a%20b\r\n"),
             vec![PathBuf::from("/tmp/a b")]
@@ -833,11 +976,18 @@ mod tests {
         }
         // Caps: oversize payload and path count.
         assert!(parse_uri_list(&"x".repeat(MAX_URI_LIST_BYTES + 1)).is_empty());
-        let many = "file:///tmp/a\r\n".repeat(MAX_DROP_PATHS + 50);
+        // Unique paths (duplicates de-duplicate, proof64).
+        let many: String = (0..MAX_DROP_PATHS + 50)
+            .map(|i| format!("file:///tmp/a{i}\r\n"))
+            .collect();
         assert_eq!(parse_uri_list(&many).len(), MAX_DROP_PATHS);
         // Encode skips relative paths (would read as remote host).
-        let encoded = encode_uri_list(&[PathBuf::from("relative/x"), PathBuf::from("/tmp/ok")]);
-        assert_eq!(parse_uri_list(&encoded), vec![PathBuf::from("/tmp/ok")]);
+        #[cfg(not(windows))]
+        let ok = PathBuf::from("/tmp/ok");
+        #[cfg(windows)]
+        let ok = PathBuf::from(r"C:\tmp\ok");
+        let encoded = encode_uri_list(&[PathBuf::from("relative/x"), ok.clone()]);
+        assert_eq!(parse_uri_list(&encoded), vec![ok]);
         assert!(accepts_type("Text/Plain; charset=utf-8"));
         assert!(!accepts_type("text/html"));
     }
@@ -852,5 +1002,189 @@ mod tests {
         assert!(drag.on_drop_performed());
         assert_eq!(drag.on_finished(), Some(true));
         assert_eq!(drag.on_cancelled(), None); // verdict given once
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_uri_list_format_chars_and_padding_refused() {
+        assert!(parse_uri_list("file:///tmp/%E2%80%AEevil\r\n").is_empty());
+        assert!(parse_uri_list("/tmp/\u{202e}evil\n").is_empty());
+        assert!(parse_uri_list("  file:///tmp/a  \n").is_empty());
+        assert_eq!(
+            parse_uri_list("file:///tmp/a\r\n"),
+            vec![PathBuf::from("/tmp/a")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof52_tests {
+    use super::*;
+    #[test]
+    fn proof52_uri_list_double_slash_remote_bypass_refused() {
+        // Empty-host file URI whose path is //host/share is a UNC /
+        // remote shape, not a local path; same for encoded slashes
+        // and the plain-path fallback.
+        #[cfg(not(windows))]
+        {
+            assert!(parse_uri_list("file:////evil.example/share/x\r\n").is_empty());
+            assert!(parse_uri_list("file:///%2F%2Fevil.example/share\r\n").is_empty());
+            assert!(parse_uri_list("//evil.example/share/x\n").is_empty());
+            assert_eq!(
+                parse_uri_list("file:///tmp/ok\r\n"),
+                vec![PathBuf::from("/tmp/ok")]
+            );
+        }
+    }
+    #[test]
+    fn proof52_encode_uri_list_skips_unroundtrippable_paths() {
+        // Control/format chars percent-encode into entries our own
+        // parser refuses; non-UTF-8 lossy-rewrites to a different
+        // file identity. Both must be skipped, not emitted.
+        #[cfg(not(windows))]
+        {
+            let ok = PathBuf::from("/tmp/ok");
+            let mut paths = vec![
+                PathBuf::from("/tmp/a\nb"),
+                PathBuf::from("/tmp/\u{202e}evil"),
+                ok.clone(),
+            ];
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                paths.push(PathBuf::from(std::ffi::OsString::from_vec(
+                    b"/tmp/\xff".to_vec(),
+                )));
+            }
+            assert_eq!(parse_uri_list(&encode_uri_list(&paths)), vec![ok]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_uri_list_format_and_duplicates() {
+        let payload = "file:///tmp/a%20b\r\nfile:///tmp/a%20b\r\nfile:///tmp/%e2%81%a1evil\r\n/tmp/\u{3164}evil\n/tmp/ok\n";
+        assert_eq!(
+            parse_uri_list(payload),
+            vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/ok")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof96_tests {
+    use super::*;
+    #[test]
+    fn proof96_canonical_extended_format_set() {
+        // Narrow set missed these canonical (proof93/94/95) spoof chars.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_format_char(c), "{c:?} must be refused/stripped");
+        }
+        assert!(!is_format_char('a'));
+    }
+}
+
+#[cfg(test)]
+mod proof104_tests {
+    use super::*;
+    #[test]
+    fn proof104_on_target_mime_format_spoof_refused() {
+        // Peer mime with invisible format chars was stored verbatim
+        // (is_control-only) and echoed into logs/UI as a willing target.
+        for mime in [
+            "text/\u{034f}plain",
+            "text/plain\u{e0041}",
+            "text/\u{202e}plain",
+        ] {
+            let mut drag = WaylandDragSource::new();
+            assert!(drag.on_target(Some(mime)));
+            assert_eq!(drag.target_mime(), None, "{mime:?} must not be stored");
+        }
+        let mut drag = WaylandDragSource::new();
+        assert!(drag.on_target(Some("text/plain")));
+        assert_eq!(drag.target_mime(), Some("text/plain"));
+    }
+}
+
+#[cfg(test)]
+mod proof110_tests {
+    use super::*;
+    #[test]
+    fn proof110_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_char(c), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_accepts_type_exact_params() {
+        // Pins: bare types and a single utf-8 charset parameter
+        // (case-insensitive type/parameter spelling is the MIME
+        // grammar, not repair).
+        assert!(accepts_type("text/uri-list"));
+        assert!(accepts_type("Text/Plain; charset=utf-8"));
+        assert!(accepts_type("text/plain;charset=UTF-8"));
+        // Padded / NBSP essences are not the offered type, and a
+        // foreign or malformed charset must not be read as the
+        // UTF-8 payload we decode.
+        for mime in [
+            " text/plain",
+            "text/plain ",
+            "text/plain\u{a0}",
+            "text/plain ; charset=utf-8",
+            "text/plain;",
+            "text/plain; charset",
+            "text/plain; charset=",
+            "text/plain; charset=iso-8859-1",
+            "text/plain; charset=\"utf-8\"",
+            "text/plain; charset=utf-8; charset=utf-8",
+            "text/plain; foo=bar",
+            "text/uri-list; charset=iso-8859-1",
+        ] {
+            assert!(!accepts_type(mime), "{mime:?} must be refused");
+        }
     }
 }

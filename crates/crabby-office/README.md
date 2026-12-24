@@ -4,7 +4,32 @@ Writer, Sheets and Slides in one window on the Crabby UI engine —
 pure Rust, no webview, no telemetry. Real document, spreadsheet
 and presentation models (not a viewer): rich-text paragraphs with
 styles/lists/tables, a formula engine with 40+ functions including
-the `*IFS` family and XLOOKUP/XMATCH, and decks with layouts,
+the `*IFS` family, XLOOKUP/XMATCH and
+TEXTBEFORE/TEXTAFTER/VALUETOTEXT/ARRAYTOTEXT and
+REGEXTEST/REGEXEXTRACT/REGEXREPLACE and
+GROUPBY/PIVOTBY/PERCENTOF and the
+LET/LAMBDA/MAP/REDUCE/SCAN/BYROW/BYCOL/MAKEARRAY family and
+the securities/bond family (DAYS360/YEARFRAC, COUP*,
+ACCRINT/PRICE/YIELD/DURATION, DISC/TBILL*, ODDF*/ODDL*
+odd-coupon, AMORLINC/AMORDEGRC) and the
+probability-distribution family (NORM/LOGNORM/EXPON/
+WEIBULL/BINOM/POISSON/HYPGEOM/NEGBINOM/GAMMA/BETA/
+CHISQ/F/T distributions with inverses, CONFIDENCE.*,
+ERF/ERFC, plus legacy NORMSDIST/CHIDIST/TDIST-style
+names),
+odd-coupon, AMORLINC/AMORDEGRC), the Bessel +
+bitwise engineering family (BESSELI/J/K/Y,
+BITAND/BITOR/BITXOR/BITLSHIFT/BITRSHIFT) and the
+text + information completion (ASC/DBCS/JIS, BAHTTEXT,
+NUMBERVALUE, PHONETIC, CELL, ERROR.TYPE, INFO, ISERR,
+ISEVEN, ISODD, SHEET, SHEETS),
+and decks with layouts,
+REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the
+COMPLEX/IM* complex-number family, and decks with layouts,
+REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the engineering
+base-conversion + CONVERT family, the complete Math & Trig
+category (SUBTOTAL/AGGREGATE/MUNIT, BASE/DECIMAL,
+precise rounding, reciprocal trig), and decks with layouts,
 shapes, speaker notes and presenter view.
 
 Formats: imports `.docx` / `.xlsx` / `.pptx` and `.odt` / `.ods` /
