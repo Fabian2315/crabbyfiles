@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**3129 screenshots.** Paint fractional-scale QA added six demo-artwork captures at 125% and 150% from `b1d8dbc7` on Linux/X11. Paint now has 84 indexed screenshots. All six default-window captures were visually checked, with no clipped or overlapping UI text observed.
+**3141 screenshots.** Paint fractional-scale QA added six demo-artwork captures at 125% and 150% from `b1d8dbc7` on Linux/X11. Paint now has 84 indexed screenshots. All six default-window captures were visually checked, with no clipped or overlapping UI text observed.
 **3135 screenshots.** Arabic and German Files and Settings → About QA added 12 Light/Dark/Glass captures on 2026-12-24 ([#775](https://github.com/crabbyfiles/crabbyfiles/issues/775)).
 
 Previously **3123 screenshots.** Mail fractional-scale QA added six demo inbox captures at 125% and 150% from `45c79b50` on Linux/X11. Mail now has 145 indexed screenshots.
