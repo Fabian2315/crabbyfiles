@@ -867,7 +867,9 @@ pub fn gamma_pdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
         let (ln_z, bracket) = if d.abs() < 0.01 {
             (
                 d.ln_1p(),
-                -d * d * (0.5 + d * (-1.0 / 3.0 + d * (0.25 + d * (-0.2 + d * (1.0 / 6.0 - d / 7.0))))),
+                -d * d
+                    * (0.5
+                        + d * (-1.0 / 3.0 + d * (0.25 + d * (-0.2 + d * (1.0 / 6.0 - d / 7.0))))),
             )
         } else {
             (ln_z, ln_z - d)
