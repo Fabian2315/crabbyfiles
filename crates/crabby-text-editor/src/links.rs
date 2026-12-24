@@ -202,10 +202,17 @@ impl LinkReport {
     /// Resolve a reference/footnote label to its definition
     /// target (first definition wins, as in Markdown).
     pub fn resolve(&self, label: &str) -> Option<&str> {
+        // Reference definitions win over footnote definitions
+        // sharing a label (proof13).
+        self.resolve_kind(label, false)
+            .or_else(|| self.resolve_kind(label, true))
+    }
+
+    fn resolve_kind(&self, label: &str, footnote: bool) -> Option<&str> {
         let want = normalize_label(label);
         self.definitions
             .iter()
-            .find(|d| d.label == want)
+            .find(|d| d.label == want && d.footnote == footnote)
             .map(|d| d.target.as_str())
     }
 
@@ -215,7 +222,12 @@ impl LinkReport {
         if let Some(t) = &link.target {
             return Some(t.as_str());
         }
-        link.label.as_deref().and_then(|l| self.resolve(l))
+        // A reference use must not resolve to a footnote
+        // definition (or vice versa): the scanner keys
+        // definitions by (label, footnote) (proof13).
+        link.label
+            .as_deref()
+            .and_then(|l| self.resolve_kind(l, link.kind == LinkKind::FootnoteUse))
     }
 
     pub fn diagnostics_of(&self, kind: LinkDiagKind) -> usize {
@@ -223,7 +235,9 @@ impl LinkReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.stats.diagnostics == 0
+        // A truncated audit never examined the tail, so it
+        // cannot claim the document is clean.
+        !self.truncated && self.stats.diagnostics == 0
     }
 }
 
@@ -246,17 +260,98 @@ pub fn normalize_label(label: &str) -> String {
     out
 }
 
+/// Decode the forms CommonMark decodes in a link
+/// destination before it becomes an href: backslash escapes
+/// of ASCII punctuation and character references
+/// (`javascript&#58;`, `javascript\:`). Classifying the raw
+/// spelling reported both as clean relative paths (proof13).
+fn decode_destination(target: &str) -> String {
+    let mut out = String::with_capacity(target.len());
+    let mut chars = target.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek() {
+                Some(&next) if next.is_ascii_punctuation() => {
+                    out.push(next);
+                    chars.next();
+                }
+                _ => out.push('\\'),
+            },
+            '&' => {
+                let rest: String = chars.clone().take(12).collect();
+                let decoded = rest.find(';').and_then(|semi| {
+                    let body = &rest[..semi];
+                    let value = if let Some(hex) =
+                        body.strip_prefix("#x").or_else(|| body.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else if let Some(dec) = body.strip_prefix('#') {
+                        dec.parse::<u32>().ok()
+                    } else {
+                        match body {
+                            "colon" => Some(':' as u32),
+                            "Tab" => Some('\t' as u32),
+                            "NewLine" => Some('\n' as u32),
+                            "sol" => Some('/' as u32),
+                            "bsol" => Some('\\' as u32),
+                            "amp" => Some('&' as u32),
+                            "lt" => Some('<' as u32),
+                            "gt" => Some('>' as u32),
+                            "quot" => Some('"' as u32),
+                            "apos" => Some('\'' as u32),
+                            _ => None,
+                        }
+                    }?;
+                    char::from_u32(value).map(|ch| (ch, semi + 1))
+                });
+                match decoded {
+                    Some((ch, consumed)) => {
+                        out.push(ch);
+                        for _ in 0..consumed {
+                            chars.next();
+                        }
+                    }
+                    None => out.push('&'),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Classify a link target.
 pub fn classify_target(target: &str) -> TargetKind {
-    let t = target.trim();
+    // Browsers strip leading C0/space and remove tab/LF/CR
+    // anywhere in a URL before scheme parsing, so
+    // `java\tscript:` and `\u{1}javascript:` execute as
+    // javascript:. Classify the cleaned form, not the raw.
+    let decoded = decode_destination(target);
+    let cleaned: String = decoded
+        .trim_start_matches(|c: char| (c as u32) <= 0x20)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let t = cleaned.trim();
     if t.is_empty() {
         return TargetKind::Empty;
     }
     if t.starts_with('#') {
         return TargetKind::Anchor;
     }
+    if t.starts_with("//") {
+        // Protocol-relative: inherits the page scheme, points
+        // at an external host.
+        return TargetKind::Web;
+    }
     if t.starts_with('/') || t.starts_with("\\\\") {
         return TargetKind::AbsolutePath;
+    }
+    // Bare `www.` before scheme parsing: the port colon in
+    // `www.example.com:8080/x` otherwise made the host a
+    // scheme (`OtherScheme`, no host) (proof15 review).
+    if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
+        return TargetKind::Web;
     }
     if let Some(colon) = t.find(':') {
         let scheme = &t[..colon];
@@ -277,9 +372,6 @@ pub fn classify_target(target: &str) -> TargetKind {
                 _ => TargetKind::OtherScheme,
             };
         }
-    }
-    if t.to_ascii_lowercase().starts_with("www.") {
-        return TargetKind::Web;
     }
     if looks_like_email(t) {
         return TargetKind::Email;
@@ -321,24 +413,84 @@ pub fn looks_like_email(s: &str) -> bool {
 }
 
 /// The host of a web target (`https://user@host:port/path` →
-/// `host`), lowercased; `None` for non-web targets.
+/// `host`), lowercased; `None` for non-web targets. Only the
+/// schemes [`classify_target`] calls Web (http/https/ftp,
+/// protocol-relative, bare `www.`) have a host here: any
+/// `scheme://` used to yield one, so `javascript://…` and
+/// `file://host/…` polluted the external-host census, IPv6
+/// literals returned `"["`, and authorities with spaces or
+/// non-numeric ports were reported verbatim (proof15).
 pub fn host_of(target: &str) -> Option<String> {
-    let t = target.trim();
+    if classify_target(target) != TargetKind::Web {
+        return None;
+    }
+    let decoded = decode_destination(target);
+    let cleaned: String = decoded
+        .trim_start_matches(|c: char| (c as u32) <= 0x20)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let t = cleaned.trim();
+    // The bare-target fallback is `www.`-only: a scheme
+    // target without `://` (`https:/example.com`,
+    // `https:\\example.com`, `ftp:/x`) has no authority,
+    // and falling through parsed the scheme itself as the
+    // host (`https`, empty port) (proof15 review).
     let rest = if let Some(idx) = t.find("://") {
         &t[idx + 3..]
-    } else if t.to_ascii_lowercase().starts_with("www.") {
+    } else if let Some(rest) = t.strip_prefix("//") {
+        rest
+    } else if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
         t
     } else {
         return None;
     };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?;
-    let host = authority.split(':').next()?.trim().to_ascii_lowercase();
-    if host.is_empty() || host.len() > 253 {
-        None
-    } else {
-        Some(host)
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let authority = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => {
+            if userinfo.is_empty() {
+                return None;
+            }
+            hostport
+        }
+        None => authority,
+    };
+    let valid_port = |port: &str| {
+        port.is_empty()
+            || (port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u32>().is_ok_and(|n| n <= 65_535))
+    };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']')?;
+        let port_ok = tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port);
+        let host_ok = !host.is_empty()
+            && host.len() <= 45
+            && host.contains(':')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+        return (host_ok && port_ok).then(|| host.to_ascii_lowercase());
     }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| !valid_port(p)) {
+        return None;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+    let labels_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        });
+    labels_ok.then_some(host)
 }
 
 /// Every `%` must be followed by two hex digits.
@@ -372,6 +524,15 @@ fn truncate_bytes(s: &str, cap: usize) -> String {
 /// Trim sentence punctuation and unbalanced closers from the
 /// end of a bare URL, renderer-style.
 fn trim_bare_url(url: &str) -> &str {
+    // Bracket counts precomputed once and decremented as
+    // closers trim: recounting over the whole URL per trimmed
+    // char was quadratic on closer-flood URLs.
+    let count = |c: char| url.matches(c).count();
+    let (mut paren, mut bracket, mut brace) = (
+        (count('('), count(')')),
+        (count('['), count(']')),
+        (count('{'), count('}')),
+    );
     let mut end = url.len();
     loop {
         if end == 0 {
@@ -380,14 +541,20 @@ fn trim_bare_url(url: &str) -> &str {
         let last = url[..end].chars().next_back().unwrap();
         let trim = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '…' => true,
-            ')' => url[..end].matches(')').count() > url[..end].matches('(').count(),
-            ']' => url[..end].matches(']').count() > url[..end].matches('[').count(),
-            '}' => url[..end].matches('}').count() > url[..end].matches('{').count(),
+            ')' => paren.1 > paren.0,
+            ']' => bracket.1 > bracket.0,
+            '}' => brace.1 > brace.0,
             '>' => true,
             _ => false,
         };
         if !trim {
             break;
+        }
+        match last {
+            ')' => paren.1 -= 1,
+            ']' => bracket.1 -= 1,
+            '}' => brace.1 -= 1,
+            _ => {}
         }
         end -= last.len_utf8();
     }
@@ -526,7 +693,11 @@ fn closing_bracket(line: &str, open: usize) -> Option<usize> {
     let b = line.as_bytes();
     let mut depth = 0usize;
     let mut i = open;
-    while i < b.len() {
+    // Bound the search: stored link text/labels are far
+    // shorter than this, and an unbounded scan per '[' is
+    // quadratic on bracket-flood lines.
+    let limit = (open + 8192).min(b.len());
+    while i < limit {
         match b[i] {
             b'\\' => i += 1,
             b'[' => depth += 1,
@@ -545,8 +716,15 @@ fn closing_bracket(line: &str, open: usize) -> Option<usize> {
 
 /// Parse `(target "title")` starting at the `(` byte index.
 /// Returns (target, index just past `)`).
-fn parse_inline_target(line: &str, open: usize) -> Option<(String, usize)> {
-    let b = line.as_bytes();
+fn parse_inline_target(line: &str, open: usize) -> Option<(String, usize, bool)> {
+    // Bounded window: scanning/allocating to EOL per '[' was
+    // quadratic with allocation churn on bracket floods. A
+    // target past the stored cap is truncated (flagged, so
+    // the audit cannot report clean on a target it only
+    // partly checked); a construct past the window is not
+    // recognised as a link.
+    let limit = (open + MAX_TARGET_BYTES + 4096).min(line.len());
+    let b = &line.as_bytes()[..limit];
     let mut i = open + 1;
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
         i += 1;
@@ -554,7 +732,7 @@ fn parse_inline_target(line: &str, open: usize) -> Option<(String, usize)> {
     let target;
     if i < b.len() && b[i] == b'<' {
         // Angle-bracketed target may contain spaces.
-        let close = line[i..].find('>')? + i;
+        let close = line[i..limit].find('>')? + i;
         target = line[i + 1..close].to_string();
         i = close + 1;
     } else {
@@ -575,7 +753,15 @@ fn parse_inline_target(line: &str, open: usize) -> Option<(String, usize)> {
             }
             i += 1;
         }
-        target = line[start..i].replace("\\(", "(").replace("\\)", ")");
+        if i >= b.len() && limit < line.len() {
+            return None;
+        }
+        let raw = &line[start..i];
+        target = if raw.contains('\\') {
+            raw.replace("\\(", "(").replace("\\)", ")")
+        } else {
+            raw.to_string()
+        };
     }
     // Optional title, then the closing paren.
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
@@ -599,7 +785,8 @@ fn parse_inline_target(line: &str, open: usize) -> Option<(String, usize)> {
         }
     }
     if i < b.len() && b[i] == b')' {
-        Some((truncate_bytes(&target, MAX_TARGET_BYTES), i + 1))
+        let truncated = target.len() > MAX_TARGET_BYTES;
+        Some((truncate_bytes(&target, MAX_TARGET_BYTES), i + 1, truncated))
     } else {
         None
     }
@@ -652,6 +839,9 @@ fn parse_definition(sc: &mut Scanner, line: &str, line_no: usize) -> bool {
     } else {
         after.split_whitespace().next().unwrap_or("").to_string()
     };
+    if target.len() > MAX_TARGET_BYTES {
+        sc.report.truncated = true;
+    }
     sc.push_definition(LinkDefinition {
         label: normalize_label(raw_label),
         target: truncate_bytes(&target, MAX_TARGET_BYTES),
@@ -666,8 +856,9 @@ fn parse_definition(sc: &mut Scanner, line: &str, line_no: usize) -> bool {
 fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
     let b = line.as_bytes();
     let mut i = 0usize;
-    // Inline code spans: a run of backticks opens a span closed
-    // by an equal-length run. Track the open run length.
+    let mut col_cache = (0usize, 0usize); // (byte idx, chars before it)
+                                          // Inline code spans: a run of backticks opens a span closed
+                                          // by an equal-length run. Track the open run length.
     let mut code_run = 0usize;
     while i < b.len() {
         let c = b[i];
@@ -702,7 +893,12 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
             i += line[i..].chars().next().map_or(1, |ch| ch.len_utf8());
             continue;
         }
-        let col = line[..i].chars().count() + 1;
+        // Char column, tracked incrementally: recounting the
+        // line prefix per character was quadratic on long
+        // (minified/base64) lines. `i` only moves forward.
+        col_cache.1 += line[col_cache.0..i].chars().count();
+        col_cache.0 = i;
+        let col = col_cache.1 + 1;
 
         // Image or link: ![...](...) / [...](...) / [...][...]
         let is_image = c == b'!' && i + 1 < b.len() && b[i + 1] == b'[';
@@ -731,7 +927,11 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
                     }
                 }
                 if after < b.len() && b[after] == b'(' {
-                    if let Some((target, end)) = parse_inline_target(line, after) {
+                    if let Some((target, end, target_truncated)) = parse_inline_target(line, after)
+                    {
+                        if target_truncated {
+                            sc.report.truncated = true;
+                        }
                         sc.push_link(Link {
                             kind: if is_image {
                                 LinkKind::Image
@@ -783,7 +983,12 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
 
         // Autolink <https://…> / <name@example.com>
         if c == b'<' {
-            if let Some(rel) = line[i..].find('>') {
+            // Bounded: an autolink target longer than the
+            // stored cap is not recognised, and searching to
+            // EOL per '<' is quadratic on angle-flood lines.
+            let window_end = (i + MAX_TARGET_BYTES + 64).min(line.len());
+            let window = &line[i..window_end];
+            if let Some(rel) = window.find('>') {
                 let inner = &line[i + 1..i + rel];
                 let lower = inner.to_ascii_lowercase();
                 if (lower.starts_with("http://")
@@ -848,6 +1053,9 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
                 // Require something after the scheme/host dot.
                 let meaningful = url.len() > 8 && url.contains('.');
                 if meaningful {
+                    if url.len() > MAX_TARGET_BYTES {
+                        sc.report.truncated = true;
+                    }
                     sc.push_link(Link {
                         kind: LinkKind::BareUrl,
                         text: truncate_bytes(url, MAX_LINK_TEXT_BYTES),
@@ -1200,5 +1408,97 @@ mod tests {
         let r = audit_links("\\[not a link](/x) [a [b] c](/y)\n");
         assert_eq!(r.stats.links, 1);
         assert_eq!(r.links[0].text, "a [b] c");
+    }
+    #[test]
+    fn proof4_truncated_audit_is_not_clean_and_long_line() {
+        let mut text = "a".repeat(MAX_LINK_SCAN_BYTES);
+        text.push_str("\n[x](javascript:alert(1))");
+        let r = audit_links(&text);
+        assert!(r.truncated);
+        assert!(!r.is_clean(), "unscanned tail must not report clean");
+    }
+
+    #[test]
+    fn proof10_scheme_spoof_truncation_and_protocol_relative_host() {
+        // Browsers strip tab/leading-C0 from URLs: these execute
+        // as javascript: but classified RelativePath, clean.
+        for target in [
+            "java\tscript:alert",
+            "\u{1}javascript:alert",
+            "java\nscript:alert",
+        ] {
+            assert_eq!(
+                classify_target(target),
+                TargetKind::UnsafeScheme,
+                "{target:?}"
+            );
+        }
+        let report = audit_links("[x](<java\tscript:alert>)\n");
+        assert_eq!(report.stats.unsafe_targets, 1);
+        assert!(!report.is_clean());
+        // Protocol-relative targets are external; the host
+        // census missed them entirely.
+        assert_eq!(host_of("//evil.example/x"), Some("evil.example".into()));
+        let report = audit_links("[x](//evil.example/x)\n");
+        assert_eq!(report.stats.external_hosts, 1);
+        // A target truncated at the storage cap was checked
+        // only after truncation: a malformed escape past the
+        // cut reported clean and not truncated.
+        let text = format!("[x](/{}%zz)\n", "a".repeat(3000));
+        let report = audit_links(&text);
+        assert!(!report.is_clean(), "{report:?}");
+    }
+
+    #[test]
+    fn proof10_inline_target_and_bare_url_trim_linear() {
+        // parse_inline_target scanned/allocated to EOL per '['
+        // (quadratic + allocation churn); trim_bare_url
+        // recounted brackets over the whole URL per trim.
+        let text = "[a](b".repeat(20_000);
+        let start = std::time::Instant::now();
+        let report = audit_links(&text);
+        assert_eq!(report.stats.links, 0);
+        let text = format!("https://a.b/{}", ")".repeat(60_000));
+        let report = audit_links(&text);
+        assert_eq!(report.stats.bare_urls, 1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_entity_and_escape_javascript_not_clean() {
+        for text in [
+            "[x](javascript&#58;alert)\n",
+            "[x](javascript\\:alert)\n",
+            "[x](javascript&#x3a;alert)\n",
+        ] {
+            let report = audit_links(text);
+            assert_eq!(report.stats.unsafe_targets, 1, "{text}");
+            assert!(!report.is_clean(), "{text}");
+        }
+    }
+    #[test]
+    fn proof13_reference_does_not_resolve_to_footnote() {
+        let report = audit_links("[^a]: note text\n[x][a]\n[a]: /url\n");
+        let link = report
+            .links
+            .iter()
+            .find(|l| l.kind == LinkKind::Reference)
+            .expect("reference link");
+        assert_eq!(report.effective_target(link), Some("/url"));
+        let report = audit_links("[^a]: note text\n[x][a]\n");
+        let link = report
+            .links
+            .iter()
+            .find(|l| l.kind == LinkKind::Reference)
+            .expect("reference link");
+        assert_eq!(report.effective_target(link), None);
     }
 }

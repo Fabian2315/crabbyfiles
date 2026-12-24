@@ -14,8 +14,10 @@
 //! Honest limits: suggestions are edit-distance over title
 //! words, so they fix typos, not synonyms; grouping preserves
 //! the engine's ranking inside each section and does not
-//! re-rank; the overlay/agent wiring of these helpers is a
-//! follow-up (see README), this module is the tested model.
+//! re-rank; the agent facade wires these helpers behind
+//! `AgentApi::explain_query` (permission-filtered suggestion
+//! vocabulary), and the overlay renders them as
+//! query-understanding chips (`overlay_chips`).
 
 use crate::model::{parse_query, tokenize_query, Category, QueryToken, ScoredItem};
 use crate::unit_convert;
@@ -88,7 +90,14 @@ pub fn explain_query(raw: &str) -> QueryExplanation {
         }
     }
     let is_browse = terms.is_empty() && phrases.is_empty() && operators.is_empty();
-    let conversion = unit_convert::parse_conversion(&parsed.text).map(|c| c.answer_line());
+    // A conversion quick-answer is only offered unscoped or
+    // calculator-scoped: inside `file:`/`app:` scope the same
+    // text is a scoped search, not a unit question.
+    let conversion = if matches!(parsed.scope, None | Some(Category::Calculator)) {
+        unit_convert::parse_conversion(&parsed.text).map(|c| c.answer_line())
+    } else {
+        None
+    };
     QueryExplanation {
         scope: parsed.scope,
         text: parsed.text,
@@ -105,6 +114,14 @@ impl QueryExplanation {
     /// One-line human summary, e.g.
     /// `Files · terms: report, q3 · excluding: draft · ext=pdf`.
     pub fn summary(&self) -> String {
+        // Echoed query text is rendered/announced: strip
+        // control and format/bidi spoofing characters.
+        let clean = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() && !crate::model::is_format_char(*c))
+                .collect()
+        };
+        let clean_list = |v: &[String]| -> Vec<String> { v.iter().map(|s| clean(s)).collect() };
         let mut parts: Vec<String> = Vec::new();
         parts.push(match self.scope {
             Some(cat) => cat.label().to_string(),
@@ -114,16 +131,19 @@ impl QueryExplanation {
             parts.push("browse (recents first)".to_string());
         }
         if !self.terms.is_empty() {
-            parts.push(format!("terms: {}", self.terms.join(", ")));
+            parts.push(format!("terms: {}", clean_list(&self.terms).join(", ")));
         }
         if !self.phrases.is_empty() {
-            parts.push(format!("phrases: {}", self.phrases.join(", ")));
+            parts.push(format!("phrases: {}", clean_list(&self.phrases).join(", ")));
         }
         if !self.exclusions.is_empty() {
-            parts.push(format!("excluding: {}", self.exclusions.join(", ")));
+            parts.push(format!(
+                "excluding: {}",
+                clean_list(&self.exclusions).join(", ")
+            ));
         }
         for (key, value) in &self.operators {
-            parts.push(format!("{key}={value}"));
+            parts.push(format!("{}={}", clean(key), clean(value)));
         }
         if let Some(answer) = &self.conversion {
             parts.push(format!("conversion: {answer}"));
@@ -270,15 +290,26 @@ pub struct Suggestion {
 /// closest first, duplicates removed.
 pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Suggestion> {
     let explanation = explain_query(raw_query);
-    // Vocabulary: distinct title words, bounded.
+    // Vocabulary: distinct title words, bounded in titles
+    // scanned, chars scanned per title, and distinct words
+    // kept — one huge title must not turn a keystroke into
+    // unbounded vocabulary harvesting (dedup is hashed, not
+    // the old quadratic scan).
+    const MAX_VOCAB_WORDS: usize = 4_096;
+    const MAX_TITLE_SCAN_CHARS: usize = 4_096;
     let mut vocab: Vec<String> = Vec::new();
-    for title in candidate_titles.iter().take(MAX_SUGGESTION_CANDIDATES) {
-        for word in title.split(|c: char| !c.is_alphanumeric()) {
-            if word.chars().count() >= 3
-                && word.chars().count() <= MAX_SUGGESTION_WORD_CHARS
-                && !vocab.iter().any(|w| w.eq_ignore_ascii_case(word))
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    'titles: for title in candidate_titles.iter().take(MAX_SUGGESTION_CANDIDATES) {
+        let scanned: String = title.chars().take(MAX_TITLE_SCAN_CHARS).collect();
+        for word in scanned.split(|c: char| !c.is_alphanumeric()) {
+            let n = word.chars().count();
+            if (3..=MAX_SUGGESTION_WORD_CHARS).contains(&n)
+                && seen.insert(word.to_ascii_lowercase())
             {
                 vocab.push(word.to_string());
+                if vocab.len() >= MAX_VOCAB_WORDS {
+                    break 'titles;
+                }
             }
         }
     }
@@ -304,30 +335,48 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
                 .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
         });
         for (distance, correction) in best.into_iter().take(3) {
-            // Rebuild the query with this one term replaced,
-            // scope prefix preserved.
-            let prefix = match explanation.scope {
-                Some(cat) if cat != Category::Calculator => cat.prefix(),
-                _ => "",
+            // Rebuild from the original tokens in order, with
+            // this one term replaced: scope, operators
+            // (`ext:pdf`), phrases and negated phrases all
+            // survive — dropping an operator silently widened
+            // the corrected search.
+            // An escaped scope (`\app:notes reprot`) must keep
+            // its backslash, or re-running the correction
+            // would scope the search the user escaped from.
+            let trimmed = raw_query.trim_start();
+            let escaped_scope = explanation.scope.is_none()
+                && trimmed
+                    .strip_prefix('\\')
+                    .is_some_and(|rest| parse_query(rest).scope.is_some());
+            let prefix = if escaped_scope {
+                "\\"
+            } else {
+                match explanation.scope {
+                    Some(cat) if cat != Category::Calculator => cat.prefix(),
+                    _ => "",
+                }
             };
-            let rebuilt_terms: Vec<String> = explanation
-                .terms
+            let quote = |text: &str| -> String {
+                format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+            };
+            let parts: Vec<String> = tokenize_query(&explanation.text)
                 .iter()
-                .map(|t| {
-                    if t == term {
+                .map(|tok| {
+                    let body = if tok.phrase {
+                        quote(&tok.text)
+                    } else if !tok.negated && is_operator(tok).is_none() && tok.text == *term {
                         correction.clone()
                     } else {
-                        t.clone()
+                        tok.text.clone()
+                    };
+                    if tok.negated {
+                        format!("-{body}")
+                    } else {
+                        body
                     }
                 })
                 .collect();
-            let mut query = format!("{prefix}{}", rebuilt_terms.join(" "));
-            for phrase in &explanation.phrases {
-                query.push_str(&format!(" \"{phrase}\""));
-            }
-            for exclusion in &explanation.exclusions {
-                query.push_str(&format!(" -{exclusion}"));
-            }
+            let query = format!("{prefix}{}", parts.join(" "));
             let suggestion = Suggestion {
                 query,
                 mistyped: term.clone(),
@@ -500,5 +549,53 @@ mod tests {
         assert_eq!(edit_distance_at_most("reprot", "report", 2), Some(2));
         assert_eq!(edit_distance_at_most("aaaa", "bbbb", 2), None);
         assert_eq!(edit_distance_at_most("a", "abcdefghij", 2), None);
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_suggestions_preserve_operators_and_negated_phrases() {
+        let titles = ["Quarterly report.pdf"];
+        let s = suggest_corrections("file:reprot ext:pdf -\"draft final\"", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].query, "file:report ext:pdf -\"draft final\"");
+        // A phrase containing a quote round-trips escaped.
+        let s = suggest_corrections("reprot \"say \\\"hi\\\" now\"", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].query, "report \"say \\\"hi\\\" now\"");
+        // Summary must not echo bidi/control spoofing from terms.
+        let e = explain_query("rep\u{202e}ort\u{7}");
+        assert!(!e.summary().contains('\u{202e}'));
+        assert!(!e.summary().contains('\u{7}'));
+        // Vocabulary scan is bounded: a correction buried past
+        // the scan cap in one huge title is not harvested.
+        let mut huge = String::new();
+        for i in 0..20_000 {
+            huge.push_str(&format!("word{i} "));
+        }
+        huge.push_str("report");
+        assert!(suggest_corrections("reprot", &[&huge]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief1541_suggestion_keeps_escape_and_scoped_conversion() {
+        // A corrected query must not lose the scope escape:
+        // re-running it would scope to Apps instead of
+        // searching the literal text.
+        let titles = ["Quarterly report.pdf"];
+        let s = suggest_corrections("\\app:notes reprot", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].query, "\\app:notes report");
+        // A conversion is only offered unscoped / calc-scoped;
+        // inside Files scope the text is a file search.
+        assert!(explain_query("5 km in miles").conversion.is_some());
+        assert!(explain_query("file:5 km in miles").conversion.is_none());
+        assert!(explain_query("app:5 km in miles").conversion.is_none());
     }
 }

@@ -202,6 +202,28 @@ impl App {
             });
         }
         self.columns = columns;
+        // Ancestor columns are listed outside the loader, so
+        // scan their child folders' customization once each
+        // (the deepest column was scanned on load completion).
+        let ancestors: Vec<(PathBuf, Vec<PathBuf>)> = self
+            .columns
+            .iter()
+            .take(self.columns.len().saturating_sub(1))
+            .filter(|col| !self.folder_custom_scanned.contains(&col.dir))
+            .map(|col| {
+                (
+                    col.dir.clone(),
+                    col.entries
+                        .iter()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        for (dir, child_dirs) in ancestors {
+            self.refresh_folder_custom_cache(&dir, &child_dirs);
+        }
     }
 
     fn content_rect(&self, w: f32, h: f32) -> Rect {
@@ -354,13 +376,7 @@ impl App {
                         row.contains(self.hover),
                     );
                 }
-                crate::icons::entry(
-                    p,
-                    Rect::new(rect.left() + 12.0, y + 5.0, 20.0, 20.0),
-                    entry.kind,
-                    entry.is_dir,
-                    t,
-                );
+                self.draw_entry_icon(p, Rect::new(rect.left() + 12.0, y + 5.0, 20.0, 20.0), entry);
                 if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) && is_current {
                     let field = &self.rename.as_ref().unwrap().1;
                     self.draw_field(
@@ -371,7 +387,8 @@ impl App {
                         true,
                     );
                 } else {
-                    let fitted = text.fit(&entry.name, 13.0, rect.width() - 76.0);
+                    let fitted =
+                        text.fit(&self.entry_display_name(entry), 13.0, rect.width() - 76.0);
                     let name_w = text.width(&fitted, 13.0);
                     text.draw(p, &fitted, rect.left() + 40.0, y + 20.0, 13.0, t.text);
                     let used = self.draw_entry_marks(
@@ -760,12 +777,10 @@ impl App {
                     let block_h = icon + 36.0;
                     let block_y =
                         card.top() + ((card.height() - caption_h - block_h) / 2.0).max(16.0);
-                    crate::icons::entry(
+                    self.draw_entry_icon(
                         p,
                         Rect::new(card.center().x - icon / 2.0, block_y, icon, icon),
-                        entry.kind,
-                        entry.is_dir,
-                        t,
+                        &entry,
                     );
                     let label = if entry.is_dir {
                         i18n::t("kind.folder")
@@ -787,7 +802,7 @@ impl App {
             }
         }
         // Caption: name, meta, counter, prev/next hints
-        let name = text.fit(&entry.name, 17.0, card.width() - 220.0);
+        let name = text.fit(&self.entry_display_name(&entry), 17.0, card.width() - 220.0);
         text.draw(
             p,
             &name,
@@ -899,12 +914,10 @@ impl App {
                         dh,
                     );
                 } else {
-                    crate::icons::entry(
+                    self.draw_entry_icon(
                         p,
                         Rect::new(tile.center().x - 21.0, tile.top() + 12.0, 42.0, 42.0),
-                        e.kind,
-                        e.is_dir,
-                        t,
+                        e,
                     );
                     if !e.is_dir && !e.extension.is_empty() {
                         let label = format!(".{}", e.extension);
@@ -920,7 +933,7 @@ impl App {
                     }
                 }
             });
-            let name = text.fit(&e.name, 11.0, tile.width() - 8.0);
+            let name = text.fit(&self.entry_display_name(e), 11.0, tile.width() - 8.0);
             let tw = text.width(&name, 11.0);
             text.draw(
                 p,
