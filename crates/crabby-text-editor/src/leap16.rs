@@ -84,6 +84,14 @@ pub const MAX_IGNORE_RULES: usize = 4_096;
 pub const MAX_IGNORE_PATTERN_BYTES: usize = 1_024;
 /// Cap on paths one gitignore audit will decide.
 pub const MAX_IGNORE_AUDIT_PATHS: usize = 4_096;
+/// Cap on path segments one gitignore decision will walk
+/// (proof17: uncapped depth was quadratic and recursed per
+/// segment, overflowing the stack). Past it the decision
+/// fails closed (`ignored`, `truncated`).
+pub const MAX_IGNORE_PATH_SEGMENTS: usize = 512;
+/// Work budget (segment-DP cells) for one gitignore
+/// decision; past it the decision fails closed.
+pub const MAX_IGNORE_WORK: u64 = 2_000_000;
 /// Cap on one version / range string, in bytes.
 pub const MAX_VERSION_BYTES: usize = 1_024;
 /// Cap on comparator sets (`||` branches) in one range.
@@ -372,6 +380,11 @@ const DECISION_KEYWORDS: &[&str] = &[
 fn decision_points(code: &str) -> usize {
     let mut count = 0usize;
     let bytes = code.as_bytes();
+    // proof17: rescanning the suffix for ':' per bare '?'
+    // was quadratic on one long line. A bare '?' counts
+    // only when a ':' follows it on the line, i.e. when it
+    // sits before the last colon.
+    let last_colon = bytes.iter().rposition(|&b| b == b':');
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -404,7 +417,7 @@ fn decision_points(code: &str) -> usize {
                     i += 2;
                 }
                 _ => {
-                    if code[i..].contains(':') {
+                    if last_colon.is_some_and(|c| c > i) {
                         count += 1;
                     }
                     i += 1;
@@ -960,7 +973,8 @@ pub struct CloneGroup {
 impl CloneGroup {
     /// Lines this group duplicates beyond the first copy.
     pub fn duplicated_lines(&self) -> usize {
-        self.lines * self.occurrences.len().saturating_sub(1)
+        self.lines
+            .saturating_mul(self.occurrences.len().saturating_sub(1))
     }
 }
 
@@ -1216,6 +1230,9 @@ pub struct IgnoreDecision {
     /// directory is excluded (git cannot re-include below an
     /// excluded directory).
     pub via_parent: bool,
+    /// True when the path/work caps stopped evaluation and
+    /// the decision failed closed (proof17).
+    pub truncated: bool,
 }
 
 /// Audit of a path list against an [`IgnoreSet`].
@@ -1428,9 +1445,16 @@ fn glob_tokens(segment: &str) -> Vec<GlobToken> {
 /// (token, char) so star-heavy hostile patterns stay
 /// polynomial; `*`/`?`/classes never match `/` (segments
 /// contain none by construction).
-fn segment_matches(pattern: &str, text: &str) -> bool {
+fn segment_matches(pattern: &str, text: &str, budget: &mut u64) -> Option<bool> {
     let tokens = glob_tokens(pattern);
     let chars: Vec<char> = text.chars().collect();
+    // Charge DP cells before running them (proof17: rules
+    // x tokens x chars escaped every cap).
+    let cells = (tokens.len() as u64).saturating_mul(chars.len() as u64 + 1);
+    if cells > *budget {
+        return None;
+    }
+    *budget -= cells;
     // dp[t] = tokens[..t] matches chars[..c] for current c.
     let mut dp: Vec<bool> = vec![false; tokens.len() + 1];
     dp[0] = true;
@@ -1483,26 +1507,27 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
         }
         dp = next;
     }
-    dp[tokens.len()]
+    Some(dp[tokens.len()])
 }
 
 /// Match pattern segments against path segments, with `**`
 /// (a whole segment) matching zero or more path segments.
 /// Memoised recursion; segment counts are capped by the
 /// pattern/path caps, so the table stays small.
-fn segments_match(pattern: &[String], path: &[&str]) -> bool {
+fn segments_match(pattern: &[String], path: &[&str], budget: &mut u64) -> Option<bool> {
     fn go(
         pattern: &[String],
         path: &[&str],
         trailing_globstar: bool,
         memo: &mut HashMap<(usize, usize), bool>,
-    ) -> bool {
+        budget: &mut u64,
+    ) -> Option<bool> {
         if pattern.is_empty() {
-            return path.is_empty();
+            return Some(path.is_empty());
         }
         let key = (pattern.len(), path.len());
         if let Some(&hit) = memo.get(&key) {
-            return hit;
+            return Some(hit);
         }
         let result = if pattern[0] == "**" {
             if pattern.len() == 1 && trailing_globstar {
@@ -1511,20 +1536,29 @@ fn segments_match(pattern: &[String], path: &[&str]) -> bool {
                 !path.is_empty()
             } else {
                 // Zero segments, or consume one and stay.
-                go(&pattern[1..], path, trailing_globstar, memo)
-                    || (!path.is_empty() && go(pattern, &path[1..], trailing_globstar, memo))
+                if go(&pattern[1..], path, trailing_globstar, memo, budget)? {
+                    true
+                } else {
+                    !path.is_empty() && go(pattern, &path[1..], trailing_globstar, memo, budget)?
+                }
             }
         } else if path.is_empty() {
             false
         } else {
-            segment_matches(&pattern[0], path[0])
-                && go(&pattern[1..], &path[1..], trailing_globstar, memo)
+            segment_matches(&pattern[0], path[0], budget)?
+                && go(&pattern[1..], &path[1..], trailing_globstar, memo, budget)?
         };
         memo.insert(key, result);
-        result
+        Some(result)
     }
     let trailing_globstar = pattern.len() > 1 && pattern[pattern.len() - 1] == "**";
-    go(pattern, path, trailing_globstar, &mut HashMap::new())
+    go(
+        pattern,
+        path,
+        trailing_globstar,
+        &mut HashMap::new(),
+        budget,
+    )
 }
 
 /// Normalise a query path into segments: `\` becomes `/`,
@@ -1541,21 +1575,21 @@ fn path_segments(path: &str) -> Vec<String> {
 
 impl IgnoreRule {
     /// Does this rule match exactly this path (not a parent)?
-    fn matches_path(&self, segments: &[String], is_dir: bool) -> bool {
+    fn matches_path(&self, segments: &[String], is_dir: bool, budget: &mut u64) -> Option<bool> {
         if self.dir_only && !is_dir {
-            return false;
+            return Some(false);
         }
         if segments.is_empty() {
-            return false;
+            return Some(false);
         }
         if self.anchored {
             let path: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-            segments_match(&self.segments, &path)
+            segments_match(&self.segments, &path, budget)
         } else {
             // Single segment, matched against the basename.
             // (An unanchored pattern has exactly one segment:
             // any slash would have anchored it.)
-            segment_matches(&self.segments[0], &segments[segments.len() - 1])
+            segment_matches(&self.segments[0], &segments[segments.len() - 1], budget)
         }
     }
 }
@@ -1573,10 +1607,19 @@ impl IgnoreSet {
             rule_pattern: None,
             negated: false,
             via_parent: false,
+            truncated: false,
         };
         if segments.is_empty() {
             return decision;
         }
+        if segments.len() > MAX_IGNORE_PATH_SEGMENTS {
+            // Fail closed: never silently drop trailing
+            // segments (that could flip ignored to allowed).
+            decision.ignored = true;
+            decision.truncated = true;
+            return decision;
+        }
+        let mut budget = MAX_IGNORE_WORK;
         // Walk prefixes: every proper prefix is a directory.
         // If a prefix ends up ignored, everything below it is
         // ignored too, whatever later negations say about the
@@ -1586,8 +1629,14 @@ impl IgnoreSet {
             let prefix_is_dir = depth < segments.len() || is_dir;
             let mut last: Option<&IgnoreRule> = None;
             for rule in &self.rules {
-                if rule.matches_path(prefix, prefix_is_dir) {
-                    last = Some(rule);
+                match rule.matches_path(prefix, prefix_is_dir, &mut budget) {
+                    Some(true) => last = Some(rule),
+                    Some(false) => {}
+                    None => {
+                        decision.ignored = true;
+                        decision.truncated = true;
+                        return decision;
+                    }
                 }
             }
             if let Some(rule) = last {
@@ -2293,6 +2342,9 @@ pub struct SelectorReport {
     pub selector: String,
     pub specificity: Specificity,
     pub parts: Vec<SelectorPart>,
+    /// The breakdown hit its cap; `specificity` is still
+    /// exact, but `parts` is a prefix (proof16).
+    pub parts_truncated: bool,
 }
 
 /// Legacy pseudo-elements that count as types even with a
@@ -2315,6 +2367,7 @@ struct SelectorParser<'a> {
     pos: usize,
     depth: usize,
     parts: Vec<SelectorPart>,
+    parts_truncated: bool,
     source: &'a str,
 }
 
@@ -2343,6 +2396,9 @@ impl<'a> SelectorParser<'a> {
         )
     }
     fn record(&mut self, kind: SelectorPartKind, text: String, contribution: Specificity) {
+        if self.parts.len() >= 512 {
+            self.parts_truncated = true;
+        }
         if self.parts.len() < 512 {
             self.parts.push(SelectorPart {
                 kind,
@@ -2448,37 +2504,90 @@ impl<'a> SelectorParser<'a> {
     }
 
     /// Consume an attribute selector `[…]` (the `[` is
-    /// current), returning its raw text.
+    /// current), returning its raw text. The grammar is
+    /// validated (proof16: anything up to `]` was accepted,
+    /// so `[!!!]`, `[]` and `[a==b]` scored as valid):
+    /// optional namespace, identifier, optional operator
+    /// (`= ~= |= ^= $= *=`) with identifier/string value and
+    /// optional `i`/`s` modifier.
     fn attribute(&mut self) -> Result<String, String> {
         let start = self.pos;
         self.bump(); // '['
-        loop {
-            match self.bump() {
-                None => return Err(self.err("unterminated attribute selector")),
-                Some('"') | Some('\'') => {
-                    let quote = self.chars[self.pos - 1];
-                    loop {
-                        match self.bump() {
-                            None => {
-                                return Err(self.err("unterminated string"));
-                            }
-                            Some('\\') => {
-                                self.bump();
-                            }
-                            Some(q) if q == quote => break,
-                            Some(_) => {}
-                        }
-                    }
-                }
-                Some(']') => {
-                    return Ok(self.chars[start..self.pos].iter().collect());
-                }
-                Some(_) => {}
-            }
-            if self.pos - start > MAX_SELECTOR_BYTES {
-                return Err(self.err("attribute selector too long"));
+        self.skip_ws();
+        // Optional namespace prefix: `ns|`, `*|`, `|`
+        // (but `|=` after the name is the dash-match op).
+        if self.peek() == Some('|') && self.chars.get(self.pos + 1) != Some(&'=') {
+            self.pos += 1;
+        } else if self.peek() == Some('*')
+            && self.chars.get(self.pos + 1) == Some(&'|')
+            && self.chars.get(self.pos + 2) != Some(&'=')
+        {
+            self.pos += 2;
+        } else {
+            let save = self.pos;
+            if self.ident().is_ok()
+                && self.peek() == Some('|')
+                && self.chars.get(self.pos + 1) != Some(&'=')
+            {
+                self.pos += 1;
+            } else {
+                self.pos = save;
             }
         }
+        self.ident()?;
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            return Ok(self.chars[start..self.pos].iter().collect());
+        }
+        match self.peek() {
+            Some('=') => {
+                self.pos += 1;
+            }
+            Some(c @ ('~' | '|' | '^' | '$' | '*')) => {
+                if self.chars.get(self.pos + 1) != Some(&'=') {
+                    return Err(self.err(&format!("bad attribute operator '{c}'")));
+                }
+                self.pos += 2;
+            }
+            _ => return Err(self.err("expected attribute operator or ']'")),
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(quote @ ('"' | '\'')) => {
+                self.pos += 1;
+                loop {
+                    match self.bump() {
+                        None => return Err(self.err("unterminated string")),
+                        Some('\\') => {
+                            self.bump();
+                        }
+                        Some(q) if q == quote => break,
+                        Some(_) => {}
+                    }
+                }
+            }
+            _ => {
+                self.ident()?;
+            }
+        }
+        self.skip_ws();
+        // Optional case modifier.
+        if matches!(self.peek(), Some(c) if c.is_alphabetic()) {
+            let modifier = self.ident()?;
+            if !modifier.eq_ignore_ascii_case("i") && !modifier.eq_ignore_ascii_case("s") {
+                return Err(self.err("bad attribute modifier"));
+            }
+            self.skip_ws();
+        }
+        if self.peek() != Some(']') {
+            return Err(self.err("expected ']' after attribute selector"));
+        }
+        self.pos += 1;
+        if self.pos - start > MAX_SELECTOR_BYTES {
+            return Err(self.err("attribute selector too long"));
+        }
+        Ok(self.chars[start..self.pos].iter().collect())
     }
 
     /// Specificity of a selector *list* argument: the maximum
@@ -2499,6 +2608,7 @@ impl<'a> SelectorParser<'a> {
                 pos: 0,
                 depth: self.depth + 1,
                 parts: Vec::new(),
+                parts_truncated: false,
                 source: self.source,
             };
             let spec = sub.complex_selector()?;
@@ -2659,10 +2769,23 @@ impl<'a> SelectorParser<'a> {
                             ":where(…)".to_string(),
                             Specificity::default(),
                         );
-                    } else if NTH_PSEUDOS.contains(&name.as_str()) && functional {
+                    } else if NTH_PSEUDOS.contains(&name.as_str()) {
+                        if !functional {
+                            return Err(self.err("nth pseudo-class needs an argument"));
+                        }
                         let inner = self.paren_group()?;
                         let mut contribution = Specificity::new(0, 1, 0);
-                        if let Some((_, of_part)) = split_nth_of(&inner) {
+                        // Validate the An+B microsyntax
+                        // (proof16: `:nth-child(banana)` and a
+                        // dangling `of` scored as valid).
+                        let (an_plus_b, of_part) = match split_nth_of(&inner) {
+                            Some((head, tail)) => (head, Some(tail)),
+                            None => (inner.as_str(), None),
+                        };
+                        if !valid_an_plus_b(an_plus_b) {
+                            return Err(self.err("invalid An+B argument"));
+                        }
+                        if let Some(of_part) = of_part {
                             contribution.add(self.list_specificity(of_part.trim())?);
                         }
                         spec.add(contribution);
@@ -2772,6 +2895,51 @@ fn split_selector_list(inner: &str) -> Vec<String> {
     out
 }
 
+/// An+B microsyntax: `odd`, `even`, a signed integer, or
+/// `[sign][coefficient]n [sign integer]` (whitespace is
+/// allowed around the B sign, not inside tokens).
+fn valid_an_plus_b(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    if text == "odd" || text == "even" {
+        return true;
+    }
+    // Reject whitespace inside tokens (`2 n`, `+ 1`): only
+    // spaces around a `+`/`-` that follows the `n` term are
+    // legal, which the compact check below then verifies.
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    let mut i = 0usize;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let coeff_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return i > coeff_start; // plain integer
+    }
+    if bytes[i] != b'n' {
+        return false;
+    }
+    i += 1;
+    if i == bytes.len() {
+        return true;
+    }
+    if !matches!(bytes[i], b'+' | b'-') {
+        return false;
+    }
+    i += 1;
+    let b_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i == bytes.len() && i > b_start
+}
+
 /// Split `:nth-child(2n+1 of .item, #x)` into the An+B part
 /// and the selector list, on a top-level ` of `.
 fn split_nth_of(inner: &str) -> Option<(&str, &str)> {
@@ -2803,6 +2971,7 @@ pub fn selector_report(selector: &str) -> Result<SelectorReport, String> {
         pos: 0,
         depth: 0,
         parts: Vec::new(),
+        parts_truncated: false,
         source: selector,
     };
     let specificity = parser.complex_selector()?;
@@ -2814,6 +2983,7 @@ pub fn selector_report(selector: &str) -> Result<SelectorReport, String> {
         selector: selector.to_string(),
         specificity,
         parts: parser.parts,
+        parts_truncated: parser.parts_truncated,
     })
 }
 
@@ -2994,7 +3164,12 @@ pub fn cron_timestamp(
     minute: u32,
     second: u32,
 ) -> Option<i64> {
-    if !(1..=12).contains(&month)
+    // Bound the year before civil conversion: era * 146097
+    // and y - 1 overflow for extreme i64 years long before
+    // the final checked_mul can reject them. 1e12 years is
+    // far past the i64-seconds range (~2.9e11 years).
+    if !(-1_000_000_000_000..=1_000_000_000_000).contains(&year)
+        || !(1..=12).contains(&month)
         || day == 0
         || day > days_in_month(year, month)
         || hour > 23
@@ -3113,8 +3288,11 @@ pub fn parse_cron(input: &str) -> Result<CronExpr, String> {
         days_of_month: [false; 32],
         months: [false; 13],
         days_of_week: [false; 7],
-        dom_restricted: fields[2] != "*" && fields[2] != "?",
-        dow_restricted: fields[4] != "*" && fields[4] != "?",
+        // Vixie star flag: a field starting with '*' (*/1,
+        // */2) is unrestricted for the dom/dow OR rule, even
+        // though its value set is a step subset (proof14).
+        dom_restricted: !fields[2].starts_with('*') && fields[2] != "?",
+        dow_restricted: !fields[4].starts_with('*') && fields[4] != "?",
     };
     expr.minutes.copy_from_slice(&minutes[..60]);
     expr.hours.copy_from_slice(&hours[..24]);
@@ -4200,5 +4378,44 @@ mod tests {
         assert_eq!(expr.next_after(i64::MAX), None);
         let _ = cron_time(i64::MIN);
         let _ = cron_time(i64::MAX);
+    }
+    #[test]
+    fn proof7b_cron_year_and_clone_overflow() {
+        assert_eq!(cron_timestamp(i64::MIN, 1, 1, 0, 0, 0), None);
+        assert_eq!(cron_timestamp(i64::MIN, 3, 1, 0, 0, 0), None);
+        assert_eq!(cron_timestamp(i64::MAX, 1, 1, 0, 0, 0), None);
+        assert!(cron_timestamp(2024, 1, 1, 0, 0, 0).is_some());
+        let group = CloneGroup {
+            lines: usize::MAX,
+            occurrences: vec![
+                CloneOccurrence {
+                    start_line: 0,
+                    end_line: 1,
+                },
+                CloneOccurrence {
+                    start_line: 2,
+                    end_line: 3,
+                },
+            ],
+            preview: String::new(),
+        };
+        assert_eq!(group.duplicated_lines(), usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_cron_star_step_dom_is_unrestricted() {
+        // 2026-12-21 is a Monday, 2026-12-22 a Tuesday (UTC).
+        let monday = 1_797_811_200;
+        let tuesday = 1_797_897_600;
+        let expr = parse_cron("0 0 */1 * 1").unwrap();
+        assert!(expr.matches(monday));
+        assert!(!expr.matches(tuesday));
+        // A genuinely restricted dom still ORs with dow.
+        let expr = parse_cron("0 0 1-31 * 1").unwrap();
+        assert!(expr.matches(tuesday));
     }
 }

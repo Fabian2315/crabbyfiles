@@ -14,6 +14,14 @@ Intentional differences for the packaged crabbyfiles.desktop:
 - no X-CrabbyFiles-Generated marker (package-owned file; the
   in-app unregister path must not delete it), and
 - no open-home action (the home path is only known at runtime).
+
+Round-26 depth: the format! template must be the whole
+generated string (a push_str append after it generated text
+the packaged copy never saw), placeholders are checked in
+every shape ({EXE}, {0}, {{...}}), marker constants are
+defined exactly once, and install.sh uninstall must be a
+real rm command naming the dest -- an echo with the dest in
+an inline comment used to satisfy both directions.
 """
 import os
 import stat
@@ -86,6 +94,24 @@ def rust_template(src, fn_name):
     if not m:
         err(f"shell.rs: pub fn {fn_name} not found")
         return None
+    # The template must be the whole generated string: a
+    # push_str/concat append after format! generates text
+    # this comparison never sees, so the packaged copy
+    # silently drifts from what the app writes.
+    body = src[m.end():]
+    nxt = re.search(r"\npub fn ", body)
+    if nxt:
+        body = body[:nxt.start()]
+    if body.count("format!(") != 1:
+        err(f"shell.rs: {fn_name} must contain exactly one "
+            f"format! template (found {body.count('format!(')})")
+        return None
+    for append in (".push_str(", ".push(", "concat!(",
+                   "format_args!"):
+        if append in body:
+            err(f"shell.rs: {fn_name} appends via {append} "
+                "outside its format! template")
+            return None
     fmt = src.find("format!(", m.end())
     if fmt < 0:
         err(f"shell.rs: {fn_name} has no format! template")
@@ -155,11 +181,13 @@ def rust_template(src, fn_name):
 
 
 def marker_value(src, const_name):
-    m = re.search(rf'const {const_name}: &str = "([^"]*)"', src)
-    if not m:
-        err(f"shell.rs: const {const_name} not found")
-        return ""
-    return m.group(1)
+    values = re.findall(
+        rf'const {const_name}: &str = "([^"]*)"', src)
+    if len(values) != 1 or not values[0]:
+        err(f"shell.rs: const {const_name} must be defined "
+            f"exactly once, non-empty (found {values})")
+        return values[0] if values else ""
+    return values[0]
 
 
 def check_file(label, packaged_path, expected):
@@ -188,7 +216,10 @@ def main():
         tpl = tpl.replace("{SCRIPT_MARKER}", script)
         for key, val in subs.items():
             tpl = tpl.replace("{" + key + "}", val)
-        leftover = re.findall(r"\{[a-z_]+\}", tpl)
+        # Every placeholder shape, not just {lowercase}:
+        # {EXE}/{0}/{exe:?} and escaped {{...}} render
+        # differently in Rust than this substitution does.
+        leftover = re.findall(r"\{[A-Za-z0-9_:?#.\-]*\}", tpl)
         if leftover:
             err(f"shell.rs {fn}: unsubstituted placeholders {leftover}")
         return tpl
@@ -214,13 +245,41 @@ def main():
         check_file("desktop", LINUX / "crabbyfiles.desktop", desktop)
 
     install = read_text_bounded(INSTALL_SH)
+    # Real code only, inline comments stripped quote-aware:
+    # `echo rm # share/...` satisfied both directions while
+    # --uninstall silently left the file behind. Uninstall
+    # must be an rm command naming the dest; install must
+    # name it on a non-echo/printf code line.
+    def strip_inline_comment(line):
+        quote = None
+        for i, c in enumerate(line):
+            if quote:
+                if c == quote:
+                    quote = None
+            elif c in "\"'":
+                quote = c
+            elif c == "#" and (i == 0 or line[i - 1] in " \t"):
+                return line[:i]
+        return line
+
+    code_lines = [strip_inline_comment(line)
+                  for line in install.splitlines()
+                  if not line.lstrip().startswith("#")]
     for dest in ("share/nautilus/scripts/Open in CrabbyFiles",
                  "share/kio/servicemenus/crabbyfiles.desktop",
                  "share/nemo/actions/crabbyfiles.nemo_action"):
-        # Installed and removed by --uninstall.
-        if install.count(dest) < 2:
+        removed = any(
+            dest in line
+            and re.match(r"\s*(?:sudo\s+)?rm\s", line)
+            for line in code_lines)
+        installed = any(
+            dest in line
+            and not re.match(r"\s*(?:sudo\s+)?rm\s", line)
+            and not re.match(r"\s*(?:echo|printf)\b", line)
+            for line in code_lines)
+        if not (removed and installed):
             err(f"install.sh: {dest} must appear in install and "
-                f"uninstall paths")
+                f"uninstall (rm) paths")
 
     if errors:
         for e in errors:

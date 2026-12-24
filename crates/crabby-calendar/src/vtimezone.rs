@@ -268,6 +268,19 @@ impl VTimeZone {
                         obs.kind.ics_name(),
                         format_utc_offset(secs)
                     ));
+                } else if !(-12 * 3600..=14 * 3600).contains(&secs) {
+                    // Grammar-valid but absurd: no civil zone, past
+                    // or present (LMT included), sits outside
+                    // -12:00..=+14:00. Kept exactly as written —
+                    // never clamped — but named, so a hostile or
+                    // garbled definition cannot shift events
+                    // silently (#827).
+                    problems.push(format!(
+                        "VTIMEZONE {:?} {} {what} {} is outside the civil UTC-offset range (-12:00..=+14:00); kept as written",
+                        self.tzid,
+                        obs.kind.ics_name(),
+                        format_utc_offset(secs)
+                    ));
                 }
             }
         }
@@ -356,11 +369,17 @@ impl VTimeZone {
         deduped
     }
 
-    /// Transitions whose UTC instant falls in `year`.
+    /// Transitions whose UTC instant falls in `year`. Years
+    /// outside the representable date range yield none rather
+    /// than panicking on a hostile or careless query.
     pub fn transitions_for_year(&self, year: i32) -> Vec<VtzTransition> {
-        let start = DateTime::midnight(crate::datetime::Date::new(year, 1, 1).expect("Jan 1"));
-        let end = DateTime::midnight(crate::datetime::Date::new(year + 1, 1, 1).expect("Jan 1"));
-        self.transitions_between(start, end)
+        let (Some(start), Some(end)) = (
+            crate::datetime::Date::new(year, 1, 1),
+            crate::datetime::Date::new(year.saturating_add(1), 1, 1),
+        ) else {
+            return Vec::new();
+        };
+        self.transitions_between(DateTime::midnight(start), DateTime::midnight(end))
     }
 
     /// Offset in force at UTC instant `utc`. Before the first onset

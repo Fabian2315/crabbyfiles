@@ -148,11 +148,13 @@ impl FontInventory {
         if !(100..=900).contains(&face.weight) || face.weight % 100 != 0 {
             return Err(FontsError::InvalidWeight(face.weight));
         }
-        if self
-            .faces
-            .iter()
-            .any(|f| f.family == face.family && f.style == face.style)
-        {
+        // Case-insensitive identity: "Arial Regular" and
+        // "arial regular" are one face in every picker, and a
+        // case-variant user copy must not shadow the protected
+        // system face.
+        if self.faces.iter().any(|f| {
+            f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style)
+        }) {
             return Err(FontsError::DuplicateFace {
                 family: face.family,
                 style: face.style,
@@ -170,6 +172,20 @@ impl FontInventory {
     /// Validate an install candidate by file name before the
     /// backend reads it: only real font extensions pass.
     pub fn check_install_file(file: &str) -> Result<FontFormat, FontsError> {
+        // A bare file name only: paths, hidden/dot names, NUL
+        // or padding are not an install candidate the backend
+        // should resolve relative to anywhere.
+        let stem_ok = file
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| !stem.is_empty() && !stem.starts_with('.'));
+        if !stem_ok
+            || file.len() > MAX_FAMILY_LEN + 16
+            || file.contains(['/', '\\'])
+            || file.chars().any(|c| c.is_control())
+            || file.trim() != file
+        {
+            return Err(FontsError::NotAFontFile(file.into()));
+        }
         FontFormat::from_file_name(file).ok_or_else(|| FontsError::NotAFontFile(file.into()))
     }
 
@@ -177,7 +193,9 @@ impl FontInventory {
         let idx = self
             .faces
             .iter()
-            .position(|f| f.family == family && f.style == style)
+            .position(|f| {
+                f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style)
+            })
             .ok_or_else(|| FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
@@ -200,7 +218,7 @@ impl FontInventory {
         let face = self
             .faces
             .iter_mut()
-            .find(|f| f.family == family && f.style == style)
+            .find(|f| f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style))
             .ok_or_else(|| FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
@@ -212,21 +230,23 @@ impl FontInventory {
     /// Distinct family names, sorted, optionally enabled-only
     /// (what a font picker shows).
     pub fn families(&self, enabled_only: bool) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        // Set dedupe: a linear contains() scan per face is
+        // quadratic on a forged/oversized inventory.
+        let mut set = std::collections::BTreeSet::new();
         for face in &self.faces {
             if enabled_only && !face.enabled {
                 continue;
             }
-            if !out.contains(&face.family) {
-                out.push(face.family.clone());
-            }
+            set.insert(face.family.clone());
         }
-        out.sort();
-        out
+        set.into_iter().collect()
     }
 
     pub fn faces_of(&self, family: &str) -> Vec<&FontFace> {
-        self.faces.iter().filter(|f| f.family == family).collect()
+        self.faces
+            .iter()
+            .filter(|f| f.family.eq_ignore_ascii_case(family))
+            .collect()
     }
 
     pub fn search(&self, query: &str) -> Vec<String> {
@@ -535,5 +555,88 @@ mod integrity_tests {
         assert_eq!(skipped, 2);
         assert!(!s.show_hidden);
         assert!(FontsSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 4097)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    fn face(family: &str, style: &str, source: FontSource) -> FontFace {
+        FontFace {
+            family: family.into(),
+            style: style.into(),
+            weight: 400,
+            format: FontFormat::TrueType,
+            source,
+            enabled: true,
+        }
+    }
+    #[test]
+    fn proof7_case_variant_duplicate_face_refused() {
+        let mut inv = FontInventory::default();
+        inv.install(face("Arial", "Regular", FontSource::System))
+            .unwrap();
+        // Same face under different case: duplicate in pickers,
+        // ambiguous remove/set_enabled, and a way to shadow the
+        // protected system face with a removable user copy.
+        assert!(inv
+            .install(face("arial", "regular", FontSource::User))
+            .is_err());
+        assert_eq!(inv.faces.len(), 1);
+    }
+    #[test]
+    fn proof7_check_install_file_rejects_paths_and_junk_names() {
+        for bad in [
+            "../../etc/evil.ttf",
+            "/tmp/evil.ttf",
+            "a/b.ttf",
+            ".ttf",
+            "evil.ttf\0",
+            " evil.ttf",
+            "evil.ttf ",
+            "..ttf",
+            ".hidden.ttf",
+        ] {
+            assert!(
+                FontInventory::check_install_file(bad).is_err(),
+                "{bad:?} accepted"
+            );
+        }
+        assert_eq!(
+            FontInventory::check_install_file("DejaVuSans.ttf").unwrap(),
+            FontFormat::TrueType
+        );
+        assert_eq!(
+            FontInventory::check_install_file("My Font.OTF").unwrap(),
+            FontFormat::OpenType
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn face(family: &str, style: &str) -> FontFace {
+        FontFace {
+            family: family.into(),
+            style: style.into(),
+            weight: 400,
+            format: FontFormat::TrueType,
+            source: FontSource::User,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn proof16_font_lookup_case_insensitive_like_install() {
+        let mut inv = FontInventory::default();
+        inv.install(face("Arial", "Regular")).unwrap();
+        assert_eq!(inv.faces_of("arial").len(), 1, "faces_of case-split");
+        inv.set_enabled("arial", "regular", false)
+            .expect("set_enabled case-split");
+        assert!(!inv.faces[0].enabled);
+        inv.remove("ARIAL", "REGULAR").expect("remove case-split");
+        assert!(inv.faces.is_empty());
     }
 }

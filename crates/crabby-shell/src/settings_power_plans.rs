@@ -354,6 +354,14 @@ impl PowerPlan {
                 return Err(PowerPlanError::HibernateBeforeSleep { source });
             }
         }
+        // Built-in identity is coherent or it is a spoof
+        // (proof14): builtin only for the canonical id of a
+        // non-custom kind; a custom plan claiming builtin was
+        // unremovable, a builtin kind with builtin=false was
+        // removable.
+        if self.builtin != (self.kind != PowerPlanKind::Custom && self.id == self.kind.slug()) {
+            return Err(PowerPlanError::InvalidId(self.id.clone()));
+        }
         if self.min_processor_state_pct > 100
             || self.max_processor_state_pct > 100
             || self.min_processor_state_pct > self.max_processor_state_pct
@@ -515,6 +523,7 @@ impl PowerPlanSet {
             active_id: String::new(),
         };
         let mut skipped = 0usize;
+        let mut seen_active = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -523,6 +532,10 @@ impl PowerPlanSet {
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
                 if key == "power.active" {
+                    if seen_active {
+                        return None;
+                    }
+                    seen_active = true;
                     set.active_id = unesc(value);
                     return Some(());
                 }
@@ -541,6 +554,9 @@ impl PowerPlanSet {
                 let lid = LidCloseAction::from_slug(it.next()?)?;
                 let button = PowerButtonAction::from_slug(it.next()?)?;
                 let (min_pct, max_pct) = it.next()?.split_once('-')?;
+                if it.next().is_some() {
+                    return None;
+                }
                 let plan = PowerPlan {
                     id: id.to_string(),
                     name,
@@ -789,5 +805,33 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = PowerPlanSet::default().rows();
         assert!(rows.iter().any(|r| r.id == "power.active"));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_builtin_spoof_trailing_fields_and_dup_active_refused() {
+        // Custom kind claiming builtin=true under a builtin id.
+        let (set, skipped) = PowerPlanSet::from_text("power.active=mine\npower.plan.mine=Mine:custom:false:15:5:30:15:0:0:sleep:sleep:5-100\npower.plan.balanced=Balanced:custom:true:15:5:30:15:0:0:sleep:sleep:5-100\n").unwrap();
+        assert!(
+            skipped >= 1 && set.plan("balanced").is_none_or(|p| !p.builtin),
+            "{set:?} skipped={skipped}"
+        );
+        // Trailing colon fields are not ignored.
+        let (set, skipped) = PowerPlanSet::from_text("power.active=mine\npower.plan.mine=Mine:custom:false:15:5:30:15:0:0:sleep:sleep:5-100:junk\n").unwrap();
+        assert!(
+            skipped >= 1 && set.plan("mine").is_none(),
+            "{set:?} skipped={skipped}"
+        );
+        // Duplicate active: first wins, counted.
+        let text = PowerPlanSet::default().to_text().replace(
+            "power.active=balanced",
+            "power.active=performance\npower.active=balanced",
+        );
+        let (set, skipped) = PowerPlanSet::from_text(&text).unwrap();
+        assert_eq!(set.active_id, "performance");
+        assert!(skipped >= 1, "duplicate active not counted");
     }
 }

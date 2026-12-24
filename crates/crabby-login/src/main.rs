@@ -37,7 +37,7 @@ use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::live::{
     apply_keyboard, build_session_env, logind_power, parse_exec_argv, resolve_program,
-    A11yLauncher, A11yTool, GreetdSession, GreetdStep,
+    A11yLauncher, A11yTool, GreetdSession, GreetdStep, GreetdStream,
 };
 use crabby_login::model::{
     caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
@@ -140,7 +140,9 @@ struct App {
     /// Real greeter mode (`--greetd`): PAM via greetd, session
     /// start, logind power. Never combined with demo/render.
     greetd: bool,
-    greetd_session: Option<GreetdSession<std::os::unix::net::UnixStream>>,
+    // UnixStream on Unix; on non-Unix a stub stream whose
+    // connect_env always refuses (greetd is Unix-only).
+    greetd_session: Option<GreetdSession<GreetdStream>>,
     /// Outstanding PAM prompt kind awaiting an answer.
     prompt: Option<AuthMessageKind>,
     a11y_launcher: A11yLauncher,
@@ -257,6 +259,10 @@ impl App {
                 .set_family_gate_load_error(Some(error), offset_min),
             None => app.controller.set_family_gate(family_gate, offset_min),
         }
+        // Lockout backoff + configured methods from the shell
+        // lock policy file (fail-closed defaults when absent).
+        // This never signs anyone in: no auth backend is wired.
+        app.controller.policy = crabby_auth::lock_policy::load_enforced().lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement = format!("{reason}");
@@ -469,6 +475,7 @@ impl App {
                 self.controller.entry.kind.min_len()
             ),
             SubmitResult::NoUserSelected => "No user selected.".into(),
+            SubmitResult::NoSessionSelected => "No desktop session available.".into(),
             SubmitResult::AlreadySignedInDemo => {
                 "Already signed in (demo). Preview only: does not log you in.".into()
             }
@@ -642,6 +649,21 @@ impl App {
                     }
                 }
                 GreetdStep::Authenticated => {
+                    // Re-check family limits with a fresh
+                    // timestamp before starting the session:
+                    // the PAM prompt may have stayed open
+                    // across a bedtime/screen-time boundary
+                    // that began after the pre-auth check.
+                    if let Some(reason) =
+                        self.controller.greetd_blocked_reason(self.time.now_unix())
+                    {
+                        self.cancel_greetd("family limits at session start");
+                        self.controller.entry_clear();
+                        self.prompt = None;
+                        self.status = format!("Family limits: {reason}");
+                        self.controller.announcement = reason.into();
+                        return;
+                    }
                     let username = self
                         .controller
                         .current_user()
@@ -729,21 +751,42 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
-        let prefs_relevant = id.starts_with("user:")
-            || id.starts_with("session:")
-            || id.starts_with("locale-")
-            || id.starts_with("kb-")
-            || id.starts_with("a11y-");
-        if prefs_relevant {
-            self.prefs_dirty = true;
-        }
+        // Persist only when the click actually changed the
+        // persisted state (proof15, mirroring crabby-lock):
+        // a modal-blocked or invalid/out-of-range id changes
+        // nothing, and rewriting the prefs file then would
+        // clobber an external change with stale in-memory
+        // choices.
+        let before = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
         self.activate_inner(id);
-        if prefs_relevant {
+        let after = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
+        if after != before {
+            self.prefs_dirty = true;
             self.persist_prefs();
         }
     }
 
     fn activate_inner(&mut self, id: &str) {
+        // The power confirmation is modal: while it is up,
+        // only its own buttons act. Underlying user/session/
+        // sign-in/locale/keyboard/a11y/power hits must not
+        // cancel or retarget the greetd conversation, switch
+        // the pending action, or start PAM behind the dialog.
+        if self.power.phase != PowerPhase::Idle
+            && !matches!(id, "power-confirm" | "power-cancel" | "power-ok")
+        {
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -2225,6 +2268,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             Ok(())
         }
     }
+    // Canonical decimal only (proof17): no `+` sign, no
+    // leading zeros, no negative zero -- one spelling per
+    // value, whether inline (`--now=1`) or separate.
+    fn canonical_number(v: &str) -> bool {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && ((digits == "0" && !v.starts_with('-')) || !digits.starts_with('0'))
+    }
     while let Some(arg) = it.next() {
         count += 1;
         let (key, inline) = match arg.split_once('=') {
@@ -2252,6 +2304,17 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             };
             if v.is_empty() {
                 return Err(format!("{name} needs a non-empty value"));
+            }
+            // Inline values get the same strictness as
+            // separate ones (proof17): `--render=--demo`
+            // is a missing value, not a flag-shaped path.
+            // A lone `-` and a negative number for the
+            // numeric flags stay accepted, as separate.
+            if v.starts_with('-')
+                && v != "-"
+                && !(neg && v.len() > 1 && v[1..].chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err(format!("{name} needs a value"));
             }
             Ok(v)
         };
@@ -2293,7 +2356,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(seen_state, "--state")?;
                 seen_state = true;
                 let v = value(&mut it, "--state", false)?;
-                a.state = match v.to_ascii_lowercase().as_str() {
+                // Documented lowercase state names only
+                // (proof17): no case-folded aliases.
+                a.state = match v.as_str() {
                     "greeter" => SeedState::Greeter,
                     "password" => SeedState::Password,
                     "pin" => SeedState::Pin,
@@ -2308,6 +2373,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--offset-min" => {
                 dup(a.offset_min.is_some(), "--offset-min")?;
                 let v = value(&mut it, "--offset-min", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--offset-min needs minutes, got {v:?}"));
+                }
                 let n: i32 = v
                     .parse()
                     .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
@@ -2323,6 +2391,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
+                if !canonical_number(&v) {
+                    return Err(format!("--now needs Unix seconds, got {v:?}"));
+                }
                 let n: i64 = v
                     .parse()
                     .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
@@ -2342,6 +2413,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
     if a.greetd && (a.demo || a.render.is_some()) {
         return Err("--greetd cannot be combined with --demo/--state/--render".into());
+    }
+    if a.greetd && a.now.is_some() {
+        // A frozen clock would freeze family-gate evaluation,
+        // lockout timing, and power-confirm deadlines in the
+        // real greeter.
+        return Err("--now cannot be combined with --greetd".into());
     }
     Ok(a)
 }
@@ -2621,7 +2698,9 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 PKey::Backspace => {
-                    app.controller.entry_backspace();
+                    if app.power.phase == PowerPhase::Idle {
+                        app.controller.entry_backspace();
+                    }
                 }
                 PKey::Enter => {
                     if app.power.phase == PowerPhase::Idle
@@ -2642,9 +2721,11 @@ fn main() {
                     }
                 }
                 PKey::Tab => {
-                    let next =
-                        (app.controller.selected_user + 1) % app.controller.users.len().max(1);
-                    app.activate(&format!("user:{next}"));
+                    if app.power.phase == PowerPhase::Idle {
+                        let next =
+                            (app.controller.selected_user + 1) % app.controller.users.len().max(1);
+                        app.activate(&format!("user:{next}"));
+                    }
                 }
                 _ => {}
             },
@@ -2888,5 +2969,173 @@ mod utf8_args_tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_args_tests {
+    use super::parse_args;
+    #[test]
+    fn proof5_greetd_refuses_frozen_clock() {
+        let args = vec![
+            "--greetd".to_string(),
+            "--now".to_string(),
+            "1000".to_string(),
+        ];
+        assert!(
+            parse_args(args).is_err(),
+            "frozen clock in real greeter mode"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::{App, SeedState};
+    use crabby_login::model::PowerPhase;
+    use crabby_login::time::OffsetSource;
+
+    #[test]
+    fn proof6_power_dialog_is_modal_for_activate() {
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        );
+        let user0 = app.controller.selected_user;
+        let session0 = app.controller.selected_session;
+        app.activate("power:shutdown");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        for id in [
+            "user:1",
+            "session:1",
+            "signin",
+            "kb-next",
+            "power:sleep",
+            "a11y-large",
+            "locale-next",
+        ] {
+            app.activate(id);
+        }
+        assert_eq!(
+            app.controller.selected_user, user0,
+            "user switched under dialog"
+        );
+        assert_eq!(app.controller.selected_session, session0);
+        assert!(
+            matches!(app.power.phase, PowerPhase::Confirming(a) if format!("{a:?}").contains("ShutDown")),
+            "pending action replaced: {:?}",
+            app.power.phase
+        );
+        // Cancel still works, then normal activation resumes.
+        app.activate("power-cancel");
+        assert_eq!(app.power.phase, PowerPhase::Idle);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    #[test]
+    fn proof15_modal_blocked_or_invalid_activate_does_not_rewrite_prefs() {
+        // Mirror lock proof5: an activation that changes
+        // nothing (blocked by the modal power dialog, or an
+        // invalid/out-of-range id) must not rewrite the
+        // prefs file with stale in-memory choices.
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_login::persist::GreeterPrefs;
+        use crabby_login::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-proof15-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-prefs.txt");
+        GreeterPrefs::default().save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        // External change after startup.
+        let mut external = GreeterPrefs::default();
+        external.last_user = Some("external-user".into());
+        external.save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // Modal-blocked prefs-relevant ids.
+        app.activate("power:shutdown");
+        for id in ["user:1", "session:1", "a11y-large", "locale-next"] {
+            app.activate(id);
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "modal-blocked activate rewrote prefs"
+        );
+        app.activate("power-cancel");
+        // Invalid / out-of-range prefs-relevant ids.
+        for id in ["user:999", "session:999", "a11y-bogus", "locale-bogus"] {
+            app.activate(id);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "invalid activate {id} rewrote prefs"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    fn p(v: &[&str]) -> Result<super::Args, String> {
+        super::parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn proof17_args_refuse_inline_flag_values_and_noncanonical_numbers() {
+        // Canonical forms stay accepted.
+        for good in [
+            vec!["--render=x.png"],
+            vec!["--offset-min=60"],
+            vec!["--offset-min=-60"],
+            vec!["--offset-min=0"],
+            vec!["--now=1"],
+            vec!["--state=greeter"],
+        ] {
+            assert!(p(&good).is_ok(), "canonical {good:?} refused");
+        }
+        // Inline values get the same strictness as separate
+        // ones: a flag-shaped render path is a missing
+        // value, numbers are canonical decimal (no sign
+        // padding, leading zeros or negative zero), and
+        // state names are the documented lowercase forms.
+        let mut accepted = Vec::new();
+        for bad in [
+            vec!["--render=--demo"],
+            vec!["--offset-min=+60"],
+            vec!["--offset-min=060"],
+            vec!["--offset-min=-0"],
+            vec!["--now=0001"],
+            vec!["--state=GREETER"],
+        ] {
+            if p(&bad).is_ok() {
+                accepted.push(bad);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "non-canonical args accepted: {accepted:?}"
+        );
     }
 }

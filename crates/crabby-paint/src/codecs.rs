@@ -1672,4 +1672,376 @@ mod tests {
         assert!(encode_tga(&bad).is_err());
         assert!(encode_ppm(&bad).is_err());
     }
+
+    // ------------------------------------------------ edge sweeps (#767)
+
+    /// Deterministic xorshift64* so sweeps are reproducible.
+    struct SweepRng(u64);
+
+    impl SweepRng {
+        fn new(seed: u64) -> Self {
+            SweepRng(seed.max(1))
+        }
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 56) as u8
+        }
+    }
+
+    fn canvas_of(width: u32, height: u32, pixels: Vec<u32>) -> Canvas {
+        Canvas::from_pixels(width, height, pixels).expect("test canvas geometry")
+    }
+
+    /// Edge canvases: 1x1 (opaque, transparent, transparent
+    /// with hidden RGB, equal to QOI's implicit start pixel),
+    /// runs either side of QOI's 62 cap, odd widths, and
+    /// noise/palette/walk content that exercises every QOI op.
+    fn edge_canvases() -> Vec<(String, Canvas)> {
+        let mut out: Vec<(String, Canvas)> = vec![
+            ("1x1 opaque".into(), canvas_of(1, 1, vec![0xff12_3456])),
+            ("1x1 transparent black".into(), canvas_of(1, 1, vec![0])),
+            (
+                "1x1 transparent hidden rgb".into(),
+                canvas_of(1, 1, vec![0x00ab_cdef]),
+            ),
+            (
+                "1x1 qoi start pixel".into(),
+                canvas_of(1, 1, vec![0xff00_0000]),
+            ),
+            ("7x3 all transparent".into(), canvas_of(7, 3, vec![0; 21])),
+            (
+                "1x200 tall".into(),
+                canvas_of(1, 200, vec![0x80ff_8000; 200]),
+            ),
+        ];
+        for len in [61u32, 62, 63, 124, 125, 186, 187] {
+            out.push((
+                format!("run {len}"),
+                canvas_of(len, 1, vec![0xff33_6699; len as usize]),
+            ));
+            out.push((
+                format!("start-pixel run {len}"),
+                canvas_of(len, 1, vec![0xff00_0000; len as usize]),
+            ));
+            // A run that ends exactly on the cap and is then
+            // broken by a different (alpha) pixel.
+            let mut broken = vec![0x40aa_bbcc; len as usize];
+            broken.push(0xffaa_bbcc);
+            out.push((
+                format!("run {len} then break"),
+                canvas_of(len + 1, 1, broken),
+            ));
+        }
+        let mut rng = SweepRng::new(0x0767);
+        for w in [1u32, 3, 5, 7, 13, 63] {
+            let n = (w * 3) as usize;
+            let noise = (0..n).map(|_| rng.next() as u32).collect();
+            out.push((format!("{w}x3 argb noise"), canvas_of(w, 3, noise)));
+        }
+        // Small palette with mixed alpha: index ops + runs.
+        let palette = [
+            0xff00_0000,
+            0x0000_0000,
+            0x7f10_2030,
+            0xffff_ffff,
+            0x01ff_00ff,
+        ];
+        let pal = (0..17 * 9)
+            .map(|_| palette[rng.below(palette.len())])
+            .collect();
+        out.push(("17x9 palette".into(), canvas_of(17, 9, pal)));
+        // Random walk: small (diff) and medium (luma) deltas,
+        // with occasional alpha steps (RGBA op).
+        let mut px: u32 = 0xff80_8080;
+        let mut walk = Vec::new();
+        for _ in 0..11 * 7 {
+            let step = if rng.below(2) == 0 { 2 } else { 20 };
+            let mut c = [(px >> 16) as u8, (px >> 8) as u8, px as u8];
+            for ch in &mut c {
+                let d = rng.below(2 * step + 1) as i32 - step as i32;
+                *ch = (*ch as i32 + d).clamp(0, 255) as u8;
+            }
+            let a = if rng.below(8) == 0 {
+                rng.byte()
+            } else {
+                (px >> 24) as u8
+            };
+            px = argb(a, c[0], c[1], c[2]);
+            walk.push(px);
+        }
+        out.push(("11x7 walk".into(), canvas_of(11, 7, walk)));
+        out
+    }
+
+    /// What PPM can carry: RGB composited over white, opaque.
+    fn ppm_expected(c: &Canvas) -> Canvas {
+        let pixels = c
+            .pixels
+            .iter()
+            .map(|&px| {
+                let (_, r, g, b) = channels(crate::canvas::blend_over(0xffff_ffff, px));
+                argb(0xff, r, g, b)
+            })
+            .collect();
+        canvas_of(c.width, c.height, pixels)
+    }
+
+    /// Proof14 alpha-0 canonicalisation: QOI/TGA round trips
+    /// return alpha-0 pixels as 0, never surfacing hidden RGB.
+    fn alpha0_canonical(c: &Canvas) -> Canvas {
+        let pixels = c
+            .pixels
+            .iter()
+            .map(|&px| if px >> 24 == 0 { 0 } else { px })
+            .collect();
+        canvas_of(c.width, c.height, pixels)
+    }
+
+    #[test]
+    fn edge_canvases_round_trip_pixel_exact() {
+        for (name, c) in edge_canvases() {
+            let want = alpha0_canonical(&c);
+            let qoi = encode_qoi(&c).unwrap();
+            assert_eq!(decode_qoi(&qoi).unwrap(), want, "QOI {name}");
+            assert_eq!(
+                decode_interchange(&qoi).unwrap(),
+                want,
+                "QOI sniffed {name}"
+            );
+            let tga = encode_tga(&c).unwrap();
+            assert_eq!(decode_tga(&tga).unwrap(), want, "TGA {name}");
+            assert_eq!(
+                decode_interchange(&tga).unwrap(),
+                want,
+                "TGA sniffed {name}"
+            );
+            // PPM has no alpha channel: opaque canvases round
+            // trip exactly, others come back composited over
+            // white (transparent -> white), always opaque.
+            let back = decode_netpbm(&encode_ppm(&c).unwrap()).unwrap();
+            assert_eq!(back, ppm_expected(&c), "PPM {name}");
+            if c.pixels.iter().all(|&px| px >> 24 == 0xff) {
+                assert_eq!(back, c, "opaque PPM {name}");
+            }
+        }
+        let clear = decode_netpbm(&encode_ppm(&canvas_of(1, 1, vec![0x00ab_cdef])).unwrap());
+        assert_eq!(clear.unwrap().pixels, vec![0xffff_ffff]);
+    }
+
+    #[test]
+    fn edge_canvas_qoi_uses_every_op_and_honest_channels() {
+        // Guard that the edge set really reaches the run,
+        // index, diff, luma, RGB and RGBA paths.
+        let mut seen = [false; 6];
+        for (_, c) in edge_canvases() {
+            let bytes = encode_qoi(&c).unwrap();
+            let has_alpha = c.pixels.iter().any(|&px| px >> 24 != 0xff);
+            assert_eq!(bytes[12], if has_alpha { 4 } else { 3 });
+            let body = &bytes[14..bytes.len() - 8];
+            let mut i = 0;
+            while i < body.len() {
+                let tag = body[i];
+                let (kind, len) = match tag {
+                    0xfe => (4, 4),
+                    0xff => (5, 5),
+                    t if t & 0xc0 == 0x00 => (1, 1),
+                    t if t & 0xc0 == 0x40 => (2, 1),
+                    t if t & 0xc0 == 0x80 => (3, 2),
+                    _ => (0, 1),
+                };
+                seen[kind] = true;
+                i += len;
+            }
+        }
+        assert_eq!(seen, [true; 6], "run/index/diff/luma/rgb/rgba");
+    }
+
+    /// A hand-built RLE TGA (odd width, run + raw packets,
+    /// 32bpp, bottom-left origin) for truncation sweeps.
+    fn rle_tga_3x2() -> (Vec<u8>, Vec<u32>) {
+        let mut tga = vec![0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        tga.extend_from_slice(&3u16.to_le_bytes());
+        tga.extend_from_slice(&2u16.to_le_bytes());
+        tga.extend_from_slice(&[32, 0x08]);
+        tga.extend_from_slice(&[0x83, 1, 2, 3, 0x80]); // run 4 (bottom row + 1)
+        tga.extend_from_slice(&[0x01, 9, 8, 7, 0, 6, 5, 4, 255]); // raw 2
+        let bottom = argb(0x80, 3, 2, 1);
+        let want = vec![
+            bottom,
+            0, // alpha-0 canonicalised (proof14), hidden RGB dropped
+            argb(255, 4, 5, 6),
+            bottom,
+            bottom,
+            bottom,
+        ];
+        (tga, want)
+    }
+
+    #[test]
+    fn truncated_encodings_always_error() {
+        let (rle, rle_want) = rle_tga_3x2();
+        assert_eq!(decode_tga(&rle).unwrap().pixels, rle_want);
+        for k in 0..rle.len() {
+            assert!(decode_tga(&rle[..k]).is_err(), "RLE TGA cut at {k}");
+        }
+        for (name, c) in edge_canvases() {
+            let qoi = encode_qoi(&c).unwrap();
+            let tga = encode_tga(&c).unwrap();
+            let ppm = encode_ppm(&c).unwrap();
+            let pgm = encode_pgm(&c).unwrap();
+            for k in 0..qoi.len() {
+                assert!(decode_qoi(&qoi[..k]).is_err(), "QOI {name} cut at {k}");
+                assert!(decode_interchange(&qoi[..k]).is_err(), "QOI {name} {k}");
+            }
+            for k in 0..tga.len() {
+                assert!(decode_tga(&tga[..k]).is_err(), "TGA {name} cut at {k}");
+                assert!(decode_interchange(&tga[..k]).is_err(), "TGA {name} {k}");
+            }
+            for k in 0..ppm.len() {
+                assert!(decode_netpbm(&ppm[..k]).is_err(), "PPM {name} cut at {k}");
+            }
+            for k in 0..pgm.len() {
+                assert!(decode_netpbm(&pgm[..k]).is_err(), "PGM {name} cut at {k}");
+            }
+        }
+    }
+
+    fn qoi_header(width: u32, height: u32) -> Vec<u8> {
+        let mut out = QOI_MAGIC.to_vec();
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[4, 0, 0xc0]);
+        out.extend_from_slice(&QOI_END);
+        out
+    }
+
+    fn tga_header(width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&[32, 0x28, 1, 2, 3, 4]);
+        out
+    }
+
+    #[test]
+    fn oversized_dimension_claims_hit_the_cap_check() {
+        // Each dimension within MAX_CANVAS_DIM but the product
+        // over MAX_CODEC_PIXELS, and single dimensions over
+        // MAX_CANVAS_DIM. The inputs are a few bytes long, so
+        // the error must come from `check_dims` (which runs
+        // before any pixel buffer is reserved), not from a
+        // later truncation check.
+        let over_pixels = (MAX_CODEC_PIXELS / MAX_CANVAS_DIM as u64 + 1) as u32;
+        assert!(MAX_CANVAS_DIM as u64 * over_pixels as u64 > MAX_CODEC_PIXELS);
+        let claims = [
+            (MAX_CANVAS_DIM, over_pixels),
+            (over_pixels, MAX_CANVAS_DIM),
+            (MAX_CANVAS_DIM + 1, 1),
+            (1, MAX_CANVAS_DIM + 1),
+            (u16::MAX as u32, u16::MAX as u32),
+        ];
+        for (w, h) in claims {
+            let err = decode_qoi(&qoi_header(w, h)).unwrap_err();
+            assert!(err.contains("cap"), "QOI {w}x{h}: {err}");
+            let err = decode_tga(&tga_header(w as u16, h as u16)).unwrap_err();
+            assert!(err.contains("cap"), "TGA {w}x{h}: {err}");
+            for magic in ["P1", "P3", "P4", "P6"] {
+                let ppm = format!("{magic}\n{w} {h}\n255\n\x01\x02\x03");
+                let err = decode_netpbm(ppm.as_bytes()).unwrap_err();
+                assert!(err.contains("cap"), "{magic} {w}x{h}: {err}");
+            }
+        }
+        for (w, h) in [(u32::MAX, u32::MAX), (u32::MAX, 1), (1, u32::MAX)] {
+            let err = decode_qoi(&qoi_header(w, h)).unwrap_err();
+            assert!(err.contains("cap"), "QOI {w}x{h}: {err}");
+            let err = decode_netpbm(format!("P6\n{w} {h}\n255\n\x01").as_bytes()).unwrap_err();
+            assert!(err.contains("cap"), "P6 {w}x{h}: {err}");
+        }
+        // Exactly at the pixel cap is a dimension the decoder
+        // accepts; with no pixel data it is then refused as
+        // truncated rather than producing a partial canvas.
+        let at_cap = (MAX_CODEC_PIXELS / MAX_CANVAS_DIM as u64) as u32;
+        assert!(decode_qoi(&qoi_header(MAX_CANVAS_DIM, at_cap))
+            .unwrap_err()
+            .contains("ended"));
+        assert!(
+            decode_tga(&tga_header(MAX_CANVAS_DIM as u16, at_cap as u16))
+                .unwrap_err()
+                .contains("truncated")
+        );
+    }
+
+    /// Any `Ok` a decoder returns for hostile bytes must be a
+    /// self-consistent canvas inside the caps.
+    fn assert_sane(result: Result<Canvas, String>, what: &str) {
+        if let Ok(c) = result {
+            assert!(c.width >= 1 && c.height >= 1, "{what}");
+            assert!(
+                c.width <= MAX_CANVAS_DIM && c.height <= MAX_CANVAS_DIM,
+                "{what}"
+            );
+            assert!(
+                c.width as u64 * c.height as u64 <= MAX_CODEC_PIXELS,
+                "{what}"
+            );
+            assert_eq!(
+                c.pixels.len() as u64,
+                c.width as u64 * c.height as u64,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_mutation_sweep_never_panics() {
+        let mut rng = SweepRng::new(0xc0de_0767);
+        let samples: Vec<Canvas> = edge_canvases()
+            .into_iter()
+            .map(|(_, c)| c)
+            .filter(|c| c.pixels.len() <= 64)
+            .collect();
+        for c in &samples {
+            let ppm = encode_ppm(c).unwrap();
+            let ppm_header = ppm.len() - c.pixels.len() * 3;
+            let pgm = encode_pgm(c).unwrap();
+            let pgm_header = pgm.len() - c.pixels.len();
+            let (rle, _) = rle_tga_3x2();
+            let streams: [(&str, Vec<u8>, usize); 5] = [
+                ("QOI", encode_qoi(c).unwrap(), 14),
+                ("TGA", encode_tga(c).unwrap(), 18),
+                ("RLE TGA", rle, 18),
+                ("PPM", ppm, ppm_header),
+                ("PGM", pgm, pgm_header),
+            ];
+            for (fmt, bytes, header_len) in &streams {
+                for round in 0..200 {
+                    let mut m = bytes.clone();
+                    for _ in 0..1 + rng.below(3) {
+                        let at = rng.below(*header_len);
+                        m[at] = match rng.below(4) {
+                            0 => m[at] ^ (1 << rng.below(8)),
+                            1 => 0,
+                            2 => 0xff,
+                            _ => rng.byte(),
+                        };
+                    }
+                    let what = format!("{fmt} round {round}");
+                    match *fmt {
+                        "QOI" => assert_sane(decode_qoi(&m), &what),
+                        "PPM" | "PGM" => assert_sane(decode_netpbm(&m), &what),
+                        _ => assert_sane(decode_tga(&m), &what),
+                    }
+                    assert_sane(decode_interchange(&m), &what);
+                }
+            }
+        }
+    }
 }
