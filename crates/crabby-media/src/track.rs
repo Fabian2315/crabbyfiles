@@ -1308,7 +1308,9 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// state a positive dithering-matrix dimension
 /// together, FillOrder states 1 or 2, JPEGProc
 /// states 1 or 14, InkSet states 1 or 2,
-/// NumberOfInks states a positive count, Predictor
+/// NumberOfInks states a positive count, DotRange
+/// states a 0%/100% value pair (one, or one per
+/// stated ink, 0% below 100%), Predictor
 /// states 1..=3 (3, the floating-point
 /// predictor, contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
@@ -1443,6 +1445,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut composite_state, mut source_number, mut source_times) =
             (None::<u16>, false, false);
         let (mut cell_width, mut cell_length) = (false, false);
+        let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1585,6 +1588,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0145
                     | 0x014C
                     | 0x014D
+                    | 0x0150
                     | 0x0152
                     | 0x0153
                     | 0x0154
@@ -2016,7 +2020,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x014C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 // NumberOfInks: how many inks the image
                 // uses, a positive count.
-                0x014D => ty == 3 && n == 1 && short1(value) > 0,
+                0x014D => {
+                    number_of_inks = (ty == 3 && n == 1).then(|| u64::from(short1(value)));
+                    ty == 3 && n == 1 && short1(value) > 0
+                }
+                // DotRange: per ink, the component
+                // values for a 0% dot and a 100% dot,
+                // the 0% value below the 100% value;
+                // one pair, or one pair per ink (the
+                // count agreement with a stated
+                // NumberOfInks is checked below).
+                0x0150 => {
+                    dot_range_count = Some(n);
+                    ty == 3
+                        && n >= 2
+                        && n % 2 == 0
+                        && shorts(value).chunks_exact(2).all(|pair| pair[0] < pair[1])
+                }
                 0x0152 => {
                     extra_count = Some(n);
                     ty == 3 && shorts(value).iter().all(|v| *v <= 2)
@@ -2534,6 +2554,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
             return false;
+        }
+        // DotRange states one 0%/100% pair, or one
+        // pair per stated ink.
+        if let (Some(inks), Some(dot_range)) = (number_of_inks, dot_range_count) {
+            if dot_range != 2 && dot_range != 2 * inks {
+                return false;
+            }
         }
         // BitsPerSample states one value per sample.
         if let (Some(bps), Some(spp)) = (bps_count, spp_value) {
@@ -4249,7 +4276,7 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// mBA element, lut8/lut16 either). The clot output
 /// colorant table is a clrt element, as clrt is.
 /// In a v4 profile with a Lab PCS (`lab_pcs`) the
-/// stated PCS coordinates in `clrt`/`clot`/`ncl2`
+/// stated PCS coordinates in `clrt`/`clot`/`ncl2`/`ncol`
 /// are PCSLAB encodings, so their L* value is at
 /// most 65280 (L* 100); a*/b* span the whole u16
 /// range, as every PCSXYZ value does.
@@ -4259,10 +4286,11 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// count, a 48-byte matrix, and a CLUT whose grid,
 /// precision, and data fit its extent. `pseq` entries
 /// (signatures, attributes, technology, two mluc
-/// descriptions) and `ncl2` named colours (vendor
-/// flag, prefix/suffix, 32-byte names, PCS and device
-/// coordinates for the profile's `channels`) are
-/// exact and consumed whole. `calt` is a `dtim`
+/// descriptions) and `ncl2`/`ncol` named colours
+/// (vendor flag, prefix/suffix, 32-byte names, PCS
+/// coordinates, and for `ncl2` device coordinates
+/// for the profile's `channels`) are exact and
+/// consumed whole. `calt` is a `dtim`
 /// element stating a real calibration date/time.
 /// `rig0` is a `sig`
 /// element stating `prmg`, `rig2` likewise (the one
@@ -5139,8 +5167,15 @@ fn icc_tag_element_exact(
             }
             at == element.len()
         }
-        b"ncl2" => {
-            if kind != b"ncl2" || element.len() < 80 || u32_at(8) > 1 {
+        b"ncl2" | b"ncol" => {
+            // Named colours: ncl2 (namedColor2Type)
+            // entries state PCS and device coordinates
+            // for the profile's channels; the v2 ncol
+            // (namedColorType) entries state the PCS
+            // coordinates only. Both state a vendor
+            // flag, prefix/suffix fields, and distinct
+            // non-empty names, consumed whole.
+            if kind != sig || element.len() < 80 || u32_at(8) > 1 {
                 return false; // vendor-specific flag is 0 or 1
             }
             // A 32-byte field: printable text, then NUL
@@ -5152,7 +5187,11 @@ fn icc_tag_element_exact(
                 .then_some(text_len)
             };
             let count = u32_at(12) as usize;
-            let entry = 32 + 6 + 2 * channels as usize;
+            let entry = if sig == b"ncol" {
+                32 + 6
+            } else {
+                32 + 6 + 2 * channels as usize
+            };
             if count == 0
                 || element.len() != 80 + count * entry
                 || field32(&element[16..48]).is_none()
@@ -33307,5 +33346,329 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG eXIf NumberOfInks cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof274_heif_icc_named_color_v2() {
+        // The v2 namedColorTag (`ncol`, beside the
+        // v4 `ncl2` proof272 states) is a namedColorType
+        // element: a vendor-specific flag (0 or 1), a
+        // count, 32-byte prefix and suffix fields, then
+        // that many entries of a distinct non-empty
+        // 32-byte name and three PCS values (in a v4
+        // Lab PCS the first is an L* encoding, at most
+        // 65280, as in ncl2/clrt), consumed whole. It
+        // previously passed as an opaque private tag in
+        // any form. resp/devs/bfd internals, the
+        // meas/view illuminant enum against its XYZ,
+        // and a chromaticity x of zero stay unpinned
+        // (proof264/267/269).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let field32 = |text: &[u8]| {
+            let mut f = text.to_vec();
+            f.resize(32, 0);
+            f
+        };
+        let ncol = |kind: &[u8; 4], vendor: u32, prefix: &[u8], names: &[&[u8]], pcs: [u16; 3]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&vendor.to_be_bytes());
+            e.extend_from_slice(&(names.len() as u32).to_be_bytes());
+            e.extend_from_slice(&field32(prefix));
+            e.extend_from_slice(&field32(b""));
+            for name in names {
+                e.extend_from_slice(&field32(name));
+                for v in pcs {
+                    e.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            e
+        };
+        // A LUT model states PCSLAB; a matrix model
+        // states PCSXYZ (proof236/272).
+        let profile = |pcs: &[u8; 4], element: Vec<u8>| {
+            let tags = p236_joined(&[
+                p236_base(),
+                vec![
+                    (b"A2B0" as &'static [u8; 4], p236_mft2(3, 3)),
+                    (b"B2A0", p236_mft2(3, 3)),
+                    (b"ncol", element),
+                ],
+            ]);
+            let mut p = p236_profile(b"mntr", b"RGB ", &tags);
+            p[20..24].copy_from_slice(pcs);
+            p
+        };
+        for (pcs, element, label) in [
+            (
+                b"XYZ " as &[u8; 4],
+                ncol(b"ncol", 0, b"", &[b"red"], [u16::MAX; 3]),
+                "pin: ncol one colour, XYZ maximal",
+            ),
+            (
+                b"XYZ ",
+                ncol(b"ncol", 1, b"PANTONE ", &[b"red", b"green"], [1, 2, 3]),
+                "pin: ncol vendor flag, prefix, two colours",
+            ),
+            (
+                b"Lab ",
+                ncol(b"ncol", 0, b"", &[b"red"], [65280, 32768, 32768]),
+                "pin: ncol Lab L* 100",
+            ),
+        ] {
+            add(&profile(pcs, element), true, label);
+        }
+        let mut count_zero = ncol(b"ncol", 0, b"", &[b"red"], [0; 3]);
+        count_zero.truncate(80);
+        count_zero[12..16].copy_from_slice(&0u32.to_be_bytes());
+        let mut truncated = ncol(b"ncol", 0, b"", &[b"red", b"green"], [0; 3]);
+        truncated.truncate(80 + 38);
+        let mut name_padding = ncol(b"ncol", 0, b"", &[b"red"], [0; 3]);
+        name_padding[80 + 8] = b'x';
+        let mut prefix_padding = ncol(b"ncol", 0, b"pre", &[b"red"], [0; 3]);
+        prefix_padding[16 + 8] = b'x';
+        for (pcs, element, label) in [
+            (
+                b"XYZ " as &[u8; 4],
+                ncol(b"zzzz", 0, b"", &[b"red"], [0; 3]),
+                "ncol opaque element kind",
+            ),
+            (
+                b"XYZ ",
+                ncol(b"ncol", 2, b"", &[b"red"], [0; 3]),
+                "ncol vendor flag two",
+            ),
+            (b"XYZ ", count_zero, "ncol count zero"),
+            (b"XYZ ", truncated, "ncol count past element"),
+            (
+                b"XYZ ",
+                ncol(b"ncol", 0, b"", &[b"red", b"red"], [0; 3]),
+                "ncol duplicate name",
+            ),
+            (
+                b"XYZ ",
+                ncol(b"ncol", 0, b"", &[b""], [0; 3]),
+                "ncol empty name",
+            ),
+            (b"XYZ ", name_padding, "ncol name nonzero padding"),
+            (b"XYZ ", prefix_padding, "ncol prefix nonzero padding"),
+            (
+                b"Lab ",
+                ncol(b"ncol", 0, b"", &[b"red"], [65281, 32768, 32768]),
+                "ncol Lab L* past 100",
+            ),
+        ] {
+            add(&profile(pcs, element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC ncol cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof274_png_exif_dot_range() {
+        // DotRange (0x0150, beside InkSet 0x014C and
+        // NumberOfInks 0x014D) is a main-IFD SHORT
+        // stating, per ink, the component values for a
+        // 0% dot and a 100% dot: one pair, or one pair
+        // per stated ink, each 0% value below its 100%
+        // value. No other form, count, or IFD states
+        // it; it previously passed as an unknown tag
+        // in any form or IFD, as NumberOfInks did
+        // (proof273). Whether DotRange requires
+        // InkSet/InkNames, and its values against
+        // BitsPerSample, stay unpinned, as does
+        // Predictor 2 over complex floating point
+        // (proof264).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let pair = |lo: u16, hi: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&lo.to_le_bytes());
+            f[2..].copy_from_slice(&hi.to_le_bytes());
+            f
+        };
+        let shorts = |values: &[u16]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        // One entry stating an external SHORT array:
+        // the pointer IFD0 ends at 26.
+        let external = |tag: u16, values: &[u16]| {
+            rgb(exif(
+                ifd(
+                    &[entry(tag, 3, values.len() as u32, 26u32.to_le_bytes())],
+                    0,
+                ),
+                &shorts(values),
+            ))
+        };
+        // NumberOfInks plus an external DotRange: the
+        // two-entry IFD0 ends at 38.
+        let with_inks = |inks: u16, values: &[u16]| {
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x014D, 3, 1, sh(inks)),
+                        entry(0x0150, 3, values.len() as u32, 38u32.to_le_bytes()),
+                    ],
+                    0,
+                ),
+                &shorts(values),
+            ))
+        };
+        let single = |e: Vec<u8>| rgb(exif(ifd(&[e], 0), &[]));
+        for (png, label) in [
+            (
+                single(entry(0x0150, 3, 2, pair(0, 255))),
+                "pin: DotRange one pair",
+            ),
+            (
+                single(entry(0x0150, 3, 2, pair(0, u16::MAX))),
+                "pin: DotRange maximal 100% value",
+            ),
+            (
+                external(0x0150, &[0, 255, 0, 255]),
+                "pin: DotRange two pairs, inks unstated",
+            ),
+            (
+                with_inks(4, &[0, 255, 0, 255, 0, 255, 0, 255]),
+                "pin: DotRange pair per ink",
+            ),
+            (
+                rgb(exif(
+                    ifd(
+                        &[
+                            entry(0x014D, 3, 1, sh(4)),
+                            entry(0x0150, 3, 2, pair(0, 255)),
+                        ],
+                        0,
+                    ),
+                    &[],
+                )),
+                "pin: DotRange one pair, four inks stated",
+            ),
+        ] {
+            add(&png, true, label);
+        }
+        for (png, label) in [
+            (
+                single(entry(0x0150, 3, 2, pair(255, 0))),
+                "DotRange 0% above 100%",
+            ),
+            (
+                single(entry(0x0150, 3, 2, pair(128, 128))),
+                "DotRange 0% equals 100%",
+            ),
+            (single(entry(0x0150, 3, 1, sh(0))), "DotRange count one"),
+            (external(0x0150, &[0, 128, 255]), "DotRange count three"),
+            (
+                external(0x0150, &[0, 255, 255, 0]),
+                "DotRange second pair reversed",
+            ),
+            (
+                rgb(exif(
+                    ifd(&[entry(0x0150, 4, 2, 26u32.to_le_bytes())], 0),
+                    &[0, 0, 0, 0, 255, 0, 0, 0],
+                )),
+                "DotRange LONG form",
+            ),
+            (
+                with_inks(4, &[0, 255, 0, 255]),
+                "DotRange two pairs, four inks stated",
+            ),
+            (
+                with_inks(2, &[0, 255, 0, 255, 0, 255]),
+                "DotRange three pairs, two inks stated",
+            ),
+        ] {
+            add(&png, false, label);
+        }
+        // DotRange does not state in the Exif IFD: the
+        // pointer IFD0 ends at 26.
+        add(
+            &rgb(exif(
+                ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())], 0),
+                &ifd(&[entry(0x0150, 3, 2, pair(0, 255))], 0),
+            )),
+            false,
+            "DotRange in Exif IFD",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf DotRange cases wrong: {bad:?}");
     }
 }
