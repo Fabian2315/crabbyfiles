@@ -36,6 +36,10 @@ impl Locale {
                 || !m
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                // Separator runs name no modifier segment.
+                || m.as_bytes()
+                    .windows(2)
+                    .any(|w| matches!(w[0], b'_' | b'-') && matches!(w[1], b'_' | b'-'))
         }) {
             return None;
         }
@@ -55,6 +59,7 @@ impl Locale {
                 || !cs.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
                 || !cs.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
                 || !cs.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                || cs.contains("--")
         }) {
             return None;
         }

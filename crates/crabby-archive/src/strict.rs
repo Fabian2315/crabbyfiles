@@ -404,6 +404,12 @@ impl DestinationAudit {
                 .largest
                 .is_none_or(|largest| self.totals.total_unpacked.is_some_and(|t| largest <= t))
             && (self.totals.files > 0 || self.totals.largest.is_none())
+            // No files, no bytes: folder-only totals with
+            // declared unpacked/packed bytes describe no
+            // listing a real audit produced.
+            && (self.totals.files > 0
+                || (self.totals.total_unpacked == Some(0)
+                    && self.totals.total_packed_known == Some(0)))
             && self.totals.dirs_with_data == 0
             && self.totals.extreme_ratio == 0
             && !self.findings_truncated
@@ -555,7 +561,7 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
                 ),
             );
         }
-        if e.is_link {
+        if e.is_link || e.link_kind.is_some() || e.link_target.is_some() {
             match e.link_escape() {
                 Some(crate::LinkEscape::Absolute) | Some(crate::LinkEscape::Escapes) => f.refusal(
                     "dest.escaping-link",
@@ -700,6 +706,7 @@ impl CreateAudit {
             && self
                 .total_bytes
                 .is_some_and(|total| total <= crate::MAX_CREATE_BYTES)
+            && (self.files > 0 || self.total_bytes == Some(0))
             && self.findings.iter().all(|f| f.severity == Severity::Info)
     }
 }
@@ -939,7 +946,7 @@ fn judge_extra_singletons(
                 } else {
                     body.len() == full
                 };
-                if body.is_empty() || body[0] & !0x07 != 0 || !shape_ok {
+                if body.is_empty() || claimed == 0 || body[0] & !0x07 != 0 || !shape_ok {
                     f.refusal(
                         "zip.extra-malformed",
                         format!(
@@ -1062,9 +1069,11 @@ fn judge_extra_singletons(
                             // -1 sentinel and non-canonical
                             // leading-zero encodings are
                             // identity claims readers split on.
-                            if value >= u32::MAX as u64
-                                || (size > 1 && bytes[size as usize - 1] == 0)
-                            {
+                            // Past the 16-bit owner range a
+                            // truncating reader lands on a
+                            // different (possibly privileged)
+                            // owner, as in ar/cpio.
+                            if value >= 65_535 || (size > 1 && bytes[size as usize - 1] == 0) {
                                 malformed = true;
                                 break;
                             }
@@ -1350,6 +1359,18 @@ fn judge_extra_singletons(
                     "zip.strong-encryption-extra",
                     format!(
                         "entry {name:?} {where_} carries a strong-encryption header extra (0x0017); strong encryption is not supported and flag-only readers call it plain"
+                    ),
+                );
+            }
+            0x0014 | 0x0015 | 0x0016 | 0x0019 | 0x0021 | 0x0022 | 0x0023 => {
+                // Certificate/policy extras (PKCS#7, X.509,
+                // policy, record-hash families): a signature
+                // claim this audit does not verify must not
+                // read as a plain clean entry.
+                f.warning(
+                    "zip.security-extra",
+                    format!(
+                        "entry {name:?} {where_} carries a certificate/policy extra ({tag:#06x}); the signature claim is not verified here"
                     ),
                 );
             }
@@ -3563,12 +3584,32 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             // in every reader; a wider value
                             // overflowed/clamped there.
                             let sentinel = pax_u64(value) == Some(u32::MAX as u64);
-                            if sentinel || pax_u64(value).is_none_or(|v| v > u32::MAX as u64) {
+                            // Owner ids past the 16-bit range
+                            // truncate to a different owner in
+                            // narrow readers, as in ar/cpio.
+                            let owner_range = matches!(key, "uid" | "gid")
+                                && pax_u64(value).is_some_and(|v| v >= 65_535);
+                            if sentinel
+                                || owner_range
+                                || pax_u64(value).is_none_or(|v| v > u32::MAX as u64)
+                            {
                                 f.refusal(
                                     "tar.pax-bad-id",
                                     format!("pax {key} override {value:?} is not a number"),
                                 );
                             }
+                        }
+                    }
+                    if let Some(comment) = records.get("comment") {
+                        if comment
+                            .chars()
+                            .any(|c| c.is_control() || crate::is_invisible_format(c))
+                        {
+                            f.warning(
+                                "tar.pax-comment-control",
+                                "pax comment override contains control/format characters; surfaces showing it repaint"
+                                    .into(),
+                            );
                         }
                     }
                     if let Some(charset) = records.get("hdrcharset") {
@@ -3635,6 +3676,8 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         if key.starts_with("SCHILY.xattr.")
                             || key.starts_with("SCHILY.acl.")
                             || key == "SCHILY.fflags"
+                            || key == "SCHILY.ino"
+                            || key == "SCHILY.nlink"
                             || key.starts_with("LIBARCHIVE.xattr.")
                             || key == "LIBARCHIVE.creationtime"
                         {
@@ -5170,6 +5213,20 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                     ),
                 );
             }
+            // GNU tables carry zero owner identity; a
+            // uid/gid claim on the index itself is forged
+            // metadata extractors may apply to the table.
+            if matches!(raw_name.as_str(), "/" | "//" | "/SYM64/")
+                && (ar_decimal(&header[28..34]).is_some_and(|v| v != 0)
+                    || ar_decimal(&header[34..40]).is_some_and(|v| v != 0))
+            {
+                f.warning(
+                    "ar.table-identity",
+                    format!(
+                        "GNU table {raw_name:?} carries uid/gid identity fields; index members claim no owner"
+                    ),
+                );
+            }
             tables_seen.push(match raw_name.as_str() {
                 "//" => "//",
                 "/" => "/",
@@ -5301,6 +5358,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                             }
                         }
                         let mut seen_syms: HashSet<&[u8]> = HashSet::new();
+                        let mut referenced: HashSet<u32> = HashSet::new();
                         let mut prev_sym: Option<&[u8]> = None;
                         for i in 0..ranlib_size / 8 {
                             if let Some(off) = read_le(4 + i * 8 + 4) {
@@ -5311,6 +5369,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                             // previous NUL); mid-symbol forges
                             // a suffix symbol no writer wrote.
                             if let Some(so) = read_le(4 + i * 8) {
+                                referenced.insert(so);
                                 if so > 0 && strings.get(so as usize - 1).is_some_and(|&b| b != 0) {
                                     bad = true;
                                 }
@@ -5354,6 +5413,26 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                                     }
                                 }
                                 None => bad = true,
+                            }
+                        }
+                        // Every string in the table is index
+                        // content; one no ranlib entry
+                        // references is a symbol linkers
+                        // split on (table scanners see it,
+                        // index readers do not).
+                        {
+                            let mut at = 0usize;
+                            for part in strings.split(|&b| b == 0) {
+                                if part.is_empty() && at >= strings.len() {
+                                    break;
+                                }
+                                if !referenced.contains(&(at as u32)) {
+                                    bad = true;
+                                }
+                                at += part.len() + 1;
+                                if at > strings.len() {
+                                    break;
+                                }
                             }
                         }
                         bad
@@ -5426,6 +5505,15 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                                 "ar.symbol-table-malformed",
                                 "symbol table carries an empty or control/format symbol name"
                                     .into(),
+                            );
+                        }
+                        // GNU indexes are sorted for binary
+                        // search; an unsorted table splits
+                        // linkers on whether a symbol exists.
+                        if parts.windows(2).any(|w| w[0] > w[1]) {
+                            f.warning(
+                                "ar.symbol-order",
+                                "GNU symbol table symbols are not sorted; binary-search linkers miss symbols".into(),
                             );
                         }
                         {
@@ -5876,6 +5964,17 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
             );
             break;
         }
+        if dev > 0xffff || rdev > 0xffff {
+            // odc dev/rdev are historical dev_t values
+            // (8-bit major/minor); wider values truncate
+            // to a different device in narrow readers.
+            f.warning(
+                "cpio.dev-range",
+                format!(
+                    "odc entry {name:?} dev/rdev past the historical 16-bit dev_t range; readers truncate it"
+                ),
+            );
+        }
         if mtime > u32::MAX as u64 {
             // 11-digit octal mtime is wider than the u32
             // field newc readers carry it in: it truncates.
@@ -6242,11 +6341,29 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             );
         }
         // uid/gid u32::MAX is the -1 sentinel ("no owner"),
-        // not an owner id readers may apply.
-        if field(2).unwrap_or(0) == u32::MAX as u64 || field(3).unwrap_or(0) == u32::MAX as u64 {
+        // and ids past the 16-bit owner range truncate to
+        // a different owner in narrow readers (ar rule).
+        if field(2).unwrap_or(0) >= 65_535 || field(3).unwrap_or(0) >= 65_535 {
             f.warning(
                 "cpio.owner-sentinel",
-                format!("entry {name:?} carries uid/gid -1 sentinel; readers split on the owner"),
+                format!(
+                    "entry {name:?} carries uid/gid sentinel or past the 16-bit owner range; readers split on the owner"
+                ),
+            );
+        }
+        // Device numbers are encoded 12-bit major /
+        // 20-bit minor in Linux dev_t; wider major/minor
+        // fields name a device no reader can reproduce.
+        if field(7).unwrap_or(0) > 0xfff
+            || field(8).unwrap_or(0) > 0xf_ffff
+            || field(9).unwrap_or(0) > 0xfff
+            || field(10).unwrap_or(0) > 0xf_ffff
+        {
+            f.warning(
+                "cpio.dev-range",
+                format!(
+                    "entry {name:?} dev/rdev major/minor past the encoded dev_t range; readers truncate it"
+                ),
             );
         }
         // Identity/range fields beyond uid/gid: mtime past
@@ -6610,6 +6727,37 @@ impl StrictAudit {
     /// One-line verdict that never overclaims: "no findings in
     /// the structure examined", with caps stated.
     pub fn summary(&self) -> String {
+        // Forged audits must not quote impossible facts
+        // as a clean verdict: an invented kind, an
+        // examined count past the audit cap, or findings
+        // past the findings cap came from no real walk.
+        let known_kind = [
+            "ZIP",
+            "TAR",
+            "gzip",
+            "xz",
+            "bzip2",
+            "zstd",
+            "7z",
+            "RAR",
+            "ar",
+            "cpio",
+            "cpio (newc)",
+            "ISO",
+            "CAB",
+            "LZ4",
+            "RPM",
+            "DEB",
+            "unrecognized",
+        ]
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(self.kind));
+        if !known_kind
+            || self.entries_examined.is_some_and(|n| n > MAX_AUDIT_ENTRIES)
+            || self.findings.len() > MAX_FINDINGS
+        {
+            return "inconsistent strict audit (not a real walk)".into();
+        }
         let examined = match self.entries_examined {
             Some(n) => format!(", {n} examined"),
             None => String::new(),

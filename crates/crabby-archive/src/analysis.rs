@@ -1407,10 +1407,39 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
     // component: `inner.zip.` extracts as `inner.zip`.
     let name = name.trim_end_matches(['.', ' ']);
     let lower = name.to_ascii_lowercase();
-    const EXTS: [&str; 27] = [
-        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst",
-        ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".iso", ".deb", ".cpio", ".cab", ".rpm",
-        ".lz4", ".jar", ".war", ".apk", ".epub", ".dmg", ".img",
+    const EXTS: [&str; 32] = [
+        ".zip",
+        ".tar",
+        ".tar.gz",
+        ".tgz",
+        ".tar.xz",
+        ".txz",
+        ".tar.bz2",
+        ".tbz2",
+        ".tar.zst",
+        ".tar.zstd",
+        ".tar.lz4",
+        ".7z",
+        ".rar",
+        ".gz",
+        ".xz",
+        ".bz2",
+        ".zst",
+        ".zstd",
+        ".lzma",
+        ".iso",
+        ".deb",
+        ".cpio",
+        ".cab",
+        ".rpm",
+        ".lz4",
+        ".jar",
+        ".war",
+        ".apk",
+        ".ear",
+        ".epub",
+        ".dmg",
+        ".img",
     ];
     EXTS.iter().any(|e| lower.ends_with(e))
 }
@@ -1479,7 +1508,7 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         if !e.is_dir && ratio_budget_refuses(e.size, e.packed_size) {
             h.extreme_ratio.push(e.name.clone());
         }
-        if e.is_link {
+        if e.is_link || e.link_kind.is_some() || e.link_target.is_some() {
             h.links += 1;
             if e.link_escape().is_some_and(LinkEscape::escapes) {
                 h.escaping_links.push(e.name.clone());
@@ -1506,7 +1535,7 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         }
         h.files += 1;
         h.total_unpacked = h.total_unpacked.saturating_add(e.size);
-        if e.size == 0 && !e.is_link {
+        if e.size == 0 && !e.is_link && e.link_kind.is_none() && e.link_target.is_none() {
             h.empty_files += 1;
         }
         match e.packed_size {
