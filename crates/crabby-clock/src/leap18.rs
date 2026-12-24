@@ -2806,31 +2806,75 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
     }
     let eps = 1e-9 * duration.max(1.0);
     let critical: Vec<bool> = (0..n).map(|i| (ls[i] - es[i]).abs() <= eps).collect();
-    // Walk one critical path from a critical source.
-    let mut path: Vec<u32> = Vec::new();
-    let mut path_variance = 0.0;
-    let mut current = topo.iter().copied().find(|&i| {
-        critical[i]
-            && tasks[i]
-                .predecessors
-                .iter()
-                .all(|&p| index_of(p).map_or(true, |pi| !critical[pi] || ef[pi] < es[i] - eps))
-    });
-    while let Some(i) = current {
-        path.push(tasks[i].id);
-        path_variance += variance[i];
-        if (ef[i] - duration).abs() <= eps {
-            break;
+    // Critical path of maximum variance: when several
+    // critical paths tie on expected duration, project
+    // variance comes from the most variable of them, not
+    // whichever the min-id walk happened to take (a
+    // deterministic tied path read variance 0 and
+    // completion probability 1 at the expected duration,
+    // proof 25). DP over the critical DAG in topo order;
+    // ties prefer the smaller predecessor/end id so the
+    // reported path stays deterministic.
+    let mut best_variance = vec![f64::NEG_INFINITY; n];
+    let mut best_pred: Vec<Option<usize>> = vec![None; n];
+    for &i in &topo {
+        if !critical[i] {
+            continue;
         }
-        current = successors[i]
-            .iter()
-            .copied()
-            .filter(|&s| critical[s] && (es[s] - ef[i]).abs() <= eps)
-            .min_by_key(|&s| tasks[s].id);
-        if path.len() > n {
-            return None;
+        let mut best = if es[i].abs() <= eps {
+            0.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        let mut pred_choice = None;
+        for &p in &tasks[i].predecessors {
+            let Some(pi) = index_of(p) else { continue };
+            if !critical[pi] || (ef[pi] - es[i]).abs() > eps {
+                continue;
+            }
+            let candidate = best_variance[pi];
+            if candidate > best
+                || (candidate == best
+                    && candidate.is_finite()
+                    && pred_choice.is_none_or(|c: usize| tasks[pi].id < tasks[c].id))
+            {
+                best = candidate;
+                pred_choice = Some(pi);
+            }
+        }
+        if best.is_finite() {
+            best_variance[i] = best + variance[i];
+            best_pred[i] = pred_choice;
         }
     }
+    let mut end_choice: Option<usize> = None;
+    for &i in &topo {
+        if !critical[i] || (ef[i] - duration).abs() > eps || !best_variance[i].is_finite() {
+            continue;
+        }
+        if end_choice.is_none_or(|c| {
+            best_variance[i] > best_variance[c]
+                || (best_variance[i] == best_variance[c] && tasks[i].id < tasks[c].id)
+        }) {
+            end_choice = Some(i);
+        }
+    }
+    let (path, path_variance) = match end_choice {
+        Some(end) => {
+            let mut reversed = Vec::new();
+            let mut current = Some(end);
+            while let Some(i) = current {
+                reversed.push(tasks[i].id);
+                current = best_pred[i];
+                if reversed.len() > n {
+                    return None;
+                }
+            }
+            reversed.reverse();
+            (reversed, best_variance[end])
+        }
+        None => (Vec::new(), 0.0),
+    };
     let schedule: Vec<PertSchedule18> = tasks
         .iter()
         .enumerate()

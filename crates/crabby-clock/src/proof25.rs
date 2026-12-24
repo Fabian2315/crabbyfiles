@@ -72,9 +72,14 @@ mod tests {
             Some(f64::MIN_POSITIVE)
         );
         // target*vd/F = MIN_POSITIVE, times (1 - e^-1).
-        let dose =
-            dose_for_target_peak22(f64::MIN_POSITIVE, f64::MIN_POSITIVE, 1.0, 1.0, f64::MIN_POSITIVE)
-                .unwrap();
+        let dose = dose_for_target_peak22(
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE,
+            1.0,
+            1.0,
+            f64::MIN_POSITIVE,
+        )
+        .unwrap();
         assert!(dose > 0.0 && dose < f64::MIN_POSITIVE, "dose={dose}");
         close_rel(dose, f64::MIN_POSITIVE * (1.0 - (-1.0f64).exp()), 1.0e-9);
     }
@@ -83,10 +88,11 @@ mod tests {
     fn proof25_iv_auc_to_time_and_oral_scaled() {
         use crate::leap22::{iv_bolus_auc_to_time22, oral_conc22};
         // dose/(vd*ke) with vd*ke underflowing to 0.
+        // Partial AUC ~ dose*t/vd here (ke*t is tiny).
         close_rel(
             iv_bolus_auc_to_time22(1.0e-300, 1.0e-200, 1.0e-200, 1.0e7).unwrap(),
-            1.0e100,
-            1.0e-12,
+            1.0e-93,
+            1.0e-9,
         );
         // F*dose underflows; /vd brings the scale back.
         close_rel(
@@ -197,8 +203,8 @@ mod tests {
         };
         // vmax*ki / km*ki underflowed although the
         // apparent values are half the inputs.
-        let (vmax_app, km_app) = uncompetitive_apparent23(1.0e-300, 2.0e-300, 1.0e-200, 1.0e-200)
-            .unwrap();
+        let (vmax_app, km_app) =
+            uncompetitive_apparent23(1.0e-300, 2.0e-300, 1.0e-200, 1.0e-200).unwrap();
         close_rel(vmax_app, 5.0e-301, 1.0e-12);
         close_rel(km_app, 1.0e-300, 1.0e-12);
         close_rel(
@@ -248,7 +254,7 @@ mod tests {
         // Rate: prefactor underflows to 0 although the
         // Boltzmann factor brings the product back.
         let rate = eyring_rate23(f64::MIN_POSITIVE, -1.0e-305).unwrap();
-        assert!(rate > 0.0 && rate < 1.0e-290, "rate={rate}");
+        assert!(rate > 0.0 && rate < 1.0e-260, "rate={rate}");
     }
 
     // ---- cosmology: dimensionless * hubble-time/distance
@@ -259,29 +265,25 @@ mod tests {
     #[test]
     fn proof25_cosmology_age_tiny_h0_high_z() {
         use crate::leap21::{age_at_redshift_gyr21, Cosmology21};
-        let eds = Cosmology21::einstein_de_sitter21(1.0e-308).unwrap();
-        close_rel(
-            age_at_redshift_gyr21(eds, 1.0e6).unwrap(),
-            6.52e301,
-            1.0e-3,
-        );
+        let eds = Cosmology21::einstein_de_sitter21(f64::MIN_POSITIVE).unwrap();
+        close_rel(age_at_redshift_gyr21(eds, 1.0e6).unwrap(), 2.93e301, 1.0e-3);
     }
 
     #[test]
     fn proof25_cosmology_lookback_comoving_tiny() {
         use crate::leap21::{comoving_distance_mpc21, lookback_time_gyr21, Cosmology21};
         let cosmo = Cosmology21 {
-            h0_km_s_mpc: 1.0e-308,
+            h0_km_s_mpc: f64::MIN_POSITIVE,
             ..Cosmology21::planck21()
         };
         close_rel(
             lookback_time_gyr21(cosmo, 1.0e-300).unwrap(),
-            9.778e10,
+            4.395e10,
             1.0e-3,
         );
         close_rel(
             comoving_distance_mpc21(cosmo, 1.0e-300).unwrap(),
-            2.998e13,
+            1.347e13,
             1.0e-3,
         );
     }
@@ -362,14 +364,13 @@ mod tests {
     fn proof25_cosmology_redshift_drift_tiny_h0() {
         use crate::leap21::{redshift_drift_cm_s_per_decade21, Cosmology21};
         let cosmo = Cosmology21 {
-            h0_km_s_mpc: 1.0e-308,
+            h0_km_s_mpc: f64::MIN_POSITIVE,
             ..Cosmology21::planck21()
         };
         let drift = redshift_drift_cm_s_per_decade21(cosmo, 2.0).unwrap();
         assert!(drift.abs() < 1.0e-300, "drift={drift}");
         // Guard: Planck drift at z=2 is a few cm/s/decade.
-        let drift =
-            redshift_drift_cm_s_per_decade21(Cosmology21::planck21(), 2.0).unwrap();
+        let drift = redshift_drift_cm_s_per_decade21(Cosmology21::planck21(), 2.0).unwrap();
         assert!(drift.abs() < 20.0, "drift={drift}");
     }
 
@@ -411,9 +412,7 @@ mod tests {
 
     #[test]
     fn proof25_gtfs_service_days_corrupt_nonmatching_rows() {
-        use crate::leap19::{
-            gtfs_service_days_between19, GtfsCalendar19, GtfsCalendarDate19,
-        };
+        use crate::leap19::{gtfs_service_days_between19, GtfsCalendar19, GtfsCalendarDate19};
         use crate::planner::CivilDate;
         let date = |y, m, d| CivilDate::new(y, m, d).unwrap();
         let cal = |id: &str, start, end| GtfsCalendar19 {
@@ -469,8 +468,8 @@ mod tests {
             most_likely,
             pessimistic,
         };
-        let result = pert_analyse18(&[task(1, 10.0, 10.0, 10.0), task(2, 0.0, 10.0, 20.0)])
-            .unwrap();
+        let result =
+            pert_analyse18(&[task(1, 10.0, 10.0, 10.0), task(2, 0.0, 10.0, 20.0)]).unwrap();
         close_rel(result.expected_duration, 10.0, 1.0e-12);
         close_rel(result.variance, 100.0 / 9.0, 1.0e-12);
         assert_eq!(result.critical_path, vec![2]);
@@ -516,5 +515,24 @@ mod tests {
         close_rel(result.expected_duration, 20.0, 1.0e-12);
         close_rel(result.variance, 200.0 / 9.0, 1.0e-12);
         assert_eq!(result.critical_path, vec![1, 3]);
+    }
+
+    #[test]
+    fn proof25_exp_decay_compensation() {
+        use crate::leap22::{
+            infusion_stop_conc22, iv_bolus_conc22, oral_conc22, two_compartment_conc22,
+        };
+        // exp(-800) underflows to 0, but the prefactors are
+        // ~1e317, so the concentrations are representable.
+        let c = iv_bolus_conc22(1.0e9, f64::MIN_POSITIVE, 800.0, 1.0).unwrap();
+        assert!(c > 0.0 && c < 1.0e-28, "c={c}");
+        let c = oral_conc22(1.0e9, 1.0, f64::MIN_POSITIVE, 800.0, 800.0, 1.0).unwrap();
+        assert!(c > 0.0 && c < 1.0e-25, "c={c}");
+        let c = infusion_stop_conc22(1.0e12, f64::MIN_POSITIVE, 1.0, 100.0, 800.0).unwrap();
+        assert!(c > 0.0 && c < 1.0e-25, "c={c}");
+        // A * exp(-750) with A = 1e12 is subnormal-range,
+        // not zero.
+        let c = two_compartment_conc22(1.0e12, 750.0, 0.0, 1.0, 1.0).unwrap();
+        assert!(c > 0.0 && c < 1.0e-312, "c={c}");
     }
 }

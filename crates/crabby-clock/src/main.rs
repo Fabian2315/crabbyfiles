@@ -3095,7 +3095,7 @@ fn draw_timer_tab(
         let state_label = if timer.cycles_total > 1 {
             format!(
                 "{state_label} · cycle {}/{}",
-                (timer.cycles_done + 1).min(timer.cycles_total),
+                timer.cycles_done.saturating_add(1).min(timer.cycles_total),
                 timer.cycles_total
             )
         } else {

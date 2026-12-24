@@ -896,6 +896,24 @@ pub fn parse_gtfs_frequencies19(text: &str) -> Result<Vec<GtfsFrequency19>, Stri
             exact_times,
         });
     }
+    // Duplicate (trip, start) rows and overlapping
+    // same-trip windows double-count departures on
+    // expansion; other GTFS parsers refuse duplicate
+    // primary keys, and frequencies do the same
+    // (proof 25). Adjacent windows are fine.
+    let mut sorted: Vec<&GtfsFrequency19> = out.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.trip_id
+            .cmp(&b.trip_id)
+            .then(a.start_secs.cmp(&b.start_secs))
+    });
+    for pair in sorted.windows(2) {
+        if pair[0].trip_id == pair[1].trip_id && pair[1].start_secs < pair[0].end_secs {
+            return Err(
+                "GTFS frequencies has duplicate/overlapping windows for a trip".to_string(),
+            );
+        }
+    }
     Ok(out)
 }
 
@@ -1058,6 +1076,13 @@ pub fn gtfs_service_days_between19(
     if end < start || end - start > MAX_SERVICE_SPAN_DAYS19 {
         return None;
     }
+    // Validate every row, not only this service's, and
+    // refuse an unknown service up front: corrupt
+    // non-matching rows (duplicate keys, inverted
+    // calendars, bad exception types) previously counted
+    // clean here although gtfs_service_active19 refuses
+    // the same feed whole (proof 25).
+    gtfs_service_active19(calendars, exceptions, service_id, from)?;
     // Filter to this service once; scanning both files
     // for every day of a five-year span is quadratic in
     // the row cap.

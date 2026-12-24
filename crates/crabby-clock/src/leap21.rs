@@ -82,6 +82,92 @@ fn ok21(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+/// Product of `numerators` over product of `denominators`,
+/// computed on mantissas with a summed binary exponent so
+/// intermediates neither underflow to a false 0 nor
+/// overflow to a false inf/None when the true quotient is
+/// representable (proof 25). `exp_offset` adds a further
+/// power of two (for exp(-y) factors decomposed by the
+/// caller). A zero numerator yields 0; a zero denominator
+/// yields infinity, matching plain division.
+fn scaled_prod_div21(numerators: &[f64], denominators: &[f64]) -> f64 {
+    scaled_prod_div_exp21(numerators, denominators, 0)
+}
+
+#[allow(dead_code)]
+fn scaled_prod_div_exp21(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
+    fn decompose(value: f64) -> (f64, i32) {
+        // (mantissa in [1, 2), exponent) for finite nonzero.
+        let mut value = value;
+        let mut adjust = 0i32;
+        if value.abs() < f64::MIN_POSITIVE {
+            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+            adjust = -64;
+        }
+        let bits = value.abs().to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+        (mantissa, exponent)
+    }
+    let mut sign = 1.0f64;
+    let mut mantissa = 1.0f64;
+    let mut exponent = exp_offset;
+    for &value in numerators {
+        if value == 0.0 {
+            return 0.0;
+        }
+        if !value.is_finite() {
+            return value;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa *= m;
+        exponent += e;
+        if mantissa >= 2.0 {
+            mantissa /= 2.0;
+            exponent += 1;
+        }
+    }
+    for &value in denominators {
+        if value == 0.0 {
+            return sign * f64::INFINITY;
+        }
+        if !value.is_finite() {
+            return 0.0;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa /= m;
+        exponent -= e;
+        if mantissa < 1.0 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+    }
+    // Split the power of two so subnormal results round
+    // correctly instead of flushing through powi's 0.
+    sign * mantissa * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2)
+}
+
+/// `exp(-y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, for `y >= 0`: the plain
+/// exponential underflows to 0 past y ~ 745 although a
+/// large prefactor can bring the product back into range.
+#[allow(dead_code)]
+fn exp_neg_parts21(y: f64) -> (f64, i32) {
+    if y == 0.0 {
+        return (1.0, 0);
+    }
+    if !(y < 1.0e6) {
+        // Decay beyond any prefactor's range: exactly 0
+        // after scaling, never NaN from an infinite y.
+        return (1.0, -2_000_000);
+    }
+    let q = -y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
 fn positive21(value: f64, hi: f64) -> bool {
     finite_in21(value, f64::MIN_POSITIVE, hi)
 }
@@ -1061,6 +1147,31 @@ fn event_g21(cosmo: &Cosmology21, s: f64) -> f64 {
     (-0.5 * m).exp() / scaled.sqrt()
 }
 
+/// Hubble time in Gyr times H0 (the constant factor), and
+/// Hubble distance in Mpc times H0.
+fn hubble_time_const21() -> f64 {
+    PARSEC_M21 * 1.0e6 / 1_000.0 / JULIAN_YEAR_SECS21 / 1.0e9
+}
+
+/// `dimensionless * hubble_time` as a scaled quotient:
+/// at tiny H0 the hubble time itself overflows (refusing
+/// finite products with a tiny dimensionless factor) and
+/// at large finite hubble times the plain product read
+/// Some(inf) (proof 25).
+fn hubble_time_product21(dimensionless: f64, h0_km_s_mpc: f64) -> Option<f64> {
+    ok21(scaled_prod_div21(
+        &[dimensionless, hubble_time_const21()],
+        &[h0_km_s_mpc],
+    ))
+}
+
+fn hubble_distance_product21(dimensionless: f64, h0_km_s_mpc: f64) -> Option<f64> {
+    ok21(scaled_prod_div21(
+        &[dimensionless, SPEED_OF_LIGHT21 / 1_000.0],
+        &[h0_km_s_mpc],
+    ))
+}
+
 /// Age of the universe at redshift `z` in gigayears, by
 /// integrating `da / (a H(a))` from 0 to `a = 1/(1+z)`.
 /// Planck parameters give about 13.8 Gyr today and about
@@ -1084,7 +1195,7 @@ pub fn age_at_redshift_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     // e^-s g(s) ds (see cosmo_g21).
     // ln_1p: (1 + z) rounds to 1 for z below ~1e-16.
     let dimensionless = cosmo_integral_to_inf21(&cosmo, redshift.ln_1p(), true)?;
-    Some(dimensionless * hubble_time_gyr21(cosmo.h0_km_s_mpc)?)
+    hubble_time_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Age of the universe today in gigayears.
@@ -1111,7 +1222,7 @@ pub fn lookback_time_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     // ln_1p: (1 + z) rounds to 1 for z below ~1e-16 and
     // the integral collapsed to a zero-width interval.
     let dimensionless = adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)?;
-    Some(dimensionless * hubble_time_gyr21(cosmo.h0_km_s_mpc)?)
+    hubble_time_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Line-of-sight comoving distance in megaparsecs, by
@@ -1120,6 +1231,15 @@ pub fn lookback_time_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
 /// 3.4 Gpc at z = 1 for Planck parameters.
 pub fn comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
+    let dimensionless = comoving_dimensionless21(&cosmo, redshift)?;
+    hubble_distance_product21(dimensionless, cosmo.h0_km_s_mpc)
+}
+
+/// Dimensionless line-of-sight comoving distance
+/// `D_C / D_H`, kept separate so transverse distance can
+/// be formed even when `D_C` itself overflows (closed
+/// models past the antipode, proof 25).
+fn comoving_dimensionless21(cosmo: &Cosmology21, redshift: f64) -> Option<f64> {
     if !nonnegative21(redshift, MAX_REDSHIFT21) {
         return None;
     }
@@ -1127,16 +1247,15 @@ pub fn comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64>
     if redshift == 0.0 {
         return Some(0.0);
     }
-    if !cosmo_inside_positive21(&cosmo, a, 1.0) {
+    if !cosmo_inside_positive21(cosmo, a, 1.0) {
         return None;
     }
     // a = e^-s turns the endpoint singularity at a -> 0
     // (tiny omega_r) into a smooth plateau in s; the old
     // fixed grid in a fabricated the distance from the
     // endpoint sample alone (proof round 7).
-    let integrand = |s: f64| cosmo_g21(&cosmo, s);
-    let dimensionless = adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)?;
-    Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
+    let integrand = |s: f64| cosmo_g21(cosmo, s);
+    adaptive_simpson21(&integrand, 0.0, redshift.ln_1p(), 1.0e-11)
 }
 
 /// Transverse comoving distance in megaparsecs, applying
@@ -1144,25 +1263,28 @@ pub fn comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64>
 /// line-of-sight distance.
 pub fn transverse_comoving_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
-    let line_of_sight = comoving_distance_mpc21(cosmo, redshift)?;
     let ok = cosmo.omega_k21();
     if ok.abs() < 1.0e-9 {
-        return Some(line_of_sight);
+        return comoving_distance_mpc21(cosmo, redshift);
     }
-    let dh = hubble_distance_mpc21(cosmo.h0_km_s_mpc)?;
+    // Formed from the dimensionless distance directly:
+    // dh/root overflowed for tiny curvature although
+    // sinh(arg)/root is tame, and a closed model's D_M
+    // can be finite when D_C itself overflows (proof 25).
+    let dimensionless = comoving_dimensionless21(&cosmo, redshift)?;
     let root = ok.abs().sqrt();
-    let arg = root * line_of_sight / dh;
-    let value = if ok > 0.0 {
-        dh / root * arg.sinh()
-    } else {
-        dh / root * arg.sin()
-    };
-    value.is_finite().then_some(value)
+    let arg = root * dimensionless;
+    let curved = if ok > 0.0 { arg.sinh() } else { arg.sin() };
+    ok21(scaled_prod_div21(
+        &[SPEED_OF_LIGHT21 / 1_000.0, curved],
+        &[cosmo.h0_km_s_mpc, root],
+    ))
 }
 
 /// Luminosity distance in megaparsecs, `(1+z) D_M`.
 pub fn luminosity_distance_mpc21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
-    Some((1.0 + redshift) * transverse_comoving_distance_mpc21(cosmo, redshift)?)
+    // (1+z) * D_M overflowed into Some(inf) (proof 25).
+    ok21((1.0 + redshift) * transverse_comoving_distance_mpc21(cosmo, redshift)?)
 }
 
 /// Angular-diameter distance in megaparsecs, `D_M / (1+z)`.
@@ -1178,13 +1300,17 @@ pub fn cosmology_distance_modulus21(cosmo: Cosmology21, redshift: f64) -> Option
     if mpc <= 0.0 {
         return None;
     }
-    Some(5.0 * (mpc * 1.0e6 / 10.0).log10())
+    // 5*log10(mpc*1e5) split: mpc*1e6 overflowed inside
+    // the log for huge finite distances (proof 25).
+    ok21(5.0 * (mpc.log10() + 5.0))
 }
 
 /// Angular scale at redshift `z`, kiloparsecs per arcsecond.
 pub fn angular_scale_kpc_per_arcsec21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let da_mpc = angular_diameter_distance_mpc21(cosmo, redshift)?;
-    Some(da_mpc * 1_000.0 * std::f64::consts::PI / 648_000.0)
+    // Scaled: da*1000 overflowed although the angular
+    // scale is representable (proof 25).
+    ok21(scaled_prod_div21(&[da_mpc, std::f64::consts::PI], &[648.0]))
 }
 
 /// Comoving particle-horizon distance in megaparsecs: the
@@ -1199,7 +1325,7 @@ pub fn particle_horizon_mpc21(cosmo: Cosmology21) -> Option<f64> {
         return None;
     }
     let dimensionless = cosmo_integral_to_inf21(&cosmo, 0.0, false)?;
-    Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
+    hubble_distance_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Comoving event-horizon distance in megaparsecs: how far
@@ -1241,7 +1367,7 @@ pub fn event_horizon_mpc21(cosmo: Cosmology21) -> Option<f64> {
         lo = hi;
         width *= 2.0;
     }
-    Some(dimensionless * hubble_distance_mpc21(cosmo.h0_km_s_mpc)?)
+    hubble_distance_product21(dimensionless, cosmo.h0_km_s_mpc)
 }
 
 /// Deceleration parameter today,
@@ -1309,10 +1435,18 @@ pub fn redshift_of_cmb_temperature21(temp_k: f64, t0_k: f64) -> Option<f64> {
 pub fn redshift_drift_cm_s_per_decade21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
     let e = expansion_rate_e21(cosmo, redshift)?;
-    let hubble_time = hubble_time_gyr21(cosmo.h0_km_s_mpc)?;
-    // dz/dt in 1/Gyr, then c/(1+z) * dz/dt over 10 years.
-    let dz_dt_per_gyr = ((1.0 + redshift) - e) / hubble_time;
-    let cm_per_s = SPEED_OF_LIGHT21 * 100.0 / (1.0 + redshift) * dz_dt_per_gyr * 10.0 / 1.0e9;
+    // dz/dt = ((1+z) - E) * H0 / hubble_time_const per Gyr,
+    // formed as a scaled product: at tiny H0 the hubble
+    // time overflows although the drift tends to 0
+    // (proof 25). Then c/(1+z) * dz/dt over 10 years.
+    let cm_per_s = scaled_prod_div21(
+        &[
+            SPEED_OF_LIGHT21 * 100.0 * 10.0 / 1.0e9,
+            (1.0 + redshift) - e,
+            cosmo.h0_km_s_mpc,
+        ],
+        &[1.0 + redshift, hubble_time_const21()],
+    );
     cm_per_s.is_finite().then_some(cm_per_s)
 }
 
@@ -1321,7 +1455,7 @@ pub fn redshift_drift_cm_s_per_decade21(cosmo: Cosmology21, redshift: f64) -> Op
 pub fn age_fraction_at_redshift21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let then = age_at_redshift_gyr21(cosmo, redshift)?;
     let now = age_of_universe_gyr21(cosmo)?;
-    (now > 0.0).then_some(then / now)
+    (now > 0.0).then(|| ok21(then / now)).flatten()
 }
 
 // ---------- queueing waiting times ----------
