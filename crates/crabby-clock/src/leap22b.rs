@@ -76,6 +76,92 @@ fn ok22b(value: f64) -> Option<f64> {
     }
 }
 
+/// Product of `numerators` over product of `denominators`,
+/// computed on mantissas with a summed binary exponent so
+/// intermediates neither underflow to a false 0 nor
+/// overflow to a false inf/None when the true quotient is
+/// representable (proof 25). `exp_offset` adds a further
+/// power of two (for exp(-y) factors decomposed by the
+/// caller). A zero numerator yields 0; a zero denominator
+/// yields infinity, matching plain division.
+fn scaled_prod_div22b(numerators: &[f64], denominators: &[f64]) -> f64 {
+    scaled_prod_div_exp22b(numerators, denominators, 0)
+}
+
+#[allow(dead_code)]
+fn scaled_prod_div_exp22b(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
+    fn decompose(value: f64) -> (f64, i32) {
+        // (mantissa in [1, 2), exponent) for finite nonzero.
+        let mut value = value;
+        let mut adjust = 0i32;
+        if value.abs() < f64::MIN_POSITIVE {
+            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
+            adjust = -64;
+        }
+        let bits = value.abs().to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+        (mantissa, exponent)
+    }
+    let mut sign = 1.0f64;
+    let mut mantissa = 1.0f64;
+    let mut exponent = exp_offset;
+    for &value in numerators {
+        if value == 0.0 {
+            return 0.0;
+        }
+        if !value.is_finite() {
+            return value;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa *= m;
+        exponent += e;
+        if mantissa >= 2.0 {
+            mantissa /= 2.0;
+            exponent += 1;
+        }
+    }
+    for &value in denominators {
+        if value == 0.0 {
+            return sign * f64::INFINITY;
+        }
+        if !value.is_finite() {
+            return 0.0;
+        }
+        sign *= value.signum();
+        let (m, e) = decompose(value);
+        mantissa /= m;
+        exponent -= e;
+        if mantissa < 1.0 {
+            mantissa *= 2.0;
+            exponent -= 1;
+        }
+    }
+    // Split the power of two so subnormal results round
+    // correctly instead of flushing through powi's 0.
+    sign * mantissa * 2f64.powi(exponent / 2) * 2f64.powi(exponent - exponent / 2)
+}
+
+/// `exp(-y)` decomposed as `(mantissa, exponent)` with
+/// value `mantissa * 2^exponent`, for `y >= 0`: the plain
+/// exponential underflows to 0 past y ~ 745 although a
+/// large prefactor can bring the product back into range.
+#[allow(dead_code)]
+fn exp_neg_parts22b(y: f64) -> (f64, i32) {
+    if y == 0.0 {
+        return (1.0, 0);
+    }
+    if !(y < 1.0e6) {
+        // Decay beyond any prefactor's range: exactly 0
+        // after scaling, never NaN from an infinite y.
+        return (1.0, -2_000_000);
+    }
+    let q = -y / std::f64::consts::LN_2;
+    let exponent = q.floor();
+    ((q - exponent).exp2(), exponent as i32)
+}
+
 // ---------------------------------------------------------------------
 // Acoustic timing and room acoustics.
 // ---------------------------------------------------------------------
@@ -1319,13 +1405,25 @@ pub fn second_order_metrics22(zeta: f64, wn_rad_s: f64) -> Option<SecondOrderMet
     if !positive22b(zeta, 1.0e6) || !positive22b(wn_rad_s, 1.0e12) {
         return None;
     }
-    Some(SecondOrderMetrics22 {
+    let metrics = SecondOrderMetrics22 {
         overshoot: overshoot_fraction22(zeta)?,
         peak_time_secs: peak_time_secs22(zeta, wn_rad_s),
         rise_time_secs: second_order_rise_time22(zeta, wn_rad_s),
         settling_2pct_secs: second_order_settling_time22(zeta, wn_rad_s, 0.02)?,
         damped_freq_rad_s: damped_freq_rad_s22(zeta, wn_rad_s),
-    })
+    };
+    // None peak/rise/damped fields are the documented
+    // not-under-damped sentinel; an under-damped system
+    // whose peak time overflows must refuse whole rather
+    // than wear that shape (proof 25).
+    if zeta < 1.0
+        && (metrics.peak_time_secs.is_none()
+            || metrics.rise_time_secs.is_none()
+            || metrics.damped_freq_rad_s.is_none())
+    {
+        return None;
+    }
+    Some(metrics)
 }
 
 /// Resonant peak magnitude (linear) of the standard
@@ -1469,9 +1567,10 @@ pub fn ziegler_nichols_reaction22(
     {
         return None;
     }
-    // Sequential division: gain*dead underflowed to 0 and
-    // kp came back inf inside Some.
-    let kp = 1.2 * tau_secs / process_gain / dead_secs;
+    // Scaled quotient: sequential division overflowed in
+    // the intermediate although kp is representable
+    // (proof 25).
+    let kp = scaled_prod_div22b(&[1.2, tau_secs], &[process_gain, dead_secs]);
     let ti = 2.0 * dead_secs;
     let td = 0.5 * dead_secs;
     if kp.is_finite() && ti.is_finite() && td.is_finite() {

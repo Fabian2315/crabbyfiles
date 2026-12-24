@@ -3095,7 +3095,7 @@ fn draw_timer_tab(
         let state_label = if timer.cycles_total > 1 {
             format!(
                 "{state_label} · cycle {}/{}",
-                (timer.cycles_done + 1).min(timer.cycles_total),
+                timer.cycles_done.saturating_add(1).min(timer.cycles_total),
                 timer.cycles_total
             )
         } else {
@@ -5699,6 +5699,26 @@ mod gui_wiring_tests {
         app.tab = 4;
         app.focus.cycles_before_long = 100_000;
         app.focus.completed_in_set = u32::MAX;
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+    }
+
+    #[test]
+    fn proof25_draw_forged_timer_cycles_done_max() {
+        // cycles_done + 1 overflowed for a forged
+        // cycles_done = u32::MAX with cycles_total > 1.
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.tab = 2;
+        app.timers[0].cycles_total = 4;
+        app.timers[0].cycles_done = u32::MAX;
         let text = Text::load();
         let mut fb = Framebuffer::new(1280, 820);
         draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
