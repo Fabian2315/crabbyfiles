@@ -49,6 +49,12 @@ impl ImportCandidate {
         mapped: Option<PathBuf>,
         note: String,
     ) -> Self {
+        // Labels/originals come from other apps' files: strip
+        // control/format (bidi, zero-width, tag) spoofing before
+        // they are ever displayed or pinned.
+        let label = sanitize_import_text(&label);
+        let original = sanitize_import_text(&original);
+        let note = sanitize_import_text(&note);
         // Pre-select only imports that resolve to a folder that exists.
         let selected = mapped.as_ref().is_some_and(|p| p.is_dir());
         Self {
@@ -63,6 +69,23 @@ impl ImportCandidate {
     pub(crate) fn exists(&self) -> bool {
         self.mapped.as_ref().is_some_and(|p| p.is_dir())
     }
+}
+
+/// Strip control and invisible/format characters (bidi controls,
+/// zero-width, tag/variation selectors) from imported text.
+fn sanitize_import_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{17b4}' | '\u{17b5}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}')
+        })
+        .collect()
 }
 
 /// Percent-decode a URI path component (`%20` → space). Invalid
@@ -91,18 +114,29 @@ pub(crate) fn percent_decode(s: &str) -> String {
 /// `file:///home/x/My%20Docs` → `/home/x/My Docs`. Accepts an empty or
 /// `localhost` host; other hosts (SMB-style) return None.
 pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    // A literal ?/# starts query/fragment, not a path (a real one
+    // is %3F/%23); control bytes anywhere refuse the URI whole.
+    if uri.contains(['?', '#']) || uri.chars().any(|c| c.is_control()) {
+        return None;
+    }
     let rest = uri.strip_prefix("file://")?;
     let (host, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    if !host.is_empty() && host != "localhost" {
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
         return None;
     }
     if path.is_empty() {
         return None;
     }
-    Some(PathBuf::from(percent_decode(path)))
+    let decoded = percent_decode(path);
+    // %00/%0A-style escapes must not smuggle control bytes into a
+    // path that is later displayed, pinned, or opened.
+    if decoded.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(PathBuf::from(decoded))
 }
 
 fn label_for_path(path: &Path) -> String {
@@ -161,6 +195,12 @@ pub(crate) fn parse_dolphin_places(text: &str) -> Vec<ImportCandidate> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("<bookmark") {
+        // <bookmarkfoo> is a different element, not a place.
+        let after = &rest[start + "<bookmark".len()..];
+        if !after.starts_with([' ', '\t', '\n', '\r', '>', '/']) {
+            rest = after;
+            continue;
+        }
         rest = &rest[start..];
         let Some(tag_end) = rest.find('>') else { break };
         let tag = &rest[..tag_end];
@@ -199,8 +239,17 @@ pub(crate) fn parse_dolphin_places(text: &str) -> Vec<ImportCandidate> {
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    // Attribute name must start at a word boundary: data-href=
+    // must not spoof href=.
     let needle = format!("{name}=\"");
-    let start = tag.find(&needle)? + needle.len();
+    let mut search = 0;
+    let start = loop {
+        let idx = tag[search..].find(&needle)? + search;
+        if idx == 0 || tag[..idx].ends_with([' ', '\t', '\n', '\r']) {
+            break idx + needle.len();
+        }
+        search = idx + 1;
+    };
     let end = tag[start..].find('"')? + start;
     Some(tag[start..end].to_string())
 }
@@ -214,16 +263,29 @@ pub(crate) fn map_windows_path(win: &str, home: &Path) -> (Option<PathBuf>, Stri
     if norm.is_empty() {
         return (None, i18n::t("mig.empty_path"));
     }
-    // Expand the env vars shell-folder values commonly carry.
-    let expanded = norm
-        .replace("%USERPROFILE%", "C:/Users/You")
-        .replace("%APPDATA%", "C:/Users/You/AppData/Roaming")
-        .replace("%LOCALAPPDATA%", "C:/Users/You/AppData/Local")
-        .replace("%PUBLIC%", "C:/Users/Public")
-        .replace("%SystemDrive%", "C:")
-        .replace("%windir%", "C:/Windows")
-        .replace("%ProgramFiles%", "C:/Program Files");
-    let parts: Vec<&str> = expanded.split('/').filter(|p| !p.is_empty()).collect();
+    // Expand the env vars shell-folder values commonly carry
+    // (Windows env names are case-insensitive).
+    let mut expanded = norm.to_string();
+    for (var, value) in [
+        ("%USERPROFILE%", "C:/Users/You"),
+        ("%APPDATA%", "C:/Users/You/AppData/Roaming"),
+        ("%LOCALAPPDATA%", "C:/Users/You/AppData/Local"),
+        ("%PUBLIC%", "C:/Users/Public"),
+        ("%SystemDrive%", "C:"),
+        ("%windir%", "C:/Windows"),
+        ("%ProgramFiles%", "C:/Program Files"),
+    ] {
+        expanded = replace_ascii_ci(&expanded, var, value);
+    }
+    let parts: Vec<&str> = expanded
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    // A `..` component would map outside the promised base
+    // (~/, /media/<user>/<drive>/, ...): no honest equivalent.
+    if parts.contains(&"..") {
+        return (None, "Parent-directory (..) paths are not imported".into());
+    }
     let is_drive = parts.first().is_some_and(|p| {
         p.len() == 2 && p.ends_with(':') && p[..1].chars().all(|c| c.is_ascii_alphabetic())
     });
@@ -298,6 +360,23 @@ pub(crate) fn map_windows_path(win: &str, home: &Path) -> (Option<PathBuf>, Stri
     }
 }
 
+/// ASCII case-insensitive replace (env-var expansion).
+fn replace_ascii_ci(haystack: &str, needle: &str, value: &str) -> String {
+    let lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut rest = haystack;
+    let mut rest_lower = lower.as_str();
+    while let Some(idx) = rest_lower.find(&needle_lower) {
+        out.push_str(&rest[..idx]);
+        out.push_str(value);
+        rest = &rest[idx + needle.len()..];
+        rest_lower = &rest_lower[idx + needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Decode a `.reg` file's bytes: UTF-16LE with BOM (what regedit
 /// writes), UTF-16LE without BOM (heuristic), or plain UTF-8.
 pub(crate) fn decode_reg_bytes(bytes: &[u8]) -> String {
@@ -338,16 +417,31 @@ fn reg_unescape(s: &str) -> String {
 /// Decode a `hex(2):` expandable-string value (UTF-16LE bytes, may be
 /// wrapped across lines with trailing `\` continuations already joined).
 fn decode_hex2(hex: &str) -> Option<String> {
-    let bytes: Vec<u8> = hex
-        .split(',')
-        .filter_map(|b| u8::from_str_radix(b.trim(), 16).ok())
-        .collect();
+    // Strict: every token is exactly two hex digits. A bad token
+    // refuses the whole value — silently dropping it would shift
+    // every following byte into a different path.
+    let mut bytes = Vec::new();
+    for token in hex.split(',') {
+        let token = token.trim();
+        if token.len() != 2 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        bytes.push(u8::from_str_radix(token, 16).ok()?);
+    }
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
     let units: Vec<u16> = bytes
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let s = String::from_utf16_lossy(&units);
-    Some(s.trim_end_matches('\0').to_string())
+    let s = s.trim_end_matches('\0');
+    // Interior NUL / control bytes: not a path regedit wrote.
+    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 /// Sections of a .reg export that hold folder paths worth importing.
@@ -394,8 +488,8 @@ pub(crate) fn parse_reg_export(text: &str, home: &Path) -> Vec<ImportCandidate> 
         let Some(eq) = line.find('=') else { continue };
         let name_part = line[..eq].trim().trim_matches('"');
         let value_part = line[eq + 1..].trim();
-        let value = if let Some(hex) = value_part.strip_prefix("hex(2):") {
-            decode_hex2(hex)
+        let value = if value_part.len() > 7 && value_part[..7].eq_ignore_ascii_case("hex(2):") {
+            decode_hex2(&value_part[7..])
         } else if value_part.starts_with('"') && value_part.ends_with('"') && value_part.len() >= 2
         {
             Some(reg_unescape(&value_part[1..value_part.len() - 1]))
@@ -1878,5 +1972,49 @@ mod tests {
         );
         assert_eq!(file_uri_to_path("file://server/share"), None);
         assert_eq!(file_uri_to_path("trash:/"), None);
+    }
+
+    #[test]
+    fn proof67_migration_hostile() {
+        let h = home();
+        // `..` must not map outside the promised base.
+        assert_eq!(map_windows_path(r"C:\Users\Roshan\..\..\etc", &h).0, None);
+        assert_eq!(map_windows_path(r"D:\Media\..\..\etc", &h).0, None);
+        assert_eq!(map_windows_path(r"C:\Users\..\etc", &h).0, None);
+        // Env vars are case-insensitive on Windows.
+        assert_eq!(
+            map_windows_path(r"%userprofile%\Downloads", &h).0,
+            Some(PathBuf::from("/home/roshan/Downloads"))
+        );
+        // hex(2): a bad token refuses the whole value, never shifts bytes.
+        assert_eq!(decode_hex2("43,00,zz,00"), None);
+        assert_eq!(decode_hex2("43,00,3a"), None); // odd byte count
+        assert_eq!(decode_hex2("43,00,00,00,44,00"), None); // interior NUL
+        assert_eq!(decode_hex2(""), None);
+        // file URIs: control bytes, query/fragment, spoofed host refused;
+        // LOCALHOST is the local host.
+        assert_eq!(file_uri_to_path("file:///home/x%00y"), None);
+        assert_eq!(file_uri_to_path("file:///home/x%0ay"), None);
+        assert_eq!(file_uri_to_path("file:///home/x#frag"), None);
+        assert_eq!(file_uri_to_path("file:///home/x?q=1"), None);
+        assert_eq!(
+            file_uri_to_path("file://LOCALHOST/home/x"),
+            Some(PathBuf::from("/home/x"))
+        );
+        // Dolphin: data-href must not spoof href; <bookmarkfoo> is not
+        // a bookmark; labels carry no bidi/format spoofing.
+        let text = "<bookmarkfoo href=\"file:///etc\"><title>X</title></bookmarkfoo>\
+                    <bookmark data-href=\"file:///etc\" href=\"file:///home/roshan/Docs\">\
+                    <title>Docs\u{202e}gpj</title></bookmark>";
+        let found = parse_dolphin_places(text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].mapped.as_deref(),
+            Some(Path::new("/home/roshan/Docs"))
+        );
+        assert!(!found[0].label.contains('\u{202e}'));
+        // GTK label format chars stripped too.
+        let found = parse_gtk_bookmarks("file:///home/roshan/Docs Evil\u{2066}Label\n");
+        assert!(!found[0].label.contains('\u{2066}'));
     }
 }

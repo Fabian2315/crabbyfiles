@@ -54,7 +54,7 @@ impl FirmwareFileState {
         match self {
             FirmwareFileState::Ready { size } => format!("ready ({size} bytes)"),
             FirmwareFileState::Missing => "missing".to_string(),
-            FirmwareFileState::Refused(reason) => format!("refused: {reason}"),
+            FirmwareFileState::Refused(reason) => format!("refused: {}", esc_display(reason)),
         }
     }
 }
@@ -116,9 +116,30 @@ fn probe_file(path: &Path) -> FirmwareFileState {
 /// Probe both firmware images of a spec. Read-only; contents
 /// are never opened.
 pub fn probe_firmware(fw: &FirmwareSpec) -> FirmwareStatus {
+    let code = probe_file(&fw.code_path);
+    // Code and vars aliasing one file (same spelling, `sub/../`,
+    // symlinked parent, or hardlink) is never ready: QEMU would
+    // open the read-only code pflash as writable per-VM state.
+    // The init/reset guard refuses this; the probe must not
+    // report ready for a spec that guard would reject.
+    let vars_probe = probe_file(&fw.vars_path);
+    // Only override a vars verdict that would otherwise stand:
+    // when code is a symlink onto vars, code already refuses
+    // and vars itself is a sound file.
+    let vars = if paths_alias(&fw.vars_path, &fw.code_path)
+        && !matches!(code, FirmwareFileState::Refused(_))
+        && !matches!(vars_probe, FirmwareFileState::Refused(_))
+    {
+        FirmwareFileState::Refused(
+            "same file as the firmware code image; vars must be a              different, per-VM writable file"
+                .to_string(),
+        )
+    } else {
+        vars_probe
+    };
     FirmwareStatus {
-        code: probe_file(&fw.code_path),
-        vars: probe_file(&fw.vars_path),
+        code,
+        vars,
         secure_boot: fw.secure_boot,
     }
 }
@@ -1129,5 +1150,24 @@ mod tests {
             .unwrap_err()
             .contains("same path"));
         assert_eq!(std::fs::read(fx.path("code.fd")).unwrap(), b"CODE");
+    }
+
+    #[test]
+    fn proof12_probe_code_vars_alias_not_ready() {
+        let fx = Fixture::new("p12alias");
+        fx.write("code.fd", b"CODEIMAGE");
+        let mut fw = fx.fw();
+        fw.vars_path = fw.code_path.clone();
+        let status = probe_firmware(&fw);
+        assert!(!status.all_ready(), "code==vars probed ready");
+        assert!(
+            status.vars.label().contains("same"),
+            "{}",
+            status.vars.label()
+        );
+        // sub/../ spelling of the same file.
+        std::fs::create_dir_all(fx.path("sub")).unwrap();
+        fw.vars_path = fx.path("sub/../code.fd");
+        assert!(!probe_firmware(&fw).all_ready());
     }
 }

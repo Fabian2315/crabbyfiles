@@ -31,11 +31,49 @@ center instead of owning its own list.
   or suppressed. Blocked apps are suppressed but still
   recorded in history, so suppression is auditable, never
   silent data loss.
+- **Digest of silenced notifications** (`src/digest.rs`):
+  silent deliveries queue title-only (never bodies, never
+  transient) under a policy (1h interval, 20-entry early
+  flush, 7d max age, 500/100-per-app caps); handling the
+  live item removes its entry. Delivery is wired through
+  `Center::deliver_due_digest`: the GUI tick delivers a due
+  summary as one `crabby-digest` notification (banner toast
+  + inbox) once no focus mode is in effect — automatic
+  delivery defers under focus/DND instead of banner-ing
+  into it — the Inbox digest card flushes manually, the CLI
+  exposes `--digest status|flush|on|off` plus
+  interval/threshold/max-age retuning, and the agent facade
+  exposes counts-only `digest_status`, confirmation-gated
+  `set_digest_policy` and `flush_digest`. The summary obeys
+  its own Apps row (banners-off = silent inbox, blocked =
+  nothing drains) and never re-queues itself. Per-app
+  opt-out (`AppPermission::digest`, Apps "Digest" toggle,
+  `--digest-opt-out <app-id>`, agent field `digest`) never
+  queues that app and drops its queued entries on opt-out.
+  Queue + policy + opt-outs persist
+  (`digestcfg`/`digest`/`digestoptout` store lines; older
+  binaries skip the opt-out lines) and three-way merge
+  (deletion wins, policy/opt-out conflicts restrictive).
+  Headless delivery (`src/digest_daemon.rs`, 2026-12-22):
+  `--digest-daemon` (single-instance advisory lock beside
+  the store, bounded poll 5..=3600s waking early for a due
+  digest, capped error backoff, clock re-resolved per tick,
+  counts-only logging) and `--digest-once` (one tick for
+  cron/systemd timers, `--digest-dry-run` writes nothing)
+  run the GUI tick's exact order — expire, wake snoozes,
+  non-forced `deliver_due_digest` — under the store lock,
+  rewriting the store only when a tick changed it; a
+  missing store creates nothing and a corrupt store is
+  refused untouched. Still open: nothing installs or
+  supervises the daemon (no systemd unit / LaunchAgent /
+  Windows service), suite agent-bus wiring of the facade
+  verbs, and unification with the shell crate's
+  scheduled-digest planner.
 - **History** of closed items with reason: dismissed,
   expired, cleared, action invoked, suppressed, replaced.
   Per-app "keep history" can opt an app out.
 - **Per-app permissions**: allowed, banners, banners in
-  Focus, keep history. Unknown apps get a default-allow row
+  Focus, keep history, digest. Unknown apps get a default-allow row
   on first post (OS convention) and show up in the Apps tab.
 - **Expiry**: critical never auto-expires; others expire at
   their deadline or a 7-day default TTL. `replaces_id`
@@ -322,11 +360,31 @@ error.
   (reachable headlessly via `--serve-dbus` stdin commands),
   but the GUI center is not connected to the bus, so a GUI
   click does not reach the posting app.
-- No sound engine, so no per-app sound settings yet.
-- Quiet-hours/schedules use a fixed local UTC offset
-  (discovered, or `--offset-min`); there is no DST/timezone
-  database, so the offset can be wrong across a DST change
-  until rediscovered.
+- Sound: per-app settings + recorded decisions are played
+  by the sound engine (`src/sound.rs`: theme sound or
+  synthesised chime via one allowlisted OS player, burst
+  coalescing, `--sound-test` audition, `--no-sound` /
+  `CRABBY_NOTIFICATIONS_SOUND=off` kill switch,
+  `--sound-volume 0..=100` / `--sound-device NAME` volume
+  and output-device selection (env
+  `CRABBY_NOTIFICATIONS_SOUND_VOLUME` / `_DEVICE`, applied
+  once per player plan, honest labels where a player
+  cannot honour them, volume 0 = silence); D-Bus
+  `sound` capability only when a player exists). No player
+  on the host means an honest no-sound outcome; real
+  Windows/macOS/PipeWire-desktop proof is still owed.
+- Quiet-hours/schedules use a DST-aware local clock
+  (`crates/crabby-notifications/src/tz.rs`, pure-Rust TZif
+  v1-v4 + POSIX footer rules): `--tz NAME` (host zoneinfo,
+  unloadable names error instead of silently substituting),
+  `--offset-min` / `CRABBY_TZ_OFFSET_SECS` pin a fixed
+  offset, else `TZ` (zone name or POSIX rule string), else
+  `/etc/localtime`, else the legacy fixed-offset discovery.
+  GUI, `--serve-dbus`, `--post` and `--summary` all resolve
+  through the same `LocalClock`, re-evaluated per tick/post.
+  No bundled tzdata: hosts without zoneinfo files fall back
+  to the fixed offset. Leap seconds are validated, not
+  applied (POSIX timestamps).
 - Live session-bus evidence is still owed: sender-identity,
   ownership, and store-concurrency behaviour are covered by
   unit tests with fabricated credentials/messages and
@@ -372,7 +430,7 @@ error.
   atomic 0600 unique-temp; corrupt stores are never clobbered.
 - Chrome i18n En/Fr/De/Es (`--locale`), content untranslated;
   semantic a11y tree (`--dump-a11y`, `inbox_tree`).
-- Still owed: GUI-to-bus action callbacks, sound,
+- Still owed: GUI-to-bus action callbacks,
   Windows/macOS transport, real AT bridge, shell tray reading
   unread from this center instead of its own list, and
   recorded live session-bus evidence (see honest limits).

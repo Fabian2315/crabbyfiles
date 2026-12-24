@@ -139,10 +139,15 @@ impl QuickfixItem {
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
+    // Take max+1 chars to decide truncation: counting every
+    // char first made each rejected colon-form candidate
+    // rescan its whole (possibly huge) prefix.
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_none() {
+        head
     } else {
-        s.chars().take(max).collect()
+        head
     }
 }
 
@@ -256,30 +261,43 @@ impl QuickfixList {
     /// Remove exact duplicates (same path/line/col/severity/
     /// message), keeping the first. Returns how many went.
     pub fn dedupe(&mut self) -> usize {
+        // Hash-indexed: a linear seen-scan is quadratic at
+        // MAX_ITEMS, and long common-prefix paths make each
+        // comparison long too.
         let before = self.items.len();
-        let mut seen: Vec<QuickfixItem> = Vec::with_capacity(self.items.len());
-        self.items.retain(|item| {
-            if seen.iter().any(|s| {
-                s.path == item.path
-                    && s.line == item.line
-                    && s.col == item.col
-                    && s.severity == item.severity
-                    && s.message == item.message
-            }) {
-                false
+        let mut seen: std::collections::HashSet<(&str, usize, usize, Severity, &str)> =
+            std::collections::HashSet::with_capacity(self.items.len());
+        let mut keep: Vec<bool> = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            keep.push(seen.insert((
+                item.path.as_str(),
+                item.line,
+                item.col,
+                item.severity,
+                item.message.as_str(),
+            )));
+        }
+        // Current follows its item: clamping the index after
+        // removals before it pointed at a different problem.
+        let old_current = self.current.and_then(|cur| self.items.get(cur).cloned());
+        let mut mapping: Vec<Option<usize>> = Vec::with_capacity(self.items.len());
+        let mut new_index = 0usize;
+        for &k in &keep {
+            if k {
+                mapping.push(Some(new_index));
+                new_index += 1;
             } else {
-                seen.push(item.clone());
-                true
+                mapping.push(None);
             }
-        });
+        }
+        let mut keep = keep.into_iter();
+        self.items.retain(|_| keep.next().unwrap_or(false));
         if let Some(cur) = self.current {
-            if cur >= self.items.len() {
-                self.current = if self.items.is_empty() {
-                    None
-                } else {
-                    Some(self.items.len() - 1)
-                };
-            }
+            self.current = mapping.get(cur).copied().flatten().or_else(|| {
+                old_current
+                    .as_ref()
+                    .and_then(|item| self.items.iter().position(|i| i == item))
+            });
         }
         before - self.items.len()
     }
@@ -289,7 +307,7 @@ impl QuickfixList {
             total: self.items.len(),
             ..Default::default()
         };
-        let mut files: Vec<&str> = Vec::new();
+        let mut files: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in &self.items {
             match item.severity {
                 Severity::Error => counts.errors += 1,
@@ -298,9 +316,7 @@ impl QuickfixList {
                 Severity::Hint => counts.hints += 1,
                 Severity::Note => counts.notes += 1,
             }
-            if !files.contains(&item.path.as_str()) {
-                files.push(&item.path);
-            }
+            files.insert(item.path.as_str());
         }
         counts.files = files.len();
         counts
@@ -337,11 +353,18 @@ impl QuickfixList {
     /// `(path, count)` groups in first-appearance order, for
     /// the problems panel's file headers.
     pub fn group_by_path(&self) -> Vec<(String, usize)> {
+        // Hash index into the first-appearance-ordered
+        // groups; a linear find per item is quadratic at
+        // MAX_ITEMS with long common-prefix paths.
         let mut groups: Vec<(String, usize)> = Vec::new();
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for item in &self.items {
-            match groups.iter_mut().find(|(p, _)| *p == item.path) {
-                Some((_, n)) => *n += 1,
-                None => groups.push((item.path.clone(), 1)),
+            match index.get(item.path.as_str()) {
+                Some(&i) => groups[i].1 += 1,
+                None => {
+                    index.insert(item.path.as_str(), groups.len());
+                    groups.push((item.path.clone(), 1));
+                }
             }
         }
         groups
@@ -404,29 +427,58 @@ impl QuickfixList {
         inserted: usize,
     ) -> usize {
         let end = start_line.saturating_add(removed);
-        let delta = inserted as isize - removed as isize;
+        // Saturating shift in usize: casting hostile counts
+        // through isize wraps (inserted = usize::MAX moved
+        // items backwards instead of saturating).
+        let shift = |line: usize| {
+            if inserted >= removed {
+                line.saturating_add(inserted - removed)
+            } else {
+                line.saturating_sub(removed - inserted)
+            }
+        };
         let before = self.items.len();
-        self.items.retain_mut(|item| {
-            if item.path != path {
-                return true;
-            }
-            if removed > 0 && item.line >= start_line && item.line < end {
-                return false;
-            }
-            if item.line >= end {
-                item.line = (item.line as isize + delta).max(0) as usize;
-                if let Some(end_line) = item.end_line {
+        let old_current = self.current;
+        let mut new_current = None;
+        let mut kept: Vec<QuickfixItem> = Vec::with_capacity(self.items.len());
+        for (idx, mut item) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            if item.path == path {
+                if removed > 0 && item.line >= start_line && item.line < end {
+                    continue;
+                }
+                if item.line >= end {
+                    item.line = shift(item.line);
+                    if let Some(end_line) = item.end_line {
+                        if end_line >= end {
+                            item.end_line = Some(shift(end_line));
+                        }
+                    }
+                } else if let Some(end_line) = item.end_line {
                     if end_line >= end {
-                        item.end_line = Some((end_line as isize + delta).max(0) as usize);
+                        // Span starts before the edit but ends
+                        // below it: the end moves with the
+                        // text below (proof14).
+                        item.end_line = Some(shift(end_line));
+                    } else if removed > 0 && end_line >= start_line {
+                        // Span end inside the removed lines:
+                        // clamp to the last replacement line
+                        // instead of pointing into shifted text.
+                        item.end_line = Some(if inserted > 0 {
+                            start_line.saturating_add(inserted - 1)
+                        } else {
+                            start_line.saturating_sub(1)
+                        });
                     }
                 }
             }
-            true
-        });
-        if let Some(cur) = self.current {
-            if cur >= self.items.len() {
-                self.current = self.items.len().checked_sub(1);
+            if old_current == Some(idx) {
+                new_current = Some(kept.len());
             }
+            kept.push(item);
+        }
+        self.items = kept;
+        if old_current.is_some() {
+            self.current = new_current.or_else(|| self.items.len().checked_sub(1));
         }
         before - self.items.len()
     }
@@ -434,11 +486,21 @@ impl QuickfixList {
     /// Drop every item for `path` (file closed/deleted).
     pub fn remove_path(&mut self, path: &str) -> usize {
         let before = self.items.len();
-        self.items.retain(|i| i.path != path);
-        if let Some(cur) = self.current {
-            if cur >= self.items.len() {
-                self.current = self.items.len().checked_sub(1);
+        let old_current = self.current;
+        let mut new_current = None;
+        let mut kept: Vec<QuickfixItem> = Vec::with_capacity(self.items.len());
+        for (idx, item) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            if item.path == path {
+                continue;
             }
+            if old_current == Some(idx) {
+                new_current = Some(kept.len());
+            }
+            kept.push(item);
+        }
+        self.items = kept;
+        if old_current.is_some() {
+            self.current = new_current.or_else(|| self.items.len().checked_sub(1));
         }
         before - self.items.len()
     }
@@ -489,6 +551,9 @@ pub fn parse_output(text: &str) -> ParseReport {
     for raw in lines.iter().take(MAX_PARSE_LINES) {
         let line = raw.trim_end();
         if line.trim().is_empty() {
+            // An ESLint block ends at the blank line; rows
+            // after it must not attach to the stale header.
+            eslint_path = None;
             continue;
         }
         let trimmed = line.trim_start();
@@ -509,6 +574,10 @@ pub fn parse_output(text: &str) -> ParseReport {
         }
         // rustc header: `error[E0308]: msg`, `warning: msg`.
         if let Some((severity, code, message)) = parse_rustc_header(trimmed) {
+            if pending.is_some() {
+                // Previous header never got its location.
+                report.unparsed_lines += 1;
+            }
             pending = Some((severity, code, message));
             continue;
         }
@@ -534,9 +603,17 @@ pub fn parse_output(text: &str) -> ParseReport {
         // `ValueError: bad input` at column 0 after frames.
         if !py_frames.is_empty() && !line.starts_with([' ', '\t']) {
             if let Some((exc, msg)) = split_exception(trimmed) {
+                // Truncate once, then clone the bounded
+                // message per frame: formatting the full
+                // exception text per frame amplified a huge
+                // message by the frame count.
+                let message = truncate_chars(
+                    &format!("{exc}: {}", truncate_chars(msg, MAX_MESSAGE_CHARS)),
+                    MAX_MESSAGE_CHARS,
+                );
                 for &idx in &py_frames {
                     if let Some(item) = report.items.get_mut(idx) {
-                        item.message = truncate_chars(&format!("{exc}: {msg}"), MAX_MESSAGE_CHARS);
+                        item.message = message.clone();
                     }
                 }
                 py_frames.clear();
@@ -578,12 +655,37 @@ pub fn parse_output(text: &str) -> ParseReport {
             eslint_path = Some(truncate_chars(trimmed, MAX_PATH_CHARS));
             continue;
         }
+        // Any other content ends an ESLint block / Python
+        // traceback: later rows/exceptions are not theirs.
+        eslint_path = None;
+        if !line.starts_with([' ', '\t']) {
+            // Indented source lines belong to the traceback;
+            // a column-0 line that is not its exception ends it.
+            py_frames.clear();
+        }
+        report.unparsed_lines += 1;
+    }
+    if pending.is_some() {
         report.unparsed_lines += 1;
     }
     report
 }
 
 /// `path:line:col` or `path:line` (1-based in, 0-based out).
+/// Canonical 1-based position: digits only, no sign, no
+/// leading zeros, at least 1. (`a.rs:1:0`, `+1`, `01` were
+/// silently repaired to a neighbouring location.)
+fn parse_pos(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    let v: usize = s.parse().ok()?;
+    (v >= 1).then_some(v)
+}
+
 fn parse_location(s: &str) -> Option<(String, usize, usize)> {
     let (path, line, col) = split_path_line_col(s)?;
     Some((path, line, col.unwrap_or(0)))
@@ -596,21 +698,33 @@ fn split_path_line_col(s: &str) -> Option<(String, usize, Option<usize>)> {
     let mut parts: Vec<&str> = s.rsplitn(3, ':').collect();
     parts.reverse();
     if parts.len() == 3 {
-        if let (Ok(line), Ok(col)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>()) {
-            if line >= 1 && !parts[0].is_empty() {
+        if let (Some(line), Some(col)) = (parse_pos(parts[1]), parse_pos(parts[2])) {
+            if !parts[0].is_empty() {
                 return Some((
                     truncate_chars(parts[0], MAX_PATH_CHARS),
                     line - 1,
-                    Some(col.saturating_sub(1)),
+                    Some(col - 1),
                 ));
             }
         }
     }
+    // A position-shaped but non-canonical middle segment
+    // ("a.rs:+1:1", "a.rs:01:1") must not fall back to
+    // path="a.rs:+1", line=1.
+    if parts.len() == 3
+        && parse_pos(parts[2]).is_some()
+        && !parts[1].is_empty()
+        && parts[1]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+    {
+        return None;
+    }
     let mut parts: Vec<&str> = s.rsplitn(2, ':').collect();
     parts.reverse();
     if parts.len() == 2 {
-        if let Ok(line) = parts[1].parse::<usize>() {
-            if line >= 1 && !parts[0].is_empty() {
+        if let Some(line) = parse_pos(parts[1]) {
+            if !parts[0].is_empty() {
                 return Some((truncate_chars(parts[0], MAX_PATH_CHARS), line - 1, None));
             }
         }
@@ -654,10 +768,7 @@ fn parse_python_frame(line: &str) -> Option<QuickfixItem> {
         Some((n, r)) => (n, Some(r.trim())),
         None => (rest, None),
     };
-    let line_no: usize = num.trim().parse().ok()?;
-    if line_no == 0 {
-        return None;
-    }
+    let line_no: usize = parse_pos(num.trim())?;
     let func = rest.and_then(|r| r.strip_prefix("in "));
     let message = match func {
         Some(f) => format!("in {}", f.trim()),
@@ -699,8 +810,8 @@ fn parse_eslint_row(path: &str, line: &str) -> Option<QuickfixItem> {
         .filter(|f| !f.is_empty());
     let loc = fields.next()?;
     let (l, c) = loc.split_once(':')?;
-    let line_no: usize = l.parse().ok()?;
-    let col_no: usize = c.parse().ok()?;
+    let line_no: usize = parse_pos(l)?;
+    let col_no: usize = parse_pos(c)?;
     let rest = line[loc.len()..].trim_start();
     let (sev_word, rest) = rest.split_once(char::is_whitespace)?;
     let severity = Severity::from_name(sev_word)?;
@@ -718,13 +829,7 @@ fn parse_eslint_row(path: &str, line: &str) -> Option<QuickfixItem> {
         }
         _ => (rest.to_string(), None),
     };
-    let mut item = QuickfixItem::new(
-        path,
-        line_no.saturating_sub(1),
-        col_no.saturating_sub(1),
-        severity,
-        message,
-    );
+    let mut item = QuickfixItem::new(path, line_no - 1, col_no - 1, severity, message);
     item.code = code;
     item.source = Some("eslint".into());
     Some(item)
@@ -744,21 +849,12 @@ fn parse_msvc(line: &str) -> Option<QuickfixItem> {
     }
     let inside = &line[open + 1..close];
     let (l, c) = match inside.split_once(',') {
-        Some((l, c)) => (
-            l.trim().parse::<usize>().ok()?,
-            c.trim().parse::<usize>().ok()?,
-        ),
-        None => (inside.trim().parse::<usize>().ok()?, 1),
+        Some((l, c)) => (parse_pos(l.trim())?, parse_pos(c.trim())?),
+        None => (parse_pos(inside.trim())?, 1),
     };
     let rest = line[close + 1..].strip_prefix(':')?.trim_start();
     let (severity, code, message) = parse_severity_prefix(rest)?;
-    let mut item = QuickfixItem::new(
-        path,
-        l.saturating_sub(1),
-        c.saturating_sub(1),
-        severity,
-        message,
-    );
+    let mut item = QuickfixItem::new(path, l - 1, c - 1, severity, message);
     item.code = code;
     Some(item)
 }
@@ -1058,5 +1154,137 @@ ValueError: bad
         assert_eq!(Severity::from_name("bogus"), None);
         assert!(Severity::Error.at_least(Severity::Warning));
         assert!(!Severity::Hint.at_least(Severity::Warning));
+    }
+
+    #[test]
+    fn proof5_apply_edit_extreme_counts_saturate() {
+        let mut list = QuickfixList::new("t");
+        list.push(QuickfixItem::new("a.rs", 10, 0, Severity::Error, "m"));
+        // inserted = usize::MAX used to wrap through isize and
+        // move the item backwards instead of saturating.
+        list.apply_edit("a.rs", 0, 0, usize::MAX);
+        assert_eq!(list.items()[0].line, usize::MAX);
+        let mut list = QuickfixList::new("t");
+        let mut it = QuickfixItem::new("a.rs", usize::MAX, 0, Severity::Error, "m");
+        it.end_line = Some(usize::MAX);
+        list.push(it);
+        list.apply_edit("a.rs", 0, 5, 0);
+        assert_eq!(list.items()[0].line, usize::MAX - 5);
+        assert_eq!(list.items()[0].end_line, Some(usize::MAX - 5));
+    }
+
+    #[test]
+    fn proof5_dedupe_counts_group_stay_correct_at_cap() {
+        // Distinct long-common-prefix paths: quadratic scans
+        // made this ~50M long string compares.
+        let mut list = QuickfixList::new("t");
+        for i in 0..MAX_ITEMS {
+            list.push(QuickfixItem::new(
+                format!("{}/f{i}.rs", "p".repeat(900)),
+                i,
+                0,
+                Severity::Warning,
+                "m",
+            ));
+        }
+        assert_eq!(list.counts().files, MAX_ITEMS);
+        assert_eq!(list.group_by_path().len(), MAX_ITEMS);
+        assert_eq!(list.dedupe(), 0);
+        assert_eq!(list.len(), MAX_ITEMS);
+    }
+    #[test]
+    fn proof8_parse_output_colon_and_exception_floods() {
+        // Every ": " candidate counted chars over the whole
+        // ~700KB prefix before rejection; the Python exception
+        // message was formatted+counted per frame.
+        let report = parse_output(&"x x:1:1: error ".repeat(200_000));
+        assert!(report.items.is_empty(), "{:?}", report.items.first());
+        let mut s = "File \"a.py\", line 1, in f\n".repeat(10_000);
+        s.push_str("ValueError: ");
+        s.push_str(&"x".repeat(700_000));
+        let report = parse_output(&s);
+        assert!(!report.items.is_empty());
+        assert!(report.items[0].message.chars().count() <= MAX_MESSAGE_CHARS);
+    }
+    #[test]
+    fn proof12_parse_rejects_zero_and_noncanonical_positions() {
+        let report = parse_output(
+            "a.rs:1:0: error: x\na.rs:+1:1: error: y\na.rs:01:1: error: z\nb.rs(0,0): error C1: w\n",
+        );
+        assert!(report.items.is_empty(), "{:?}", report.items);
+        let report = parse_output("/x/app.js\n  0:0  error  msg  rule\n");
+        assert!(report.items.is_empty(), "{:?}", report.items);
+    }
+    #[test]
+    fn proof12_current_follows_item_through_removals() {
+        let mut list = QuickfixList::from_items(
+            "t",
+            vec![
+                item("a.rs", 0, Severity::Error, "a"),
+                item("b.rs", 0, Severity::Error, "b"),
+                item("c.rs", 0, Severity::Error, "c"),
+                item("d.rs", 0, Severity::Error, "d"),
+            ],
+        );
+        list.goto(2);
+        list.remove_path("a.rs");
+        assert_eq!(list.current().unwrap().message, "c");
+        let mut list = QuickfixList::from_items(
+            "t",
+            vec![
+                item("a.rs", 0, Severity::Error, "x"),
+                item("a.rs", 0, Severity::Error, "x"),
+                item("a.rs", 1, Severity::Error, "y"),
+                item("a.rs", 2, Severity::Error, "z"),
+            ],
+        );
+        list.goto(2);
+        list.dedupe();
+        assert_eq!(list.current().unwrap().message, "y");
+    }
+    #[test]
+    fn proof12_apply_edit_clamps_span_end_inside_removed() {
+        let mut it = item("a.rs", 2, Severity::Error, "span");
+        it.end_line = Some(5);
+        let mut list = QuickfixList::from_items("t", vec![it]);
+        list.apply_edit("a.rs", 4, 3, 1);
+        assert_eq!(list.items()[0].line, 2);
+        assert_eq!(list.items()[0].end_line, Some(4));
+    }
+    #[test]
+    fn proof12_stale_eslint_header_and_dropped_rustc_header() {
+        let report = parse_output("/x/app.js\nprose line here\n  1:1  error  msg  rule\n");
+        assert!(report.items.is_empty(), "{:?}", report.items);
+        let report = parse_output("error: boom\nwarning: hi\n --> a.rs:1:1\n");
+        assert_eq!(report.items.len(), 1);
+        assert!(
+            report.unparsed_lines >= 1,
+            "dropped header counted: {report:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_apply_edit_shifts_span_end_below_edit() {
+        let item = QuickfixItem {
+            path: "a.rs".into(),
+            line: 1,
+            col: 1,
+            end_line: Some(10),
+            end_col: Some(1),
+            severity: Severity::Error,
+            message: "m".into(),
+            source: None,
+            code: None,
+        };
+        let mut list = QuickfixList::from_items("t", vec![item]);
+        // Insert 2 lines at line 5, inside the span: the end
+        // must move with the text below the edit.
+        list.apply_edit("a.rs", 5, 0, 2);
+        assert_eq!(list.items()[0].line, 1);
+        assert_eq!(list.items()[0].end_line, Some(12));
     }
 }

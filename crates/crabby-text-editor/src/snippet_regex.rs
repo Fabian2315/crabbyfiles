@@ -46,10 +46,11 @@ pub const MAX_PATTERN_CHARS: usize = 4096;
 pub const MAX_INPUT_CHARS: usize = 65_536;
 pub const MAX_PROGRAM: usize = 20_000;
 pub const MAX_GROUPS: usize = 99;
-/// Total VM steps (epsilon-closure visits + character steps)
-/// allowed for one whole transform application, across all global
-/// matches. Generous for placeholder-sized inputs; a transform
-/// that would exceed it errors instead of spinning.
+/// Total VM steps (epsilon-closure visits + character steps,
+/// plus capture-vector clone slots and the per-search visited
+/// array) allowed for one whole transform application, across
+/// all global matches. Generous for placeholder-sized inputs;
+/// a transform that would exceed it errors instead of spinning.
 pub const MAX_STEPS: usize = 4_000_000;
 /// Cap on one transform's output. A format repeating a large
 /// capture (`$1` × 2000 over a 64k input) errors instead of
@@ -418,9 +419,10 @@ impl Parser {
         while let Some(c) = self.peek().filter(|c| c.is_ascii_digit()) {
             n = n.saturating_mul(10).saturating_add(c as u64 - '0' as u64);
             self.pos += 1;
-            if self.pos - start > 10 {
-                break;
-            }
+            // No digit cap: stopping at 11 digits left a 12th
+            // before '}', so a{999999999999} parsed as literal
+            // text instead of TooComplex (proof13). Saturating
+            // arithmetic keeps huge counts bounded.
         }
         if self.pos == start {
             None
@@ -793,7 +795,17 @@ struct Compiler {
     prog: Vec<Inst>,
     classes: Vec<Class>,
     labels: Vec<Option<usize>>,
+    /// Compile-work budget. The program cap counts emitted
+    /// instructions only, so exact repeats of an empty atom
+    /// (`(((?:){1000}){1000}){1000}`) looped uncharged, and
+    /// each repeat of a class cloned its whole item list
+    /// uncharged. Charge per AST node compiled plus per
+    /// cloned class item.
+    work: usize,
 }
+
+/// Cap on charged compile work (nodes + cloned class items).
+const MAX_COMPILE_WORK: usize = 1_000_000;
 
 impl Compiler {
     fn new_label(&mut self) -> usize {
@@ -813,12 +825,24 @@ impl Compiler {
         Ok(())
     }
 
+    fn charge(&mut self, units: usize) -> Result<()> {
+        self.work = self.work.saturating_add(units);
+        if self.work > MAX_COMPILE_WORK {
+            return Err(RegexError::TooComplex(format!(
+                "compile work over {MAX_COMPILE_WORK} units (empty-repeat or class-clone expansion?)"
+            )));
+        }
+        Ok(())
+    }
+
     fn compile(&mut self, ast: &Ast) -> Result<()> {
+        self.charge(1)?;
         match ast {
             Ast::Empty | Ast::Directive => Ok(()),
             Ast::Char(c, icase) => self.emit(Inst::Char(*c, *icase)),
             Ast::AnyChar(dot_all) => self.emit(Inst::AnyChar(*dot_all)),
             Ast::Class(class, icase) => {
+                self.charge(class.items.len())?;
                 self.classes.push(class.clone());
                 self.emit(Inst::Class(self.classes.len() - 1, *icase))
             }
@@ -993,6 +1017,7 @@ impl Regex {
             prog: Vec::new(),
             classes: Vec::new(),
             labels: Vec::new(),
+            work: 0,
         };
         compiler.emit(Inst::Save(0))?;
         compiler.compile(&ast)?;
@@ -1050,7 +1075,17 @@ impl Regex {
         let slots = (self.groups + 1) * 2;
         // Thread lists hold (pc, captures). `visited` dedupes pcs
         // per list generation — the standard Pike VM cut that
-        // keeps epsilon loops (e.g. `(a*)*`) finite.
+        // keeps epsilon loops (e.g. `(a*)*`) finite. Zeroing it
+        // is O(prog.len()) per call and `find_from` is called
+        // once per global match, so charge that allocation to
+        // the budget instead of letting many matches over a
+        // large program zero it for free. (Reusing the array
+        // across calls would need interior-mutable scratch on
+        // the immutable `Regex`; charging keeps `find_from`
+        // stateless and `Regex` shareable.)
+        *budget = budget
+            .checked_sub(self.prog.len())
+            .ok_or_else(step_budget_error)?;
         let mut visited = vec![0u32; self.prog.len()];
         let mut generation = 1u32;
         let mut clist: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
@@ -1165,6 +1200,13 @@ impl Regex {
                 Inst::Jmp(target) => stack.push((*target, caps)),
                 Inst::Split(a, b) => {
                     let (a, b) = (*a, *b);
+                    // Cloning the capture vector copies every
+                    // slot; charge slots, not one step, or a
+                    // many-group alternation allocates capture
+                    // vectors far past what the budget allows.
+                    *budget = budget
+                        .checked_sub(caps.len())
+                        .ok_or_else(step_budget_error)?;
                     stack.push((b, caps.clone()));
                     stack.push((a, caps));
                 }
@@ -1198,7 +1240,10 @@ impl Regex {
     /// No match returns `input` unchanged (JS replace semantics,
     /// as in VS Code's documented examples).
     pub fn apply(&self, input: &str, format: &Format) -> Result<String> {
-        let text: Vec<char> = input.chars().collect();
+        // Cap before collecting: a huge variable value must
+        // not materialise a Vec<char> four times its size
+        // just to be refused.
+        let text: Vec<char> = input.chars().take(MAX_INPUT_CHARS + 1).collect();
         if text.len() > MAX_INPUT_CHARS {
             return Err(RegexError::TooComplex(format!(
                 "input over {MAX_INPUT_CHARS} characters"
@@ -1437,8 +1482,18 @@ impl Format {
                             let mut j = i + 1;
                             let mut n: usize = 0;
                             while let Some(d) = chars.get(j).filter(|c| c.is_ascii_digit()) {
-                                n = n.saturating_mul(10) + (*d as usize - '0' as usize);
+                                // saturating_mul then plain `+`
+                                // overflowed (panic in debug) on
+                                // a long digit run (proof11).
+                                n = n
+                                    .saturating_mul(10)
+                                    .saturating_add(*d as usize - '0' as usize);
                                 j += 1;
+                            }
+                            if n > MAX_GROUPS {
+                                return invalid(format!(
+                                    "format group index {n} over {MAX_GROUPS}"
+                                ));
                             }
                             if !text.is_empty() {
                                 parts.push(FormatPart::Text(std::mem::take(&mut text)));
@@ -1584,8 +1639,13 @@ fn parse_braced_ref(
     let group = if chars.first().is_some_and(|c| c.is_ascii_digit()) {
         let mut n: usize = 0;
         while let Some(d) = chars.get(i).filter(|c| c.is_ascii_digit()) {
-            n = n.saturating_mul(10) + (*d as usize - '0' as usize);
+            n = n
+                .saturating_mul(10)
+                .saturating_add(*d as usize - '0' as usize);
             i += 1;
+        }
+        if n > MAX_GROUPS {
+            return invalid(format!("format group index {n} over {MAX_GROUPS}"));
         }
         GroupRef::Index(n)
     } else if chars
@@ -2035,5 +2095,63 @@ mod tests {
             apply_transform("(abcdef){9000}", "$0", "", "a"),
             Err(RegexError::TooComplex(_))
         ));
+    }
+    #[test]
+    fn proof3_empty_repeat_and_class_clone_bombs_refused() {
+        // Exact repeats of an empty atom emit no instructions, so
+        // the program cap never charged the compile loop.
+        assert!(matches!(
+            apply_transform("(((?:){1000}){1000}){1000}", "X", "", ""),
+            Err(RegexError::TooComplex(_))
+        ));
+        assert!(matches!(
+            apply_transform("((?:a{0}){1000}){1000}", "X", "", ""),
+            Err(RegexError::TooComplex(_))
+        ));
+        // Each repeat clones the whole class; the program cap
+        // counted instructions, not cloned class payload.
+        let class_bomb = format!("(?:[{}]){{10000}}", "a-a".repeat(1300));
+        assert!(matches!(
+            apply_transform(&class_bomb, "X", "", "a"),
+            Err(RegexError::TooComplex(_))
+        ));
+        // Ordinary repeats and classes still compile and match.
+        assert_eq!(apply_transform("[a-c]{3}", "$0", "", "abc").unwrap(), "abc");
+        assert_eq!(apply_transform("(?:){5}a", "$0", "", "a").unwrap(), "a");
+    }
+    #[test]
+    fn proof7b_apply_over_cap_input_refused() {
+        let re = Regex::compile("a", "").unwrap();
+        let format = Format::parse("$0", &[]).unwrap();
+        let huge = "a".repeat(MAX_INPUT_CHARS * 4);
+        assert!(re.apply(&huge, &format).is_err());
+        assert!(re.apply("a", &format).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_format_group_index_overflow_refused_not_panic() {
+        let huge = format!("${}", "9".repeat(100));
+        assert!(
+            Format::parse(&huge, &[]).is_err(),
+            "huge group index accepted/panicked"
+        );
+        let huge = format!("${{{}}}", "9".repeat(100));
+        assert!(Format::parse(&huge, &[]).is_err());
+        assert!(Format::parse("$1", &[None, None]).is_ok());
+        assert!(Format::parse("${1:/upcase}", &[None, None]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_huge_repeat_count_not_literal() {
+        assert!(apply_transform("a{999999999999}", "$0", "", "a{999999999999}").is_err());
+        assert!(apply_transform("a{10001}", "$0", "", "a").is_err());
     }
 }

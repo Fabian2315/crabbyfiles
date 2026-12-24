@@ -304,27 +304,37 @@ impl AgentApi {
             // non-finite number: refuse the whole summary
             // rather than report e.g. sum = inf for
             // [1e308, 1e308] whose mean is finite.
-            let fields = [
-                summary.sum,
-                summary.mean,
-                summary.median,
-                summary.min,
-                summary.max,
-                summary.range,
-                summary.variance_population,
-                summary.stdev_population,
-                summary.q1,
-                summary.q3,
-                summary.iqr,
+            let fields: [(&str, Option<f64>); 14] = [
+                ("sum", Some(summary.sum)),
+                ("mean", Some(summary.mean)),
+                ("median", Some(summary.median)),
+                ("min", Some(summary.min)),
+                ("max", Some(summary.max)),
+                ("range", Some(summary.range)),
+                ("variance_population", Some(summary.variance_population)),
+                ("variance_sample", summary.variance_sample),
+                ("stdev_population", Some(summary.stdev_population)),
+                ("stdev_sample", summary.stdev_sample),
+                ("q1", Some(summary.q1)),
+                ("q3", Some(summary.q3)),
+                ("iqr", Some(summary.iqr)),
+                (
+                    "modes",
+                    summary.modes.iter().copied().find(|m| !m.is_finite()),
+                ),
             ];
-            if all_finite(&fields)
-                && all_finite(&summary.modes)
-                && summary.variance_sample.is_none_or(|v| v.is_finite())
-                && summary.stdev_sample.is_none_or(|v| v.is_finite())
-            {
+            let overflowed: Vec<&str> = fields
+                .iter()
+                .filter(|(_, v)| v.is_some_and(|v| !v.is_finite()))
+                .map(|(name, _)| *name)
+                .collect();
+            if overflowed.is_empty() {
                 Ok(summary)
             } else {
-                Err("summary statistics overflow the finite range".to_string())
+                Err(format!(
+                    "summary statistics overflow the finite range: {} not finite for this dataset",
+                    overflowed.join(", ")
+                ))
             }
         });
         self.log(

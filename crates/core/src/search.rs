@@ -10,7 +10,15 @@
 //!   `modified:7d` / `modified:>30d` are relative windows)
 //! - `path:downloads` full-path substring, `name:report` name substring
 //! - `folder:` / `file:` / `kind:file|folder` kind filter, `empty:` marker
-//! - `!draft` exclude term, `a|b` OR within one term
+//! - `!draft` negates any term (`!ext:pdf`, `!*.tmp`, `!content:x`,
+//!   `!(a|b)`); `a|b` OR within one term (negation binds to one
+//!   alternative: `!a|b` is `(!a)|b`)
+//! - A recognised operator with an empty/invalid value (`content:`,
+//!   `ext:`, `size:garbage`) matches nothing instead of silently
+//!   widening the query. Queries are capped (64 terms, 4096 chars
+//!   per term, 64 tokens per content phrase); excess also matches
+//!   nothing rather than dropping terms. Duplicate terms collapse.
+//!   Matching is Unicode case-insensitive.
 //! - `\downloads` (contains a path separator) matches against full path
 //! - `content:word`, `content:"exact phrase"` full-text content match
 //!   (a bare `"quoted phrase"` means the same). Content terms are
@@ -52,89 +60,111 @@ impl SearchIndex {
         self.entries.is_empty()
     }
 
+    /// Add one entry. Re-adding an existing path replaces the
+    /// stored entry (fresh size/date/kind), never duplicates it:
+    /// result lists must not show the same path twice, and a
+    /// re-indexed file must not keep stale metadata.
     pub fn add(&mut self, entry: IndexEntry) {
-        self.entries.push(entry);
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.path == entry.path) {
+            *slot = entry;
+        } else {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Remove the entry at `path`; true when one was present.
+    pub fn remove_path(&mut self, path: &Path) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.path != path);
+        self.entries.len() != before
+    }
+
+    /// Remove `root` and every entry under it; returns how many.
+    pub fn remove_subtree(&mut self, root: &Path) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| !e.path.starts_with(root));
+        before - self.entries.len()
     }
 
     /// Index a folder tree recursively. Symlinked dirs are not followed.
-    /// Returns the number of entries added.
+    /// Returns the number of entries added. Paths already indexed
+    /// are refreshed in place, not duplicated (see [`SearchIndex::add`]);
+    /// entries that vanished from the tree are *not* removed here,
+    /// that is [`SearchIndex::refresh_tree`]'s job.
     pub fn add_tree(&mut self, root: &Path) -> usize {
         self.add_tree_capped(root, usize::MAX).0
     }
 
-    /// [`SearchIndex::add_tree`] with an entry cap: returns
-    /// (added, truncated). A huge tree must not grow the in-memory
-    /// index without bound; callers surface `truncated` honestly
-    /// instead of presenting a partial index as complete.
+    /// [`SearchIndex::add_tree`] with a cap on *new* entries:
+    /// returns (added, truncated). A huge tree must not grow the
+    /// in-memory index without bound; callers surface `truncated`
+    /// honestly instead of presenting a partial index as complete.
     pub fn add_tree_capped(&mut self, root: &Path, max_entries: usize) -> (usize, bool) {
-        let before = self.entries.len();
-        let mut truncated = false;
-        let mut stack = vec![root.to_path_buf()];
-        'walk: while let Some(dir) = stack.pop() {
-            let read = match fs::read_dir(&dir) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            for item in read.flatten() {
-                if self.entries.len() - before >= max_entries {
-                    truncated = true;
-                    break 'walk;
-                }
-                // DirEntry::metadata follows symlinks, so the
-                // old is_symlink check could never fire and a
-                // symlinked folder (including a link loop) was
-                // walked despite the documented no-follow rule.
-                // Decide dir-ness from the link itself; use the
-                // target only for a file link's size/date, and
-                // still index a broken link by name.
-                let link_type = match item.file_type() {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-                let meta = match item.metadata() {
-                    Ok(m) => Some(m),
-                    Err(_) if link_type.is_symlink() => None,
-                    Err(_) => continue,
-                };
-                let path = item.path();
-                let is_dir = link_type.is_dir();
-                self.entries.push(IndexEntry {
-                    name: item.file_name().to_string_lossy().into_owned(),
-                    extension: path
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                        .unwrap_or_default(),
-                    size: if is_dir {
-                        0
-                    } else {
-                        meta.as_ref().map(|m| m.len()).unwrap_or(0)
-                    },
-                    // Signed, like Entry: pre-1970 files keep
-                    // their real date for dm: filters/sorting.
-                    modified_unix: meta
-                        .as_ref()
-                        .and_then(|m| m.modified().ok())
-                        .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
-                            Ok(d) => d.as_secs() as i64,
-                            Err(e) => -(e.duration().as_secs() as i64),
-                        })
-                        .unwrap_or(0),
-                    is_dir,
-                    path: path.clone(),
-                });
-                if is_dir {
-                    stack.push(path);
-                }
+        // Collect with headroom for paths that turn out to be
+        // refreshes of existing entries rather than additions.
+        let collect_cap = max_entries.saturating_add(self.entries.len());
+        let (collected, mut truncated) = collect_tree(root, collect_cap);
+        let mut added = 0usize;
+        for entry in collected {
+            if let Some(slot) = self.entries.iter_mut().find(|e| e.path == entry.path) {
+                *slot = entry;
+            } else if added >= max_entries {
+                truncated = true;
+            } else {
+                self.entries.push(entry);
+                added += 1;
             }
         }
-        (self.entries.len() - before, truncated)
+        (added, truncated)
+    }
+
+    /// Re-walk `root` and reconcile: new paths are added, changed
+    /// entries refreshed, and entries under `root` that no longer
+    /// exist (deleted, or renamed away) are removed. Entries
+    /// outside `root` are untouched. This is the in-memory
+    /// index's freshness model; the persistent index has the
+    /// same contract via `FileIndex::update`/`refresh`.
+    pub fn refresh_tree(&mut self, root: &Path) -> RefreshStats {
+        self.refresh_tree_capped(root, usize::MAX)
+    }
+
+    /// [`SearchIndex::refresh_tree`] with a cap on collected
+    /// entries. When the cap truncates the walk, removals are
+    /// skipped (an uncollected path is not proof of deletion)
+    /// and `truncated` says so.
+    pub fn refresh_tree_capped(&mut self, root: &Path, max_entries: usize) -> RefreshStats {
+        let (collected, truncated) = collect_tree(root, max_entries);
+        let mut stats = RefreshStats {
+            truncated,
+            ..RefreshStats::default()
+        };
+        let seen: std::collections::HashSet<&Path> =
+            collected.iter().map(|e| e.path.as_path()).collect();
+        if !truncated {
+            let before = self.entries.len();
+            self.entries
+                .retain(|e| !e.path.starts_with(root) || seen.contains(e.path.as_path()));
+            stats.removed = before - self.entries.len();
+        }
+        for entry in collected {
+            if let Some(slot) = self.entries.iter_mut().find(|e| e.path == entry.path) {
+                if *slot != entry {
+                    stats.updated += 1;
+                    *slot = entry;
+                }
+            } else {
+                self.entries.push(entry);
+                stats.added += 1;
+            }
+        }
+        stats
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Run a query; results sorted by name (natural order).
+    /// Run a query; results sorted by name (natural order), then path.
     pub fn search(&self, query_text: &str) -> Vec<&IndexEntry> {
         self.search_bounded(query_text, usize::MAX, usize::MAX).0
     }
@@ -144,7 +174,9 @@ impl SearchIndex {
     /// bodies, so an unbounded scan over a huge index is unbounded
     /// disk work; once `max_content_files` bodies have been read,
     /// remaining candidates are not content-checked and
-    /// `truncated` says the answer may be incomplete.
+    /// `truncated` says the answer may be incomplete. Negated
+    /// content (`!content:x`) excludes files whose body matches;
+    /// folders and unreadable bodies are not excluded by it.
     pub fn search_bounded(
         &self,
         query_text: &str,
@@ -153,28 +185,50 @@ impl SearchIndex {
     ) -> (Vec<&IndexEntry>, bool) {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
+        let negated = query.negated_content_phrases();
         let mut content_reads = 0usize;
         let mut truncated = false;
         let mut results: Vec<&IndexEntry> = Vec::new();
         for entry in self.entries.iter().filter(|e| query.matches(e)) {
-            if !phrases.is_empty() {
+            if !phrases.is_empty() || !negated.is_empty() {
                 if entry.is_dir {
-                    continue;
-                }
-                if content_reads >= max_content_files {
-                    truncated = true;
-                    continue;
-                }
-                content_reads += 1;
-                if !read_text_file(&entry.path, MAX_CONTENT_BYTES)
-                    .is_some_and(|text| text_matches_phrases(&text, &phrases))
-                {
-                    continue;
+                    // Folders have no body: they fail a positive
+                    // content term and pass a negated one.
+                    if !phrases.is_empty() {
+                        continue;
+                    }
+                } else {
+                    if content_reads >= max_content_files {
+                        truncated = true;
+                        continue;
+                    }
+                    content_reads += 1;
+                    let text = read_text_file(&entry.path, MAX_CONTENT_BYTES);
+                    if !phrases.is_empty()
+                        && !text
+                            .as_deref()
+                            .is_some_and(|t| text_matches_phrases(t, &phrases))
+                    {
+                        continue;
+                    }
+                    if let Some(t) = text.as_deref() {
+                        if negated
+                            .iter()
+                            .any(|phrase| text_matches_phrases(t, &[phrase]))
+                        {
+                            continue;
+                        }
+                    }
                 }
             }
             results.push(entry);
         }
-        results.sort_by(|a, b| crate::entry::natural_cmp(&a.name, &b.name));
+        results.sort_by(|a, b| {
+            crate::entry::natural_cmp(&a.name, &b.name).then_with(|| a.path.cmp(&b.path))
+        });
+        // Defensive dedup: add/add_tree already keep paths unique,
+        // but a result list must never repeat a path.
+        results.dedup_by(|a, b| a.path == b.path);
         if results.len() > max_results {
             truncated = true;
             results.truncate(max_results);
@@ -183,12 +237,91 @@ impl SearchIndex {
     }
 }
 
+/// What a [`SearchIndex::refresh_tree`] reconciliation changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshStats {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    /// The walk hit its cap; removals were skipped, so deleted
+    /// entries may still be present.
+    pub truncated: bool,
+}
+
+/// Walk a tree collecting entries (symlinked dirs not followed,
+/// broken links indexed by name). Returns (entries, truncated).
+fn collect_tree(root: &Path, max_entries: usize) -> (Vec<IndexEntry>, bool) {
+    let mut entries: Vec<IndexEntry> = Vec::new();
+    let mut truncated = false;
+    let mut stack = vec![root.to_path_buf()];
+    'walk: while let Some(dir) = stack.pop() {
+        let read = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for item in read.flatten() {
+            if entries.len() >= max_entries {
+                truncated = true;
+                break 'walk;
+            }
+            // DirEntry::metadata follows symlinks, so deciding
+            // dir-ness from it would walk symlinked folders
+            // (including link loops) despite the no-follow rule.
+            // Decide from the link itself; use the target only
+            // for a file link's size/date, and still index a
+            // broken link by name.
+            let link_type = match item.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let meta = match item.metadata() {
+                Ok(m) => Some(m),
+                Err(_) if link_type.is_symlink() => None,
+                Err(_) => continue,
+            };
+            let path = item.path();
+            let is_dir = link_type.is_dir();
+            entries.push(IndexEntry {
+                name: item.file_name().to_string_lossy().into_owned(),
+                extension: path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default(),
+                size: if is_dir {
+                    0
+                } else {
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                },
+                // Signed, like Entry: pre-1970 files keep
+                // their real date for dm: filters/sorting.
+                modified_unix: meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(d) => d.as_secs() as i64,
+                        Err(e) => -(e.duration().as_secs() as i64),
+                    })
+                    .unwrap_or(0),
+                is_dir,
+                path: path.clone(),
+            });
+            if is_dir {
+                stack.push(path);
+            }
+        }
+    }
+    (entries, truncated)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Term {
     Substring(String),
     Wildcard(String),
     PathSubstring(String),
-    Exclude(String),
+    /// Negation of any term kind (`!ext:pdf`, `!*.tmp`,
+    /// `!content:x`, `!(a|b)`). Negated content is deferred to
+    /// the content check like positive content.
+    Not(Box<Term>),
     Or(Vec<Term>),
     Ext(Vec<String>),
     Size(SizeFilter),
@@ -231,12 +364,12 @@ pub struct Query {
 
 fn parse_size_value(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
-    let (digits, mult): (&str, u64) = if let Some(d) = s.strip_suffix("tb") {
-        (d, 1024u64.pow(4))
+    let (digits, mult): (&str, u128) = if let Some(d) = s.strip_suffix("tb") {
+        (d, 1024u128.pow(4))
     } else if let Some(d) = s.strip_suffix("gb") {
-        (d, 1024u64.pow(3))
+        (d, 1024u128.pow(3))
     } else if let Some(d) = s.strip_suffix("mb") {
-        (d, 1024u64.pow(2))
+        (d, 1024u128.pow(2))
     } else if let Some(d) = s.strip_suffix("kb") {
         (d, 1024)
     } else if let Some(d) = s.strip_suffix('b') {
@@ -244,19 +377,39 @@ fn parse_size_value(s: &str) -> Option<u64> {
     } else {
         (s.as_str(), 1)
     };
-    let value: f64 = digits.parse().ok()?;
-    if value < 0.0 {
+    // Documented decimal form only. A float parse accepts
+    // "inf"/"nan"/scientific notation and the `as u64` cast then
+    // saturates them to u64::MAX / 0 — an invalid operator must
+    // match nothing, never silently become an extreme bound.
+    let (int_part, frac_part) = match digits.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (digits, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.len() > 18
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || (digits.contains('.') && frac_part.is_empty())
+    {
         return None;
     }
-    Some((value * mult as f64) as u64)
+    let int_value: u128 = int_part.parse().ok()?;
+    let mut bytes = int_value.checked_mul(mult)?;
+    if !frac_part.is_empty() {
+        let frac_value: u128 = frac_part.parse().ok()?;
+        let denom = 10u128.pow(frac_part.len() as u32);
+        // Truncate the fractional byte, as the old float cast did.
+        bytes = bytes.checked_add(frac_value * mult / denom)?;
+    }
+    u64::try_from(bytes).ok()
 }
 
 fn parse_size_filter(s: &str) -> Option<SizeFilter> {
     if let Some((lo, hi)) = s.split_once("..") {
-        return Some(SizeFilter::Range(
-            parse_size_value(lo)?,
-            parse_size_value(hi)?,
-        ));
+        let (lo, hi) = (parse_size_value(lo)?, parse_size_value(hi)?);
+        // A reversed range is a typo, not an empty result set
+        // the user asked for: invalid operator, matches nothing.
+        return (lo <= hi).then_some(SizeFilter::Range(lo, hi));
     }
     if let Some(v) = s.strip_prefix(">=") {
         Some(SizeFilter::AtLeast(parse_size_value(v)?))
@@ -274,10 +427,10 @@ fn parse_size_filter(s: &str) -> Option<SizeFilter> {
 }
 
 fn is_date(s: &str) -> bool {
-    s.len() == 10
-        && s.as_bytes().get(4) == Some(&b'-')
-        && s.as_bytes().get(7) == Some(&b'-')
-        && s.chars().all(|c| c.is_ascii_digit() || c == '-')
+    // A real calendar date, not just the YYYY-MM-DD shape:
+    // 2026-02-30 / 2026-99-99 must not become lexicographic
+    // bounds that quietly match the wrong window.
+    crate::grouping::parse_date(s).is_some()
 }
 
 fn parse_date_filter(s: &str) -> Option<DateFilter> {
@@ -311,11 +464,19 @@ fn parse_date_filter(s: &str) -> Option<DateFilter> {
     }
     // `7d` = within 7 days, `>30d` = older than 30 days,
     // `<7d` = within 7 days (same as bare `7d`).
-    if let Some(days) = s
-        .strip_suffix('d')
-        .and_then(|v| v.trim_start_matches(['>', '<']).parse::<i64>().ok())
-        .filter(|d| (0..=36_500).contains(d))
-    {
+    let relative_days = s.strip_suffix('d').and_then(|v| {
+        // At most one leading '>' or '<', then canonical digits:
+        // ">>7d" / "><7d" / "+7d" are malformed, not 7 days.
+        let digits = v.strip_prefix(['>', '<']).unwrap_or(v);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits
+            .parse::<i64>()
+            .ok()
+            .filter(|d| (0..=36_500).contains(d))
+    });
+    if let Some(days) = relative_days {
         let cutoff = format_date_utc(now_unix() - days * 86_400);
         return Some(if s.starts_with('>') {
             DateFilter::Before(cutoff)
@@ -324,7 +485,7 @@ fn parse_date_filter(s: &str) -> Option<DateFilter> {
         });
     }
     if let Some((lo, hi)) = s.split_once("..") {
-        if is_date(lo) && is_date(hi) {
+        if is_date(lo) && is_date(hi) && lo <= hi {
             return Some(DateFilter::Range(lo.into(), hi.into()));
         }
         return None;
@@ -343,84 +504,204 @@ fn parse_date_filter(s: &str) -> Option<DateFilter> {
     None
 }
 
-fn parse_term(raw: &str) -> Option<Term> {
+/// Query caps: a hostile or pasted query must not turn one
+/// keystroke into unbounded work over a 300k-entry index.
+/// Exceeding a cap invalidates the query (matches nothing)
+/// instead of silently dropping terms, which would widen or
+/// narrow it without telling the user.
+pub const MAX_QUERY_TERMS: usize = 64;
+pub const MAX_QUERY_TERM_CHARS: usize = 4096;
+pub const MAX_CONTENT_PHRASE_TOKENS: usize = 64;
+
+/// Split on top-level `|` (outside quotes and parentheses), so
+/// `"a|b"`, `content:"a|b"` and `!(a|b)` keep their pipes.
+fn split_or(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, c) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => depth -= 1,
+            '|' if !in_quotes && depth == 0 => {
+                parts.push(&raw[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+/// Strip one pair of surrounding quotes; an unterminated opening
+/// quote runs to the end of the term (the user is still typing
+/// the phrase, or forgot the closer — either way the intent is
+/// the phrase, not a literal quote character in a name search).
+fn unquote(value: &str) -> &str {
+    let value = value.strip_prefix('"').unwrap_or(value);
+    value.strip_suffix('"').unwrap_or(value)
+}
+
+/// Collapse runs of `*` (semantically identical, cheaper to match).
+fn collapse_stars(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut prev_star = false;
+    for c in pattern.chars() {
+        if c == '*' {
+            if prev_star {
+                continue;
+            }
+            prev_star = true;
+        } else {
+            prev_star = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn content_term(phrase: &str, allow_content: bool) -> Term {
+    if !allow_content {
+        // Content inside an OR group / parentheses cannot be
+        // answered by the name matcher and must not read as
+        // always-true; that alternative simply never matches.
+        return Term::Never;
+    }
+    let tokens = content_tokens(&phrase.replace("\\\"", "\""));
+    if tokens.is_empty() || tokens.len() > MAX_CONTENT_PHRASE_TOKENS {
+        // `content:`, `content:""`, `content:"!!!"`: a recognised
+        // operator with no usable value matches nothing, it does
+        // not drop out and widen the query to everything.
+        return Term::Never;
+    }
+    Term::Content(tokens)
+}
+
+/// Parse one term. `allow_content` is true only where a content
+/// phrase can be evaluated (top level, or directly negated).
+/// Returns `None` only for an empty raw term (an OR edge like
+/// `|report`); every recognised-but-invalid shape is
+/// [`Term::Never`].
+fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
     if raw.is_empty() {
         return None;
     }
+    if raw.chars().count() > MAX_QUERY_TERM_CHARS {
+        return Some(Term::Never);
+    }
+    // OR binds loosest; negation applies to one alternative
+    // (`!a|b` is `(!a)|b`, `!(a|b)` negates the group).
+    let parts = split_or(raw);
+    if parts.len() > 1 {
+        let terms: Vec<Term> = parts
+            .iter()
+            .filter_map(|part| parse_term(part, false))
+            .collect();
+        return Some(match terms.len() {
+            0 => Term::Never,
+            1 => terms.into_iter().next().unwrap(),
+            _ => Term::Or(terms),
+        });
+    }
+    // Parenthesised group: `(a|b)`, mainly for `!(a|b)`.
+    if raw.len() >= 2 && raw.starts_with('(') && raw.ends_with(')') {
+        let inner = &raw[1..raw.len() - 1];
+        if inner.is_empty() {
+            return Some(Term::Never);
+        }
+        return parse_term(inner, false);
+    }
     if let Some(rest) = raw.strip_prefix('!') {
-        if !rest.is_empty() {
-            return Some(Term::Exclude(rest.to_ascii_lowercase()));
+        if rest.is_empty() {
+            return Some(Term::Never);
         }
-        return None;
+        return Some(match parse_term(rest, allow_content) {
+            // Negating an invalid operator stays invalid:
+            // `!size:garbage` must not match everything.
+            Some(Term::Never) | None => Term::Never,
+            Some(Term::Not(inner)) => *inner,
+            Some(term) => Term::Not(Box::new(term)),
+        });
     }
-    if raw.contains('|') {
-        let parts: Vec<Term> = raw.split('|').filter_map(parse_term).collect();
-        if parts.len() > 1 {
-            return Some(Term::Or(parts));
-        }
-        return parts.into_iter().next();
-    }
-    let lower = raw.to_ascii_lowercase();
+    let lower = raw.to_lowercase();
     if let Some(rest) = lower.strip_prefix("content:") {
-        let phrase = rest.trim_matches('"');
-        let tokens = content_tokens(phrase);
-        if !tokens.is_empty() {
-            return Some(Term::Content(tokens));
-        }
-        return None;
+        return Some(content_term(unquote(rest), allow_content));
     }
-    if lower.len() >= 2 && lower.starts_with('"') && lower.ends_with('"') {
-        let tokens = content_tokens(&lower[1..lower.len() - 1]);
-        if !tokens.is_empty() {
-            return Some(Term::Content(tokens));
-        }
-        return None;
+    if lower.starts_with('"') {
+        return Some(content_term(unquote(&lower), allow_content));
     }
     if let Some(exts) = lower.strip_prefix("ext:") {
-        return Some(Term::Ext(
-            exts.split(';')
-                .map(|e| e.trim_start_matches('.').to_string())
-                .filter(|e| !e.is_empty())
-                .collect(),
-        ));
+        let mut list: Vec<String> = Vec::new();
+        for ext in exts.split(';') {
+            let ext = ext.trim_start_matches('.');
+            if ext.is_empty() {
+                continue;
+            }
+            if ext.contains('*') || ext.contains('?') {
+                return Some(Term::Never);
+            }
+            if !list.iter().any(|e| e == ext) {
+                list.push(ext.to_string());
+            }
+        }
+        return Some(if list.is_empty() {
+            Term::Never
+        } else {
+            Term::Ext(list)
+        });
     }
     if let Some(size) = lower.strip_prefix("size:") {
-        if let Some(filter) = parse_size_filter(size) {
-            return Some(Term::Size(filter));
-        }
+        // Recognised operator, invalid value: match nothing
+        // rather than falling back to a substring search for the
+        // raw token (which widens the query silently).
+        return Some(match parse_size_filter(size) {
+            Some(filter) => Term::Size(filter),
+            None => Term::Never,
+        });
     }
     if let Some(dm) = lower
         .strip_prefix("dm:")
         .or_else(|| lower.strip_prefix("modified:"))
     {
-        if let Some(filter) = parse_date_filter(dm) {
-            return Some(Term::Modified(filter));
-        }
+        return Some(match parse_date_filter(dm) {
+            Some(filter) => Term::Modified(filter),
+            None => Term::Never,
+        });
     }
     if let Some(path) = lower.strip_prefix("path:") {
-        let path = path.trim_matches('"').replace('\\', "/");
-        if !path.is_empty() {
-            return Some(Term::PathSubstring(path));
-        }
-        return None;
+        let path = unquote(path).replace('\\', "/");
+        return Some(if path.is_empty() {
+            Term::Never
+        } else {
+            Term::PathSubstring(path)
+        });
     }
     if let Some(name) = lower.strip_prefix("name:") {
-        let name = name.trim_matches('"');
+        let name = unquote(name);
         if name.is_empty() {
-            return None;
+            return Some(Term::Never);
         }
         return Some(if name.contains('*') || name.contains('?') {
-            Term::Wildcard(name.to_string())
+            Term::Wildcard(collapse_stars(name))
         } else {
             Term::Substring(name.to_string())
         });
     }
     if let Some(kind) = lower.strip_prefix("kind:") {
-        return match kind {
-            "file" | "files" => Some(Term::FilesOnly),
-            "folder" | "folders" | "dir" | "directory" => Some(Term::FoldersOnly),
-            _ => Some(Term::Never),
-        };
+        return Some(match kind {
+            "file" | "files" => Term::FilesOnly,
+            "folder" | "folders" | "dir" | "directory" => Term::FoldersOnly,
+            _ => Term::Never,
+        });
     }
     match lower.as_str() {
         "folder:" | "folders:" => return Some(Term::FoldersOnly),
@@ -432,63 +713,63 @@ fn parse_term(raw: &str) -> Option<Term> {
         return Some(Term::PathSubstring(lower.replace('\\', "/")));
     }
     if raw.contains('*') || raw.contains('?') {
-        return Some(Term::Wildcard(lower));
+        return Some(Term::Wildcard(collapse_stars(&lower)));
     }
     Some(Term::Substring(lower))
 }
 
 pub fn parse_query(text: &str) -> Query {
-    // Split on whitespace, keeping "quoted phrases" (possibly after
-    // an operator prefix like content:) in one token.
-    let mut raw_terms: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for c in text.chars() {
-        match c {
-            '"' => {
-                in_quotes = !in_quotes;
-                current.push(c);
+    let raw_terms = split_query_terms(text);
+    if raw_terms.len() > MAX_QUERY_TERMS {
+        return Query {
+            terms: vec![Term::Never],
+        };
+    }
+    let mut terms: Vec<Term> = Vec::new();
+    for raw in &raw_terms {
+        if let Some(term) = parse_term(raw, true) {
+            // Duplicate terms collapse: `report report` is one
+            // constraint and must not double-count in ranking.
+            if !terms.contains(&term) {
+                terms.push(term);
             }
-            c if c.is_whitespace() && !in_quotes => {
-                if !current.is_empty() {
-                    raw_terms.push(std::mem::take(&mut current));
-                }
-            }
-            c => current.push(c),
         }
     }
-    if !current.is_empty() {
-        raw_terms.push(current);
-    }
-    Query {
-        terms: raw_terms.iter().filter_map(|t| parse_term(t)).collect(),
-    }
+    Query { terms }
 }
 
-/// Wildcard match: `*` = any run, `?` = single char. Case-insensitive
-/// (inputs are lowercased by the caller).
+/// Wildcard match: `*` = any run, `?` = single char. Inputs are
+/// lowercased by the caller. Iterative greedy matcher with
+/// single-star backtracking: the naive recursion is exponential
+/// on hostile patterns like `*a*a*a*...b` against a long name
+/// and recurses as deep as pattern+name.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    wildcard_match_inner(&p, &t)
-}
-
-fn wildcard_match_inner(p: &[char], t: &[char]) -> bool {
-    if p.is_empty() {
-        return t.is_empty();
-    }
-    match p[0] {
-        '*' => {
-            for skip in 0..=t.len() {
-                if wildcard_match_inner(&p[1..], &t[skip..]) {
-                    return true;
-                }
-            }
-            false
+    let (mut pi, mut ti) = (0usize, 0usize);
+    // Last `*` seen and how much text it had consumed when the
+    // following literal last matched; on mismatch, let it eat
+    // one more char and retry.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((star_pi, star_ti)) = star {
+            pi = star_pi + 1;
+            ti = star_ti + 1;
+            star = Some((star_pi, star_ti + 1));
+        } else {
+            return false;
         }
-        '?' => !t.is_empty() && wildcard_match_inner(&p[1..], &t[1..]),
-        c => !t.is_empty() && t[0] == c && wildcard_match_inner(&p[1..], &t[1..]),
     }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Borrowed fields a query matches against, so other index types
@@ -515,17 +796,22 @@ impl Term {
     }
 
     pub(crate) fn matches_fields(&self, entry: &MatchFields) -> bool {
-        let name_lower = entry.name.to_ascii_lowercase();
+        // Unicode case folding, matching the query side:
+        // `café` must find `CAFÉ`, not only ASCII-folded names.
+        let name_lower = entry.name.to_lowercase();
         match self {
             Term::Substring(s) => name_lower.contains(s),
             Term::Wildcard(p) => wildcard_match(p, &name_lower),
             Term::PathSubstring(s) => entry
                 .path
                 .to_string_lossy()
-                .to_ascii_lowercase()
+                .to_lowercase()
                 .replace('\\', "/")
                 .contains(s),
-            Term::Exclude(s) => !name_lower.contains(s),
+            // Negated content is deferred to the caller's content
+            // check (like positive content); every other negated
+            // term inverts its inner match.
+            Term::Not(inner) => matches!(**inner, Term::Content(_)) || !inner.matches_fields(entry),
             Term::Or(parts) => parts.iter().any(|t| t.matches_fields(entry)),
             Term::Ext(exts) => exts.iter().any(|e| e == entry.extension),
             Term::Size(filter) => match filter {
@@ -570,30 +856,10 @@ impl Query {
         self.terms.is_empty()
     }
 
-    /// The `content:` phrases in this query (token sequences, AND
-    /// semantics). Empty when the query has no content terms.
-    /// Plain name terms (substring/wildcard, incl. `name:`), for
-    /// relevance ranking. Operator/content terms are filters and
-    /// are not returned.
-    pub(crate) fn name_terms(&self) -> Vec<&str> {
-        self.terms
-            .iter()
-            .filter_map(|t| match t {
-                Term::Substring(s) | Term::Wildcard(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// True when any term is an operator filter (`ext:`, `size:`,
-    /// `modified:`/`dm:`, `path:`, `kind:`, `content:`, ...)
-    /// rather than a plain name term.
-    pub fn has_operators(&self) -> bool {
-        self.terms
-            .iter()
-            .any(|t| !matches!(t, Term::Substring(_) | Term::Wildcard(_)))
-    }
-
+    /// The positive `content:` phrases in this query (token
+    /// sequences, AND semantics). Empty when the query has no
+    /// positive content terms. Negated phrases are separate:
+    /// see [`Query::negated_content_phrases`].
     pub fn content_phrases(&self) -> Vec<&[String]> {
         self.terms
             .iter()
@@ -602,6 +868,131 @@ impl Query {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The negated content phrases (`!content:x`, `!"phrase"`):
+    /// a file whose body matches any of them is excluded.
+    pub fn negated_content_phrases(&self) -> Vec<&[String]> {
+        self.terms
+            .iter()
+            .filter_map(|t| match t {
+                Term::Not(inner) => match &**inner {
+                    Term::Content(tokens) => Some(tokens.as_slice()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// True when the query reads file bodies at all, positive or
+    /// negated (permission gates must cover both: an exclusion
+    /// oracle leaks body contents just as a match does).
+    pub fn has_content_terms(&self) -> bool {
+        !self.content_phrases().is_empty() || !self.negated_content_phrases().is_empty()
+    }
+
+    /// Plain positive name terms (substring/wildcard, incl.
+    /// `name:` and OR alternatives), deduplicated, for callers
+    /// that need the literal terms. Operator/content/negated
+    /// terms are filters and are not returned.
+    pub(crate) fn name_terms(&self) -> Vec<&str> {
+        fn collect<'a>(term: &'a Term, out: &mut Vec<&'a str>) {
+            match term {
+                Term::Substring(s) | Term::Wildcard(s) => {
+                    if !out.contains(&s.as_str()) {
+                        out.push(s.as_str());
+                    }
+                }
+                Term::Or(parts) => parts.iter().for_each(|p| collect(p, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        self.terms.iter().for_each(|t| collect(t, &mut out));
+        out
+    }
+
+    /// True when any term is an operator filter (`ext:`, `size:`,
+    /// `modified:`/`dm:`, `path:`, `kind:`, `content:`, negation,
+    /// ...) rather than a plain name term.
+    pub fn has_operators(&self) -> bool {
+        self.terms
+            .iter()
+            .any(|t| !matches!(t, Term::Substring(_) | Term::Wildcard(_)))
+    }
+
+    /// Name-relevance score for ranking, or `None` when the query
+    /// has no positive name terms (pure-operator/content query:
+    /// the caller decides the neutral score). Top-level terms
+    /// sum; an OR group contributes its best alternative, not the
+    /// sum (only one alternative needs to match); negated and
+    /// operator terms filter without scoring. Duplicate terms
+    /// already collapsed at parse time, so repeating a term
+    /// cannot inflate the score.
+    pub(crate) fn name_score(&self, name_lower: &str) -> Option<i64> {
+        fn term_score(term: &Term, name_lower: &str) -> Option<i64> {
+            match term {
+                Term::Substring(s) | Term::Wildcard(s) => Some(name_term_score(s, name_lower)),
+                Term::Or(parts) => parts.iter().filter_map(|p| term_score(p, name_lower)).max(),
+                _ => None,
+            }
+        }
+        let mut total: Option<i64> = None;
+        for term in &self.terms {
+            if let Some(score) = term_score(term, name_lower) {
+                total = Some(total.unwrap_or(0) + score);
+            }
+        }
+        total
+    }
+}
+
+/// Name relevance for one plain term against a lowercased name.
+/// Exact (with or without extension) > prefix > word-boundary
+/// substring > substring; wildcard shapes rank prefix-anchored
+/// above suffix-anchored above contains; shorter names win ties.
+pub(crate) fn name_term_score(term: &str, name_lower: &str) -> i64 {
+    if term.contains('*') || term.contains('?') {
+        let literal_len = term.chars().filter(|c| *c != '*' && *c != '?').count();
+        let base = if term.ends_with('*') && !term.starts_with('*') {
+            320 // report* : anchored at the start
+        } else if term.starts_with('*') && !term.ends_with('*') {
+            220 // *.pdf : anchored at the end
+        } else if term.starts_with('*') && term.ends_with('*') {
+            180 // *report* : contains
+        } else {
+            200 // rep?rt, rep*final : internal structure
+        };
+        let extra = name_lower.chars().count().saturating_sub(literal_len);
+        return base - extra.min(60) as i64;
+    }
+    let stem = name_lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name_lower);
+    let base = if name_lower == term || stem == term {
+        500
+    } else if name_lower.starts_with(term) {
+        350
+    } else if let Some(pos) = name_lower.find(term) {
+        let boundary = name_lower[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_alphanumeric());
+        if boundary {
+            250
+        } else {
+            180
+        }
+    } else {
+        0
+    };
+    if base == 0 {
+        0
+    } else {
+        base - (name_lower.len().saturating_sub(term.len()).min(60)) as i64
     }
 }
 
@@ -1089,12 +1480,23 @@ pub struct SearchFilters {
 }
 
 /// Split a query into raw terms, keeping `"quoted phrases"` whole.
+/// `\"` inside a phrase is a literal quote, not the closer.
 fn split_query_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut escaped = false;
     for c in text.chars() {
+        if escaped {
+            escaped = false;
+            current.push(c);
+            continue;
+        }
         match c {
+            '\\' if in_quotes => {
+                escaped = true;
+                current.push(c);
+            }
             '"' => {
                 in_quotes = !in_quotes;
                 current.push(c);
@@ -1332,6 +1734,38 @@ mod tests {
     }
 
     #[test]
+    fn proof68_search_operator_hostile() {
+        // Non-finite / overflowing sizes are invalid operators
+        // (match nothing), never 0 or u64::MAX.
+        assert_eq!(parse_size_value("inf"), None);
+        assert_eq!(parse_size_value("nan"), None);
+        assert_eq!(parse_size_value("1e999kb"), None);
+        assert_eq!(parse_size_value("99999999999999999999tb"), None);
+        assert_eq!(parse_size_value("+5kb"), None);
+        assert_eq!(parse_size_value("1e3kb"), None);
+        // Impossible calendar dates are not date filters.
+        assert_eq!(parse_date_filter("2026-02-30"), None);
+        assert_eq!(parse_date_filter("2026-99-99"), None);
+        assert_eq!(parse_date_filter("0000-00-00"), None);
+        assert_eq!(parse_date_filter(">>7d"), None);
+        assert_eq!(parse_date_filter("><7d"), None);
+        assert_eq!(parse_date_filter("+7d"), None);
+        // Recognised operator with invalid value matches nothing
+        // (Term::Never), not a substring search for the raw token.
+        let entry = IndexEntry {
+            name: "size:garbage dm:2026-99-99".into(),
+            path: PathBuf::from("/tmp/size:garbage"),
+            is_dir: false,
+            size: 0,
+            modified_unix: now_unix(),
+            extension: String::new(),
+        };
+        assert!(!parse_query("size:garbage").matches(&entry));
+        assert!(!parse_query("size:nan").matches(&entry));
+        assert!(!parse_query("dm:2026-99-99").matches(&entry));
+    }
+
+    #[test]
     fn parse_size_units() {
         assert_eq!(parse_size_value("500"), Some(500));
         assert_eq!(parse_size_value("1kb"), Some(1024));
@@ -1461,5 +1895,216 @@ mod tests {
         assert_eq!(index.search("dangling").len(), 1, "broken link findable");
         assert!(index.search("hidden").is_empty(), "outside tree not leaked");
         assert!(index.search("loop").iter().all(|e| !e.is_dir));
+    }
+
+    fn entry(name: &str) -> IndexEntry {
+        IndexEntry {
+            name: name.into(),
+            path: PathBuf::from(format!("/root/{name}")),
+            is_dir: false,
+            size: 2048,
+            modified_unix: now_unix(),
+            extension: name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn negation_applies_to_every_term_kind() {
+        let pdf = entry("report.pdf");
+        let txt = entry("report.txt");
+        assert!(parse_query("report !ext:pdf").matches(&txt));
+        assert!(!parse_query("report !ext:pdf").matches(&pdf));
+        assert!(!parse_query("!*.pdf").matches(&pdf));
+        assert!(parse_query("!*.pdf").matches(&txt));
+        assert!(!parse_query("!name:report").matches(&txt));
+        assert!(!parse_query("!path:root").matches(&txt));
+        assert!(!parse_query("!size:>1kb").matches(&txt));
+        assert!(!parse_query("!dm:today").matches(&txt));
+        assert!(parse_query("!folder:").matches(&txt));
+        assert!(!parse_query("!kind:file").matches(&txt));
+        // Double negation is the plain term again.
+        assert!(parse_query("!!report").matches(&txt));
+        assert!(!parse_query("!!draft").matches(&txt));
+        // Negated OR group, and OR of a negation.
+        assert!(!parse_query("!(pdf|txt)").matches(&txt));
+        assert!(parse_query("!(pdf|docx)").matches(&entry("notes.md")));
+        assert!(parse_query("!draft|report").matches(&txt));
+        // Negating an invalid operator stays invalid (no widening).
+        assert!(!parse_query("!size:garbage").matches(&txt));
+        assert!(!parse_query("!kind:bogus").matches(&txt));
+    }
+
+    #[test]
+    fn empty_operator_values_match_nothing_not_everything() {
+        let e = entry("report.pdf");
+        for q in [
+            "content:",
+            "content:\"\"",
+            "content:\"!!!\"",
+            "\"\"",
+            "\"!!!\"",
+            "path:",
+            "name:",
+            "ext:",
+            "ext:;",
+            "kind:",
+            "!",
+            "report content:",
+            "report !",
+        ] {
+            assert!(!parse_query(q).matches(&e), "query {q:?} must not widen");
+            assert!(
+                parse_query(q).content_phrases().is_empty(),
+                "query {q:?} has no usable content phrase"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_phrases_keep_pipes_and_survive_unterminated() {
+        let dir = TempDir::new("search-pipe");
+        dir.write("a.txt", b"alpha beta gamma\n");
+        dir.write("b.txt", b"alpha gamma beta\n");
+        let mut index = SearchIndex::new();
+        index.add_tree(dir.path());
+        // A pipe inside quotes is phrase text, not an OR split:
+        // tokens are alpha,beta either way it tokenizes.
+        assert_eq!(names(index.search("\"alpha|beta\"")), ["a.txt"]);
+        assert_eq!(names(index.search("content:\"alpha|beta\"")), ["a.txt"]);
+        // Unterminated quote: phrase runs to end of query.
+        assert_eq!(names(index.search("\"alpha beta")), ["a.txt"]);
+        assert_eq!(names(index.search("content:\"alpha beta")), ["a.txt"]);
+        // Negated content excludes matching bodies (both have beta).
+        assert!(index.search("ext:txt !content:beta").is_empty());
+    }
+
+    #[test]
+    fn negated_content_excludes_only_matching_bodies() {
+        let dir = TempDir::new("search-neg-content");
+        dir.write("keep.txt", b"quarterly summary\n");
+        dir.write("drop.txt", b"quarterly draft summary\n");
+        dir.mkdir("folder");
+        let mut index = SearchIndex::new();
+        index.add_tree(dir.path());
+        let got = names(index.search("!content:draft"));
+        assert!(got.contains(&"keep.txt".to_string()), "{got:?}");
+        assert!(!got.contains(&"drop.txt".to_string()), "{got:?}");
+        assert!(got.contains(&"folder".to_string()), "dirs pass: {got:?}");
+        assert_eq!(
+            names(index.search("ext:txt !\"draft summary\"")),
+            ["keep.txt"]
+        );
+        // Positive and negated content combine.
+        assert_eq!(
+            names(index.search("content:quarterly !content:draft")),
+            ["keep.txt"]
+        );
+        // Content inside an OR group is not silently always-true.
+        assert!(index.search("content:quarterly|zzz").is_empty());
+    }
+
+    #[test]
+    fn unicode_case_folding_matches() {
+        let e = entry("CAFÉ Menu.PDF");
+        assert!(parse_query("café").matches(&e));
+        assert!(parse_query("CAFÉ").matches(&e));
+        assert!(parse_query("name:café").matches(&e));
+        assert!(parse_query("!café").matches(&entry("other.txt")));
+        assert!(!parse_query("!café").matches(&e));
+        let dir = TempDir::new("search-unicode");
+        dir.write("Résumé Final.txt", b"x");
+        let mut index = SearchIndex::new();
+        index.add_tree(dir.path());
+        assert_eq!(names(index.search("RÉSUMÉ")), ["Résumé Final.txt"]);
+    }
+
+    #[test]
+    fn wildcard_hostile_patterns_terminate() {
+        // Classic exponential-backtracking shape for naive recursion.
+        let name = format!("{}.txt", "a".repeat(120));
+        let e = entry(&name);
+        let pattern = format!("{}b", "*a".repeat(30));
+        assert!(!parse_query(&pattern).matches(&e));
+        let pattern = format!("{}*", "*a".repeat(30));
+        assert!(parse_query(&pattern).matches(&e));
+        // Star runs collapse; ? still counts one char.
+        assert!(parse_query("***.txt").matches(&e));
+        assert!(parse_query("?????.txt").matches(&entry("abcde.txt")));
+        assert!(!parse_query("?????.txt").matches(&entry("abcd.txt")));
+        // Very long pattern/name must not overflow the stack.
+        let long = entry(&format!("{}.bin", "x".repeat(4000)));
+        assert!(parse_query(&format!("{}*.bin", "x".repeat(2000))).matches(&long));
+    }
+
+    #[test]
+    fn hostile_query_corpus_never_widens_or_panics() {
+        let e = entry("report.pdf");
+        // Reversed ranges match nothing.
+        assert!(!parse_query("size:3kb..100").matches(&e));
+        assert!(!parse_query("dm:2027-01-01..2026-01-01").matches(&e));
+        // Term-count and term-length caps: excess invalidates the
+        // query instead of silently dropping terms (which would
+        // widen or narrow it without telling the user).
+        let many = vec!["report"; 200].join(" ");
+        assert!(!parse_query(&many).matches(&e));
+        let long_term = "r".repeat(10_000);
+        assert!(!parse_query(&long_term).matches(&e));
+        // Junk shapes are inert.
+        for q in [
+            "|", "||", "a||b", "(", ")", "!()", "ext:..", "size:..", "dm:..", "size:>..",
+        ] {
+            let _ = parse_query(q).matches(&e);
+        }
+        assert!(parse_query("report|draft").matches(&e));
+        assert!(parse_query("|report").matches(&e));
+        // Duplicate terms collapse (ranking must not double-count).
+        assert_eq!(parse_query("report report ext:pdf ext:pdf").terms.len(), 2);
+        assert_eq!(
+            parse_query("content:fox content:fox")
+                .content_phrases()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn search_index_dedup_and_freshness() {
+        let dir = TempDir::new("search-fresh");
+        dir.write("a.txt", b"one");
+        dir.write("sub/b.txt", b"two!");
+        let mut index = SearchIndex::new();
+        index.add_tree(dir.path());
+        let len = index.len();
+        // Re-adding the same tree replaces, never duplicates.
+        index.add_tree(dir.path());
+        assert_eq!(index.len(), len);
+        assert_eq!(index.search("a.txt").len(), 1);
+        // Changed file: refresh picks up new size.
+        dir.write("a.txt", b"one two three four");
+        let stats = index.refresh_tree(dir.path());
+        assert_eq!(stats.removed, 0);
+        assert!(stats.updated >= 1, "{stats:?}");
+        assert_eq!(index.search("a.txt")[0].size, 18);
+        // Deleted + renamed-away entries leave the index.
+        fs::remove_file(dir.path().join("sub/b.txt")).unwrap();
+        fs::rename(dir.path().join("a.txt"), dir.path().join("renamed.txt")).unwrap();
+        let stats = index.refresh_tree(dir.path());
+        assert_eq!(stats.removed, 2, "{stats:?}");
+        assert!(index.search("a.txt").is_empty());
+        assert!(index.search("b.txt").is_empty());
+        assert_eq!(index.search("renamed.txt").len(), 1);
+        // Entries outside the refreshed root are untouched.
+        let mut other = entry("outside.txt");
+        other.path = PathBuf::from("/elsewhere/outside.txt");
+        index.add(other);
+        index.refresh_tree(dir.path());
+        assert_eq!(index.search("outside.txt").len(), 1);
+        // Explicit removal.
+        assert!(index.remove_path(Path::new("/elsewhere/outside.txt")));
+        assert!(!index.remove_path(Path::new("/elsewhere/outside.txt")));
+        assert_eq!(index.remove_subtree(&dir.path().join("sub")), 1);
     }
 }

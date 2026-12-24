@@ -77,7 +77,6 @@ const MAX_CUSTOM_ITEMS: usize = 256;
 const MAX_BRANDS: usize = 256;
 const MAX_BOXES_PER_PARENT: usize = 100_000;
 const MAX_TOP_LEVEL_BOXES: usize = 100_000;
-const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// `moov` read cap for [`probe_mp4_path`]; sample tables for a
 /// feature film are far below this.
@@ -101,6 +100,12 @@ const MAX_SUBTITLE_CUES: usize = 200_000;
 const MAX_SUBTITLE_CHUNKS: u64 = 1_000_000;
 const MAX_SUBTITLE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXTRACTION_WARNINGS: usize = 32;
+/// Edit-list segments retained for sample mapping. The
+/// list is consulted per sample, so an unbounded elst is a
+/// samples x segments amplifier (and one sample repeated
+/// by every segment multiplies cues); real edit lists are
+/// a handful of segments.
+const MAX_EDIT_SEGMENTS: usize = 4096;
 /// Caps for the ALAC frame index ([`index_alac_frames`]):
 /// at 4096 samples/frame and 44.1 kHz, two million frames
 /// is roughly 52 hours of audio.
@@ -1237,7 +1242,9 @@ fn parse_moov(body: &[u8], info: &mut Mp4Info) -> Result<()> {
         match typ {
             b"mvhd" => {
                 if saw_mvhd {
-                    info.warnings.push("duplicate mvhd; first wins".to_string());
+                    if info.warnings.len() < 64 {
+                        info.warnings.push("duplicate mvhd; first wins".to_string());
+                    }
                 } else {
                     saw_mvhd = true;
                     parse_mvhd(child, info)?;
@@ -1328,18 +1335,48 @@ fn blank_track() -> Mp4Track {
 fn parse_trak(body: &[u8], warnings: &mut Vec<String>) -> Result<Mp4Track> {
     let mut track = blank_track();
     let mut handler_name: Option<String> = None;
+    // Duplicate singleton boxes: first wins, warned (the
+    // mvhd precedent), never a silent overwrite/merge.
+    let mut saw_tkhd = false;
+    let mut saw_mdia = false;
+    let mut saw_elst = false;
     for_each_child(body, "trak", &mut |typ, child| {
         match typ {
-            b"tkhd" => parse_tkhd(child, &mut track)?,
+            b"tkhd" => {
+                if saw_tkhd {
+                    if warnings.len() < 64 {
+                        warnings.push("duplicate tkhd; first wins".to_string());
+                    }
+                } else {
+                    saw_tkhd = true;
+                    parse_tkhd(child, &mut track)?;
+                }
+            }
             b"edts" => {
                 for_each_child(child, "edts", &mut |typ, child| {
                     if typ == b"elst" {
-                        parse_elst(child, &mut track)?;
+                        if saw_elst {
+                            if warnings.len() < 64 {
+                                warnings.push("duplicate elst; first wins".to_string());
+                            }
+                        } else {
+                            saw_elst = true;
+                            parse_elst(child, &mut track)?;
+                        }
                     }
                     Ok(())
                 })?;
             }
-            b"mdia" => parse_mdia(child, &mut track, &mut handler_name, warnings)?,
+            b"mdia" => {
+                if saw_mdia {
+                    if warnings.len() < 64 {
+                        warnings.push("duplicate mdia; first wins".to_string());
+                    }
+                } else {
+                    saw_mdia = true;
+                    parse_mdia(child, &mut track, &mut handler_name, warnings)?;
+                }
+            }
             b"tref" => {
                 for_each_child(child, "tref", &mut |typ, child| {
                     if typ == b"chap" {
@@ -1897,9 +1934,11 @@ fn parse_audio_entry(
     }
     let children = &body[children_at.min(body.len())..];
     let mut chan_layout: Option<u32> = None;
-    parse_audio_children(children, track, &mut audio, &mut chan_layout, warnings)?;
+    parse_audio_children(children, track, &mut audio, &mut chan_layout, warnings, 0)?;
     if let (Some(config), Some(tag)) = (&mut track.alac, chan_layout) {
-        if config.channel_layout_tag.is_none() {
+        // Only claim a sibling layout that describes the
+        // config's own channel count.
+        if config.channel_layout_tag.is_none() && tag & 0xFFFF == config.channels as u32 {
             config.channel_layout_tag = Some(tag);
         }
     }
@@ -1928,7 +1967,15 @@ fn parse_audio_children(
     audio: &mut AudioTrackInfo,
     chan_layout: &mut Option<u32>,
     warnings: &mut Vec<String>,
+    depth: usize,
 ) -> Result<()> {
+    // `wave` wrappers nest recursively; a hostile entry with
+    // thousands of nested waves would overflow the stack
+    // (abort, not a catchable error). Real files nest at most
+    // a couple of levels.
+    if depth > 4 {
+        return invalid("audio sample entry: wave nesting too deep");
+    }
     for_each_child(children, "audio sample entry", &mut |typ, child| {
         match typ {
             b"esds" => {
@@ -1994,7 +2041,7 @@ fn parse_audio_children(
             b"btrt" => parse_btrt(child, track)?,
             b"wave" => {
                 // QuickTime wrapper around the real config boxes.
-                parse_audio_children(child, track, audio, chan_layout, warnings)?;
+                parse_audio_children(child, track, audio, chan_layout, warnings, depth + 1)?;
             }
             _ => {}
         }
@@ -2260,12 +2307,14 @@ fn parse_ilst(body: &[u8], info: &mut Mp4Info) -> Result<()> {
 
 fn parse_ilst_item(typ: &[u8; 4], body: &[u8], info: &mut Mp4Info) -> Result<()> {
     let mut data: Option<(u32, &[u8])> = None;
+    let mut data_count = 0usize;
     let mut mean: Option<String> = None;
     let mut name: Option<String> = None;
     for_each_child(body, "ilst item", &mut |child_typ, child| {
         match child_typ {
             b"data" => {
                 need(child, 8, "ilst data")?;
+                data_count += 1;
                 let type_indicator = be32(child, 0).unwrap_or(0);
                 data = Some((type_indicator, &child[8..]));
             }
@@ -2295,26 +2344,47 @@ fn parse_ilst_item(typ: &[u8; 4], body: &[u8], info: &mut Mp4Info) -> Result<()>
     let meta = &mut info.metadata;
     match typ {
         b"covr" => {
-            let mime = match type_indicator {
-                13 => Some("image/jpeg"),
-                14 => Some("image/png"),
-                _ => None,
-            };
-            match mime {
-                Some(mime) if !value.is_empty() && value.len() <= MAX_COVER_BYTES => {
-                    if meta.cover.is_none() {
-                        meta.cover = Some(Mp4Cover {
-                            mime: mime.to_string(),
-                            bytes: value.to_vec(),
-                        });
+            // The data type indicator is a claim, not proof:
+            // 13 = JPEG and 14 = PNG are the documented image
+            // types, but real muxers also write reserved 0
+            // and other codes for GIF/BMP/WebP/HEIC art. The
+            // bytes decide — sniffed format, dimensions
+            // inside the cover caps — and the sniffed mime
+            // is reported, never the claimed one. A known
+            // text/numeric indicator (1 UTF-8, 2 UTF-16,
+            // 3 S/JIS, 21 integer, 22/23 float) is not image
+            // data however image-shaped the bytes look, and
+            // a covr item with several data boxes is
+            // ambiguous, so it is skipped whole rather than
+            // last-wins. Validation happens here, where the
+            // choice between covr items is made, so a
+            // dimension bomb or a not-yet-decodable format
+            // never shadows a valid decodable later covr.
+            if data_count != 1 {
+                info.warnings.push(format!(
+                    "covr cover art has {data_count} data boxes; skipped"
+                ));
+            } else if matches!(type_indicator, 1 | 2 | 3 | 21 | 22 | 23) {
+                info.warnings.push(format!(
+                    "covr cover art type {type_indicator} is not image data; skipped"
+                ));
+            } else if let Some(art) = crate::track::validated_cover_art(value) {
+                let replace = match &meta.cover {
+                    None => true,
+                    Some(prev) => {
+                        !crate::track::cover_decodable(&prev.mime)
+                            && crate::track::cover_decodable(&art.mime)
                     }
+                };
+                if replace {
+                    meta.cover = Some(Mp4Cover {
+                        mime: art.mime,
+                        bytes: art.bytes,
+                    });
                 }
-                Some(_) => info
-                    .warnings
-                    .push("covr cover art empty or oversized; skipped".to_string()),
-                None => info.warnings.push(format!(
-                    "covr cover art type {type_indicator} not JPEG/PNG; skipped"
-                )),
+            } else {
+                info.warnings
+                    .push("covr cover art is not a bounded image; skipped".to_string());
             }
         }
         b"trkn" | b"disk" => {
@@ -2751,8 +2821,12 @@ impl AlacFrameIndex {
                     sample: frame.start_sample,
                     secs: frame.start_secs,
                 });
-                while next <= frame.start_secs {
-                    next += every_secs;
+                // Jump arithmetically (mirrors the AAC index):
+                // stepping by a tiny interval loops
+                // ~start_secs/every times.
+                next = every_secs * (frame.start_secs / every_secs).floor() + every_secs;
+                if next <= frame.start_secs {
+                    next = frame.start_secs + every_secs;
                 }
             }
         }
@@ -4289,9 +4363,19 @@ fn counted_u32s(body: &[u8], per_entry: usize, ctx: &str) -> Result<Vec<Vec<u32>
 fn parse_sample_tables(trak_body: &[u8], kind: &str, max_samples: u64) -> Result<SampleTables> {
     let mut tables = SampleTables::default();
     let mut saw_elst = false;
+    // One edts/mdia/minf/stbl per track: tables split
+    // across duplicate containers must not merge into a
+    // Franken-track no player would read.
+    let saw_edts = std::cell::Cell::new(false);
+    let saw_mdia = std::cell::Cell::new(false);
+    let saw_minf = std::cell::Cell::new(false);
+    let saw_stbl = std::cell::Cell::new(false);
     for_each_child(trak_body, "trak", &mut |typ, child| {
         match typ {
             b"edts" => {
+                if saw_edts.replace(true) {
+                    return invalid(format!("edts: duplicate box in {kind} track"));
+                }
                 for_each_child(child, "edts", &mut |typ, child| {
                     if typ == b"elst" {
                         if saw_elst {
@@ -4304,10 +4388,19 @@ fn parse_sample_tables(trak_body: &[u8], kind: &str, max_samples: u64) -> Result
                 })?;
             }
             b"mdia" => {
+                if saw_mdia.replace(true) {
+                    return invalid(format!("mdia: duplicate box in {kind} track"));
+                }
                 for_each_child(child, "mdia", &mut |typ, child| {
                     if typ == b"minf" {
+                        if saw_minf.replace(true) {
+                            return invalid(format!("minf: duplicate box in {kind} track"));
+                        }
                         for_each_child(child, "minf", &mut |typ, child| {
                             if typ == b"stbl" {
+                                if saw_stbl.replace(true) {
+                                    return invalid(format!("stbl: duplicate box in {kind} track"));
+                                }
                                 parse_stbl_tables(child, &mut tables, kind, max_samples)?;
                             }
                             Ok(())
@@ -4327,6 +4420,9 @@ fn parse_elst_full(body: &[u8]) -> Result<Vec<EditSegment>> {
     let version = table_version(body, "elst", &[0, 1])?;
     need(body, 8, "elst")?;
     let count = be32(body, 4).unwrap_or(0) as usize;
+    if count > MAX_EDIT_SEGMENTS {
+        return invalid(format!("elst: {count} entries, cap is {MAX_EDIT_SEGMENTS}"));
+    }
     let entry_len = if version == 1 { 20 } else { 12 };
     if 8 + count.saturating_mul(entry_len) > body.len() {
         return invalid(format!(
@@ -4567,22 +4663,34 @@ fn map_through_edits(
         let segment_secs = edit.segment_duration as f64 / movie_ts;
         if edit.media_time >= 0 && segment_secs > 0.0 {
             if edit.rate == 0.0 {
-                push_warning(
-                    warnings,
-                    format!(
-                        "track {track_id}: elst dwell segment (rate 0) not modelled; \
-                         cues frozen by it are skipped"
-                    ),
-                );
+                // Guard before formatting: this runs per
+                // sample per segment, and formatting a
+                // deduped warning a million times is the
+                // allocation the cap exists to prevent.
+                if warnings.len() < MAX_EXTRACTION_WARNINGS
+                    && !warnings.iter().any(|w| w.contains("dwell segment"))
+                {
+                    push_warning(
+                        warnings,
+                        format!(
+                            "track {track_id}: elst dwell segment (rate 0) not modelled; \
+                             cues frozen by it are skipped"
+                        ),
+                    );
+                }
             } else if edit.rate < 0.0 {
-                push_warning(
-                    warnings,
-                    format!(
-                        "track {track_id}: elst reverse segment (rate {}) not modelled; \
-                         its cues are skipped",
-                        edit.rate
-                    ),
-                );
+                if warnings.len() < MAX_EXTRACTION_WARNINGS
+                    && !warnings.iter().any(|w| w.contains("reverse segment"))
+                {
+                    push_warning(
+                        warnings,
+                        format!(
+                            "track {track_id}: elst reverse segment (rate {}) not modelled; \
+                             its cues are skipped",
+                            edit.rate
+                        ),
+                    );
+                }
             } else {
                 // Media span this segment presents, in ticks.
                 let media_lo = edit.media_time as f64;
@@ -4706,26 +4814,25 @@ fn layout_table_samples(
         }
     }
 
+    if stsc[0].0 > 1 {
+        return invalid(format!(
+            "stsc: first entry starts at chunk {}, chunk 1 is uncovered",
+            stsc[0].0
+        ));
+    }
     let mut placed: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(sample_count);
     let mut sample_idx = 0usize;
+    // Covering-run pointer: chunk numbers increase and
+    // runs are ordered, so advance monotonically instead
+    // of rescanning every run for every chunk (quadratic
+    // on a run-per-chunk table).
+    let mut run_idx = 0usize;
     for (chunk_idx, chunk_offset) in chunk_offsets.iter().enumerate() {
         let chunk_no = chunk_idx as u32 + 1;
-        // The run covering this chunk is the last whose
-        // first_chunk <= chunk_no; runs must be ordered.
-        let mut covering: Option<&(u32, u32, u32)> = None;
-        for run in stsc {
-            if run.0 <= chunk_no {
-                covering = Some(run);
-            } else {
-                break;
-            }
+        while run_idx + 1 < stsc.len() && stsc[run_idx + 1].0 <= chunk_no {
+            run_idx += 1;
         }
-        let Some(&(_, per_chunk, description)) = covering else {
-            return invalid(format!(
-                "stsc: first entry starts at chunk {}, chunk 1 is uncovered",
-                stsc[0].0
-            ));
-        };
+        let &(_, per_chunk, description) = &stsc[run_idx];
         if per_chunk == 0 {
             return invalid(format!(
                 "stsc: chunk {chunk_no} declares zero samples per chunk"
@@ -4960,27 +5067,30 @@ fn cues_from_samples(
         }
     }
     if let Some(decoder) = cea608 {
-        if decoder.skipped_channel2 > 0 {
+        // Finish first: the flush itself can drop a cue
+        // past the cap, and that drop must be warned.
+        let result = decoder.finish();
+        if result.skipped_channel2 > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-608 second-channel (CC2/CC4) pair(s) skipped; \
                      only the primary channel is decoded",
-                    track.id, decoder.skipped_channel2
+                    track.id, result.skipped_channel2
                 ),
             );
         }
-        if decoder.skipped_other > 0 {
+        if result.skipped_other > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-608 XDS/text-mode/unrecognised pair(s) skipped",
-                    track.id, decoder.skipped_other
+                    track.id, result.skipped_other
                 ),
             );
         }
-        if decoder.dropped_cues > 0 {
-            extraction.dropped_cues += decoder.dropped_cues;
+        if result.dropped_cues > 0 {
+            extraction.dropped_cues += result.dropped_cues;
             extraction.cues_truncated = true;
             push_warning(
                 &mut extraction.warnings,
@@ -4992,7 +5102,7 @@ fn cues_from_samples(
             );
         }
         push_caption_cues(
-            decoder.finish(),
+            result.cues,
             info,
             track,
             edits,
@@ -5003,36 +5113,38 @@ fn cues_from_samples(
         )?;
     }
     if let Some(decoder) = cea708 {
-        if decoder.skipped_608 > 0 {
+        // Finish first: truncated packets/pending commands
+        // and delayed-stream codes are only counted there.
+        let result = decoder.finish();
+        if result.skipped_608 > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-608 compatibility triplet(s) inside c708 \
                      packets skipped; only the CEA-708 services are decoded",
-                    track.id, decoder.skipped_608
+                    track.id, result.skipped_608
                 ),
             );
         }
-        if decoder.unimplemented > 0 {
+        if result.unimplemented > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-708 extension/reserved command(s) or \
                      character(s) skipped without rendering",
-                    track.id, decoder.unimplemented
+                    track.id, result.unimplemented
                 ),
             );
         }
-        if decoder.malformed > 0 {
+        if result.malformed > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} malformed CEA-708 packet(s)/block(s) dropped",
-                    track.id, decoder.malformed
+                    track.id, result.malformed
                 ),
             );
         }
-        let result = decoder.finish();
         if !result.other_services.is_empty() {
             push_warning(
                 &mut extraction.warnings,
@@ -6825,7 +6937,10 @@ pub(crate) mod test_fixtures {
         items.extend(text_item(b"\xA9too", "Crabby test muxer"));
         items.extend(bx(
             b"covr",
-            &data_atom(13, b"\xFF\xD8\xFF\xE0fake-jpeg-cover"),
+            &data_atom(
+                13,
+                b"\xFF\xD8\xFF\xE0\0\x04JF\xFF\xC0\0\x0B\x08\0\x08\0\x08\x01\x01\x11\0",
+            ),
         ));
         // ---- freeform atom.
         let mean = full_bx(b"mean", 0, 0, b"com.apple.iTunes");
@@ -9410,6 +9525,311 @@ mod proof3_tests {
             extraction.warnings.iter().any(|w| w.contains("cap")),
             "warnings: {:?}",
             extraction.warnings
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    fn subtitle_trak(stbl_children: Vec<Vec<u8>>, extra: Vec<Vec<u8>>) -> Vec<u8> {
+        trak_extra(
+            tkhd(1, 10_000, 0, 0),
+            mdhd(1000, 10_000, "eng"),
+            hdlr(b"sbtl", "Subtitles"),
+            stbl_children,
+            extra,
+        )
+    }
+
+    #[test]
+    fn proof8_stsc_many_runs_layout_exact() {
+        // One stsc run per chunk: the covering-run lookup
+        // must advance a pointer, not rescan every run for
+        // every chunk (60k x 60k/2 comparisons pre-fix).
+        const N: u32 = 60_000;
+        let sample = tx3g_sample("x");
+        let runs: Vec<(u32, u32, u32)> = (1..=N).map(|i| (i, 1, 1)).collect();
+        let data = assemble_with_mdat(&sample, |offset| {
+            subtitle_trak(
+                vec![
+                    stsd(tx3g_entry()),
+                    stts(&[(N, 1)]),
+                    stsc_runs(&runs),
+                    stsz_const(sample.len() as u32, N),
+                    stco_list(&vec![offset; N as usize]),
+                ],
+                Vec::new(),
+            )
+        });
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(extraction.total_cues(), N as usize);
+        assert!(!extraction.cues_truncated);
+    }
+
+    #[test]
+    fn proof8_elst_flood_refused() {
+        // Edit segments are mapped per sample; an unbounded
+        // elst is a samples x edits amplifier. Real edit
+        // lists are a handful of segments.
+        let sample = tx3g_sample("hi");
+        let edits: Vec<(u32, i32, i16)> = (0..20_000).map(|_| (1, 0, 1)).collect();
+        let edts = bx(b"edts", &elst(&edits));
+        let data = assemble_with_mdat(&sample, |offset| {
+            subtitle_trak(
+                vec![
+                    stsd(tx3g_entry()),
+                    stts(&[(1, 1000)]),
+                    stsc_runs(&[(1, 1, 1)]),
+                    stsz_list(&[sample.len() as u32]),
+                    stco(offset),
+                ],
+                vec![edts.clone()],
+            )
+        });
+        match extract_subtitle_cues(&data) {
+            Err(e) => assert!(e.to_string().contains("elst"), "{e}"),
+            Ok(x) => panic!("expected elst cap refusal, got {} cues", x.total_cues()),
+        }
+    }
+
+    #[test]
+    fn proof8_duplicate_mdia_tables_not_merged() {
+        // Sample tables split across two mdia/minf/stbl
+        // trees must not merge into a Franken-track.
+        let sample = tx3g_sample("hi");
+        let data = assemble_with_mdat(&sample, |offset| {
+            let mdia = |stbl_children: Vec<Vec<u8>>| {
+                bx(
+                    b"mdia",
+                    &[
+                        mdhd(1000, 10_000, "eng"),
+                        hdlr(b"sbtl", "Subtitles"),
+                        bx(b"minf", &bx(b"stbl", &stbl_children.concat())),
+                    ]
+                    .concat(),
+                )
+            };
+            bx(
+                b"trak",
+                &[
+                    tkhd(1, 10_000, 0, 0),
+                    mdia(vec![stsd(tx3g_entry()), stts(&[(1, 1000)])]),
+                    mdia(vec![
+                        stsc_runs(&[(1, 1, 1)]),
+                        stsz_list(&[sample.len() as u32]),
+                        stco(offset),
+                    ]),
+                ]
+                .concat(),
+            )
+        });
+        match extract_subtitle_cues(&data) {
+            Err(e) => assert!(e.to_string().contains("duplicate"), "{e}"),
+            Ok(x) => panic!(
+                "expected duplicate mdia refusal, got {} cues",
+                x.total_cues()
+            ),
+        }
+    }
+
+    #[test]
+    fn proof8_duplicate_tkhd_first_wins_warned() {
+        let sample = tx3g_sample("hi");
+        let data = assemble_with_mdat(&sample, |offset| {
+            subtitle_trak(
+                vec![
+                    stsd(tx3g_entry()),
+                    stts(&[(1, 1000)]),
+                    stsc_runs(&[(1, 1, 1)]),
+                    stsz_list(&[sample.len() as u32]),
+                    stco(offset),
+                ],
+                vec![tkhd(99, 10_000, 0, 0)],
+            )
+        });
+        let info = parse_mp4(&data).unwrap();
+        assert_eq!(info.tracks[0].id, 1, "second tkhd must not overwrite");
+        assert!(
+            info.warnings.iter().any(|w| w.contains("duplicate tkhd")),
+            "warnings: {:?}",
+            info.warnings
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::test_fixtures::*;
+    use super::*;
+    #[test]
+    fn proof34_nested_wave_depth_capped() {
+        let mut nested = Vec::new();
+        for _ in 0..200 {
+            nested = bx(b"wave", &nested);
+        }
+        let mut body = vec![0u8; 28];
+        body[16..18].copy_from_slice(&2u16.to_be_bytes());
+        body[18..20].copy_from_slice(&16u16.to_be_bytes());
+        body[24..28].copy_from_slice(&(44100u32 << 16).to_be_bytes());
+        body.extend_from_slice(&nested);
+        let entry = bx(b"mp4a", &body);
+        let trak = trak(
+            tkhd(1, 1000, 0, 0),
+            mdhd(44100, 44100, "eng"),
+            hdlr(b"soun", "SoundHandler"),
+            vec![stsd(entry)],
+        );
+        let mut ftyp_body = b"isom".to_vec();
+        ftyp_body.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isomiso2mp41");
+        let data = [
+            bx(b"ftyp", &ftyp_body),
+            bx(b"moov", &[mvhd(1000, 1000), trak].concat()),
+        ]
+        .concat();
+        assert!(parse_mp4(&data).is_err(), "200-deep wave accepted");
+    }
+    #[test]
+    fn proof34_alac_cues_every_tiny_interval() {
+        let index = index_alac_frames(&sample_alac_m4a()).unwrap();
+        let cues = index.cues_every(1e-12);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[2].frame_index, 2);
+    }
+
+    // ---- proof223d seeded helpers ----
+    fn covr_jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'];
+        out.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out
+    }
+    fn covr_png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out
+    }
+    fn covr_gif(w: u16, h: u16) -> Vec<u8> {
+        let mut out = b"GIF89a".to_vec();
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0]);
+        out
+    }
+    /// M4A with the given ilst items and nothing else
+    /// metadata-shaped.
+    fn m4a_with_ilst(items: Vec<Vec<u8>>) -> Vec<u8> {
+        let ilst = bx(b"ilst", &items.concat());
+        let meta = full_bx(b"meta", 0, 0, &ilst);
+        let udta = bx(b"udta", &meta);
+        let trak = trak(
+            tkhd(1, 1000, 0, 0),
+            mdhd(44100, 44100, "eng"),
+            hdlr(b"soun", "SoundHandler"),
+            vec![stsd(mp4a_entry())],
+        );
+        let mut ftyp_body = b"M4A ".to_vec();
+        ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"M4A mp42isom");
+        [
+            bx(b"ftyp", &ftyp_body),
+            bx(b"moov", &[mvhd(1000, 1000), trak, udta].concat()),
+            bx(b"mdat", &[0u8; 16]),
+        ]
+        .concat()
+    }
+    fn covr_item(indicator: u32, bytes: &[u8]) -> Vec<u8> {
+        bx(b"covr", &data_atom(indicator, bytes))
+    }
+
+    #[test]
+    fn proof223d_covr_indicators_beyond_jpeg_png() {
+        // GIF/BMP/WebP/HEIC covr art (indicators other than
+        // 13/14, incl. reserved 0 written by real muxers) is
+        // cover art with its sniffed mime, not skipped.
+        let gif = covr_gif(8, 8);
+        for indicator in [0u32, 12, 27] {
+            let info = parse_mp4(&m4a_with_ilst(vec![covr_item(indicator, &gif)])).unwrap();
+            let cover = info
+                .metadata
+                .cover
+                .unwrap_or_else(|| panic!("GIF covr indicator {indicator} skipped"));
+            assert_eq!(cover.mime, "image/gif", "indicator {indicator}");
+            assert_eq!(cover.bytes, gif);
+        }
+        // Reserved indicator carrying JPEG, and a lying
+        // indicator (13=JPEG over PNG bytes): the sniffed
+        // type is reported, never the claimed one.
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(0, &covr_jpeg(8, 8))])).unwrap();
+        assert_eq!(info.metadata.cover.expect("covr 0/JPEG").mime, "image/jpeg");
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(13, &covr_png(8, 8))])).unwrap();
+        assert_eq!(info.metadata.cover.expect("covr 13/PNG").mime, "image/png");
+        // A text/numeric indicator is not image data however
+        // image-shaped the bytes look, and non-image bytes
+        // under an image indicator are not cover art.
+        for indicator in [1u32, 2, 21] {
+            let info =
+                parse_mp4(&m4a_with_ilst(vec![covr_item(indicator, &covr_jpeg(8, 8))])).unwrap();
+            assert!(info.metadata.cover.is_none(), "indicator {indicator}");
+        }
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(13, b"not an image")])).unwrap();
+        assert!(info.metadata.cover.is_none());
+    }
+
+    #[test]
+    fn proof223d_covr_bomb_or_ambiguous_never_shadows() {
+        // A dimension-bomb first covr must not shadow a valid
+        // second covr (the bomb is refused at parse, where
+        // the choice between covr items is made).
+        let items = vec![
+            covr_item(14, &covr_png(100000, 100000)),
+            covr_item(13, &covr_jpeg(8, 8)),
+        ];
+        let info = parse_mp4(&m4a_with_ilst(items)).unwrap();
+        assert_eq!(
+            info.metadata.cover.expect("valid second covr").mime,
+            "image/jpeg"
+        );
+        // Alone, the bomb is no cover at all.
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(
+            14,
+            &covr_png(100000, 100000),
+        )]))
+        .unwrap();
+        assert!(info.metadata.cover.is_none(), "covr bomb alone");
+        // A covr item with two data boxes is ambiguous: it
+        // is skipped whole (not last-wins), and a clean
+        // later covr still wins.
+        let ambiguous = bx(
+            b"covr",
+            &[
+                data_atom(13, &covr_jpeg(8, 8)),
+                data_atom(14, &covr_png(8, 8)),
+            ]
+            .concat(),
+        );
+        let info = parse_mp4(&m4a_with_ilst(vec![ambiguous.clone()])).unwrap();
+        assert!(info.metadata.cover.is_none(), "ambiguous covr alone");
+        let info = parse_mp4(&m4a_with_ilst(vec![
+            ambiguous,
+            covr_item(13, &covr_jpeg(9, 9)),
+        ]))
+        .unwrap();
+        assert_eq!(
+            info.metadata
+                .cover
+                .expect("clean covr after ambiguous")
+                .bytes,
+            covr_jpeg(9, 9)
         );
     }
 }
