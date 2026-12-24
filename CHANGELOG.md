@@ -7,6 +7,12 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Editor: branching undo regression test (#915)
+- Compare deterministic insert, delete, undo, redo, and branch-switch
+  sequences against independent full-text snapshots (three seeds,
+  1,500 operations each), including explicit root/leaf no-ops.
+  Tests only; no production behavior or dependency changes.
+
 ### Archive: third-party bzip2/7z interop fixture test (2026-12-23)
 
 - Added an `#[ignore]`d fixture-emitting test
