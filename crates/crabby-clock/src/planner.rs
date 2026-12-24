@@ -70,9 +70,20 @@ impl CivilDate {
         Self::new(self.year, self.month, self.day).is_some()
     }
 
-    /// Days since 1970-01-01.
+    /// Days since 1970-01-01. A forged date reads as the
+    /// epoch; [`Self::to_days_checked`] refuses it.
     pub fn to_days(self) -> i64 {
         checked_days_from_civil(self.year, self.month, self.day).unwrap_or(0)
+    }
+
+    /// [`Self::to_days`] refusing a forged date instead
+    /// of merging it into the epoch (proof 17).
+    pub fn to_days_checked(self) -> Option<i64> {
+        if self.is_valid() {
+            Some(self.to_days())
+        } else {
+            None
+        }
     }
 
     /// Date for a day count, `None` if it lands outside the
@@ -87,6 +98,11 @@ impl CivilDate {
         weekday_from_days(self.to_days())
     }
 
+    /// [`Self::weekday`] refusing a forged date.
+    pub fn weekday_checked(self) -> Option<u32> {
+        self.to_days_checked().map(weekday_from_days)
+    }
+
     /// Shift by whole days; `None` outside the year range.
     pub fn add_days(self, days: i64) -> Option<Self> {
         if !self.is_valid() {
@@ -99,6 +115,11 @@ impl CivilDate {
     /// `other` is later).
     pub fn days_until(self, other: CivilDate) -> i64 {
         other.to_days() - self.to_days()
+    }
+
+    /// [`Self::days_until`] refusing a forged endpoint.
+    pub fn days_until_checked(self, other: CivilDate) -> Option<i64> {
+        Some(other.to_days_checked()? - self.to_days_checked()?)
     }
 
     /// Shift by whole months. When the day does not exist in
@@ -267,8 +288,8 @@ impl Recurrence {
 
     /// The next `count` occurrence dates on/after both `start`
     /// (the anchor; earlier candidates never occur) and
-    /// `from`. `count` is capped at
-    /// [`MAX_RECURRENCE_OCCURRENCES`]; an invalid rule is an
+    /// `from`. `count` above
+    /// [`MAX_RECURRENCE_OCCURRENCES`] is an error; an invalid rule is an
     /// error rather than an empty list, so a caller bug is not
     /// mistaken for "never happens".
     pub fn occurrences(
@@ -281,7 +302,13 @@ impl Recurrence {
         if !start.is_valid() || !from.is_valid() {
             return Err("invalid recurrence date".into());
         }
-        let count = count.min(MAX_RECURRENCE_OCCURRENCES);
+        if count > MAX_RECURRENCE_OCCURRENCES {
+            // Silently returning the cap read as the full
+            // requested list (proof 17).
+            return Err(format!(
+                "at most {MAX_RECURRENCE_OCCURRENCES} occurrences per call"
+            ));
+        }
         let mut out = Vec::new();
         if count == 0 {
             return Ok(out);
@@ -1780,8 +1807,9 @@ fn alarm_dst_day(city: &WorldCity, hour: u32, minute: u32, date: CivilDate) -> O
 }
 
 /// Resolution of a daily `hour:minute` alarm for `days` local
-/// dates from `from` (capped at 62), so a planner can show
-/// the clock-change week honestly. Empty for an invalid time.
+/// dates from `from` (at most 62), so a planner can show
+/// the clock-change week honestly. Empty for an invalid time
+/// or `days` over the cap.
 pub fn alarm_dst_days(
     city: &WorldCity,
     hour: u32,
@@ -1797,7 +1825,12 @@ pub fn alarm_dst_days(
             return Vec::new();
         }
     }
-    let wanted = days.min(62);
+    if days > 62 {
+        // Clamping to 62 read as checking every requested
+        // date (proof 17); empty is the refusal.
+        return Vec::new();
+    }
+    let wanted = days;
     let out: Vec<AlarmDstDay> = (0..wanted as i64)
         .filter_map(|i| from.add_days(i))
         .filter_map(|date| alarm_dst_day(city, hour, minute, date))
@@ -1879,8 +1912,8 @@ pub struct TimerFinish {
 /// Every timer-cycle finish in `[now_ms, now_ms + horizon_ms]`
 /// across all timers, soonest first (ties by timer id, then
 /// cycle) — the "what rings next, and after that" view the
-/// single next-timer read cannot give. `horizon_ms` is
-/// clamped to 30 days, every timer is considered and at most
+/// single next-timer read cannot give. `horizon_ms` must be
+/// 0..=30 days (empty otherwise), every timer is considered and at most
 /// [`MAX_TIMER_TIMELINE_ENTRIES`] finishes returned. Finished
 /// timers contribute nothing; a zero-duration timer finishes
 /// once at `now_ms`.
@@ -1889,7 +1922,12 @@ pub fn timer_finish_timeline(
     now_ms: i64,
     horizon_ms: i64,
 ) -> Vec<TimerFinish> {
-    let horizon_end = now_ms as i128 + horizon_ms.clamp(0, 30 * 86_400_000) as i128;
+    if !(0..=30 * 86_400_000).contains(&horizon_ms) {
+        // Clamping a negative/over-long horizon answered
+        // a different question than asked (proof 17).
+        return Vec::new();
+    }
+    let horizon_end = now_ms as i128 + horizon_ms as i128;
     let mut out = Vec::new();
     // Scan every timer: taking the first MAX_TIMELINE_TIMERS
     // dropped a sooner finish from a later timer, breaking
@@ -2317,9 +2355,14 @@ mod tests {
         .occurrences(d(2026, 1, 1), d(2026, 1, 1), 1)
         .is_err());
         let daily = Recurrence::Daily { interval: 1 };
+        // Proof 17: over-cap count refuses instead of
+        // silently returning the cap.
+        assert!(daily
+            .occurrences(d(2026, 1, 1), d(2026, 1, 1), usize::MAX)
+            .is_err());
         assert_eq!(
             daily
-                .occurrences(d(2026, 1, 1), d(2026, 1, 1), usize::MAX)
+                .occurrences(d(2026, 1, 1), d(2026, 1, 1), MAX_RECURRENCE_OCCURRENCES)
                 .unwrap()
                 .len(),
             MAX_RECURRENCE_OCCURRENCES
@@ -2697,7 +2740,10 @@ mod tests {
         let mut fast = CountdownTimer::new(1, "fast", 1000);
         fast.set_cycles_total(999);
         fast.start(now_ms);
-        let timeline = timer_finish_timeline(&[fast], now_ms, i64::MAX);
+        // Proof 17: over-long horizon refuses (empty)
+        // instead of clamping to 30 days.
+        assert!(timer_finish_timeline(&[fast.clone()], now_ms, i64::MAX).is_empty());
+        let timeline = timer_finish_timeline(&[fast], now_ms, 30 * 86_400_000);
         assert_eq!(timeline.len(), MAX_TIMER_TIMELINE_ENTRIES);
         let zero = CountdownTimer::new(9, "zero", 0);
         let timeline = timer_finish_timeline(&[zero], now_ms, 0);
@@ -2950,7 +2996,9 @@ mod proof_tests {
                 },
             ];
             for rule in rules {
-                let occ = rule.occurrences(start, start, usize::MAX).unwrap();
+                let occ = rule
+                    .occurrences(start, start, MAX_RECURRENCE_OCCURRENCES)
+                    .unwrap();
                 assert!(occ.len() <= MAX_RECURRENCE_OCCURRENCES);
                 assert!(occ.windows(2).all(|w| w[0] < w[1]), "{rule:?} {occ:?}");
                 assert!(occ.iter().all(|d| *d >= start));

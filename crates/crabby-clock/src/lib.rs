@@ -269,6 +269,7 @@ pub mod proof13;
 pub mod proof14;
 pub mod proof15;
 pub mod proof16;
+pub mod proof17;
 pub mod proof2;
 pub mod proof3;
 pub mod proof4;
@@ -286,18 +287,20 @@ pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CityDetail, 
 pub use analytics::{
     add_business_minutes, breakdown_between, business_seconds_between, countdown_between,
     date_from_iso_week, date_from_julian_day_number, date_from_ordinal, decompose_duration_secs,
-    fairest_slot, humanize_duration_secs, julian_day_number, meeting_pain, modified_julian_date,
-    moon_phase, ordinal_date, pain_totals, plan_meetings, rolling_met_rate, season_event_unix,
-    season_events, summarize_adherence, summarize_sessions, sun_longitude_deg, AdherenceSummary,
-    DateBreakdown, DayLog, DurationParts, KindStats, MeetingSlot, MoonPhase, Participant,
-    ParticipantLocal, SeasonEvent, SessionKind, SessionRecord, SessionSummary, WorkSchedule,
+    fairest_slot, humanize_duration_secs, julian_day_number, julian_day_number_checked,
+    meeting_pain, modified_julian_date, moon_phase, ordinal_date, pain_totals, plan_meetings,
+    rolling_met_rate, season_event_unix, season_events, summarize_adherence, summarize_sessions,
+    sun_longitude_deg, AdherenceSummary, DateBreakdown, DayLog, DurationParts, KindStats,
+    MeetingSlot, MoonPhase, Participant, ParticipantLocal, SeasonEvent, SessionKind, SessionRecord,
+    SessionSummary, WorkSchedule,
 };
 pub use dst::{
     business_overlap, cities_by_offset, conversion_table, effective_offset,
     effective_offset_checked, is_dst, is_dst_checked, minutes_until_transition,
     next_business_overlap, next_transition, next_transitions, offset_difference_label,
-    offset_difference_min, resolve_local, resolve_local_checked, rule_for_city,
-    transitions_between, ConversionRow, DstRule, LocalResolution,
+    offset_difference_min, offset_difference_min_checked, resolve_local, resolve_local_checked,
+    rule_for_city, transitions_between, transitions_between_checked, ConversionRow, DstRule,
+    LocalResolution,
 };
 pub use leap6::{
     countdown_announcements, countdown_progress, covered_secs, days_until_month_day, earliest_slot,

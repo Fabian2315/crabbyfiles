@@ -304,6 +304,18 @@ impl AgentApi {
         Some(id)
     }
 
+    /// `offset_min` is a public field: a forged value
+    /// outside the real UTC range must refuse offset-
+    /// dependent reads instead of answering empty/none as
+    /// if no alarms existed (proof 17).
+    fn offset_gate(&self) -> Result<(), String> {
+        if (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&self.offset_min) {
+            Ok(())
+        } else {
+            Err("offset_min is outside -12:00..=+14:00".into())
+        }
+    }
+
     fn read_gate(&self) -> Result<(), String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the clock".into());
@@ -346,6 +358,7 @@ impl AgentApi {
     /// Next alarm trigger (Unix seconds) across enabled alarms.
     pub fn next_alarm(&self, now_unix: i64) -> Result<Option<(u64, i64)>, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         Ok(self
             .alarms
             .iter()
@@ -469,6 +482,10 @@ impl AgentApi {
     /// times. `count` is capped at 64 by the model.
     pub fn upcoming_alarms(&self, now_unix: i64, count: usize) -> Result<Vec<(u64, i64)>, String> {
         self.read_gate()?;
+        self.offset_gate()?;
+        if !(1..=64).contains(&count) {
+            return Err("count must be 1..=64".into());
+        }
         Ok(upcoming_alarms(
             &self.alarms,
             now_unix,
@@ -492,6 +509,9 @@ impl AgentApi {
         count: usize,
     ) -> Result<Option<Vec<(i64, bool)>>, String> {
         self.read_gate()?;
+        if !(1..=24).contains(&count) {
+            return Err("count must be 1..=24".into());
+        }
         let Some(city) = WORLD_CITIES.iter().find(|c| c.name == name) else {
             return Ok(None);
         };
@@ -508,6 +528,9 @@ impl AgentApi {
     /// started — capped at 64 entries by the model.
     pub fn focus_plan(&self, now_unix: i64, count: usize) -> Result<Vec<FocusPlanEntry>, String> {
         self.read_gate()?;
+        if !(1..=64).contains(&count) {
+            return Err("count must be 1..=64".into());
+        }
         Ok(self.focus.plan(now_unix.saturating_mul(1000), count))
     }
 
@@ -562,6 +585,7 @@ impl AgentApi {
     /// see `model::alarm_ics` for the DST honest limit).
     pub fn alarms_ics(&self, now_unix: i64) -> Result<String, String> {
         self.read_gate()?;
+        self.offset_gate()?;
         Ok(alarms_ics(&self.alarms, now_unix, self.offset_min))
     }
 
@@ -571,10 +595,15 @@ impl AgentApi {
     /// is `None`, read-gated.
     pub fn alarms_ics_tz(&self, city_name: &str, now_unix: i64) -> Result<Option<String>, String> {
         self.read_gate()?;
-        Ok(WORLD_CITIES
-            .iter()
-            .find(|c| c.name == city_name)
-            .map(|city| alarms_ics_tz(&self.alarms, now_unix, city)))
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == city_name) else {
+            return Ok(None);
+        };
+        // Known city, pre-coverage instant: an empty
+        // calendar would read as no alarms (proof 17).
+        if effective_offset_checked(city, now_unix).is_none() {
+            return Err(format!("{city_name} is not modelled at that instant"));
+        }
+        Ok(Some(alarms_ics_tz(&self.alarms, now_unix, city)))
     }
 
     /// Next business-hours overlap window for the named
@@ -781,6 +810,9 @@ impl AgentApi {
         total_laps: usize,
     ) -> Result<Option<PacePlan>, String> {
         self.read_gate()?;
+        if target_total_ms <= 0 || !(1..=1000).contains(&total_laps) {
+            return Err("target must be positive and total_laps 1..=1000".into());
+        }
         Ok(pace_plan(&self.stopwatch, target_total_ms, total_laps))
     }
 
@@ -2193,9 +2225,10 @@ impl AgentApi {
         match self.alarms.iter_mut().find(|a| a.id == id) {
             Some(a) => {
                 let before = format!(
-                    "{} {} days {}",
+                    "{} {:02}:{:02} days {}",
                     audit_label(&a.label),
-                    a.time_label(),
+                    a.hour,
+                    a.minute,
                     days_bits(&a.days)
                 );
                 a.label = label.clone();
@@ -2328,7 +2361,11 @@ impl AgentApi {
                     format!(
                         "deleted alarm {id} {} {} days {} enabled {} snooze {:?}",
                         audit_label(&removed.label),
-                        removed.time_label(),
+                        // Raw fields, not time_label's --:--:
+                        // the audit must be enough to
+                        // recreate even an invalid-time
+                        // alarm (proof 17).
+                        format!("{:02}:{:02}", removed.hour, removed.minute),
                         days_bits(&removed.days),
                         removed.enabled,
                         removed.snooze_until_unix
@@ -2459,6 +2496,15 @@ impl AgentApi {
             // before the segment could have started (a
             // backwards clock): banking it would fabricate
             // time and make the timer unsavable.
+            Some(t) if t.ends_at_ms().is_none() => {
+                return self.refuse(
+                    now,
+                    "pause_timer",
+                    format!(
+                        "timer {id} is running with no end instant; refusing to pause forged state"
+                    ),
+                );
+            }
             Some(t) if t.remaining_ms(now_ms) > t.duration_ms => {
                 return self.refuse(
                     now,
@@ -2528,6 +2574,21 @@ impl AgentApi {
         if self.focus.state == TimerState::Running {
             return self.refuse(now, "start_focus", "focus phase is already running".into());
         }
+        // Forged phase lengths/counters would start a
+        // session persistence refuses to save, while the
+        // verb audited success (proof 17).
+        if !(1..=240).contains(&self.focus.focus_minutes)
+            || !(1..=120).contains(&self.focus.short_break_minutes)
+            || !(1..=180).contains(&self.focus.long_break_minutes)
+            || !(1..=12).contains(&self.focus.cycles_before_long)
+            || self.focus.completed_in_set >= self.focus.cycles_before_long
+        {
+            return self.refuse(
+                now,
+                "start_focus",
+                "focus configuration is out of range; reconfigure it first".into(),
+            );
+        }
         // Paused resumes its banked remaining; any other
         // state runs the full phase (as in the model).
         let segment_ms = if self.focus.state == TimerState::Paused {
@@ -2564,6 +2625,13 @@ impl AgentApi {
                 now,
                 "pause_focus",
                 format!("focus phase is not running ({state:?})"),
+            );
+        }
+        if self.focus.ends_at_ms().is_none() {
+            return self.refuse(
+                now,
+                "pause_focus",
+                "focus phase is running with no end instant; refusing to pause forged state".into(),
             );
         }
         // As pause_timer: remaining beyond the phase length
@@ -2784,6 +2852,16 @@ impl AgentApi {
                 "focus counters are inconsistent; reset it first".into(),
             );
         }
+        // Shrinking cycles to/below the completed count
+        // would silently rewrite completed_in_set in the
+        // model (proof 17).
+        if cycles <= self.focus.completed_in_set {
+            return self.refuse(
+                now,
+                "configure_focus",
+                "cycles must exceed the sessions already completed in this set".into(),
+            );
+        }
         if self.focus.state == TimerState::Running {
             return self.refuse(
                 now,
@@ -2963,8 +3041,8 @@ mod tests {
         assert_eq!(upcoming.len(), 3);
         assert!(upcoming.iter().all(|(id, _)| *id == 1));
         assert!(upcoming.windows(2).all(|w| w[0].1 < w[1].1));
-        assert!(api.upcoming_alarms(now, 0).unwrap().is_empty());
-        // DST transition list + unknown/no-DST honesty.
+        assert!(api.upcoming_alarms(now, 0).is_err()); // proof 17: no silent clamp
+                                                       // DST transition list + unknown/no-DST honesty.
         let london = api.city_transitions("London", now, 2).unwrap().unwrap();
         assert_eq!(london.len(), 2);
         assert!(london[0].1 && !london[1].1, "{london:?}"); // starts, then ends

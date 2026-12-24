@@ -832,6 +832,44 @@ pub fn next_transitions(city: &WorldCity, unix: i64, count: usize) -> Vec<(i64, 
 /// nothing. Same coverage honesty as [`next_transition`]: a
 /// window starting before the modelled era reports no
 /// transitions rather than guessing the pre-era ones.
+/// [`transitions_between`] with refusal honesty: `None`
+/// for a reversed/empty window, a window starting before
+/// the modelled era or outside the supported range, a
+/// forged city, or a window holding more than the
+/// 64-entry cap — truncation, refusal and a checked
+/// empty answer were indistinguishable (proof 17).
+/// `Some([])` only for a covered window with no
+/// transitions.
+pub fn transitions_between_checked(
+    city: &WorldCity,
+    from_unix: i64,
+    to_unix: i64,
+) -> Option<Vec<(i64, bool)>> {
+    if to_unix <= from_unix
+        || !in_range(from_unix)
+        || !in_range(to_unix)
+        || effective_offset_checked(city, from_unix).is_none()
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cursor = from_unix;
+    loop {
+        let Some((instant, after)) = next_transition(city, cursor) else {
+            break;
+        };
+        if instant <= cursor || instant > to_unix {
+            break;
+        }
+        if out.len() >= 64 {
+            return None;
+        }
+        out.push((instant, after));
+        cursor = instant;
+    }
+    Some(out)
+}
+
 pub fn transitions_between(city: &WorldCity, from_unix: i64, to_unix: i64) -> Vec<(i64, bool)> {
     let mut out = Vec::new();
     if to_unix <= from_unix {
@@ -1632,6 +1670,15 @@ pub fn offset_difference_min(a: &WorldCity, b: &WorldCity, unix: i64) -> i32 {
     effective_offset(b, unix)
         .0
         .saturating_sub(effective_offset(a, unix).0)
+}
+
+/// [`offset_difference_min`] with coverage honesty:
+/// `None` pre-era or for a forged city, instead of
+/// standard time presented as fact (proof 17).
+pub fn offset_difference_min_checked(a: &WorldCity, b: &WorldCity, unix: i64) -> Option<i32> {
+    let (off_a, _) = effective_offset_checked(a, unix)?;
+    let (off_b, _) = effective_offset_checked(b, unix)?;
+    Some(off_b.saturating_sub(off_a))
 }
 
 /// `Tokyo is 14h ahead of New York`: the label names `b`

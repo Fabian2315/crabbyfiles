@@ -748,8 +748,17 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
         ));
     }
     if let Some(f) = &store.focus {
+        // Optional 15th field: phase credit, only when it
+        // differs from the phase length (a shrunk phase's
+        // elapsed time), so ordinary stores are unchanged
+        // and the credit is not silently lost (proof 17).
+        let credit = if f.phase_credit_ms() != f.phase_duration_ms() {
+            format!(" {}", f.phase_credit_ms())
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "focus {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+            "focus {} {} {} {} {} {} {} {} {} {} {} {} {} {}{credit}\n",
             f.focus_minutes,
             f.short_break_minutes,
             f.long_break_minutes,
@@ -873,6 +882,8 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
     let mut seen_seen = false;
     let mut seen_prefs = false;
     let mut seen_focus = false;
+    let mut pin_records = 0usize;
+    let mut pin_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut snoozed: Vec<u64> = Vec::new();
     let mut sw_accumulated: Option<i64> = None;
     let mut sw_started: Option<i64> = None;
@@ -1017,11 +1028,18 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             if version < 3 {
                 return Err(parse("pin record"));
             }
+            // Total pin records are capped too: unlimited
+            // duplicates made load quadratic in the
+            // contains() scan (proof 17).
+            pin_records += 1;
+            if pin_records > 4 * MAX_PINNED_CITIES {
+                return Err(parse("pin record count over cap"));
+            }
             let name = clean_label(rest);
             if name.is_empty() || name.chars().count() > MAX_CITY_CHARS {
                 return Err(parse("pin record"));
             }
-            if !store.pinned_cities.contains(&name) {
+            if pin_seen.insert(name.clone()) {
                 if store.pinned_cities.len() >= MAX_PINNED_CITIES {
                     return Err(parse("pin count over cap"));
                 }
@@ -1127,12 +1145,15 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             // Idle, exactly as those versions behaved when
             // written. The shape must match the header
             // version exactly.
-            let expected_fields = match version {
-                5 => 14,
-                4 => 11,
-                _ => 9,
+            // v5 may append a 15th field, the phase
+            // credit, when it differs from the phase
+            // length (proof 17).
+            let fields_ok = match version {
+                5 => matches!(parts.len(), 14 | 15),
+                4 => parts.len() == 11,
+                _ => parts.len() == 9,
             };
-            if parts.len() != expected_fields {
+            if !fields_ok {
                 return Err(parse("focus record"));
             }
             let num = |i: usize, what: &str| -> Result<i64, String> {
@@ -1173,7 +1194,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             // on restore, and that advance must add to (or roll
             // over) the stored daily totals, not be overwritten
             // by them afterwards.
-            if parts.len() == 14 {
+            if parts.len() >= 14 {
                 let completed_today = num(11, "focus completed today")?;
                 let focused_ms_today = num(12, "focus focused today")?;
                 let today_stamp = num(13, "focus today stamp")?;
@@ -1233,12 +1254,31 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 let finished_local_day = finished_ms
                     .saturating_add(offset_min as i64 * 60_000)
                     .div_euclid(86_400_000);
-                store.focus_finished_while_closed = f.restore_state_on_day(
+                // Optional 15th field: phase credit for a
+                // shrunk running/paused phase (proof 17).
+                let credit = if parts.len() == 15 {
+                    let credit = num(14, "focus phase credit")?;
+                    let cap = match f.phase {
+                        crate::model::FocusPhase::Focus => 240 * 60_000,
+                        crate::model::FocusPhase::ShortBreak => 120 * 60_000,
+                        crate::model::FocusPhase::LongBreak => 180 * 60_000,
+                    };
+                    if !matches!(state, TimerState::Running | TimerState::Paused)
+                        || !(remaining..=cap).contains(&credit)
+                    {
+                        return Err(parse("focus phase credit"));
+                    }
+                    Some(credit)
+                } else {
+                    None
+                };
+                store.focus_finished_while_closed = f.restore_state_with_credit(
                     state,
                     remaining,
                     (ends >= 0).then_some(ends),
                     now_ms,
                     finished_local_day,
+                    credit,
                 );
             } else {
                 f.restore_state(TimerState::Idle, 0, None, now_ms);
