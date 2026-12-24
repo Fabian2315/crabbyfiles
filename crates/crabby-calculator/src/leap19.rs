@@ -1407,8 +1407,10 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
 
 /// Spherical Bessel function of the first kind j_n(x),
 /// `n <= 128`, by downward (Miller) recurrence normalised
-/// against j_0(x) = sin(x)/x, which is stable where upward
-/// recurrence is not.
+/// against whichever of j_0(x) = sin(x)/x and the j_1 closed
+/// form is larger (normalising against j_0 alone inherited
+/// its cancellation near sin x = 0: j_2(pi) read 0.210
+/// against the true 0.304).
 pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     if n > MAX_BESSEL_ORDER || !finite(x) || x.abs() > 1e4 {
         return None;
@@ -1450,6 +1452,25 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
         // absolute at large x.
         return Some(sign * (x.sin() / (x * x) - x.cos() / x));
     }
+    if (n as f64) <= x {
+        // Upward recurrence from the j0/j1 closed forms is
+        // stable in this regime and avoids the Miller
+        // recurrence's ~x-step rounding accumulation
+        // (j_2(100 pi) was 7e-8 off after 346 steps).
+        let mut j_prev = x.sin() / x;
+        let mut j_cur = x.sin() / (x * x) - x.cos() / x;
+        for k in 1..n {
+            let j_next = (2 * k + 1) as f64 / x * j_cur - j_prev;
+            j_prev = j_cur;
+            j_cur = j_next;
+        }
+        let result = sign * j_cur;
+        return if result.is_finite() {
+            Some(result)
+        } else {
+            None
+        };
+    }
     // Start well above n and x so the downward recurrence has
     // converged by the time it reaches n.
     // Start above both n and x: capping the x term at 200
@@ -1461,9 +1482,13 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     let mut j_cur = 1.0; // j_k (unnormalised)
     let mut j_n = 0.0;
     let mut j_0 = 0.0;
+    let mut j_1 = 0.0;
     for k in (0..=start).rev() {
         if k == n {
             j_n = j_cur;
+        }
+        if k == 1 {
+            j_1 = j_cur;
         }
         if k == 0 {
             j_0 = j_cur;
@@ -1477,12 +1502,20 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
             j_cur *= 1e-200;
             j_next *= 1e-200;
             j_n *= 1e-200;
+            j_1 *= 1e-200;
         }
     }
-    if j_0 == 0.0 || !j_0.is_finite() {
+    let j0_true = x.sin() / x;
+    let j1_true = x.sin() / (x * x) - x.cos() / x;
+    let (ref_unnorm, ref_true) = if j0_true.abs() >= j1_true.abs() {
+        (j_0, j0_true)
+    } else {
+        (j_1, j1_true)
+    };
+    if ref_unnorm == 0.0 || !ref_unnorm.is_finite() {
         return None;
     }
-    let result = sign * j_n / j_0 * (x.sin() / x);
+    let result = sign * j_n * (ref_true / ref_unnorm);
     if result.is_finite() {
         Some(result)
     } else {

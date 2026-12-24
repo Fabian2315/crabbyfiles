@@ -1647,12 +1647,18 @@ pub fn mmck_queue(lambda: f64, mu: f64, servers: u32, capacity: u32) -> Option<Q
     } else {
         (a.floor() as usize).min(capacity)
     };
-    let (mut total, mut system_sum, mut busy_sum, mut wait_sum) = (0.0, 0.0, 0.0, 0.0);
+    let (mut total, mut system_sum, mut busy_sum, mut wait_sum, mut queue_sum) =
+        (0.0, 0.0, 0.0, 0.0, 0.0);
     let (mut empty_weight, mut blocked_weight) = (0.0, 0.0);
     let mut add = |n: usize, w: f64| {
         total += w;
         system_sum += n as f64 * w;
         busy_sum += n.min(servers) as f64 * w;
+        // Queue sum accumulated directly: mean_system -
+        // mean_busy cancelled to 0 at tiny load (both round
+        // to a = lambda/mu), reporting an empty queue/wait
+        // although the queue is ~a^(c+1)-scale representable.
+        queue_sum += n.saturating_sub(servers) as f64 * w;
         if n >= servers {
             wait_sum += w;
         }
@@ -1686,7 +1692,7 @@ pub fn mmck_queue(lambda: f64, mu: f64, servers: u32, capacity: u32) -> Option<Q
     // when blocking rounds to 1 at high load, reporting
     // zero sojourn/wait for a permanently full system.
     let lambda_eff = mu * mean_busy;
-    let mean_queue = mean_system - mean_busy;
+    let mean_queue = queue_sum / total;
     let prob_wait = wait_sum / total;
     let m = QueueMetrics {
         utilization: a / servers as f64,

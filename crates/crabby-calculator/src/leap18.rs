@@ -531,6 +531,32 @@ pub fn fourier_wavenumbers(n: usize, period: f64) -> Option<Vec<f64>> {
     Some(k)
 }
 
+/// Scale for the Fourier helpers: the unscaled FFT DC bin
+/// overflowed on constant 1e308 signals (2e308 = inf),
+/// refusing a derivative of 0 / identity evolution. All
+/// four transforms are linear and scale-equivariant, so
+/// run them on u/scale and rescale the output.
+fn fourier_scale(u: &[f64]) -> f64 {
+    u.iter().fold(0.0f64, |s, v| s.max(v.abs()))
+}
+
+fn fourier_input(u: &[f64], scale: f64) -> Vec<Complex> {
+    if scale == 0.0 {
+        return u.iter().map(|_| Complex { re: 0.0, im: 0.0 }).collect();
+    }
+    u.iter()
+        .map(|&re| Complex {
+            re: re / scale,
+            im: 0.0,
+        })
+        .collect()
+}
+
+fn fourier_output(back: &[Complex], scale: f64) -> Option<Vec<f64>> {
+    let out: Vec<f64> = back.iter().map(|z| z.re * scale).collect();
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
 /// Spectral derivative of real samples on a uniform periodic
 /// grid: FFT, multiply by `i k`, inverse FFT. The Nyquist
 /// mode is zeroed (its derivative is not representable on the
@@ -546,7 +572,8 @@ pub fn fourier_spectral_derivative(u: &[f64], period: f64, order: usize) -> Opti
         return None;
     }
     let k = fourier_wavenumbers(n, period)?;
-    let input: Vec<Complex> = u.iter().map(|&re| Complex { re, im: 0.0 }).collect();
+    let scale = fourier_scale(u);
+    let input = fourier_input(u, scale);
     let mut spec = fft(&input, false)?;
     for j in 0..n {
         if j == n / 2 {
@@ -569,8 +596,7 @@ pub fn fourier_spectral_derivative(u: &[f64], period: f64, order: usize) -> Opti
         }
     }
     let back = fft(&spec, true)?;
-    let out: Vec<f64> = back.iter().map(|z| z.re).collect();
-    out.iter().all(|v| v.is_finite()).then_some(out)
+    fourier_output(&back, scale)
 }
 
 /// Exact evolution of the periodic heat equation
@@ -589,7 +615,8 @@ pub fn fourier_heat_evolve(u: &[f64], period: f64, alpha: f64, t: f64) -> Option
         return None;
     }
     let k = fourier_wavenumbers(n, period)?;
-    let input: Vec<Complex> = u.iter().map(|&re| Complex { re, im: 0.0 }).collect();
+    let scale = fourier_scale(u);
+    let input = fourier_input(u, scale);
     let mut spec = fft(&input, false)?;
     for j in 0..n {
         // alpha * k^2 can overflow, and inf * t(=0) is NaN:
@@ -607,8 +634,7 @@ pub fn fourier_heat_evolve(u: &[f64], period: f64, alpha: f64, t: f64) -> Option
         };
     }
     let back = fft(&spec, true)?;
-    let out: Vec<f64> = back.iter().map(|z| z.re).collect();
-    out.iter().all(|v| v.is_finite()).then_some(out)
+    fourier_output(&back, scale)
 }
 
 /// Exact evolution of the periodic advection equation
@@ -625,7 +651,8 @@ pub fn fourier_advection_evolve(u: &[f64], period: f64, speed: f64, t: f64) -> O
         return None;
     }
     let k = fourier_wavenumbers(n, period)?;
-    let input: Vec<Complex> = u.iter().map(|&re| Complex { re, im: 0.0 }).collect();
+    let scale = fourier_scale(u);
+    let input = fourier_input(u, scale);
     let mut spec = fft(&input, false)?;
     for j in 0..n {
         let phase = -speed * k[j] * t;
@@ -639,8 +666,7 @@ pub fn fourier_advection_evolve(u: &[f64], period: f64, speed: f64, t: f64) -> O
         }
     }
     let back = fft(&spec, true)?;
-    let out: Vec<f64> = back.iter().map(|z| z.re).collect();
-    out.iter().all(|v| v.is_finite()).then_some(out)
+    fourier_output(&back, scale)
 }
 
 /// Exponential spectral filter: mode `k` is multiplied by
@@ -659,7 +685,8 @@ pub fn fourier_exponential_filter(u: &[f64], strength: f64, power: f64) -> Optio
     if !strength.is_finite() || strength < 0.0 || !power.is_finite() || power <= 0.0 {
         return None;
     }
-    let input: Vec<Complex> = u.iter().map(|&re| Complex { re, im: 0.0 }).collect();
+    let scale = fourier_scale(u);
+    let input = fourier_input(u, scale);
     let mut spec = fft(&input, false)?;
     let kmax = (n / 2) as f64;
     for j in 0..n {
@@ -671,8 +698,7 @@ pub fn fourier_exponential_filter(u: &[f64], strength: f64, power: f64) -> Optio
         };
     }
     let back = fft(&spec, true)?;
-    let out: Vec<f64> = back.iter().map(|z| z.re).collect();
-    out.iter().all(|v| v.is_finite()).then_some(out)
+    fourier_output(&back, scale)
 }
 
 /// Solve the periodic Poisson equation `-u'' = f` spectrally
@@ -3839,13 +3865,36 @@ pub fn cir_path(
         return Some(path);
     }
     let decay = (-kappa * dt).exp();
-    let c = sigma * sigma * (1.0 - decay) / (4.0 * kappa);
-    let d = 4.0 * kappa * theta / (sigma * sigma);
+    // -expm1: 1 - exp(-kappa dt) rounded to 0 at
+    // kappa dt = 1e-17, refusing a valid tiny step.
+    // Scaled: sigma^2 over/underflowed at extreme sigma
+    // although c and d are representable.
+    let one_minus_decay = -(-kappa * dt).exp_m1();
+    let sf = crate::numeric::ScaledFloat::from_f64;
+    let sigma2 = sf(sigma).mul(sf(sigma));
+    let c = sigma2
+        .mul(sf(one_minus_decay))
+        .div(sf(kappa))
+        .div(sf(4.0))
+        .to_f64()
+        .unwrap_or(f64::NAN);
+    let d = sf(kappa)
+        .mul(sf(theta))
+        .mul(sf(4.0))
+        .div(sigma2)
+        .to_f64()
+        .unwrap_or(f64::NAN);
     if !c.is_finite() || c <= 0.0 || !d.is_finite() || d <= 0.0 {
         return None;
     }
     for _ in 0..steps {
-        let lambda = 4.0 * kappa * decay * x / (sigma * sigma * (1.0 - decay));
+        let lambda = sf(kappa)
+            .mul(sf(decay))
+            .mul(sf(x))
+            .mul(sf(4.0))
+            .div(sigma2.mul(sf(one_minus_decay)))
+            .to_f64()
+            .unwrap_or(f64::NAN);
         if !lambda.is_finite() || lambda < 0.0 {
             return None;
         }

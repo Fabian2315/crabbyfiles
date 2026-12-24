@@ -72,9 +72,13 @@ pub fn digamma(x: f64) -> Option<f64> {
         return None;
     }
     if x < 0.0 {
-        // psi(1-x) - psi(x) = pi cot(pi x)
+        // psi(1-x) - psi(x) = pi cot(pi x). Reduce x mod 1
+        // first (exact by Sterbenz near poles): forming
+        // pi*x at x = -2^51 - 1/2 rounded by ~1 rad, so
+        // cot read ~1 instead of 0.
         let reflected = digamma(1.0 - x)?;
-        let cot = 1.0 / (std::f64::consts::PI * x).tan();
+        let frac = x - x.round();
+        let cot = 1.0 / (std::f64::consts::PI * frac).tan();
         return fin(reflected - std::f64::consts::PI * cot);
     }
     let mut acc = 0.0;
@@ -102,7 +106,10 @@ pub fn trigamma(x: f64) -> Option<f64> {
     }
     if x < 0.0 {
         let reflected = trigamma(1.0 - x)?;
-        let s = (std::f64::consts::PI * x).sin();
+        // sin^2(pi x) = sin^2(pi frac); reduce mod 1 first
+        // (see digamma).
+        let frac = x - x.round();
+        let s = (std::f64::consts::PI * frac).sin();
         if s == 0.0 {
             return None;
         }
@@ -240,22 +247,54 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
     None
 }
 
+/// ln Gamma(1 + t) for small t by its Taylor series
+/// (-gamma t + zeta(2) t^2/2 - zeta(3) t^3/3 + ...): the
+/// Lanczos lgamma carries ~1e-15 absolute error near 1,
+/// which swamps a CDF of ~1e-7 formed as -expm1 of a log
+/// complement built from -lgamma(b + 1) with b ~ 5e-9.
+fn ln_gamma_1p_small(t: f64) -> Option<f64> {
+    if t < 0.01 {
+        // Euler-Mascheroni and zeta(2..5) to f64 precision.
+        const GAMMA: f64 = 0.577_215_664_901_532_9;
+        const Z2: f64 = 1.644_934_066_848_226_4;
+        const Z3: f64 = 1.202_056_903_159_594_2;
+        const Z4: f64 = 1.082_323_233_711_138_2;
+        const Z5: f64 = 1.036_927_755_143_37;
+        Some(t * (-GAMMA + t * (Z2 / 2.0 + t * (-Z3 / 3.0 + t * (Z4 / 4.0 - t * Z5 / 5.0)))))
+    } else {
+        lgamma(1.0 + t).ok()
+    }
+}
+
 /// Regularized incomplete beta I_x(a, b) in [0, 1] — the beta
 /// distribution CDF and the kernel of the t/F/binomial CDFs.
 pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
-    if !(x.is_finite() && a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
+    regularized_incomplete_beta_xy(x, 1.0 - x, a, b)
+}
+
+/// I_x(a, b) with y = 1 - x supplied separately. Composite
+/// callers (F CDF, Student-t CDF) form x from a ratio that
+/// rounds to exactly 1 when y is tiny, although b << 1 piles
+/// beta mass within y of 1 without reaching it: f_cdf(1,
+/// 1e8, 1e-8) read 1 instead of 9.27e-8, and student_t_cdf
+/// at tiny t read exactly 0.5. Here every 1 - x is the
+/// caller's accurate y, ln x goes through ln1p(-y), and the
+/// upper-side value is -expm1(ln complement) so a tiny CDF
+/// next to a complement of ~1 keeps its digits.
+pub(crate) fn regularized_incomplete_beta_xy(x: f64, y: f64, a: f64, b: f64) -> Option<f64> {
+    if !(x.is_finite() && y.is_finite() && a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
         return None;
     }
-    if !(0.0..=1.0).contains(&x) {
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
         return None;
     }
     if x == 0.0 {
         return Some(0.0);
     }
-    if x == 1.0 {
+    if y == 0.0 {
         return Some(1.0);
     }
-    if a == b && x == 0.5 {
+    if a == b && x == y {
         // Exact by symmetry; the general route loses this
         // to lgamma cancellation at large shapes.
         return Some(0.5);
@@ -264,9 +303,14 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
         // Both shapes huge: the distribution is a step at its
         // mean at f64 resolution (sd ~ 1e-154, far below the
         // spacing of x near the mean), and the continued
-        // fraction's a + b terms are inf/inf = NaN.
-        let mean = 1.0 / (1.0 + b / a);
-        return Some(if x < mean {
+        // fraction's a + b terms are inf/inf = NaN. Compare
+        // against the mean/q in ratio form so a y far below
+        // the x grid still lands on the right side.
+        let m = a.max(b);
+        let (as_, bs) = (a / m, b / m);
+        let ss = as_ + bs;
+        let (mean, q) = (as_ / ss, bs / ss);
+        return Some(if y > q {
             0.0
         } else if x > mean {
             1.0
@@ -294,11 +338,18 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
         if !(sd > 0.0) {
             return None;
         }
-        let z = (x - mean) / sd;
+        // x - mean formed from whichever side is accurate:
+        // near mean ~ 1 the x grid is coarser than sd.
+        let dx = if mean <= 0.5 { x - mean } else { q - y };
+        let z = dx / sd;
         if z > 10.0 {
             return Some(1.0);
         }
-        if z < -10.0 {
+        if z < -38.0 {
+            // Phi(-38) is subnormal; past it the CDF
+            // underflows f64. The old -10 clamp zeroed
+            // representable tails (z = -12 is 1.78e-33 and
+            // the expansion is accurate there).
             return Some(0.0);
         }
         let inv = 1.0 / a + 1.0 / b;
@@ -312,28 +363,57 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
             - phi * (gamma1 / 6.0 * he2 + gamma2 / 24.0 * he3 + gamma1 * gamma1 / 72.0 * he5);
         return fin(value.clamp(0.0, 1.0));
     }
-    // Log-space front factor: exp(ln_front) underflows to 0
-    // for tiny shapes (ibeta(0.5, 5e-324, 5e-324) is 0.5, but
-    // the front factor is ~2.5e-324 and the continued
-    // fraction / a term that rescues it is ~1/a).
-    let ln_front = if a.min(b) >= 32.0 {
-        // Stirling form with the huge cancelling terms
-        // combined analytically:
-        //   a ln(xs/a) + b ln((1-x)s/b) + (1/2) ln(ab/(2 pi s))
-        //   - (1/12)(1/a + 1/b - 1/s) + (1/360)(1/a^3 + ...)
-        // where s = a + b. The direct lgamma difference
-        // carries ~1e-7 absolute error at a = b = 1e8,
-        // which lands straight in the CDF. fma keeps
-        // xs - a exact when x is near the mean.
-        let s = a + b;
-        let term = |shape: f64, d: f64| shape * (d / shape).ln_1p();
-        term(a, x.mul_add(s, -a))
-            + term(b, (1.0 - x).mul_add(s, -b))
-            + 0.5 * (a.ln() + b.ln() - s.ln() - (2.0 * std::f64::consts::PI).ln())
-            - (1.0 / a + 1.0 / b - 1.0 / s) / 12.0
-            + (1.0 / (a * a * a) + 1.0 / (b * b * b) - 1.0 / (s * s * s)) / 360.0
-    } else {
-        -ln_beta(a, b)? + a * x.ln() + b * (1.0 - x).ln()
+    // ln x / ln y without the rounding of the complement.
+    let ln_x = if y < 0.5 { (-y).ln_1p() } else { x.ln() };
+    let ln_y = if x < 0.5 { (-x).ln_1p() } else { y.ln() };
+    // Log-space front factor minus ln(shape), for the side
+    // being evaluated: exp(ln_front) underflows to 0 for
+    // tiny shapes (ibeta(0.5, 5e-324, 5e-324) is 0.5, but the
+    // front factor is ~2.5e-324 and the continued fraction /
+    // a term that rescues it is ~1/a), and -ln_beta - ln(b)
+    // cancels ~19-magnitude terms when b is tiny (the F CDF
+    // case above), so combine it as -lgamma(b + 1) + b ln a
+    // through ln_beta's small-parameter expansion.
+    let ln_front_minus = |shape: f64| -> Option<f64> {
+        if a.min(b) >= 32.0 {
+            // Stirling form with the huge cancelling terms
+            // combined analytically:
+            //   a ln(xs/a) + b ln(ys/b) + (1/2) ln(ab/(2 pi s))
+            //   - (1/12)(1/a + 1/b - 1/s) + (1/360)(1/a^3 + ...)
+            // where s = a + b. The direct lgamma difference
+            // carries ~1e-7 absolute error at a = b = 1e8,
+            // which lands straight in the CDF. d_b = ys - b
+            // by fma (d_a = -d_b exactly) keeps xs - a exact
+            // when x is near the mean without forming x from
+            // the rounded complement.
+            let s = a + b;
+            let d_b = y.mul_add(s, -b);
+            let term = |shape: f64, d: f64| shape * (d / shape).ln_1p();
+            Some(
+                term(a, -d_b)
+                    + term(b, d_b)
+                    + 0.5 * (a.ln() + b.ln() - s.ln() - (2.0 * std::f64::consts::PI).ln())
+                    - (1.0 / a + 1.0 / b - 1.0 / s) / 12.0
+                    + (1.0 / (a * a * a) + 1.0 / (b * b * b) - 1.0 / (s * s * s)) / 360.0
+                    - shape.ln(),
+            )
+        } else if shape == b && b <= 1e3 && a > 1e6 {
+            Some(
+                -ln_gamma_1p_small(b)? + b * a.ln() + b * (b - 1.0) / (2.0 * a)
+                    - b * (b - 1.0) * (2.0 * b - 1.0) / (12.0 * a * a)
+                    + a * ln_x
+                    + b * ln_y,
+            )
+        } else if shape == a && a <= 1e3 && b > 1e6 {
+            Some(
+                -ln_gamma_1p_small(a)? + a * b.ln() + a * (a - 1.0) / (2.0 * b)
+                    - a * (a - 1.0) * (2.0 * a - 1.0) / (12.0 * b * b)
+                    + a * ln_x
+                    + b * ln_y,
+            )
+        } else {
+            Some(-ln_beta(a, b)? + a * ln_x + b * ln_y - shape.ln())
+        }
     };
     // Use the continued fraction on whichever side converges fast.
     let value = if x < (a + 1.0) / (a + b + 2.0) {
@@ -341,13 +421,20 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
         if !(cf > 0.0) {
             return None;
         }
-        (ln_front + cf.ln() - a.ln()).exp()
+        (ln_front_minus(a)? + cf.ln()).exp()
     } else {
-        let cf = beta_continued_fraction(b, a, 1.0 - x)?;
+        let cf = beta_continued_fraction(b, a, y)?;
         if !(cf > 0.0) {
             return None;
         }
-        1.0 - (ln_front + cf.ln() - b.ln()).exp()
+        let ln_complement = ln_front_minus(b)? + cf.ln();
+        if ln_complement > -1.0 {
+            // Complement near 1: 1 - exp(ln_complement)
+            // cancels the tiny CDF away.
+            -ln_complement.exp_m1()
+        } else {
+            1.0 - ln_complement.exp()
+        }
     };
     fin(value.clamp(0.0, 1.0))
 }
@@ -368,6 +455,38 @@ fn wilson_hilferty_z(a: f64, x: f64) -> f64 {
         ratio.cbrt() - 1.0
     };
     3.0 * a.sqrt() * (cube_root_minus_one + 1.0 / (9.0 * a))
+}
+
+/// ln front factor `-x + a ln x - lgamma(a)` (or with
+/// `lgamma(a + 1)` when `plus_one`), Stirling-combined for
+/// large a: the direct form cancels terms ~a ln a (at
+/// a = 9e6, ~1.4e8) down to O(1), losing ~8 digits.
+/// With lgamma(a) = (a - 1/2) ln a - a + (1/2) ln(2 pi)
+/// + 1/(12a) - 1/(360 a^3) + ... the exponent is
+/// -(x - a) + a ln(x/a) + (1/2) ln a - (1/2) ln(2 pi)
+/// - 1/(12a) + 1/(360 a^3), and a ln(x/a) goes through
+/// ln_1p((x-a)/a) near x = a.
+fn ln_gamma_front(a: f64, x: f64, plus_one: bool) -> Option<f64> {
+    if a >= 256.0 {
+        let d = x - a;
+        let a_ln_ratio = if (0.5..=2.0).contains(&(x / a)) {
+            a * (d / a).ln_1p()
+        } else {
+            a * (x.ln() - a.ln())
+        };
+        let mut v = -d + a_ln_ratio + 0.5 * a.ln()
+            - 0.5 * (2.0 * std::f64::consts::PI).ln()
+            - 1.0 / (12.0 * a)
+            + 1.0 / (360.0 * a * a * a);
+        if plus_one {
+            v -= a.ln();
+        }
+        Some(v)
+    } else if plus_one {
+        Some(-x + a * x.ln() - lgamma(a + 1.0).ok()?)
+    } else {
+        Some(-x + a * x.ln() - lgamma(a).ok()?)
+    }
 }
 
 /// Regularized lower incomplete gamma P(a, x) in [0, 1] — the
@@ -397,15 +516,26 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
         let mut ap = a;
         let mut sum = 1.0;
         let mut delta = 1.0;
-        for _ in 0..10_000 {
+        // Terms needed grow as O(sqrt(a)) near x = a: the
+        // flat 10_000 cap silently truncated at a = 9.9e6
+        // (just below the Wilson-Hilferty switch), returning
+        // a partial sum 1.5e-3 low. Scale the cap and refuse
+        // rather than return an unconverged sum.
+        let cap = 10_000 + (24.0 * a.sqrt()) as usize;
+        let mut converged = false;
+        for _ in 0..cap {
             ap += 1.0;
             delta *= x / ap;
             sum += delta;
             if delta.abs() < sum.abs() * 1e-16 {
+                converged = true;
                 break;
             }
         }
-        let value = sum * (-x + a * x.ln() - lgamma(a + 1.0).ok()?).exp();
+        if !converged {
+            return None;
+        }
+        let value = sum * ln_gamma_front(a, x, true)?.exp();
         fin(value.clamp(0.0, 1.0))
     } else {
         Some(1.0 - regularized_gamma_q_cf(a, x)?)
@@ -419,7 +549,11 @@ fn regularized_gamma_q_cf(a: f64, x: f64) -> Option<f64> {
     let mut d = if b.abs() < TINY { TINY } else { b };
     d = 1.0 / d;
     let mut h = d;
-    for i in 1..=10_000usize {
+    // Same O(sqrt(a)) iteration growth as the series route;
+    // refuse unconverged rather than return a partial CF.
+    let cap = 10_000 + (24.0 * a.sqrt()) as usize;
+    let mut converged = false;
+    for i in 1..=cap {
         let i = i as f64;
         let an = -i * (i - a);
         b += 2.0;
@@ -435,10 +569,14 @@ fn regularized_gamma_q_cf(a: f64, x: f64) -> Option<f64> {
         let delta = d * c;
         h *= delta;
         if (delta - 1.0).abs() < 1e-16 {
+            converged = true;
             break;
         }
     }
-    let value = (-x + a * x.ln() - lgamma(a).ok()?).exp() * h;
+    if !converged {
+        return None;
+    }
+    let value = ln_gamma_front(a, x, false)?.exp() * h;
     fin(value.clamp(0.0, 1.0))
 }
 
@@ -514,6 +652,27 @@ pub fn lambert_w_branch(x: f64, branch: i32) -> Option<f64> {
         }
         _ => return None,
     };
+    if branch == -1 && x > -0.3 {
+        // Small |x|: exp(w) underflows (w < -745 at the
+        // smallest subnormal x) and the absolute residual
+        // |w e^w - x| < 1e-16 passed immediately, returning
+        // the uncorrected asymptotic start (8e-4 off at
+        // x = -1e-30). Iterate the log equation
+        // w + ln(-w) = ln(-x) instead.
+        let ln_neg_x = (-x).ln();
+        for _ in 0..100 {
+            let f = w + (-w).ln() - ln_neg_x;
+            let step = f / (1.0 + 1.0 / w);
+            w -= step;
+            // 1e-15, not 1e-16: f itself rounds at ~1e-15
+            // for |w| ~ 3.6, so a tighter step tolerance
+            // oscillates and never triggers.
+            if step.abs() <= 1e-15 * (1.0 + w.abs()) {
+                return fin(w);
+            }
+        }
+        return None;
+    }
     for _ in 0..100 {
         let ew = w.exp();
         if !ew.is_finite() {
@@ -3001,7 +3160,22 @@ pub fn triangle_angles_sss(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64)> {
     if sc.cmp_abs(sa.sub(sb)) != std::cmp::Ordering::Greater {
         return None; // degenerate / impossible
     }
-    let angle = |opp: f64, x: f64, y: f64| {
+    // u + v - w (all positive, result positive by the
+    // triangle inequality) with the larger of u/v minus w
+    // first: forming u + v first rounded the small side
+    // away ((1e16 + 1) - 1e16 = 0), zeroing every angle of
+    // the needle (1e16, 1e16, 1). max(u, v) > w/2 whenever
+    // the result is positive, so that subtraction is exact
+    // by Sterbenz when it matters.
+    let tri_sum = |u: ScaledFloat, v: ScaledFloat, w: ScaledFloat| {
+        let (big, small) = if u.cmp_abs(v) == std::cmp::Ordering::Less {
+            (v, u)
+        } else {
+            (u, v)
+        };
+        big.sub(w).add(small)
+    };
+    let angle = |opp: f64, x: f64, y: f64| -> Option<f64> {
         let (so, sx, sy) = (
             ScaledFloat::from_f64(opp),
             ScaledFloat::from_f64(x),
@@ -3010,25 +3184,21 @@ pub fn triangle_angles_sss(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64)> {
         // sin(A/2) = sqrt((s-x)(s-y)/(xy)),
         // cos(A/2) = sqrt(s(s-opp)/(xy)), s = (opp+x+y)/2;
         // the common 1/2 factors cancel in atan2.
-        let sin_half = sx
-            .add(so)
-            .sub(sy)
-            .mul(sy.add(so).sub(sx))
+        let sin_half = tri_sum(so, sy, sx)
+            .mul(tri_sum(so, sx, sy))
             .div(sx.mul(sy))
             .sqrt()
-            .to_f64()
-            .unwrap_or(0.0);
+            .to_f64()?;
         let cos_half = so
             .add(sx)
             .add(sy)
-            .mul(sx.add(sy).sub(so))
+            .mul(tri_sum(sx, sy, so))
             .div(sx.mul(sy))
             .sqrt()
-            .to_f64()
-            .unwrap_or(0.0);
-        2.0 * sin_half.atan2(cos_half)
+            .to_f64()?;
+        Some(2.0 * sin_half.atan2(cos_half))
     };
-    let angles = (angle(a, b, c), angle(b, a, c), angle(c, a, b));
+    let angles = (angle(a, b, c)?, angle(b, a, c)?, angle(c, a, b)?);
     if [angles.0, angles.1, angles.2].iter().all(|v| v.is_finite()) {
         Some(angles)
     } else {
@@ -4010,63 +4180,154 @@ pub fn cubic_roots(a: f64, b: f64, c: f64, d: f64) -> Option<Vec<Complex>> {
     if !(a != 0.0 && [a, b, c, d].iter().all(|v| v.is_finite())) {
         return None;
     }
+    // Everything in scaled arithmetic: b/a overflowed for
+    // (1e-300, 0, 0, -1e300) (roots 1e200 and pair), the
+    // discriminant (q/2)^2 + (p/3)^3 overflowed to inf for
+    // x^3 - 1e16 x^2 + x, and the verification Horner
+    // overflowed for x^3 - 1e300 x (roots 0, +/-1e150) —
+    // all refused although every root is representable.
+    let sf = ScaledFloat::from_f64;
+    let (sa, sb, sc, sd) = (sf(a), sf(b), sf(c), sf(d));
     // Normalize and depress: t = x - B/3, t^3 + p t + q = 0.
-    let (b, c, d) = (b / a, c / a, d / a);
-    if ![b, c, d].iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let p = c - b * b / 3.0;
-    let q = 2.0 * b.powi(3) / 27.0 - b * c / 3.0 + d;
-    let shift = b / 3.0;
-    let discriminant = (q / 2.0).powi(2) + (p / 3.0).powi(3);
-    let mut roots = Vec::with_capacity(3);
-    if discriminant > 0.0 {
+    let (b1, c1, d1) = (sb.div(sa), sc.div(sa), sd.div(sa));
+    let p = c1.sub(b1.mul(b1).div_f64(3.0));
+    let q = b1
+        .mul(b1)
+        .mul(b1)
+        .mul_f64(2.0 / 27.0)
+        .sub(b1.mul(c1).div_f64(3.0))
+        .add(d1);
+    let shift = b1.div_f64(3.0);
+    let discriminant = q
+        .div_f64(2.0)
+        .mul(q.div_f64(2.0))
+        .add(p.div_f64(3.0).mul(p.div_f64(3.0)).mul(p.div_f64(3.0)));
+    // Roots as scaled (re, im) pairs.
+    let zero = ScaledFloat::zero();
+    let mut roots: Vec<(ScaledFloat, ScaledFloat)> = Vec::with_capacity(3);
+    if !discriminant.is_negative() && !discriminant.is_zero() {
         let sqrt_disc = discriminant.sqrt();
-        let u = (-q / 2.0 + sqrt_disc).cbrt();
-        let v = (-q / 2.0 - sqrt_disc).cbrt();
-        let real = u + v - shift;
-        // Complex pair: -(u+v)/2 - shift +/- i (u-v) sqrt(3)/2.
-        let pair_re = -(u + v) / 2.0 - shift;
-        let pair_im = (u - v) * 3.0f64.sqrt() / 2.0;
-        roots.push(Complex::new(real, 0.0)?);
-        roots.push(Complex::new(pair_re, pair_im)?);
-        roots.push(Complex::new(pair_re, -pair_im)?);
-    } else if p == 0.0 {
+        let t1 = q.div_f64(-2.0).add(sqrt_disc);
+        let t2 = q.div_f64(-2.0).sub(sqrt_disc);
+        // Cube root of the larger-magnitude term; the other
+        // factor from u v = -p/3 (no cancellation).
+        let (big, small) = if t1.cmp_abs(t2) == std::cmp::Ordering::Less {
+            (t2, t1)
+        } else {
+            (t1, t2)
+        };
+        let u = big.cbrt();
+        let v = if u.is_zero() {
+            small.cbrt()
+        } else {
+            p.div(u).div_f64(-3.0)
+        };
+        let sum = u.add(v);
+        roots.push((sum.sub(shift), zero));
+        let pair_re = sum.div_f64(-2.0).sub(shift);
+        let pair_im = u.sub(v).mul_f64(3.0f64.sqrt() / 2.0).abs();
+        roots.push((pair_re, pair_im));
+        roots.push((pair_re, pair_im.neg()));
+    } else if p.is_zero() {
         // Triple root (q must also be 0 here).
-        let r = -shift;
         for _ in 0..3 {
-            roots.push(Complex::new(r, 0.0)?);
+            roots.push((shift.neg(), zero));
         }
     } else {
         // Three real roots: trigonometric form.
-        let m = 2.0 * (-p / 3.0).sqrt();
+        let m = p.div_f64(-3.0).sqrt().mul_f64(2.0);
         // cos(3 theta) = (3q)/(2p) * sqrt(-3/p)
-        let cos3 = ((3.0 * q) / (2.0 * p) * (-3.0 / p).sqrt()).clamp(-1.0, 1.0);
+        let cos3 = q
+            .mul_f64(3.0)
+            .div(p.mul_f64(2.0))
+            .mul(p.div_f64(-3.0).sqrt().div(p.div_f64(-3.0)))
+            .to_f64()
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0);
         let theta = cos3.acos() / 3.0;
         for k in 0..3 {
-            let t = m * (theta - 2.0 * std::f64::consts::PI * k as f64 / 3.0).cos();
-            roots.push(Complex::new(t - shift, 0.0)?);
+            let t = m.mul_f64((theta - 2.0 * std::f64::consts::PI * k as f64 / 3.0).cos());
+            roots.push((t.sub(shift), zero));
         }
     }
-    // Verify each root actually (nearly) zeroes the polynomial,
-    // scaled by coefficient magnitude; refuse garbage.
-    let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs()).max(1.0);
-    for root in &roots {
-        let (re, im) = (root.re, root.im);
-        // Evaluate x^3 + b x^2 + c x + d in complex arithmetic.
-        let x2_re = re * re - im * im;
-        let x2_im = 2.0 * re * im;
-        let x3_re = x2_re * re - x2_im * im;
-        let x3_im = x2_re * im + x2_im * re;
-        let val_re = x3_re + b * x2_re + c * re + d;
-        let val_im = x3_im + b * x2_im + c * im;
-        let magnitude = val_re.hypot(val_im);
-        let tolerance = 1e-6 * scale * (1.0 + re.hypot(im).powi(3));
-        if !magnitude.is_finite() || magnitude > tolerance {
+    // Newton polish in scaled complex arithmetic: Cardano /
+    // trig roots lose small roots to cancellation against
+    // the shift (roots 0 and 1e-16 next to 1e16 both read
+    // ~0.1), and the polish recovers them. A polished root
+    // is kept only when its term-scaled residual improves.
+    type Sc = (ScaledFloat, ScaledFloat);
+    let cmul = |x: Sc, y: Sc| -> Sc {
+        (
+            x.0.mul(y.0).sub(x.1.mul(y.1)),
+            x.0.mul(y.1).add(x.1.mul(y.0)),
+        )
+    };
+    let cadd = |x: Sc, y: Sc| -> Sc { (x.0.add(y.0), x.1.add(y.1)) };
+    let eval = |z: Sc| -> Sc {
+        // ((a z + b) z + c) z + d
+        let acc = cadd(cmul((sa, zero), z), (sb, zero));
+        let acc = cadd(cmul(acc, z), (sc, zero));
+        cadd(cmul(acc, z), (sd, zero))
+    };
+    let deriv = |z: Sc| -> Sc {
+        // (3a z + 2b) z + c
+        let acc = cadd(cmul((sa.mul_f64(3.0), zero), z), (sb.mul_f64(2.0), zero));
+        cadd(cmul(acc, z), (sc, zero))
+    };
+    let residual = |z: Sc| -> f64 {
+        // |f(z)| / max_j |coeff_j z^j|, scaled throughout.
+        let f = eval(z);
+        let f_abs = f.0.mul(f.0).add(f.1.mul(f.1)).sqrt();
+        let z_abs = z.0.mul(z.0).add(z.1.mul(z.1)).sqrt();
+        let mut scale = sd.abs();
+        let mut power = z_abs;
+        for coeff in [sc, sb, sa] {
+            let term = coeff.abs().mul(power);
+            if term.cmp_abs(scale) == std::cmp::Ordering::Greater {
+                scale = term;
+            }
+            power = power.mul(z_abs);
+        }
+        if scale.is_zero() {
+            return 0.0;
+        }
+        f_abs.div(scale).to_f64().unwrap_or(f64::INFINITY)
+    };
+    let mut out = Vec::with_capacity(3);
+    for root in roots {
+        let before = residual(root);
+        let mut z = root;
+        for _ in 0..100 {
+            let f = eval(z);
+            if f.0.is_zero() && f.1.is_zero() {
+                break;
+            }
+            let fp = deriv(z);
+            let denom = fp.0.mul(fp.0).add(fp.1.mul(fp.1));
+            if denom.is_zero() {
+                break;
+            }
+            // step = f / f'
+            let step = (
+                f.0.mul(fp.0).add(f.1.mul(fp.1)).div(denom),
+                f.1.mul(fp.0).sub(f.0.mul(fp.1)).div(denom),
+            );
+            z = (z.0.sub(step.0), z.1.sub(step.1));
+            let step_abs = step.0.mul(step.0).add(step.1.mul(step.1)).sqrt();
+            let z_abs = z.0.mul(z.0).add(z.1.mul(z.1)).sqrt();
+            if step_abs.is_zero()
+                || step_abs.cmp_abs(z_abs.shifted(-50)) != std::cmp::Ordering::Greater
+            {
+                break;
+            }
+        }
+        let polished = if residual(z) <= before { z } else { root };
+        if residual(polished) > 1e-6 {
             return None;
         }
+        out.push(Complex::new(polished.0.to_f64()?, polished.1.to_f64()?)?);
     }
-    Some(roots)
+    Some(out)
 }
 
 /// Secant-method root of a closure from two starting guesses.

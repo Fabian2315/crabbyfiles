@@ -250,7 +250,8 @@ fn proof5_poisson_cdf_at_cap_boundary() {
         1e-9,
         "cdf",
     );
-    assert_eq!(poisson_pmf(1.0, 100_001), None);
+    // Past the former cap the KL form answers (underflow 0).
+    assert_eq!(poisson_pmf(1.0, 100_001), Some(0.0));
 }
 
 #[test]
@@ -465,8 +466,9 @@ fn proof5_durbin_watson_scale_invariant() {
 fn proof5_bomb_poisson_pmf_cap_checked_first() {
     use crate::analysis::poisson_pmf;
     // The ln-factorial sum ran over 2..=u32::MAX before the
-    // cap check: billions of ln evaluations to return None.
-    assert_eq!(poisson_pmf(1.0, u32::MAX), None);
+    // cap check: billions of ln evaluations. The KL form
+    // answers in O(1) (underflow to 0) instead of refusing.
+    assert_eq!(poisson_pmf(1.0, u32::MAX), Some(0.0));
 }
 
 #[test]

@@ -159,6 +159,47 @@ fn log_normal_cdf_scaled(z: crate::numeric::ScaledFloat) -> crate::numeric::Scal
     ))
 }
 
+/// Phi(d2 + sd) - Phi(d2) by composite Simpson on the pdf,
+/// in scaled arithmetic so a pdf past f64 underflow can
+/// still compensate a huge discounted term. Callers gate
+/// on sd < 0.25 and sd * |d2| < 1, the regime where the
+/// two price terms cancel (ATM tiny vol) and where the
+/// pdf varies slowly enough across panels for Simpson.
+fn scaled_cdf_diff(
+    d2: crate::numeric::ScaledFloat,
+    sd: crate::numeric::ScaledFloat,
+) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    let panels = 64usize;
+    let pdf = |z: ScaledFloat| {
+        exp_sf_scaled(
+            z.mul(z)
+                .mul_f64(-0.5)
+                .sub(ScaledFloat::from_f64(0.5 * std::f64::consts::TAU.ln())),
+        )
+    };
+    let mut sum = pdf(d2)?.add(pdf(d2.add(sd))?);
+    for i in 1..panels {
+        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+        let z = d2.add(sd.mul_f64(i as f64 / panels as f64));
+        sum = sum.add(pdf(z)?.mul_f64(weight));
+    }
+    Some(sum.mul(sd).div_f64(3.0 * panels as f64))
+}
+
+/// exp(ln_ratio) - 1 as a scaled float, expm1-accurate
+/// when the ratio is near 1 (the ATM case, where the
+/// difference form's (r - 1) N(d2) term must not round
+/// to 0).
+fn scaled_expm1(ln_ratio: crate::numeric::ScaledFloat) -> Option<crate::numeric::ScaledFloat> {
+    use crate::numeric::ScaledFloat;
+    if ln_ratio.cmp_abs(ScaledFloat::from_f64(0.5)) == std::cmp::Ordering::Less {
+        Some(ScaledFloat::from_f64(ln_ratio.to_f64()?.exp_m1()))
+    } else {
+        Some(exp_sf_scaled(ln_ratio)?.sub(ScaledFloat::from_f64(1.0)))
+    }
+}
+
 fn all_finite(xs: &[f64]) -> bool {
     xs.iter().all(|v| v.is_finite())
 }
@@ -1734,8 +1775,24 @@ pub fn care_solve(
     loop {
         let d = deriv(&p)?;
         let d_norm = d.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
-        let p_scale = p.iter().flatten().fold(1.0f64, |s, v| s.max(v.abs()));
-        if d_norm <= tol * p_scale && steps > 0 {
+        // No absolute floor (as in dare_solve): max(1, max|p|)
+        // made tol absolute and certified a gain 1e102 too
+        // small at q ~ 1e-200 scale after a single step. The
+        // derivative is scaled by the magnitudes of its own
+        // terms, not by max|p|: dP/dt / P is 1/timescale, so
+        // at timescale 1e100 that criterion certified a gain
+        // 8.7% high.
+        let p_scale = p.iter().flatten().fold(0.0f64, |s, v| s.max(v.abs()));
+        let term_scale = {
+            let atp = mat_mul(&at, &p)?;
+            let pa = mat_mul(&p, a)?;
+            let psp = mat_mul(&mat_mul(&p, &s_mat)?, &p)?;
+            [&atp, &pa, &psp, q]
+                .iter()
+                .flat_map(|m| m.iter().flatten())
+                .fold(0.0f64, |s, v| s.max(v.abs()))
+        };
+        if d_norm <= tol * term_scale && steps > 0 {
             let gain = lqr_gain_from_p(a, b, r, &p, false)?;
             let a_cl = closed_loop(a, b, &gain)?;
             let spectral = spectral_measure(&a_cl, false)?;
@@ -1767,7 +1824,13 @@ pub fn care_solve(
                     p = hf;
                     steps += 1;
                     if err < 1e-11 * p_scale {
-                        h = (h * 1.5).min(10.0);
+                        // No absolute h cap: a steady state at
+                        // timescale 1e100 (q ~ 1e-200) is
+                        // unreachable in the step cap with
+                        // h <= 10; the step-doubling error
+                        // test above guards accuracy/stability
+                        // and halves h on rejection.
+                        h = (h * 1.5).min(1e300);
                     }
                 } else {
                     h *= 0.5;
@@ -2161,19 +2224,44 @@ fn lognormal_payoff(
     // underflow compensate huge discounted terms).
     let term =
         |ln_disc: ScaledFloat, z: ScaledFloat| exp_sf_scaled(ln_disc.add(log_normal_cdf_scaled(z)));
-    let (price, delta) = match kind {
-        ExoticKind::Call => (
-            term(ln_disc_forward, d1_sf)?
+    // Difference form when total vol is small: the two
+    // log-form terms are ~disc_strike/2 each at-the-money
+    // and their difference is ~disc_strike * sd / sqrt(2 pi),
+    // so mantissa rounding swamped the price (Asian spot
+    // 1e16, vol 1e-12 read 0.6% high; black76 already had
+    // this form). With r = disc_forward / disc_strike:
+    // call = disc_strike [(r - 1) N(d2) + r (N(d1) - N(d2))],
+    // put  = disc_strike [(1 - r) N(-d1) + (N(d1) - N(d2))].
+    // Gated on sd * |d2| < 1: past that the terms no longer
+    // cancel and Simpson would not resolve the pdf.
+    let small_vol = sd.cmp_abs(sf(0.25)) == std::cmp::Ordering::Less
+        && sd.mul(d2_sf.abs()).cmp_abs(sf(1.0)) == std::cmp::Ordering::Less;
+    let price = if small_vol {
+        let cdf_diff = scaled_cdf_diff(d2_sf, sd)?;
+        let r_minus_1 = scaled_expm1(ln_disc_forward.sub(ln_disc_strike))?;
+        let bracket = match kind {
+            ExoticKind::Call => r_minus_1
+                .mul(term(sf(0.0), d2_sf)?)
+                .add(sf(1.0).add(r_minus_1).mul(cdf_diff)),
+            ExoticKind::Put => r_minus_1
+                .neg()
+                .mul(term(sf(0.0), d1_sf.neg())?)
+                .add(cdf_diff),
+        };
+        disc_strike.mul(bracket).to_f64()?
+    } else {
+        match kind {
+            ExoticKind::Call => term(ln_disc_forward, d1_sf)?
                 .sub(term(ln_disc_strike, d2_sf)?)
                 .to_f64()?,
-            term(ln_disc_forward.sub(sf(spot.ln())), d1_sf)?.to_f64()?,
-        ),
-        ExoticKind::Put => (
-            term(ln_disc_strike, d2_sf.neg())?
+            ExoticKind::Put => term(ln_disc_strike, d2_sf.neg())?
                 .sub(term(ln_disc_forward, d1_sf.neg())?)
                 .to_f64()?,
-            -term(ln_disc_forward.sub(sf(spot.ln())), d1_sf.neg())?.to_f64()?,
-        ),
+        }
+    };
+    let delta = match kind {
+        ExoticKind::Call => term(ln_disc_forward.sub(sf(spot.ln())), d1_sf)?.to_f64()?,
+        ExoticKind::Put => -term(ln_disc_forward.sub(sf(spot.ln())), d1_sf.neg())?.to_f64()?,
     };
     // Chain rule through mean_log(vol) and var_log(vol):
     // dP/dvol = disc * F * [pdf(d1) * sqrt(years*b)
@@ -2572,7 +2660,7 @@ pub fn vasicek_bond_price(
     // B itself cancels to 0, pricing exp(-rT) as 1.
     let x = kappa * years;
     let b = mean_reversion_b(kappa, years);
-    let (b_minus_t, c) = if x < 0.5 {
+    let (b_minus_t, sigma_part) = if x < 0.5 {
         // B - T = -T x (1/2 - x/6 + x^2/24 - ...),
         // C = 1/6 - x/8 + 7x^2/120 - x^3/48 + ...
         let bmt = -years
@@ -2585,21 +2673,31 @@ pub fn vasicek_bond_price(
                 + x * (7.0 / 120.0
                     + x * (-1.0 / 48.0
                         + x * (31.0 / 5040.0 + x * (-1.0 / 640.0 + x * 127.0 / 362_880.0)))));
-        (bmt, c)
+        let sigma_part = crate::numeric::ScaledFloat::from_f64(sigma)
+            .mul(crate::numeric::ScaledFloat::from_f64(sigma))
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul_f64(c)
+            .to_f64()?;
+        (bmt, sigma_part)
     } else {
+        // sigma^2 T^3 C with C = (1-beta)/(2x^2) - beta^2/(4x),
+        // beta = B/T, x = kappa T, regrouped as
+        // (sigma/kappa)^2 T [(1-beta)/2 - x beta^2/4]: at
+        // kappa = sigma = 1e308 both terms of C underflowed
+        // to 0 although A = 1/2 and the price is e^0.5.
         let beta = b / years;
-        (
-            b - years,
-            -(beta - 1.0) / (2.0 * x * x) - beta * beta / (4.0 * x),
-        )
+        let bracket = (1.0 - beta) / 2.0 - x * beta * beta / 4.0;
+        let ratio = crate::numeric::ScaledFloat::from_f64(sigma)
+            .div(crate::numeric::ScaledFloat::from_f64(kappa));
+        let sigma_part = ratio
+            .mul(ratio)
+            .mul(crate::numeric::ScaledFloat::from_f64(years))
+            .mul_f64(bracket)
+            .to_f64()?;
+        (b - years, sigma_part)
     };
-    let sigma_part = crate::numeric::ScaledFloat::from_f64(sigma)
-        .mul(crate::numeric::ScaledFloat::from_f64(sigma))
-        .mul(crate::numeric::ScaledFloat::from_f64(years))
-        .mul(crate::numeric::ScaledFloat::from_f64(years))
-        .mul(crate::numeric::ScaledFloat::from_f64(years))
-        .mul_f64(c)
-        .to_f64()?;
     ok((theta * b_minus_t + sigma_part - b * short_rate).exp())
 }
 
@@ -2799,7 +2897,22 @@ pub fn merton_credit(
         exp_sf_scaled(ln_coeff.add(log_normal_cdf_scaled(z)))
     };
     let debt_sf = term(ln_asset, d1_sf.neg())?.add(term(ln_disc_face, d2_sf)?);
-    let equity_sf = term(ln_asset, d1_sf)?.sub(term(ln_disc_face, d2_sf)?);
+    // Equity in difference form at small total vol, like
+    // the Asian payoff: asset = face = 100, vol 1e-12 has
+    // equity ~4e-11 from two ~50 terms.
+    let equity_sf = if s.cmp_abs(sf(0.25)) == std::cmp::Ordering::Less
+        && s.mul(d2_sf.abs()).cmp_abs(sf(1.0)) == std::cmp::Ordering::Less
+    {
+        let cdf_diff = scaled_cdf_diff(d2_sf, s)?;
+        let r_minus_1 = scaled_expm1(ln_asset.sub(ln_disc_face))?;
+        exp_sf_scaled(ln_disc_face)?.mul(
+            r_minus_1
+                .mul(term(sf(0.0), d2_sf)?)
+                .add(sf(1.0).add(r_minus_1).mul(cdf_diff)),
+        )
+    } else {
+        term(ln_asset, d1_sf)?.sub(term(ln_disc_face, d2_sf)?)
+    };
     let debt = debt_sf.to_f64()?;
     if !(debt > 0.0) {
         return None;
@@ -3204,16 +3317,37 @@ pub fn newsvendor_normal(
         0.0
     };
     if sd == 0.0 {
-        return Some(NewsvendorResult {
+        // Same finite invariant as the sd > 0 branch: this
+        // returned expected_profit = inf inside Some.
+        let result = NewsvendorResult {
             critical_fractile: fractile,
             order_quantity: mean.max(0.0),
             expected_sales: mean.max(0.0),
             expected_leftover: 0.0,
             expected_shortage: 0.0,
             expected_profit: (price - cost) * mean.max(0.0),
-        });
+        };
+        return [
+            result.critical_fractile,
+            result.order_quantity,
+            result.expected_sales,
+            result.expected_leftover,
+            result.expected_shortage,
+            result.expected_profit,
+        ]
+        .iter()
+        .all(|v| fin(*v))
+        .then_some(result);
     }
-    let z = norm_quantile(fractile)?;
+    // z from whichever tail is small: fractile = 1 - 1e-17
+    // rounds to exactly 1 and norm_quantile refused,
+    // although z ~ 8.49 from the overage tail ratio.
+    let z = if fractile <= 0.5 {
+        norm_quantile(fractile)?
+    } else {
+        let tail = (overage / scale) / (underage / scale + overage / scale);
+        -norm_quantile(tail)?
+    };
     let q = (mean + z * sd).max(0.0);
     let z_q = (q - mean) / sd;
     let shortage = sd * normal_loss(z_q)?;
