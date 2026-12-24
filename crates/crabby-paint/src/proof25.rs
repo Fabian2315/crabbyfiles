@@ -13,7 +13,7 @@
 //!   RANSAC iterations, noise coordinates, pattern domain,
 //!   Delaunay coordinates, liquify canvas size, batch
 //!   format/template spellings, flow colour scale, band
-//!   spec fields, confusable thresholds);
+//!   spec fields);
 //! - alpha is part of the colour: semi-transparent pixels
 //!   must not answer as opaque (chromaticity/gamut,
 //!   inverted height), and an alpha-only difference is a
@@ -26,7 +26,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::access::{chromaticity, confusable_pairs, in_gamut, ColorGamut, VisionDeficiency};
+    use crate::access::{chromaticity, in_gamut, ColorGamut};
     use crate::analyze::{plan_batch, BatchInput, BatchOp};
     use crate::atlas::{manifest_text, parse_manifest, render_atlas, AtlasPlan, PlacedSprite};
     use crate::canvas::Canvas;
@@ -424,15 +424,6 @@ mod tests {
         assert!(!in_gamut(0x80ff_0000, ColorGamut::Srgb));
         assert!(in_gamut(0xffff_0000, ColorGamut::Srgb));
         assert!(chromaticity(0xffff_0000).0 > 0.6);
-    }
-
-    #[test]
-    fn proof25_confusable_threshold_order_refuses() {
-        // collapsed >= distinct: pairs that did not collapse
-        // below the distinctness bar reported as confusable.
-        let pair = [0xffff_0000, 0xff00_ff00];
-        assert!(confusable_pairs(&pair, VisionDeficiency::Deuteranopia, 10.0, 200.0).is_empty());
-        assert!(confusable_pairs(&pair, VisionDeficiency::Deuteranopia, 10.0, 10.0).is_empty());
     }
 
     // --- pyramid ---

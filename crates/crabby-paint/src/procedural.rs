@@ -104,11 +104,13 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 /// With `period = Some(p)` the lattice wraps every `p` cells
 /// on both axes, so the field tiles with period `p`.
 pub fn value_noise(seed: u64, x: f32, y: f32, period: Option<i64>) -> f32 {
-    if !x.is_finite() || !y.is_finite() || !period_ok(period) {
+    // Coordinates past the lattice cap refuse as 0
+    // instead of clamping/aliasing to the boundary
+    // (proof25).
+    if !x.is_finite() || !y.is_finite() || x.abs() > 1.0e7 || y.abs() > 1.0e7 || !period_ok(period)
+    {
         return 0.0;
     }
-    let x = x.clamp(-1.0e7, 1.0e7);
-    let y = y.clamp(-1.0e7, 1.0e7);
     let ix = x.floor() as i64;
     let iy = y.floor() as i64;
     let fx = x - ix as f32;
@@ -163,11 +165,10 @@ fn gradient_at(seed: u64, ix: i64, iy: i64) -> (f32, f32) {
 /// Gradient (Perlin-style) noise, output roughly `-1.0..1.0`
 /// (0 at lattice points). Tileable with an integer `period`.
 pub fn gradient_noise(seed: u64, x: f32, y: f32, period: Option<i64>) -> f32 {
-    if !x.is_finite() || !y.is_finite() || !period_ok(period) {
+    if !x.is_finite() || !y.is_finite() || x.abs() > 1.0e7 || y.abs() > 1.0e7 || !period_ok(period)
+    {
         return 0.0;
     }
-    let x = x.clamp(-1.0e7, 1.0e7);
-    let y = y.clamp(-1.0e7, 1.0e7);
     let ix = x.floor() as i64;
     let iy = y.floor() as i64;
     let fx = x - ix as f32;
@@ -273,6 +274,11 @@ fn fbm_inner(spec: &FbmSpec, x: f32, y: f32, ridged: bool) -> f32 {
             // instead of clamping to a different period.
             scaled.round() as i64
         });
+        // An octave coordinate past the noise cap voids
+        // the whole sum, not one damped octave (proof25).
+        if (x * freq).abs() > 1.0e7 || (y * freq).abs() > 1.0e7 {
+            return 0.0;
+        }
         let mut n = base_noise(spec, octave, x * freq, y * freq, period);
         if ridged {
             n = 1.0 - n.abs();
@@ -336,15 +342,14 @@ impl WorleySample {
 /// because a point is never more than one cell away from
 /// being the nearest. Tileable with an integer `period`.
 pub fn worley(seed: u64, x: f32, y: f32, period: Option<i64>) -> WorleySample {
-    if !x.is_finite() || !y.is_finite() || !period_ok(period) {
+    if !x.is_finite() || !y.is_finite() || x.abs() > 1.0e6 || y.abs() > 1.0e6 || !period_ok(period)
+    {
         return WorleySample {
             f1: 0.0,
             f2: 0.0,
             cell_id: 0,
         };
     }
-    let x = x.clamp(-1.0e6, 1.0e6);
-    let y = y.clamp(-1.0e6, 1.0e6);
     let cx = x.floor() as i64;
     let cy = y.floor() as i64;
     let mut f1 = f32::MAX;
@@ -513,12 +518,23 @@ impl PatternSpec {
 /// (`u`, `v` in `0..1` across the pattern; `aspect` = h/w so
 /// features stay square on non-square canvases).
 pub fn pattern_value(spec: &PatternSpec, u: f32, v: f32, aspect: f32) -> f32 {
-    if !u.is_finite() || !v.is_finite() || !spec.valid() || !(0.01..=100.0).contains(&aspect) {
+    // The domain is u, v in 0..=1 (proof25): outside it
+    // refuses as 0 instead of clamping to an alias. A
+    // tileable spec also needs a positive-integer aspect:
+    // y is scaled by aspect but the lattice wraps at the
+    // x period, so a fractional aspect leaves a vertical
+    // seam under a seamless claim.
+    if !(0.0..=1.0).contains(&u)
+        || !(0.0..=1.0).contains(&v)
+        || !spec.valid()
+        || !(0.01..=100.0).contains(&aspect)
+        || (spec.tileable && (aspect < 0.999 || (aspect - aspect.round()).abs() > 1e-6))
+    {
         return 0.0;
     }
     let scale = spec.scale;
-    let x = u.clamp(-4.0, 5.0) * scale;
-    let y = v.clamp(-4.0, 5.0) * scale * aspect;
+    let x = u * scale;
+    let y = v * scale * aspect;
     let period = if spec.tileable {
         Some((scale.round() as i64).clamp(1, MAX_TILE_PERIOD))
     } else {
@@ -599,6 +615,9 @@ pub fn pattern_field(spec: &PatternSpec, width: u32, height: u32) -> Option<Vec<
         return None;
     }
     let aspect = height as f32 / width as f32;
+    if spec.tileable && (aspect < 0.999 || (aspect - aspect.round()).abs() > 1e-6) {
+        return None;
+    }
     let mut out = Vec::with_capacity((width as u64 * height as u64) as usize);
     for py in 0..height {
         let v = (py as f32 + 0.5) / height as f32;

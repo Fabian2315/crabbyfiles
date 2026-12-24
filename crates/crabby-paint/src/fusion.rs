@@ -108,10 +108,14 @@ impl HdrImage {
         let n = self.radiance.len() / 3;
         let mut sum = 0.0f64;
         for i in 0..n {
-            let lum = 0.2126 * self.radiance[3 * i]
-                + 0.7152 * self.radiance[3 * i + 1]
-                + 0.0722 * self.radiance[3 * i + 2];
-            sum += (lum as f64 + 1e-6).ln();
+            // f64 luminance; the epsilon only stands in for
+            // a truly black pixel. Adding it unconditionally
+            // swamped radiance far below 1e-6 and rendered
+            // tiny HDR black (proof25).
+            let lum = 0.2126 * self.radiance[3 * i] as f64
+                + 0.7152 * self.radiance[3 * i + 1] as f64
+                + 0.0722 * self.radiance[3 * i + 2] as f64;
+            sum += if lum > 0.0 { lum.ln() } else { (1e-6f64).ln() };
         }
         (sum / n as f64).exp() as f32
     }
@@ -650,7 +654,13 @@ pub fn render_hdr(hdr: &HdrImage, key: f32) -> Option<Canvas> {
     if hdr.radiance.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return None; // refused, not rendered as black
     }
-    let avg = hdr.log_average_luminance().max(1e-6);
+    // No 1e-6 floor: it blacked out radiance far below it
+    // (proof25). A black image's average is the epsilon
+    // itself, so the scale stays finite there.
+    let avg = hdr.log_average_luminance();
+    if !(avg > 0.0) || !avg.is_finite() {
+        return None;
+    }
     let scale = key / avg;
     let mut out = Canvas::new(hdr.width, hdr.height, 0xff00_0000);
     for i in 0..n as usize {

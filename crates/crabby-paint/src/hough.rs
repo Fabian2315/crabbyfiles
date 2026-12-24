@@ -173,15 +173,25 @@ fn valid_line(l: &HoughLine) -> bool {
 }
 
 /// Dedupe by pixel, keeping the first report per pixel.
-fn dedupe_edges(edges: &[EdgePoint]) -> Vec<EdgePoint> {
-    let mut seen = std::collections::HashSet::with_capacity(edges.len());
+/// Exact duplicates dedupe (one pixel, one report);
+/// conflicting reports for one pixel are forged evidence
+/// and refuse the whole set (proof25) instead of keeping
+/// whichever came first.
+fn dedupe_edges(edges: &[EdgePoint]) -> Option<Vec<EdgePoint>> {
+    let mut seen: std::collections::HashMap<(u32, u32), EdgePoint> =
+        std::collections::HashMap::with_capacity(edges.len());
     let mut out = Vec::with_capacity(edges.len());
     for &e in edges {
-        if seen.insert((e.x, e.y)) {
-            out.push(e);
+        match seen.get(&(e.x, e.y)) {
+            Some(&prev) if prev != e => return None,
+            Some(_) => {}
+            None => {
+                seen.insert((e.x, e.y), e);
+                out.push(e);
+            }
         }
     }
-    out
+    Some(out)
 }
 
 /// Sobel edge points with magnitude at least `threshold`
@@ -253,7 +263,7 @@ pub fn hough_lines_from_edges(
     {
         return None;
     }
-    let edges = dedupe_edges(edges);
+    let edges = dedupe_edges(edges)?;
     let edges = &edges[..];
     let diag = ((width as f64).powi(2) + (height as f64).powi(2)).sqrt();
     if diag > 8192.0 {
@@ -381,7 +391,9 @@ pub fn line_segments(
     {
         return Vec::new();
     }
-    let edges = dedupe_edges(edges);
+    let Some(edges) = dedupe_edges(edges) else {
+        return Vec::new();
+    };
     let edges = &edges[..];
     let (c, s) = (line.theta.cos(), line.theta.sin());
     // Direction along the line.
@@ -563,6 +575,9 @@ pub fn vanishing_point_ransac(
 ) -> Option<((f32, f32), usize)> {
     if lines.len() < 2
         || lines.len() > 4096
+        // Iterations refuse outside 1..=100_000 instead of
+        // clamping to a different search (proof25).
+        || !(1..=100_000).contains(&iterations)
         || !(0.0..=256.0).contains(&tolerance)
         || tolerance == 0.0
         || lines.iter().any(|l| !valid_line(l))
@@ -586,9 +601,7 @@ pub fn vanishing_point_ransac(
     // are precomputed once and iterations clamp to the
     // product budget.
     const MAX_RANSAC_WORK: usize = 33_554_432;
-    let iterations = iterations
-        .clamp(1, 100_000)
-        .min((MAX_RANSAC_WORK / lines.len()).max(1) as u32);
+    let iterations = iterations.min((MAX_RANSAC_WORK / lines.len()).max(1) as u32);
     let normals: Vec<(f32, f32)> = lines
         .iter()
         .map(|l| (l.theta.cos(), l.theta.sin()))

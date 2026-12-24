@@ -175,13 +175,16 @@ fn sanitize_points(raw: &[(f32, f32)]) -> Option<Vec<(f32, f32)>> {
     }
     let mut points: Vec<(f32, f32)> = Vec::with_capacity(raw.len());
     for &(x, y) in raw {
-        if !x.is_finite() || !y.is_finite() {
+        // Past the coordinate cap refuses the set instead
+        // of clamping into a different point set (proof25).
+        if !x.is_finite()
+            || !y.is_finite()
+            || x.abs() > MAX_POINT_COORD
+            || y.abs() > MAX_POINT_COORD
+        {
             return None;
         }
-        let p = (
-            x.clamp(-MAX_POINT_COORD, MAX_POINT_COORD),
-            y.clamp(-MAX_POINT_COORD, MAX_POINT_COORD),
-        );
+        let p = (x, y);
         // Drop exact/near duplicates: Bowyer-Watson degenerates
         // on coincident points.
         if !points
@@ -325,6 +328,27 @@ pub fn voronoi_cells(tri: &Triangulation, bounds: (f32, f32, f32, f32)) -> Vec<V
         return Vec::new();
     }
     if tri.points.len() > MAX_TRIANGULATION_POINTS {
+        return Vec::new();
+    }
+    // Forged sites/bounds refuse whole (proof25):
+    // duplicate sites each claimed the full bounds cell,
+    // and bounds far past the coordinate cap overflowed
+    // the clipping/area arithmetic.
+    if [min_x, min_y, max_x, max_y]
+        .iter()
+        .any(|v| v.abs() > MAX_POINT_COORD)
+        || tri.points.iter().any(|&(x, y)| {
+            !x.is_finite()
+                || !y.is_finite()
+                || x.abs() > MAX_POINT_COORD
+                || y.abs() > MAX_POINT_COORD
+        })
+        || tri.points.iter().enumerate().any(|(i, p)| {
+            tri.points[i + 1..]
+                .iter()
+                .any(|q| (q.0 - p.0).abs() < 1e-6 && (q.1 - p.1).abs() < 1e-6)
+        })
+    {
         return Vec::new();
     }
     // Build adjacency once: neighbours(site) rebuilt and

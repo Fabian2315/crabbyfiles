@@ -695,6 +695,12 @@ pub fn interpolate_frames(a: &Canvas, b: &Canvas, flow_ab: &FlowField, t: f32) -
 /// the field maximum when `max_speed <= 0`), zero flow is
 /// white. This is the standard Middlebury-style view.
 pub fn flow_to_canvas(flow: &FlowField, max_speed: f32) -> Option<Canvas> {
+    // Non-finite max_speed refused, not defaulted to the
+    // field maximum (proof25); finite <= 0 keeps the
+    // documented fallback.
+    if !max_speed.is_finite() {
+        return None;
+    }
     let n = checked_pixels(flow.width, flow.height)?;
     if flow.u.len() != n || flow.v.len() != n || !flow.is_valid() {
         return None;

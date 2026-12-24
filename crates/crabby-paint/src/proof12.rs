@@ -119,11 +119,15 @@ mod tests {
         // non-opaque plate silently became a different
         // ink/channel value instead of refusing.
         let grey = |v: u32| Canvas::new(1, 1, 0xff00_0000 | (v << 16) | (v << 8) | v);
+        // Honest coverage for the good fixture below
+        // (proof25: proof() validates coverage against the
+        // plates; the forged fixtures still refuse on
+        // plate shape first).
         let coverage = InkCoverage {
-            mean: [0.0; 4],
-            max: [0.0; 4],
-            mean_total: 0.0,
-            max_total: 0.0,
+            mean: [1.0, 0.0, 0.0, 0.0],
+            max: [1.0, 0.0, 0.0, 0.0],
+            mean_total: 1.0,
+            max_total: 1.0,
             over_limit_fraction: 0.0,
         };
         let good = Separations {

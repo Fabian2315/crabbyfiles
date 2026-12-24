@@ -296,6 +296,37 @@ pub fn proof(sep: &Separations) -> Option<Canvas> {
     {
         return None;
     }
+    // Coverage metadata must agree with the plates
+    // (proof25), within quantisation tolerance (coverage
+    // is computed pre-quantisation). over_limit_fraction
+    // depends on the separate() limit, so it is only
+    // range-checked.
+    {
+        let plates = [&sep.c, &sep.m, &sep.y, &sep.k];
+        let n = sep.c.pixels.len() as f64;
+        let mut mean = [0.0f64; 4];
+        let mut max = [0.0f32; 4];
+        let mut max_total = 0.0f32;
+        for i in 0..sep.c.pixels.len() {
+            let mut total = 0.0f32;
+            for (j, plate) in plates.iter().enumerate() {
+                let ink = (plate.pixels[i] & 0xff) as f32 / 255.0;
+                mean[j] += ink as f64;
+                max[j] = max[j].max(ink);
+                total += ink;
+            }
+            max_total = max_total.max(total);
+        }
+        let cov = &sep.coverage;
+        let honest = (0..4).all(|j| {
+            (cov.mean[j] as f64 - mean[j] / n).abs() <= 0.01 && (cov.max[j] - max[j]).abs() <= 0.01
+        }) && (cov.mean_total as f64 - mean.iter().sum::<f64>() / n).abs() <= 0.02
+            && (cov.max_total - max_total).abs() <= 0.02
+            && (0.0..=1.0).contains(&cov.over_limit_fraction);
+        if !honest {
+            return None;
+        }
+    }
     let mut out = plate(&sep.c);
     for i in 0..out.pixels.len() {
         let ink = |c: &Canvas| (c.pixels[i] & 0xff) as f32 / 255.0;
@@ -405,6 +436,15 @@ pub fn halftone_plate(
     method: HalftoneMethod,
 ) -> Option<Canvas> {
     if !usable(plate_canvas) || cell < 2 || cell > MAX_HALFTONE_CELL || !angle_deg.is_finite() {
+        return None;
+    }
+    // An ink plate is grey (proof25): reading a colour
+    // canvas's luma invented an ink amount. Semi-
+    // transparent grey stays allowed (alpha weights ink);
+    // alpha-0 stored RGB lays down nothing either way.
+    if plate_canvas.pixels.iter().any(|&px| {
+        px >> 24 != 0 && !((px >> 16) & 0xff == (px >> 8) & 0xff && (px >> 8) & 0xff == px & 0xff)
+    }) {
         return None;
     }
     let cell = cell as f32;
