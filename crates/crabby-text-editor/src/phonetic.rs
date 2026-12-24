@@ -762,7 +762,7 @@ pub fn rank_suggestions<'a>(
         // Cheap length pre-filter: hopeless candidates skip the
         // expensive signals unless they sound identical.
         let len_diff = query_lc.len().abs_diff(w_lc.len());
-        let phonetic_matches = usize::from(soundex(&w_lc) == q_soundex)
+        let phonetic_matches = usize::from(q_soundex != "0000" && soundex(&w_lc) == q_soundex)
             + usize::from(!q_nysiis.is_empty() && nysiis_lite(&w_lc) == q_nysiis)
             + usize::from(!q_meta.is_empty() && metaphone_lite(&w_lc) == q_meta);
         let sounds_like = phonetic_matches > 0;

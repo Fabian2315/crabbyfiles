@@ -1865,8 +1865,15 @@ pub fn fingerprint_message(message: &str) -> String {
         // `aws_secret_access_key`, `token_value`,
         // `password_hash`, `private_key_id` and friends
         // merely contain the sensitive word.
+        // Concatenated lowercase *key/*code with no segment
+        // or camel boundary (proof25: passkey, authcode).
+        // Length floor keeps monkey/hockey/barcode/unicode
+        // out.
+        let concat_suffix = (norm.ends_with("key") && norm.len() >= 7)
+            || (norm.ends_with("code") && norm.len() >= 8);
         segment_suffix
             || camel_suffix
+            || concat_suffix
             || [
                 "password",
                 "passwd",
@@ -1901,16 +1908,44 @@ pub fn fingerprint_message(message: &str) -> String {
                 "recoveryphrase",
                 "mnemonic",
                 "keystore",
+                // Authentication / assertion family and
+                // payment vocabulary (proof25).
+                "authenticat",
+                "assertion",
+                "codeverifier",
+                "samlresponse",
+                "creditcard",
+                "cvv",
+                "pwdhash",
+                "passhash",
             ]
             .iter()
             .any(|word| norm.contains(word) || collapsed.contains(&collapse(word)))
             || matches!(
                 norm.as_str(),
-                "pwd" | "auth" | "bearer" | "basic" | "key" | "pin" | "pass"
+                "pwd"
+                    | "auth"
+                    | "bearer"
+                    | "basic"
+                    | "key"
+                    | "pin"
+                    | "pass"
+                    | "psk"
+                    | "mfa"
+                    | "2fa"
+                    | "mac"
             )
             || ["pass", "pwd", "auth", "pin"]
                 .iter()
                 .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
+    }
+    fn cookie_key(key: &str) -> bool {
+        let decoded = decoded_key(key).to_lowercase();
+        decoded
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .contains("cookie")
     }
     fn authorization_key(key: &str) -> bool {
         let decoded = decoded_key(key).to_lowercase();
@@ -1954,8 +1989,8 @@ pub fn fingerprint_message(message: &str) -> String {
             | "spnego" | "gssapi" | "openid" | "oidc" | "wsse" | "x509" | "certificate"
             | "mtls" | "psk" | "srp" | "eap" | "radius" | "ldap" | "aws" | "azure" | "gcp"
             | "scram" | "chap" | "cram-md5" => Some(false),
-            "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
-            | "scram-sha-256" => Some(true),
+            "digest" | "hoba" | "hawk" | "mutual" | "vapid" | "aws4-hmac-sha256"
+            | "scram-sha-1" | "scram-sha-256" => Some(true),
             _ => None,
         }
     }
@@ -2000,8 +2035,8 @@ pub fn fingerprint_message(message: &str) -> String {
             | "kerberos" | "saml" | "saml2" | "spnego" | "gssapi" | "wsse" | "x509" | "mtls"
             | "psk" | "srp" | "eap" | "radius" | "ldap" | "scram" | "chap" | "cram-md5"
             | "hmac" | "apikey" | "api-key" | "openid" | "oidc" => Some(false),
-            "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
-            | "scram-sha-256" => Some(true),
+            "digest" | "hoba" | "hawk" | "mutual" | "vapid" | "aws4-hmac-sha256"
+            | "scram-sha-1" | "scram-sha-256" => Some(true),
             _ => None,
         }
     }
@@ -2216,11 +2251,90 @@ pub fn fingerprint_message(message: &str) -> String {
             "param",
             "phrase",
             "store",
+            "access",
+            "refresh",
+            "private",
+            "public",
+            "api",
+            "client",
+            "user",
+            "account",
+            "login",
+            "change",
+            "current",
+            "new",
+            "old",
+            "confirm",
+            "confirmation",
+            "verification",
+            "verify",
+            "recovery",
+            "backup",
+            "master",
+            "signing",
+            "encryption",
+            "webhook",
+            "bearer",
+            "basic",
+            "digest",
+            "oauth",
+            "saml",
+            "assertion",
+            "verifier",
+            "response",
+            "request",
         ];
         for (i, sep) in token.char_indices() {
+            // Percent-encoded `=`/`:` separator (proof25:
+            // `password%3D…` leaked verbatim).
+            if sep == '%' {
+                let rest = &token[i + 1..];
+                if rest.len() > 2
+                    && (rest[..2].eq_ignore_ascii_case("3d")
+                        || rest[..2].eq_ignore_ascii_case("3a"))
+                {
+                    let prefix = &token[..i];
+                    let trailing = prefix
+                        .split(|c: char| {
+                            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '%' | '\\'))
+                        })
+                        .filter(|s| !s.is_empty())
+                        .last()
+                        .unwrap_or(prefix);
+                    if sensitive_key(prefix) || auth_scheme(trailing).is_some() {
+                        return Some((
+                            format!("{}%{}<redacted>", map_token(prefix), &rest[..2]),
+                            None,
+                            unclosed_delim(&rest[2..]),
+                        ));
+                    }
+                }
+                continue;
+            }
             if !matches!(
                 sep,
-                '-' | '/' | '|' | '(' | '[' | '{' | ',' | ';' | '&' | '+' | '`' | '<'
+                '-' | '/'
+                    | '|'
+                    | '('
+                    | '['
+                    | '{'
+                    | ','
+                    | ';'
+                    | '&'
+                    | '+'
+                    | '`'
+                    | '<'
+                    // proof25: `password.…`, `password_…`,
+                    // `password~…`, `password#…`,
+                    // `(password)…`, `<password>…</password>`.
+                    | '.'
+                    | '_'
+                    | '~'
+                    | '#'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '>'
             ) {
                 continue;
             }
@@ -2594,6 +2708,12 @@ pub fn fingerprint_message(message: &str) -> String {
     // (proof24).
     let mut pending_key = false;
     let mut pending_auth = false;
+    let mut pending_cookie = false;
+    // Inside a Cookie/Set-Cookie header value: every
+    // `name=value` pair is credential material (proof25:
+    // only the first pair was consumed).
+    let mut cookie_params = false;
+    let mut cookie_first = false;
     // Inside a quoted/bracketed secret whose closing
     // delimiter is in a later token; swallow until an
     // unescaped closing delimiter.
@@ -2652,6 +2772,23 @@ pub fn fingerprint_message(message: &str) -> String {
             }
             continue;
         }
+        if cookie_params {
+            if raw_t.contains('=') {
+                let key = raw_t.split('=').next().unwrap_or("");
+                let semi = if raw_t.ends_with(';') { ";" } else { "" };
+                out.push(format!("{}=<redacted>{semi}", map_token(key)));
+                cookie_first = false;
+                continue;
+            }
+            if cookie_first || raw_t == ";" {
+                out.push("<redacted>".into());
+                cookie_first = false;
+                continue;
+            }
+            // A token with no pair shape ends the header
+            // value; fall through to normal handling.
+            cookie_params = false;
+        }
         // Arm continuation from the raw token before any
         // rewriting erases the opening delimiter.
         if let Some(delim) = sensitive_continuation(raw_t) {
@@ -2700,13 +2837,34 @@ pub fn fingerprint_message(message: &str) -> String {
             pending_key = false;
             let was_auth = pending_auth;
             pending_auth = false;
+            let was_cookie = pending_cookie;
+            pending_cookie = false;
             if is_separator(t) {
                 out.push(
                     t.trim_matches(|c| matches!(c, ',' | ';'))
                         .to_ascii_lowercase(),
                 );
-                redact_next = true;
-                redact_next_auth = was_auth;
+                if was_cookie {
+                    cookie_params = true;
+                    cookie_first = true;
+                } else {
+                    redact_next = true;
+                    redact_next_auth = was_auth;
+                }
+                continue;
+            }
+            if was_cookie {
+                // `Cookie a=1 b=...` adjacency (proof25
+                // union): this token is the first pair;
+                // stay in cookie-params mode for the rest.
+                cookie_params = true;
+                cookie_first = false;
+                if let Some((key, _)) = t.split_once('=') {
+                    let semi = if t.ends_with(';') { ";" } else { "" };
+                    out.push(format!("{}=<redacted>{semi}", map_token(key)));
+                } else {
+                    out.push("<redacted>".into());
+                }
                 continue;
             }
             if let Some(params) = auth_scheme(t) {
@@ -2913,16 +3071,24 @@ pub fn fingerprint_message(message: &str) -> String {
                     // separator to the quoted key: the next
                     // token is the value whatever its shape
                     // (main arms redact_next via its
-                    // key=value branch; proof15 form).
+                    // key=value branch; proof15 form). A
+                    // quoted Cookie key arms cookie-params
+                    // mode instead (proof25 union).
                     let glued_sep = t
                         .trim_matches(|c| matches!(c, ',' | ';' | '"' | '\'' | '`'))
                         .ends_with([':', '=']);
                     if glued_sep {
-                        redact_next = true;
-                        redact_next_auth = authorization_key(core);
+                        if cookie_key(core) {
+                            cookie_params = true;
+                            cookie_first = true;
+                        } else {
+                            redact_next = true;
+                            redact_next_auth = authorization_key(core);
+                        }
                     } else {
                         pending_key = true;
                         pending_auth = authorization_key(core);
+                        pending_cookie = cookie_key(core);
                     }
                 }
                 if t.starts_with(['"', '`']) {
@@ -2946,6 +3112,16 @@ pub fn fingerprint_message(message: &str) -> String {
                 )
             });
             if !key_core.is_empty() && sensitive_key(key_core) {
+                if cookie_key(key_core) {
+                    if value.is_empty() {
+                        out.push(format!("{}{}", map_token(key), &rest[..1]));
+                    } else {
+                        out.push(format!("{}{}<redacted>", map_token(key), &rest[..1]));
+                    }
+                    cookie_params = true;
+                    cookie_first = value.is_empty();
+                    continue;
+                }
                 if value.is_empty() {
                     out.push(format!("{}{}", map_token(key_core), &rest[..1]));
                     redact_next = true;
@@ -3029,6 +3205,7 @@ pub fn fingerprint_message(message: &str) -> String {
         if scheme.is_none() && !bare.contains(['=', ':']) && sensitive_key(bare) {
             pending_key = true;
             pending_auth = authorization_key(bare);
+            pending_cookie = cookie_key(bare);
         }
         if !mapped.is_empty() {
             out.push(mapped);

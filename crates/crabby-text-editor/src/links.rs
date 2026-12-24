@@ -460,7 +460,9 @@ pub fn host_of(target: &str) -> Option<String> {
     // target without `://` (`https:/example.com`,
     // `https:\\example.com`, `ftp:/x`) has no authority,
     // and falling through parsed the scheme itself as the
-    // host (`https`, empty port) (proof15 review).
+    // host (`https`, empty port) (proof15 review; the
+    // proof25 backslash-authority form is superseded by
+    // that ruling -- chief-call in the PR body).
     let rest = if let Some(idx) = t.find("://") {
         &t[idx + 3..]
     } else if let Some(rest) = t.strip_prefix("//") {
@@ -714,29 +716,43 @@ impl Scanner {
 /// Find the closing `]` for a `[` at `open` within `line`,
 /// allowing one level of nested brackets and `\` escapes.
 /// Returns the byte index of the `]` within the line.
-fn closing_bracket(line: &str, open: usize) -> Option<usize> {
+/// `Err(())` means the search was cut short (window or
+/// depth cap), so a construct may exist past it: callers
+/// mark the report truncated instead of clean (proof25).
+fn closing_bracket(line: &str, open: usize) -> Result<Option<usize>, ()> {
     let b = line.as_bytes();
     let mut depth = 0usize;
     let mut i = open;
     // Bound the search: stored link text/labels are far
     // shorter than this, and an unbounded scan per '[' is
-    // quadratic on bracket-flood lines.
+    // quadratic on bracket-flood lines. The depth cap makes
+    // a `[` flood fail in O(cap) per bracket instead of
+    // rescanning the whole window each time (proof25).
     let limit = (open + 8192).min(b.len());
     while i < limit {
         match b[i] {
             b'\\' => i += 1,
-            b'[' => depth += 1,
+            b'[' => {
+                depth += 1;
+                if depth > 32 {
+                    return Err(());
+                }
+            }
             b']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(i);
+                    return Ok(Some(i));
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    None
+    if limit < b.len() {
+        Err(())
+    } else {
+        Ok(None)
+    }
 }
 
 /// Parse `(target "title")` starting at the `(` byte index.
@@ -826,8 +842,13 @@ fn parse_definition(sc: &mut Scanner, line: &str, line_no: usize) -> bool {
     if indent > 3 || !trimmed.starts_with('[') {
         return false;
     }
-    let Some(close) = closing_bracket(trimmed, 0) else {
-        return false;
+    let close = match closing_bracket(trimmed, 0) {
+        Ok(Some(close)) => close,
+        Ok(None) => return false,
+        Err(()) => {
+            sc.report.truncated = true;
+            return false;
+        }
     };
     let rest = &trimmed[close + 1..];
     if !rest.starts_with(':') {
@@ -882,29 +903,57 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
     let b = line.as_bytes();
     let mut i = 0usize;
     let mut col_cache = (0usize, 0usize); // (byte idx, chars before it)
-                                          // Inline code spans: a run of backticks opens a span closed
-                                          // by an equal-length run. Track the open run length.
-    let mut code_run = 0usize;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'`' {
-            let mut j = i;
-            while j < b.len() && b[j] == b'`' {
+                                          // Inline code spans, precomputed: a backtick run opens
+                                          // a span only when an equal-length run later closes it.
+                                          // An unmatched run is literal text (proof25: it put the
+                                          // rest of the line in code state and hid unsafe links).
+    let code_spans: Vec<(usize, usize)> = {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut j = 0usize;
+        while j < b.len() {
+            if b[j] == b'`' {
+                let start = j;
+                while j < b.len() && b[j] == b'`' {
+                    j += 1;
+                }
+                runs.push((start, j));
+            } else {
                 j += 1;
             }
-            let run = j - i;
-            if code_run == 0 {
-                code_run = run;
-            } else if run == code_run {
-                code_run = 0;
+        }
+        // Index runs by length so matching stays linear on
+        // a backtick-run flood.
+        let mut by_len: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, &(start, end)) in runs.iter().enumerate() {
+            by_len.entry(end - start).or_default().push(idx);
+        }
+        let mut spans = Vec::new();
+        let mut r = 0usize;
+        while r < runs.len() {
+            let (start, end) = runs[r];
+            let candidates = &by_len[&(end - start)];
+            let next = candidates.partition_point(|&idx| idx <= r);
+            match candidates.get(next) {
+                Some(&close_idx) => {
+                    spans.push((start, runs[close_idx].1));
+                    r = close_idx + 1;
+                }
+                None => r += 1,
             }
-            i = j;
+        }
+        spans
+    };
+    let mut span_idx = 0usize;
+    while i < b.len() {
+        while span_idx < code_spans.len() && code_spans[span_idx].1 <= i {
+            span_idx += 1;
+        }
+        if span_idx < code_spans.len() && code_spans[span_idx].0 <= i {
+            i = code_spans[span_idx].1;
             continue;
         }
-        if code_run > 0 {
-            i += 1;
-            continue;
-        }
+        let c = b[i];
         if c == b'\\' {
             // Skip the escaped character whole (it may be
             // multibyte).
@@ -929,7 +978,14 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
         let is_image = c == b'!' && i + 1 < b.len() && b[i + 1] == b'[';
         if is_image || c == b'[' {
             let open = if is_image { i + 1 } else { i };
-            if let Some(close) = closing_bracket(line, open) {
+            let close = match closing_bracket(line, open) {
+                Ok(close) => close,
+                Err(()) => {
+                    sc.report.truncated = true;
+                    None
+                }
+            };
+            if let Some(close) = close {
                 let inner = &line[open + 1..close];
                 let after = close + 1;
                 // Footnote use [^label] (not followed by ':').
@@ -976,7 +1032,14 @@ fn scan_line(sc: &mut Scanner, line: &str, base: usize, line_no: usize) {
                     }
                 }
                 if after < b.len() && b[after] == b'[' {
-                    if let Some(close2) = closing_bracket(line, after) {
+                    let close2 = match closing_bracket(line, after) {
+                        Ok(close2) => close2,
+                        Err(()) => {
+                            sc.report.truncated = true;
+                            None
+                        }
+                    };
+                    if let Some(close2) = close2 {
                         let raw_label = &line[after + 1..close2];
                         let label = if raw_label.trim().is_empty() {
                             inner

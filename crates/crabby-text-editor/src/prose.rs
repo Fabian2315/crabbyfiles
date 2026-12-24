@@ -632,6 +632,18 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
             continue;
         }
         if line.trim().is_empty() {
+            // A whitespace-only line is trailing whitespace
+            // too (proof25: it escaped lint and fixing).
+            if options.check_trailing_whitespace && !line.is_empty() {
+                push(
+                    &mut report,
+                    StyleRule::TrailingWhitespace,
+                    this_offset,
+                    line_idx,
+                    0,
+                    "trailing whitespace".to_string(),
+                );
+            }
             blank_run += 1;
             if options.check_blank_lines && blank_run == 3 {
                 push(
@@ -842,7 +854,7 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         let mut fixed = line.to_string();
         if options.check_trailing_whitespace {
             let trimmed = fixed.trim_end();
-            if trimmed.len() != fixed.len() && !trimmed.is_empty() {
+            if trimmed.len() != fixed.len() {
                 fixes += 1;
                 fixed = trimmed.to_string();
             }

@@ -375,7 +375,9 @@ pub fn indent_guides(
             if indent == 0 || ci == 0 {
                 return None;
             }
-            let level_col = (ci / unit).saturating_sub(1) * unit;
+            // Deepest guide column inside the caret indent:
+            // indent 6 / unit 4 is column 4, not 0 (proof25).
+            let level_col = (ci - 1) / unit * unit;
             columns.iter().position(|&c| c == level_col)
         });
         out.push(LineGuides {
