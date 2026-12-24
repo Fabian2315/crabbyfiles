@@ -7651,8 +7651,8 @@ impl SemanticApp for QuickSettingsApp {
                     ("dnd", Json::Bool(s.dnd)),
                     ("night_light", Json::Bool(s.night_light)),
                     ("dark_mode", Json::Bool(s.dark_mode)),
-                    ("brightness", Json::Num(s.brightness.map_or(-1.0, f64::from))),
-                    ("volume", Json::Num(s.volume.map_or(-1.0, f64::from))),
+                    ("brightness", s.brightness.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null)),
+                    ("volume", s.volume.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null)),
                     ("muted", Json::Bool(s.muted)),
                     ("power_profile", Json::s(s.power_profile)),
                     (
