@@ -357,9 +357,100 @@ fn looks_like_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };
+    // Exactly one `@`, no empty/dot-edged local part, and
+    // a domain of non-empty labels ending in an alphabetic
+    // TLD (proof21: `ada@@example.com`, `ada@example..com`
+    // and `ada@example` are not addresses a card may carry).
     !local.is_empty()
-        && domain.contains('.')
+        && !domain.contains('@')
+        && !local.starts_with('.')
+        && !local.ends_with('.')
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && {
+            let labels: Vec<&str> = domain.split('.').collect();
+            labels.len() >= 2
+                && labels.iter().all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                && labels.last().is_some_and(|tld| {
+                    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                })
+        }
+}
+
+/// A phone value a card may carry: an optional `tel:`
+/// prefix, an optional leading `+`, then digits with
+/// space/`-`/`.`/parenthesis separators, 5-15 digits in
+/// total. Letters (`call me maybe`) are not a number.
+fn looks_like_phone(value: &str) -> bool {
+    let value = value.trim();
+    let value = value.strip_prefix("tel:").unwrap_or(value);
+    let digits = value.bytes().filter(|b| b.is_ascii_digit()).count();
+    (5..=15).contains(&digits)
+        && value.chars().enumerate().all(|(idx, c)| {
+            c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')') || (c == '+' && idx == 0)
+        })
+}
+
+/// The authority of a web URL must name a real host:
+/// non-empty dot labels (or a bracketed IP literal) and,
+/// when present, a port in 1..=65535. `https://`,
+/// `https://.example.com` and `https://example.com:99999`
+/// are not links a card may carry (proof21).
+fn web_url_host_ok(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\\' | '<' | '>' | '"' | '^' | '`' | '{' | '|' | '}')
+    }) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        let Some((host, tail)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return false;
+        }
+        return match tail.strip_prefix(':') {
+            Some(port) => port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p)),
+            None => tail.is_empty(),
+        };
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (hostport, None),
+    };
+    if let Some(port) = port {
+        if !port.bytes().all(|b| b.is_ascii_digit())
+            || !port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+        {
+            return false;
+        }
+    }
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Parse a vCard. Requires BEGIN:VCARD / END:VCARD and a
@@ -528,10 +619,22 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
             return Err("card field refused (size or sensitivity)".into());
         }
     }
-    let mut lines = vec!["BEGIN:VCARD".to_string(), "VERSION:4.0".to_string()];
-    if !card.full_name.is_empty() {
-        lines.push(format!("FN:{}", escape_text(&card.full_name)));
+    // FN is mandatory in vCard 4.0 (proof21): derive it
+    // from the structured name when only that is present,
+    // and refuse a card with no name at all instead of
+    // emitting an invalid card.
+    let full_name = if card.full_name.trim().is_empty() {
+        format!("{} {}", card.given_name.trim(), card.family_name.trim())
+            .trim()
+            .to_string()
+    } else {
+        card.full_name.clone()
+    };
+    if full_name.trim().is_empty() {
+        return Err("card has no FN name".into());
     }
+    let mut lines = vec!["BEGIN:VCARD".to_string(), "VERSION:4.0".to_string()];
+    lines.push(format!("FN:{}", escape_text(&full_name)));
     if !card.family_name.is_empty() || !card.given_name.is_empty() {
         lines.push(format!(
             "N:{};{};;;",
@@ -559,9 +662,18 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
         }
     }
     for email in &card.emails {
+        // Parse only warns on a bad address; render is
+        // the refusal point (proof21), so a parsed bad
+        // email cannot round-trip back out as a card.
+        if !looks_like_email(email.trim()) {
+            return Err("card email refused (bad shape)".into());
+        }
         lines.push(format!("EMAIL:{}", escape_text(email)));
     }
     for phone in &card.phones {
+        if !looks_like_phone(phone) {
+            return Err("card phone refused (bad shape)".into());
+        }
         lines.push(format!("TEL:{}", escape_text(phone)));
     }
     for url in &card.urls {
@@ -575,6 +687,9 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
         let lower = url.to_ascii_lowercase();
         if !(lower.starts_with("https://") || lower.starts_with("http://")) {
             return Err("card URL refused (non-web scheme)".into());
+        }
+        if !web_url_host_ok(url) {
+            return Err("card URL refused (bad host)".into());
         }
         lines.push(format!("URL:{url}"));
     }
@@ -1127,6 +1242,13 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
     }
     if let Some(end) = event.end {
         end.validate()?;
+        // Parse refuses DTEND before DTSTART; render must
+        // not emit what parse would reject (proof21).
+        if let Some(start) = event.start {
+            if end < start {
+                return Err("DTEND is before DTSTART".into());
+            }
+        }
         lines.push(format!("DTEND:{}", end.render()));
     }
     if !event.summary.is_empty() {
