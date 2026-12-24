@@ -400,18 +400,40 @@ fn python_prefix(text: &str, quote_idx: usize) -> Option<String> {
 /// the first comma for `write!`/`assert!`-shaped macros)?
 /// A plain `let s = "{count}";` is not interpolation.
 fn rust_format_context(text: &str, start: usize) -> bool {
-    const NON_FORMAT: &[&str] = &[
-        "concat",
-        "include_str",
-        "include_bytes",
-        "env",
-        "option_env",
-        "cfg",
-        "matches",
-        "vec",
-        "macro_rules",
-        "thread_local",
-        "lazy_static",
+    // Allowlist (proof25): any macro's first string argument
+    // used to count as a format string, so
+    // `assert_eq!("{count}", other)` had its literal
+    // rewritten. Only known format macros interpolate;
+    // unknown macros are treated as plain literals, which
+    // is the safe direction for rename.
+    const FORMAT_FIRST: &[&str] = &[
+        "println",
+        "print",
+        "eprintln",
+        "eprint",
+        "format",
+        "format_args",
+        "panic",
+        "todo",
+        "unimplemented",
+        "unreachable",
+        "info",
+        "warn",
+        "error",
+        "debug",
+        "trace",
+        "bail",
+        "anyhow",
+    ];
+    const FORMAT_AFTER_COMMA: &[&str] = &[
+        "write",
+        "writeln",
+        "assert",
+        "debug_assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert_eq",
+        "debug_assert_ne",
     ];
     let before = &text[..start];
     let seg_start = before.rfind(';').map_or(0, |p| p + 1);
@@ -438,15 +460,24 @@ fn rust_format_context(text: &str, start: usize) -> bool {
                     name_start -= 1;
                 }
                 let name = &seg[name_start..i];
-                if !name.is_empty() && !NON_FORMAT.contains(&name) {
-                    let inner = &seg[k + 1..];
-                    let trimmed = inner.trim();
-                    if trimmed.is_empty() {
-                        return true;
-                    }
-                    if trimmed.ends_with(',') && bracket_depth(inner) == 0 {
-                        return true;
-                    }
+                let inner = &seg[k + 1..];
+                let trimmed = inner.trim();
+                if FORMAT_FIRST.contains(&name) && trimmed.is_empty() {
+                    return true;
+                }
+                if (FORMAT_FIRST.contains(&name) || FORMAT_AFTER_COMMA.contains(&name))
+                    && trimmed.ends_with(',')
+                    && bracket_depth(inner) == 0
+                {
+                    // write!/assert! shape: format string
+                    // after a top-level comma. (For
+                    // FORMAT_FIRST macros a string after a
+                    // comma is an argument, not the format
+                    // string — but then it is not directly
+                    // after the comma in a way this segment
+                    // scan can prove; the previous behaviour
+                    // is kept only for the after-comma list.)
+                    return FORMAT_AFTER_COMMA.contains(&name);
                 }
             }
         }
@@ -920,6 +951,57 @@ fn carve_shell_double(regions: &mut [Region], text: &str, from: usize, to: usize
     }
 }
 
+/// Parse a shell heredoc opener at `rest` (`<<EOF`,
+/// `<<-'EOF'`, `<< "EOF"`): delimiter, quoted (no
+/// expansion in body), strip-tabs, bytes consumed.
+/// `None` for shifts and other non-heredoc `<<`.
+fn parse_heredoc_start(rest: &str) -> Option<(String, bool, bool, usize)> {
+    let mut s = rest.strip_prefix("<<")?;
+    let mut consumed = 2usize;
+    let strip_tabs = s.starts_with('-');
+    if strip_tabs {
+        s = &s[1..];
+        consumed += 1;
+    }
+    let ws = s.len() - s.trim_start_matches([' ', '\t']).len();
+    s = &s[ws..];
+    consumed += ws;
+    let (delim, quoted, used) =
+        if let Some(q) = s.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+            let close = s[1..].find(q)? + 1;
+            (s[1..close].to_string(), true, close + 1)
+        } else if let Some(stripped) = s.strip_prefix('\\') {
+            let word_len = stripped
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if word_len == 0 {
+                return None;
+            }
+            (stripped[..word_len].to_string(), true, word_len + 1)
+        } else {
+            let word_len = s
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if word_len == 0 || s.as_bytes()[0].is_ascii_digit() {
+                return None;
+            }
+            (s[..word_len].to_string(), false, word_len)
+        };
+    if delim.is_empty() {
+        return None;
+    }
+    // After the delimiter must come a separator, not an
+    // arithmetic continuation (`((a<<b))`).
+    match s[used..].chars().next() {
+        None => {}
+        Some(c) if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<') => {}
+        _ => return None,
+    }
+    Some((delim, quoted, strip_tabs, consumed + used))
+}
+
 /// Classify every byte of `text` as code/string/comment.
 /// One linear pass; multi-byte chars get one region per byte
 /// (callers only index at char boundaries).
@@ -941,6 +1023,11 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             | Language::Css
     );
     let mut i = 0usize;
+    // Pending shell heredocs: (delimiter, quoted, strip
+    // leading tabs). Bodies start after the newline and
+    // are string text (proof25: quoted heredoc bodies
+    // classified as code and rename rewrote them).
+    let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
     let mark = |regions: &mut Vec<Region>, from: usize, to: usize, region: Region| {
         // Slice fill, not take/skip from the start: the old
         // form rescanned the prefix for every string/comment
@@ -953,6 +1040,51 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
     while i < text.len() {
         let rest = &text[i..];
         let ch = rest.chars().next().unwrap();
+        if lang == Language::Shell && ch == '\n' && !heredocs.is_empty() {
+            let mut pos = i + 1;
+            for (delim, quoted, strip_tabs) in std::mem::take(&mut heredocs) {
+                let body_start = pos;
+                let mut body_end = text.len();
+                let mut after = text.len();
+                let mut line_start = pos;
+                while line_start <= text.len() {
+                    let line_end = text[line_start..]
+                        .find('\n')
+                        .map_or(text.len(), |e| line_start + e);
+                    let line = &text[line_start..line_end];
+                    let candidate = if strip_tabs {
+                        line.trim_start_matches('\t')
+                    } else {
+                        line
+                    };
+                    if candidate == delim {
+                        body_end = line_start;
+                        after = (line_end + 1).min(text.len());
+                        break;
+                    }
+                    if line_end >= text.len() {
+                        break;
+                    }
+                    line_start = line_end + 1;
+                }
+                mark(&mut regions, body_start, after, Region::Str);
+                if !quoted {
+                    carve_shell_double(&mut regions, text, body_start, body_end);
+                }
+                pos = after;
+            }
+            i = pos;
+            continue;
+        }
+        if lang == Language::Shell && rest.starts_with("<<") && !rest.starts_with("<<<") {
+            if let Some((delim, quoted, strip_tabs, consumed)) = parse_heredoc_start(rest) {
+                // The delimiter word itself is not a reference.
+                mark(&mut regions, i, i + consumed, Region::Str);
+                heredocs.push((delim, quoted, strip_tabs));
+                i += consumed;
+                continue;
+            }
+        }
         // Comments.
         if slash_comments && rest.starts_with("//") {
             let end = rest.find('\n').map_or(text.len(), |j| i + j);

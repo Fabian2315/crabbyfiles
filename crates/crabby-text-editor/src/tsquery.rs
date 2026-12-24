@@ -534,6 +534,11 @@ struct Matcher<'a> {
     text: &'a str,
     steps: usize,
     budget_exceeded: bool,
+    /// Captures banned by predicate backtracking (proof25):
+    /// a capture that itself violates a predicate can never
+    /// be part of a satisfying assignment, so retrying with
+    /// it banned enumerates the next assignment.
+    banned: Vec<(String, usize, usize)>,
     /// A capture was dropped at the cap during this attempt.
     captures_dropped: bool,
     /// A successful match lost captures at the cap.
@@ -667,6 +672,16 @@ impl<'a> Matcher<'a> {
                     let mark = caps.len();
                     if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
+                            if self.banned.iter().any(|(n, a, b)| {
+                                n == cap && *a == kids[k].start && *b == kids[k].end
+                            }) {
+                                caps.truncate(mark);
+                                if pat.anchored_before {
+                                    return false;
+                                }
+                                k += 1;
+                                continue;
+                            }
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
                                     name: cap.clone(),
@@ -701,6 +716,16 @@ impl<'a> Matcher<'a> {
                     let mark = caps.len();
                     if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
+                            if self.banned.iter().any(|(n, a, b)| {
+                                n == cap && *a == kids[k].start && *b == kids[k].end
+                            }) {
+                                caps.truncate(mark);
+                                if pat.anchored_before {
+                                    break;
+                                }
+                                k += 1;
+                                continue;
+                            }
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
                                     name: cap.clone(),
@@ -744,6 +769,16 @@ impl<'a> Matcher<'a> {
                     let mark = caps.len();
                     if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
+                            if self.banned.iter().any(|(n, a, b)| {
+                                n == cap && *a == kids[k].start && *b == kids[k].end
+                            }) {
+                                caps.truncate(mark);
+                                if pat.anchored_before {
+                                    break;
+                                }
+                                k += 1;
+                                continue;
+                            }
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
                                     name: cap.clone(),
@@ -788,39 +823,82 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn predicates_ok(&self, preds: &[Predicate], caps: &[Capture]) -> bool {
+    fn predicate_check(pred: &Predicate, t: &str) -> bool {
+        match pred {
+            Predicate::Eq { text, .. } => t == text.as_str(),
+            Predicate::NotEq { text, .. } => t != text.as_str(),
+            Predicate::Match { needle, .. } => t.contains(needle.as_str()),
+            Predicate::AnyOf { texts, .. } => texts.iter().any(|x| x == t),
+        }
+    }
+
+    fn predicate_name(pred: &Predicate) -> &str {
+        match pred {
+            Predicate::Eq { capture, .. }
+            | Predicate::NotEq { capture, .. }
+            | Predicate::Match { capture, .. }
+            | Predicate::AnyOf { capture, .. } => capture,
+        }
+    }
+
+    /// Charge predicate evaluation to the step budget
+    /// (proof25: thousands of predicates per match were
+    /// evaluated uncharged, with a boxed closure each).
+    fn charge_predicates(&mut self, preds: &[Predicate], caps: &[Capture]) -> bool {
+        self.steps = self
+            .steps
+            .saturating_add(preds.len().saturating_mul(caps.len().max(1)));
+        if self.steps > MAX_STEPS {
+            self.budget_exceeded = true;
+            return false;
+        }
+        true
+    }
+
+    fn predicates_ok(&mut self, preds: &[Predicate], caps: &[Capture]) -> bool {
+        if !self.charge_predicates(preds, caps) {
+            return false;
+        }
         if preds.len() > MAX_PATTERN_NODES {
             return false;
         }
         preds.iter().all(|pred| {
-            let (name, check): (&str, Box<dyn Fn(&str) -> bool>) = match pred {
-                Predicate::Eq { capture, text } => {
-                    (capture, Box::new(move |t: &str| t == text.as_str()))
-                }
-                Predicate::NotEq { capture, text } => {
-                    (capture, Box::new(move |t: &str| t != text.as_str()))
-                }
-                Predicate::Match { capture, needle } => (
-                    capture,
-                    Box::new(move |t: &str| t.contains(needle.as_str())),
-                ),
-                Predicate::AnyOf { capture, texts } => (
-                    capture,
-                    Box::new(move |t: &str| texts.iter().any(|x| x == t)),
-                ),
-            };
+            let name = Self::predicate_name(pred);
             // Predicate holds if every capture with that name
             // satisfies it (and at least one exists).
             let mut any = false;
             for cap in caps.iter().filter(|c| c.name == name) {
                 any = true;
                 let t = self.text.get(cap.start..cap.end).unwrap_or("");
-                if !check(t) {
+                if !Self::predicate_check(pred, t) {
                     return false;
                 }
             }
             any
         })
+    }
+
+    /// First capture that itself violates a predicate, if
+    /// any: banning it and retrying enumerates the next
+    /// assignment (proof25 predicate backtracking).
+    fn predicate_violator(
+        &mut self,
+        preds: &[Predicate],
+        caps: &[Capture],
+    ) -> Option<(String, usize, usize)> {
+        if !self.charge_predicates(preds, caps) {
+            return None;
+        }
+        for pred in preds {
+            let name = Self::predicate_name(pred);
+            for cap in caps.iter().filter(|c| c.name == name) {
+                let t = self.text.get(cap.start..cap.end).unwrap_or("");
+                if !Self::predicate_check(pred, t) {
+                    return Some((cap.name.clone(), cap.start, cap.end));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -831,6 +909,7 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
         text,
         steps: 0,
         budget_exceeded: false,
+        banned: Vec::new(),
         captures_dropped: false,
         captures_truncated: false,
     };
@@ -846,41 +925,61 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
     }
     'outer: for node in order {
         for (idx, qp) in query.patterns.iter().enumerate() {
-            let mut caps = Vec::new();
-            matcher.captures_dropped = false;
-            if matcher.matches(&qp.root, node, &mut caps, 0) {
-                if let Some(cap) = &qp.capture {
-                    if caps.len() < MAX_CAPTURES {
-                        caps.push(Capture {
-                            name: cap.clone(),
-                            start: node.start,
-                            end: node.end,
-                            kind: node.kind.name(),
-                        });
-                    } else {
-                        matcher.captures_dropped = true;
+            matcher.banned.clear();
+            // Predicate backtracking (proof25): on predicate
+            // failure, ban the violating capture and retry
+            // for the next assignment instead of discarding
+            // the root.
+            let mut retries = 0usize;
+            'retry: loop {
+                let mut caps = Vec::new();
+                matcher.captures_dropped = false;
+                if matcher.matches(&qp.root, node, &mut caps, 0) {
+                    if let Some(cap) = &qp.capture {
+                        if caps.len() < MAX_CAPTURES {
+                            caps.push(Capture {
+                                name: cap.clone(),
+                                start: node.start,
+                                end: node.end,
+                                kind: node.kind.name(),
+                            });
+                        } else {
+                            matcher.captures_dropped = true;
+                        }
+                    }
+                    // Captures past the cap were dropped silently
+                    // and the report claimed completeness (proof13).
+                    // Only a successful match still at the cap can
+                    // have lost captures; backtracking to fewer
+                    // reps restores a complete list.
+                    if caps.len() >= MAX_CAPTURES && matcher.captures_dropped {
+                        matcher.captures_truncated = true;
+                    }
+                    if !matcher.predicates_ok(&qp.predicates, &caps) {
+                        retries += 1;
+                        if retries <= MAX_MATCHES && !matcher.budget_exceeded {
+                            if let Some(violator) =
+                                matcher.predicate_violator(&qp.predicates, &caps)
+                            {
+                                if !matcher.banned.contains(&violator) {
+                                    matcher.banned.push(violator);
+                                    continue 'retry;
+                                }
+                            }
+                        }
+                        break 'retry;
+                    }
+                    matches.push(QueryMatch {
+                        pattern_index: idx,
+                        start: node.start,
+                        end: node.end,
+                        captures: caps,
+                    });
+                    if matches.len() >= MAX_MATCHES {
+                        break 'outer;
                     }
                 }
-                // Captures past the cap were dropped silently
-                // and the report claimed completeness (proof13).
-                // Only a successful match still at the cap can
-                // have lost captures; backtracking to fewer
-                // reps restores a complete list.
-                if caps.len() >= MAX_CAPTURES && matcher.captures_dropped {
-                    matcher.captures_truncated = true;
-                }
-                if !matcher.predicates_ok(&qp.predicates, &caps) {
-                    continue;
-                }
-                matches.push(QueryMatch {
-                    pattern_index: idx,
-                    start: node.start,
-                    end: node.end,
-                    captures: caps,
-                });
-                if matches.len() >= MAX_MATCHES {
-                    break 'outer;
-                }
+                break 'retry;
             }
             if matcher.budget_exceeded {
                 break 'outer;

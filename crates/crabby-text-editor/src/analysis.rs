@@ -1176,7 +1176,10 @@ fn build_preview(
     total_matches: usize,
     changed: usize,
     net_byte_delta: i64,
-    items: Vec<((usize, usize), String)>,
+    // (range, display-truncated replacement, replacement
+    // was truncated, entry changed) — callers truncate
+    // before storing (proof25).
+    items: Vec<((usize, usize), String, bool, bool)>,
 ) -> ReplacePreview {
     let mut preview = ReplacePreview {
         total_matches,
@@ -1190,9 +1193,8 @@ fn build_preview(
     // incrementally instead of rescanning per match.
     let mut line = 0usize;
     let mut scanned_to = 0usize;
-    for (range, replacement_full) in items {
+    for (range, replacement, t2, changed) in items {
         let matched_full = &text[range.0..range.1];
-        let changed = matched_full != replacement_full.as_str();
         if range.0 >= scanned_to {
             line += text[scanned_to..range.0]
                 .bytes()
@@ -1201,7 +1203,6 @@ fn build_preview(
             scanned_to = range.0;
         }
         let (matched, t1) = truncate_preview(matched_full);
-        let (replacement, t2) = truncate_preview(&replacement_full);
         preview.entries.push(ReplacePreviewEntry {
             range,
             line,
@@ -1367,15 +1368,24 @@ impl Document {
         let mut total = 0usize;
         let mut changed = 0usize;
         let mut net: i64 = 0;
-        let mut items: Vec<((usize, usize), String)> = Vec::new();
+        let mut items: Vec<((usize, usize), String, bool, bool)> = Vec::new();
+        // Truncate once, before storing per entry (proof25:
+        // 500 stored entries cloned the full replacement).
+        let (display_replacement, replacement_truncated) = truncate_preview(replacement);
         self.scan_matches(query, case_sensitive, whole_word, &mut |(s, e)| {
             total += 1;
-            if &self.text[s..e] != replacement {
+            let entry_changed = &self.text[s..e] != replacement;
+            if entry_changed {
                 changed += 1;
             }
             net = net.saturating_add(replacement.len() as i64 - (e - s) as i64);
             if items.len() < MAX_PREVIEW_ENTRIES {
-                items.push(((s, e), replacement.to_string()));
+                items.push((
+                    (s, e),
+                    display_replacement.clone(),
+                    replacement_truncated,
+                    entry_changed,
+                ));
             }
         });
         build_preview(&self.text, total, changed, net, items)
@@ -1405,12 +1415,14 @@ impl Document {
             if total > 16 * 1_048_576 {
                 return Err("replacement expansion over 16 MiB in total".into());
             }
-            if self.text[range.0..range.1] != expanded {
+            let entry_changed = self.text[range.0..range.1] != expanded;
+            if entry_changed {
                 changed += 1;
             }
             net = net.saturating_add(expanded.len() as i64 - (range.1 - range.0) as i64);
             if items.len() < MAX_PREVIEW_ENTRIES {
-                items.push((*range, expanded));
+                let (display, truncated) = truncate_preview(&expanded);
+                items.push((*range, display, truncated, entry_changed));
             }
         }
         Ok(build_preview(

@@ -625,15 +625,25 @@ fn region_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
 fn region_keyword(line: &str) -> Option<&'static str> {
     let mut body = line.trim();
     // Strip stacked comment openers: `<!--`, `/*`, `//`, `--`,
-    // `#`, `;`, `%`, `*` (block-comment continuation).
+    // `#`, `;`, `%`, `*` (block-comment continuation). At
+    // least one opener is required (proof25): a bare
+    // `region:` YAML key or `region = ...` assignment is
+    // ordinary code, not a region marker.
+    let mut saw_opener = false;
     loop {
         let stripped = ["<!--", "/*", "//", "--", "#", ";", "%", "*"]
             .iter()
             .find_map(|p| body.strip_prefix(p));
         match stripped {
-            Some(rest) => body = rest.trim_start(),
+            Some(rest) => {
+                saw_opener = true;
+                body = rest.trim_start()
+            }
             None => break,
         }
+    }
+    if !saw_opener {
+        return None;
     }
     for word in ["endregion", "region"] {
         if let Some(rest) = body.strip_prefix(word) {

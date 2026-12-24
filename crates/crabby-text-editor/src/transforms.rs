@@ -642,7 +642,13 @@ impl Document {
         }
         let left_text = self.text[left..mid].to_string();
         let right_text = self.text[mid..right].to_string();
-        if left_text == right_text && !self.has_selection() {
+        if left_text == right_text {
+            if self.has_selection() {
+                // Identical selection transpose is a no-op
+                // (proof25): no undo step, no dirty flag, no
+                // phantom success, selection kept.
+                return false;
+            }
             // Swapping identical clusters changes nothing; still
             // advance the caret like Emacs, but take no undo step
             // and do not dirty the buffer.

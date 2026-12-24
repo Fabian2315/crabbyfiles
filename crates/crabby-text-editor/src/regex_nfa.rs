@@ -492,6 +492,15 @@ impl Compiler {
         match ast {
             Ast::Empty => Ok(()),
             Ast::Pred(p) => {
+                // Charge the class clone (proof25): repeat
+                // expansion cloned a large class into every
+                // instruction inside the step budget.
+                if let Pred::Class { items, .. } = p {
+                    self.steps = self.steps.saturating_add(items.len());
+                    if self.steps > MAX_COMPILE_STEPS {
+                        return Err("compiled program too large (compile-step budget)".to_string());
+                    }
+                }
                 self.emit(Inst::Pred(p.clone()))?;
                 Ok(())
             }

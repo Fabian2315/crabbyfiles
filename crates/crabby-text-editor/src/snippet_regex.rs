@@ -1117,7 +1117,16 @@ impl Regex {
             // building nlist cuts all lower-priority threads.
             let current = std::mem::take(&mut clist);
             for (pc, caps) in current {
-                *budget = budget.checked_sub(1).ok_or_else(step_budget_error)?;
+                // Charge class scans (proof25): a 1,364-range
+                // class with fold variants did hundreds of
+                // comparisons per position for one step.
+                let charge = match &self.prog[pc] {
+                    Inst::Class(i, icase) => {
+                        self.classes[*i].items.len() * if *icase { 4 } else { 1 } + 1
+                    }
+                    _ => 1,
+                };
+                *budget = budget.checked_sub(charge).ok_or_else(step_budget_error)?;
                 let consumes = match &self.prog[pc] {
                     Inst::Char(want, icase) => chars_equal(*want, c, *icase),
                     Inst::AnyChar(dot_all) => *dot_all || !is_line_terminator(c),

@@ -1466,7 +1466,74 @@ pub fn check_xml(text: &str) -> StructuredReport {
                                                 matches!(c, ' ' | '\t' | '\r' | '\n')
                                             })
                                     });
-                            if !version_ok {
+                            // The remainder must be only the
+                            // optional encoding / standalone
+                            // pseudo-attributes, in order
+                            // (proof25: trailing garbage after
+                            // version was accepted).
+                            let mut decl_ok = version_ok;
+                            if decl_ok {
+                                let mut rest = rest
+                                    .strip_prefix("version")
+                                    .map(str::trim_start)
+                                    .and_then(|r| r.strip_prefix('='))
+                                    .map(str::trim_start)
+                                    .map(|r| &r[5..])
+                                    .unwrap_or("");
+                                for (name, values) in
+                                    [("encoding", None), ("standalone", Some(["yes", "no"]))]
+                                {
+                                    let trimmed = rest.trim_start();
+                                    if let Some(after) = trimmed.strip_prefix(name) {
+                                        if rest.len() == trimmed.len() {
+                                            decl_ok = false;
+                                            break;
+                                        }
+                                        let Some(after) = after
+                                            .trim_start()
+                                            .strip_prefix('=')
+                                            .map(str::trim_start)
+                                        else {
+                                            decl_ok = false;
+                                            break;
+                                        };
+                                        let quote = after.chars().next();
+                                        if !matches!(quote, Some('"' | '\'')) {
+                                            decl_ok = false;
+                                            break;
+                                        }
+                                        let quote = quote.unwrap();
+                                        let Some(close) = after[1..].find(quote) else {
+                                            decl_ok = false;
+                                            break;
+                                        };
+                                        let value = &after[1..1 + close];
+                                        let value_ok = match values {
+                                            Some(allowed) => allowed.contains(&value),
+                                            None => {
+                                                !value.is_empty()
+                                                    && value.chars().all(|c| {
+                                                        c.is_ascii_alphanumeric()
+                                                            || matches!(c, '.' | '_' | '-')
+                                                    })
+                                                    && value
+                                                        .chars()
+                                                        .next()
+                                                        .is_some_and(|c| c.is_ascii_alphabetic())
+                                            }
+                                        };
+                                        if !value_ok {
+                                            decl_ok = false;
+                                            break;
+                                        }
+                                        rest = &after[1 + close + 1..];
+                                    }
+                                }
+                                if !rest.trim().is_empty() {
+                                    decl_ok = false;
+                                }
+                            }
+                            if !decl_ok {
                                 sink.error(DiagKind::Syntax, pos, "malformed XML declaration");
                             }
                         }
@@ -1515,6 +1582,12 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     break;
                 }
                 if bracket < 0 {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
+                // Validate the declaration shape (proof25):
+                // name, optional SYSTEM/PUBLIC external id,
+                // optional internal subset, nothing else.
+                if name_ok && !doctype_shape_ok(&text[pos + 9..i]) {
                     sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
                 }
                 check_xml_chars(&mut sink, &text[pos..=i], pos);
@@ -1737,6 +1810,73 @@ pub fn check_xml(text: &str) -> StructuredReport {
         truncated: sink.truncated,
         stats,
     }
+}
+
+/// Shape of a DOCTYPE body (between `<!DOCTYPE` and `>`):
+/// whitespace, name, optional `SYSTEM "…"` /
+/// `PUBLIC "…" "…"` external id, optional `[ … ]` internal
+/// subset, and nothing else (proof25).
+fn doctype_shape_ok(body: &str) -> bool {
+    fn skip_ws(s: &str) -> &str {
+        s.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+    }
+    fn quoted(s: &str) -> Option<&str> {
+        let quote = s.chars().next()?;
+        if !matches!(quote, '"' | '\'') {
+            return None;
+        }
+        let close = s[1..].find(quote)?;
+        Some(&s[1 + close + 1..])
+    }
+    if body.len() == skip_ws(body).len() {
+        return false;
+    }
+    let rest = skip_ws(body);
+    let (name, used) = read_xml_name(rest, 0);
+    if name.is_empty() {
+        return false;
+    }
+    let mut rest = &rest[used..];
+    let trimmed = skip_ws(rest);
+    let had_ws = trimmed.len() != rest.len();
+    rest = trimmed;
+    if let Some(after) = rest.strip_prefix("SYSTEM") {
+        if !had_ws {
+            return false;
+        }
+        let after = skip_ws(after);
+        if after.len() == rest.len() - "SYSTEM".len() {
+            return false;
+        }
+        match quoted(after) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    } else if let Some(after) = rest.strip_prefix("PUBLIC") {
+        if !had_ws {
+            return false;
+        }
+        let after = skip_ws(after);
+        let Some(after) = quoted(after) else {
+            return false;
+        };
+        let after = skip_ws(after);
+        match quoted(after) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    }
+    rest = skip_ws(rest);
+    if let Some(subset) = rest.strip_prefix('[') {
+        // Internal subset runs to the matching ']' (the
+        // caller already balanced brackets to find '>').
+        let Some(close) = subset.rfind(']') else {
+            return false;
+        };
+        rest = &subset[close + 1..];
+        rest = skip_ws(rest);
+    }
+    rest.is_empty()
 }
 
 fn read_xml_name(text: &str, pos: usize) -> (String, usize) {
@@ -2043,6 +2183,17 @@ fn split_yaml_key(body: &str) -> Option<(String, &str)> {
     Some((key.to_string(), &body[colon + 1..]))
 }
 
+/// A quote opens a quoted scalar only at scalar-start
+/// position (proof25: the apostrophe in `it's` toggled
+/// quote state and suppressed the rest of the line's
+/// audits). Closing quotes are handled by state.
+fn yaml_quote_opens(content: &str, i: usize) -> bool {
+    content[..i]
+        .chars()
+        .next_back()
+        .is_none_or(|c| matches!(c, ' ' | '\t' | ':' | '-' | '[' | '{' | ','))
+}
+
 fn scan_yaml_anchors(
     content: &str,
     base: usize,
@@ -2054,8 +2205,12 @@ fn scan_yaml_anchors(
     let mut in_double = false;
     while let Some((i, c)) = chars.next() {
         match c {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double && (in_single || yaml_quote_opens(content, i)) => {
+                in_single = !in_single
+            }
+            '"' if !in_single && (in_double || yaml_quote_opens(content, i)) => {
+                in_double = !in_double
+            }
             '#' if !in_single && !in_double => break,
             '&' | '*' if !in_single && !in_double => {
                 // Anchor/alias must follow whitespace or ':'/'-'.
@@ -2110,8 +2265,12 @@ fn check_yaml_flow(content: &str, base: usize, stack: &mut Vec<u8>, sink: &mut D
         }
         match c {
             '\\' if in_double => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double && (in_single || yaml_quote_opens(content, i)) => {
+                in_single = !in_single
+            }
+            '"' if !in_single && (in_double || yaml_quote_opens(content, i)) => {
+                in_double = !in_double
+            }
             '#' if !in_single && !in_double => break,
             '[' | '{' if !in_single && !in_double => {
                 stack.push(c as u8);

@@ -618,8 +618,32 @@ pub fn generate_toc(text: &str, options: &TocOptions) -> String {
 pub fn update_toc(text: &str, options: &TocOptions) -> String {
     let toc = generate_toc(text, options);
     let (lines, trailing) = split_lines(text);
-    let start = lines.iter().position(|l| l.trim() == TOC_START);
-    let end = lines.iter().position(|l| l.trim() == TOC_END);
+    // Markers inside fenced code are code, not markers
+    // (proof25: fenced content was replaced by a TOC), and
+    // the end marker must follow the start marker (a stray
+    // reversed end marker made update non-idempotent).
+    let mut fence: Option<(char, usize)> = None;
+    let mut start = None;
+    let mut end = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((fc, run)) = fence {
+            if let Some((c, r)) = fence_marker(line) {
+                if c == fc && r >= run {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some(marker) = fence_marker(line) {
+            fence = Some(marker);
+            continue;
+        }
+        if start.is_none() && line.trim() == TOC_START {
+            start = Some(idx);
+        } else if start.is_some() && end.is_none() && line.trim() == TOC_END {
+            end = Some(idx);
+        }
+    }
     let mut out: Vec<String> = Vec::new();
     match (start, end) {
         (Some(s), Some(e)) if e > s => {

@@ -261,13 +261,24 @@ fn lifetime_end(text: &str, i: usize, prev_non_ws: u8, prev_word: &str) -> Optio
     }
     // Weaker positions (`: 'a`, `( 'a`, `where 'a`) only
     // when no closing quote exists on the line — otherwise
-    // it is an ordinary single-quoted string.
+    // it is an ordinary single-quoted string. Exception
+    // (proof25): a bound position `T: 'a>` / `T: 'a + 'b`
+    // is a lifetime even when a later quote exists on the
+    // line; the name is immediately followed by `>`/`+`
+    // and what follows is not a closing quote.
+    let weak = matches!(prev_non_ws, b':' | b'(' | b'[' | b'=' | b'>')
+        || matches!(prev_word, "where" | "impl" | "for");
+    if weak {
+        let after = &text[end..];
+        if let Some(stripped) = after.strip_prefix(['>', '+']) {
+            if !stripped.trim_start().starts_with('\'') {
+                return Some(end);
+            }
+        }
+    }
     let line_rest = rest.split('\n').next().unwrap_or("");
     let has_closing = line_rest[name.len()..].contains('\'');
-    if !has_closing
-        && (matches!(prev_non_ws, b':' | b'(' | b'[' | b'=' | b'>')
-            || matches!(prev_word, "where" | "impl" | "for"))
-    {
+    if !has_closing && weak {
         return Some(end);
     }
     None
@@ -684,7 +695,15 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
         // Identifiers / keywords.
         let ch = text[i..].chars().next().unwrap_or('\0');
         if ch.is_alphabetic() || ch == '_' || ch == '$' {
-            let mut j = i;
+            // Rust raw identifier `r#type` is one token
+            // (proof25: the `#` started a comment swallowing
+            // the line). Raw strings were handled above.
+            let raw_ident = text[i..].starts_with("r#")
+                && text[i + 2..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_');
+            let mut j = if raw_ident { i + 2 } else { i };
             while j < bytes.len() {
                 match text[j..].chars().next() {
                     Some(c)
@@ -701,6 +720,9 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                 }
             }
             let word = &text[start..j];
+            // Classification uses the bare name; a raw
+            // identifier is never a keyword.
+            let word = word.strip_prefix("r#").unwrap_or(word);
             // Lookahead past spaces for '(' or '!'.
             let mut k = j;
             while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
@@ -723,11 +745,11 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                     | "type"
                     | "module"
             );
-            let (type_name, mut mods): (&str, u32) = if KEYWORDS.contains(&word) {
+            let (type_name, mut mods): (&str, u32) = if !raw_ident && KEYWORDS.contains(&word) {
                 ("keyword", 0)
-            } else if MODIFIER_WORDS.contains(&word) {
+            } else if !raw_ident && MODIFIER_WORDS.contains(&word) {
                 ("modifier", 0)
-            } else if TYPE_WORDS.contains(&word) {
+            } else if !raw_ident && TYPE_WORDS.contains(&word) {
                 ("type", modifier::DEFAULT_LIBRARY)
             } else if next == b'!' && bytes.get(k + 1).copied() != Some(b'=') {
                 ("macro", 0)
@@ -761,7 +783,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             if &text[prev_word.0..prev_word.1] == "async" {
                 mods |= modifier::ASYNC;
             }
-            let len = utf16_len(word);
+            let len = utf16_len(&text[start..j]);
             push(
                 &mut tokens,
                 SemanticToken {

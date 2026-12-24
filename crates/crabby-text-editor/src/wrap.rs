@@ -80,7 +80,7 @@ pub fn wrap_line(line: &str, width: usize) -> Vec<(usize, usize)> {
             while i > start {
                 if chars[i - 1].is_whitespace() {
                     // Break after the whitespace run.
-                    if start == 0 && chars[..i].iter().all(|c| c.is_whitespace()) {
+                    if chars[start..i].iter().all(|c| c.is_whitespace()) {
                         break;
                     }
                     brk = i;

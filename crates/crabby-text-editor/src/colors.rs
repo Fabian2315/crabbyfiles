@@ -644,10 +644,6 @@ pub struct ColorScan {
     pub truncated: bool,
 }
 
-fn is_ident_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
-}
-
 /// Scan a document for colour literals.
 pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
     let mut scan = ColorScan::default();
@@ -678,7 +674,16 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
         // A preceding `#` also glues (proof15: `##fff` — a
         // heading/anchor-ish token — yielded the `#fff`
         // colour starting at the second `#`).
-        let boundary_before = i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'#');
+        // Unicode-aware boundary (proof25): the continuation
+        // byte of `é` is not an ident byte, so `éred` looked
+        // like a boundary before `red`.
+        let boundary_before = text.is_char_boundary(i)
+            && (i == 0
+                || (bytes[i - 1] != b'#'
+                    && !text[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')));
         let mut matched: Option<(usize, Rgba, Notation)> = None;
         if c == b'#' && boundary_before {
             let mut j = i + 1;
@@ -688,7 +693,11 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
             let digits = j - i - 1;
             // Reject when glued to more identifier characters
             // (`#fffz`, `#12345g`) — that is an id, not a colour.
-            let glued = j < bytes.len() && is_ident_byte(bytes[j]);
+            let glued = j < bytes.len()
+                && text[j..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
             if matches!(digits, 3 | 4 | 6 | 8) && !glued {
                 if let Some(color) = parse_hex(&text[i..j]) {
                     matched = Some((j, color, Notation::Hex));
@@ -720,7 +729,13 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
                         }
                     }
                 }
-            } else if options.include_named && !(j < bytes.len() && bytes[j] == b'(') {
+            } else if options.include_named
+                && !(j < bytes.len() && bytes[j] == b'(')
+                && !text[j..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            {
                 // `red(1)` is a call, not the named colour
                 // (proof15), like the rgb()/hsl() forms above
                 // which require their argument list to parse.

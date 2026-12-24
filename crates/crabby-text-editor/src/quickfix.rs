@@ -738,40 +738,44 @@ fn parse_location(s: &str) -> Option<(String, usize, usize)> {
 /// Split `path:line[:col]` from the right, tolerating a
 /// Windows drive colon in the path. Returns 0-based line/col.
 fn split_path_line_col(s: &str) -> Option<(String, usize, Option<usize>)> {
-    // Try path:line:col first, then path:line.
-    let mut parts: Vec<&str> = s.rsplitn(3, ':').collect();
-    parts.reverse();
-    if parts.len() == 3 {
-        if let (Some(line), Some(col)) = (parse_pos(parts[1]), parse_pos(parts[2])) {
-            if !parts[0].is_empty() {
+    // Try path:line:col first, then path:line. Iterator
+    // form, no Vec (proof25: this runs per `: ` candidate
+    // on a long line; collecting allocated per candidate).
+    let mut it = s.rsplitn(3, ':');
+    let last = it.next().unwrap_or("");
+    let mid = it.next();
+    let head = it.next();
+    if let (Some(mid), Some(head)) = (mid, head) {
+        if let (Some(line), Some(col)) = (parse_pos(mid), parse_pos(last)) {
+            if !head.is_empty() {
                 return Some((
-                    truncate_chars(parts[0], MAX_PATH_CHARS),
+                    truncate_chars(head, MAX_PATH_CHARS),
                     line - 1,
                     Some(col - 1),
                 ));
             }
         }
+        // A position-shaped but non-canonical middle segment
+        // ("a.rs:+1:1", "a.rs:01:1") must not fall back to
+        // path="a.rs:+1", line=1.
+        if parse_pos(last).is_some()
+            && !mid.is_empty()
+            && mid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+        {
+            return None;
+        }
     }
-    // A position-shaped but non-canonical middle segment
-    // ("a.rs:+1:1", "a.rs:01:1") must not fall back to
-    // path="a.rs:+1", line=1.
-    if parts.len() == 3
-        && parse_pos(parts[2]).is_some()
-        && !parts[1].is_empty()
-        && parts[1]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
-    {
-        return None;
-    }
-    let mut parts: Vec<&str> = s.rsplitn(2, ':').collect();
-    parts.reverse();
-    if parts.len() == 2 {
-        if let Some(line) = parse_pos(parts[1]) {
-            if !parts[0].is_empty() {
-                return Some((truncate_chars(parts[0], MAX_PATH_CHARS), line - 1, None));
+    if let Some(mid) = mid {
+        // path:line, where path may itself contain colons.
+        let path = &s[..s.len() - last.len() - 1];
+        if let Some(line) = parse_pos(last) {
+            if !path.is_empty() {
+                return Some((truncate_chars(path, MAX_PATH_CHARS), line - 1, None));
             }
         }
+        let _ = mid;
     }
     None
 }
@@ -898,26 +902,47 @@ fn parse_msvc(line: &str) -> Option<QuickfixItem> {
     };
     let rest = line[close + 1..].strip_prefix(':')?.trim_start();
     let (severity, code, message) = parse_severity_prefix(rest)?;
-    let mut item = QuickfixItem::new(path, l - 1, c - 1, severity, message);
+    let mut item = QuickfixItem::new(path, l - 1, c - 1, severity, message.to_string());
     item.code = code;
     Some(item)
 }
 
 /// `error C2065: msg` / `error TS1234: msg` / `warning: msg`
 /// → (severity, code, message).
-fn parse_severity_prefix(s: &str) -> Option<(Severity, Option<String>, String)> {
+fn parse_severity_prefix(s: &str) -> Option<(Severity, Option<String>, &str)> {
     // `error: msg`, `error C2065: msg`, `fatal error: msg` —
     // everything before the first colon is severity (+code).
     let (head, message) = s.split_once(':')?;
     let mut words = head.split_whitespace();
     let first = words.next()?;
     // Two-word severities ("fatal error") first.
-    let (severity, code) = match (first, words.next()) {
-        (a, Some(b)) if Severity::from_name(&format!("{a} {b}")).is_some() => (
-            Severity::from_name(&format!("{a} {b}")).unwrap(),
-            words.next(),
-        ),
-        (a, b) => (Severity::from_name(a)?, b),
+    // Allocation-free severity match (proof25: this runs
+    // per `: ` candidate on a long line).
+    fn severity_of(word: &str) -> Option<Severity> {
+        for (name, severity) in [
+            ("error", Severity::Error),
+            ("err", Severity::Error),
+            ("fatal", Severity::Error),
+            ("warning", Severity::Warning),
+            ("warn", Severity::Warning),
+            ("info", Severity::Info),
+            ("information", Severity::Info),
+            ("hint", Severity::Hint),
+            ("note", Severity::Note),
+            ("help", Severity::Note),
+        ] {
+            if word.eq_ignore_ascii_case(name) {
+                return Some(severity);
+            }
+        }
+        None
+    }
+    let second = words.next();
+    let (severity, code) = match (first, second) {
+        (a, Some(b)) if a.eq_ignore_ascii_case("fatal") && b.eq_ignore_ascii_case("error") => {
+            (Severity::Error, words.next())
+        }
+        (a, b) => (severity_of(a)?, b),
     };
     if words.next().is_some() {
         return None;
@@ -931,7 +956,9 @@ fn parse_severity_prefix(s: &str) -> Option<(Severity, Option<String>, String)> 
         }
         None => None,
     };
-    Some((severity, code, message.trim().to_string()))
+    // Borrowed message (proof25): cloning it per candidate
+    // made a long line quadratic before location checks.
+    Some((severity, code, message.trim()))
 }
 
 fn parse_colon_form(line: &str) -> Option<QuickfixItem> {
@@ -940,6 +967,13 @@ fn parse_colon_form(line: &str) -> Option<QuickfixItem> {
     // the location before it. Scanning for the severity keeps
     // colons inside the message and Windows paths intact.
     for (idx, _) in line.match_indices(": ") {
+        // The location before `: ` must end in a digit
+        // (path:line[:col]); checking first keeps a long
+        // line of `: error:` repeats linear-cheap
+        // (proof25).
+        if idx == 0 || !line.as_bytes()[idx - 1].is_ascii_digit() {
+            continue;
+        }
         let after = &line[idx + 2..];
         if let Some((severity, code, message)) = parse_severity_prefix(after) {
             if message.is_empty() {
@@ -952,7 +986,8 @@ fn parse_colon_form(line: &str) -> Option<QuickfixItem> {
                 if path.contains(char::is_whitespace) && !path.contains(['/', '\\']) {
                     continue;
                 }
-                let mut item = QuickfixItem::new(path, l, c.unwrap_or(0), severity, message);
+                let mut item =
+                    QuickfixItem::new(path, l, c.unwrap_or(0), severity, message.to_string());
                 item.code = code;
                 return Some(item);
             }

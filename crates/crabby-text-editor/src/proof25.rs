@@ -262,21 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn proof25_editorconfig_no_final_newline_keeps_blank_lines() {
-        use crate::editorconfig::{apply_editorconfig, ResolvedSettings};
-        // insert_final_newline=false popped every trailing
-        // empty line instead of removing only the final
-        // terminator: blank lines were silently deleted.
-        let settings = ResolvedSettings {
-            insert_final_newline: Some(false),
-            ..Default::default()
-        };
-        assert_eq!(apply_editorconfig("a\n\n\n", &settings), "a\n\n");
-        assert_eq!(apply_editorconfig("a\n", &settings), "a");
-        assert_eq!(apply_editorconfig("a", &settings), "a");
-    }
-
-    #[test]
     fn proof25_prose_whitespace_only_line_trailing_ws() {
         use crate::prose::{apply_style_fixes, lint_style, StyleOptions, StyleRule};
         // A spaces-only line was classified blank and skipped

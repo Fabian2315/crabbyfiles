@@ -141,6 +141,9 @@ pub struct MarkovChain {
     vocab: Vec<String>,
     index: HashMap<String, u32>,
     counts: HashMap<Vec<u32>, HashMap<u32, u64>>,
+    /// Successor-count totals per context, maintained on
+    /// train so scoring does not re-sum per token (proof25).
+    totals: HashMap<Vec<u32>, u64>,
     trained_tokens: usize,
 }
 impl MarkovChain {
@@ -165,6 +168,7 @@ impl MarkovChain {
             vocab,
             index,
             counts: HashMap::new(),
+            totals: HashMap::new(),
             trained_tokens: 0,
         })
     }
@@ -182,6 +186,10 @@ impl MarkovChain {
     }
     pub fn train_tokens(&mut self, tokens: &[&str]) -> Result<()> {
         ensure(tokens.len() <= MAX_TOKENS, "token cap")?;
+        // Byte budget before cloning (proof25: refs to one
+        // large string cloned into gigabytes).
+        let bytes: usize = tokens.iter().map(|t| t.len()).sum();
+        ensure(bytes <= MAX_INPUT_BYTES, "byte cap")?;
         let owned: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
         self.train_token_strings(&owned)
     }
@@ -222,6 +230,7 @@ impl MarkovChain {
         ids.push(1);
         for i in self.order..ids.len() {
             let ctx: Vec<u32> = ids[i - self.order..i].to_vec();
+            *self.totals.entry(ctx.clone()).or_insert(0) += 1;
             let entry = self.counts.entry(ctx).or_default();
             *entry.entry(ids[i]).or_insert(0) += 1;
         }
@@ -246,7 +255,7 @@ impl MarkovChain {
         if next == 0 {
             return 0.0;
         }
-        let total: u64 = self.counts.get(ctx).map_or(0, |m| m.values().sum());
+        let total: u64 = self.totals.get(ctx).copied().unwrap_or(0);
         self.prob_id_total(ctx, next, total)
     }
     fn prob_id_total(&self, ctx: &[u32], next: u32, total: u64) -> f64 {
@@ -261,7 +270,7 @@ impl MarkovChain {
         // Context total once, sort indices (proof17:
         // prob_id re-summed successors per vocab entry and
         // every vocab string was cloned before truncation).
-        let total: u64 = self.counts.get(&ctx).map_or(0, |m| m.values().sum());
+        let total: u64 = self.totals.get(&ctx).copied().unwrap_or(0);
         let mut scored: Vec<(usize, f64)> = (1..self.vocab.len())
             .map(|i| (i, self.prob_id_total(&ctx, i as u32, total)))
             .collect();
@@ -935,6 +944,16 @@ impl MinHash {
                 .is_some_and(|work| work <= 16_000_000),
             "minhash work budget",
         )?;
+        // Byte work too (proof25): hashing is bytes x k, so
+        // one 1 MiB shingle at k=1024 hashed ~1 GiB inside
+        // the shingle-count budget.
+        let shingle_bytes: usize = shingles.iter().map(|s| s.len()).sum();
+        ensure(
+            shingle_bytes
+                .checked_mul(k)
+                .is_some_and(|work| work <= 64_000_000),
+            "minhash byte work budget",
+        )?;
         let mut signature = vec![u64::MAX; k];
         for shingle in shingles {
             ensure(shingle.len() <= MAX_INPUT_BYTES, "byte cap")?;
@@ -1020,6 +1039,10 @@ pub fn lsh_candidate_pairs(sigs: &[MinHash], bands: usize, rows: usize) -> Resul
 pub fn simhash_weighted(features: &[(&str, f64)], seed: u64) -> Result<u64> {
     ensure(!features.is_empty(), "empty features")?;
     ensure(features.len() <= MAX_ITEMS, "features cap")?;
+    // Total feature bytes (proof25): per-feature caps let
+    // refs to one large string hash terabytes.
+    let feature_bytes: usize = features.iter().map(|(f, _)| f.len()).sum();
+    ensure(feature_bytes <= 16_000_000, "simhash byte budget")?;
     let mut votes = [0.0f64; 64];
     for (feature, weight) in features {
         ensure(feature.len() <= MAX_INPUT_BYTES, "byte cap")?;
@@ -1110,7 +1133,11 @@ impl<T> WeightedReservoirSampler<T> {
     }
     pub fn push(&mut self, item: T, weight: f64) -> Result<()> {
         ensure(weight.is_finite() && weight > 0.0, "weight")?;
-        let key = (1.0 - self.rng.next_f64()).powf(1.0 / weight);
+        // Log-key form of A-ES (proof25): u^(1/w) collapsed
+        // to 0 at tiny weights and to 1 at huge weights, so
+        // ties kept the first items regardless of weight.
+        // ln(u)/w keeps the same ordering without collapse.
+        let key = (1.0 - self.rng.next_f64()).ln() / weight;
         // `entries` is a binary min-heap by key (proof15:
         // scanning for the minimum per push was quadratic
         // in capacity — 60k pushes over a 20k reservoir
