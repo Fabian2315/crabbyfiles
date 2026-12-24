@@ -77,6 +77,16 @@ claim is made for current main.
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
+## Archive ZIP edge-filename round trips (2026-12-24)
+
+- [#1041](https://github.com/crabbyfiles/crabbyfiles/issues/1041): integration
+  tests create ZIPs in memory at all four compression levels, open and
+  read exact names and contents, and compare extracted files with the
+  original input. The fixtures include multibyte names, repeated spaces,
+  a 240-byte basename, implicit and explicit directories, and an empty
+  file. The stored and deflated fixtures also check every incomplete prefix.
+  This covers Crabby's own ZIP path, not third-party interoperability.
+
 ## Archive bzip2/7z outbound interoperability (2026-12-24)
 
 - Closed the remaining verification gap in [#825](https://github.com/crabbyfiles/crabbyfiles/issues/825):

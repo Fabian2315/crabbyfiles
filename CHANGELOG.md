@@ -47,6 +47,13 @@ version (currently 0.2.0, pre-release; packaging prep on
   1,500 operations each), including explicit root/leaf no-ops.
   Tests only; no production behavior or dependency changes.
 
+### Archive: ZIP edge-filename round-trip tests (#1041)
+
+- Check exact ZIP names, entry types, and file bytes for Unicode,
+  spaces, a 240-byte basename, nested directories, and an empty file.
+  Cover every compression level and verify that incomplete copies of
+  stored and deflated ZIPs return errors. No production changes.
+
 ### Archive: third-party bzip2/7z interop fixture test (2026-12-23)
 
 - Added an `#[ignore]`d fixture-emitting test
