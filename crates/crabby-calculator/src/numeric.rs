@@ -175,6 +175,12 @@ impl ScaledFloat {
         self.exponent
     }
 
+    /// (mantissa, exponent) with value = mantissa * 2^exponent
+    /// and |mantissa| in [0.5, 1) (or zero).
+    pub(crate) fn frexp_pair(self) -> (f64, i32) {
+        (self.mantissa, self.exponent as i32)
+    }
+
     /// Natural log of the magnitude (``-inf`` for zero):
     /// representable even when the value itself is far
     /// outside the f64 range.
