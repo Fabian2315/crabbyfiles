@@ -85,12 +85,40 @@ const SECS_PER_HOUR: i64 = 3_600;
 /// Leap-15 code. (`is_sensitive` itself re-runs the model's
 /// detector, which is the established crate-wide gate.)
 fn visible_entries(history: &History) -> Vec<&Entry> {
-    history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_LEAP15_ENTRIES)
-        .collect()
+    // Bounded gate (Leap-18 pattern): examined-entry cap,
+    // O(1) flag skip, oversize skip before detection, and
+    // sensitivity/parse byte budgets charged before the
+    // detector runs. Filtering first and capping after
+    // would scan an unbounded history.
+    const MAX_EXAMINED: usize = 8_192;
+    const MAX_SENSITIVITY_BYTES: usize = 4 << 20;
+    const MAX_PARSE_BYTES: usize = 4 << 20;
+    let mut out: Vec<&Entry> = Vec::new();
+    let mut sensitivity_bytes = 0usize;
+    let mut parse_bytes = 0usize;
+    for entry in history.entries.iter().take(MAX_EXAMINED) {
+        if out.len() >= MAX_LEAP15_ENTRIES {
+            break;
+        }
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_LEAP15_SCAN_BYTES {
+            continue;
+        }
+        if sensitivity_bytes.saturating_add(entry.text.len()) > MAX_SENSITIVITY_BYTES
+            || parse_bytes.saturating_add(entry.text.len()) > MAX_PARSE_BYTES
+        {
+            continue;
+        }
+        sensitivity_bytes += entry.text.len();
+        if entry.is_sensitive() {
+            continue;
+        }
+        parse_bytes += entry.text.len();
+        out.push(entry);
+    }
+    out
 }
 
 /// Clamp a ratio into `[0, 1]`, mapping non-finite values
@@ -694,8 +722,14 @@ fn is_stopword(term: &str) -> bool {
 /// a stopword, truncated to 48 chars. Char-based
 /// throughout, so multibyte text cannot panic or split.
 /// At most [`MAX_LEAP15_TOKENS_PER_ENTRY`] terms are kept.
+/// Sensitive-looking text yields no terms: direct text
+/// input must not launder a secret into topic terms
+/// (the module's anti-laundering stance).
 pub fn topic_terms(text: &str) -> Vec<String> {
     let scanned = scan_slice(text, MAX_LEAP15_SCAN_BYTES);
+    if looks_sensitive(scanned) {
+        return Vec::new();
+    }
     let mut terms = Vec::new();
     let mut current = String::new();
     let flush = |current: &mut String, terms: &mut Vec<String>| {
@@ -920,12 +954,12 @@ fn ranked_terms(
     terms
 }
 
-/// TF-IDF topic report. `limit` bounds each term list and
-/// is clamped to `1..=MAX_LEAP15_LISTED`; a zero limit is
-/// refused rather than silently producing an empty report.
+/// TF-IDF topic report. `limit` bounds each term list
+/// and must be within `1..=MAX_LEAP15_LISTED`; an
+/// out-of-range limit is refused, not clamped.
 pub fn topic_report(history: &History, limit: usize) -> Result<TopicReport, String> {
-    if limit == 0 {
-        return Err("topic limit must be at least 1".into());
+    if limit == 0 || limit > MAX_LEAP15_LISTED {
+        return Err("topic limit must be within 1..=256".into());
     }
     let visible = visible_entries(history);
     let (stats, total_tokens, entries_with_terms, truncated) = scan_topics(&visible);
@@ -1007,8 +1041,8 @@ pub fn topic_report(history: &History, limit: usize) -> Result<TopicReport, Stri
 /// text-derived values returned, and only because the
 /// entry is non-sensitive.
 pub fn entry_keywords(history: &History, id: u64, limit: usize) -> Result<Vec<TopicTerm>, String> {
-    if limit == 0 {
-        return Err("keyword limit must be at least 1".into());
+    if limit == 0 || limit > MAX_LEAP15_LISTED {
+        return Err("keyword limit must be within 1..=256".into());
     }
     let visible = visible_entries(history);
     let Some(entry) = visible.iter().find(|e| e.id == id) else {
@@ -1136,39 +1170,45 @@ pub struct ContainmentReport {
 /// duplicates removed, each line capped at 512 chars and
 /// the set at [`MAX_LEAP15_LINES_PER_ENTRY`]. Char-based,
 /// so multibyte lines are safe.
-fn normalised_lines(text: &str) -> HashSet<String> {
+fn normalised_lines(text: &str) -> (HashSet<String>, bool) {
     let scanned = scan_slice(text, MAX_LEAP15_SCAN_BYTES);
+    let mut truncated = scanned.len() < text.len();
     let mut lines = HashSet::new();
     for raw in scanned.lines() {
         if lines.len() >= MAX_LEAP15_LINES_PER_ENTRY {
-            break;
+            // More input past the cap: partial normalisation.
+            if raw.split_whitespace().next().is_some() {
+                truncated = true;
+            }
+            continue;
         }
-        let collapsed: String = raw
+        let joined = raw
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
-            .to_lowercase()
-            .chars()
-            .take(512)
-            .collect();
+            .to_lowercase();
+        if joined.chars().count() > 512 {
+            truncated = true;
+        }
+        let collapsed: String = joined.chars().take(512).collect();
         if !collapsed.is_empty() {
             lines.insert(collapsed);
         }
     }
-    lines
+    (lines, truncated)
 }
 
 /// Whole-text normalisation for prefix/suffix checks:
 /// trimmed, whitespace-collapsed, lowercased, capped.
-fn normalised_text(text: &str) -> String {
-    scan_slice(text, MAX_LEAP15_SCAN_BYTES)
+fn normalised_text(text: &str) -> (String, bool) {
+    let scanned = scan_slice(text, MAX_LEAP15_SCAN_BYTES);
+    let joined = scanned
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase()
-        .chars()
-        .take(8_192)
-        .collect()
+        .to_lowercase();
+    let truncated = scanned.len() < text.len() || joined.chars().count() > 8_192;
+    (joined.chars().take(8_192).collect(), truncated)
 }
 
 /// Minimum normalised length for a prefix/suffix relation
@@ -1190,14 +1230,19 @@ pub fn containment_between(
         return Err("sensitive entries are refused".into());
     }
     validate_threshold(threshold)?;
+    let (first_lines, first_lines_trunc) = normalised_lines(&first.text);
+    let (first_text, first_text_trunc) = normalised_text(&first.text);
+    let (second_lines, second_lines_trunc) = normalised_lines(&second.text);
+    let (second_text, second_text_trunc) = normalised_text(&second.text);
     Ok(containment_edge(
         first,
-        &normalised_lines(&first.text),
-        &normalised_text(&first.text),
+        &first_lines,
+        &first_text,
         second,
-        &normalised_lines(&second.text),
-        &normalised_text(&second.text),
+        &second_lines,
+        &second_text,
         threshold,
+        first_lines_trunc || first_text_trunc || second_lines_trunc || second_text_trunc,
     ))
 }
 
@@ -1216,6 +1261,7 @@ fn containment_edge(
     second_lines: &HashSet<String>,
     second_text: &str,
     threshold: f64,
+    truncated: bool,
 ) -> Option<ContainmentEdge> {
     if first_lines.is_empty() || second_lines.is_empty() {
         return None;
@@ -1263,6 +1309,12 @@ fn containment_edge(
     } else {
         ContainmentRelation::Overlap
     };
+    // Exact relations (Equal/Subset/Superset/Prefix/
+    // Suffix) are only sound on complete normalisations;
+    // a cap artifact must not read as equality.
+    if truncated && relation != ContainmentRelation::Overlap {
+        return None;
+    }
     Some(ContainmentEdge {
         first_id: first.id,
         second_id: second.id,
@@ -1328,11 +1380,11 @@ pub fn containment_clusters(
     let visible = visible_entries(history);
     let truncated = visible.len() > MAX_CONTAINMENT_ENTRIES;
     let considered: Vec<&Entry> = visible.into_iter().take(MAX_CONTAINMENT_ENTRIES).collect();
-    let line_sets: Vec<HashSet<String>> = considered
+    let line_sets: Vec<(HashSet<String>, bool)> = considered
         .iter()
         .map(|e| normalised_lines(&e.text))
         .collect();
-    let texts: Vec<String> = considered
+    let texts: Vec<(String, bool)> = considered
         .iter()
         .map(|e| normalised_text(&e.text))
         .collect();
@@ -1340,21 +1392,22 @@ pub fn containment_clusters(
     let mut union_find = UnionFind::new(considered.len());
     let mut edges: Vec<(usize, usize, ContainmentEdge)> = Vec::new();
     for i in 0..considered.len() {
-        if line_sets[i].is_empty() {
+        if line_sets[i].0.is_empty() {
             continue;
         }
         for j in (i + 1)..considered.len() {
-            if line_sets[j].is_empty() {
+            if line_sets[j].0.is_empty() {
                 continue;
             }
             if let Some(edge) = containment_edge(
                 considered[i],
-                &line_sets[i],
-                &texts[i],
+                &line_sets[i].0,
+                &texts[i].0,
                 considered[j],
-                &line_sets[j],
-                &texts[j],
+                &line_sets[j].0,
+                &texts[j].0,
                 threshold,
+                line_sets[i].1 || texts[i].1 || line_sets[j].1 || texts[j].1,
             ) {
                 union_find.union(i, j);
                 edges.push((i, j, edge));
@@ -1379,8 +1432,8 @@ pub fn containment_clusters(
         let keeper_idx = *members
             .iter()
             .max_by(|&&a, &&b| {
-                keeper_key(considered[a], line_sets[a].len())
-                    .cmp(&keeper_key(considered[b], line_sets[b].len()))
+                keeper_key(considered[a], line_sets[a].0.len())
+                    .cmp(&keeper_key(considered[b], line_sets[b].0.len()))
                     .then(considered[b].id.cmp(&considered[a].id))
             })
             .unwrap_or(&members[0]);

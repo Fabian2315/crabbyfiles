@@ -16,6 +16,7 @@
 //! never auto-expire (freedesktop convention); other urgencies
 //! expire at their deadline or a default TTL.
 
+use crate::digest::{DigestEntry, DigestPolicy, DigestQueue, DigestStatus, DigestSummary};
 use crate::schedule::{weekday_minute_from_unix, ScheduleSet};
 
 pub const MAX_TITLE_CHARS: usize = 120;
@@ -37,6 +38,12 @@ pub const MAX_NOTIFICATION_ID: u64 = u32::MAX as u64;
 /// 1970..=2100; anything outside is hostile or corrupt and
 /// would poison relative-label / expiry arithmetic.
 pub const MAX_TIMESTAMP_UNIX: i64 = 4_102_444_800; // 2100-01-01 UTC
+/// App identity the delivered digest summary posts under. It
+/// gets a normal permission row (the user can banner-off or
+/// block it in Apps), but it is never itself queued for a
+/// digest: a silenced summary summarizing itself would loop.
+pub const DIGEST_APP_ID: &str = "crabby-digest";
+pub const DIGEST_APP_NAME: &str = "Crabby Digest";
 
 pub(crate) fn clamp_timestamp(t: i64) -> i64 {
     t.clamp(0, MAX_TIMESTAMP_UNIX)
@@ -172,6 +179,20 @@ pub struct NewNotification {
     /// freedesktop `replaces_id`: update this live notification
     /// in place instead of stacking a new one.
     pub replaces_id: Option<u64>,
+    /// freedesktop `transient` hint: show live only. Never
+    /// written to the shared store and never kept in history
+    /// after close/suppression (senders use it for content
+    /// that must not linger, e.g. one-time codes).
+    pub transient: bool,
+    /// freedesktop `suppress-sound` hint: the sender asks for
+    /// no sound even if the app's sound setting is on. The
+    /// user's per-app setting and focus silencing still win
+    /// over a sender that does *not* suppress.
+    pub suppress_sound: bool,
+    /// freedesktop `sound-name` hint: requested theme sound
+    /// name (bounded/sanitised at post). Recorded with the
+    /// sound decision; the sound engine honours it at the post site.
+    pub sound_name: Option<String>,
 }
 
 impl NewNotification {
@@ -193,7 +214,22 @@ impl NewNotification {
             expires_in_secs: None,
             source: Source::Local,
             replaces_id: None,
+            transient: false,
+            suppress_sound: false,
+            sound_name: None,
         }
+    }
+    pub fn transient(mut self, transient: bool) -> Self {
+        self.transient = transient;
+        self
+    }
+    pub fn suppress_sound(mut self, suppress: bool) -> Self {
+        self.suppress_sound = suppress;
+        self
+    }
+    pub fn sound_name(mut self, name: &str) -> Self {
+        self.sound_name = Some(name.into());
+        self
     }
     pub fn urgency(mut self, u: Urgency) -> Self {
         self.urgency = u;
@@ -233,6 +269,49 @@ pub struct Notification {
     pub read: bool,
     pub snoozed_until_unix: Option<i64>,
     pub source: Source,
+    /// Live-only (freedesktop `transient`): excluded from the
+    /// persisted store and from history on close.
+    pub transient: bool,
+    /// Requested theme sound name, if the sender named one.
+    pub sound_name: Option<String>,
+    /// Sound decision recorded at post time (see
+    /// [`SoundDecision`]). Restored items from a store written
+    /// before sound decisions existed carry
+    /// `Silent("no sound decision recorded")`, never a
+    /// fabricated play.
+    pub sound: SoundDecision,
+}
+
+/// What the center decided about sound for one post. `Play`
+/// means this post was allowed to make sound; the sound
+/// engine (`crate::sound`) honours the decision at the post
+/// site and reports its own outcome (played / coalesced /
+/// no player), so the decision label itself never claims
+/// anything was heard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SoundDecision {
+    /// Bannered, per-app sound on, sender did not suppress.
+    /// Carries the requested theme sound name, if any.
+    Play(Option<String>),
+    /// No sound, with the reason (blocked, banners off,
+    /// focus/quiet silencing, per-app sound off, or sender
+    /// `suppress-sound`).
+    Silent(String),
+}
+
+impl SoundDecision {
+    pub fn should_play(&self) -> bool {
+        matches!(self, SoundDecision::Play(_))
+    }
+    pub fn label(&self) -> String {
+        match self {
+            SoundDecision::Play(Some(name)) => {
+                format!("Sound allowed ({name})")
+            }
+            SoundDecision::Play(None) => "Sound allowed".into(),
+            SoundDecision::Silent(why) => format!("No sound ({why})"),
+        }
+    }
 }
 
 impl Notification {
@@ -317,13 +396,17 @@ impl Default for QuietHours {
 impl QuietHours {
     pub fn is_active(&self, minute_of_day: u16) -> bool {
         // Public fields may hold out-of-range minutes from a
-        // hand-built/restored value; normalize before comparing.
-        let start = self.start_min % 1440;
-        let end = self.end_min % 1440;
-        if !self.enabled || start == end {
+        // hand-built/restored value; fail closed instead of
+        // modulo-coercing them into a real window.
+        if !self.enabled
+            || self.start_min >= 1440
+            || self.end_min >= 1440
+            || minute_of_day >= 1440
+            || self.start_min == self.end_min
+        {
             return false;
         }
-        let m = minute_of_day % 1440;
+        let (start, end, m) = (self.start_min, self.end_min, minute_of_day);
         if start < end {
             m >= start && m < end
         } else {
@@ -331,8 +414,14 @@ impl QuietHours {
         }
     }
     pub fn label(&self) -> String {
-        let start = self.start_min % 1440;
-        let end = self.end_min % 1440;
+        // Out-of-range/equal minutes are invalid, never
+        // modulo-repaired into a window nobody configured
+        // (is_active already fails closed on them).
+        if self.start_min >= 1440 || self.end_min >= 1440 || self.start_min == self.end_min {
+            return "invalid".into();
+        }
+        let start = self.start_min;
+        let end = self.end_min;
         format!(
             "{:02}:{:02}-{:02}:{:02}",
             start / 60,
@@ -359,6 +448,17 @@ pub struct AppPermission {
     pub allow_in_focus: bool,
     /// Keep closed items in history. Off = closed means gone.
     pub keep_history: bool,
+    /// Include silenced items in the grouped digest summary.
+    /// Off = per-app digest opt-out: silenced items wait in
+    /// the inbox only and are never summarized (titles of an
+    /// app the user silenced need not reappear in a banner).
+    pub digest: bool,
+    /// May make sound when a notification banners. Off =
+    /// banner/inbox only, never sound, critical included
+    /// (the user's explicit per-app choice beats urgency).
+    /// No sound engine plays anything yet; this gates the
+    /// recorded [`SoundDecision`] a future engine honours.
+    pub sound: bool,
 }
 
 impl AppPermission {
@@ -370,6 +470,8 @@ impl AppPermission {
             banners: true,
             allow_in_focus: false,
             keep_history: true,
+            digest: true,
+            sound: true,
         }
     }
 }
@@ -404,6 +506,71 @@ pub struct PostOutcome {
     pub id: Option<u64>,
     pub delivery: Delivery,
     pub replaced: bool,
+    /// Sound decision for this post (same value stored on
+    /// the live item; suppressed posts are always silent).
+    pub sound: SoundDecision,
+}
+
+/// Result of [`Center::deliver_due_digest`]. Non-delivered
+/// variants leave the queue intact (stale entries pruned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DigestOutcome {
+    Empty,
+    NotDue {
+        queued: usize,
+        next_due_unix: Option<i64>,
+    },
+    /// Due, but a focus mode is in effect; automatic
+    /// delivery waits for it to end.
+    DeferredFocus {
+        queued: usize,
+        next_due_unix: Option<i64>,
+    },
+    /// The user blocked the digest app; nothing drained.
+    Blocked {
+        queued: usize,
+    },
+    Delivered {
+        summary: DigestSummary,
+        outcome: PostOutcome,
+    },
+    /// Drained but the summary post itself was refused
+    /// (defensive; see `deliver_due_digest`).
+    Suppressed {
+        summary: DigestSummary,
+        why: String,
+    },
+}
+
+impl DigestOutcome {
+    pub fn delivered(&self) -> Option<(&DigestSummary, &PostOutcome)> {
+        match self {
+            DigestOutcome::Delivered { summary, outcome } => Some((summary, outcome)),
+            _ => None,
+        }
+    }
+    /// Short label for status lines / CLI output. Counts
+    /// only, never titles.
+    pub fn label(&self) -> String {
+        match self {
+            DigestOutcome::Empty => "digest empty".into(),
+            DigestOutcome::NotDue { queued, .. } => format!("digest not due ({queued} queued)"),
+            DigestOutcome::DeferredFocus { queued, .. } => {
+                format!("digest deferred by focus ({queued} queued)")
+            }
+            DigestOutcome::Blocked { queued } => {
+                format!("digest blocked in Apps ({queued} queued)")
+            }
+            DigestOutcome::Delivered { summary, outcome } => format!(
+                "digest delivered ({} notifications, {})",
+                summary.total,
+                outcome.delivery.label()
+            ),
+            DigestOutcome::Suppressed { summary, why } => {
+                format!("digest suppressed ({} notifications: {why})", summary.total)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -502,6 +669,7 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
         .filter_map(|c| match c {
             '\n' | '\t' if allow_newlines => Some(c),
             c if c.is_control() => Some(' '),
+            c if (c as u32 & 0xffff) >= 0xfffe => None,
             '\u{200e}'
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
@@ -511,14 +679,24 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
             // text past readers and filters (soft hyphen, word
             // joiner, invisible operators, language/tag chars).
             | '\u{00ad}'
+            | '\u{034f}'
             | '\u{061c}'
-            | '\u{180e}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200d}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}' => None,
+            | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}' => None,
             c => Some(c),
         })
         .collect();
@@ -567,6 +745,10 @@ pub struct Center {
     /// ...). Combined with manual mode and quiet hours by
     /// [`Center::effective_focus_at`].
     pub schedules: ScheduleSet,
+    /// Silenced notifications awaiting a grouped digest
+    /// summary (see `crate::digest`). Fed by `post` whenever
+    /// delivery is silent; drained by `take_due_digest`.
+    pub digest: DigestQueue,
     /// Local minute-of-day used for quiet-hours/schedule
     /// decisions; the GUI updates it each tick (see
     /// [`Center::set_clock_from_unix`]), tests set it directly.
@@ -592,6 +774,7 @@ impl Default for Center {
             focus: FocusMode::Off,
             quiet_hours: QuietHours::default(),
             schedules: ScheduleSet::new(),
+            digest: DigestQueue::default(),
             minute_of_day: 12 * 60,
             weekday: 0,
             next_id: 1,
@@ -635,6 +818,9 @@ impl Center {
             if item.id == 0
                 || item.id > MAX_NOTIFICATION_ID
                 || self.items.iter().any(|n| n.id == item.id)
+                // One shared id space (as in restore): a snapshot
+                // reusing a history id would duplicate on close.
+                || self.history.iter().any(|h| h.id == item.id)
                 || self.items.len() >= self.item_cap()
             {
                 continue;
@@ -643,7 +829,7 @@ impl Center {
             item.app_name = sanitize_text(&item.app_name, 60, false);
             item.title = sanitize_text(&item.title, MAX_TITLE_CHARS, false);
             item.body = sanitize_text(&item.body, MAX_BODY_CHARS, true);
-            if item.app_id.is_empty() || item.title.is_empty() {
+            if item.app_id.is_empty() || item.app_name.is_empty() || item.title.is_empty() {
                 continue;
             }
             item.category = item
@@ -660,6 +846,9 @@ impl Center {
             item.created_unix = clamp_timestamp(item.created_unix);
             item.expires_unix = item.expires_unix.map(clamp_timestamp);
             item.snoozed_until_unix = item.snoozed_until_unix.map(clamp_timestamp);
+            if item.expires_unix.is_some_and(|exp| exp < item.created_unix) {
+                continue;
+            }
             self.items.insert(0, item);
             restored += 1;
         }
@@ -720,6 +909,18 @@ impl Center {
     /// caller's: pass the offset in force at `now_unix`.
     pub fn set_clock_from_unix(&mut self, now_unix: i64, offset_min: i32) {
         let (weekday, minute) = weekday_minute_from_unix(now_unix, offset_min);
+        self.weekday = weekday;
+        self.minute_of_day = minute;
+    }
+
+    /// Set the local clock from a [`crate::tz::LocalClock`]:
+    /// a real timezone (offset in force at `now_unix`, DST
+    /// included) or the legacy fixed offset. This is what
+    /// the GUI, D-Bus server and `--post` use so quiet hours
+    /// stay correct across a DST transition without a
+    /// restart.
+    pub fn set_clock(&mut self, now_unix: i64, clock: &crate::tz::LocalClock) {
+        let (weekday, minute) = clock.weekday_minute_at(now_unix);
         self.weekday = weekday;
         self.minute_of_day = minute;
     }
@@ -797,6 +998,38 @@ impl Center {
         }
     }
 
+    /// Sound decision for one post, from the delivery the
+    /// banner rules already chose. Only a banner may make
+    /// sound: anything focus/quiet/banners-off silenced is
+    /// silent too (a digest summary is the one later chance
+    /// to be noticed, and it posts as its own app with its
+    /// own sound setting). Critical urgency banners through
+    /// focus but never overrides the user's per-app sound
+    /// off or the sender's `suppress-sound`.
+    fn decide_sound(
+        &self,
+        perm: &AppPermission,
+        delivery: &Delivery,
+        suppress_sound: bool,
+        sound_name: &Option<String>,
+    ) -> SoundDecision {
+        match delivery {
+            Delivery::Suppressed(_) => {
+                SoundDecision::Silent(format!("{} is blocked in Apps", perm.app_name))
+            }
+            Delivery::Silent(why) => SoundDecision::Silent(why.clone()),
+            Delivery::Banner => {
+                if !perm.sound {
+                    SoundDecision::Silent(format!("sound off for {}", perm.app_name))
+                } else if suppress_sound {
+                    SoundDecision::Silent("sender asked for no sound".into())
+                } else {
+                    SoundDecision::Play(sound_name.clone())
+                }
+            }
+        }
+    }
+
     /// Post a notification. Returns an error only for invalid
     /// input (empty title/app); permission and focus outcomes
     /// are reported in [`PostOutcome::delivery`], never errors.
@@ -820,6 +1053,12 @@ impl Center {
             AppPermission::new(&app_id, &app_name)
         };
         let delivery = self.decide(&perm, new.urgency);
+        let sound_name = new
+            .sound_name
+            .as_deref()
+            .map(|n| sanitize_text(n, 128, false))
+            .filter(|n| !n.is_empty());
+        let sound = self.decide_sound(&perm, &delivery, new.suppress_sound, &sound_name);
         let expires_unix = match new.expires_in_secs {
             None => Some(clamp_timestamp(now_unix.saturating_add(DEFAULT_TTL_SECS))),
             // Cap at a year and at the sane timestamp ceiling.
@@ -842,6 +1081,18 @@ impl Center {
         let actions = sanitize_actions(new.actions);
 
         if let Delivery::Suppressed(why) = &delivery {
+            // keep_history=false means closed is gone, including
+            // suppressed: a blocked app must not retain bodies
+            // in (or flood/evict) history it opted out of.
+            // Transient likewise never enters history.
+            if !perm.keep_history || new.transient {
+                return Ok(PostOutcome {
+                    id: None,
+                    delivery,
+                    replaced: false,
+                    sound,
+                });
+            }
             let id = self.alloc_id();
             self.push_history(HistoryEntry {
                 id,
@@ -859,6 +1110,7 @@ impl Center {
                 id: None,
                 delivery,
                 replaced: false,
+                sound,
             });
         }
 
@@ -885,14 +1137,72 @@ impl Center {
                 existing.read = false;
                 existing.snoozed_until_unix = None;
                 existing.source = new.source;
+                existing.transient = new.transient;
+                existing.sound_name = sound_name;
+                existing.sound = sound.clone();
+                self.sync_digest(rid, &delivery, new.transient, now_unix);
                 return Ok(PostOutcome {
                     id: Some(rid),
                     delivery,
                     replaced: true,
+                    sound,
                 });
             }
         }
 
+        // Make room BEFORE inserting, from existing items only.
+        // Insert-then-enforce could evict the just-posted item
+        // itself (the only non-critical in a critical-full
+        // inbox) while still reporting Banner + a live id.
+        while self.items.len() >= self.item_cap() {
+            let idx = self
+                .items
+                .iter()
+                .rposition(|n| n.read && n.urgency != Urgency::Critical)
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|n| n.urgency != Urgency::Critical)
+                })
+                .or_else(|| {
+                    // All-critical inbox: only a new critical may
+                    // displace the oldest critical.
+                    (new.urgency == Urgency::Critical).then(|| self.items.len().saturating_sub(1))
+                });
+            match idx {
+                Some(idx) => {
+                    let dropped = self.items.remove(idx);
+                    self.digest.remove(dropped.id);
+                    self.record_closed(dropped, now_unix, CloseReason::Expired);
+                }
+                None => {
+                    let why = "inbox is full of critical notifications".to_string();
+                    if perm.keep_history && !new.transient {
+                        let id = self.alloc_id();
+                        self.push_history(HistoryEntry {
+                            id,
+                            app_id,
+                            app_name,
+                            title,
+                            body,
+                            urgency: new.urgency,
+                            created_unix: now_unix,
+                            closed_unix: now_unix,
+                            reason: CloseReason::Suppressed(why.clone()),
+                            source: new.source,
+                        });
+                    }
+                    return Ok(PostOutcome {
+                        id: None,
+                        delivery: Delivery::Suppressed(why),
+                        replaced: false,
+                        sound: SoundDecision::Silent(
+                            "inbox is full of critical notifications".into(),
+                        ),
+                    });
+                }
+            }
+        }
         let id = self.alloc_id();
         self.items.insert(
             0,
@@ -911,14 +1221,224 @@ impl Center {
                 read: false,
                 snoozed_until_unix: None,
                 source: new.source,
+                transient: new.transient,
+                sound_name,
+                sound: sound.clone(),
             },
         );
         self.enforce_cap(now_unix);
+        self.sync_digest(id, &delivery, new.transient, now_unix);
         Ok(PostOutcome {
             id: Some(id),
             delivery,
             replaced: false,
+            sound,
         })
+    }
+
+    /// Keep the digest in step with a live item's delivery:
+    /// silenced items queue for the summary, bannered items
+    /// (including a replacement that escalates out of silence)
+    /// leave it. Transient items never queue: their content
+    /// must not linger anywhere, digest included.
+    fn sync_digest(&mut self, id: u64, delivery: &Delivery, transient: bool, now_unix: i64) {
+        if transient || delivery.is_banner() {
+            self.digest.remove(id);
+            return;
+        }
+        // Per-app opt-out (and the digest summary itself):
+        // never queue, and drop any entry queued before the
+        // opt-out was set.
+        let opted_out = self.items.iter().find(|n| n.id == id).is_some_and(|n| {
+            n.app_id == DIGEST_APP_ID || self.permission(&n.app_id).is_some_and(|p| !p.digest)
+        });
+        if opted_out {
+            self.digest.remove(id);
+            return;
+        }
+        if let Some(n) = self.items.iter().find(|n| n.id == id) {
+            let entry = DigestEntry {
+                notification_id: id,
+                app_id: n.app_id.clone(),
+                app_name: n.app_name.clone(),
+                title: n.title.clone(),
+                urgency: n.urgency,
+                queued_unix: now_unix,
+            };
+            self.digest.enqueue(entry, now_unix);
+        }
+    }
+
+    /// Drain the digest into a grouped summary when due (or
+    /// immediately with `force`) without delivering it.
+    /// [`Center::deliver_due_digest`] is the wired path the
+    /// GUI timer, CLI and agent use; this stays for callers
+    /// that render the summary themselves.
+    pub fn take_due_digest(&mut self, now_unix: i64, force: bool) -> Option<DigestSummary> {
+        self.digest.take_due(now_unix, force)
+    }
+
+    /// Counts-only digest state (no titles): queued/critical/
+    /// apps, policy, next automatic due time, and whether an
+    /// automatic flush would currently defer to focus mode.
+    /// Stale entries past the policy max age are excluded
+    /// from the counts without mutating the queue.
+    pub fn digest_status(&self, now_unix: i64) -> DigestStatus {
+        self.digest
+            .status(now_unix, self.effective_focus() != FocusMode::Off)
+    }
+
+    /// Replace the digest policy, storing the clamped
+    /// effective values so what persists is what runs.
+    /// Disabling stops collecting and automatic flushing; a
+    /// queued digest is kept for a manual flush, not dropped.
+    pub fn set_digest_policy(&mut self, policy: DigestPolicy) -> DigestPolicy {
+        self.digest.policy = DigestPolicy {
+            enabled: policy.enabled,
+            interval_secs: policy.effective_interval_secs(),
+            flush_threshold: policy.effective_threshold(),
+            max_age_secs: policy.effective_max_age_secs(),
+        };
+        self.digest.policy
+    }
+
+    /// Set one app's digest opt-in/opt-out. Turning it off
+    /// drops that app's already-queued entries (returns how
+    /// many); turning it on does not retro-queue items that
+    /// were silenced while opted out. Errors, changing
+    /// nothing, on an empty id or a full permission table.
+    pub fn set_app_digest(
+        &mut self,
+        app_id: &str,
+        app_name: &str,
+        enabled: bool,
+    ) -> Result<usize, String> {
+        let app_id = sanitize_text(app_id, 128, false);
+        if app_id.is_empty() {
+            return Err("app id is empty".into());
+        }
+        if self.permission(&app_id).is_none() && self.permissions.len() >= MAX_PERMISSIONS {
+            return Err("permission table is full".into());
+        }
+        self.permission_mut(&app_id, app_name).digest = enabled;
+        Ok(if enabled {
+            0
+        } else {
+            self.digest.remove_app(&app_id)
+        })
+    }
+
+    /// Set one app's sound on/off. Applies to future posts
+    /// only: live items keep the decision recorded when they
+    /// posted (rewriting it would falsify what the user was
+    /// or was not alerted with). Errors, changing nothing,
+    /// on an empty id or a full permission table.
+    pub fn set_app_sound(
+        &mut self,
+        app_id: &str,
+        app_name: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let app_id = sanitize_text(app_id, 128, false);
+        if app_id.is_empty() {
+            return Err("app id is empty".into());
+        }
+        if self.permission(&app_id).is_none() && self.permissions.len() >= MAX_PERMISSIONS {
+            return Err("permission table is full".into());
+        }
+        self.permission_mut(&app_id, app_name).sound = enabled;
+        Ok(())
+    }
+
+    /// Deliver a due digest as one summary notification
+    /// under [`DIGEST_APP_ID`]. Automatic delivery (`force`
+    /// false) waits until the policy says due *and* no focus
+    /// mode is in effect: banner-ing a "what you missed"
+    /// summary into the do-not-disturb that silenced the
+    /// originals would defeat it, so the queue holds (still
+    /// ageing out) until focus ends. A manual flush drains
+    /// immediately even under focus/disabled policy; the
+    /// summary then obeys the digest app's own permission
+    /// row and focus mode like any post (silent inbox under
+    /// DND, banner when allowed), and never re-queues
+    /// itself. If the user blocked the digest app outright,
+    /// nothing drains: the entries stay queued (and age
+    /// out) rather than being summarized into a suppression.
+    pub fn deliver_due_digest(&mut self, now_unix: i64, force: bool) -> DigestOutcome {
+        let now_unix = clamp_timestamp(now_unix);
+        self.digest.prune(now_unix);
+        if self.digest.is_empty() {
+            return DigestOutcome::Empty;
+        }
+        if !force {
+            if !self.digest.is_due(now_unix) {
+                return DigestOutcome::NotDue {
+                    queued: self.digest.len(),
+                    next_due_unix: self.digest.next_due_unix(),
+                };
+            }
+            if self.effective_focus() != FocusMode::Off {
+                return DigestOutcome::DeferredFocus {
+                    queued: self.digest.len(),
+                    next_due_unix: self.digest.next_due_unix(),
+                };
+            }
+        }
+        if self.permission(DIGEST_APP_ID).is_some_and(|p| !p.allowed) {
+            return DigestOutcome::Blocked {
+                queued: self.digest.len(),
+            };
+        }
+        let Some(summary) = self.digest.take_due(now_unix, true) else {
+            return DigestOutcome::Empty;
+        };
+        let urgency = if summary.critical > 0 {
+            Urgency::Critical
+        } else {
+            Urgency::Normal
+        };
+        let new = NewNotification::new(
+            DIGEST_APP_ID,
+            DIGEST_APP_NAME,
+            summary.title(),
+            summary.body(),
+        )
+        .urgency(urgency)
+        .category("digest");
+        match self.post(new, now_unix) {
+            Ok(outcome) => DigestOutcome::Delivered { summary, outcome },
+            // Title/app are constants and the body is bounded,
+            // so post cannot refuse; keep the summary visible
+            // to the caller rather than dropping it silently.
+            Err(why) => DigestOutcome::Suppressed { summary, why },
+        }
+    }
+
+    /// Drop digest entries whose live item is gone (restore /
+    /// merge): summarizing a notification the inbox no longer
+    /// holds would send the user looking for nothing.
+    pub(crate) fn prune_digest_to_live(&mut self) {
+        let live: std::collections::HashSet<u64> = self.items.iter().map(|n| n.id).collect();
+        let kept: Vec<DigestEntry> = self
+            .digest
+            .entries()
+            .iter()
+            .filter(|e| {
+                live.contains(&e.notification_id)
+                    && e.app_id != DIGEST_APP_ID
+                    && !self.permission(&e.app_id).is_some_and(|p| !p.digest)
+            })
+            .cloned()
+            .collect();
+        if kept.len() != self.digest.len() {
+            let policy = self.digest.policy;
+            self.digest = DigestQueue::new(policy);
+            // Entries were already sanitized when queued;
+            // restore with their own queued time as "now" so
+            // the future-pin does not move them.
+            let now = kept.iter().map(|e| e.queued_unix).max().unwrap_or(0);
+            self.digest.restore(kept, now);
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -960,11 +1480,15 @@ impl Center {
                 })
                 .unwrap_or_else(|| self.items.len().saturating_sub(1));
             let dropped = self.items.remove(idx);
+            self.digest.remove(dropped.id);
             self.record_closed(dropped, now_unix, CloseReason::Expired);
         }
     }
 
     fn record_closed(&mut self, n: Notification, now_unix: i64, reason: CloseReason) {
+        if n.transient {
+            return;
+        }
         let keep = self
             .permission(&n.app_id)
             .map(|p| p.keep_history)
@@ -996,6 +1520,7 @@ impl Center {
     fn close(&mut self, id: u64, now_unix: i64, reason: CloseReason) -> bool {
         if let Some(idx) = self.items.iter().position(|n| n.id == id) {
             let n = self.items.remove(idx);
+            self.digest.remove(id);
             self.record_closed(n, now_unix, reason);
             true
         } else {
@@ -1046,6 +1571,7 @@ impl Center {
         while i < self.items.len() {
             if include_critical || self.items[i].urgency != Urgency::Critical {
                 let n = self.items.remove(i);
+                self.digest.remove(n.id);
                 self.record_closed(n, now_unix, CloseReason::Cleared);
                 cleared += 1;
             } else {
@@ -1129,6 +1655,7 @@ impl Center {
     pub fn mark_read(&mut self, id: u64) -> bool {
         if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
             n.read = true;
+            self.digest.remove(id);
             true
         } else {
             false
@@ -1143,6 +1670,9 @@ impl Center {
                 n += 1;
             }
         }
+        // Everything was just seen in the inbox; nothing is
+        // still "missed" for the digest to summarize.
+        self.digest.clear();
         n
     }
 
@@ -1247,7 +1777,12 @@ impl Center {
             n.expires_unix = n.expires_unix.map(clamp_timestamp);
             n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
         }
-        items.retain(|n| !n.app_id.is_empty() && !n.title.is_empty());
+        items.retain(|n| {
+            !n.app_id.is_empty()
+                && !n.app_name.is_empty()
+                && !n.title.is_empty()
+                && n.expires_unix.is_none_or(|exp| exp >= n.created_unix)
+        });
         let mut seen_hist = std::collections::HashSet::new();
         let mut history: Vec<HistoryEntry> = history
             .into_iter()
@@ -1271,13 +1806,29 @@ impl Center {
                 other => other,
             };
         }
-        history.retain(|h| !h.app_id.is_empty() && !h.title.is_empty());
+        // One shared id space: a history row reusing a live
+        // item's id would duplicate when that item closes and
+        // shadow it in id lookups. Live wins; drop the copy.
+        let live_ids: std::collections::HashSet<u64> = items.iter().map(|n| n.id).collect();
+        history.retain(|h| {
+            !h.app_id.is_empty()
+                && !h.app_name.is_empty()
+                && !h.title.is_empty()
+                && h.closed_unix >= h.created_unix
+                && match &h.reason {
+                    CloseReason::ActionInvoked(id) => !id.is_empty(),
+                    CloseReason::Suppressed(why) => !why.is_empty(),
+                    _ => true,
+                }
+                && !live_ids.contains(&h.id)
+        });
         let mut seen_apps = std::collections::HashSet::new();
         let mut deduped: Vec<AppPermission> = Vec::new();
         for mut p in permissions.into_iter().take(MAX_PERMISSIONS) {
             p.app_id = sanitize_text(&p.app_id, 128, false);
             p.app_name = sanitize_text(&p.app_name, 60, false);
-            if !p.app_id.is_empty() && seen_apps.insert(p.app_id.clone()) {
+            if !p.app_id.is_empty() && !p.app_name.is_empty() && seen_apps.insert(p.app_id.clone())
+            {
                 deduped.push(p);
             }
         }
@@ -1289,16 +1840,30 @@ impl Center {
             .unwrap_or(0)
             .saturating_add(1);
         self.items = items;
+        self.prune_digest_to_live();
         self.history = history;
         self.permissions = deduped;
         self.focus = focus;
-        self.quiet_hours = quiet_hours;
+        self.quiet_hours = if quiet_hours.start_min >= 1440
+            || quiet_hours.end_min >= 1440
+            || quiet_hours.start_min == quiet_hours.end_min
+        {
+            QuietHours::default()
+        } else {
+            quiet_hours
+        };
     }
 }
 
 /// "just now", "5m ago", "2h ago", "3d ago", else a day count.
 pub fn relative_label(now_unix: i64, then_unix: i64) -> String {
     let d = now_unix.saturating_sub(then_unix);
+    if d < -45 {
+        // A future timestamp (clock skew, restored store) is
+        // not "just now"; label it as future, symmetric with
+        // future_label.
+        return future_label(now_unix, then_unix);
+    }
     if d < 45 {
         "just now".into()
     } else if d < 3600 {
@@ -1486,6 +2051,64 @@ mod tests {
         assert_eq!(c.unread(NOW), 1);
         assert!(c.mark_read(out.id.unwrap()));
         assert_eq!(c.unread(NOW), 0);
+    }
+
+    #[test]
+    fn sound_decision_matrix() {
+        let mut c = Center::default();
+        // Default: banner + sound allowed, name recorded.
+        let out = c
+            .post(note("mail", "Hi").sound_name("message-new-instant"), NOW)
+            .unwrap();
+        assert_eq!(
+            out.sound,
+            SoundDecision::Play(Some("message-new-instant".into()))
+        );
+        assert_eq!(c.get(out.id.unwrap()).unwrap().sound, out.sound);
+        assert_eq!(out.sound.label(), "Sound allowed (message-new-instant)");
+        // Sender suppress-sound silences even a critical.
+        let out = c
+            .post(
+                note("sec", "Alert")
+                    .urgency(Urgency::Critical)
+                    .suppress_sound(true),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(out.delivery, Delivery::Banner);
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        // Per-app sound off beats critical urgency, applies
+        // to future posts only.
+        c.set_app_sound("sec", "Sec", false).unwrap();
+        let out = c
+            .post(note("sec", "Alert 2").urgency(Urgency::Critical), NOW)
+            .unwrap();
+        assert_eq!(out.delivery, Delivery::Banner);
+        assert_eq!(out.sound, SoundDecision::Silent("sound off for sec".into()));
+        assert!(c.set_app_sound("  ", "X", true).is_err());
+        // Focus silencing is silent; critical through DND
+        // may sound when the app allows it.
+        c.focus = FocusMode::DoNotDisturb;
+        let out = c.post(note("mail", "Quiet"), NOW).unwrap();
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        let out = c
+            .post(note("mail", "Loud").urgency(Urgency::Critical), NOW)
+            .unwrap();
+        assert!(out.sound.should_play());
+        // Banners off and blocked are silent.
+        c.focus = FocusMode::Off;
+        c.permission_mut("chat", "Chat").banners = false;
+        let out = c.post(note("chat", "Hi"), NOW).unwrap();
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        c.permission_mut("spam", "Spam").allowed = false;
+        let out = c.post(note("spam", "Hi"), NOW).unwrap();
+        assert!(matches!(out.sound, SoundDecision::Silent(_)));
+        assert!(out.id.is_none());
+        // Hostile sound name is bounded/sanitised, empty drops.
+        let out = c
+            .post(note("mail", "Named").sound_name("  \u{202e}bell\n"), NOW)
+            .unwrap();
+        assert_eq!(out.sound, SoundDecision::Play(Some("bell".into())));
     }
 
     #[test]
@@ -1836,7 +2459,8 @@ mod tests {
         );
         assert_eq!(relative_label(i64::MAX, i64::MIN).contains("w ago"), true);
         assert_eq!(future_label(i64::MIN, i64::MAX).contains("in "), true);
-        assert_eq!(relative_label(i64::MIN, i64::MAX), "just now");
+        // Far-future is labelled future, never "just now".
+        assert!(relative_label(i64::MIN, i64::MAX).starts_with("in "));
         // Oversized parse inputs are rejected, not allocated.
         assert_eq!(Urgency::parse(&"x".repeat(100_000)), None);
         assert_eq!(FocusMode::parse(&"x".repeat(100_000)), None);
@@ -1864,6 +2488,9 @@ mod tests {
             read: false,
             snoozed_until_unix: None,
             source: Source::Local,
+            transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
         };
         let mut c = Center::default();
         c.max_items = usize::MAX; // public field cannot unbound us
@@ -1905,6 +2532,9 @@ mod tests {
             read: false,
             snoozed_until_unix: None,
             source: Source::Local,
+            transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
         };
         assert_eq!(c.restore_items(vec![snap]), 1);
         let out = c.post(note("mail", "New"), NOW).unwrap();
@@ -1937,5 +2567,223 @@ mod tests {
         assert_ne!(second.id, first.id);
         assert!(!second.replaced);
         assert_eq!(c.get(first.id.unwrap()).unwrap().title, "Hi");
+    }
+
+    #[test]
+    fn proof25_relative_label_future_not_just_now() {
+        assert_eq!(relative_label(1_000, 1_000 + 86_400), "in 1d");
+        assert_eq!(relative_label(1_000, 1_000 + 3_600), "in 1h");
+        assert_eq!(relative_label(1_000, 990), "just now");
+    }
+
+    #[test]
+    fn proof25_cap_eviction_never_drops_just_posted_as_banner() {
+        let mut c = Center::default();
+        c.max_items = 1;
+        let crit = c
+            .post(
+                NewNotification::new("sys", "Sys", "Disk failing", "b").urgency(Urgency::Critical),
+                NOW,
+            )
+            .unwrap();
+        let normal = c
+            .post(NewNotification::new("mail", "Mail", "Hi", "b"), NOW + 1)
+            .unwrap();
+        // Inbox is full of critical items: the normal post must
+        // not report Banner + a live id for an item cap
+        // eviction immediately dropped.
+        assert_eq!(normal.id, None);
+        assert!(matches!(normal.delivery, Delivery::Suppressed(_)));
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].id, crit.id.unwrap());
+        // A new critical does make room (oldest critical closes).
+        let crit2 = c
+            .post(
+                NewNotification::new("sys", "Sys", "Fire", "b").urgency(Urgency::Critical),
+                NOW + 2,
+            )
+            .unwrap();
+        assert!(crit2.id.is_some());
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "Fire");
+    }
+
+    #[test]
+    fn proof25_suppressed_post_honours_keep_history_off() {
+        let mut c = Center::default();
+        {
+            let perm = c.permission_mut("spam", "Spam");
+            perm.allowed = false;
+            perm.keep_history = false;
+        }
+        let out = c
+            .post(NewNotification::new("spam", "Spam", "Buy now", "body"), NOW)
+            .unwrap();
+        assert!(matches!(out.delivery, Delivery::Suppressed(_)));
+        assert!(c.history().is_empty(), "keep_history=false means gone");
+    }
+
+    #[test]
+    fn proof35_sanitize_strips_invisible_fillers() {
+        for c in [
+            '\u{034f}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{3164}', '\u{ffa0}',
+            '\u{2800}',
+        ] {
+            assert_eq!(
+                sanitize_text(&format!("ma{c}il"), 128, false),
+                "mail",
+                "{c:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof75_restore_coherence() {
+        let item = |id: u64| Notification {
+            id,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: "Hi".into(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: vec![],
+            created_unix: 1_000,
+            expires_unix: None,
+            read: false,
+            snoozed_until_unix: None,
+            source: Source::Local,
+            transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
+        };
+        let hist = |id: u64| HistoryEntry {
+            id,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: "Old".into(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            created_unix: 900,
+            closed_unix: 950,
+            reason: CloseReason::Dismissed,
+            source: Source::Local,
+        };
+        let mut bad_item = item(1);
+        bad_item.expires_unix = Some(500);
+        let mut bad_hist = hist(2);
+        bad_hist.closed_unix = 100;
+        let mut nameless_hist = hist(3);
+        nameless_hist.app_name = "\u{200b}".into();
+        let mut empty_reason = hist(4);
+        empty_reason.reason = CloseReason::ActionInvoked("\u{202e}".into());
+        let mut c = Center::default();
+        c.restore(
+            vec![bad_item, item(5)],
+            vec![bad_hist, nameless_hist, empty_reason, hist(6)],
+            vec![AppPermission::new("ghost", "\u{200b}")],
+            FocusMode::Off,
+            QuietHours::default(),
+        );
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].id, 5);
+        assert_eq!(c.history().len(), 1);
+        assert_eq!(c.history()[0].id, 6);
+        assert!(c.permissions.is_empty(), "nameless permission row kept");
+        let mut collide = item(6);
+        collide.title = "Zombie".into();
+        let mut nameless = item(7);
+        nameless.app_name = "\u{2060}".into();
+        let mut backwards = item(8);
+        backwards.expires_unix = Some(1);
+        assert_eq!(c.restore_items(vec![collide, nameless, backwards]), 0);
+        assert_eq!(c.items().len(), 1);
+    }
+
+    #[test]
+    fn proof63_quiet_hours_out_of_range_never_active() {
+        let q = QuietHours {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        assert!(q.is_active(23 * 60));
+        assert!(!q.is_active(1440 + 23 * 60), "minute wraps into window");
+        let bad = QuietHours {
+            start_min: 1440 + 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        assert!(!bad.is_active(23 * 60), "hand-built start wraps");
+        let bad = QuietHours {
+            start_min: 22 * 60,
+            end_min: 1440 + 7 * 60,
+            enabled: true,
+        };
+        assert!(!bad.is_active(3 * 60), "hand-built end wraps");
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(
+                sanitize_text(&format!("a{c}b"), 80, false),
+                "ab",
+                "{c:?} kept"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+    use crate::schedule::{days_label, FocusSchedule};
+
+    #[test]
+    fn proof177_invalid_quiet_and_schedule_never_labelled_valid() {
+        let bad = QuietHours {
+            start_min: 2040,
+            end_min: 420,
+            enabled: true,
+        };
+        assert!(!bad.is_active(600));
+        assert_eq!(bad.label(), "invalid");
+        let same = QuietHours {
+            start_min: 600,
+            end_min: 600,
+            enabled: true,
+        };
+        assert_eq!(same.label(), "invalid");
+        // Restore normalizes an invalid quiet window to disabled
+        // defaults instead of carrying a modulo-repaired window.
+        let mut center = Center::default();
+        center.restore(Vec::new(), Vec::new(), Vec::new(), FocusMode::Off, bad);
+        assert!(!center.quiet_hours.enabled);
+        assert_eq!(center.quiet_hours.label(), "22:00-07:00");
+
+        let mut sched = FocusSchedule::work_focus();
+        sched.start_min = 2040;
+        assert!(sched.label().contains("invalid"), "{}", sched.label());
+        assert_eq!(days_label(0x80), "No days");
+        assert_eq!(days_label(0xFF), "Every day");
     }
 }

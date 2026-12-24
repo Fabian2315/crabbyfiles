@@ -255,11 +255,24 @@ impl SortKey {
     }
 }
 
-/// Natural-order string comparison: embedded digit runs compare numerically
-/// (`file2` < `file10`), case-insensitively.
+/// Compare complete names in natural order (`file2` < `file10`).
+///
+/// ASCII digit runs compare by numeric value at any length, ignoring leading
+/// zeros. Other characters compare by the first scalar of their Unicode
+/// lowercase mappings. That primary order can tie distinct names (`a01` vs
+/// `a1`, `A` vs `a`); such ties are broken by comparing the original full
+/// names, so only identical names compare equal and every caller gets a
+/// total, deterministic order without adding its own tie-break. The raw
+/// fallback is deferred until the whole primary order ties, so a later
+/// numeric or suffix difference still wins over an earlier case or padding
+/// difference (the listing order [`sort_entries`] has always produced).
+/// This intentionally differs from `path_input::natural_cmp`, which breaks
+/// case/padding ties immediately at the differing position for completion
+/// candidates.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     // Allocation-free: this is the sort comparator, so it runs
     // O(n log n) times on large folders.
+    let (original_a, original_b) = (a, b);
     let (mut a, mut b) = (a, b);
     loop {
         let (Some(ca), Some(cb)) = (a.chars().next(), b.chars().next()) else {
@@ -293,15 +306,20 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             ord => return ord,
         }
     }
-    a.chars().count().cmp(&b.chars().count())
+    match a.chars().count().cmp(&b.chars().count()) {
+        // Primary order tied (both names exhausted): fall back to the raw
+        // names so distinct names never compare equal (#945).
+        Ordering::Equal => original_a.cmp(original_b),
+        ord => ord,
+    }
 }
 
 /// Sort entries in place. Folders always come first, regardless of key or
 /// direction (matching Explorer's "folders on top" expectation).
 pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
-    // Unstable sort: names are unique within a folder, so ties are
-    // fully broken by the name comparison; avoids the stable sort's
-    // O(n/2) scratch allocation on huge folders.
+    // `natural_cmp` is a total order, so every key's name fallback is
+    // deterministic for unique names in a folder. Unstable sorting avoids
+    // scratch space on huge folders.
     entries.sort_unstable_by(|a, b| {
         match (a.is_dir, b.is_dir) {
             (true, false) => return Ordering::Less,
@@ -309,7 +327,7 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
             _ => {}
         }
         let ord = match key {
-            SortKey::Name => natural_cmp(&a.name, &b.name).then_with(|| a.name.cmp(&b.name)),
+            SortKey::Name => natural_cmp(&a.name, &b.name),
             SortKey::Type => a
                 .kind
                 .label()
@@ -794,6 +812,157 @@ mod tests {
         // Folders still first even descending.
         assert_eq!(&names[..2], ["zzz-folder", "aaa-folder"]);
         assert_eq!(names[2], "file10.txt");
+    }
+
+    #[test]
+    fn natural_listing_sort_breaks_primary_ties_by_original_name() {
+        // Case and numeric padding only affect the raw-name fallback. The numeric
+        // value and the remaining suffix both take priority over that fallback.
+        let expected = [
+            "File02.TXT",
+            "file02.txt",
+            "file2.TXT",
+            "file2.txt",
+            "file02.zip",
+            "File10.txt",
+        ];
+        for name in &expected[1..4] {
+            // Primary order ties; the raw-name fallback inside
+            // `natural_cmp` itself orders them (#945).
+            assert_eq!(natural_cmp(expected[0], name), Ordering::Less);
+        }
+
+        let mut entries: Vec<_> = expected
+            .iter()
+            .rev()
+            .map(|&name| Entry {
+                name: name.into(),
+                path: name.into(),
+                is_dir: false,
+                is_symlink: false,
+                is_hidden: false,
+                size: 0,
+                modified_unix: 0,
+                kind: Kind::Other,
+                extension: String::new(),
+            })
+            .collect();
+        sort_entries(&mut entries, SortKey::Name, true);
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn natural_cmp_is_a_total_order_for_case_and_leading_zeros() {
+        // Regression test for #945: distinct names must never compare
+        // equal. The raw-name fallback orders primary ties, matching the
+        // long-standing `sort_entries` Name order: padding/case only break
+        // ties after the numeric values and the whole suffix compare equal.
+        assert_eq!(natural_cmp("a01", "a1"), Ordering::Less);
+        assert_eq!(natural_cmp("a1", "a01"), Ordering::Greater);
+        assert_eq!(natural_cmp("A", "a"), Ordering::Less);
+        assert_eq!(natural_cmp("a", "A"), Ordering::Greater);
+        assert_eq!(natural_cmp("file2", "file02"), Ordering::Greater);
+        assert_eq!(natural_cmp("same2", "same2"), Ordering::Equal);
+        // The fallback is deferred: a later numeric/suffix difference wins
+        // over an earlier case or padding difference.
+        assert_eq!(natural_cmp("A10", "a2"), Ordering::Greater);
+        assert_eq!(natural_cmp("a02b", "a2a"), Ordering::Greater);
+        assert_eq!(natural_cmp("File02.TXT", "file2.txt"), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_cmp_digit_runs_compare_by_value_at_any_length() {
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+        assert_eq!(natural_cmp("file10", "file2"), Ordering::Greater);
+        assert_eq!(natural_cmp("a9b2", "a9b10"), Ordering::Less);
+        assert_eq!(natural_cmp("a09b02", "a9b2"), Ordering::Less);
+        // Beyond u64/u128: value is decided by trimmed length, then digits.
+        assert_eq!(
+            natural_cmp(
+                "report99999999999999999999999999999999999999",
+                "report100000000000000000000000000000000000000"
+            ),
+            Ordering::Less
+        );
+        assert_eq!(natural_cmp("x0", "x00"), Ordering::Less);
+        assert_eq!(natural_cmp("x", "x0"), Ordering::Less);
+        assert_eq!(natural_cmp("", ""), Ordering::Equal);
+        assert_eq!(natural_cmp("", "a"), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_cmp_total_order_properties_over_corpus() {
+        let corpus = [
+            "",
+            "0",
+            "00",
+            "1",
+            "01",
+            "001",
+            "2",
+            "02",
+            "10",
+            "a",
+            "A",
+            "a1",
+            "a01",
+            "A1",
+            "a001",
+            "a2",
+            "a02b",
+            "a2a",
+            "a10",
+            "A10",
+            "file2",
+            "File02",
+            "file02",
+            "file10",
+            "file2.txt",
+            "file02.TXT",
+            "a!",
+            "a-",
+            "a_",
+            "é2",
+            "É2",
+            "é10",
+            "i2",
+            "İ2",
+            "chapter2-part02",
+            "chapter02-part1",
+            "chapter10-part1",
+        ];
+        for a in corpus {
+            assert_eq!(natural_cmp(a, a), Ordering::Equal, "reflexivity {a:?}");
+            for b in corpus {
+                let ab = natural_cmp(a, b);
+                assert_eq!(
+                    ab,
+                    natural_cmp(b, a).reverse(),
+                    "antisymmetry ({a:?}, {b:?})"
+                );
+                if a != b {
+                    assert_ne!(ab, Ordering::Equal, "distinct names ({a:?}, {b:?})");
+                }
+                for c in corpus {
+                    let bc = natural_cmp(b, c);
+                    let ac = natural_cmp(a, c);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less, "transitivity ({a:?}, {b:?}, {c:?})");
+                    }
+                    if ab == Ordering::Equal {
+                        assert_eq!(ac, bc, "equal substitution ({a:?}, {b:?}, {c:?})");
+                    }
+                }
+            }
+        }
+        // Sorting is deterministic regardless of input order.
+        let mut forward = corpus;
+        forward.sort_by(|a, b| natural_cmp(a, b));
+        let mut reversed = corpus;
+        reversed.reverse();
+        reversed.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(forward, reversed);
     }
 
     #[test]

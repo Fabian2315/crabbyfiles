@@ -157,19 +157,26 @@ pub struct ToplevelSnapshot {
 
 impl ToplevelSnapshot {
     pub fn summary(&self) -> String {
-        let active = self
+        // Bounded even for a forged snapshot with many/huge
+        // app_ids: at most 8 activated, each sanitised/capped.
+        let mut active: Vec<String> = self
             .toplevels
             .iter()
             .filter(|t| t.activated)
+            .take(8)
             .map(|t| {
                 if t.app_id.is_empty() {
                     "(no app_id)".to_string()
                 } else {
-                    t.app_id.clone()
+                    sanitize_display_text(&t.app_id, 64)
                 }
             })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
+        let activated = self.toplevels.iter().filter(|t| t.activated).count();
+        if activated > active.len() {
+            active.push(format!("+{} more", activated - active.len()));
+        }
+        let active = active.join(", ");
         format!(
             "Wayland ({TOPLEVEL_MANAGER_INTERFACE}): {} toplevel(s), {} output(s), \
              seat {}, activated: {}",
@@ -257,18 +264,27 @@ impl WaylandGate {
             return Err("Wayland control spec is implausibly long".into());
         }
         let mut gate = WaylandGate::default();
-        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            match token.to_ascii_lowercase().as_str() {
-                "focus" => gate.focus = true,
-                "state" => gate.state = true,
-                "workspace" | "desktop" => gate.workspace = true,
-                "close" => gate.close = true,
+        if spec.is_empty() {
+            return Ok(gate);
+        }
+        // Exact tokens only (proof170): empty/duplicate/padded/
+        // case-folded/alias tokens poison the whole gate spec.
+        for token in spec.split(',') {
+            let slot = match token {
+                "focus" => &mut gate.focus,
+                "state" => &mut gate.state,
+                "workspace" => &mut gate.workspace,
+                "close" => &mut gate.close,
                 "all" => {
+                    if gate.focus || gate.state || gate.workspace {
+                        return Err("duplicate Wayland control capability \"all\"".into());
+                    }
                     gate.focus = true;
                     gate.state = true;
                     gate.workspace = true;
+                    continue;
                 }
-                "move" | "move_resize" | "moveresize" => {
+                "move" => {
                     return Err("Wayland foreign-toplevel has no move/resize request; \
                          there is no move capability to grant"
                         .into())
@@ -280,7 +296,11 @@ impl WaylandGate {
                          (focus|state|workspace|close|all)"
                     ));
                 }
+            };
+            if *slot {
+                return Err(format!("duplicate Wayland control capability {token:?}"));
             }
+            *slot = true;
         }
         Ok(gate)
     }
@@ -333,6 +353,9 @@ impl ToplevelSelector {
                 )
             }),
             ToplevelSelector::AppId(app) => {
+                if app.is_empty() || !clean_snapshot_text(app, 128) {
+                    return Err("app_id selector is empty or unclean".into());
+                }
                 let mut hits = snap.toplevels.iter().filter(|t| &t.app_id == app);
                 let first = hits
                     .next()
@@ -407,6 +430,13 @@ fn valid_server_handle(handle: u32) -> bool {
     handle >= SERVER_ID_MIN
 }
 
+/// A snapshot identity/display string must already be clean
+/// and bounded; a forged snapshot must not smuggle control/
+/// bidi payload into descriptions/logs or selector matching.
+fn clean_snapshot_text(text: &str, max: usize) -> bool {
+    text.chars().count() <= max && sanitize_display_text(text, max) == text
+}
+
 fn valid_client_object(id: u32) -> bool {
     // Bound objects are client-allocated: nonzero, below the
     // server range, and not wl_display/wl_registry/sync ids.
@@ -453,15 +483,42 @@ pub fn plan_control(
                     top.handle
                 ));
             }
+            if !clean_snapshot_text(&top.app_id, 128) || !clean_snapshot_text(&top.title, 256) {
+                return Err("snapshot contains an unclean app_id/title".into());
+            }
+            let mut outs = std::collections::BTreeSet::new();
+            for output in &top.outputs {
+                if !valid_client_object(*output) || !outs.insert(*output) {
+                    return Err("snapshot contains an invalid/duplicate output reference".into());
+                }
+            }
+        }
+        if snap.toplevels.len() > MAX_TOPLEVELS || snap.outputs.len() > MAX_OUTPUTS {
+            return Err("snapshot exceeds toplevel/output caps".into());
         }
         if let Some(seat) = snap.seat {
             if !valid_client_object(seat) {
                 return Err("snapshot contains an invalid seat object id".into());
             }
         }
+        let mut output_ids = std::collections::BTreeSet::new();
         for output in &snap.outputs {
-            if !valid_client_object(output.id) {
-                return Err("snapshot contains an invalid output object id".into());
+            if !valid_client_object(output.id)
+                || !output_ids.insert(output.id)
+                || snap.seat == Some(output.id)
+            {
+                return Err("snapshot contains an invalid or duplicate output object id".into());
+            }
+            if let Some(name) = &output.name {
+                if !clean_snapshot_text(name, 128) {
+                    return Err("snapshot contains an unclean output name".into());
+                }
+            }
+        }
+        // Toplevel output references must name a snapshot output.
+        for top in &snap.toplevels {
+            if top.outputs.iter().any(|o| !output_ids.contains(o)) {
+                return Err("snapshot toplevel references an unknown output".into());
             }
         }
     }
@@ -570,10 +627,13 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
     // Split a trailing :output:N off fullscreen specs; an
     // app_id selector may itself contain no ':' beyond the
     // app: prefix, so this stays unambiguous.
-    let action_lc = action.to_ascii_lowercase();
+    let action_lc = action;
     let (selector_spec, output) = match rest.rsplit_once(":output:") {
         Some((sel, n)) => {
-            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            if n.is_empty()
+                || !n.bytes().all(|b| b.is_ascii_digit())
+                || (n.len() > 1 && n.starts_with('0'))
+            {
                 return Err(err());
             }
             let n: usize = n.parse().map_err(|_| err())?;
@@ -585,13 +645,20 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
         if app.is_empty()
             || app.len() > 256
             || app.contains(':')
-            || app.chars().any(char::is_control)
+            || app.chars().any(|c| {
+                // Canonical extended set (proof105): a narrower
+                // list let filler/tag-spoofed app ids through.
+                c.is_control() || c.is_whitespace() || crate::rules::is_format_char(c)
+            })
         {
             return Err(err());
         }
         ToplevelSelector::AppId(app.to_string())
     } else {
-        if selector_spec.is_empty() || !selector_spec.bytes().all(|b| b.is_ascii_digit()) {
+        if selector_spec.is_empty()
+            || !selector_spec.bytes().all(|b| b.is_ascii_digit())
+            || (selector_spec.len() > 1 && selector_spec.starts_with('0'))
+        {
             return Err(err());
         }
         let index: usize = selector_spec.parse().map_err(|_| err())?;
@@ -600,8 +667,8 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
     if output.is_some() && action_lc != "fullscreen" {
         return Err(err());
     }
-    match action_lc.as_str() {
-        "activate" | "focus" => Ok(WaylandControlRequest::Activate(selector)),
+    match action_lc {
+        "activate" => Ok(WaylandControlRequest::Activate(selector)),
         "close" => Ok(WaylandControlRequest::Close(selector)),
         "maximize" => Ok(WaylandControlRequest::SetMaximized { selector, on: true }),
         "unmaximize" => Ok(WaylandControlRequest::SetMaximized {
@@ -609,7 +676,7 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
             on: false,
         }),
         "minimize" => Ok(WaylandControlRequest::SetMinimized { selector, on: true }),
-        "unminimize" | "restore" => Ok(WaylandControlRequest::SetMinimized {
+        "unminimize" => Ok(WaylandControlRequest::SetMinimized {
             selector,
             on: false,
         }),
@@ -639,15 +706,31 @@ pub enum WorkspaceSelector {
 
 impl WorkspaceSelector {
     pub fn parse(spec: &str) -> Result<WorkspaceSelector, String> {
-        let spec = spec.trim();
-        if spec.is_empty() || spec.len() > 256 || spec.chars().any(char::is_control) {
-            let shown: String = spec.chars().take(80).collect();
-            return Err(format!(
-                "bad workspace selector {shown:?} (index or name/id)"
-            ));
+        // No silent trim: " work" is not the workspace "work",
+        // and signed/leading-zero numbers are not indices (nor
+        // names that could shadow one).
+        let bad = |s: &str| {
+            let shown: String = s.chars().take(80).collect();
+            format!("bad workspace selector {shown:?} (index or name/id)")
+        };
+        if spec.is_empty()
+            || spec.len() > 256
+            || spec.trim() != spec
+            || spec
+                .chars()
+                .any(|c| c.is_control() || crate::rules::is_format_char(c))
+        {
+            return Err(bad(spec));
         }
-        if let Ok(index) = spec.parse::<usize>() {
+        if spec.bytes().all(|b| b.is_ascii_digit()) {
+            if spec.len() > 1 && spec.starts_with('0') {
+                return Err(bad(spec));
+            }
+            let index: usize = spec.parse().map_err(|_| bad(spec))?;
             return Ok(WorkspaceSelector::Index(index));
+        }
+        if spec.starts_with('+') || spec.starts_with('-') {
+            return Err(bad(spec));
         }
         Ok(WorkspaceSelector::Name(spec.to_string()))
     }
@@ -735,15 +818,60 @@ pub fn plan_workspace(
 ) -> Result<PlannedWorkspaceRequest, String> {
     gate.require("workspace")?;
     {
+        if snap.workspaces.len() > MAX_WORKSPACES || snap.groups.len() > MAX_GROUPS {
+            return Err("snapshot exceeds workspace/group caps".into());
+        }
         let mut seen = std::collections::BTreeSet::new();
         for ws in &snap.workspaces {
             if !valid_server_handle(ws.handle) || !seen.insert(ws.handle) {
                 return Err("snapshot contains an invalid or duplicate workspace handle".into());
             }
+            if !clean_snapshot_text(&ws.name, 128)
+                || ws
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.is_empty() || !clean_snapshot_text(id, 128))
+                || ws.coordinates.len() > MAX_COORDINATES
+                || ws.capabilities.as_ref().is_some_and(|caps| caps.len() > 8)
+            {
+                return Err("snapshot contains an unclean/oversized workspace".into());
+            }
         }
         for group in &snap.groups {
             if !valid_server_handle(group.handle) || !seen.insert(group.handle) {
                 return Err("snapshot contains an invalid or duplicate group handle".into());
+            }
+            // Group references must name snapshot workspaces /
+            // valid bound outputs, without duplicates.
+            let mut refs = std::collections::BTreeSet::new();
+            for ws in &group.workspaces {
+                if !snap.workspaces.iter().any(|w| w.handle == *ws) || !refs.insert(*ws) {
+                    return Err("snapshot group references an unknown workspace".into());
+                }
+            }
+            let mut outs = std::collections::BTreeSet::new();
+            for output in &group.outputs {
+                if !valid_client_object(*output) || !outs.insert(*output) {
+                    return Err("snapshot group has an invalid output reference".into());
+                }
+            }
+            if group
+                .capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.len() > 8)
+            {
+                return Err("snapshot group capabilities are oversized".into());
+            }
+        }
+        // A workspace in two groups is ambiguous state.
+        {
+            let mut membership = std::collections::BTreeSet::new();
+            for group in &snap.groups {
+                for ws in &group.workspaces {
+                    if !membership.insert(*ws) {
+                        return Err("snapshot workspace belongs to several groups".into());
+                    }
+                }
             }
         }
     }
@@ -845,6 +973,15 @@ pub fn plan_workspace(
             let name = sanitize_display_text(name, 128);
             if name.is_empty() {
                 return Err("workspace name is empty after sanitising".into());
+            }
+            if snap
+                .workspaces
+                .iter()
+                .any(|w| w.name == name || w.id.as_deref() == Some(name.as_str()))
+            {
+                return Err(format!(
+                    "workspace {name:?} already exists; refusing a duplicate selector"
+                ));
             }
             PlannedWorkspaceRequest {
                 handle: group.handle,
@@ -1015,6 +1152,11 @@ impl WaylandTracker {
         if let Some(dead) = &self.dead {
             return Err(dead.clone());
         }
+        if self.phase != Phase::Live {
+            // Before the initial burst commits, an empty/partial
+            // list is not a readout of the compositor.
+            return Err("Wayland toplevel readout is not ready yet".into());
+        }
         if self.manager_id.is_none() {
             return Err(format!(
                 "compositor does not offer {TOPLEVEL_MANAGER_INTERFACE}; \
@@ -1055,6 +1197,9 @@ impl WaylandTracker {
     pub fn workspace_snapshot(&self) -> Result<WorkspaceSnapshot, String> {
         if let Some(dead) = &self.dead {
             return Err(dead.clone());
+        }
+        if self.phase != Phase::Live {
+            return Err("Wayland workspace readout is not ready yet".into());
         }
         if self.workspace_manager_id.is_none() {
             return Err(format!(
@@ -1114,13 +1259,49 @@ impl WaylandTracker {
                         "compositor protocol error on object {object} (code {code}): {message}"
                     ))
                 }
+                // delete_id: the compositor retired a client
+                // object. A bound manager/seat/output vanishing
+                // must not leave a stale "bound" claim behind.
+                1 => {
+                    let mut cur = Cursor::new(body);
+                    let deleted = cur.u32()?;
+                    cur.finish()?;
+                    if Some(deleted) == self.manager_id
+                        || Some(deleted) == self.workspace_manager_id
+                    {
+                        let msg = "compositor deleted a bound manager object; readout is gone"
+                            .to_string();
+                        self.dead = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    if Some(deleted) == self.seat_id {
+                        self.seat_id = None;
+                    }
+                    if self.outputs.remove(&deleted).is_some() {
+                        for top in self.toplevels.values_mut() {
+                            top.pending.outputs.remove(&deleted);
+                            top.committed.outputs.remove(&deleted);
+                        }
+                        for group in self.groups.values_mut() {
+                            group.pending.outputs.remove(&deleted);
+                            group.committed.outputs.remove(&deleted);
+                        }
+                    }
+                    Ok(Feed::Continue)
+                }
                 _ => Ok(Feed::Continue),
             };
         }
         if id == ID_SYNC1 && opcode == 0 && self.phase == Phase::Registry {
+            if body.len() != 4 {
+                return Err("malformed wl_callback.done body".into());
+            }
             return self.decide_binds();
         }
         if id == ID_SYNC2 && opcode == 0 && self.phase == Phase::Initial {
+            if body.len() != 4 {
+                return Err("malformed wl_callback.done body".into());
+            }
             // The sync callback is the initial burst's atomic
             // boundary: commit staged state even where a
             // compositor omitted a `done`.
@@ -1153,6 +1334,7 @@ impl WaylandTracker {
             if opcode == 4 {
                 let mut cur = Cursor::new(body);
                 let name = cur.string()?;
+                cur.finish()?;
                 let name = sanitize_display_text(&name, 128);
                 if let Some(slot) = self.outputs.get_mut(&id) {
                     *slot = if name.is_empty() { None } else { Some(name) };
@@ -1275,6 +1457,7 @@ impl WaylandTracker {
                 let name = cur.u32()?;
                 let interface = cur.string()?;
                 let version = cur.u32()?;
+                cur.finish()?;
                 if self.phase == Phase::Registry {
                     match interface.as_str() {
                         // First advertisement wins (as for the
@@ -1310,6 +1493,7 @@ impl WaylandTracker {
             // global_remove(name)
             1 => {
                 let name = cur.u32()?;
+                cur.finish()?;
                 if self.phase == Phase::Registry {
                     if self.manager_global.is_some_and(|(n, _)| n == name) {
                         self.manager_global = None;
@@ -1359,6 +1543,7 @@ impl WaylandTracker {
             0 => {
                 let mut cur = Cursor::new(body);
                 let handle = cur.u32()?;
+                cur.finish()?;
                 self.check_new_handle(handle, "toplevel")?;
                 if self.toplevels.len() >= MAX_TOPLEVELS {
                     return Err(format!(
@@ -1377,6 +1562,9 @@ impl WaylandTracker {
             }
             // finished
             1 => {
+                if !body.is_empty() {
+                    return Err("malformed finished event body".into());
+                }
                 let msg = format!(
                     "compositor finished {TOPLEVEL_MANAGER_INTERFACE}; \
                      Wayland window readout is gone"
@@ -1392,6 +1580,9 @@ impl WaylandTracker {
         // closed: final event, commits at once (no `done`
         // follows it).
         if opcode == 6 {
+            if !body.is_empty() {
+                return Err("malformed closed event body".into());
+            }
             self.toplevels.remove(&id);
             self.toplevel_order.retain(|h| *h != id);
             return Ok(self.updated());
@@ -1401,6 +1592,7 @@ impl WaylandTracker {
         if opcode == 2 || opcode == 3 {
             let mut cur = Cursor::new(body);
             let output = cur.u32()?;
+            cur.finish()?;
             if self.outputs.contains_key(&output) {
                 let top = self.toplevels.get_mut(&id).expect("checked by caller");
                 if opcode == 2 {
@@ -1416,7 +1608,9 @@ impl WaylandTracker {
             // title(string): display only, capped/sanitised.
             0 => {
                 let mut cur = Cursor::new(body);
-                top.pending.title = sanitize_display_text(&cur.string_lossy()?, 256);
+                let title = cur.string_lossy()?;
+                cur.finish()?;
+                top.pending.title = sanitize_display_text(&title, 256);
                 Ok(Feed::Continue)
             }
             // app_id(string): strict UTF-8 or empty.
@@ -1424,8 +1618,9 @@ impl WaylandTracker {
                 let mut cur = Cursor::new(body);
                 // Identity is never truncated into a collision:
                 // over-long or spoofing app_ids stage as empty.
-                top.pending.app_id = cur
-                    .app_id()?
+                let app_id = cur.app_id()?;
+                cur.finish()?;
+                top.pending.app_id = app_id
                     .filter(|s| s.chars().count() <= 128)
                     .filter(|s| sanitize_display_text(s, 128) == *s)
                     .unwrap_or_default();
@@ -1435,6 +1630,7 @@ impl WaylandTracker {
             4 => {
                 let mut cur = Cursor::new(body);
                 let states = cur.array_u32()?;
+                cur.finish()?;
                 top.pending.maximized = states.contains(&STATE_MAXIMIZED);
                 top.pending.minimized = states.contains(&STATE_MINIMIZED);
                 top.pending.activated = states.contains(&STATE_ACTIVATED);
@@ -1443,6 +1639,9 @@ impl WaylandTracker {
             }
             // done: commit the staged change atomically.
             5 => {
+                if !body.is_empty() {
+                    return Err("malformed done event body".into());
+                }
                 top.committed = top.pending.clone();
                 Ok(self.updated())
             }
@@ -1457,6 +1656,7 @@ impl WaylandTracker {
             0 => {
                 let mut cur = Cursor::new(body);
                 let handle = cur.u32()?;
+                cur.finish()?;
                 self.check_new_handle(handle, "workspace group")?;
                 if self.groups.len() >= MAX_GROUPS {
                     return Err(format!(
@@ -1477,6 +1677,7 @@ impl WaylandTracker {
             1 => {
                 let mut cur = Cursor::new(body);
                 let handle = cur.u32()?;
+                cur.finish()?;
                 self.check_new_handle(handle, "workspace")?;
                 if self.workspaces.len() >= MAX_WORKSPACES {
                     return Err(format!(
@@ -1495,6 +1696,9 @@ impl WaylandTracker {
             }
             // done: staged workspace/group changes commit.
             2 => {
+                if !body.is_empty() {
+                    return Err("malformed workspace done event body".into());
+                }
                 for e in self.workspaces.values_mut() {
                     e.committed = e.pending.clone();
                 }
@@ -1505,6 +1709,9 @@ impl WaylandTracker {
             }
             // finished
             3 => {
+                if !body.is_empty() {
+                    return Err("malformed finished event body".into());
+                }
                 let msg = format!(
                     "compositor finished {WORKSPACE_MANAGER_INTERFACE}; \
                      Wayland workspace readout is gone"
@@ -1519,6 +1726,9 @@ impl WaylandTracker {
     fn feed_workspace(&mut self, id: u32, opcode: u16, body: &[u8]) -> Result<Feed, String> {
         // removed: final event, immediate.
         if opcode == 5 {
+            if !body.is_empty() {
+                return Err("malformed removed event body".into());
+            }
             self.workspaces.remove(&id);
             self.workspace_order.retain(|h| *h != id);
             for g in self.groups.values_mut() {
@@ -1532,8 +1742,9 @@ impl WaylandTracker {
         match opcode {
             // id(string)
             0 => {
-                ws.pending.id = cur
-                    .app_id()?
+                let id = cur.app_id()?;
+                cur.finish()?;
+                ws.pending.id = id
                     .filter(|s| s.chars().count() <= 128)
                     .filter(|s| sanitize_display_text(s, 128) == *s)
                     .filter(|s| !s.is_empty());
@@ -1541,12 +1752,15 @@ impl WaylandTracker {
             }
             // name(string)
             1 => {
-                ws.pending.name = sanitize_display_text(&cur.string_lossy()?, 128);
+                let name = cur.string_lossy()?;
+                cur.finish()?;
+                ws.pending.name = sanitize_display_text(&name, 128);
                 Ok(Feed::Continue)
             }
             // coordinates(array of u32)
             2 => {
                 let coords = cur.array_u32()?;
+                cur.finish()?;
                 if coords.len() > MAX_COORDINATES {
                     return Err(format!(
                         "compositor sent {} workspace coordinates; refusing",
@@ -1559,6 +1773,7 @@ impl WaylandTracker {
             // state(array of u32)
             3 => {
                 let states = cur.array_u32()?;
+                cur.finish()?;
                 ws.pending.active = states.contains(&WS_STATE_ACTIVE);
                 ws.pending.urgent = states.contains(&WS_STATE_URGENT);
                 ws.pending.hidden = states.contains(&WS_STATE_HIDDEN);
@@ -1566,7 +1781,9 @@ impl WaylandTracker {
             }
             // capabilities(array of u32)
             4 => {
-                ws.pending.capabilities = Some(normalize_caps(cur.array_u32()?));
+                let caps = cur.array_u32()?;
+                cur.finish()?;
+                ws.pending.capabilities = Some(normalize_caps(caps));
                 Ok(Feed::Continue)
             }
             _ => Ok(Feed::Continue),
@@ -1576,6 +1793,9 @@ impl WaylandTracker {
     fn feed_group(&mut self, id: u32, opcode: u16, body: &[u8]) -> Result<Feed, String> {
         // removed: final event, immediate.
         if opcode == 5 {
+            if !body.is_empty() {
+                return Err("malformed removed event body".into());
+            }
             self.groups.remove(&id);
             self.group_order.retain(|h| *h != id);
             return Ok(self.updated());
@@ -1585,6 +1805,7 @@ impl WaylandTracker {
             // capabilities(array of u32)
             0 => {
                 let caps = cur.array_u32()?;
+                cur.finish()?;
                 self.groups
                     .get_mut(&id)
                     .expect("checked by caller")
@@ -1596,6 +1817,7 @@ impl WaylandTracker {
             // bound outputs are recorded.
             1 | 2 => {
                 let output = cur.u32()?;
+                cur.finish()?;
                 if self.outputs.contains_key(&output) {
                     let group = self.groups.get_mut(&id).expect("checked by caller");
                     if opcode == 1 {
@@ -1610,6 +1832,7 @@ impl WaylandTracker {
             // only known workspace handles are recorded.
             3 | 4 => {
                 let workspace = cur.u32()?;
+                cur.finish()?;
                 if self.workspaces.contains_key(&workspace) {
                     if opcode == 3 {
                         // A workspace belongs to one group: entering
@@ -1652,7 +1875,6 @@ fn normalize_caps(mut caps: Vec<u32>) -> Vec<u32> {
     caps
 }
 
-#[cfg(any(unix, test))]
 fn push_string(body: &mut Vec<u8>, s: &str) {
     let len = s.len() + 1; // NUL-terminated on the wire.
     body.extend_from_slice(&(len as u32).to_ne_bytes());
@@ -1702,7 +1924,11 @@ impl<'a> Cursor<'a> {
         if text.contains(&0) {
             return Err("Wayland string contains an interior NUL".into());
         }
-        self.pos = end + (4 - len % 4) % 4;
+        let padded = end + (4 - len % 4) % 4;
+        if padded > self.bytes.len() {
+            return Err("Wayland string padding is truncated".into());
+        }
+        self.pos = padded;
         Ok(Some(text))
     }
 
@@ -1729,6 +1955,17 @@ impl<'a> Cursor<'a> {
         match self.raw_string()? {
             Some(bytes) => Ok(String::from_utf8(bytes.to_vec()).ok()),
             None => Ok(None),
+        }
+    }
+
+    /// Known events must consume their body exactly: trailing
+    /// bytes are a desynchronised/hostile stream, not padding
+    /// to ignore.
+    fn finish(&self) -> Result<(), String> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err("Wayland message has trailing bytes".into())
         }
     }
 
@@ -1771,8 +2008,11 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         .iter()
         .map(|w| (w.app.clone(), w.title.clone(), w.workspace, w.monitor))
         .collect();
+    // Bound the snapshot like plan_control does: a forged
+    // oversized list must not make sync quadratic/unbounded.
+    let toplevels = &snap.toplevels[..snap.toplevels.len().min(MAX_TOPLEVELS)];
     let mut live: Vec<u64> = Vec::new();
-    for top in &snap.toplevels {
+    for top in toplevels {
         let id = u64::from(top.handle);
         if !live.contains(&id) {
             live.push(id);
@@ -1787,7 +2027,8 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
     for id in stale {
         let _ = wm.close_window(id);
     }
-    for top in &snap.toplevels {
+    let mut seen_handles = std::collections::BTreeSet::new();
+    for top in toplevels.iter().filter(|t| seen_handles.insert(t.handle)) {
         let title = if top.title.is_empty() {
             if top.app_id.is_empty() {
                 "(untitled)".to_string()
@@ -1826,6 +2067,11 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
             always_on_top: false,
         });
     }
+    // Quarantine refused records (proof21, mirroring EWMH
+    // sync): a toplevel upsert refused (contradictory flags,
+    // zero/colliding handle, unknown workspace/monitor) never
+    // landed, so it must not enter z-order/MRU/focus.
+    live.retain(|id| wm.window(*id).is_some());
     // No stacking order in the protocol: enumeration order.
     wm.z_order.retain(|id| live.contains(id));
     for id in &live {
@@ -1835,11 +2081,14 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
     }
     wm.z_order
         .sort_by_key(|id| live.iter().position(|l| l == id).unwrap_or(usize::MAX));
-    let activated = snap
-        .toplevels
+    // A minimized toplevel cannot hold focus, and with
+    // several activated flags the first non-minimized wins
+    // deterministically.
+    let activated = toplevels
         .iter()
-        .find(|t| t.activated)
-        .map(|t| u64::from(t.handle));
+        .find(|t| t.activated && !t.minimized)
+        .map(|t| u64::from(t.handle))
+        .filter(|id| live.contains(id));
     let mut mru: Vec<u64> = Vec::new();
     if let Some(active) = activated {
         mru.push(active);
@@ -1874,6 +2123,9 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
 /// shrinking compositor list never deletes model state),
 /// capped at the model's workspace limit.
 pub fn sync_workspaces_into(wm: &mut Wm, snap: &WorkspaceSnapshot) {
+    if snap.workspaces.is_empty() {
+        return; // an empty readout creates/renames nothing
+    }
     let want = snap.workspaces.len().clamp(1, crate::model::MAX_WORKSPACES);
     while wm.workspaces.len() < want {
         let n = wm.workspaces.len() + 1;
@@ -1889,8 +2141,15 @@ pub fn sync_workspaces_into(wm: &mut Wm, snap: &WorkspaceSnapshot) {
             }
         }
     }
-    if let Some(active) = snap.workspaces.iter().position(|w| w.active) {
-        let index = active.min(wm.workspaces.len().saturating_sub(1));
+    if let Some(active) = snap.workspaces.iter().position(|w| w.active && !w.hidden) {
+        // An active index past the model cap names a workspace
+        // that cannot exist here; aliasing it to the last one
+        // switches to a workspace the compositor did not show
+        // (proof21). Only an in-cap active index switches.
+        if active >= wm.workspaces.len() {
+            return;
+        }
+        let index = active;
         if let (Some(monitor), Some(ws)) = (
             wm.primary_monitor().map(|m| m.id),
             wm.workspaces.get(index).map(|w| w.id),
@@ -2142,8 +2401,9 @@ impl WaylandWm {
             if remaining.is_zero() {
                 return Ok(None);
             }
+            // >=1ms: zero timeval is EINVAL on macOS.
             self.stream
-                .set_read_timeout(Some(remaining))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -2712,8 +2972,7 @@ mod tests {
         use std::path::PathBuf;
 
         fn temp_socket(tag: &str) -> (PathBuf, UnixListener) {
-            let dir = std::env::temp_dir()
-                .join(format!("crabby-wm-wayland-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("cb-wmt-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("wayland-0");
@@ -2965,7 +3224,7 @@ mod proof_tests {
                 handle: SERVER_ID_MIN + 20,
                 capabilities: None,
                 outputs: vec![],
-                workspaces: vec![1],
+                workspaces: vec![SERVER_ID_MIN + 21],
             }],
             workspaces: vec![WaylandWorkspace {
                 handle: 1,
@@ -2998,9 +3257,10 @@ mod proof_tests {
 
     #[test]
     fn specs_are_bounded_and_case_consistent() {
-        // Fullscreen action case must not break :output: parsing.
+        // Exact action grammar (proof170): case variants refused.
+        assert!(parse_cli_spec("FULLSCREEN:0:output:1").is_err());
         assert_eq!(
-            parse_cli_spec("FULLSCREEN:0:output:1").unwrap(),
+            parse_cli_spec("fullscreen:0:output:1").unwrap(),
             WaylandControlRequest::SetFullscreen {
                 selector: ToplevelSelector::Index(0),
                 on: true,
@@ -3017,7 +3277,7 @@ mod proof_tests {
         // Signed / padded indices are not enumeration indices.
         assert!(parse_cli_spec("activate:+1").is_err());
         assert!(parse_cli_spec("activate: 1").is_err());
-        assert!(parse_cli_spec("activate:01").is_ok());
+        assert!(parse_cli_spec("activate:01").is_err()); // proof170 canonical index
     }
 
     #[test]
@@ -3099,6 +3359,7 @@ mod proof_tests {
             t.feed(handle, 1, &body).unwrap();
             t.feed(handle, 5, &[]).unwrap();
         }
+        t.feed(ID_SYNC2, 0, &0u32.to_ne_bytes()).unwrap();
         let snap = t.toplevel_snapshot().unwrap();
         assert_eq!(snap.toplevels.len(), 2);
         assert!(
@@ -3132,6 +3393,7 @@ mod proof_tests {
         }
         t.feed(ws, 4, &body).unwrap();
         t.feed(manager, 2, &[]).unwrap();
+        t.feed(ID_SYNC2, 0, &0u32.to_ne_bytes()).unwrap();
         let snap = t.workspace_snapshot().unwrap();
         let stored = snap.workspaces[0].capabilities.as_ref().unwrap();
         assert!(stored.len() <= 8, "stored {} caps", stored.len());
@@ -3202,5 +3464,383 @@ mod proof_tests {
             }
             let _ = round;
         }
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+
+    fn top(handle: u32, app_id: &str) -> WaylandToplevel {
+        WaylandToplevel {
+            handle,
+            app_id: app_id.into(),
+            title: "App".into(),
+            maximized: false,
+            minimized: false,
+            activated: true,
+            fullscreen: false,
+            outputs: vec![],
+        }
+    }
+
+    fn snap() -> ToplevelSnapshot {
+        ToplevelSnapshot {
+            toplevels: vec![top(SERVER_ID_MIN + 10, "org.example.App")],
+            outputs: vec![WaylandOutput {
+                id: 6,
+                name: Some("DP-1".into()),
+            }],
+            seat: Some(5),
+        }
+    }
+
+    #[test]
+    fn plan_rejects_unclean_snapshot_and_empty_selector() {
+        let gate = WaylandGate::parse("focus,close,state").unwrap();
+        let act = WaylandControlRequest::Activate(ToplevelSelector::Index(0));
+        let mut s = snap();
+        s.toplevels[0].app_id = "org.example.App\u{202e}".into();
+        assert!(plan_control(&act, &gate, false, &s).is_err());
+        let mut s = snap();
+        s.outputs.push(WaylandOutput { id: 6, name: None });
+        assert!(
+            plan_control(&act, &gate, false, &s).is_err(),
+            "duplicate output"
+        );
+        let mut s = snap();
+        s.toplevels[0].outputs = vec![99];
+        assert!(
+            plan_control(&act, &gate, false, &s).is_err(),
+            "unknown output ref"
+        );
+        let empty = WaylandControlRequest::Activate(ToplevelSelector::AppId(String::new()));
+        assert!(plan_control(&empty, &gate, false, &snap()).is_err());
+    }
+
+    #[test]
+    fn plan_workspace_rejects_bad_refs_and_duplicate_create() {
+        let gate = WaylandGate::parse("workspace").unwrap();
+        let ws = WaylandWorkspace {
+            handle: SERVER_ID_MIN + 21,
+            id: None,
+            name: "Code".into(),
+            coordinates: vec![0],
+            active: true,
+            urgent: false,
+            hidden: false,
+            capabilities: None,
+            group: Some(SERVER_ID_MIN + 20),
+        };
+        let mut s = WorkspaceSnapshot {
+            groups: vec![WaylandWorkspaceGroup {
+                handle: SERVER_ID_MIN + 20,
+                capabilities: None,
+                outputs: vec![],
+                workspaces: vec![SERVER_ID_MIN + 99],
+            }],
+            workspaces: vec![ws.clone()],
+        };
+        let create = WaylandWorkspaceRequest::Create {
+            group: 0,
+            name: "Web".into(),
+        };
+        assert!(
+            plan_workspace(&create, &gate, false, &s).is_err(),
+            "unknown ws ref"
+        );
+        s.groups[0].workspaces = vec![SERVER_ID_MIN + 21];
+        let dup = WaylandWorkspaceRequest::Create {
+            group: 0,
+            name: "Code".into(),
+        };
+        assert!(
+            plan_workspace(&dup, &gate, false, &s).is_err(),
+            "duplicate name"
+        );
+        assert!(plan_workspace(&create, &gate, false, &s).is_ok());
+    }
+
+    #[test]
+    fn summary_bounded_for_forged_snapshot() {
+        let mut s = snap();
+        s.toplevels = (0..100)
+            .map(|i| top(SERVER_ID_MIN + i, &"x".repeat(500)))
+            .collect();
+        let summary = s.summary();
+        assert!(summary.len() < 800, "summary {} chars", summary.len());
+        assert!(summary.contains("+92 more"));
+    }
+
+    #[test]
+    fn tracker_not_ready_and_strict_bodies() {
+        let mut t = WaylandTracker::new();
+        assert!(t.toplevel_snapshot().is_err(), "not ready before handshake");
+        // Registry global with trailing bytes is malformed.
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u32.to_ne_bytes());
+        push_string(&mut body, TOPLEVEL_MANAGER_INTERFACE);
+        body.extend_from_slice(&3u32.to_ne_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(t.feed(ID_REGISTRY, 0, &body).is_err());
+        // String with truncated padding is malformed.
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u32.to_ne_bytes());
+        body.extend_from_slice(&3u32.to_ne_bytes());
+        body.extend_from_slice(b"ab\0");
+        assert!(t.feed(ID_REGISTRY, 0, &body).is_err());
+    }
+
+    #[test]
+    fn delete_id_retires_bound_objects() {
+        // Build a live tracker via the fixture helpers in the
+        // sibling test module is not possible; drive the
+        // protocol directly.
+        let mut t = WaylandTracker::new();
+        let global = |name: u32, iface: &str, version: u32| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&name.to_ne_bytes());
+            push_string(&mut body, iface);
+            body.extend_from_slice(&version.to_ne_bytes());
+            body
+        };
+        t.feed(ID_REGISTRY, 0, &global(7, TOPLEVEL_MANAGER_INTERFACE, 3))
+            .unwrap();
+        t.feed(ID_REGISTRY, 0, &global(2, SEAT_INTERFACE, 7))
+            .unwrap();
+        t.feed(ID_REGISTRY, 0, &global(3, OUTPUT_INTERFACE, 4))
+            .unwrap();
+        match t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).unwrap() {
+            Feed::Bind(_) => {}
+            other => panic!("expected Bind, got {other:?}"),
+        }
+        // manager 4, seat 5, output 6.
+        t.feed(ID_SYNC2, 0, &0u32.to_ne_bytes()).unwrap();
+        assert_eq!(t.toplevel_snapshot().unwrap().seat, Some(5));
+        // Seat deleted: activate loses its seat, readout lives.
+        t.feed(ID_DISPLAY, 1, &5u32.to_ne_bytes()).unwrap();
+        assert_eq!(t.toplevel_snapshot().unwrap().seat, None);
+        // Output deleted: gone from the snapshot.
+        t.feed(ID_DISPLAY, 1, &6u32.to_ne_bytes()).unwrap();
+        assert!(t.toplevel_snapshot().unwrap().outputs.is_empty());
+        // Manager deleted: readout is dead.
+        assert!(t.feed(ID_DISPLAY, 1, &4u32.to_ne_bytes()).is_err());
+        assert!(t.toplevel_snapshot().is_err());
+    }
+
+    #[test]
+    fn sync_focus_skips_minimized_activated() {
+        let mut wm = Wm::new();
+        let mut s = snap();
+        s.toplevels[0].minimized = true;
+        let mut second = top(SERVER_ID_MIN + 11, "org.example.Other");
+        second.activated = false;
+        s.toplevels.push(second);
+        sync_into(&mut wm, &s);
+        assert_eq!(
+            wm.focused,
+            Some(u64::from(SERVER_ID_MIN + 11)),
+            "minimized activated window must not hold focus"
+        );
+        // Empty workspace snapshot creates nothing.
+        let before = wm.workspaces.len();
+        sync_workspaces_into(
+            &mut wm,
+            &WorkspaceSnapshot {
+                groups: vec![],
+                workspaces: vec![],
+            },
+        );
+        assert_eq!(wm.workspaces.len(), before);
+    }
+    #[test]
+    fn proof62_selectors_canonical_and_format_free() {
+        for bad in [
+            "activate:+1",
+            "activate:app:org\u{202e}.x",
+            "activate:app:org x",
+            "fullscreen:0:output:+1",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(WorkspaceSelector::parse("+1").is_err());
+        assert!(WorkspaceSelector::parse(" work").is_err());
+        assert!(WorkspaceSelector::parse("wo\u{202e}rk").is_err());
+        assert_eq!(
+            WorkspaceSelector::parse("0").unwrap(),
+            WorkspaceSelector::Index(0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_selector_format_spoof_refused() {
+        for bad in [
+            "activate:app:org\u{115f}x",
+            "activate:app:org\u{180b}x",
+            "close:app:a\u{e0041}b",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(WorkspaceSelector::parse("wo\u{1d173}rk").is_err());
+        assert!(WorkspaceSelector::parse("wo\u{2800}rk").is_err());
+        assert!(parse_cli_spec("activate:app:org.example.App").is_ok());
+        assert!(WorkspaceSelector::parse("work").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_wayland_gate_cli_selector_exact() {
+        for bad in [
+            " focus",
+            "FOCUS",
+            "desktop",
+            "focus,,close",
+            "focus,focus",
+            "all,focus",
+            "focus,all",
+            ",focus",
+            "focus,",
+            "focus, close",
+        ] {
+            assert!(WaylandGate::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(WaylandGate::parse("all,close").is_ok());
+        for bad in [
+            "FULLSCREEN:0",
+            "focus:0",
+            "restore:0",
+            "activate:01",
+            "fullscreen:0:output:01",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["01", "00"] {
+            assert!(WorkspaceSelector::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_wayland_gate_canonical_tokens_only() {
+        for spec in [
+            " CLOSE ",
+            "close,,close",
+            "desktop",
+            "all, CLOSE",
+            "close,close",
+            "focus,,state",
+        ] {
+            assert!(
+                WaylandGate::parse(spec).is_err(),
+                "{spec:?} repaired into a grant: {:?}",
+                WaylandGate::parse(spec)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_workspace_selector_canonical_index_only() {
+        // Signed/leading-zero spellings are ambiguous with a
+        // workspace actually named that; they must not be
+        // silently adopted as an enumeration index.
+        for spec in ["+1", "01", "00"] {
+            assert!(
+                WorkspaceSelector::parse(spec).is_err(),
+                "{spec:?} adopted as index"
+            );
+        }
+        assert_eq!(
+            WorkspaceSelector::parse("1").unwrap(),
+            WorkspaceSelector::Index(1)
+        );
+        assert_eq!(
+            WorkspaceSelector::parse("0").unwrap(),
+            WorkspaceSelector::Index(0)
+        );
+        assert_eq!(
+            WorkspaceSelector::parse("Code").unwrap(),
+            WorkspaceSelector::Name("Code".into())
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_sync_refused_toplevel_leaves_no_dangling_focus() {
+        let mut wm = crate::model::demo_wm();
+        let snap = ToplevelSnapshot {
+            toplevels: vec![WaylandToplevel {
+                handle: 0xff00_0001,
+                app_id: "x".into(),
+                title: "X".into(),
+                maximized: true,
+                minimized: false,
+                activated: true,
+                fullscreen: true,
+                outputs: vec![],
+            }],
+            outputs: vec![],
+            seat: None,
+        };
+        sync_into(&mut wm, &snap);
+        assert!(wm.window(0xff00_0001).is_none());
+        assert_ne!(
+            wm.focused,
+            Some(0xff00_0001),
+            "dangling focus on refused toplevel"
+        );
+        assert!(!wm.mru.contains(&0xff00_0001), "refused toplevel in MRU");
+        assert!(
+            !wm.z_order.contains(&0xff00_0001),
+            "refused toplevel in z-order"
+        );
+    }
+    #[test]
+    fn proof21_sync_workspaces_active_past_cap_not_aliased_to_last() {
+        let mut wm = crate::model::demo_wm();
+        let before = wm.primary_monitor().unwrap().workspace;
+        let workspaces = (0..20)
+            .map(|i| WaylandWorkspace {
+                handle: i as u32 + 1,
+                id: None,
+                name: format!("ws{i}"),
+                coordinates: vec![i as u32],
+                active: i == 19,
+                hidden: false,
+                urgent: false,
+                capabilities: None,
+                group: None,
+            })
+            .collect();
+        sync_workspaces_into(
+            &mut wm,
+            &WorkspaceSnapshot {
+                groups: vec![],
+                workspaces,
+            },
+        );
+        assert_eq!(wm.workspaces.len(), crate::model::MAX_WORKSPACES);
+        assert_eq!(
+            wm.primary_monitor().unwrap().workspace,
+            before,
+            "active index past cap aliased to last workspace"
+        );
     }
 }

@@ -794,4 +794,535 @@ mod tests {
         assert!(reg.spans().is_empty());
         assert_eq!(reg.group_at(0, 5), None);
     }
+
+    #[test]
+    fn osc8_uri_corpus_accept_and_refuse() {
+        use crate::links::is_openable_uri;
+
+        struct Case {
+            uri: &'static str,
+            scheme: SchemeClass,
+            open_accepted: bool,
+            openable: bool,
+            rationale: &'static str,
+        }
+
+        // Note: Osc8Registry::open interns scheme-blocked/unknown URIs
+        // (for counts-only audit telemetry such as blocked_count()),
+        // while links::is_openable_uri is the click-time gate. Control,
+        // whitespace, hidden-format, and oversized URIs are refused at
+        // open() so they are never interned or stored as spans.
+        let cases: &[Case] = &[
+            // Happy paths (allowed schemes with valid targets)
+            Case {
+                uri: "https://example.com/path?q=1#frag",
+                scheme: SchemeClass::Https,
+                open_accepted: true,
+                openable: true,
+                rationale: "standard https link",
+            },
+            Case {
+                uri: "HTTPS://Example.COM/",
+                scheme: SchemeClass::Https,
+                open_accepted: true,
+                openable: true,
+                rationale: "uppercase https scheme is allowed",
+            },
+            Case {
+                uri: "https://user@example.com:8443/x",
+                scheme: SchemeClass::Https,
+                open_accepted: true,
+                openable: true,
+                rationale: "https with userinfo and port (risk flagged by link_policy)",
+            },
+            Case {
+                uri: "https://[::1]:8080/x",
+                scheme: SchemeClass::Https,
+                open_accepted: true,
+                openable: true,
+                rationale: "https IPv6 literal host",
+            },
+            Case {
+                uri: "http://example.com/",
+                scheme: SchemeClass::Http,
+                open_accepted: true,
+                openable: true,
+                rationale: "standard http link",
+            },
+            Case {
+                uri: "file:///tmp/report.txt",
+                scheme: SchemeClass::File,
+                open_accepted: true,
+                openable: true,
+                rationale: "absolute local file URI",
+            },
+            Case {
+                uri: "file://localhost/home/user/doc.md",
+                scheme: SchemeClass::File,
+                open_accepted: true,
+                openable: true,
+                rationale: "localhost file URI",
+            },
+            Case {
+                uri: "mailto:alice@example.com",
+                scheme: SchemeClass::Mailto,
+                open_accepted: true,
+                openable: true,
+                rationale: "plain mailto address",
+            },
+            Case {
+                uri: "mailto:alice@example.com?subject=hi",
+                scheme: SchemeClass::Mailto,
+                open_accepted: true,
+                openable: false,
+                rationale: "mailto with query headers refused (proof21 chief-call)",
+            },
+            // Dangerous / disallowed / unknown schemes (never clickable)
+            Case {
+                uri: "javascript:alert(1)",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "script execution scheme refused on click",
+            },
+            Case {
+                uri: "JaVaScRiPt:alert(1)",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "mixed-case javascript scheme refused",
+            },
+            Case {
+                uri: "data:text/html,<script>alert(1)</script>",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "data URI refused on click",
+            },
+            Case {
+                uri: "vbscript:msgbox(1)",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "vbscript scheme refused",
+            },
+            Case {
+                uri: "blob:https://example.com/1234",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "blob scheme refused",
+            },
+            Case {
+                uri: "about:blank",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "browser internal about: scheme refused",
+            },
+            Case {
+                uri: "ms-msdt:/id",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "Windows handler scheme refused",
+            },
+            Case {
+                uri: "shell:startup",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "Windows shell scheme refused",
+            },
+            Case {
+                uri: "ftp://files.example/a",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "ftp not on openable allowlist",
+            },
+            Case {
+                uri: "ssh://host.example/",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "ssh not on openable allowlist",
+            },
+            Case {
+                uri: "custom+app://open",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "unknown custom scheme refused",
+            },
+            Case {
+                uri: "/relative/path",
+                scheme: SchemeClass::Unknown,
+                open_accepted: true,
+                openable: false,
+                rationale: "schemeless relative path not openable",
+            },
+            Case {
+                uri: "example.com",
+                scheme: SchemeClass::Unknown,
+                open_accepted: true,
+                openable: false,
+                rationale: "bare host without scheme not openable",
+            },
+            // Malformed allowed-scheme prefixes (never clickable)
+            Case {
+                uri: "https://",
+                scheme: SchemeClass::Https,
+                open_accepted: true,
+                openable: false,
+                rationale: "empty https authority is not openable",
+            },
+            Case {
+                uri: "http:///nohost",
+                scheme: SchemeClass::Http,
+                open_accepted: true,
+                openable: false,
+                rationale: "empty http authority is not openable",
+            },
+            Case {
+                uri: "https:example.com",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "https missing // separator is blocked",
+            },
+            Case {
+                uri: "file://",
+                scheme: SchemeClass::File,
+                open_accepted: true,
+                openable: false,
+                rationale: "empty file URI is not openable",
+            },
+            Case {
+                uri: "file:relative",
+                scheme: SchemeClass::Blocked,
+                open_accepted: true,
+                openable: false,
+                rationale: "file missing // separator is blocked",
+            },
+            Case {
+                uri: "mailto:",
+                scheme: SchemeClass::Mailto,
+                open_accepted: true,
+                openable: false,
+                rationale: "empty mailto address is not openable",
+            },
+            Case {
+                uri: "mailto:notanaddress",
+                scheme: SchemeClass::Mailto,
+                open_accepted: true,
+                openable: false,
+                rationale: "mailto missing @ is not openable",
+            },
+            Case {
+                uri: "mailto:@example.com",
+                scheme: SchemeClass::Mailto,
+                open_accepted: true,
+                openable: false,
+                rationale: "mailto missing local-part is not openable",
+            },
+            Case {
+                uri: "mailto:alice@",
+                scheme: SchemeClass::Mailto,
+                open_accepted: true,
+                openable: false,
+                rationale: "mailto missing domain is not openable",
+            },
+            // Control chars, ESC/BEL/ST, whitespace, and hidden format chars (rejected at open)
+            Case {
+                uri: "https://example.com/\x1b[31m",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded ESC control sequence",
+            },
+            Case {
+                uri: "https://example.com/\x07",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded BEL terminator",
+            },
+            Case {
+                uri: "https://example.com/\u{9c}",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded C1 ST control char",
+            },
+            Case {
+                uri: "https://example.com/\x00",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded NUL byte",
+            },
+            Case {
+                uri: "https://example.com/\r\n",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded CRLF smuggling",
+            },
+            Case {
+                uri: "https://example.com/\t",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded tab smuggling",
+            },
+            Case {
+                uri: "https://example.com/\x7f",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded DEL control char",
+            },
+            Case {
+                uri: "https://example.com/a b",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "embedded ASCII space",
+            },
+            Case {
+                uri: " https://example.com/",
+                scheme: SchemeClass::Blocked,
+                open_accepted: false,
+                openable: false,
+                rationale: "leading space before scheme",
+            },
+            Case {
+                uri: "\u{202e}https://example.com/",
+                scheme: SchemeClass::Blocked,
+                open_accepted: false,
+                openable: false,
+                rationale: "bidi RLO override before scheme",
+            },
+            Case {
+                uri: "https://exa\u{200b}mple.com/",
+                scheme: SchemeClass::Https,
+                open_accepted: false,
+                openable: false,
+                rationale: "zero-width space inside authority",
+            },
+        ];
+
+        assert!(cases.len() >= 25);
+        for c in cases {
+            assert_eq!(
+                classify_scheme(c.uri),
+                c.scheme,
+                "classify_scheme mismatch for {:?} ({})",
+                c.uri,
+                c.rationale
+            );
+            assert_eq!(
+                is_openable_uri(c.uri),
+                c.openable,
+                "is_openable_uri mismatch for {:?} ({})",
+                c.uri,
+                c.rationale
+            );
+
+            let mut reg = Osc8Registry::new();
+            let ev = reg.open("id=t", c.uri, 0, 0);
+            if c.open_accepted {
+                assert!(
+                    matches!(ev, RegistryEvent::Opened { .. }),
+                    "expected open accepted for {:?} ({}), got {ev:?}",
+                    c.uri,
+                    c.rationale
+                );
+                assert_eq!(reg.close(0, 5), RegistryEvent::Closed);
+                assert_eq!(reg.spans().len(), 1);
+                let stored = reg.uri(reg.spans()[0].uri_id).expect("stored uri");
+                assert_eq!(is_openable_uri(stored), c.openable, "{}", c.rationale);
+                if !c.openable {
+                    assert!(
+                        !is_openable_uri(stored),
+                        "refused URI became openable: {:?}",
+                        c.uri
+                    );
+                }
+            } else {
+                assert_eq!(
+                    ev,
+                    RegistryEvent::Rejected,
+                    "expected Rejected for {:?} ({})",
+                    c.uri,
+                    c.rationale
+                );
+                assert_eq!(reg.rejected, 1, "{}", c.rationale);
+                assert_eq!(reg.distinct_uris(), 0, "rejected URI must not be interned");
+                assert!(!reg.is_active(), "rejected open must not leave active link");
+                assert!(reg.spans().is_empty(), "rejected open must emit no spans");
+                assert_eq!(reg.group_at(0, 0), None);
+            }
+        }
+    }
+
+    #[test]
+    fn osc8_empty_uri_closes_and_stray_close_is_harmless() {
+        let mut reg = Osc8Registry::new();
+        assert_eq!(reg.open("", "", 0, 0), RegistryEvent::StrayClose);
+        assert_eq!(reg.stray_closes, 1);
+        assert_eq!(reg.distinct_uris(), 0);
+        assert!(reg.spans().is_empty());
+
+        assert!(matches!(
+            reg.open("id=link", "https://example.com/ok", 0, 2),
+            RegistryEvent::Opened { .. }
+        ));
+        // Empty URI with non-empty params still acts as a close.
+        assert_eq!(reg.open("id=ignored", "", 0, 12), RegistryEvent::Closed);
+        assert!(!reg.is_active());
+        assert_eq!(reg.closes, 1);
+        assert_eq!(reg.distinct_uris(), 1);
+        assert_eq!(reg.spans().len(), 1);
+        assert_eq!((reg.spans()[0].col_start, reg.spans()[0].col_end), (2, 12));
+    }
+
+    #[test]
+    fn osc8_uri_length_boundaries_and_long_scheme() {
+        use crate::links::{is_openable_uri, parse_osc8};
+
+        let prefix = "https://example.com/";
+        let exact = format!("{prefix}{}", "a".repeat(MAX_URI_BYTES - prefix.len()));
+        assert_eq!(exact.len(), MAX_URI_BYTES);
+        assert!(is_openable_uri(&exact));
+        assert!(parse_osc8(&format!("8;id=ok;{exact}")).is_some());
+
+        let mut reg = Osc8Registry::new();
+        assert!(matches!(
+            reg.open("id=ok", &exact, 0, 0),
+            RegistryEvent::Opened { .. }
+        ));
+        assert_eq!(reg.close(0, 4), RegistryEvent::Closed);
+        assert_eq!(reg.distinct_uris(), 1);
+
+        let too_long = format!("{exact}a");
+        assert_eq!(too_long.len(), MAX_URI_BYTES + 1);
+        assert!(!is_openable_uri(&too_long));
+        assert!(parse_osc8(&format!("8;id=no;{too_long}")).is_none());
+        assert_eq!(reg.open("id=no", &too_long, 1, 0), RegistryEvent::Rejected);
+        assert_eq!(reg.distinct_uris(), 1);
+
+        let huge = format!("https://example.com/{}", "z".repeat(100_000));
+        assert!(!is_openable_uri(&huge));
+        assert!(parse_osc8(&format!("8;;{huge}")).is_none());
+        assert_eq!(reg.open("", &huge, 2, 0), RegistryEvent::Rejected);
+        assert_eq!(reg.distinct_uris(), 1);
+
+        // Scheme longer than the 64-byte classifier window falls through
+        // to Unknown and is never openable.
+        let long_scheme = format!("{}:payload", "s".repeat(70));
+        assert_eq!(classify_scheme(&long_scheme), SchemeClass::Unknown);
+        assert!(!is_openable_uri(&long_scheme));
+    }
+
+    #[test]
+    fn osc8_duplicate_and_hostile_id_params() {
+        let hostile_ids: &[(&str, &str)] = &[
+            ("id=a\x1bb", "ESC inside id"),
+            ("id=a\x07b", "BEL inside id"),
+            ("id=a\x00b", "NUL inside id"),
+            ("id=a b", "space inside id"),
+            ("id=a\tb", "tab inside id"),
+            ("id=a\nb", "newline inside id"),
+            ("id=\u{202e}spoof", "bidi override inside id"),
+            ("id=a\u{200b}b", "zero-width space inside id"),
+            ("id=", "empty id value"),
+        ];
+        for (params, why) in hostile_ids {
+            let parsed = parse_params(params);
+            assert_eq!(parsed.id, None, "hostile id kept for {why}: {params:?}");
+            assert!(parsed.dropped >= 1, "expected drop count for {why}");
+
+            let mut reg = Osc8Registry::new();
+            assert!(matches!(
+                reg.open(params, "https://example.com/a", 0, 0),
+                RegistryEvent::Opened { .. }
+            ));
+            reg.close(0, 5);
+            assert!(
+                !reg.spans()[0].explicit_id,
+                "hostile id must not become explicit group key ({why})"
+            );
+            assert!(!summary(&reg).contains("spoof"));
+        }
+
+        // Exact id length cap accepted; +1 dropped.
+        let max_id = format!("id={}", "k".repeat(MAX_ID_BYTES));
+        assert_eq!(parse_params(&max_id).id.as_deref(), Some(&max_id[3..]));
+        let over_id = format!("id={}", "k".repeat(MAX_ID_BYTES + 1));
+        assert_eq!(parse_params(&over_id).id, None);
+        assert_eq!(parse_params(&over_id).dropped, 1);
+
+        // Over-long parameter string refused whole even with valid leading id.
+        let huge_params = format!("id=secret:{}", "a=b:".repeat(1200));
+        let parsed = parse_params(&huge_params);
+        assert_eq!(parsed.id, None);
+        assert_eq!(parsed.dropped, 1);
+
+        // Empty leading id is dropped so the later valid id wins.
+        let empty_then_real = parse_params("id=:id=real");
+        assert_eq!(empty_then_real.id.as_deref(), Some("real"));
+        assert_eq!(empty_then_real.dropped, 1);
+
+        // Duplicate id: first valid id wins and groups with first, not second.
+        let mut reg = Osc8Registry::new();
+        reg.open("id=first:id=second", "https://example.com/doc", 0, 0);
+        reg.close(0, 5);
+        reg.open("id=first", "https://example.com/doc", 1, 0);
+        reg.close(1, 5);
+        reg.open("id=second", "https://example.com/doc", 2, 0);
+        reg.close(2, 5);
+        assert_eq!(reg.group_count(), 2);
+        assert_eq!(reg.group_at(0, 1).map(|g| g.len()), Some(2));
+        assert_eq!(reg.group_at(2, 1).map(|g| g.len()), Some(1));
+        assert!(!summary(&reg).contains("first"));
+        assert!(!summary(&reg).contains("second"));
+    }
+
+    #[test]
+    fn osc8_truncated_and_malformed_sequences_never_panic() {
+        use crate::links::parse_osc8;
+
+        for full in [
+            "8;id=abc;https://example.com/path?t=1",
+            "08;id=1;https://x.dev/日本語",
+            "8;;",
+        ] {
+            for (idx, ch) in full.char_indices() {
+                let prefix = &full[..idx];
+                let _ = parse_osc8(prefix);
+                let with_ch = &full[..idx + ch.len_utf8()];
+                let _ = parse_osc8(with_ch);
+            }
+        }
+
+        for bad in [
+            "",
+            "8",
+            "8;",
+            "8;id=only",
+            "0;window title",
+            "9;id=a;https://example.com",
+            "+8;id=a;https://example.com",
+            " 8;id=a;https://example.com",
+            "8abc;id=a;https://example.com",
+        ] {
+            assert_eq!(parse_osc8(bad), None, "expected None for {bad:?}");
+        }
+
+        let over_params = format!("8;id={};https://example.com", "p".repeat(1025));
+        assert_eq!(parse_osc8(&over_params), None);
+        assert!(parse_osc8("8;;").is_some_and(|o| o.is_close()));
+    }
 }

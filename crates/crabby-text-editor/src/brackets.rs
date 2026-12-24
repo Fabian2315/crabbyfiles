@@ -161,7 +161,10 @@ pub struct BracketDiagnosis {
 
 impl BracketDiagnosis {
     pub fn is_balanced(&self) -> bool {
-        !self.issues.iter().any(|i| i.kind != IssueKind::ExcessDepth)
+        // A truncated scan did not see the whole text, so it
+        // cannot claim balance (excess-depth alone is still
+        // balanced, just deep).
+        !self.truncated && !self.issues.iter().any(|i| i.kind != IssueKind::ExcessDepth)
     }
     pub fn summary(&self) -> String {
         format!(
@@ -186,6 +189,10 @@ struct StackEntry {
 struct Scan {
     /// (open_offset, close_offset, kind, depth) for matches.
     pairs: Vec<(usize, usize, BracketChar, usize)>,
+    /// Every bracket the scan recognised, in order:
+    /// (offset, kind, is_open). Repair planning simulates
+    /// this stream so its edits really balance the text.
+    events: Vec<(usize, BracketChar, bool)>,
     diagnosis: BracketDiagnosis,
     /// Per-line max depth (index = line).
     line_depth: Vec<usize>,
@@ -208,7 +215,19 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
         ..Default::default()
     };
     let mut pairs = Vec::new();
+    let mut events: Vec<(usize, BracketChar, bool)> = Vec::new();
     let mut stack: Vec<StackEntry> = Vec::new();
+    // Openers per kind currently on the stack. A mismatched
+    // closer whose kind has no opener is stray in O(1);
+    // rescanning the stack per closer was quadratic on
+    // deep-stack + closer-flood input.
+    let mut open_counts = [0usize; 4];
+    let kind_idx = |k: BracketChar| match k {
+        BracketChar::Paren => 0,
+        BracketChar::Square => 1,
+        BracketChar::Brace => 2,
+        BracketChar::Angle => 3,
+    };
     let mut line_depth: Vec<usize> = vec![0];
     let mut line = 0usize;
     let mut col = 0usize;
@@ -342,9 +361,11 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
         if !is_angle || opts.angle_brackets {
             if let Some(kind) = BracketChar::from_open(c) {
                 diag.openers += 1;
+                events.push((offset, kind, true));
                 if stack.len() >= MAX_STACK_DEPTH {
                     diag.truncated = true;
                 } else {
+                    open_counts[kind_idx(kind)] += 1;
                     stack.push(StackEntry {
                         kind,
                         offset,
@@ -380,6 +401,7 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
             }
             if let Some(kind) = BracketChar::from_close(c) {
                 diag.closers += 1;
+                events.push((offset, kind, false));
                 match stack.last() {
                     None => push_issue(
                         &mut diag,
@@ -396,6 +418,7 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                     Some(top) if top.kind == kind => {
                         let depth = stack.len() - 1;
                         let entry = stack.pop().expect("checked non-empty");
+                        open_counts[kind_idx(kind)] -= 1;
                         diag.matched_pairs += 1;
                         pairs.push((entry.offset, offset, kind, depth));
                     }
@@ -405,7 +428,15 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                         // are unclosed; pop through it. Else the
                         // closer is stray.
                         let top = *top;
-                        if let Some(pos) = stack.iter().rposition(|e| e.kind == kind) {
+                        // Only search when a matching opener
+                        // exists; entries scanned above it are
+                        // popped, so the search is amortised.
+                        let found = if open_counts[kind_idx(kind)] > 0 {
+                            stack.iter().rposition(|e| e.kind == kind)
+                        } else {
+                            None
+                        };
+                        if let Some(pos) = found {
                             push_issue(
                                 &mut diag,
                                 BracketIssue {
@@ -427,6 +458,9 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                             let entry = stack[pos];
                             pairs.push((entry.offset, offset, kind, pos));
                             diag.matched_pairs += 1;
+                            for e in &stack[pos..] {
+                                open_counts[kind_idx(e.kind)] -= 1;
+                            }
                             stack.truncate(pos);
                         } else {
                             push_issue(
@@ -474,6 +508,7 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
     diag.issues.sort_by_key(|i| i.offset);
     Scan {
         pairs,
+        events,
         diagnosis: diag,
         line_depth,
     }
@@ -554,22 +589,31 @@ impl RepairPlan {
     }
 }
 
-/// Build a repair plan from a diagnosis. The plan is derived
-/// from issues only, so it stays consistent with what
-/// [`diagnose`] reported. Applying it (see [`apply_repair`])
+/// Build a repair plan. Applying it (see [`apply_repair`])
 /// yields balanced text for the strategies as documented,
-/// provided the diagnosis was not truncated.
+/// provided the plan is not truncated.
 pub fn repair_plan(text: &str, diag: &BracketDiagnosis, strategy: RepairStrategy) -> RepairPlan {
+    // Re-derive the bracket stream with default options: a
+    // plan built from issues alone cannot balance text whose
+    // mismatch recovery popped several openers (it inserted
+    // one closer and left the rest unbalanced, unflagged).
+    // Callers who diagnosed with non-default options should
+    // use [`repair`], which plans with those options.
+    let scanned = scan(text, &DiagnoseOptions::default());
+    let mut plan = plan_from_events(text, &scanned.events, strategy);
+    plan.truncated = plan.truncated || diag.truncated || scanned.diagnosis.truncated;
+    plan
+}
+
+/// Simulate the bracket stream under `strategy`, emitting
+/// edits that leave the recognised brackets balanced.
+fn plan_from_events(
+    text: &str,
+    events: &[(usize, BracketChar, bool)],
+    strategy: RepairStrategy,
+) -> RepairPlan {
     let mut edits: Vec<RepairEdit> = Vec::new();
-    let mut truncated = diag.truncated;
-    // Unclosed openers: closers must be inserted innermost-first
-    // at EOF (reverse opening order).
-    let mut unclosed: Vec<&BracketIssue> = diag
-        .issues
-        .iter()
-        .filter(|i| i.kind == IssueKind::UnclosedOpen)
-        .collect();
-    unclosed.sort_by_key(|i| i.offset);
+    let mut truncated = false;
     let push = |edits: &mut Vec<RepairEdit>, e: RepairEdit, truncated: &mut bool| {
         if edits.len() < MAX_REPAIR_EDITS {
             edits.push(e);
@@ -577,95 +621,100 @@ pub fn repair_plan(text: &str, diag: &BracketDiagnosis, strategy: RepairStrategy
             *truncated = true;
         }
     };
-    for issue in &diag.issues {
-        match issue.kind {
-            IssueKind::UnmatchedClose => {
-                push(
-                    &mut edits,
-                    RepairEdit::Delete {
-                        offset: issue.offset,
-                        len: issue.bracket.close().len_utf8(),
-                    },
-                    &mut truncated,
-                );
+    let mut stack: Vec<(usize, BracketChar)> = Vec::new();
+    for &(offset, kind, is_open) in events {
+        if is_open {
+            if stack.len() >= MAX_STACK_DEPTH {
+                truncated = true;
+            } else {
+                stack.push((offset, kind));
             }
-            IssueKind::MismatchedClose => match strategy {
-                RepairStrategy::DeleteStrays => push(
-                    &mut edits,
-                    RepairEdit::Delete {
-                        offset: issue.offset,
-                        len: issue.bracket.close().len_utf8(),
-                    },
-                    &mut truncated,
-                ),
-                RepairStrategy::ReplaceMismatch => {
-                    // Expected kind is the innermost opener's,
-                    // found via related_offset in the text.
-                    let expected = issue
-                        .related_offset
-                        .and_then(|o| text.get(o..).and_then(|t| t.chars().next()))
-                        .and_then(BracketChar::from_open)
-                        .unwrap_or(issue.bracket);
-                    push(
-                        &mut edits,
-                        RepairEdit::Replace {
-                            offset: issue.offset,
-                            len: issue.bracket.close().len_utf8(),
-                            text: expected.close().to_string(),
-                        },
-                        &mut truncated,
-                    );
-                }
+            continue;
+        }
+        match stack.last().copied() {
+            Some((_, top)) if top == kind => {
+                stack.pop();
+            }
+            Some((_, top)) => match strategy {
                 RepairStrategy::InsertClosers => {
-                    // Insert the innermost opener's closer just
-                    // before this closer, then this closer can
-                    // match its own opener deeper in the stack.
-                    if let Some(expected) = issue
-                        .related_offset
-                        .and_then(|o| text.get(o..).and_then(|t| t.chars().next()))
-                        .and_then(BracketChar::from_open)
-                    {
+                    if let Some(pos) = stack.iter().rposition(|&(_, k)| k == kind) {
+                        // Close every intervening opener,
+                        // innermost first, then this closer
+                        // matches its own opener.
+                        let closers: String = stack[pos + 1..]
+                            .iter()
+                            .rev()
+                            .map(|&(_, k)| k.close())
+                            .collect();
                         push(
                             &mut edits,
                             RepairEdit::Insert {
-                                offset: issue.offset,
-                                text: expected.close().to_string(),
+                                offset,
+                                text: closers,
+                            },
+                            &mut truncated,
+                        );
+                        stack.truncate(pos);
+                    } else {
+                        // No opener anywhere: insertion cannot
+                        // fix a stray closer, delete it.
+                        push(
+                            &mut edits,
+                            RepairEdit::Delete {
+                                offset,
+                                len: kind.close().len_utf8(),
                             },
                             &mut truncated,
                         );
                     }
                 }
+                RepairStrategy::DeleteStrays => push(
+                    &mut edits,
+                    RepairEdit::Delete {
+                        offset,
+                        len: kind.close().len_utf8(),
+                    },
+                    &mut truncated,
+                ),
+                RepairStrategy::ReplaceMismatch => {
+                    push(
+                        &mut edits,
+                        RepairEdit::Replace {
+                            offset,
+                            len: kind.close().len_utf8(),
+                            text: top.close().to_string(),
+                        },
+                        &mut truncated,
+                    );
+                    stack.pop();
+                }
             },
-            IssueKind::UnclosedOpen | IssueKind::ExcessDepth => {}
+            None => push(
+                &mut edits,
+                RepairEdit::Delete {
+                    offset,
+                    len: kind.close().len_utf8(),
+                },
+                &mut truncated,
+            ),
         }
     }
-    // A replaced mismatched closer now closes its related
-    // opener, so that opener must not also get an EOF closer.
-    if strategy == RepairStrategy::ReplaceMismatch {
-        let resolved: Vec<usize> = diag
-            .issues
-            .iter()
-            .filter(|i| i.kind == IssueKind::MismatchedClose)
-            .filter_map(|i| i.related_offset)
-            .collect();
-        unclosed.retain(|i| !resolved.contains(&i.offset));
-    }
-    if !unclosed.is_empty() {
+    if !stack.is_empty() {
         match strategy {
             RepairStrategy::DeleteStrays => {
-                for issue in &unclosed {
+                for &(offset, kind) in &stack {
                     push(
                         &mut edits,
                         RepairEdit::Delete {
-                            offset: issue.offset,
-                            len: issue.bracket.open().len_utf8(),
+                            offset,
+                            len: kind.open().len_utf8(),
                         },
                         &mut truncated,
                     );
                 }
             }
             _ => {
-                let closers: String = unclosed.iter().rev().map(|i| i.bracket.close()).collect();
+                let closers: String = stack.iter().rev().map(|&(_, k)| k.close()).collect();
                 push(
                     &mut edits,
                     RepairEdit::Insert {
@@ -685,28 +734,40 @@ pub fn repair_plan(text: &str, diag: &BracketDiagnosis, strategy: RepairStrategy
     }
 }
 
-/// Apply a repair plan. Edits apply right-to-left so offsets
-/// stay valid; out-of-range/non-boundary edits are skipped
-/// (counted in the returned skipped total) rather than
-/// panicking on a stale plan.
+/// Apply a repair plan in one left-to-right rebuild.
+/// Out-of-range/non-boundary edits are skipped (counted in
+/// the returned skipped total) rather than panicking on a
+/// stale plan; edits overlapping an earlier applied edit
+/// are likewise skipped (generated plans never overlap).
+/// The previous right-to-left in-place application shifted
+/// the whole tail per edit — quadratic on a stray-closer
+/// flood before a large document.
 pub fn apply_repair(text: &str, plan: &RepairPlan) -> (String, usize) {
-    let mut out = text.to_string();
-    let mut skipped = 0usize;
     let mut edits: Vec<&RepairEdit> = plan.edits.iter().collect();
-    edits.sort_by_key(|e| std::cmp::Reverse(e.offset()));
+    edits.sort_by_key(|e| e.offset());
+    let mut out = String::with_capacity(text.len());
+    let mut skipped = 0usize;
+    let mut cursor = 0usize;
     for edit in edits {
         match edit {
             RepairEdit::Insert { offset, text: ins } => {
-                if *offset <= out.len() && out.is_char_boundary(*offset) {
-                    out.insert_str(*offset, ins);
+                if *offset >= cursor && *offset <= text.len() && text.is_char_boundary(*offset) {
+                    out.push_str(&text[cursor..*offset]);
+                    out.push_str(ins);
+                    cursor = *offset;
                 } else {
                     skipped += 1;
                 }
             }
             RepairEdit::Delete { offset, len } => {
                 let end = offset.saturating_add(*len);
-                if end <= out.len() && out.is_char_boundary(*offset) && out.is_char_boundary(end) {
-                    out.drain(*offset..end);
+                if *offset >= cursor
+                    && end <= text.len()
+                    && text.is_char_boundary(*offset)
+                    && text.is_char_boundary(end)
+                {
+                    out.push_str(&text[cursor..*offset]);
+                    cursor = end;
                 } else {
                     skipped += 1;
                 }
@@ -717,14 +778,21 @@ pub fn apply_repair(text: &str, plan: &RepairPlan) -> (String, usize) {
                 text: rep,
             } => {
                 let end = offset.saturating_add(*len);
-                if end <= out.len() && out.is_char_boundary(*offset) && out.is_char_boundary(end) {
-                    out.replace_range(*offset..end, rep);
+                if *offset >= cursor
+                    && end <= text.len()
+                    && text.is_char_boundary(*offset)
+                    && text.is_char_boundary(end)
+                {
+                    out.push_str(&text[cursor..*offset]);
+                    out.push_str(rep);
+                    cursor = end;
                 } else {
                     skipped += 1;
                 }
             }
         }
     }
+    out.push_str(&text[cursor..]);
     (out, skipped)
 }
 
@@ -734,8 +802,9 @@ pub fn repair(
     opts: &DiagnoseOptions,
     strategy: RepairStrategy,
 ) -> (String, RepairPlan) {
-    let diag = diagnose(text, opts);
-    let plan = repair_plan(text, &diag, strategy);
+    let scanned = scan(text, opts);
+    let mut plan = plan_from_events(text, &scanned.events, strategy);
+    plan.truncated = plan.truncated || scanned.diagnosis.truncated;
     let (fixed, _) = apply_repair(text, &plan);
     (fixed, plan)
 }
@@ -749,15 +818,13 @@ pub fn depth_profile(text: &str, opts: &DiagnoseOptions) -> Vec<usize> {
 /// sorted by depth.
 pub fn depth_histogram(text: &str, opts: &DiagnoseOptions) -> Vec<(usize, usize)> {
     let profile = depth_profile(text, opts);
-    let mut counts: Vec<(usize, usize)> = Vec::new();
+    // BTreeMap counting: linear search over distinct depths
+    // per line was quadratic on depth-varying files.
+    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for d in profile {
-        match counts.iter_mut().find(|(depth, _)| *depth == d) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((d, 1)),
-        }
+        *counts.entry(d).or_insert(0) += 1;
     }
-    counts.sort_by_key(|(d, _)| *d);
-    counts
+    counts.into_iter().collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -806,13 +873,17 @@ pub fn pair_at(text: &str, offset: usize, opts: &DiagnoseOptions) -> Option<usiz
         }
     }
     // Nearest bracket at-or-after offset before end of line.
+    // Line end computed once: testing each candidate with
+    // `text[offset..bracket].contains('\n')` rescanned the
+    // prefix per pair — quadratic on a one-line pair flood.
+    let line_end = text[offset..]
+        .find('\n')
+        .map(|o| offset + o)
+        .unwrap_or(text.len());
     let mut best: Option<(usize, usize)> = None; // (bracket, partner)
     for (open, close, _, _) in &pairs {
         for (bracket, partner) in [(*open, *close), (*close, *open)] {
-            if bracket >= offset
-                && !text[offset..bracket].contains('\n')
-                && best.is_none_or(|(b, _)| bracket < b)
-            {
+            if bracket >= offset && bracket < line_end && best.is_none_or(|(b, _)| bracket < b) {
                 best = Some((bracket, partner));
             }
         }
@@ -1024,5 +1095,47 @@ mod tests {
         assert_eq!(d.issues[0].column, 2);
         let d = diagnose("hé)", &opts());
         assert_eq!(d.issues[0].column, 2); // chars, not bytes
+    }
+    #[test]
+    fn proof4_repair_actually_balances_and_truncated_not_balanced() {
+        let opts = DiagnoseOptions::default();
+        for strategy in [
+            RepairStrategy::InsertClosers,
+            RepairStrategy::DeleteStrays,
+            RepairStrategy::ReplaceMismatch,
+        ] {
+            let (fixed, plan) = repair("([{)]}", &opts, strategy);
+            assert!(!plan.truncated, "{strategy:?}");
+            assert!(
+                diagnose(&fixed, &opts).is_balanced(),
+                "{strategy:?} left {fixed:?} unbalanced"
+            );
+        }
+        let big = "(".repeat(MAX_SCAN_BYTES + 1);
+        let d = diagnose(&big, &opts);
+        assert!(d.truncated);
+        assert!(!d.is_balanced(), "truncated scan must not claim balanced");
+        // Mismatch flood against a deep stack with no matching opener.
+        let flood = "(".repeat(4096) + &"]".repeat(200_000);
+        let d = diagnose(&flood, &opts);
+        assert!(d.truncated);
+        assert_eq!(d.issues.len(), MAX_ISSUES);
+    }
+    #[test]
+    fn proof8_pair_at_and_apply_repair_not_quadratic() {
+        // pair_at rescanned offset..bracket for a newline for
+        // every pair, before the best-so-far prune.
+        let text = format!("x{}", "()".repeat(200_000));
+        assert_eq!(pair_at(&text, 0, &opts()), Some(2));
+        // depth_histogram linear-searched distinct depths.
+        let text: String = (0..20_000).map(|_| "(\n").collect();
+        let hist = depth_histogram(&text, &opts());
+        assert_eq!(hist.iter().map(|&(_, n)| n).sum::<usize>(), 20_001);
+        // apply_repair drained/inserted per edit, shifting the
+        // tail each time (1000 deletes x ~2MiB tail).
+        let text = ")".repeat(1_000) + &"a".repeat(2_000_000);
+        let (fixed, plan) = repair(&text, &opts(), RepairStrategy::DeleteStrays);
+        assert_eq!(fixed.len(), 2_000_000);
+        assert!(!plan.truncated);
     }
 }

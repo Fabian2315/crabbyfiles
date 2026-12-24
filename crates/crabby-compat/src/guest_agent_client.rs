@@ -866,6 +866,70 @@ fn is_timeout(e: &std::io::Error) -> bool {
     )
 }
 
+/// Round a socket timeout up to a whole number of
+/// milliseconds, clamped to [10ms, 1h], for
+/// `SO_RCVTIMEO`/`SO_SNDTIMEO`.
+///
+/// A raw deadline remainder (e.g. 4.999123456s) must never
+/// reach `set_read_timeout` as-is: std converts it to a
+/// `timeval` with a fractional `tv_usec`, and macOS rejects
+/// such values on Unix sockets with EINVAL even though the
+/// whole-second initial timeout was accepted (CI: "cannot
+/// set wait timeout: Invalid argument" after a 1ms floor
+/// alone proved insufficient, because the remainder above
+/// the floor still carried sub-millisecond precision). A
+/// zero/sub-microsecond value is worse: it truncates to a
+/// zero timeval, which macOS also rejects and Linux reads
+/// as "no timeout". Rounding up (never down) keeps the
+/// caller's deadline semantics: the read may overshoot the
+/// deadline by under a millisecond plus the 10ms floor,
+/// and the collection loop rechecks the deadline after
+/// every wakeup. The 1h cap keeps `tv_sec` far from any
+/// kernel tick-overflow EINVAL; a wait longer than the cap
+/// simply wakes at the cap and the loop re-arms.
+#[cfg(any(unix, test))]
+fn socket_timeout(want: Duration) -> Duration {
+    const MIN: u128 = 10;
+    const MAX: u128 = 3_600_000; // 1h in milliseconds
+    let ceil_millis = want.as_millis() + u128::from(want.subsec_nanos() % 1_000_000 != 0);
+    Duration::from_millis(ceil_millis.clamp(MIN, MAX) as u64)
+}
+
+/// Whole-second variant of [`socket_timeout`]: ceil to
+/// whole seconds, clamped to [1s, 1h]. The fallback when a
+/// platform rejects even the millisecond-rounded timeval
+/// with EINVAL; whole seconds are the shape every
+/// `SO_RCVTIMEO` implementation accepts (the initial
+/// handshake timeout is already whole seconds). Overshoot
+/// past the deadline is under a second and the loop
+/// rechecks the deadline, so this never blocks unbounded
+/// and never ends the wait early.
+#[cfg(any(unix, test))]
+fn socket_timeout_whole_seconds(want: Duration) -> Duration {
+    let ceil_secs = want
+        .as_secs()
+        .saturating_add(u64::from(want.subsec_nanos() != 0));
+    Duration::from_secs(ceil_secs.clamp(1, 3600))
+}
+
+/// Set a socket read/write timeout through `set`, rounding
+/// per [`socket_timeout`] and retrying once with
+/// [`socket_timeout_whole_seconds`] if the platform still
+/// rejects the value as invalid (EINVAL). Any other error,
+/// or a failure of the whole-second retry, is returned.
+#[cfg(unix)]
+fn set_socket_timeout(
+    mut set: impl FnMut(Duration) -> std::io::Result<()>,
+    want: Duration,
+) -> std::io::Result<()> {
+    match set(socket_timeout(want)) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            set(socket_timeout_whole_seconds(want))
+        }
+        other => other,
+    }
+}
+
 /// Read one frame, refusing an over-cap declared length from the
 /// header before allocating the body. `Ok(None)` is a clean EOF
 /// at a frame boundary; a partial header/body is an error.
@@ -914,11 +978,47 @@ pub(crate) fn read_frame<R: Read>(stream: &mut R) -> Result<Option<AgentMessage>
     Ok(Some(msg))
 }
 
-pub(crate) fn write_frame<W: Write>(stream: &mut W, msg: &AgentMessage) -> Result<(), String> {
-    let bytes = encode_message(msg)?;
-    stream
-        .write_all(&bytes)
-        .map_err(|e| format!("write failed: {e}"))
+/// A frame write failure, split so the daemon can tell
+/// "the host is gone" (broken pipe / reset / aborted /
+/// not-connected: the session simply ends, like EOF on the
+/// read side) from a real transport or encoding fault,
+/// which stays a session error. The message text is the
+/// same either way; only the classification differs.
+#[derive(Debug)]
+pub(crate) enum FrameWriteError {
+    Closed(String),
+    Message(String),
+}
+
+impl FrameWriteError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            FrameWriteError::Closed(m) | FrameWriteError::Message(m) => m,
+        }
+    }
+}
+
+impl From<FrameWriteError> for String {
+    fn from(e: FrameWriteError) -> String {
+        e.into_message()
+    }
+}
+
+pub(crate) fn write_frame<W: Write>(
+    stream: &mut W,
+    msg: &AgentMessage,
+) -> Result<(), FrameWriteError> {
+    let bytes = encode_message(msg).map_err(FrameWriteError::Message)?;
+    stream.write_all(&bytes).map_err(|e| {
+        let message = format!("write failed: {e}");
+        match e.kind() {
+            std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected => FrameWriteError::Closed(message),
+            _ => FrameWriteError::Message(message),
+        }
+    })
 }
 
 /// Connect to an existing guest-agent Unix socket, handshake,
@@ -1009,11 +1109,9 @@ pub fn run_client_with_files(
     let hello = session.hello(agent_name)?;
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
-    stream
-        .set_read_timeout(Some(timeout))
+    set_socket_timeout(|d| stream.set_read_timeout(Some(d)), timeout)
         .map_err(|e| format!("cannot set read timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
+    set_socket_timeout(|d| stream.set_write_timeout(Some(d)), timeout)
         .map_err(|e| format!("cannot set write timeout: {e}"))?;
 
     write_frame(&mut stream, &hello)?;
@@ -1086,8 +1184,17 @@ pub fn run_client_with_files(
                     }
                     return Err("timed out waiting for the host file verdict".into());
                 }
-                stream
-                    .set_read_timeout(Some(remaining))
+                // Never hand the raw remainder to
+                // set_read_timeout: its sub-millisecond
+                // precision becomes a fractional timeval
+                // tv_usec, which macOS rejects with EINVAL
+                // (a 1ms floor alone did not fix that).
+                // set_socket_timeout rounds up to whole
+                // milliseconds (10ms floor, 1h cap) and
+                // retries whole seconds on EINVAL; the loop
+                // rechecks the deadline after every wakeup,
+                // so rounding overshoot stays bounded.
+                set_socket_timeout(|d| stream.set_read_timeout(Some(d)), remaining)
                     .map_err(|e| format!("cannot set wait timeout: {e}"))?;
                 let msg = match read_frame(&mut stream) {
                     Ok(Some(msg)) => msg,
@@ -1098,6 +1205,14 @@ pub fn run_client_with_files(
                         return Err("host closed the connection during file transfer".into());
                     }
                     Err(FrameReadError::Timeout { partial: false }) => {
+                        // The armed timeout is capped at 1h,
+                        // so a wait longer than the cap wakes
+                        // here before its deadline: re-arm and
+                        // keep collecting instead of ending
+                        // the wait (or the verdict wait) early.
+                        if Instant::now() < deadline {
+                            continue;
+                        }
                         if send_done {
                             return Ok(());
                         }
@@ -1386,6 +1501,70 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::net::UnixListener;
 
+    #[test]
+    fn socket_timeout_rounds_up_to_whole_milliseconds() {
+        // Zero / sub-millisecond remainders floor at 10ms,
+        // never a zero timeval (EINVAL on macOS, unbounded
+        // on Linux).
+        assert_eq!(socket_timeout(Duration::ZERO), Duration::from_millis(10));
+        assert_eq!(
+            socket_timeout(Duration::from_nanos(1)),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            socket_timeout(Duration::from_micros(9_999)),
+            Duration::from_millis(10)
+        );
+        // Fractional remainders round UP to whole
+        // milliseconds: no sub-millisecond tv_usec reaches
+        // the kernel, and the deadline is never shortened.
+        assert_eq!(
+            socket_timeout(Duration::from_nanos(10_000_001)),
+            Duration::from_millis(11)
+        );
+        assert_eq!(
+            socket_timeout(Duration::new(4, 999_123_456)),
+            Duration::from_millis(5000)
+        );
+        assert_eq!(
+            socket_timeout(Duration::new(1, 500)),
+            Duration::from_millis(1001)
+        );
+        // Exact values pass through unchanged.
+        assert_eq!(
+            socket_timeout(Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            socket_timeout(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        // Huge waits cap at 1h instead of risking a
+        // tv_sec/tick-overflow EINVAL; the loop re-arms.
+        assert_eq!(
+            socket_timeout(Duration::from_secs(86_400)),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(socket_timeout(Duration::MAX), Duration::from_secs(3600));
+        // Whole-second fallback: ceil, 1s floor, 1h cap.
+        assert_eq!(
+            socket_timeout_whole_seconds(Duration::ZERO),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            socket_timeout_whole_seconds(Duration::new(4, 1)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            socket_timeout_whole_seconds(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            socket_timeout_whole_seconds(Duration::MAX),
+            Duration::from_secs(3600)
+        );
+    }
+
     fn ack(caps_granted: u32, ceiling: u32) -> AgentMessage {
         AgentMessage::HelloAck {
             version: PROTOCOL_VERSION,
@@ -1643,10 +1822,9 @@ mod tests {
 
     #[cfg(unix)]
     fn temp_socket(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-guest-agent-client-{}-{name}",
-            std::process::id()
-        ));
+        // Short prefix: macOS SUN_LEN is 104 and its temp
+        // prefix is ~49 bytes, so long names fail to bind.
+        let dir = std::env::temp_dir().join(format!("cb-gac-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("agent.sock")

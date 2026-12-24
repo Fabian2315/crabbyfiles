@@ -397,31 +397,76 @@ fn powershell_argv(script: &str) -> Vec<String> {
 
 /// Our fixed get-script prints `"<pct> <True|False>"`.
 pub fn parse_win_volume(text: &str) -> Option<(u8, bool)> {
+    // Exact "<pct> <True|False>" shape (proof18): over-range
+    // clamps, signed spellings and trailing junk are not a
+    // read-back.
     let mut f = text.split_whitespace();
-    let pct: i64 = f.next()?.parse().ok()?;
+    let raw = f.next()?;
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    let pct: i64 = raw.parse().ok()?;
+    if !(0..=100).contains(&pct) {
+        return None;
+    }
     let muted = match f.next()?.to_ascii_lowercase().as_str() {
         "true" => true,
         "false" => false,
         _ => return None,
     };
-    Some((pct.clamp(0, 100) as u8, muted))
+    if f.next().is_some() {
+        return None;
+    }
+    Some((pct as u8, muted))
 }
 
 /// `osascript -e 'get volume settings'` ->
 /// `output volume:60, input volume:50, alert volume:100, output muted:false`
 /// (`output volume:missing value` when no output device).
 pub fn parse_osascript_volume(text: &str) -> Option<(u8, bool)> {
-    let mut pct = None;
-    let mut muted = false;
+    // Exactly one output volume (0..=100, canonical) and
+    // exactly one output muted (true|false), both present
+    // (proof18): duplicates last-won, garbage muted
+    // defaulted unmuted, and >100 clamped before.
+    let mut pct: Option<i64> = None;
+    let mut muted: Option<bool> = None;
     for part in text.split(',') {
         let (k, v) = part.split_once(':')?;
         match k.trim() {
-            "output volume" => pct = v.trim().parse::<i64>().ok(),
-            "output muted" => muted = v.trim() == "true",
+            "output volume" => {
+                if pct.is_some() {
+                    return None;
+                }
+                let raw = v.trim();
+                if raw.is_empty()
+                    || !raw.bytes().all(|b| b.is_ascii_digit())
+                    || (raw.len() > 1 && raw.starts_with('0'))
+                {
+                    return None;
+                }
+                let p: i64 = raw.parse().ok()?;
+                if !(0..=100).contains(&p) {
+                    return None;
+                }
+                pct = Some(p);
+            }
+            "output muted" => {
+                if muted.is_some() {
+                    return None;
+                }
+                muted = Some(match v.trim() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return None,
+                });
+            }
             _ => {}
         }
     }
-    pct.map(|p| (p.clamp(0, 100) as u8, muted))
+    Some((pct? as u8, muted?))
 }
 
 // ---------- volume ----------
@@ -554,9 +599,19 @@ pub fn plan_brightness_for(platform: Platform, caps: &ToolCaps, pct: u8) -> Back
 /// `(Get-CimInstance -Namespace root/WMI -ClassName
 /// WmiMonitorBrightness).CurrentBrightness` prints a bare integer.
 pub fn parse_win_brightness(text: &str) -> Option<u8> {
-    text.split_whitespace()
-        .find_map(|t| t.parse::<i64>().ok())
-        .map(|v| v.clamp(0, 100) as u8)
+    // Lone canonical integer token in range (proof18):
+    // scanning for any integer read "error 404" as 100%.
+    let mut f = text.split_whitespace();
+    let raw = f.next()?;
+    if f.next().is_some()
+        || raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    let v: i64 = raw.parse().ok()?;
+    (0..=100).contains(&v).then_some(v as u8)
 }
 
 pub fn read_brightness_for(
@@ -2605,5 +2660,34 @@ mod tests {
         let out = execute_plan(&runner, &sleep, false);
         assert_eq!(out, ApplyOutcome::NeedsConfirmation);
         assert!(runner.calls().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_platform_volume_brightness_refuse_forged_readbacks() {
+        assert_eq!(parse_win_volume("101 True"), None);
+        assert_eq!(parse_win_volume("50 True trailing"), None);
+        assert_eq!(parse_win_volume("+50 True"), None);
+        assert_eq!(
+            parse_osascript_volume("output volume:101, output muted:false"),
+            None
+        );
+        assert_eq!(
+            parse_osascript_volume("output volume:10, output volume:90, output muted:true"),
+            None,
+            "duplicate output volume last-won"
+        );
+        assert_eq!(
+            parse_osascript_volume("output volume:10, output muted:banana"),
+            None
+        );
+        assert_eq!(parse_osascript_volume("output volume:10"), None);
+        assert_eq!(parse_win_brightness("error 404"), None);
+        assert_eq!(parse_win_brightness("101"), None);
+        assert_eq!(parse_win_brightness("50 60"), None);
     }
 }

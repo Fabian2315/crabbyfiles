@@ -27,7 +27,7 @@
 //! stripped and counted, never echoed. Caps and
 //! char-boundary safety throughout; no panics.
 
-use crate::model::{looks_sensitive, Entry};
+use crate::model::{looks_sensitive, secret_key_strength, Entry};
 
 /// Input byte cap.
 pub const MAX_SMART_INPUT_BYTES: usize = 512 * 1024;
@@ -120,6 +120,103 @@ const TRACKING_PARAMS: &[&str] = &[
     "sendId",
 ];
 
+/// Query parameter names that name a secret outright in
+/// URL context, beyond what `secret_key_strength` claims
+/// for a bare word: `?key=` (API keys ride there),
+/// `?sig=`/`?signature=` (signed URLs), `?session=`
+/// (session ids), `?pwd=`/`?pass=`, one-time codes and
+/// CSRF tokens. A plain value (`huntertwo`) is still the
+/// secret, so the name alone refuses the URL, matching
+/// the existing `api_key=`/`token=` contract. Ordinary
+/// names (`page`, `q`, `id`, `sort`) are untouched.
+fn is_secret_param(name: &str) -> bool {
+    let normalised: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    matches!(
+        normalised.as_str(),
+        "key"
+            | "sig"
+            | "signature"
+            | "session"
+            | "sessionid"
+            | "sessid"
+            | "sid"
+            | "auth"
+            | "pwd"
+            | "pass"
+            | "passwd"
+            | "password"
+            | "otp"
+            | "pin"
+            | "cvv"
+            | "cvc"
+            | "jwt"
+            | "bearer"
+            | "cookie"
+            | "csrf"
+            | "xsrf"
+            | "csrftoken"
+            | "xsrftoken"
+            | "credential"
+            | "credentials"
+    ) || secret_key_strength(name).is_some()
+}
+
+/// Path segments that label the following segment as a
+/// secret (`/password/<value>`, `/reset/<token>`): the
+/// value need not look secret-shaped on its own.
+fn path_carries_secret(path: &str) -> bool {
+    let segments: Vec<String> = path
+        .split('/')
+        .map(|s| percent_decode(s, false).to_ascii_lowercase())
+        .collect();
+    segments.windows(2).any(|pair| {
+        !pair[1].is_empty()
+            && matches!(
+                pair[0].as_str(),
+                "password"
+                    | "passwd"
+                    | "pwd"
+                    | "reset"
+                    | "password-reset"
+                    | "reset-password"
+                    | "token"
+                    | "secret"
+                    | "otp"
+                    | "session"
+                    | "key"
+                    | "sig"
+                    | "signature"
+                    | "credential"
+                    | "credentials"
+                    | "magic"
+                    | "invite"
+            )
+    })
+}
+
+/// Split a query string on `&` and `;` (both are
+/// parameter separators in the wild), keeping the
+/// separator that preceded each pair so kept pairs
+/// rebuild with their original spelling.
+fn split_query(query: &str) -> Vec<(Option<char>, &str)> {
+    let mut pairs = Vec::new();
+    let mut sep = None;
+    let mut start = 0;
+    for (i, c) in query.char_indices() {
+        if c == '&' || c == ';' {
+            pairs.push((sep, &query[start..i]));
+            sep = Some(c);
+            start = i + 1;
+        }
+    }
+    pairs.push((sep, &query[start..]));
+    pairs
+}
+
 fn is_tracking_param(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("utm_")
@@ -129,7 +226,20 @@ fn is_tracking_param(name: &str) -> bool {
         || TRACKING_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CleanedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanedUrl")
+            .field("url_bytes", &self.url.len())
+            .field("removed_params", &self.removed_params)
+            .field("stripped_userinfo", &self.stripped_userinfo)
+            .field("unwrapped_redirect", &self.unwrapped_redirect)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct CleanedUrl {
     pub url: String,
     pub removed_params: usize,
@@ -212,8 +322,18 @@ fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
 
     // Redirect unwrapping: a lone url/u/redirect/target
     // param whose decoded value is itself an http(s) URL.
+    // "Lone" is enforced: with other parameters present
+    // the URL is a real page that merely carries a
+    // redirect-shaped parameter, and unwrapping would
+    // silently replace its host with an attacker-chosen
+    // one.
     if let Some(q) = &query {
-        for pair in q.split('&') {
+        let pairs: Vec<&str> = split_query(q)
+            .into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| !p.is_empty())
+            .collect();
+        for pair in pairs.iter().filter(|_| pairs.len() == 1) {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             if matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -240,38 +360,69 @@ fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
     let mut removed = 0usize;
     let mut kept_secret = false;
     let kept_query = query.as_ref().and_then(|q| {
-        let kept: Vec<&str> = q
-            .split('&')
-            .filter(|pair| {
-                if pair.is_empty() {
-                    return false;
-                }
-                let name = pair.split('=').next().unwrap_or("");
-                let decoded_name = percent_decode(name, true);
-                if is_tracking_param(&decoded_name) {
-                    removed += 1;
-                    false
-                } else {
-                    // A secret riding in a kept parameter
-                    // must not pass (checked per value: the
-                    // whole-URL detector flags any long URL
-                    // containing a digit).
-                    let value = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
-                    if looks_sensitive(&percent_decode(value, true)) {
-                        kept_secret = true;
-                    }
-                    true
-                }
-            })
-            .collect();
+        // `;` separates parameters just as `&` does
+        // (`?a=1;utm_source=x`): splitting only on `&`
+        // kept the tracking pair glued to its neighbour.
+        let mut kept = String::new();
+        for (sep, pair) in split_query(q) {
+            if pair.is_empty() {
+                continue;
+            }
+            let name = pair.split('=').next().unwrap_or("");
+            let decoded_name = percent_decode(name, true);
+            if is_tracking_param(&decoded_name) {
+                removed += 1;
+                continue;
+            }
+            // A secret riding in a kept parameter must
+            // not pass. The value is checked, and a
+            // parameter whose (decoded) name itself names
+            // a secret (`api_key=hunter2x`, `key=…`,
+            // `sig=…`, `session=…`) refuses outright: the
+            // value alone reads benign precisely because
+            // the name carries the meaning. Checking every
+            // pair whole would flag ordinary long values
+            // (`url=javascript:…`) as long mixed tokens.
+            let value = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
+            if looks_sensitive(&percent_decode(value, true)) || is_secret_param(&decoded_name) {
+                kept_secret = true;
+            }
+            if !kept.is_empty() {
+                kept.push(sep.unwrap_or('&'));
+            }
+            kept.push_str(pair);
+        }
         if kept.is_empty() {
             None
         } else {
-            Some(kept.join("&"))
+            Some(kept)
         }
     });
 
     if kept_secret {
+        return Err("sensitive content is refused".into());
+    }
+    // Secrets also ride in the path and fragment
+    // (`/reset/<token>`, `#access_token=…`); the query
+    // check above never sees them. Checked per component
+    // (percent-decoded) for the same reason as query
+    // values: the whole-URL detector flags long URLs.
+    if looks_sensitive(&percent_decode(path, true))
+        || path_carries_secret(path)
+        || fragment.as_deref().is_some_and(|f| {
+            looks_sensitive(&percent_decode(f, true))
+                // Secret-named fragment pairs
+                // (`#session=huntertwo`) are query params
+                // by another spelling; plain anchors
+                // (`#section-2`) carry no `=` and pass.
+                || split_query(f).into_iter().any(|(_, pair)| {
+                    pair.split_once('=').is_some_and(|(name, value)| {
+                        !value.is_empty()
+                            && is_secret_param(&percent_decode(name, true))
+                    })
+                })
+        })
+    {
         return Err("sensitive content is refused".into());
     }
     let mut url = format!("{scheme}://{host}{path}");
@@ -305,6 +456,57 @@ pub fn clean_urls_in_text(input: &str) -> Result<(String, usize), String> {
     let mut changed = 0usize;
     let mut out = String::with_capacity(input.len());
     for token in split_keep_whitespace(input) {
+        // Wrapped URLs (`[x](https://…)`, `"https://…"`,
+        // `<https://…>`) are cleaned too: peel the
+        // wrapper prefix, clean, and re-wrap.
+        // Scheme matching is case-insensitive: a wrapped
+        // `HTTPS://…` URL is cleaned like the lowercase
+        // form. ASCII lowercasing preserves byte offsets.
+        let lowered = token.to_ascii_lowercase();
+        let prefix_len = lowered
+            .find("http://")
+            .or_else(|| lowered.find("https://"))
+            .filter(|at| {
+                let prefix = &token[..*at];
+                let lower_prefix = prefix.to_ascii_lowercase();
+                prefix
+                    .chars()
+                    .all(|c| matches!(c, '[' | '(' | '<' | '"' | '\'' | '`'))
+                    // Markdown link destination: `[label](url)`.
+                    || (prefix.starts_with('[') && prefix.ends_with("]("))
+                    // Attribute / CSS wrappers:
+                    // `href="url"`, `src='url'`, `url(url)`.
+                    // The attribute name is a plain word and
+                    // the wrapper ends at the quote/paren
+                    // that opens the value, so prose glued
+                    // to a scheme (`xhttps://…`) stays
+                    // untouched.
+                    || ((lower_prefix.ends_with("=\"")
+                        || lower_prefix.ends_with("='")
+                        || lower_prefix.ends_with('='))
+                        && lower_prefix
+                            .trim_end_matches(['=', '"', '\''])
+                            .chars()
+                            .all(|c| {
+                                c.is_ascii_alphanumeric()
+                                    || matches!(c, '-' | '_' | '<' | '/')
+                            })
+                        && lower_prefix
+                            .trim_end_matches(['=', '"', '\''])
+                            .chars()
+                            .any(|c| c.is_ascii_alphabetic()))
+                    || (lower_prefix.ends_with('(')
+                        && lower_prefix[..lower_prefix.len() - 1]
+                            .chars()
+                            .all(|c| {
+                                c.is_ascii_alphanumeric()
+                                    || matches!(c, '-' | '_')
+                            })
+                        && lower_prefix.len() > 1)
+            })
+            .unwrap_or(0);
+        let (prefix, token) = token.split_at(prefix_len);
+        out.push_str(prefix);
         let trimmed = token.trim_end_matches(['.', ',', ';', ')', ']', '>', '"', '\'']);
         let suffix = &token[trimmed.len()..];
         let lower = trimmed.to_ascii_lowercase();
@@ -582,7 +784,14 @@ pub fn unwrap_paragraphs(input: &str) -> Result<(String, usize), String> {
             _ => out.push(line.trim().to_string()),
         }
     }
-    Ok((out.join("\n"), joins))
+    let joined = out.join("\n");
+    // Hyphen-joining can assemble a secret the input
+    // guard could not see (`ghp_abcdefg-\nhij…`); the
+    // output must be re-checked, not just the input.
+    if looks_sensitive(&joined) {
+        return Err("sensitive content is refused".into());
+    }
+    Ok((joined, joins))
 }
 
 /// Wrap prose lines at `width` columns on word boundaries.
@@ -813,6 +1022,12 @@ pub fn run_pipeline(input: &str, steps: &[SmartStep]) -> Result<(String, Pipelin
     };
     for step in steps {
         let (next, changes) = step.apply(&text)?;
+        // A step can assemble a secret from fragments the
+        // input guard passed; never hand back output that
+        // looks sensitive.
+        if looks_sensitive(&next) {
+            return Err("sensitive content is refused".into());
+        }
         report.steps.push((step.token(), changes));
         text = next;
     }

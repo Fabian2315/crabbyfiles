@@ -194,8 +194,14 @@ pub fn select_source(
     if explicit_display.is_some() {
         return ForegroundSource::X11;
     }
-    let wayland_named = wayland_display.is_some_and(|d| !d.trim().is_empty());
-    let wayland_session = session_type.is_some_and(|s| s.trim().eq_ignore_ascii_case("wayland"));
+    let wayland_named = wayland_display.is_some_and(|d| {
+        !d.is_empty()
+            && d.trim() == d
+            && !d.chars().any(|c| {
+                c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+    });
+    let wayland_session = session_type == Some("wayland");
     if wayland_named || wayland_session {
         ForegroundSource::Wayland
     } else {
@@ -213,17 +219,40 @@ pub fn resolve_socket(
     display: Option<&str>,
     runtime_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let display = display.map(str::trim).filter(|d| !d.is_empty());
+    // Exact display name (proof170): a set-but-empty/padded/
+    // NBSP-bearing value is refused, not trimmed or defaulted.
+    if let Some(d) = display {
+        if d.is_empty()
+            || d.trim() != d
+            || d.chars().any(|c| {
+                c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+        {
+            return Err(format!("WAYLAND_DISPLAY {d:?} is not an exact socket name"));
+        }
+    }
     let display = display.unwrap_or("wayland-0");
+    // An empty or relative runtime dir is not a trust
+    // boundary: "" is a lexical prefix of every absolute
+    // path, and a relative dir resolves against cwd.
+    let runtime_dir = runtime_dir.filter(|r| r.is_absolute());
     let path = Path::new(display);
-    if path.is_absolute() {
+    // Rooted, not is_absolute: a Wayland socket path is a Unix
+    // path (/run/user/...) even when this code is compiled for
+    // a host where that spelling has no drive letter.
+    if path.has_root() {
         let runtime = runtime_dir.ok_or_else(|| {
             format!(
                 "WAYLAND_DISPLAY {display:?} is absolute but XDG_RUNTIME_DIR \
                  is unset; refusing to dial outside a known runtime dir"
             )
         })?;
-        if !path.starts_with(runtime) || path == runtime {
+        if !path.starts_with(runtime)
+            || path == runtime
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err(format!(
                 "WAYLAND_DISPLAY {display:?} is outside XDG_RUNTIME_DIR {}; \
                  refusing to dial it",
@@ -232,7 +261,7 @@ pub fn resolve_socket(
         }
         return Ok(path.to_path_buf());
     }
-    if display.contains('/') || display == "." || display == ".." {
+    if display.contains(['/', '\\', ' ']) || display == "." || display == ".." {
         return Err(format!(
             "WAYLAND_DISPLAY {display:?} is not a plain socket name"
         ));
@@ -908,8 +937,9 @@ impl WaylandForeground {
             if remaining.is_zero() {
                 return Ok(None);
             }
+            // >=1ms: zero timeval is EINVAL on macOS.
             self.stream
-                .set_read_timeout(Some(remaining))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -978,6 +1008,26 @@ pub fn read_identity_once() -> Result<Option<String>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_socket_escape_via_empty_or_dotdot_runtime_refused() {
+        assert!(resolve_socket(Some("/etc/evil"), Some(Path::new(""))).is_err());
+        assert!(resolve_socket(
+            Some("/run/user/1000/../evil/wayland-0"),
+            Some(Path::new("/run/user/1000"))
+        )
+        .is_err());
+        assert!(resolve_socket(Some("wayland-1"), Some(Path::new(""))).is_err());
+        assert!(resolve_socket(Some("wayland-1"), Some(Path::new("relative/run"))).is_err());
+        assert_eq!(
+            resolve_socket(
+                Some("/run/user/1000/wayland-1"),
+                Some(Path::new("/run/user/1000"))
+            )
+            .unwrap(),
+            PathBuf::from("/run/user/1000/wayland-1")
+        );
+    }
     use super::*;
 
     const H1: u32 = SERVER_ID_MIN + 10;
@@ -1594,9 +1644,10 @@ mod tests {
             select_source(None, None, Some("wayland")),
             ForegroundSource::Wayland
         );
+        // Case-variant session type is not exact (proof170).
         assert_eq!(
             select_source(None, Some(""), Some("Wayland")),
-            ForegroundSource::Wayland
+            ForegroundSource::X11
         );
         // Plain X11 / headless: historical path.
         assert_eq!(
@@ -1648,13 +1699,13 @@ mod tests {
         }
 
         fn temp_socket(tag: &str) -> (PathBuf, UnixListener) {
+            // Short name + counter: macOS SUN_LEN is 104 and
+            // its temp prefix is ~49 bytes (see wayland_enum).
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "crabby-wm-wayland-{tag}-{}-{}",
+                "cb-wmwl-{tag}-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("wayland-test");
@@ -1840,6 +1891,40 @@ mod tests {
                 .any(|w| w == MANAGER_INTERFACE.as_bytes()));
             drop(conn);
             let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_session_and_socket_exact() {
+        assert_eq!(
+            select_source(None, None, Some("Wayland")),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, None, Some(" wayland")),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, Some(" wayland-1 "), None),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, Some("wayland-1"), None),
+            ForegroundSource::Wayland
+        );
+        let runtime = Path::new("/run/user/1000");
+        for bad in [
+            " wayland-1",
+            "wayland-1 ",
+            "",
+            "\u{a0}wayland-1",
+            "wayland\u{a0}1",
+        ] {
+            assert!(resolve_socket(Some(bad), Some(runtime)).is_err(), "{bad:?}");
         }
     }
 }
