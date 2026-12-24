@@ -620,6 +620,29 @@ fn is_sv_dict(value: &Value) -> bool {
 /// presented a controllable session from conflicting values
 /// (proof15). Identical repeats are the same reading and
 /// collapse (main, proof176).
+/// True when any of `keys` occurs more than once at all,
+/// identical repeats included (proof24: duplicate Identity
+/// is ambiguous attribution even when the copies agree).
+fn has_duplicate_key(value: &Value, keys: &[&str]) -> bool {
+    let Value::Array { items, .. } = unvariant(value) else {
+        return false;
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for item in items {
+        if let Value::DictEntry(key, _) = item {
+            if let Value::String(key) = key.as_ref() {
+                if keys.contains(&key.as_str()) {
+                    if seen.contains(&key.as_str()) {
+                        return true;
+                    }
+                    seen.push(key.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_conflicting_duplicate_key(value: &Value, keys: &[&str]) -> bool {
     let Value::Array { items, .. } = unvariant(value) else {
         return false;

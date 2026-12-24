@@ -2730,7 +2730,18 @@ mod proof24_tests {
         let b = wm.windows[1].id;
         wm.mru = vec![a, a, b];
         let session = wm.alt_tab_begin(false);
-        assert_eq!(session.order, vec![a, b], "duplicate MRU in alt-tab order");
+        // Main also appends live windows missing from the MRU
+        // after the MRU prefix; the proof24 invariant is that
+        // the duplicate collapses and quick Alt-Tab picks b.
+        assert_eq!(
+            &session.order[..2],
+            &[a, b],
+            "duplicate MRU in alt-tab order"
+        );
+        let mut deduped = session.order.clone();
+        deduped.sort_unstable();
+        deduped.dedup();
+        assert_eq!(deduped.len(), session.order.len(), "duplicate id in order");
         assert_eq!(session.selected(), Some(b));
     }
     #[test]

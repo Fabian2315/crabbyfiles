@@ -1179,14 +1179,14 @@ mod proof14_tests {
     fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
         let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
         let d = LockPrefs::default();
-        // Proof24: stricter of the conflicting rows wins,
-        // which is stricter than the old safe default.
-        assert_eq!(prefs.policy.idle_minutes, Some(1), "weaker idle won");
+        // Main's exact writer grammar (proof154) supersedes
+        // proof24's stricter-duplicate rule: conflicting
+        // duplicates are not writer shape, defaults stand.
         assert_eq!(
-            prefs.policy.privacy,
-            NotificationPrivacy::HideAll,
-            "weaker privacy won"
+            prefs.policy.idle_minutes, d.policy.idle_minutes,
+            "weaker idle won"
         );
+        assert_eq!(prefs.policy.privacy, d.policy.privacy, "weaker privacy won");
         assert_eq!(
             prefs.policy.lock_on_suspend, d.policy.lock_on_suspend,
             "weaker suspend won"
