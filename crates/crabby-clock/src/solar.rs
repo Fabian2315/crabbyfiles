@@ -43,7 +43,10 @@ impl SunTimes {
                 // NaN used to yield Some(NaN), and
                 // 0..10000 a 10000-minute day.
                 let ok = |m: f64| m.is_finite() && (0.0..1440.0).contains(&m);
-                if !ok(sunrise_min) || !ok(sunset_min) {
+                // Equal rise/set is ambiguous (zero-length
+                // day vs polar day wrapping to the same
+                // minute), not a 0-minute day (proof 18).
+                if !ok(sunrise_min) || !ok(sunset_min) || sunrise_min == sunset_min {
                     return None;
                 }
                 Some(if sunset_min >= sunrise_min {
@@ -60,7 +63,9 @@ impl SunTimes {
     /// Whether local minute-of-day falls between sunrise
     /// and sunset (for the day/night marker).
     pub fn is_daylight(&self, minute_of_day: f64) -> bool {
-        if !minute_of_day.is_finite() {
+        // Not a minute of day: refuse instead of wrapping
+        // into a plausible answer (proof 18).
+        if !minute_of_day.is_finite() || !(0.0..1440.0).contains(&minute_of_day) {
             return false;
         }
         match *self {
@@ -71,7 +76,7 @@ impl SunTimes {
                 if !minute_of_day.is_finite() || self.day_length_min().is_none() {
                     return false;
                 }
-                let m = minute_of_day.rem_euclid(1440.0);
+                let m = minute_of_day;
                 if sunset_min >= sunrise_min {
                     m >= sunrise_min && m < sunset_min
                 } else {
@@ -201,9 +206,9 @@ pub(crate) fn zenith_crossing(lat_deg: f64, decl: f64, zenith_deg: f64) -> Zenit
     let lat = lat_deg.to_radians();
     let cos_ha =
         (zenith_deg.to_radians().cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();
-    if cos_ha < -1.0 {
+    if cos_ha <= -1.0 {
         ZenithCrossing::AlwaysAbove
-    } else if cos_ha > 1.0 {
+    } else if cos_ha >= 1.0 {
         ZenithCrossing::AlwaysBelow
     } else {
         ZenithCrossing::Twice(cos_ha.acos().to_degrees() * 4.0)

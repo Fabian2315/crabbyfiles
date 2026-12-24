@@ -102,16 +102,19 @@ fn header_kind_version(header: &str) -> Option<(bool, Option<u64>)> {
     } else {
         return None;
     };
-    let version = parts.next().and_then(|version| {
-        let version = version.trim_start_matches(['v', 'V', '+']);
-        let digits: String = version.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            None
-        } else {
-            Some(digits.parse::<u64>().unwrap_or(u64::MAX))
-        }
-    });
-    Some((is_store, version))
+    // A family header with a missing/non-numeric version
+    // still names our format: it must refuse as unknown,
+    // not fall through as generic corruption that backup
+    // fallback and save then overwrite (proof 18).
+    let Some(version) = parts.next() else {
+        return Some((is_store, None));
+    };
+    let version = version.trim_start_matches(['v', 'V', '+']);
+    let digits: String = version.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return Some((is_store, None));
+    }
+    Some((is_store, Some(digits.parse::<u64>().unwrap_or(u64::MAX))))
 }
 
 /// A header as quoted in a refusal error, bounded: a
@@ -281,7 +284,9 @@ fn peek_header_refusal(path: &Path, allow_store: bool, allow_alarms: bool) -> Op
     }
     let truncated = bytes.len() as u64 == limit && !bytes.ends_with(b"\n") && file_len > limit;
     let text = String::from_utf8_lossy(&bytes);
-    let header = text.lines().next().unwrap_or("");
+    // Leading blank lines must not hide a family header
+    // from the refusal peek (proof 18).
+    let header = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     if let Some(refusal) = header_refusal(header, allow_store, allow_alarms) {
         return Some(refusal);
     }
@@ -336,7 +341,7 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
             text.len()
         ));
     }
-    let mut lines = text.lines();
+    let mut lines = text.lines().skip_while(|l| l.trim().is_empty());
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
         Some(h) => match header_refusal(h, false, true) {
@@ -429,6 +434,40 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
     Ok(alarms)
 }
 
+/// Checked form of [`serialize_alarms`]: refuses state the
+/// loader would reject (bad/duplicate id, invalid time,
+/// unroundtrippable label, unpersistable snooze, over-cap
+/// count or serialised size) instead of emitting it
+/// unloadably (proof 18). The infallible form stays as a
+/// documented-lossy sanitiser.
+pub fn checked_serialize_alarms(alarms: &[Alarm]) -> Result<String, String> {
+    validate_alarms(alarms)?;
+    let text = serialize_alarms(alarms);
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "serialised clock alarms are {} bytes; the limit is {MAX_STORE_BYTES}",
+            text.len()
+        ));
+    }
+    Ok(text)
+}
+
+/// [`deserialize_alarms`] with the store loader's
+/// now-relative snooze rules: a snooze beyond the 7-day
+/// cap (+1 day skew) or on a disabled alarm is refused
+/// instead of suppressing the schedule for millennia
+/// (proof 18). The now-less parser cannot apply this.
+pub fn deserialize_alarms_at(text: &str, now_unix: i64) -> Result<Vec<Alarm>, String> {
+    let alarms = deserialize_alarms(text)?;
+    if alarms.iter().any(|a| {
+        a.snooze_until_unix
+            .is_some_and(|u| u > now_unix.saturating_add(8 * 86_400) || !a.enabled)
+    }) {
+        return Err("alarm snooze beyond the 7-day cap or on a disabled alarm".into());
+    }
+    Ok(alarms)
+}
+
 pub fn save_alarms(alarms: &[Alarm], path: &Path) -> Result<(), String> {
     // Never overwrite a newer (or wrong-kind) file this
     // build cannot read.
@@ -444,7 +483,11 @@ pub fn save_alarms(alarms: &[Alarm], path: &Path) -> Result<(), String> {
             "alarm snooze cannot be stored in the legacy v1 alarm file; refusing to save".into(),
         );
     }
-    write_store_file(path, &serialize_alarms(alarms))
+    // Per-record caps do not bound serialised bytes (4096
+    // four-byte-char labels overflow the loader's byte
+    // cap): refuse before touching the file (proof 18).
+    let text = checked_serialize_alarms(alarms)?;
+    write_store_file(path, &text)
 }
 
 pub fn load_alarms(path: &Path) -> Result<Vec<Alarm>, String> {
@@ -455,6 +498,15 @@ pub fn load_alarms(path: &Path) -> Result<Vec<Alarm>, String> {
         return Err(refusal);
     }
     deserialize_alarms(&read_store_text(path)?)
+}
+
+/// [`load_alarms`] with the now-relative snooze cap (see
+/// [`deserialize_alarms_at`]).
+pub fn load_alarms_at(path: &Path, now_unix: i64) -> Result<Vec<Alarm>, String> {
+    if let Some(refusal) = peek_header_refusal(path, false, true) {
+        return Err(refusal);
+    }
+    deserialize_alarms_at(&read_store_text(path)?, now_unix)
 }
 
 /// Refuse to write alarms the loader would reject (bad id,
@@ -788,6 +840,21 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
     out
 }
 
+/// Checked form of [`serialize_store_full`]: refuses state
+/// the loader would reject instead of emitting it
+/// unloadably (proof 18).
+pub fn checked_serialize_store_full(store: &Store, now_ms: i64) -> Result<String, String> {
+    validate_store(store, now_ms)?;
+    let text = serialize_store_full(store, now_ms);
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "serialised clock store is {} bytes; the limit is {MAX_STORE_BYTES}",
+            text.len()
+        ));
+    }
+    Ok(text)
+}
+
 /// Serialise alarms/timers/focus only (older call shape; prefs,
 /// pins and stopwatch come back as defaults on load).
 pub fn serialize_store(
@@ -840,13 +907,16 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             text.len()
         ));
     }
-    let mut lines = text.lines();
-    let header = lines.next().map(str::trim).unwrap_or("");
+    let header = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
     if header == HEADER {
         let alarms = deserialize_alarms(text)?;
         if alarms.iter().any(|a| {
             a.snooze_until_unix
-                .is_some_and(|u| u > now_ms / 1000 + 8 * 86_400)
+                .is_some_and(|u| u > now_ms / 1000 + 8 * 86_400 || !a.enabled)
         }) {
             return Err("alarm snooze beyond the 7-day cap".into());
         }
@@ -888,9 +958,17 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
     let mut sw_accumulated: Option<i64> = None;
     let mut sw_started: Option<i64> = None;
     let mut laps: Vec<Lap> = Vec::new();
-    for (n, line) in text.lines().enumerate().skip(1) {
+    let mut header_consumed = false;
+    for (n, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with("alarm ") {
+        if line.is_empty() {
+            continue;
+        }
+        if !header_consumed {
+            header_consumed = true;
+            continue;
+        }
+        if line.starts_with("alarm ") {
             continue;
         }
         let parse = |what: &str| format!("line {}: bad {what}", n + 1);
@@ -1015,7 +1093,11 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 .trim()
                 .parse()
                 .ok()
-                .filter(|v| (0..=MAX_UNIX_SECS).contains(v))
+                // A seen stamp in year 9999 silently
+                // suppresses missed-alarm detection and the
+                // next save erases the evidence; one day of
+                // clock skew is the allowance (proof 18).
+                .filter(|v| (0..=MAX_UNIX_SECS).contains(v) && *v <= now_ms / 1000 + 86_400)
                 .ok_or_else(|| parse("seen timestamp"))?;
         } else if let Some(rest) = line.strip_prefix("prefs ") {
             if version < 3 || seen_prefs {
@@ -1070,9 +1152,10 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             }
             snoozed.push(id);
             match store.alarms.iter_mut().find(|a| a.id == id) {
-                Some(alarm) if alarm.snooze_until_unix.is_none() => {
+                Some(alarm) if alarm.snooze_until_unix.is_none() && alarm.enabled => {
                     alarm.snooze_until_unix = Some(until)
                 }
+                Some(alarm) if !alarm.enabled => return Err(parse("snooze for disabled alarm")),
                 Some(_) => return Err(parse("duplicate snooze record")),
                 None => return Err(parse("snooze for unknown alarm")),
             }
@@ -1137,7 +1220,11 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 return Err(parse("duplicate focus record"));
             }
             seen_focus = true;
-            let parts: Vec<&str> = rest.split_whitespace().collect();
+            // Bounded tokenisation: collecting every token
+            // of a hostile focus line allocated ~8x the
+            // store size before the field-count check
+            // (proof 18).
+            let parts: Vec<&str> = rest.split_whitespace().take(16).collect();
             // v4 appends remaining-ms and ends-at-ms; v5 also
             // appends daily totals (completed_today,
             // focused_ms_today, today_stamp); the 9-field
@@ -1230,7 +1317,10 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                     }
                     TimerState::Paused => ends == -1 && remaining <= phase_ms,
                     TimerState::Idle => ends == -1 && remaining == phase_ms,
-                    TimerState::Finished => ends == -1 && remaining == 0,
+                    // No model path produces a Finished
+                    // focus record; restoring it resurrected
+                    // a full Idle phase (proof 18).
+                    TimerState::Finished => false,
                 };
                 if !(0..=7 * 24 * 60 * 60 * 1000).contains(&remaining)
                     || !(-1..=MAX_UNIX_MS).contains(&ends)
@@ -1263,8 +1353,12 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                         crate::model::FocusPhase::ShortBreak => 120 * 60_000,
                         crate::model::FocusPhase::LongBreak => 180 * 60_000,
                     };
+                    // Credit is elapsed + remaining, so it
+                    // is at least the phase length; below
+                    // that a completion mints a session for
+                    // a fraction of the phase (proof 18).
                     if !matches!(state, TimerState::Running | TimerState::Paused)
-                        || !(remaining..=cap).contains(&credit)
+                        || !(remaining.max(phase_ms)..=cap).contains(&credit)
                     {
                         return Err(parse("focus phase credit"));
                     }
@@ -1289,6 +1383,18 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
         }
     }
     if let Some(accumulated) = sw_accumulated {
+        // Banked + current run must stay within the
+        // stopwatch cap: a start at the epoch loaded as
+        // ~56 years elapsed and became unsavable on pause
+        // (proof 18).
+        let elapsed = accumulated.saturating_add(
+            sw_started
+                .map(|started| now_ms.saturating_sub(started).max(0))
+                .unwrap_or(0),
+        );
+        if elapsed > MAX_STOPWATCH_MS {
+            return Err("stopwatch elapsed time over cap".into());
+        }
         // The last lap's total cannot exceed the time the
         // stopwatch has actually elapsed: accumulated plus
         // the current run (proof round 3: a stopped
@@ -1467,6 +1573,26 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
         if !(0..=f.phase_duration_ms()).contains(&f.remaining_ms(now_ms)) {
             return Err("focus remaining exceeds its phase; refusing to save".into());
         }
+        if f.state == TimerState::Finished {
+            return Err("finished focus phase cannot be saved; refusing to save".into());
+        }
+        // Mirror the loader's phase-credit rule: a credit
+        // the loader refuses (over the phase-type cap, or
+        // below the phase length) must refuse here, before
+        // primary and backup are both poisoned (proof 18).
+        if matches!(f.state, TimerState::Running | TimerState::Paused)
+            && f.phase_credit_ms() != f.phase_duration_ms()
+        {
+            let cap = match f.phase {
+                crate::model::FocusPhase::Focus => 240 * 60_000,
+                crate::model::FocusPhase::ShortBreak => 120 * 60_000,
+                crate::model::FocusPhase::LongBreak => 180 * 60_000,
+            };
+            let floor = f.remaining_ms(now_ms).max(f.phase_duration_ms());
+            if !(floor..=cap).contains(&f.phase_credit_ms()) {
+                return Err("focus phase credit out of range; refusing to save".into());
+            }
+        }
         match (f.state, f.ends_at_ms()) {
             (TimerState::Running, Some(end)) if (0..=MAX_UNIX_MS).contains(&end) => {}
             (TimerState::Running, _) => {
@@ -1521,7 +1647,8 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
         }
     }
     if let Some(sw) = &store.stopwatch {
-        if !(0..=MAX_STOPWATCH_MS).contains(&sw.accumulated_ms())
+        if sw.elapsed_ms(now_ms) > MAX_STOPWATCH_MS
+            || !(0..=MAX_STOPWATCH_MS).contains(&sw.accumulated_ms())
             || sw.laps.len() > MAX_LAPS
             // Mirror the loader's lap/elapsed invariant, so a
             // save never writes a store the loader refuses.

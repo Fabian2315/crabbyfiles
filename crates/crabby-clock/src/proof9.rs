@@ -121,13 +121,9 @@ mod tests {
             work_end_min: 1440,
             work_days: [true; 7],
         };
-        let slots = plan_meetings(&[participant], MAX_ANALYTICS_UNIX, 1, 5, 5, 200).unwrap();
-        assert!(
-            slots
-                .iter()
-                .all(|s| s.start_unix + 300 <= MAX_ANALYTICS_UNIX + 1),
-            "slot past supported range: {slots:?}"
-        );
+        // A horizon past the supported range refuses
+        // instead of silently truncating (proof 18).
+        assert!(plan_meetings(&[participant], MAX_ANALYTICS_UNIX, 1, 5, 5, 200).is_err());
         let mut schedule = WorkSchedule::standard(-720);
         schedule.start_min = 0;
         schedule.end_min = 1440;

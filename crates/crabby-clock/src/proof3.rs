@@ -364,15 +364,17 @@ mod tests {
         assert_eq!(effective_offset_checked(&fake, summer), None);
         assert_eq!(is_dst_checked(DstRule::NewZealand, 840, summer), None);
         assert_eq!(resolve_local(&fake, 2026, 1, 15, 12, 0, 0), None);
-        // Std +13:00 with DST reaching exactly +14:00 is the
-        // real ceiling (Chatham-style) and still answers.
+        // A catalogue name at a non-catalogue offset is
+        // forged identity and refuses (proof 18); the real
+        // Auckland (+12:00 std) answers +13:00 in summer.
         let chatham_like = WorldCity {
             offset_min: 780,
             ..fake
         };
+        assert_eq!(effective_offset_checked(&chatham_like, summer), None);
         assert_eq!(
-            effective_offset_checked(&chatham_like, summer),
-            Some((840, true))
+            effective_offset_checked(city("Auckland"), summer),
+            Some((780, true))
         );
         // A fixed +14:00 city (Kiritimati) is untouched.
         assert_eq!(

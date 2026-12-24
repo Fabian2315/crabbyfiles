@@ -98,6 +98,7 @@ impl<'a> Participant<'a> {
         // absurd name echoed into errors) must not produce
         // plausible slots.
         if self.city.name.len() > 128
+            || crate::dst::catalogue_offset_mismatch(self.city)
             || !crate::dst::valid_std_offset(
                 crate::dst::rule_for_city(self.city),
                 self.city.offset_min,
@@ -226,7 +227,11 @@ pub fn plan_meetings(
     if !(5..=240).contains(&step_min) {
         return Err("step must be 5..=240 minutes".into());
     }
-    if !unix_in_range(from_unix) {
+    if !unix_in_range(from_unix)
+        || from_unix as i128 + days as i128 * 86_400 > MAX_ANALYTICS_UNIX as i128 + 1
+    {
+        // A horizon running past the supported range was
+        // silently truncated to the final hour (proof 18).
         return Err("start instant out of supported range".into());
     }
     // Before a participant city's modelled era the unchecked
@@ -366,6 +371,32 @@ fn evaluate_slot(
 /// rule for a recurring cross-timezone meeting: nobody is
 /// permanently stuck with the 07:00 slot. `None` for no slots
 /// or a history length that does not match the slots.
+/// Structural consistency of a (possibly forged) slot:
+/// totals/score agree with locals, the interval runs
+/// forward, and local fields are possible minutes/weekday
+/// (proof 18: end-before-start with weekday 99 won).
+fn slot_is_consistent(slot: &MeetingSlot) -> bool {
+    let total = slot
+        .locals
+        .iter()
+        .fold(0u32, |acc, l| acc.saturating_add(l.pain));
+    let max = slot.locals.iter().map(|l| l.pain).max().unwrap_or(0);
+    slot.end_unix > slot.start_unix
+        && unix_in_range(slot.start_unix)
+        && unix_in_range(slot.end_unix)
+        && slot.total_pain == total
+        && slot.max_pain == max
+        && slot.score == 100u32.saturating_sub(total)
+        && slot.locals.iter().all(|l| {
+            l.weekday <= 6
+                && l.start_min < 1440
+                && l.end_min > l.start_min
+                && l.end_min <= 1440
+                && !l.city_name.is_empty()
+                && l.city_name.len() <= 128
+        })
+}
+
 pub fn fairest_slot<'a>(slots: &'a [MeetingSlot], history_pain: &[u32]) -> Option<&'a MeetingSlot> {
     // Every slot must carry one local per history entry;
     // checking only the first let zip silently drop a later
@@ -376,16 +407,9 @@ pub fn fairest_slot<'a>(slots: &'a [MeetingSlot], history_pain: &[u32]) -> Optio
     {
         return None;
     }
-    // Forged slots whose totals contradict their locals
-    // must not win on locals alone (proof 16).
-    if slots.iter().any(|slot| {
-        let total = slot
-            .locals
-            .iter()
-            .fold(0u32, |acc, l| acc.saturating_add(l.pain));
-        let max = slot.locals.iter().map(|l| l.pain).max().unwrap_or(0);
-        slot.total_pain != total || slot.max_pain != max
-    }) {
+    // Forged slots whose fields contradict each other
+    // must not win on locals alone (proof 16/18).
+    if slots.iter().any(|slot| !slot_is_consistent(slot)) {
         return None;
     }
     slots.iter().min_by_key(|slot| {
@@ -412,12 +436,7 @@ pub fn pain_totals(slots: &[MeetingSlot]) -> Vec<u32> {
     };
     let mut totals = vec![0u32; first.locals.len()];
     for slot in slots {
-        let total = slot
-            .locals
-            .iter()
-            .fold(0u32, |acc, l| acc.saturating_add(l.pain));
-        let max = slot.locals.iter().map(|l| l.pain).max().unwrap_or(0);
-        if slot.locals.len() != totals.len() || slot.total_pain != total || slot.max_pain != max {
+        if slot.locals.len() != totals.len() || !slot_is_consistent(slot) {
             return Vec::new();
         }
         for (total, local) in totals.iter_mut().zip(&slot.locals) {
@@ -1121,6 +1140,17 @@ pub struct DateBreakdown {
     pub months: u32,
     pub days: u32,
     pub total_days: i64,
+}
+
+/// [`breakdown_between`] with refusal honesty: `None` for
+/// a forged date, whose zero breakdown was
+/// indistinguishable from a valid same-date span
+/// (proof 18).
+pub fn breakdown_between_checked(start: CivilDate, end: CivilDate) -> Option<DateBreakdown> {
+    if !start.is_valid() || !end.is_valid() {
+        return None;
+    }
+    Some(breakdown_between(start, end))
 }
 
 pub fn breakdown_between(start: CivilDate, end: CivilDate) -> DateBreakdown {

@@ -78,6 +78,10 @@ fn finite_in21(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
 }
 
+fn ok21(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
+}
+
 fn positive21(value: f64, hi: f64) -> bool {
     finite_in21(value, f64::MIN_POSITIVE, hi)
 }
@@ -768,7 +772,9 @@ pub fn hubble_time_gyr21(h0_km_s_mpc: f64) -> Option<f64> {
     }
     // 1 Mpc in km / H0 = seconds; convert to Gyr.
     let mpc_km = PARSEC_M21 * 1.0e6 / 1_000.0;
-    Some(mpc_km / h0_km_s_mpc / JULIAN_YEAR_SECS21 / 1.0e9)
+    // A merely positive H0 can overflow to Some(inf)
+    // (proof 18); refuse non-finite results.
+    ok21(mpc_km / h0_km_s_mpc / JULIAN_YEAR_SECS21 / 1.0e9)
 }
 
 /// Hubble distance `c / H0` in megaparsecs.
@@ -776,7 +782,7 @@ pub fn hubble_distance_mpc21(h0_km_s_mpc: f64) -> Option<f64> {
     if !positive21(h0_km_s_mpc, 1_000.0) {
         return None;
     }
-    Some(SPEED_OF_LIGHT21 / 1_000.0 / h0_km_s_mpc)
+    ok21(SPEED_OF_LIGHT21 / 1_000.0 / h0_km_s_mpc)
 }
 
 /// Critical density today in kg/m^3, `3 H0^2 / (8 pi G)`.
@@ -788,7 +794,9 @@ pub fn critical_density_kg_m3_21(h0_km_s_mpc: f64) -> Option<f64> {
     }
     const G: f64 = 6.674_30e-11;
     let h0_si = h0_km_s_mpc * 1_000.0 / (PARSEC_M21 * 1.0e6);
-    Some(3.0 * h0_si * h0_si / (8.0 * std::f64::consts::PI * G))
+    // Underflow to a false exact zero is refused too:
+    // critical density is never 0 for H0 > 0.
+    ok21(3.0 * h0_si * h0_si / (8.0 * std::f64::consts::PI * G)).filter(|v| *v > 0.0)
 }
 
 /// Dimensionless expansion rate `E(z) = H(z) / H0`.

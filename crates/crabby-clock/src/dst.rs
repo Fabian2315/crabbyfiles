@@ -406,11 +406,12 @@ pub(crate) fn coverage_start_for_city(city: &WorldCity) -> i64 {
 /// offsets this engine cannot claim), `None` for fixed-offset
 /// cities whose offset is not era-dependent in the catalogue.
 pub(crate) fn analytics_coverage_start(city: &WorldCity) -> Option<i64> {
-    if rule_for_city(city) != DstRule::None || coverage_override(city).is_some() {
-        Some(coverage_start_for_city(city))
-    } else {
-        None
-    }
+    // Align with the checked bound: a fixed-offset city's
+    // catalogue offset is only claimed from 2010 (Buenos
+    // Aires was on DST in Jan 2008; presenting it as fixed
+    // -03 in aggregates was standard time as fact, proof
+    // 18). Overrides keep their later instants.
+    Some(coverage_start_for_city(city))
 }
 
 /// A real standard offset for `rule`. Hand-built
@@ -423,6 +424,19 @@ pub(crate) fn analytics_coverage_start(city: &WorldCity) -> Option<i64> {
 pub(crate) fn valid_std_offset(rule: DstRule, std_min: i32) -> bool {
     let max = if rule == DstRule::None { 840 } else { 780 };
     (-720..=max).contains(&std_min)
+}
+
+/// A hand-built city borrowing a catalogue name must carry
+/// that city's catalogue standard offset: the name alone
+/// selects the DST rule, so "London" at +13:00 otherwise
+/// reported checked UTC+14:00 in summer (proof 18).
+/// Unknown (custom) names are not catalogue identities
+/// and stay rule-free.
+pub(crate) fn catalogue_offset_mismatch(city: &WorldCity) -> bool {
+    crate::model::WORLD_CITIES
+        .iter()
+        .find(|c| c.name == city.name)
+        .is_some_and(|c| c.offset_min != city.offset_min)
 }
 
 /// A jurisdiction that adopted its daylight offset as the new
@@ -500,6 +514,7 @@ pub fn effective_offset(city: &WorldCity, unix: i64) -> (i32, bool) {
 pub fn effective_offset_checked(city: &WorldCity, unix: i64) -> Option<(i32, bool)> {
     if !in_range(unix)
         || !valid_std_offset(rule_for_city(city), city.offset_min)
+        || catalogue_offset_mismatch(city)
         || unix < coverage_start_for_city(city)
     {
         return None;
@@ -518,6 +533,7 @@ pub fn next_transition(city: &WorldCity, unix: i64) -> Option<(i64, bool)> {
     if rule == DstRule::None
         || !in_range(unix)
         || !valid_std_offset(rule, city.offset_min)
+        || catalogue_offset_mismatch(city)
         || unix < coverage_start_for_city(city)
     {
         return None;
