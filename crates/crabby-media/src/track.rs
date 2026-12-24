@@ -1308,9 +1308,12 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// state a positive dithering-matrix dimension
 /// together, FillOrder states 1 or 2, JPEGProc
 /// states 1 or 14, InkSet states 1 or 2,
-/// NumberOfInks states a positive count, DotRange
+/// NumberOfInks states a positive count, InkNames
+/// states one NUL-terminated name per ink (agreeing
+/// with a stated NumberOfInks), DotRange
 /// states a 0%/100% value pair (one, or one per
-/// stated ink, 0% below 100%), Predictor
+/// stated ink, 0% below 100%), TargetPrinter states
+/// a printing-environment description, Predictor
 /// states 1..=3 (3, the floating-point
 /// predictor, contradicting a SampleFormat stating
 /// any non-floating-point sample, mixed formats
@@ -1446,6 +1449,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
             (None::<u16>, false, false);
         let (mut cell_width, mut cell_length) = (false, false);
         let (mut number_of_inks, mut dot_range_count) = (None::<u64>, None::<u64>);
+        let mut ink_names_count: Option<u64> = None;
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1523,7 +1527,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
             };
             let ok = match ty {
                 // ASCII: printable, NUL-terminated, no
-                // interior NUL.
+                // interior NUL. InkNames states one
+                // NUL-terminated name per ink, so its
+                // interior NULs are its form, checked
+                // with the tag below.
+                2 if tag == 0x014E => true,
                 2 => {
                     value[value.len() - 1] == 0
                         && value[..value.len() - 1]
@@ -1588,7 +1596,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0145
                     | 0x014C
                     | 0x014D
+                    | 0x014E
                     | 0x0150
+                    | 0x0151
                     | 0x0152
                     | 0x0153
                     | 0x0154
@@ -2024,6 +2034,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     number_of_inks = (ty == 3 && n == 1).then(|| u64::from(short1(value)));
                     ty == 3 && n == 1 && short1(value) > 0
                 }
+                // InkNames: the name of each ink, one
+                // non-empty printable NUL-terminated
+                // name per ink, the count stating the
+                // whole byte count; its name count
+                // agreement with a stated NumberOfInks
+                // is checked below.
+                0x014E => {
+                    let names: Vec<&[u8]> = if value.last() == Some(&0) {
+                        value[..value.len() - 1].split(|b| *b == 0).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    ink_names_count = (ty == 2).then(|| names.len() as u64);
+                    ty == 2
+                        && !names.is_empty()
+                        && names.iter().all(|name| {
+                            !name.is_empty() && name.iter().all(|b| (0x20..=0x7E).contains(b))
+                        })
+                }
                 // DotRange: per ink, the component
                 // values for a 0% dot and a 100% dot,
                 // the 0% value below the 100% value;
@@ -2037,6 +2066,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         && n % 2 == 0
                         && shorts(value).chunks_exact(2).all(|pair| pair[0] < pair[1])
                 }
+                // TargetPrinter: a description of the
+                // printing environment the image is
+                // targeted for, one ASCII string.
+                0x0151 => ty == 2,
                 0x0152 => {
                     extra_count = Some(n);
                     ty == 3 && shorts(value).iter().all(|v| *v <= 2)
@@ -2554,6 +2587,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // CellWidth/CellLength state one matrix.
         if cell_width != cell_length {
             return false;
+        }
+        // InkNames names each stated ink once.
+        if let (Some(inks), Some(names)) = (number_of_inks, ink_names_count) {
+            if names != inks {
+                return false;
+            }
         }
         // DotRange states one 0%/100% pair, or one
         // pair per stated ink.
@@ -5840,7 +5879,8 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     // Required tags per class: a device link states
     // its transform and profile sequence, an abstract
     // profile its transform, a named-colour profile
-    // its colour list, each with copyright; the
+    // its colour list (the v4 ncl2 or the v2 ncol),
+    // each with copyright; the
     // device/space classes state a matrix, gray, or
     // LUT transform as documented above.
     let space = &profile[16..20];
@@ -5865,7 +5905,7 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     let class_ok = match class {
         b"link" => has(b"cprt") && has(b"A2B0") && has(b"pseq"),
         b"abst" => has(b"cprt") && has(b"A2B0"),
-        b"nmcl" => has(b"cprt") && has(b"ncl2"),
+        b"nmcl" => has(b"cprt") && (has(b"ncl2") || has(b"ncol")),
         _ => model_ok,
     };
     if !consistent || !class_ok {
@@ -33775,10 +33815,7 @@ mod proof223b_tests {
                 nmcl(vec![(b"ncol", ncol(0, &[b"red", b"red"]))]),
                 "nmcl ncol duplicate name",
             ),
-            (
-                nmcl(vec![(b"ncol", ncol(0, &[]))]),
-                "nmcl ncol count zero",
-            ),
+            (nmcl(vec![(b"ncol", ncol(0, &[]))]), "nmcl ncol count zero"),
         ] {
             add(&profile, false, label);
         }
@@ -33908,10 +33945,7 @@ mod proof223b_tests {
             (ascii(0x014E, b"Cyan\0\0"), "InkNames empty name"),
             (ascii(0x014E, b"\0"), "InkNames only an empty name"),
             (ascii(0x014E, b"Cyan"), "InkNames unterminated"),
-            (
-                external(0x014E, 4, 1, &[0, 0, 0, 0]),
-                "InkNames LONG form",
-            ),
+            (external(0x014E, 4, 1, &[0, 0, 0, 0]), "InkNames LONG form"),
             (
                 external(0x0151, 4, 1, &[0, 0, 0, 0]),
                 "TargetPrinter LONG form",
@@ -33930,10 +33964,7 @@ mod proof223b_tests {
             (0x014Eu16, b"Cyan\0" as &[u8], "InkNames in Exif IFD"),
             (0x0151, b"Press\0", "TargetPrinter in Exif IFD"),
         ] {
-            let sub = ifd(
-                &[entry(tag, 2, value.len() as u32, 44u32.to_le_bytes())],
-                0,
-            );
+            let sub = ifd(&[entry(tag, 2, value.len() as u32, 44u32.to_le_bytes())], 0);
             let mut extra = sub;
             extra.extend_from_slice(value);
             add(
