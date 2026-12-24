@@ -135,12 +135,26 @@ impl std::fmt::Display for FamilyError {
 }
 impl std::error::Error for FamilyError {}
 
+/// Unicode format/bidi characters: a blocked category or
+/// child name carrying one renders as a different string
+/// than the one matched, so the restriction never fires
+/// (proof19).
+pub(crate) fn is_format_spoof(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{180b}'..='\u{180e}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{061c}' | '\u{00ad}' | '\u{feff}')
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
         && name
             .chars()
-            .all(|c| !c.is_control() && c != '=' && c != ':')
+            .all(|c| !c.is_control() && !is_format_spoof(c) && c != '=' && c != ':')
         && !name.starts_with(' ')
         && !name.ends_with(' ')
 }
@@ -148,7 +162,9 @@ fn valid_name(name: &str) -> bool {
 fn valid_entry(entry: &str) -> bool {
     !entry.is_empty()
         && entry.len() <= MAX_ENTRY_LEN
-        && entry.chars().all(|c| !c.is_control())
+        && entry
+            .chars()
+            .all(|c| !c.is_control() && !is_format_spoof(c))
         && !entry.starts_with(' ')
         && !entry.ends_with(' ')
 }
@@ -240,7 +256,13 @@ impl ChildProfile {
     }
 
     pub fn is_category_blocked(&self, category: &str) -> bool {
-        self.blocked_categories.iter().any(|c| c == category)
+        // Case-insensitive: a category recorded as "Gambling"
+        // still blocks the lowercase spelling a store/backend
+        // reports (a case miss would unblock it).
+        let category = category.trim().to_lowercase();
+        self.blocked_categories
+            .iter()
+            .any(|c| c.trim().to_lowercase() == category)
     }
 
     /// Whether `app` may launch for this child. An empty
@@ -303,16 +325,21 @@ impl FamilySettings {
     }
 
     pub fn remove_child(&mut self, name: &str) -> Result<ChildProfile, FamilyError> {
+        // Lookup matches uniqueness: names are unique
+        // case-insensitively, so lookup is too — an exact-case
+        // miss read as "no profile" for a limited child.
         let idx = self
             .children
             .iter()
-            .position(|c| c.name == name)
+            .position(|c| c.name.to_lowercase() == name.to_lowercase())
             .ok_or_else(|| FamilyError::UnknownChild(name.into()))?;
         Ok(self.children.remove(idx))
     }
 
     pub fn child(&self, name: &str) -> Option<&ChildProfile> {
-        self.children.iter().find(|c| c.name == name)
+        self.children
+            .iter()
+            .find(|c| c.name.to_lowercase() == name.to_lowercase())
     }
 
     /// Minutes left today for the named child given
@@ -378,6 +405,10 @@ impl FamilySettings {
         }
         let mut settings = FamilySettings::default();
         let mut skipped = 0usize;
+        // Duplicate approval scalar: first valid wins, later
+        // copies counted (an appended line must not turn
+        // parent approval off).
+        let mut seen_approval = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -387,7 +418,11 @@ impl FamilySettings {
                 let (key, value) = line.split_once('=')?;
                 match key {
                     "family.require_parent_approval_for_purchases" => {
+                        if seen_approval {
+                            return None;
+                        }
                         settings.require_parent_approval_for_purchases = parse_bool(value)?;
+                        seen_approval = true;
                         Some(())
                     }
                     "family.child" => {
@@ -650,5 +685,69 @@ mod integrity_tests {
         assert!(kid.is_app_allowed("Paint"));
         assert!(!kid.is_app_allowed("Browser"));
         assert!(!kid.is_app_allowed("paint"), "exact match only");
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_child_lookup_case_insensitive_like_uniqueness() {
+        let mut f = FamilySettings::default();
+        let mut sam = ChildProfile::new("Sam", AgeBand::Teen).unwrap();
+        sam.screen_time_daily_limit_mins = Some(60);
+        f.add_child(sam).unwrap();
+        assert!(f.child("sam").is_some());
+        assert_eq!(f.remaining_minutes("sam", 15).unwrap(), Some(45));
+        assert!(f.remove_child("SAM").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+
+    #[test]
+    fn proof17_duplicate_approval_first_wins_and_blocked_category_case() {
+        // Duplicate approval lines: first wins and the later
+        // copy is counted, instead of a second line silently
+        // turning parent approval off.
+        let (s, skipped) = FamilySettings::from_text(
+            "family.require_parent_approval_for_purchases=true\n\
+             family.require_parent_approval_for_purchases=false\n",
+        )
+        .unwrap();
+        assert!(
+            s.require_parent_approval_for_purchases,
+            "duplicate approval line last-won"
+        );
+        assert!(skipped >= 1, "duplicate approval not counted: {skipped}");
+        // Blocked-category matching is case-insensitive: a
+        // category recorded as "Gambling" still blocks the
+        // lowercase spelling a store/backend reports.
+        let mut child = ChildProfile::new("Sam", AgeBand::Under13).unwrap();
+        child.blocked_categories = vec!["Gambling".into()];
+        assert!(
+            child.is_category_blocked("gambling"),
+            "blocked category missed on case"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_bidi_format_char_in_blocked_category_rejected() {
+        // A bidi override in a blocked category passed
+        // validation and then never matched, so the stored
+        // restriction silently never fired.
+        let mut child = ChildProfile::new("Kid", AgeBand::Teen).unwrap();
+        child.blocked_categories = vec!["gambling\u{202e}".into()];
+        assert!(child.validate().is_err(), "bidi category validated");
+        child.blocked_categories = vec!["gambling".into()];
+        child.name = "Kid\u{200b}".into();
+        assert!(child.validate().is_err(), "zero-width name validated");
     }
 }

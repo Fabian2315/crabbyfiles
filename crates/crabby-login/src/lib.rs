@@ -39,6 +39,7 @@ pub use discover::{
 pub use live::{
     a11y_command, apply_keyboard, build_session_env, logind_power, parse_exec_argv,
     parse_xkb_query, resolve_program, xkb_args, A11yLauncher, A11yTool, GreetdSession, GreetdStep,
+    GreetdStream,
 };
 pub use model::{
     caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,

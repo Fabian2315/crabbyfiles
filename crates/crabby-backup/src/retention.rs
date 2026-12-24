@@ -16,10 +16,26 @@
 //!   what exists instead of expiring by wall clock.
 //! * **Protections that always win** — pinned and locked
 //!   snapshots are never pruned, whatever the tiers say. So are
-//!   the newest snapshot, the newest *verified* snapshot, any
-//!   future-dated snapshot (clock skew), anything younger than
-//!   the minimum-age floor, and anything with an empty id (an
+//!   the newest *usable* snapshot (complete and not
+//!   verification-failed; if none is usable, the newest
+//!   snapshot overall, so a plan never deletes the last restore
+//!   point), the newest *verified* snapshot, any future-dated
+//!   snapshot (clock skew), anything younger than the
+//!   minimum-age floor, and anything with an empty id (an
 //!   unidentifiable snapshot must never be deleted by a plan).
+//! * **Failed/incomplete snapshots do not compete** — a
+//!   snapshot that did not complete, or that failed
+//!   verification, never wins a tier bucket, a keep-last slot,
+//!   or the newest slot ahead of a usable snapshot: a run of
+//!   failed backups must not thin away the good history behind
+//!   it. Such snapshots are prunable on the normal terms
+//!   (protections and the minimum-age floor still apply).
+//! * **Calendar buckets have a zone** — [`plan_prune`] buckets
+//!   by UTC calendar; [`plan_prune_in_zone`] buckets by the
+//!   local calendar of a [`crate::service::TimeZone`] (fixed
+//!   offset or US/EU DST rules), so an evening backup counts
+//!   toward the local day/week/month it was taken on, including
+//!   across DST transitions.
 //! * **Space-reclaim estimate** — per-snapshot unique bytes
 //!   (bytes no other snapshot references) summed over the prune
 //!   set, with an explicit unknown count when the caller cannot
@@ -58,8 +74,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::civil_from_unix;
 use crate::planning::GfsPolicy;
+use crate::service::TimeZone;
 
 /// Most snapshots one prune plan will consider. Above any real
 /// job's retention; a spliced input past it is refused rather
@@ -94,6 +110,11 @@ pub struct SnapshotMeta {
     /// `Some(false)` verification failed, `None` never verified
     /// or unknown.
     pub verified: Option<bool>,
+    /// Whether the backup run completed and wrote a whole
+    /// snapshot. Incomplete snapshots (interrupted run, partial
+    /// copy) are not restore points: they never win tier,
+    /// keep-last, or newest slots ahead of a usable snapshot.
+    pub complete: bool,
     /// Parent snapshot id in the manifest chain, when known.
     /// Used only to warn when pruning would break a kept
     /// snapshot's chain link.
@@ -110,14 +131,23 @@ impl SnapshotMeta {
             pinned: false,
             locked: false,
             verified: None,
+            complete: true,
             parent_id: None,
         }
+    }
+
+    /// A usable restore point for retention competition:
+    /// complete and not known-bad. Unverified (`None`) counts
+    /// as usable — most snapshots are never verified, and
+    /// treating unknown as failed would thin real history.
+    pub fn is_usable(&self) -> bool {
+        self.complete && self.verified != Some(false)
     }
 }
 
 /// Retention policy for [`plan_prune`]. Tier numbers are bucket
 /// counts (0 disables a tier); `keep_last` counts newest
-/// snapshots regardless of buckets.
+/// usable snapshots regardless of buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrunePolicy {
     pub keep_last: usize,
@@ -161,6 +191,21 @@ impl Default for PrunePolicy {
             max_coverage_gap_days: Some(370),
         }
     }
+}
+
+/// Canonical policy number: digits only, no sign, no leading
+/// zeros. `+5`/`05` parse in Rust but are not spellings the
+/// policy writers emit; accepting them lets a spliced file
+/// smuggle values past a reader that compares text.
+fn parse_policy_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 20
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
 }
 
 impl PrunePolicy {
@@ -279,7 +324,8 @@ impl PrunePolicy {
                 return Err(format!("duplicate policy key {key:?}"));
             }
             let num = |v: &str| -> Result<u64, String> {
-                v.parse::<u64>()
+                parse_policy_u64(v)
+                    .ok_or(())
                     .map_err(|_| format!("policy {key}={v:?} is not a non-negative number"))
             };
             let count = |v: &str| -> Result<usize, String> {
@@ -394,6 +440,7 @@ pub struct PruneDecision {
     pub unique_bytes: Option<u64>,
     pub pinned: bool,
     pub locked: bool,
+    pub complete: bool,
     /// One-line dry-run explanation of this decision.
     pub explanation: String,
 }
@@ -508,23 +555,156 @@ impl PrunePlan {
     }
 }
 
-fn day_bucket(created: u64) -> i64 {
-    (created / DAY) as i64
+/// Days from civil date (Howard Hinnant), in i128 so hostile
+/// timestamps near `u64::MAX` cannot overflow the calendar
+/// math the way an i64 unix-seconds conversion would.
+fn days_from_civil(year: i128, month: u32, day: u32) -> i128 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i128;
+    let doy = (153 * mp + 2) / 5 + day as i128 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
-/// Monday-aligned week bucket. 1970-01-01 was a Thursday, so
-/// the Monday of its week is day -3.
-fn week_bucket(created: u64) -> i64 {
-    ((created / DAY) as i64 + 3).div_euclid(7)
+/// Civil (year, month) for a day count since 1970-01-01,
+/// exact for negative days (pre-epoch local dates west of UTC)
+/// and for day counts far beyond i64 unix seconds.
+fn civil_year_month_from_days(days: i128) -> (i128, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m)
 }
 
-fn month_bucket(created: u64) -> i64 {
-    let (y, m, ..) = civil_from_unix(created);
-    y.saturating_mul(12).saturating_add(m as i64)
+/// Day of month of the `nth` `weekday` (0 = Sunday) of a month.
+fn nth_weekday_day(year: i128, month: u32, weekday: i128, nth: i128) -> u32 {
+    // 1970-01-01 (day 0) was a Thursday (weekday 4).
+    let first = days_from_civil(year, month, 1);
+    let first_wd = (first + 4).rem_euclid(7);
+    (1 + (weekday - first_wd).rem_euclid(7) + (nth - 1) * 7) as u32
 }
 
-fn year_bucket(created: u64) -> i64 {
-    civil_from_unix(created).0
+/// Day of month of the last `weekday` (0 = Sunday) of a month.
+fn last_weekday_day(year: i128, month: u32, weekday: i128) -> u32 {
+    let next = if month == 12 {
+        days_from_civil(year + 1, 1, 1)
+    } else {
+        days_from_civil(year, month + 1, 1)
+    };
+    let last = next - 1;
+    let last_wd = (last + 4).rem_euclid(7);
+    let dim = (next - days_from_civil(year, month, 1)) as u32;
+    dim - (last_wd - weekday).rem_euclid(7) as u32
+}
+
+/// UTC offset minutes in force at `created_unix` under `zone`,
+/// computed in i128. This mirrors `TimeZone::offset_mins_at`
+/// (same US/EU rules; cross-checked against it in tests) but
+/// stays exact and panic-free for hostile timestamps beyond
+/// the i64-seconds range, where the service conversion wraps.
+/// Callers must range-validate the zone first
+/// ([`validate_zone`]).
+fn zone_offset_mins_at(zone: TimeZone, created_unix: u64) -> i64 {
+    let (standard, kind) = match zone {
+        TimeZone::Fixed { offset_mins } => return offset_mins as i64,
+        TimeZone::UsDst { standard_mins } => (standard_mins as i128, 1),
+        TimeZone::EuDst { standard_mins } => (standard_mins as i128, 2),
+    };
+    let t = created_unix as i128;
+    let (year, _) = civil_year_month_from_days(t.div_euclid(DAY as i128));
+    let (start, end) = if kind == 1 {
+        // US: second Sunday of March 02:00 local standard to
+        // first Sunday of November 02:00 local daylight.
+        let s_day = days_from_civil(year, 3, nth_weekday_day(year, 3, 0, 2));
+        let e_day = days_from_civil(year, 11, nth_weekday_day(year, 11, 0, 1));
+        (
+            s_day * DAY as i128 + 2 * 3_600 - standard * 60,
+            e_day * DAY as i128 + 2 * 3_600 - (standard + 60) * 60,
+        )
+    } else {
+        // EU: last Sunday of March 01:00 UTC to last Sunday of
+        // October 01:00 UTC.
+        let s_day = days_from_civil(year, 3, last_weekday_day(year, 3, 0));
+        let e_day = days_from_civil(year, 10, last_weekday_day(year, 10, 0));
+        (s_day * DAY as i128 + 3_600, e_day * DAY as i128 + 3_600)
+    };
+    // Northern-hemisphere rules only, matching the service
+    // layer: DST is the interval [start, end) of the UTC year.
+    (standard + if t >= start && t < end { 60 } else { 0 }) as i64
+}
+
+/// A zone is caller/host supplied and its variants are public,
+/// so a hostile standard offset (e.g. `i32::MAX`) must be
+/// refused by name instead of overflowing offset math. Real
+/// offsets are -12:00..=+14:00 in quarter hours, matching the
+/// service layer's parser.
+fn validate_zone(zone: TimeZone) -> Result<(), String> {
+    let mins = match zone {
+        TimeZone::Fixed { offset_mins } => offset_mins,
+        TimeZone::UsDst { standard_mins } | TimeZone::EuDst { standard_mins } => standard_mins,
+    };
+    if !(-12 * 60..=14 * 60).contains(&mins) || mins % 15 != 0 {
+        return Err(format!(
+            "time zone offset {mins} minutes is not a real zone offset (-12:00..=+14:00, quarter hours)"
+        ));
+    }
+    Ok(())
+}
+
+/// Local day count (days since 1970-01-01 in `zone`) holding
+/// `created_unix`. Negative west of UTC near the epoch.
+fn local_day(zone: TimeZone, created_unix: u64) -> i128 {
+    let shifted = created_unix as i128 + zone_offset_mins_at(zone, created_unix) as i128 * 60;
+    shifted.div_euclid(DAY as i128)
+}
+
+fn day_bucket(zone: TimeZone, created: u64) -> i128 {
+    local_day(zone, created)
+}
+
+/// Monday-aligned local week bucket. Local day 0
+/// (1970-01-01) was a Thursday, so the Monday of its week is
+/// day -3.
+fn week_bucket(zone: TimeZone, created: u64) -> i128 {
+    (local_day(zone, created) + 3).div_euclid(7)
+}
+
+fn month_bucket(zone: TimeZone, created: u64) -> i128 {
+    let (y, m) = civil_year_month_from_days(local_day(zone, created));
+    y * 12 + m as i128
+}
+
+fn year_bucket(zone: TimeZone, created: u64) -> i128 {
+    civil_year_month_from_days(local_day(zone, created)).0
+}
+
+/// Escape a snapshot id for one-line dry-run text: control,
+/// bidi/format and line-separator characters in a hostile id
+/// must not forge extra explanation lines (e.g. a fake
+/// BLOCKED verdict) or spoof the id a human reviews. The
+/// decision's `snapshot_id` itself stays byte-exact for the
+/// caller; only the rendered explanation is escaped, and
+/// over-long ids are truncated in the rendering.
+fn sanitize_id_for_explain(id: &str) -> String {
+    let mut out = String::new();
+    for c in id.chars().take(128) {
+        if c.is_control() || crate::has_invisible_format(&c.to_string()) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    if id.chars().count() > 128 {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Merge duplicate ids keep-wins: protections OR together, the
@@ -533,6 +713,7 @@ fn year_bucket(created: u64) -> i64 {
 /// never merged (they are distinct unidentifiable entries).
 fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) {
     let mut by_id: HashMap<&str, usize> = HashMap::new();
+    let mut parent_conflicts: HashSet<&str> = HashSet::new();
     let mut out: Vec<SnapshotMeta> = Vec::with_capacity(input.len());
     let mut anomalies = Vec::new();
     for snap in input {
@@ -561,6 +742,13 @@ fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) 
                 };
                 kept.pinned |= snap.pinned;
                 kept.locked |= snap.locked;
+                if kept.complete != snap.complete {
+                    anomalies.push(format!(
+                        "snapshot {:?} has conflicting completeness; treated as incomplete",
+                        snap.id
+                    ));
+                    kept.complete = false;
+                }
                 kept.verified = match (kept.verified, snap.verified) {
                     (Some(a), Some(b)) if a != b => {
                         anomalies.push(format!(
@@ -572,8 +760,22 @@ fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) 
                     (Some(a), _) => Some(a),
                     (None, b) => b,
                 };
-                if kept.parent_id.is_none() {
-                    kept.parent_id = snap.parent_id.clone();
+                match (&kept.parent_id, &snap.parent_id) {
+                    (Some(a), Some(b)) if a != b => {
+                        // Ambiguous chain link: report it and
+                        // treat the parent as unknown rather
+                        // than silently keeping the first.
+                        anomalies.push(format!(
+                            "snapshot {:?} has conflicting parent ids; parent treated as unknown",
+                            snap.id
+                        ));
+                        kept.parent_id = None;
+                        parent_conflicts.insert(snap.id.as_str());
+                    }
+                    (None, Some(_)) if !parent_conflicts.contains(snap.id.as_str()) => {
+                        kept.parent_id = snap.parent_id.clone();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -581,26 +783,29 @@ fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) 
     (out, anomalies)
 }
 
-/// Newest snapshot index per bucket, restricted to the `keep`
-/// most recent buckets that contain snapshots. Future-dated
-/// snapshots never compete: they are kept by protection and
-/// must not displace a real tier winner.
+/// Newest usable snapshot index per bucket, restricted to the
+/// `keep` most recent buckets that contain usable snapshots.
+/// Future-dated snapshots never compete: they are kept by
+/// protection and must not displace a real tier winner.
+/// Failed/incomplete snapshots never compete either: they must
+/// not displace the usable snapshot a bucket exists to keep.
 fn tier_winners(
     sorted: &[SnapshotMeta],
     now_unix: u64,
+    zone: TimeZone,
     keep: usize,
-    bucket: fn(u64) -> i64,
+    bucket: fn(TimeZone, u64) -> i128,
 ) -> HashSet<usize> {
     if keep == 0 {
         return HashSet::new();
     }
-    let mut newest_in_bucket: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut newest_in_bucket: BTreeMap<i128, usize> = BTreeMap::new();
     for (i, snap) in sorted.iter().enumerate() {
-        if snap.created_unix > now_unix {
+        if snap.created_unix > now_unix || !snap.is_usable() {
             continue;
         }
         // Sorted oldest first, so later writes are newer.
-        newest_in_bucket.insert(bucket(snap.created_unix), i);
+        newest_in_bucket.insert(bucket(zone, snap.created_unix), i);
     }
     newest_in_bucket
         .values()
@@ -610,14 +815,39 @@ fn tier_winners(
         .collect()
 }
 
-/// Plan retention over `snapshots` (any order) at `now_unix`.
-/// Pure: decides and explains, deletes nothing.
+/// Plan retention over `snapshots` (any order) at `now_unix`,
+/// bucketing daily/weekly/monthly/yearly tiers by the UTC
+/// calendar. Pure: decides and explains, deletes nothing.
 pub fn plan_prune(
     snapshots: &[SnapshotMeta],
     policy: &PrunePolicy,
     now_unix: u64,
 ) -> Result<PrunePlan, String> {
+    plan_prune_in_zone(
+        snapshots,
+        policy,
+        now_unix,
+        TimeZone::Fixed { offset_mins: 0 },
+    )
+}
+
+/// [`plan_prune`] with tier buckets taken from `zone`'s local
+/// calendar (fixed offset or US/EU DST rules), so a backup
+/// taken on a local evening counts toward that local
+/// day/week/month even when UTC has rolled over, and DST
+/// transition days (23/25-hour local days, repeated fall-back
+/// hour) bucket by local date, never by elapsed hours.
+/// Ages, the minimum-age floor, and future-dated (clock-skew)
+/// detection stay in absolute unix time; only the calendar
+/// buckets are zoned.
+pub fn plan_prune_in_zone(
+    snapshots: &[SnapshotMeta],
+    policy: &PrunePolicy,
+    now_unix: u64,
+    zone: TimeZone,
+) -> Result<PrunePlan, String> {
     policy.validate()?;
+    validate_zone(zone)?;
     if snapshots.len() > MAX_RETENTION_SNAPSHOTS {
         return Err(format!(
             "{} snapshots over the {MAX_RETENTION_SNAPSHOTS} planner limit",
@@ -633,24 +863,41 @@ pub fn plan_prune(
     });
     let n = sorted.len();
 
-    let daily = tier_winners(&sorted, now_unix, policy.keep_daily, day_bucket);
-    let weekly = tier_winners(&sorted, now_unix, policy.keep_weekly, week_bucket);
-    let monthly = tier_winners(&sorted, now_unix, policy.keep_monthly, month_bucket);
-    let yearly = tier_winners(&sorted, now_unix, policy.keep_yearly, year_bucket);
+    let daily = tier_winners(&sorted, now_unix, zone, policy.keep_daily, day_bucket);
+    let weekly = tier_winners(&sorted, now_unix, zone, policy.keep_weekly, week_bucket);
+    let monthly = tier_winners(&sorted, now_unix, zone, policy.keep_monthly, month_bucket);
+    let yearly = tier_winners(&sorted, now_unix, zone, policy.keep_yearly, year_bucket);
 
-    // keep_last counts newest non-future snapshots; future ones
-    // are protected separately and must not shrink the window.
+    // keep_last counts newest usable non-future snapshots;
+    // future ones are protected separately and must not shrink
+    // the window, and failed/incomplete ones must not shrink
+    // it either — a streak of failed runs would otherwise
+    // evict the last good restore points from keep-last.
     let non_future: Vec<usize> = (0..n)
         .filter(|&i| sorted[i].created_unix <= now_unix)
         .collect();
-    let keep_last_set: HashSet<usize> = non_future
+    let usable_non_future: Vec<usize> = non_future
+        .iter()
+        .copied()
+        .filter(|&i| sorted[i].is_usable())
+        .collect();
+    let keep_last_set: HashSet<usize> = usable_non_future
         .iter()
         .rev()
         .take(policy.keep_last)
         .copied()
         .collect();
-    let newest_idx = non_future.last().copied();
-    let newest_verified_idx = non_future
+    // Newest protection belongs to the newest usable snapshot.
+    // Only when nothing usable exists does it fall back to the
+    // newest snapshot overall: a plan must never delete the
+    // last restore point, even a failed one, but a failed
+    // newest run must not shield itself while good history
+    // behind it is thinned.
+    let newest_idx = usable_non_future
+        .last()
+        .copied()
+        .or_else(|| non_future.last().copied());
+    let newest_verified_idx = usable_non_future
         .iter()
         .rev()
         .find(|&&i| sorted[i].verified == Some(true))
@@ -741,7 +988,7 @@ pub fn plan_prune(
         let explanation = match action {
             PruneAction::Keep => format!(
                 "keep {} ({}d old): {}",
-                snap.id,
+                sanitize_id_for_explain(&snap.id),
                 age_days,
                 reasons[i]
                     .iter()
@@ -751,11 +998,13 @@ pub fn plan_prune(
             ),
             PruneAction::Prune => format!(
                 "prune {} ({}d old): no tier or protection keeps it",
-                snap.id, age_days
+                sanitize_id_for_explain(&snap.id),
+                age_days
             ),
             PruneAction::Deferred => format!(
                 "defer {} ({}d old): prunable, but the per-run cap defers it",
-                snap.id, age_days
+                sanitize_id_for_explain(&snap.id),
+                age_days
             ),
         };
         decisions.push(PruneDecision {
@@ -767,6 +1016,7 @@ pub fn plan_prune(
             unique_bytes: snap.unique_bytes,
             pinned: snap.pinned,
             locked: snap.locked,
+            complete: snap.complete,
             explanation,
         });
     }
@@ -844,7 +1094,7 @@ pub fn plan_prune(
                 GateSeverity::Warn,
                 "stale-newest",
                 format!(
-                    "newest snapshot is {stale_days}d old; pruning history while \
+                    "newest usable snapshot is {stale_days}d old; pruning history while \
                      backups are stale removes fallback points"
                 ),
             );
@@ -860,6 +1110,20 @@ pub fn plan_prune(
             GateSeverity::Warn,
             "verification-failed-kept",
             format!("{failed_kept} kept snapshot(s) failed verification"),
+        );
+    }
+    let incomplete_kept = sorted
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| !prune_set.contains(i) && !s.complete)
+        .count();
+    if incomplete_kept > 0 {
+        gate(
+            GateSeverity::Warn,
+            "incomplete-kept",
+            format!(
+                "{incomplete_kept} kept snapshot(s) are incomplete and are not                  restore points"
+            ),
         );
     }
     // Parent-chain links a prune would break.
@@ -954,12 +1218,32 @@ pub fn compare_policies(
     b: &PrunePolicy,
     now_unix: u64,
 ) -> Result<PolicyDiff, String> {
-    let plan_a = plan_prune(snapshots, a, now_unix)?;
-    let plan_b = plan_prune(snapshots, b, now_unix)?;
+    compare_policies_in_zone(
+        snapshots,
+        a,
+        b,
+        now_unix,
+        TimeZone::Fixed { offset_mins: 0 },
+    )
+}
+
+/// [`compare_policies`] with both policies bucketed by
+/// `zone`'s local calendar.
+pub fn compare_policies_in_zone(
+    snapshots: &[SnapshotMeta],
+    a: &PrunePolicy,
+    b: &PrunePolicy,
+    now_unix: u64,
+    zone: TimeZone,
+) -> Result<PolicyDiff, String> {
+    let plan_a = plan_prune_in_zone(snapshots, a, now_unix, zone)?;
+    let plan_b = plan_prune_in_zone(snapshots, b, now_unix, zone)?;
     let kept = |plan: &PrunePlan| -> BTreeSet<String> {
         plan.decisions
             .iter()
-            .filter(|d| d.action == PruneAction::Keep)
+            // Deferred is kept-for-now (and counted in
+            // a_kept/b_kept): it must not read as pruned here.
+            .filter(|d| d.action != PruneAction::Prune)
             .map(|d| d.snapshot_id.clone())
             .collect()
     };
@@ -996,14 +1280,32 @@ pub fn project_prune(
     now_unix: u64,
     horizon_days: u64,
 ) -> Result<PruneProjection, String> {
+    project_prune_in_zone(
+        snapshots,
+        policy,
+        now_unix,
+        horizon_days,
+        TimeZone::Fixed { offset_mins: 0 },
+    )
+}
+
+/// [`project_prune`] with tier buckets taken from `zone`'s
+/// local calendar at both instants.
+pub fn project_prune_in_zone(
+    snapshots: &[SnapshotMeta],
+    policy: &PrunePolicy,
+    now_unix: u64,
+    horizon_days: u64,
+    zone: TimeZone,
+) -> Result<PruneProjection, String> {
     if horizon_days > 36_500 {
         return Err(format!("horizon {horizon_days}d over the 36500d limit"));
     }
     let horizon_unix = now_unix
         .checked_add(horizon_days.saturating_mul(DAY))
         .ok_or("projection horizon overflows the clock")?;
-    let now_plan = plan_prune(snapshots, policy, now_unix)?;
-    let plan = plan_prune(snapshots, policy, horizon_unix)?;
+    let now_plan = plan_prune_in_zone(snapshots, policy, now_unix, zone)?;
+    let plan = plan_prune_in_zone(snapshots, policy, horizon_unix, zone)?;
     let prunable_now: HashSet<&str> = now_plan
         .decisions
         .iter()
@@ -1415,5 +1717,687 @@ mod tests {
             10
         );
         assert!(plan.summary().contains("unique bytes"));
+    }
+    #[test]
+    fn proof16_policy_noncanonical_numbers_refused() {
+        assert!(PrunePolicy::from_text("keep_last=+3").is_err());
+        assert!(PrunePolicy::from_text("keep_last=03").is_err());
+        assert!(PrunePolicy::from_text("keep_last=3").is_ok());
+        assert!(PrunePolicy::from_text("keep_last=0").is_ok());
+    }
+
+    #[test]
+    fn proof33_deferred_parent_conflict_and_explain_sanitized() {
+        let snaps = vec![meta("z", 101), meta("x", 100), meta("y", 0)];
+        let a = PrunePolicy {
+            keep_last: 3,
+            keep_daily: 0,
+            keep_weekly: 0,
+            keep_monthly: 0,
+            keep_yearly: 0,
+            min_age_days: 0,
+            max_prune_per_run: None,
+            max_prune_percent: 100,
+            ..PrunePolicy::default()
+        };
+        let b = PrunePolicy {
+            keep_last: 1,
+            max_prune_per_run: Some(1),
+            ..a.clone()
+        };
+        let diff = compare_policies(&snaps, &a, &b, NOW).unwrap();
+        assert_eq!(diff.only_a_keeps, ["z"], "{diff:?}");
+        // Duplicate parent conflict is an anomaly, not silent first-wins.
+        let mut s1 = meta("s", 1);
+        s1.parent_id = Some("p1".into());
+        let mut s2 = meta("s", 1);
+        s2.parent_id = Some("p2".into());
+        let plan = plan_prune(&[s1, s2], &PrunePolicy::default(), NOW).unwrap();
+        assert!(
+            plan.anomalies.iter().any(|a| a.contains("parent")),
+            "{:?}",
+            plan.anomalies
+        );
+        // Hostile id cannot forge explain lines / bidi-spoof.
+        let evil = meta("evil\nBLOCKED fake\u{202e}\u{1b}[31m", 0);
+        let plan = plan_prune(&[evil], &PrunePolicy::default(), NOW).unwrap();
+        for line in plan.explain_lines() {
+            assert!(
+                !line.contains('\n') && !line.contains('\u{202e}') && !line.contains('\u{1b}'),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_model_invariants_hold() {
+        // Seeded hostile-ish sets: duplicate timestamps, future
+        // snapshots, pins/locks, verified mix. Invariants are
+        // the naive spec: protections never prune, counts add
+        // up, prune set is exactly the no-reason set (modulo
+        // cap deferral), reclaim is the prune set's unique sum.
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        for _round in 0..60 {
+            let n = (next() % 80) as usize;
+            let snaps: Vec<SnapshotMeta> = (0..n)
+                .map(|i| {
+                    let age = next() % 900;
+                    let mut m = if next() % 19 == 0 {
+                        SnapshotMeta::new(format!("s{i}"), NOW + (next() % 10 + 1) * DAY)
+                    } else {
+                        meta(&format!("s{i}"), age)
+                    };
+                    m.logical_bytes = next() % 10_000;
+                    m.unique_bytes = if next() % 4 == 0 {
+                        None
+                    } else {
+                        Some(next() % 1_000)
+                    };
+                    m.pinned = next() % 23 == 0;
+                    m.locked = next() % 29 == 0;
+                    m.complete = next() % 17 != 0;
+                    m.verified = match next() % 3 {
+                        0 => Some(true),
+                        1 => Some(false),
+                        _ => None,
+                    };
+                    m
+                })
+                .collect();
+            let policy = PrunePolicy {
+                keep_last: (next() % 6) as usize,
+                keep_daily: (next() % 10) as usize,
+                keep_weekly: (next() % 6) as usize,
+                keep_monthly: (next() % 8) as usize,
+                keep_yearly: (next() % 4) as usize,
+                min_age_days: next() % 30,
+                max_prune_per_run: if next() % 3 == 0 {
+                    None
+                } else {
+                    Some(1 + (next() % 20) as usize)
+                },
+                max_prune_percent: 100,
+                require_verified_kept: false,
+                max_coverage_gap_days: None,
+            };
+            let plan = plan_prune(&snaps, &policy, NOW).unwrap();
+            assert_eq!(
+                plan.kept_count + plan.prune_count + plan.deferred_count,
+                plan.decisions.len()
+            );
+            assert_eq!(plan.decisions.len(), n);
+            // Oldest first.
+            assert!(plan
+                .decisions
+                .windows(2)
+                .all(|w| w[0].created_unix <= w[1].created_unix));
+            let by_id: std::collections::HashMap<&str, &SnapshotMeta> =
+                snaps.iter().map(|m| (m.id.as_str(), m)).collect();
+            let mut reclaim = 0u64;
+            let mut unknown = 0usize;
+            for d in &plan.decisions {
+                let m = by_id[d.snapshot_id.as_str()];
+                if m.pinned || m.locked || m.created_unix > NOW {
+                    assert_eq!(d.action, PruneAction::Keep, "{d:?}");
+                }
+                if NOW.saturating_sub(m.created_unix) < policy.min_age_days * DAY
+                    && m.created_unix <= NOW
+                {
+                    assert_eq!(d.action, PruneAction::Keep, "{d:?}");
+                }
+                match d.action {
+                    PruneAction::Prune => {
+                        assert!(d.keep_reasons.is_empty(), "{d:?}");
+                        match d.unique_bytes {
+                            Some(u) => reclaim += u,
+                            None => unknown += 1,
+                        }
+                    }
+                    PruneAction::Deferred => assert!(d.keep_reasons.is_empty(), "{d:?}"),
+                    PruneAction::Keep => assert!(!d.keep_reasons.is_empty(), "{d:?}"),
+                }
+            }
+            assert_eq!(plan.reclaim_unique_bytes, reclaim);
+            assert_eq!(plan.reclaim_unknown_count, unknown);
+            // Newest usable non-future snapshot always kept
+            // (newest overall when none is usable).
+            let newest = snaps
+                .iter()
+                .filter(|m| m.created_unix <= NOW && m.is_usable())
+                .max_by(|a, b| {
+                    a.created_unix
+                        .cmp(&b.created_unix)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .or_else(|| {
+                    snaps
+                        .iter()
+                        .filter(|m| m.created_unix <= NOW)
+                        .max_by(|a, b| {
+                            a.created_unix
+                                .cmp(&b.created_unix)
+                                .then_with(|| a.id.cmp(&b.id))
+                        })
+                });
+            if let Some(newest) = newest {
+                let d = plan
+                    .decisions
+                    .iter()
+                    .find(|d| d.snapshot_id == newest.id)
+                    .unwrap();
+                assert_eq!(d.action, PruneAction::Keep);
+            }
+            // Deterministic: same input, same plan.
+            assert_eq!(plan, plan_prune(&snaps, &policy, NOW).unwrap());
+        }
+    }
+    // ---- brute-force keep-set model (#851) ----
+    //
+    // An independent, deliberately naive reimplementation of
+    // the documented rules: every question ("is this the
+    // newest usable in its bucket?", "how many usable buckets
+    // are newer?", "how many candidates are older?") is
+    // answered by scanning the whole history, with no shared
+    // planner code. Calendar buckets are derived from the
+    // service layer's own offset (`TimeZone::offset_mins_at`)
+    // plus `civil_from_unix`, not from the planner's bucket
+    // functions, so a bucket-math bug cannot cancel out.
+
+    fn model_bucket(zone: TimeZone, created: u64, tier: u8) -> i128 {
+        let shifted = created as i128 + zone.offset_mins_at(created) as i128 * 60;
+        let local_day = shifted.div_euclid(DAY as i128);
+        match tier {
+            0 => local_day,
+            1 => (local_day + 3).div_euclid(7),
+            _ => {
+                // Civil year/month of the local day via the
+                // crate's UTC civil conversion on the shifted
+                // instant (test timestamps stay in range).
+                let (y, m, ..) = crate::civil_from_unix(shifted.max(0) as u64);
+                if tier == 2 {
+                    y as i128 * 12 + m as i128
+                } else {
+                    y as i128
+                }
+            }
+        }
+    }
+
+    /// Naive model: id -> (action, keep-reason labels sorted).
+    /// Assumes unique non-empty ids (duplicate merging has its
+    /// own tests); everything else is generated hostile.
+    fn brute_force(
+        snaps: &[SnapshotMeta],
+        policy: &PrunePolicy,
+        now: u64,
+        zone: TimeZone,
+    ) -> std::collections::BTreeMap<String, (PruneAction, Vec<&'static str>)> {
+        let usable = |m: &SnapshotMeta| m.complete && m.verified != Some(false);
+        let order = |a: &SnapshotMeta, b: &SnapshotMeta| {
+            a.created_unix
+                .cmp(&b.created_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        };
+        let newest_usable = snaps
+            .iter()
+            .filter(|m| m.created_unix <= now && usable(m))
+            .max_by(|a, b| order(a, b));
+        let newest_any = snaps
+            .iter()
+            .filter(|m| m.created_unix <= now)
+            .max_by(|a, b| order(a, b));
+        let newest_protected = newest_usable.or(newest_any);
+        let newest_verified = snaps
+            .iter()
+            .filter(|m| m.created_unix <= now && usable(m) && m.verified == Some(true))
+            .max_by(|a, b| order(a, b));
+
+        let tier_keep = [
+            policy.keep_daily,
+            policy.keep_weekly,
+            policy.keep_monthly,
+            policy.keep_yearly,
+        ];
+        let tier_reason = [
+            KeepReason::DailyTier,
+            KeepReason::WeeklyTier,
+            KeepReason::MonthlyTier,
+            KeepReason::YearlyTier,
+        ];
+
+        let mut reasons: Vec<Vec<&'static str>> = Vec::new();
+        for m in snaps {
+            let mut r: Vec<&'static str> = Vec::new();
+            if m.pinned {
+                r.push(KeepReason::Pinned.label());
+            }
+            if m.locked {
+                r.push(KeepReason::Locked.label());
+            }
+            if newest_protected.is_some_and(|x| x.id == m.id) {
+                r.push(KeepReason::Newest.label());
+            }
+            if newest_verified.is_some_and(|x| x.id == m.id) {
+                r.push(KeepReason::NewestVerified.label());
+            }
+            if m.created_unix > now {
+                r.push(KeepReason::FutureDated.label());
+            } else if now - m.created_unix < policy.min_age_days * DAY {
+                r.push(KeepReason::WithinMinAge.label());
+            }
+            if m.created_unix <= now && usable(m) {
+                // keep-last: fewer than keep_last usable
+                // non-future snapshots are strictly newer.
+                let newer = snaps
+                    .iter()
+                    .filter(|x| {
+                        x.created_unix <= now
+                            && usable(x)
+                            && order(x, m) == std::cmp::Ordering::Greater
+                    })
+                    .count();
+                if newer < policy.keep_last {
+                    r.push(KeepReason::KeepLast.label());
+                }
+                for tier in 0..4u8 {
+                    let keep = tier_keep[tier as usize];
+                    if keep == 0 {
+                        continue;
+                    }
+                    let bucket = model_bucket(zone, m.created_unix, tier);
+                    // Newest usable in this bucket?
+                    let is_winner = !snaps.iter().any(|x| {
+                        x.created_unix <= now
+                            && usable(x)
+                            && model_bucket(zone, x.created_unix, tier) == bucket
+                            && order(x, m) == std::cmp::Ordering::Greater
+                    });
+                    if !is_winner {
+                        continue;
+                    }
+                    // Among the `keep` most recent buckets that
+                    // contain a usable snapshot?
+                    let mut newer_buckets: Vec<i128> = snaps
+                        .iter()
+                        .filter(|x| x.created_unix <= now && usable(x))
+                        .map(|x| model_bucket(zone, x.created_unix, tier))
+                        .filter(|b| *b > bucket)
+                        .collect();
+                    newer_buckets.sort_unstable();
+                    newer_buckets.dedup();
+                    if newer_buckets.len() < keep {
+                        r.push(tier_reason[tier as usize].label());
+                    }
+                }
+            }
+            r.sort_unstable();
+            reasons.push(r);
+        }
+
+        // Candidates (no reason) oldest first; cap prunes the
+        // oldest, defers the rest.
+        let cap = policy.max_prune_per_run.unwrap_or(usize::MAX);
+        let mut out = std::collections::BTreeMap::new();
+        for (i, m) in snaps.iter().enumerate() {
+            let action = if !reasons[i].is_empty() {
+                PruneAction::Keep
+            } else {
+                let older_candidates = snaps
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, x)| {
+                        reasons[*j].is_empty() && order(x, m) == std::cmp::Ordering::Less
+                    })
+                    .count();
+                if older_candidates < cap {
+                    PruneAction::Prune
+                } else {
+                    PruneAction::Deferred
+                }
+            };
+            out.insert(m.id.clone(), (action, reasons[i].clone()));
+        }
+        out
+    }
+
+    #[test]
+    fn brute_force_model_agrees_on_generated_histories() {
+        let zones = [
+            TimeZone::Fixed { offset_mins: 0 },
+            TimeZone::Fixed { offset_mins: -300 },
+            TimeZone::Fixed { offset_mins: 330 },
+            TimeZone::parse("us:-05:00").unwrap(),
+            TimeZone::parse("eu:+01:00").unwrap(),
+        ];
+        // Anchor instants chosen to straddle DST transitions,
+        // month/year boundaries, and leap day, so generated
+        // histories cluster where bucket math breaks.
+        let anchors: [u64; 6] = [
+            NOW,
+            crate::unix_from_civil(2026, 3, 8, 12, 0), // US spring forward
+            crate::unix_from_civil(2026, 11, 1, 12, 0), // US fall back
+            crate::unix_from_civil(2026, 10, 25, 12, 0), // EU fall back
+            crate::unix_from_civil(2027, 1, 1, 0, 30), // year boundary
+            crate::unix_from_civil(2028, 2, 29, 23, 30), // leap day
+        ];
+        let mut seed = 0x8510_2026_1222u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let mut histories = 0usize;
+        for round in 0..420 {
+            let now = anchors[(next() % anchors.len() as u64) as usize];
+            let zone = zones[(next() % zones.len() as u64) as usize];
+            let n = (next() % 45) as usize;
+            let snaps: Vec<SnapshotMeta> = (0..n)
+                .map(|i| {
+                    // Cluster near the anchor (hours), spread
+                    // over ~2 years, some future (clock skew),
+                    // many exact-duplicate timestamps.
+                    let created = match next() % 5 {
+                        0 => now - (next() % 72) * 3_600,
+                        1 => now + (next() % 72 + 1) * 3_600,
+                        2 => now - (next() % 40) * DAY,
+                        3 => now - (next() % 760) * DAY - (next() % 24) * 3_600,
+                        _ => now - (next() % 10) * DAY, // duplicates likely
+                    };
+                    let mut m = SnapshotMeta::new(format!("s{i:02}"), created);
+                    m.logical_bytes = next() % 10_000;
+                    m.unique_bytes = if next() % 4 == 0 {
+                        None
+                    } else {
+                        Some(next() % 1_000)
+                    };
+                    m.pinned = next() % 19 == 0;
+                    m.locked = next() % 23 == 0;
+                    m.complete = next() % 13 != 0;
+                    m.verified = match next() % 4 {
+                        0 => Some(true),
+                        1 => Some(false),
+                        _ => None,
+                    };
+                    m
+                })
+                .collect();
+            let policy = PrunePolicy {
+                keep_last: (next() % 6) as usize,
+                keep_daily: (next() % 10) as usize,
+                keep_weekly: (next() % 6) as usize,
+                keep_monthly: (next() % 8) as usize,
+                keep_yearly: (next() % 4) as usize,
+                min_age_days: next() % 30,
+                max_prune_per_run: if next() % 3 == 0 {
+                    None
+                } else {
+                    Some(1 + (next() % 15) as usize)
+                },
+                max_prune_percent: 100,
+                require_verified_kept: false,
+                max_coverage_gap_days: None,
+            };
+            let plan = plan_prune_in_zone(&snaps, &policy, now, zone).unwrap();
+            let model = brute_force(&snaps, &policy, now, zone);
+            assert_eq!(plan.decisions.len(), n, "round {round}");
+            for d in &plan.decisions {
+                let (action, labels) = &model[&d.snapshot_id];
+                assert_eq!(&d.action, action, "round {round} {d:?} zone {zone:?}");
+                let mut got: Vec<&str> = d.keep_reasons.iter().map(|r| r.label()).collect();
+                got.sort_unstable();
+                assert_eq!(&got, labels, "round {round} {d:?} zone {zone:?}");
+                // Pinned/locked/future always kept, asserted
+                // separately from model agreement.
+                let m = snaps.iter().find(|x| x.id == d.snapshot_id).unwrap();
+                if m.pinned || m.locked || m.created_unix > now {
+                    assert_eq!(d.action, PruneAction::Keep, "round {round} {d:?}");
+                }
+            }
+            // Newest usable (fallback newest overall) kept,
+            // asserted separately.
+            let protected = snaps
+                .iter()
+                .filter(|m| m.created_unix <= now && m.is_usable())
+                .max_by(|a, b| {
+                    a.created_unix
+                        .cmp(&b.created_unix)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .or_else(|| {
+                    snaps
+                        .iter()
+                        .filter(|m| m.created_unix <= now)
+                        .max_by(|a, b| {
+                            a.created_unix
+                                .cmp(&b.created_unix)
+                                .then_with(|| a.id.cmp(&b.id))
+                        })
+                });
+            if let Some(m) = protected {
+                let d = plan
+                    .decisions
+                    .iter()
+                    .find(|d| d.snapshot_id == m.id)
+                    .unwrap();
+                assert_eq!(d.action, PruneAction::Keep, "round {round} {d:?}");
+            }
+            histories += 1;
+        }
+        assert!(histories >= 200, "{histories}");
+    }
+
+    #[test]
+    fn failed_and_incomplete_never_displace_usable() {
+        // Good snapshot Monday, then a failed and an incomplete
+        // run later the same day, all old. The good one must
+        // win daily + keep-last + newest; the bad ones prune.
+        let mut good = meta("good", 100);
+        good.verified = Some(true);
+        let mut failed = SnapshotMeta::new("failed", NOW - 100 * DAY + 3_600);
+        failed.verified = Some(false);
+        let mut incomplete = SnapshotMeta::new("incomplete", NOW - 100 * DAY + 7_200);
+        incomplete.complete = false;
+        let policy = PrunePolicy {
+            keep_last: 1,
+            keep_daily: 1,
+            keep_weekly: 0,
+            keep_monthly: 0,
+            keep_yearly: 0,
+            min_age_days: 0,
+            max_prune_per_run: None,
+            max_prune_percent: 100,
+            max_coverage_gap_days: None,
+            ..PrunePolicy::default()
+        };
+        let plan = plan_prune(&[good, failed, incomplete], &policy, NOW).unwrap();
+        let d = |id: &str| plan.decisions.iter().find(|d| d.snapshot_id == id).unwrap();
+        assert_eq!(d("good").action, PruneAction::Keep);
+        assert!(d("good").keep_reasons.contains(&KeepReason::Newest));
+        assert!(d("good").keep_reasons.contains(&KeepReason::DailyTier));
+        assert!(d("good").keep_reasons.contains(&KeepReason::KeepLast));
+        assert_eq!(d("failed").action, PruneAction::Prune);
+        assert_eq!(d("incomplete").action, PruneAction::Prune);
+        assert!(!d("incomplete").complete);
+
+        // Nothing usable: newest overall still never prunes.
+        let mut only_failed = meta("only-failed", 100);
+        only_failed.verified = Some(false);
+        let mut older_incomplete = meta("older-incomplete", 200);
+        older_incomplete.complete = false;
+        let plan = plan_prune(&[only_failed, older_incomplete], &policy, NOW).unwrap();
+        let d = |id: &str| plan.decisions.iter().find(|d| d.snapshot_id == id).unwrap();
+        assert_eq!(d("only-failed").action, PruneAction::Keep);
+        assert!(d("only-failed").keep_reasons.contains(&KeepReason::Newest));
+
+        // Pinned incomplete is kept and warned about, not hidden.
+        let mut pinned_bad = meta("pinned-bad", 100);
+        pinned_bad.complete = false;
+        pinned_bad.pinned = true;
+        let plan = plan_prune(&[pinned_bad, meta("new", 0)], &policy, NOW).unwrap();
+        assert!(plan.gates.iter().any(|g| g.code == "incomplete-kept"));
+
+        // Duplicate completeness conflict: treated incomplete,
+        // anomaly surfaced.
+        let a = meta("dup", 100);
+        let mut b = meta("dup", 100);
+        b.complete = false;
+        let plan = plan_prune(&[a, b, meta("new", 0)], &policy, NOW).unwrap();
+        let dup = plan
+            .decisions
+            .iter()
+            .find(|d| d.snapshot_id == "dup")
+            .unwrap();
+        assert!(!dup.complete);
+        assert!(plan.anomalies.iter().any(|x| x.contains("completeness")));
+    }
+
+    #[test]
+    fn zoned_buckets_use_local_calendar_across_dst() {
+        let us_east = TimeZone::parse("us:-05:00").unwrap();
+        // 2026-12-14 20:00 EST = 2026-12-15 01:00 UTC and
+        // 2026-12-15 08:00 EST = 13:00 UTC: same UTC day,
+        // different local days. Daily keep 2 keeps both in
+        // zone; UTC bucketing keeps only the later.
+        let evening = SnapshotMeta::new("evening", crate::unix_from_civil(2026, 12, 15, 1, 0));
+        let morning = SnapshotMeta::new("morning", crate::unix_from_civil(2026, 12, 15, 13, 0));
+        let policy = PrunePolicy {
+            keep_last: 0,
+            keep_daily: 2,
+            keep_weekly: 0,
+            keep_monthly: 0,
+            keep_yearly: 0,
+            min_age_days: 0,
+            max_prune_per_run: None,
+            max_prune_percent: 100,
+            max_coverage_gap_days: None,
+            ..PrunePolicy::default()
+        };
+        let zoned = plan_prune_in_zone(
+            &[evening.clone(), morning.clone()],
+            &policy,
+            crate::unix_from_civil(2026, 12, 20, 0, 0),
+            us_east,
+        )
+        .unwrap();
+        assert!(
+            zoned
+                .decisions
+                .iter()
+                .all(|d| d.action == PruneAction::Keep),
+            "{zoned:?}"
+        );
+        let utc = plan_prune(
+            &[evening, morning],
+            &policy,
+            crate::unix_from_civil(2026, 12, 20, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(utc.prune_count, 1);
+
+        // Fall-back 2026-11-01: 01:30 EDT (05:30 UTC) and the
+        // repeated 01:30 EST (06:30 UTC) are the same local
+        // day; with daily keep 1 only the later wins the day.
+        let first = SnapshotMeta::new("first-0130", crate::unix_from_civil(2026, 11, 1, 5, 30));
+        let second = SnapshotMeta::new("second-0130", crate::unix_from_civil(2026, 11, 1, 6, 30));
+        let later = SnapshotMeta::new("next-day", crate::unix_from_civil(2026, 11, 2, 12, 0));
+        let now = crate::unix_from_civil(2026, 12, 1, 0, 0);
+        // keep_daily=2 so the fall-back day bucket is in range
+        // and its winner is decided.
+        let two_daily = PrunePolicy {
+            keep_daily: 2,
+            ..policy
+        };
+        let plan = plan_prune_in_zone(&[first, second, later], &two_daily, now, us_east).unwrap();
+        let d = |id: &str| plan.decisions.iter().find(|d| d.snapshot_id == id).unwrap();
+        assert_eq!(d("first-0130").action, PruneAction::Prune);
+        assert_eq!(d("second-0130").action, PruneAction::Keep);
+        assert_eq!(d("next-day").action, PruneAction::Keep);
+
+        // Spring-forward 2026-03-08 is a 23-hour local day:
+        // 01:30 EST (06:30 UTC) and 03:30 EDT (07:30 UTC) share
+        // the local day, so one daily winner, not two.
+        let before = SnapshotMeta::new("before-gap", crate::unix_from_civil(2026, 3, 8, 6, 30));
+        let after = SnapshotMeta::new("after-gap", crate::unix_from_civil(2026, 3, 8, 7, 30));
+        let next = SnapshotMeta::new("mar-9", crate::unix_from_civil(2026, 3, 9, 12, 0));
+        let now = crate::unix_from_civil(2026, 4, 1, 0, 0);
+        let plan = plan_prune_in_zone(&[before, after, next], &two_daily, now, us_east).unwrap();
+        let d = |id: &str| plan.decisions.iter().find(|d| d.snapshot_id == id).unwrap();
+        assert_eq!(d("before-gap").action, PruneAction::Prune);
+        assert_eq!(d("after-gap").action, PruneAction::Keep);
+    }
+
+    #[test]
+    fn hostile_timestamps_and_zones_never_panic() {
+        let us_east = TimeZone::parse("us:-05:00").unwrap();
+        let policy = PrunePolicy {
+            max_prune_percent: 100,
+            ..PrunePolicy::default()
+        };
+        // u64::MAX created/now under a DST zone: calendar math
+        // must not overflow or wrap.
+        let snaps = vec![
+            SnapshotMeta::new("epoch", 0),
+            SnapshotMeta::new("max", u64::MAX),
+            SnapshotMeta::new("near-max", u64::MAX - 1),
+        ];
+        let plan = plan_prune_in_zone(&snaps, &policy, u64::MAX, us_east).unwrap();
+        assert_eq!(plan.decisions.len(), 3);
+        // Future-dated max vs a sane now: kept by protection.
+        let plan = plan_prune_in_zone(&snaps, &policy, NOW, us_east).unwrap();
+        assert_eq!(
+            plan.decisions
+                .iter()
+                .find(|d| d.snapshot_id == "max")
+                .unwrap()
+                .action,
+            PruneAction::Keep
+        );
+        // Epoch west of UTC is local 1969-12-31: its monthly
+        // bucket differs from a 1970-01-01 UTC snapshot's.
+        let west = TimeZone::Fixed { offset_mins: -720 };
+        assert_ne!(
+            month_bucket(west, 0),
+            month_bucket(TimeZone::Fixed { offset_mins: 0 }, 0)
+        );
+        assert_eq!(year_bucket(west, 0), 1969);
+        // Hostile zone offsets refused by name.
+        for zone in [
+            TimeZone::Fixed {
+                offset_mins: i32::MAX,
+            },
+            TimeZone::UsDst {
+                standard_mins: i32::MIN,
+            },
+            TimeZone::EuDst { standard_mins: 61 },
+            TimeZone::Fixed {
+                offset_mins: 14 * 60 + 15,
+            },
+        ] {
+            assert!(
+                plan_prune_in_zone(&snaps, &policy, NOW, zone).is_err(),
+                "{zone:?}"
+            );
+        }
+        // Planner offset mirrors the service layer across DST
+        // years (the i128 copy must not drift from the rules).
+        for zone in [us_east, TimeZone::parse("eu:+01:00").unwrap()] {
+            let mut t = crate::unix_from_civil(2024, 1, 1, 0, 0);
+            let end = crate::unix_from_civil(2031, 1, 1, 0, 0);
+            while t < end {
+                assert_eq!(
+                    zone_offset_mins_at(zone, t),
+                    zone.offset_mins_at(t) as i64,
+                    "{zone:?} at {t}"
+                );
+                t += 6 * 3_600;
+            }
+        }
     }
 }

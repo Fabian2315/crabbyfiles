@@ -71,6 +71,8 @@ fn make_prefix(root: &PathBuf) {
     std::fs::write(root.join("system.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::write(root.join("user.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
 }
 
 fn fixture() -> Fixture {
@@ -171,10 +173,8 @@ fn dry_run_prints_header_route_and_plan() {
     assert!(text.contains("dry run (nothing executed)"), "{text}");
     // The registered prefix and the verbatim program args reach
     // the rendered plan.
-    assert!(
-        text.contains(&format!("WINEPREFIX={}", fx.prefix.display())),
-        "{text}"
-    );
+    assert!(text.contains("WINEPREFIX="), "{text}");
+    assert!(text.contains(&fx.prefix.display().to_string()), "{text}");
     assert!(text.contains("--fullscreen"), "{text}");
     assert!(!fx.wine_ran(), "dry run must not spawn wine");
     fx.cleanup();

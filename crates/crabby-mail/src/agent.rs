@@ -60,7 +60,8 @@ use crate::sieve::{
 };
 use crate::threading::{plan_threads_from_messages, ThreadPlan, ThreadingConfig};
 use crate::{
-    Address, Attachment, ComposeDraft, FolderKind, MailStore, Message, OutboxEntry, SearchQuery,
+    Address, Attachment, ComposeDraft, FolderKind, JmapVacation, MailStore, Message, OutboxEntry,
+    OutgoingMessage, PendingJmapEdit, PendingVacation, QueuedMessage, SearchQuery,
 };
 
 /// Cap on rows returned by one read, so a single call cannot
@@ -223,6 +224,15 @@ pub struct CardDavPreview {
     pub truncated: bool,
 }
 
+fn parse_snooze_preset(name: &str, custom_unix: i64) -> crate::productivity::SnoozePreset {
+    match name {
+        "later_today" => crate::productivity::SnoozePreset::LaterToday,
+        "next_week" => crate::productivity::SnoozePreset::NextWeek,
+        "custom" => crate::productivity::SnoozePreset::Custom(custom_unix),
+        _ => crate::productivity::SnoozePreset::TomorrowMorning,
+    }
+}
+
 pub struct AgentApi {
     pub store: MailStore,
     /// OpenPGP keyring (Leap-15). Empty unless the host loads
@@ -230,6 +240,9 @@ pub struct AgentApi {
     /// keyring file or a passphrase itself, and secret-key
     /// export/generation are deliberately not agent verbs.
     pub keyring: Keyring,
+    /// Autocrypt peer state (Leap-30). Host-loaded; keys unverified, no private material.
+    pub autocrypt_peers: crate::pgp_surface::AutocryptPeers,
+    pub autocrypt_own_prefer_encrypt: bool,
     /// Drafts queued through this API, in queue order. Their
     /// messages also sit in the account Outbox folder, labelled
     /// queued; nothing here has been sent.
@@ -240,11 +253,27 @@ pub struct AgentApi {
     audit_dropped: usize,
 }
 
+/// Leap-24: cached JMAP VacationResponse state for one
+/// account. `known` is false when it was never fetched
+/// (never presented as disabled); `pending` is a queued
+/// update that has not reached the server yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VacationResponseView {
+    pub account_id: String,
+    pub is_jmap: bool,
+    pub known: bool,
+    pub vacation: Option<JmapVacation>,
+    pub fetched_unix: Option<i64>,
+    pub pending: Option<PendingVacation>,
+}
+
 impl AgentApi {
     pub fn new(store: MailStore, permissions: AgentPermissions) -> Self {
         Self {
             store,
             keyring: Keyring::new(),
+            autocrypt_peers: crate::pgp_surface::AutocryptPeers::new(),
+            autocrypt_own_prefer_encrypt: false,
             outbox: Vec::new(),
             permissions,
             next_draft: 1,
@@ -274,6 +303,16 @@ impl AgentApi {
     /// Attach a host-loaded OpenPGP keyring (builder).
     pub fn with_keyring(mut self, keyring: Keyring) -> Self {
         self.keyring = keyring;
+        self
+    }
+
+    pub fn with_autocrypt(
+        mut self,
+        peers: crate::pgp_surface::AutocryptPeers,
+        own_prefer_encrypt: bool,
+    ) -> Self {
+        self.autocrypt_peers = peers;
+        self.autocrypt_own_prefer_encrypt = own_prefer_encrypt;
         self
     }
 
@@ -1446,6 +1485,69 @@ impl AgentApi {
         }
     }
 
+    /// Interpret a caller-supplied IMAP capability list (and
+    /// ENABLE-confirmed set) as a session profile: rev1/rev2
+    /// state, folded-in extensions, REPLACE availability and
+    /// RFC 9738 limits with a batch plan for `batch_total`
+    /// messages at the caller's chunk size. Stateless and
+    /// read-only: no server is contacted and this facade
+    /// holds no credentials; the capability text is bounded
+    /// and never echoed back verbatim.
+    pub fn plan_imap_session(
+        &mut self,
+        capabilities: &str,
+        enabled: &str,
+        batch_total: usize,
+        chunk: usize,
+        now: i64,
+    ) -> Result<crate::imap_rev2::ImapSessionProfile, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_imap_session",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if capabilities.len() > 8192 || enabled.len() > 2048 {
+            let msg = "capability text exceeds the plan_imap_session bound".to_string();
+            self.log(
+                now,
+                "plan_imap_session",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let caps: Vec<String> = capabilities
+            .split_whitespace()
+            .take(256)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let enabled: Vec<String> = enabled
+            .split_whitespace()
+            .take(64)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let profile = crate::imap_rev2::session_profile(&caps, &enabled);
+        let batches = profile.limits.plan_batches(
+            crate::imap_rev2::LimitKind::Save,
+            batch_total,
+            chunk.max(1),
+        );
+        self.log(
+            now,
+            "plan_imap_session",
+            format!("{}; save batches {:?}", profile.summary(), batches),
+            true,
+            "read-only plan",
+        );
+        Ok(profile)
+    }
+
     /// Server-reported mailbox quota (Leap-15): the snapshots
     /// the sync cycle last fetched (RFC 2087/9208), with
     /// pressure and staleness in each summary. Read-only and
@@ -1486,6 +1588,2225 @@ impl AgentApi {
         };
         self.log(now, "mailbox_quota", detail, true, "read-only report");
         Ok(snapshots)
+    }
+
+    /// Leap-24: cached JMAP VacationResponse singleton
+    /// (last fetched by a sync cycle or dialog refresh)
+    /// plus any queued update. Read-only and audited;
+    /// `known: false` means never fetched, never assumed
+    /// disabled. This facade holds no transport, so it
+    /// cannot fetch live.
+    pub fn vacation_response(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<VacationResponseView, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "vacation_response",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let account = self.store.account(account_id);
+        let jmap = account.and_then(|a| a.jmap.as_ref());
+        let view = VacationResponseView {
+            account_id: account_id.to_string(),
+            is_jmap: jmap.is_some(),
+            known: jmap.is_some_and(|j| j.vacation.is_some()),
+            vacation: jmap.and_then(|j| j.vacation.clone()),
+            fetched_unix: jmap.and_then(|j| j.vacation_fetched_unix),
+            pending: self
+                .store
+                .pending_vacation
+                .iter()
+                .find(|p| p.account_id == account_id)
+                .cloned(),
+        };
+        let detail = match (&view.vacation, &view.pending) {
+            (Some(v), Some(_)) => format!("{}; update queued, not applied", v.summary()),
+            (Some(v), None) => v.summary(),
+            (None, Some(_)) => "vacation response never fetched; update queued, not applied".into(),
+            (None, None) => {
+                if view.is_jmap {
+                    "vacation response unknown for this account (never fetched)".into()
+                } else {
+                    "not a JMAP account; no VacationResponse".into()
+                }
+            }
+        };
+        self.log(now, "vacation_response", detail, true, "read-only report");
+        Ok(view)
+    }
+
+    /// Leap-24: queue a VacationResponse update for the
+    /// next JMAP sync cycle. Needs `can_send` (it changes
+    /// what the server sends on the user's behalf) and
+    /// always explicit confirmation. The update is queued,
+    /// never reported applied; the sync cycle pushes it
+    /// with `ifInState` and names conflicts. Returns the
+    /// previously queued update so the caller can undo.
+    pub fn queue_vacation_response(
+        &mut self,
+        account_id: &str,
+        vacation: JmapVacation,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Option<PendingVacation>, String> {
+        let refuse = |api: &mut Self, msg: String| -> String {
+            api.log(
+                now,
+                "queue_vacation_response",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if !self.permissions.can_send {
+            return Err(refuse(
+                self,
+                "permission denied: changing the vacation reply needs the send grant".into(),
+            ));
+        }
+        if !confirmed {
+            return Err(refuse(
+                self,
+                "confirmation required: queueing a vacation reply change always confirms".into(),
+            ));
+        }
+        let Some(account) = self.store.account(account_id) else {
+            return Err(refuse(self, format!("unknown account {account_id}")));
+        };
+        if account.jmap.is_none() {
+            return Err(refuse(
+                self,
+                "not a JMAP account; VacationResponse is unavailable (local vacation rules are separate)".into(),
+            ));
+        }
+        if vacation.enabled
+            && vacation
+                .text_body
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
+            && vacation
+                .html_body
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(refuse(
+                self,
+                "vacation reply is enabled but has no message body".into(),
+            ));
+        }
+        if let (Some(from), Some(to)) = (&vacation.from_date, &vacation.to_date) {
+            if to <= from {
+                return Err(refuse(
+                    self,
+                    "vacation toDate must be after fromDate".into(),
+                ));
+            }
+        }
+        let summary = vacation.summary();
+        let previous = self
+            .store
+            .queue_vacation_response(account_id, vacation, now);
+        self.log(
+            now,
+            "queue_vacation_response",
+            format!("{summary}; queued for the next JMAP sync, not applied"),
+            true,
+            "cancel or replace the queued update",
+        );
+        Ok(previous)
+    }
+
+    /// Leap-24: queued local flag/move/delete edits on
+    /// JMAP mail that have not reached the server yet,
+    /// with attempt counts and last named failure/conflict.
+    /// Read-only and audited.
+    pub fn pending_jmap_edits(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<Vec<PendingJmapEdit>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "pending_jmap_edits",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let edits: Vec<PendingJmapEdit> = self
+            .store
+            .pending_jmap_edits_for(account_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.log(
+            now,
+            "pending_jmap_edits",
+            format!(
+                "{} pending JMAP edit(s) for account {account_id}",
+                edits.len()
+            ),
+            true,
+            "read-only report",
+        );
+        Ok(edits)
+    }
+
+    /// Leap-25: the HTTPS host-pinned autodiscovery plan
+    /// for an address (autoconfig + Autodiscover candidates,
+    /// SRV names listed; live SRV lookup is GUI-only). Stateless, no
+    /// network, no credentials; audited because the address
+    /// is personal data.
+    pub fn autodiscovery_plan(
+        &mut self,
+        email: &str,
+        now: i64,
+    ) -> Result<crate::autodiscovery::DiscoveryPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "autodiscovery_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        match crate::autodiscovery::plan_discovery(email) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "autodiscovery_plan",
+                    format!(
+                        "{} candidates for domain {}",
+                        plan.candidates.len(),
+                        plan.domain
+                    ),
+                    true,
+                    "read-only plan; nothing contacted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "autodiscovery_plan",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Leap-25: parse a supplied autoconfig or Autodiscover
+    /// document (stateless; the facade has no transport, so
+    /// live discovery stays in the GUI account dialog).
+    /// `source` is "autoconfig" or "autodiscover". A
+    /// redirect document is reported as an error naming the
+    /// redirect, never followed here.
+    pub fn parse_discovery_document(
+        &mut self,
+        source: &str,
+        email: &str,
+        document: &str,
+        now: i64,
+    ) -> Result<crate::autodiscovery::DiscoveryResult, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "parse_discovery_document",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let parsed = match source {
+            "autoconfig" => crate::autodiscovery::parse_autoconfig(
+                document.as_bytes(),
+                email,
+                "supplied document",
+            ),
+            "autodiscover" => match crate::autodiscovery::parse_autodiscover(
+                document.as_bytes(),
+                email,
+                "supplied document",
+            ) {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(crate::autodiscovery::AutodiscoverRedirect::Address(addr))) => Err(format!(
+                    "Autodiscover redirectAddr to {addr}; not followed by this facade"
+                )),
+                Ok(Err(crate::autodiscovery::AutodiscoverRedirect::Url(url))) => Err(format!(
+                    "Autodiscover redirectUrl to {url}; not followed by this facade"
+                )),
+                Err(e) => Err(e),
+            },
+            other => Err(format!(
+                "unknown discovery source {other:?}; use autoconfig or autodiscover"
+            )),
+        };
+        match &parsed {
+            Ok(result) => self.log(
+                now,
+                "parse_discovery_document",
+                format!(
+                    "{} server(s) from {}",
+                    result.servers.len(),
+                    result.source.label()
+                ),
+                true,
+                "read-only parse; nothing contacted or saved",
+            ),
+            Err(e) => self.log(
+                now,
+                "parse_discovery_document",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            ),
+        }
+        parsed
+    }
+
+    /// URLAUTH (RFC 4467) minting plan: validate a GENURLAUTH
+    /// rump + mechanism and report the access/expiry warnings
+    /// a human should see before a pawn ticket is created.
+    /// Stateless and read-gated; nothing is minted, contacted,
+    /// or stored, and the audit entry carries only the
+    /// redacted rump. Bus catalog wiring is owed outside this
+    /// crate, like the other stateless planners.
+    pub fn plan_urlauth(
+        &mut self,
+        rump_url: &str,
+        mechanism: &str,
+        now: i64,
+    ) -> Result<crate::imap_urlauth::UrlAuthPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_urlauth",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        match crate::imap_urlauth::plan_urlauth(rump_url, mechanism, now) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_urlauth",
+                    format!(
+                        "access {} via {}, {} warning(s), rump {}",
+                        plan.access.as_str(),
+                        plan.mechanism,
+                        plan.warnings.len(),
+                        plan.redacted_rump
+                    ),
+                    true,
+                    "read-only plan; nothing minted or contacted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                let e = e.to_string();
+                self.log(
+                    now,
+                    "plan_urlauth",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    // ---------- Leap-26 contacts / delivery / ARC / CardDAV ----------
+
+    /// Search the persisted address book. Contact addresses
+    /// and phones are personal data: read-gated and audited
+    /// (audit carries counts only, never addresses).
+    pub fn search_contacts(
+        &mut self,
+        query: &str,
+        now: i64,
+    ) -> Result<Vec<crate::contacts::Contact>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "search_contacts",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if query.chars().count() > 512 {
+            return Err("contact search query too long (max 512 characters)".into());
+        }
+        let hits: Vec<crate::contacts::Contact> = self
+            .store
+            .address_book
+            .search(query)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .cloned()
+            .collect();
+        self.log(
+            now,
+            "search_contacts",
+            format!("{} contact(s) returned", hits.len()),
+            true,
+            "read-only",
+        );
+        Ok(hits)
+    }
+
+    /// Add a contact (control-gated). Duplicate e-mail is
+    /// refused by the address book, never merged silently.
+    /// Returns the stored contact (with its assigned id) so
+    /// the host can undo by deleting it.
+    pub fn add_contact(
+        &mut self,
+        contact: crate::contacts::Contact,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::contacts::Contact, String> {
+        self.gate("add_contact", confirmed, now)?;
+        match self.store.address_book.add(contact, now) {
+            Ok(id) => {
+                let stored = self
+                    .store
+                    .address_book
+                    .contact(&id)
+                    .cloned()
+                    .expect("just added");
+                self.log(
+                    now,
+                    "add_contact",
+                    format!("contact {id} added"),
+                    true,
+                    "delete the contact to undo",
+                );
+                Ok(stored)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(
+                    now,
+                    "add_contact",
+                    "refused: invalid or duplicate contact".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    /// Replace a contact (control-gated). Returns the
+    /// previous contact for undo.
+    pub fn update_contact(
+        &mut self,
+        contact: crate::contacts::Contact,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::contacts::Contact, String> {
+        self.gate("update_contact", confirmed, now)?;
+        let previous = self.store.address_book.contact(&contact.id).cloned();
+        let Some(previous) = previous else {
+            let msg = format!("no contact {}", contact.id);
+            self.log(
+                now,
+                "update_contact",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        match self.store.address_book.update(contact, now) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "update_contact",
+                    format!("contact {} updated", previous.id),
+                    true,
+                    "restore the previous contact to undo",
+                );
+                Ok(previous)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(
+                    now,
+                    "update_contact",
+                    "refused: invalid or duplicate contact".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    /// Delete a contact. Always confirms, even when the host
+    /// disabled confirmation for ordinary control actions.
+    /// Returns the deleted contact for undo.
+    pub fn delete_contact(
+        &mut self,
+        id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::contacts::Contact, String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "delete_contact",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "delete_contact",
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        let Some(existing) = self.store.address_book.contact(id).cloned() else {
+            let msg = format!("no contact {id}");
+            self.log(
+                now,
+                "delete_contact",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        self.store.address_book.remove(id);
+        self.log(
+            now,
+            "delete_contact",
+            format!("contact {id} deleted"),
+            true,
+            "re-add the returned contact to undo",
+        );
+        Ok(existing)
+    }
+
+    /// DSN/MDN delivery reports for an account (Leap-26
+    /// delivery center). Recipient addresses ride along, so
+    /// this is read-gated and audited with counts only.
+    /// Nothing is resent, suppressed, or deleted.
+    pub fn delivery_reports(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<Vec<crate::delivery::DeliveryReport>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "delivery_reports",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !self.store.accounts.iter().any(|a| a.id == account_id) {
+            let msg = format!("no account with id {account_id}");
+            self.log(
+                now,
+                "delivery_reports",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let reports: Vec<_> = crate::delivery::delivery_reports(&self.store, account_id)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .collect();
+        self.log(
+            now,
+            "delivery_reports",
+            format!("{} delivery report(s) listed", reports.len()),
+            true,
+            "read-only; nothing resent",
+        );
+        Ok(reports)
+    }
+
+    /// ARC chain assessment for one message (Leap-26).
+    /// Structural only: signatures are not cryptographically
+    /// verified and a valid chain is never authentication.
+    /// `None` when the message carried no ARC headers.
+    pub fn arc_assessment(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<crate::delivery::ArcAssessment>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "arc_assessment",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let Some(message) = self.store.message(id) else {
+            let msg = format!("no message with id {id}");
+            self.log(
+                now,
+                "arc_assessment",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let assessment = crate::delivery::assess_arc(message);
+        self.log(
+            now,
+            "arc_assessment",
+            format!(
+                "message {id}: {}",
+                if assessment.is_some() {
+                    "ARC chain assessed (structural only)"
+                } else {
+                    "no ARC headers"
+                }
+            ),
+            true,
+            "read-only",
+        );
+        Ok(assessment)
+    }
+
+    /// Cryptographic ARC verification (Leap-27, RFC 8617)
+    /// over caller-supplied raw message bytes. Stored mail
+    /// has no raw bytes, so this never upgrades the
+    /// structural `arc_assessment`. TXT records come from
+    /// the caller, or from system DNS only when
+    /// `fetch_dns` is explicitly set (unauthenticated DNS;
+    /// no DNSSEC). Audit records verdict + counts only,
+    /// never message content.
+    pub fn arc_verify(
+        &mut self,
+        raw_message: &[u8],
+        txt_records: &std::collections::BTreeMap<String, String>,
+        fetch_dns: bool,
+        now: i64,
+    ) -> Result<crate::arc_verify::ArcCryptoReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "arc_verify",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if raw_message.len() > crate::arc_verify::MAX_ARC_VERIFY_MESSAGE_BYTES {
+            let msg = "raw message exceeds the ARC verification size cap".to_string();
+            self.log(
+                now,
+                "arc_verify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let mut records = txt_records.clone();
+        let mut dns_note = String::new();
+        if fetch_dns {
+            use crate::srv::TxtResolver;
+            let resolver = crate::srv::SystemSrvResolver::default();
+            for name in crate::arc_verify::arc_key_names(raw_message) {
+                if records.contains_key(&name) {
+                    continue;
+                }
+                match resolver.lookup_txt(&name) {
+                    Ok(found) => {
+                        if let Some(record) = found.into_iter().next() {
+                            records.insert(name, record);
+                        }
+                    }
+                    Err(e) => dns_note = format!("; DNS lookup failed: {e}"),
+                }
+            }
+        }
+        let mut report = crate::arc_verify::verify_arc_chain(raw_message, &records);
+        if !dns_note.is_empty() {
+            report
+                .warnings
+                .push(dns_note.trim_start_matches("; ").to_string());
+        }
+        self.log(
+            now,
+            "arc_verify",
+            format!(
+                "ARC verdict {} ({} instance check(s), {} key record(s){})",
+                report.verdict.as_str(),
+                report.instances.len(),
+                records.len(),
+                if fetch_dns { ", DNS fetched" } else { "" }
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
+    /// Cryptographic DKIM verification (Leap-28, RFC 6376)
+    /// over caller-supplied raw bytes, mirroring `arc_verify`:
+    /// keys caller-supplied or DNS only on explicit request
+    /// (unauthenticated DNS, no DNSSEC), alignment with From
+    /// reported separately from signature validity, audit
+    /// records verdict + counts only.
+    pub fn dkim_verify(
+        &mut self,
+        raw_message: &[u8],
+        txt_records: &std::collections::BTreeMap<String, String>,
+        fetch_dns: bool,
+        now: i64,
+    ) -> Result<crate::dkim_verify::DkimReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "dkim_verify",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if raw_message.len() > crate::arc_verify::MAX_ARC_VERIFY_MESSAGE_BYTES {
+            let msg = "raw message exceeds the DKIM verification size cap".to_string();
+            self.log(
+                now,
+                "dkim_verify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let mut records = txt_records.clone();
+        let mut dns_note = String::new();
+        if fetch_dns {
+            use crate::srv::TxtResolver;
+            let resolver = crate::srv::SystemSrvResolver::default();
+            for name in crate::dkim_verify::dkim_key_names(raw_message) {
+                if records.contains_key(&name) {
+                    continue;
+                }
+                match resolver.lookup_txt(&name) {
+                    Ok(found) => {
+                        if let Some(record) = found.into_iter().next() {
+                            records.insert(name, record);
+                        }
+                    }
+                    Err(e) => dns_note = format!("DNS lookup failed: {e}"),
+                }
+            }
+        }
+        let mut report = crate::dkim_verify::verify_dkim(raw_message, &records, now);
+        if !dns_note.is_empty() {
+            report.warnings.push(dns_note);
+        }
+        self.log(
+            now,
+            "dkim_verify",
+            format!(
+                "DKIM verdict {} ({} signature(s), {} key record(s){})",
+                report.verdict.as_str(),
+                report.signatures.len(),
+                records.len(),
+                if fetch_dns { ", DNS fetched" } else { "" }
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
+    /// Decode a TNEF (winmail.dat) part supplied by the
+    /// caller (Leap-28). Read-only: extracted attachments are
+    /// summarised, never written to disk or imported here.
+    pub fn tnef_inspect(
+        &mut self,
+        data: &[u8],
+        now: i64,
+    ) -> Result<crate::tnef::TnefMessage, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "tnef_inspect",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let decoded = crate::tnef::decode_tnef(data).map_err(|e| {
+            self.log(
+                now,
+                "tnef_inspect",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "tnef_inspect",
+            format!(
+                "TNEF decoded ({} attachment(s), {} warning(s))",
+                decoded.attachments.len(),
+                decoded.warnings.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(decoded)
+    }
+
+    /// Assess S/MIME CMS bytes supplied by the caller
+    /// (Leap-28): structure, certificate summaries, and
+    /// signature verification against embedded certificates.
+    /// Chain trust is never claimed; encrypted data is
+    /// summarised, never decrypted (no private key held).
+    pub fn smime_assess(
+        &mut self,
+        der: &[u8],
+        detached_content: Option<&[u8]>,
+        now: i64,
+    ) -> Result<crate::smime::SmimeReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smime_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let report = crate::smime::assess_smime(der, detached_content, now).map_err(|e| {
+            self.log(
+                now,
+                "smime_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "smime_assess",
+            format!(
+                "S/MIME {} assessed ({} signer(s), {} certificate(s), {} recipient(s))",
+                report.kind.as_str(),
+                report.signers.len(),
+                report.certificates.len(),
+                report.recipients.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
+    /// ManageSieve authentication plan (Leap-29, RFC 5804)
+    /// from a caller-supplied CAPABILITY/banner text and a
+    /// channel description (`tls`, `starttls_available`,
+    /// `plain_loopback`, `plain_remote`). Plan only: no
+    /// server is contacted, no credential is accepted,
+    /// stored, or logged; PLAIN/LOGIN are refused over
+    /// plaintext remote channels.
+    pub fn managesieve_plan(
+        &mut self,
+        capability_text: &str,
+        channel: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::sieve::ManageSieveCaps,
+            crate::managesieve_client::AuthPlan,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "managesieve_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let channel = match channel {
+            "tls" => crate::managesieve_client::ChannelSecurity::Tls,
+            "starttls_available" => crate::managesieve_client::ChannelSecurity::StartTlsAvailable,
+            "plain_loopback" => crate::managesieve_client::ChannelSecurity::PlainLoopback,
+            "plain_remote" => crate::managesieve_client::ChannelSecurity::PlainRemote,
+            other => {
+                let msg = format!(
+                    "unknown channel {other:?} (want tls|starttls_available|plain_loopback|plain_remote)"
+                );
+                self.log(
+                    now,
+                    "managesieve_plan",
+                    format!("refused: {msg}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(msg);
+            }
+        };
+        let caps = crate::sieve::parse_managesieve_capabilities(capability_text);
+        let plan =
+            crate::managesieve_client::plan_managesieve_auth(&caps, channel).map_err(|e| {
+                self.log(
+                    now,
+                    "managesieve_plan",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "managesieve_plan",
+            format!(
+                "ManageSieve {} planned over {} ({} step(s)); nothing contacted, no credential held",
+                plan.mechanism,
+                channel.as_str(),
+                plan.steps.len()
+            ),
+            true,
+            "read-only plan",
+        );
+        Ok((caps, plan))
+    }
+
+    /// Parse a caller-supplied ManageSieve reply (Leap-29):
+    /// capabilities, LISTSCRIPTS rows with the active badge,
+    /// and the final OK/NO/BYE classification. Read-only;
+    /// script bodies in literals are not returned.
+    pub fn managesieve_parse(
+        &mut self,
+        text: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::sieve::ManageSieveCaps,
+            Vec<crate::sieve::ManageSieveScriptInfo>,
+            Option<crate::sieve::ManageSieveResponse>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "managesieve_parse",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if text.len() > crate::managesieve_client::MAX_MANAGESIEVE_LITERAL_BYTES {
+            let msg = "ManageSieve reply exceeds the parse size cap".to_string();
+            self.log(
+                now,
+                "managesieve_parse",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let caps = crate::sieve::parse_managesieve_capabilities(text);
+        let scripts = crate::sieve::parse_managesieve_listscripts(text);
+        let response = text
+            .lines()
+            .rev()
+            .find_map(crate::sieve::parse_managesieve_response);
+        self.log(
+            now,
+            "managesieve_parse",
+            format!(
+                "ManageSieve reply parsed ({} script(s), {} SASL mechanism(s))",
+                scripts.len(),
+                caps.sasl.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok((caps, scripts, response))
+    }
+
+    /// Conversation grouping (Leap-29): flattened threaded
+    /// rows with depth and unread/flagged/attachment rollups
+    /// over one folder or the whole store, using the
+    /// persisted collapse state. Read-only; headers/metadata
+    /// only, never bodies.
+    pub fn thread_grouping(
+        &mut self,
+        folder_id: Option<&str>,
+        now: i64,
+    ) -> Result<crate::thread_view::ThreadView, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "thread_grouping",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let messages: Vec<&Message> = self
+            .store
+            .messages
+            .iter()
+            .filter(|m| folder_id.is_none_or(|f| m.folder_id == f))
+            .collect();
+        let view = crate::thread_view::build_thread_view(&messages, &self.store.conversation_view);
+        self.log(
+            now,
+            "thread_grouping",
+            view.summary.clone(),
+            true,
+            "read-only",
+        );
+        Ok(view)
+    }
+
+    /// Duplicate assessment (Leap-29): exact Message-ID and
+    /// near-duplicate (subject+sender+body hash) groups with
+    /// a keep recommendation. Assess-only: nothing is moved
+    /// or deleted by this verb; the GUI review dialog owns
+    /// the confirmed move-to-Trash plan.
+    pub fn duplicate_assess(
+        &mut self,
+        folder_id: Option<&str>,
+        now: i64,
+    ) -> Result<crate::duplicates::DuplicateReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "duplicate_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let messages: Vec<Message> = self
+            .store
+            .messages
+            .iter()
+            .filter(|m| folder_id.is_none_or(|f| m.folder_id == f))
+            .cloned()
+            .collect();
+        let report = crate::duplicates::detect_duplicates(&messages);
+        self.log(
+            now,
+            "duplicate_assess",
+            report.summary(),
+            true,
+            "read-only assessment; nothing deleted",
+        );
+        Ok(report)
+    }
+
+    /// Mailing-list assessment (Leap-30, RFC 2369/2919/8058):
+    /// List-Id/Post/Help/Subscribe/Unsubscribe targets with
+    /// per-action plans and the exact one-click POST plan.
+    /// Assess/plan only: nothing is fetched, followed, posted,
+    /// or unsubscribed by this verb; the GUI confirm dialog
+    /// owns any live send.
+    pub fn mailing_list_assess(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::leap30::MailingListInfo,
+            Vec<crate::leap30::ListActionPlan>,
+            Option<crate::leap30::OneClickPlan>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailing_list_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let msg = self
+            .store
+            .message(id)
+            .cloned()
+            .ok_or_else(|| format!("no message {id}"))?;
+        let info = crate::leap30::assess_mailing_list(&msg);
+        let plans = crate::leap30::list_action_plans(&info);
+        let one_click = crate::leap30::plan_one_click_unsubscribe(&info);
+        self.log(
+            now,
+            "mailing_list_assess",
+            format!(
+                "{} ({} plan(s); nothing fetched or sent)",
+                info.summary(),
+                plans.len()
+            ),
+            true,
+            "read-only assessment",
+        );
+        Ok((info, plans, one_click))
+    }
+
+    /// Autocrypt readiness (Leap-30): per-recipient peer
+    /// state (mutual/nopreference/gossip-only/stale/missing),
+    /// freshness, usable-key check, and the Level 1
+    /// recommendation. Assess only; harvested keys are
+    /// unverified and no private key material is held here.
+    pub fn autocrypt_assess(
+        &mut self,
+        recipients: &[String],
+        now: i64,
+    ) -> Result<crate::leap30::AutocryptReadiness, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "autocrypt_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let readiness = crate::leap30::assess_autocrypt_readiness(
+            recipients,
+            self.autocrypt_own_prefer_encrypt,
+            &self.keyring,
+            &self.autocrypt_peers,
+            now,
+        );
+        self.log(
+            now,
+            "autocrypt_assess",
+            readiness.summary(),
+            true,
+            "read-only assessment",
+        );
+        Ok(readiness)
+    }
+
+    /// Compose crypto plan (Leap-30): per-recipient PGP /
+    /// S/MIME readiness matrix, sign-only vs encrypt+sign
+    /// decision, plaintext-downgrade recipients, and the
+    /// subject-protection header plan. Plan only: any
+    /// send-affecting change is always-confirm in the GUI,
+    /// and S/MIME compose is labelled plan-only.
+    pub fn compose_crypto_plan(
+        &mut self,
+        recipients: &[String],
+        want_sign: bool,
+        want_encrypt: bool,
+        protect_subject: bool,
+        subject: &str,
+        now: i64,
+    ) -> Result<crate::leap30::ComposeCryptoPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "compose_crypto_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        // Leap-31: real certificate-store state feeds readiness.
+        let smime_certs = self.store.cert_store.readiness_inputs(recipients, now);
+        let rows = crate::leap30::compose_crypto_inputs(
+            recipients,
+            &self.keyring,
+            &self.autocrypt_peers,
+            &smime_certs,
+            now,
+        );
+        let own_signing_ready = self
+            .keyring
+            .keys
+            .iter()
+            .any(|k| k.trust == crate::openpgp::KeyTrust::Own && k.has_secret());
+        let plan = crate::leap30::plan_compose_crypto(
+            rows,
+            want_sign,
+            want_encrypt,
+            own_signing_ready,
+            subject,
+            protect_subject,
+            &[],
+        );
+        self.log(
+            now,
+            "compose_crypto_plan",
+            plan.summary(),
+            true,
+            "read-only plan; nothing signed, encrypted, or sent",
+        );
+        Ok(plan)
+    }
+
+    /// S/MIME certificate list (Leap-31): public certs only,
+    /// validity/usage summaries. Assess/list only.
+    pub fn smime_cert_list(&mut self, now: i64) -> Result<Vec<crate::leap31::StoredCert>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smime_cert_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.store.cert_store.certs.clone();
+        self.log(
+            now,
+            "smime_cert_list",
+            self.store.cert_store.summary(now),
+            true,
+            "read-only list; public certificates only",
+        );
+        Ok(out)
+    }
+
+    /// S/MIME certificate assessment for an address/purpose
+    /// plus the compose signing plan (Leap-31). Assess only;
+    /// chain trust is never claimed and live signing names
+    /// the missing keychain binding when unbound.
+    pub fn smime_cert_assess(
+        &mut self,
+        email: &str,
+        purpose: &str,
+        now: i64,
+    ) -> Result<
+        (
+            Option<crate::leap31::StoredCert>,
+            Vec<String>,
+            crate::leap31::CmsSignedPlan,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smime_cert_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let purpose = match purpose {
+            "encrypt" => crate::leap31::CertPurpose::Encrypt,
+            _ => crate::leap31::CertPurpose::Sign,
+        };
+        let cert = self.store.cert_store.lookup(email, purpose, now).cloned();
+        let warnings = cert
+            .as_ref()
+            .map(|c| c.warnings(purpose, now))
+            .unwrap_or_else(|| vec![format!("no certificate in the store for {email}")]);
+        let plan =
+            crate::leap31::plan_smime_signing(&self.store.cert_store, email, false, false, now);
+        self.log(
+            now,
+            "smime_cert_assess",
+            plan.summary(),
+            true,
+            "read-only assessment; chain not validated",
+        );
+        Ok((cert, warnings, plan))
+    }
+
+    /// Import public S/MIME certificates from PEM text
+    /// (Leap-31). Always-confirm (destructive class at the
+    /// bus). Private-key blocks are refused by the model;
+    /// nothing private is ever stored or logged.
+    pub fn smime_cert_import(
+        &mut self,
+        pem_text: &str,
+        identity_email: &str,
+        keychain_handle: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("smime_cert_import", confirmed, now)?;
+        let identity = if identity_email.trim().is_empty() {
+            None
+        } else {
+            Some(identity_email)
+        };
+        let handle = if keychain_handle.trim().is_empty() {
+            None
+        } else {
+            Some(keychain_handle)
+        };
+        let certs = crate::leap31::import_certificates(pem_text.as_bytes(), identity, handle, now)
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "smime_cert_import",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        let added = self.store.cert_store.add(certs).map_err(|e| {
+            self.log(
+                now,
+                "smime_cert_import",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "smime_cert_import",
+            format!("imported {added} public certificate(s)"),
+            true,
+            "remove the certificate to undo",
+        );
+        Ok(added)
+    }
+
+    /// Remove a certificate by fingerprint (Leap-31).
+    /// Always-confirm.
+    pub fn smime_cert_remove(
+        &mut self,
+        fingerprint: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("smime_cert_remove", confirmed, now)?;
+        let removed = self.store.cert_store.remove(fingerprint);
+        self.log(
+            now,
+            "smime_cert_remove",
+            format!("removed={removed} fingerprint {fingerprint}"),
+            removed,
+            "re-import the public certificate to undo",
+        );
+        Ok(removed)
+    }
+
+    /// Canned-response template list (Leap-31). Read only.
+    pub fn template_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap31::CannedTemplate>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "template_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.store.template_library.templates.is_empty() {
+            self.store.template_library = crate::leap31::TemplateLibrary::builtins();
+        }
+        let out = self.store.template_library.templates.clone();
+        self.log(
+            now,
+            "template_list",
+            self.store.template_library.summary(),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Render-plan a template with sample values (Leap-31).
+    /// Plan only; inserting into a draft is a GUI action and
+    /// nothing is sent.
+    pub fn template_render_plan(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<crate::leap31::RenderedCanned, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "template_render_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.store.template_library.templates.is_empty() {
+            self.store.template_library = crate::leap31::TemplateLibrary::builtins();
+        }
+        let template = self
+            .store
+            .template_library
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("no template {id}"))?;
+        let rendered =
+            crate::leap31::render_template(&template, &crate::leap31::TemplateValues::sample());
+        self.log(
+            now,
+            "template_render_plan",
+            format!("rendered template {} with sample values", template.name),
+            true,
+            "plan only; nothing inserted or sent",
+        );
+        Ok(rendered)
+    }
+
+    /// Unified snooze + follow-up reminder assessment
+    /// (Leap-31), thread-aware via JWZ. Assess only.
+    pub fn reminder_assess(
+        &mut self,
+        now: i64,
+    ) -> Result<crate::leap31::ReminderAssessment, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "reminder_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let mine: Vec<String> = self
+            .store
+            .accounts
+            .iter()
+            .map(|a| a.email.clone())
+            .collect();
+        let refs: Vec<&str> = mine.iter().map(|s| s.as_str()).collect();
+        let assessment = crate::leap31::assess_reminders(
+            &self.store.messages,
+            &self.store.snoozed,
+            &self.store.follow_ups,
+            &refs,
+            now,
+        );
+        self.log(
+            now,
+            "reminder_assess",
+            assessment.summary(),
+            true,
+            "read-only assessment",
+        );
+        Ok(assessment)
+    }
+
+    /// Plan a snooze (Leap-31). Plan only.
+    pub fn snooze_plan(
+        &mut self,
+        message_id: &str,
+        preset: &str,
+        custom_unix: i64,
+        now: i64,
+    ) -> Result<(i64, String), String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "snooze_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.store.message(message_id).is_none() {
+            return Err(format!("no message {message_id}"));
+        }
+        let preset = parse_snooze_preset(preset, custom_unix);
+        let (_, until, label) = crate::leap31::plan_snooze(message_id, preset, now, 0);
+        self.log(
+            now,
+            "snooze_plan",
+            label.clone(),
+            true,
+            "plan only; nothing snoozed",
+        );
+        Ok((until, label))
+    }
+
+    /// Apply a snooze (Leap-31). Always-confirm; the message
+    /// leaves the inbox view and resurfaces with a badge.
+    pub fn snooze_apply(
+        &mut self,
+        message_id: &str,
+        preset: &str,
+        custom_unix: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<i64, String> {
+        self.gate("snooze_apply", confirmed, now)?;
+        if self.store.message(message_id).is_none() {
+            return Err(format!("no message {message_id}"));
+        }
+        let preset = parse_snooze_preset(preset, custom_unix);
+        let (_, until, label) = crate::leap31::plan_snooze(message_id, preset, now, 0);
+        self.store.snoozed.snooze(message_id, until);
+        self.log(now, "snooze_apply", label, true, "unsnooze to undo");
+        Ok(until)
+    }
+
+    /// Leap-32 contact groups list/assess (members,
+    /// reachable, birthday records from real contacts).
+    pub fn contact_group_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap32::GroupSummary>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "contact_group_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap32::group_summaries(&self.store.address_book);
+        self.log(
+            now,
+            "contact_group_list",
+            format!(
+                "{} group(s), {} contact date record(s)",
+                out.len(),
+                crate::leap32::contact_date_records(&self.store.address_book).len()
+            ),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 field-level contact merge plan. Plan only;
+    /// never auto-merge.
+    pub fn contact_merge_plan(
+        &mut self,
+        keep_id: &str,
+        other_id: &str,
+        now: i64,
+    ) -> Result<crate::leap32::MergePlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "contact_merge_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = crate::leap32::plan_contact_merge(&self.store.address_book, keep_id, other_id)?;
+        self.log(
+            now,
+            "contact_merge_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing merged",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 apply a contact merge. Always-confirm.
+    pub fn contact_merge_apply(
+        &mut self,
+        keep_id: &str,
+        other_id: &str,
+        take_other: &[String],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("contact_merge_apply", confirmed, now)?;
+        let plan = crate::leap32::plan_contact_merge(&self.store.address_book, keep_id, other_id)?;
+        let refs: Vec<&str> = take_other.iter().map(|s| s.as_str()).collect();
+        let id =
+            crate::leap32::apply_contact_merge(&mut self.store.address_book, &plan, &refs, now)?;
+        self.log(
+            now,
+            "contact_merge_apply",
+            plan.summary(),
+            true,
+            "re-import the merged-away vCard to undo",
+        );
+        Ok(id)
+    }
+
+    /// Leap-32 mailbox import dry-run (mbox/eml validation,
+    /// Message-ID dedupe, quarantine). Plan only.
+    pub fn mailbox_import_plan(
+        &mut self,
+        account_id: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<crate::leap32::ImportPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailbox_import_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let account = if account_id.trim().is_empty() {
+            self.store
+                .accounts
+                .first()
+                .map(|a| a.id.clone())
+                .ok_or("no account")?
+        } else {
+            account_id.to_string()
+        };
+        let plan = crate::leap32::plan_mailbox_import(&self.store, &account, text)?;
+        self.log(
+            now,
+            "mailbox_import_plan",
+            plan.summary(),
+            true,
+            "dry-run; nothing imported",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 confirmed mailbox import into a folder.
+    /// Always-confirm; no file writes (text in, store only).
+    pub fn mailbox_import_apply(
+        &mut self,
+        account_id: &str,
+        folder_id: &str,
+        text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize, usize), String> {
+        self.gate("mailbox_import_apply", confirmed, now)?;
+        let out =
+            crate::leap32::apply_mailbox_import(&mut self.store, account_id, folder_id, text, now)?;
+        self.log(
+            now,
+            "mailbox_import_apply",
+            format!(
+                "imported {}, duplicates {}, unparseable {}",
+                out.0, out.1, out.2
+            ),
+            true,
+            "delete imported messages to undo",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 export manifest plan for folder/thread/
+    /// selection. Manifest only; no file writes.
+    pub fn mailbox_export_plan(
+        &mut self,
+        scope: &str,
+        id: &str,
+        format: &str,
+        now: i64,
+    ) -> Result<crate::leap32::ExportManifest, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailbox_export_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let messages: Vec<&Message> = match scope {
+            "thread" => crate::leap32::thread_messages(&self.store, id),
+            "selection" => self.store.messages.iter().filter(|m| m.id == id).collect(),
+            _ => self.store.folder_messages(id),
+        };
+        let (manifest, _payload) = crate::leap32::plan_mailbox_export(scope, &messages, format);
+        self.log(
+            now,
+            "mailbox_export_plan",
+            manifest.summary(),
+            true,
+            "manifest only; no file written",
+        );
+        Ok(manifest)
+    }
+
+    /// Leap-32 smart-folder list with live counts.
+    pub fn smart_folder_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<(String, String, bool, usize)>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smart_folder_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out: Vec<(String, String, bool, usize)> = self
+            .store
+            .smart_folders
+            .folders
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.query_text.clone(),
+                    f.pinned,
+                    f.live_count(&self.store),
+                )
+            })
+            .collect();
+        self.log(
+            now,
+            "smart_folder_list",
+            self.store.smart_folders.summary(&self.store),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 assess one smart-folder query (validate +
+    /// live count). Assess only.
+    pub fn smart_folder_assess(
+        &mut self,
+        name: &str,
+        query: &str,
+        now: i64,
+    ) -> Result<(Vec<String>, usize), String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smart_folder_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let folder = crate::leap32::SmartFolder {
+            name: name.into(),
+            query_text: query.into(),
+            pinned: false,
+            builtin: false,
+        };
+        let problems = folder.validate();
+        let count = if problems.is_empty() {
+            folder.live_count(&self.store)
+        } else {
+            0
+        };
+        self.log(
+            now,
+            "smart_folder_assess",
+            format!(
+                "{name:?} {query:?}: {count} match(es), {} problem(s)",
+                problems.len()
+            ),
+            true,
+            "assess only; nothing saved",
+        );
+        Ok((problems, count))
+    }
+
+    /// Leap-32 redacted account diagnostics + connection
+    /// test plan. Assess only; credentials never shown.
+    pub fn account_diagnostics(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::leap32::AccountDiagnostics,
+            Vec<crate::leap32::ConnectionTestStep>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "account_diagnostics",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let account = if account_id.trim().is_empty() {
+            self.store
+                .accounts
+                .first()
+                .map(|a| a.id.clone())
+                .ok_or("no account")?
+        } else {
+            account_id.to_string()
+        };
+        let diag = crate::leap32::account_diagnostics(&self.store, &account, None, None, &[])?;
+        let steps = crate::leap32::connection_test_plan(&self.store, &account)?;
+        self.log(
+            now,
+            "account_diagnostics",
+            diag.summary(),
+            true,
+            "redacted assess only; no server contacted",
+        );
+        Ok((diag, steps))
+    }
+
+    /// Leap-33 validate smart-folder query text (error
+    /// names the bad operator). Assess only.
+    pub fn smart_query_validate(&mut self, query: &str, now: i64) -> Result<bool, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smart_query_validate",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let result = crate::leap33::validate_smart_query(query);
+        self.log(
+            now,
+            "smart_query_validate",
+            match &result {
+                Ok(()) => format!("query {query:?} valid"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "assess only; nothing saved",
+        );
+        result.map(|()| true)
+    }
+
+    /// Leap-33 list per-folder retention policies + legal
+    /// holds. Read only.
+    pub fn retention_policy_list(
+        &mut self,
+        now: i64,
+    ) -> Result<crate::leap33::FolderPolicyBook, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "retention_policy_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.store.folder_policies.clone();
+        self.log(
+            now,
+            "retention_policy_list",
+            out.summary(),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 retention dry-run (affected/exempt rows).
+    /// Plan only; nothing moved.
+    pub fn retention_dry_run(
+        &mut self,
+        now: i64,
+    ) -> Result<crate::leap33::RetentionDryRun, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "retention_dry_run",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let run = self.store.folder_policies.dry_run(&self.store, now);
+        self.log(
+            now,
+            "retention_dry_run",
+            run.summary(),
+            true,
+            "dry-run; nothing moved",
+        );
+        Ok(run)
+    }
+
+    /// Leap-33 confirmed retention apply (Archive/Trash
+    /// only, legal hold exempt, never permanent delete).
+    /// Always-confirm.
+    pub fn retention_apply(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize, usize), String> {
+        self.gate("retention_apply", confirmed, now)?;
+        let book = self.store.folder_policies.clone();
+        let out = book.apply(&mut self.store, now, true)?;
+        self.log(
+            now,
+            "retention_apply",
+            format!("archived {}, trashed {}, skipped {}", out.0, out.1, out.2),
+            true,
+            "move messages back to undo; nothing permanently deleted",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 message source/header inspection with
+    /// authentication summary (redacted copy available).
+    /// Sensitive read.
+    pub fn message_source_inspect(
+        &mut self,
+        message_id: &str,
+        now: i64,
+    ) -> Result<crate::leap33::SourceInspection, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "message_source_inspect",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let msg = self
+            .store
+            .message(message_id)
+            .ok_or_else(|| format!("no message {message_id}"))?;
+        let out = crate::leap33::inspect_message_source(msg);
+        self.log(
+            now,
+            "message_source_inspect",
+            out.summary(),
+            true,
+            "read-only inspection",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 print-preview plan (headers/body/attachments,
+    /// escaped HTML length). Plan only; no file writes.
+    pub fn print_preview_plan(
+        &mut self,
+        message_id: &str,
+        now: i64,
+    ) -> Result<crate::leap33::PrintPreview, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "print_preview_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let msg = self
+            .store
+            .message(message_id)
+            .ok_or_else(|| format!("no message {message_id}"))?;
+        let out = crate::leap33::print_preview(msg);
+        self.log(
+            now,
+            "print_preview_plan",
+            out.summary(),
+            true,
+            "plan only; nothing printed or written",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 list identities/signatures with crypto
+    /// readiness. Sensitive read; no private keys exist here.
+    pub fn identity_list(&mut self, now: i64) -> Result<Vec<crate::leap33::MailIdentity>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "identity_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.store.identities.identities.clone();
+        self.log(
+            now,
+            "identity_list",
+            self.store.identities.summary(),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 upsert an identity (validated JSON-shaped
+    /// fields). Always-confirm.
+    pub fn identity_upsert(
+        &mut self,
+        display_name: &str,
+        email: &str,
+        reply_to: &str,
+        signature_text: &str,
+        crypto_default: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("identity_upsert", confirmed, now)?;
+        let id = self.store.identities.upsert(crate::leap33::MailIdentity {
+            id: String::new(),
+            display_name: display_name.into(),
+            email: email.into(),
+            reply_to: if reply_to.trim().is_empty() {
+                None
+            } else {
+                Some(reply_to.into())
+            },
+            signature_name: "Default".into(),
+            signature_text: signature_text.into(),
+            crypto_default: crate::leap33::CryptoDefault::parse(crypto_default),
+            is_default: false,
+        })?;
+        self.log(
+            now,
+            "identity_upsert",
+            format!("identity {id} saved"),
+            true,
+            "remove the identity to undo",
+        );
+        Ok(id)
+    }
+
+    /// Leap-34 focused-inbox queue (explainable scores).
+    /// Sensitive read; snoozed mail hidden until due.
+    pub fn focus_queue(
+        &mut self,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::FocusRow>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "focus_queue",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::focus_queue(&self.store, now, limit);
+        self.log(
+            now,
+            "focus_queue",
+            format!("{} focus row(s)", out.len()),
+            true,
+            "read-only queue; scores list every reason",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 confirmed batch focus action (archive/flag/
+    /// snooze/mark-read; never delete). Always-confirm.
+    pub fn focus_batch_apply(
+        &mut self,
+        action: &str,
+        ids: &[String],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize), String> {
+        self.gate("focus_batch_apply", confirmed, now)?;
+        let action = crate::leap34::FocusAction::parse(action)?;
+        let out = crate::leap34::apply_focus_action(&mut self.store, action, ids, now);
+        self.log(
+            now,
+            "focus_batch_apply",
+            format!("{} {} done, {} skipped", action.as_str(), out.0, out.1),
+            true,
+            "archive moves only; nothing permanently deleted",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 waiting-on tracker: sent mail with no stored
+    /// reply. Nudge text only; nothing sent or queued.
+    pub fn waiting_on_list(
+        &mut self,
+        min_days: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::WaitingOn>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "waiting_on_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::waiting_on(&self.store, now, min_days);
+        self.log(
+            now,
+            "waiting_on_list",
+            format!("{} waiting-on row(s)", out.len()),
+            true,
+            "read only; absence of a stored reply, nudge drafted as text only",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 attachment audit (risky/disguised/large/
+    /// duplicate by name+size). Files never opened.
+    pub fn attachment_audit(&mut self, now: i64) -> Result<crate::leap34::AttachmentAudit, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "attachment_audit",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::attachment_audit(&self.store);
+        self.log(
+            now,
+            "attachment_audit",
+            out.summary(),
+            true,
+            "read only; name/size verdicts, nothing opened or deleted",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 per-folder growth forecast; quota ETA only
+    /// when a quota is recorded (never invented).
+    pub fn folder_forecast(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::FolderForecast>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "folder_forecast",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::folder_forecasts(&self.store, now, None);
+        self.log(
+            now,
+            "folder_forecast",
+            format!("{} folder forecast(s)", out.len()),
+            true,
+            "read only; 30-day stored-size extrapolation",
+        );
+        Ok(out)
+    }
+
+    /// CardDAV configuration status (Leap-26). Status only:
+    /// this facade holds no password and no transport, so
+    /// live sync stays in the GUI Contacts dialog. The
+    /// returned config never contains a password (none is
+    /// persisted anywhere).
+    pub fn carddav_status(
+        &mut self,
+        now: i64,
+    ) -> Result<Option<crate::carddav_sync::CardDavConfig>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "carddav_status",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let config = self.store.carddav.clone();
+        self.log(
+            now,
+            "carddav_status",
+            format!(
+                "CardDAV {} ({} contact(s) in the address book)",
+                if config.is_some() {
+                    "configured"
+                } else {
+                    "not configured"
+                },
+                self.store.address_book.contacts.len()
+            ),
+            true,
+            "read-only; no sync performed",
+        );
+        Ok(config)
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -1749,7 +4070,7 @@ impl AgentApi {
                 "Run the stored vacation auto-reply trigger over Inbox mail (queues to Outbox, never sends; idempotent via suppression ledger)",
                 p.can_send,
                 true,
-                send_reason,
+                send_reason.clone(),
             ),
             info(
                 "plan_deferral",
@@ -1795,7 +4116,49 @@ impl AgentApi {
             ),
             info(
                 "mailbox_quota",
-                "Server-reported IMAP quota snapshots (RFC 2087/9208) with pressure and staleness; empty means unknown, never assumed ok; no live fetch in this facade",
+                "Server-reported quota snapshots (IMAP RFC 2087/9208 and JMAP RFC 9425, fetched by sync) with pressure and staleness; empty means unknown, never assumed ok; no live fetch in this facade",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "vacation_response",
+                "Cached JMAP VacationResponse singleton plus any queued update; known=false means never fetched, never assumed disabled; no live fetch in this facade",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "queue_vacation_response",
+                "Queue a JMAP VacationResponse update for the next sync cycle (queued, not applied; conflicts named by sync)",
+                p.can_send,
+                true,
+                send_reason.clone(),
+            ),
+            info(
+                "pending_jmap_edits",
+                "Queued local flag/move/delete edits on JMAP mail awaiting Email/set push, with last named failure or conflict",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "autodiscovery_plan",
+                "HTTPS host-pinned account autodiscovery plan for an address (autoconfig + Autodiscover candidates; SRV names listed; live SRV lookup is GUI-only); no network, no credentials",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "parse_discovery_document",
+                "Parse a supplied Mozilla autoconfig or Microsoft Autodiscover document into ranked IMAP/SMTP servers with named warnings (plaintext/POP3 refused); stateless, redirects named not followed",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_urlauth",
+                "Plan IMAP URLAUTH (RFC 4467) authorized-URL minting for a rump URL: access/expiry warnings, redacted rump; stateless, nothing minted or contacted",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -1820,6 +4183,278 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "search_contacts",
+                "Search the persisted address book (names, e-mails, phones, groups; audited, counts only in audit)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "add_contact",
+                "Add a contact to the address book (duplicate e-mail refused, never merged silently)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "update_contact",
+                "Replace a contact in the address book (previous contact returned for undo)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_contact",
+                "Delete a contact from the address book (always confirms; deleted contact returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "delivery_reports",
+                "List DSN/MDN delivery reports for an account with per-recipient follow-ups (unmatched recipients flagged; nothing resent)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "arc_assessment",
+                "Assess a message's ARC chain structure (signatures not cryptographically verified; never authentication)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "arc_verify",
+                "Verify an ARC chain cryptographically over caller-supplied raw bytes (keys caller-supplied or DNS on request; no DNSSEC; pass is not trust)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "dkim_verify",
+                "Verify DKIM signatures cryptographically over caller-supplied raw bytes, with From alignment (keys caller-supplied or DNS on request; no DNSSEC; pass is not trust)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "tnef_inspect",
+                "Decode a caller-supplied TNEF winmail.dat part (attachments/body summarised; nothing imported or written)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smime_assess",
+                "Assess caller-supplied S/MIME CMS bytes (signature verification vs embedded certificates; chain not validated; encrypted data never decrypted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "managesieve_plan",
+                "Plan ManageSieve AUTHENTICATE (PLAIN/LOGIN) from caller-supplied capabilities and channel security; refused over plaintext remote; no credential accepted or server contacted",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "managesieve_parse",
+                "Parse a caller-supplied ManageSieve capability/LISTSCRIPTS/final-response reply (script bodies not returned)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "thread_grouping",
+                "Flattened conversation rows with depth and unread/flagged/attachment rollups for a folder or the whole store (metadata only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "duplicate_assess",
+                "Assess exact and near-duplicate message groups with a keep recommendation (assess-only; nothing moved or deleted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "mailing_list_assess",
+                "Assess RFC 2369/2919/8058 mailing-list headers with per-action plans and exact one-click POST plan; assess/plan only, nothing fetched, followed, posted, or unsubscribed",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "autocrypt_assess",
+                "Assess Autocrypt Level 1 peer readiness per recipient (mutual/nopreference/gossip-only/stale/missing, freshness, usable key); assess only, keys unverified",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "compose_crypto_plan",
+                "Plan compose crypto: per-recipient PGP/S-MIME readiness matrix, sign-only vs encrypt+sign, downgrade recipients, subject-protection header plan; plan only, send-affecting change always-confirm in GUI, S/MIME compose plan-only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smime_cert_list",
+                "List S/MIME public certificates in the store with validity and usage; assess/list only, private keys are never held",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smime_cert_assess",
+                "Assess the S/MIME certificate for an address and purpose plus the compose signing plan; assess only, chain not validated, missing keychain binding named",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smime_cert_import",
+                "Import public S/MIME certificates from PEM text; always-confirm, private-key blocks refused and never stored",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "smime_cert_remove",
+                "Remove an S/MIME public certificate by fingerprint; always-confirm",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "template_list",
+                "List canned-response message templates with categories and placeholders; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "template_render_plan",
+                "Render-plan a canned template with sample values; plan only, nothing inserted or sent",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "reminder_assess",
+                "Assess snoozed messages and follow-up watches (JWZ thread-aware, due/overdue/replied); assess only, nothing sent automatically",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "snooze_plan",
+                "Plan snoozing a message until a preset or custom time; plan only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "snooze_apply",
+                "Snooze a message until a preset or custom time; always-confirm, resurfaces with a badge",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "contact_group_list",
+                "List contact groups with member/reachable counts and birthday records from real contacts; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "contact_merge_plan",
+                "Field-level duplicate-contact merge plan with conflicts; plan only, never auto-merge",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "contact_merge_apply",
+                "Apply a contact merge with explicit field choices; always-confirm",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "mailbox_import_plan",
+                "Dry-run mbox/.eml import: per-message validation, Message-ID dedupe, quarantine list; plan only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "mailbox_import_apply",
+                "Import mbox/.eml text into a folder; always-confirm, no file writes",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "mailbox_export_plan",
+                "Export manifest (counts, byte sizes, FNV-1a checksums) for folder/thread/selection to mbox or .eml set; manifest only, no file writes",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smart_folder_list",
+                "List smart folders (saved operator searches) with pinned state and live counts; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smart_folder_assess",
+                "Validate a smart-folder operator query and count live matches; assess only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "account_diagnostics",
+                "Redacted per-account diagnostics (reachability, folders, quota, auth method, TLS summary, error explanations) plus connection-test plan; assess only, credentials never shown",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info("smart_query_validate","Validate smart-folder operator query text; error names the bad operator; assess only",p.can_read,false,read_reason.clone()),
+            info("retention_policy_list","List per-folder retention/archive policies and legal holds; read only",p.can_read,false,read_reason.clone()),
+            info("retention_dry_run","Retention dry-run: affected/exempt messages with reasons; plan only, nothing moved",p.can_read,false,read_reason.clone()),
+            info("retention_apply","Apply retention policies (Archive/Trash only, legal hold exempt, never permanent delete); always-confirm",p.can_control,true,control_reason.clone()),
+            info("message_source_inspect","Inspect message headers and authentication results with redacted copy; sensitive read",p.can_read,false,read_reason.clone()),
+            info("print_preview_plan","Print-preview plan with escaped HTML model; plan only, no file writes",p.can_read,false,read_reason.clone()),
+            info("identity_list","List identities/signatures with reply-to and crypto readiness; sensitive read, no private keys",p.can_read,false,read_reason.clone()),
+            info("identity_upsert","Create or update an identity/signature with crypto default; always-confirm",p.can_control,true,control_reason.clone()),
+            info("focus_queue","Focused-inbox triage queue with explainable per-message scores and reasons; sensitive read",p.can_read,false,read_reason.clone()),
+            info("focus_batch_apply","Batch focus action archive/flag/snooze/mark-read (never delete); always-confirm",p.can_control,true,control_reason.clone()),
+            info("waiting_on_list","Sent mail with no stored reply plus nudge draft text; read only, nothing sent",p.can_read,false,read_reason.clone()),
+            info("attachment_audit","Attachment audit: risky/disguised/large/duplicate verdicts by name and size; read only, files never opened",p.can_read,false,read_reason.clone()),
+            info("folder_forecast","Per-folder size and 30-day growth forecast; quota ETA only when recorded; read only",p.can_read,false,read_reason.clone()),
+            info(
+                "carddav_status",
+                "CardDAV configuration status (server, collection, last sync/error; no password held, no live sync in this facade)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_imap_session",
+                "Interpret supplied IMAP capabilities as a session profile (IMAP4rev2 folded-in extensions, REPLACE, MESSAGELIMIT/SAVELIMIT batch plan); stateless, no server contacted, no credentials held",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "send_message",
@@ -2146,6 +4781,27 @@ impl AgentApi {
         };
         match draft.queue_outbox(now) {
             Ok(entry) => {
+                // Persistent queued entry, mirroring the GUI,
+                // carrying any compose delivery options; the
+                // GUI sync cycle is what actually sends it.
+                let from = self.from_address(&draft.account_id);
+                let outgoing = OutgoingMessage::from_draft(&draft, from, now);
+                let queued = draft
+                    .parsed_send_options()
+                    .map_err(|e| format!("cannot queue: {e}"))
+                    .and_then(|options| {
+                        QueuedMessage::new_with_options(
+                            &format!("queue-{}", draft.id),
+                            &draft.account_id,
+                            &draft.id,
+                            &outgoing,
+                            now,
+                            options,
+                        )
+                        .map_err(|e| format!("cannot queue: {e}"))
+                    })?;
+                self.store.outbox_queue.retain(|q| q.id != queued.id);
+                self.store.outbox_queue.push(queued);
                 // Materialize into the Outbox as a queued message,
                 // mirroring the GUI; it is labelled queued.
                 if let Some(outbox) = self
@@ -2903,6 +5559,39 @@ mod tests {
         assert!(!find("sync_account").allowed);
     }
     #[test]
+    fn plan_imap_session_verb_is_stateless_and_honest() {
+        let perms = AgentPermissions {
+            can_read: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _a, _i) = demo_api(perms);
+        let now = 1_700_000_100;
+        let profile = api
+            .plan_imap_session(
+                "IMAP4rev1 IMAP4rev2 REPLACE SAVELIMIT=250",
+                "",
+                600,
+                500,
+                now,
+            )
+            .unwrap();
+        assert!(profile.rev2_advertised && !profile.rev2_enabled);
+        assert!(profile.replace_advertised);
+        assert_eq!(profile.limits.save_limit, Some(250));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_imap_session" && a.allowed));
+        // Oversized capability text refused, audited.
+        assert!(api
+            .plan_imap_session(&"X ".repeat(5000), "", 0, 1, now)
+            .is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "plan_imap_session" && !e.ok));
+    }
+    #[test]
     fn accounts_export_import_unsubscribe_invite_verbs() {
         let perms = AgentPermissions {
             can_read: true,
@@ -3389,5 +6078,452 @@ mod tests {
         assert!(denied
             .plan_outbox_drain(&OutboxPolicy::default(), now)
             .is_err());
+    }
+
+    #[test]
+    fn vacation_and_pending_edit_verbs_are_gated_and_honest() {
+        let now = 1_700_000_100i64;
+        let vacation = crate::JmapVacation {
+            enabled: true,
+            subject: Some("Out of office".into()),
+            text_body: Some("Away until January 3.".into()),
+            ..Default::default()
+        };
+        // Default grant (read only): unknown reported as
+        // unknown on a non-JMAP demo account; queue refused.
+        let (mut api, account, _inbox) = demo_api(AgentPermissions::default());
+        let view = api.vacation_response(&account, now).unwrap();
+        assert!(!view.is_jmap);
+        assert!(!view.known);
+        assert!(view.pending.is_none());
+        assert!(api
+            .queue_vacation_response(&account, vacation.clone(), true, now)
+            .is_err());
+        assert!(api.pending_jmap_edits(&account, now).unwrap().is_empty());
+
+        // Send grant + JMAP account: confirm required, then
+        // queued (not applied), previous returned for undo.
+        let perms = AgentPermissions {
+            can_send: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, account, _inbox) = demo_api(perms);
+        api.store.accounts[0].jmap = Some(crate::JmapAccountConfig::new(
+            "https://example.com/.well-known/jmap",
+            "demo@example.com",
+            crate::JmapAuthMode::Bearer,
+        ));
+        assert!(api
+            .queue_vacation_response(&account, vacation.clone(), false, now)
+            .is_err());
+        let previous = api
+            .queue_vacation_response(&account, vacation.clone(), true, now)
+            .unwrap();
+        assert!(previous.is_none());
+        let view = api.vacation_response(&account, now).unwrap();
+        assert!(view.is_jmap);
+        assert!(!view.known, "never fetched is unknown, not disabled");
+        assert!(view.pending.is_some());
+        // Enabled without a body refuses by name.
+        let empty = crate::JmapVacation {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(api
+            .queue_vacation_response(&account, empty, true, now)
+            .is_err());
+        // Audit never carries the vacation body.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("Away until January 3")));
+        for name in [
+            "vacation_response",
+            "queue_vacation_response",
+            "pending_jmap_edits",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_urlauth_verb_is_read_gated_and_redacted() {
+        let now = 1_700_000_100i64;
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let plan = api
+            .plan_urlauth(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=anonymous",
+                "INTERNAL",
+                now,
+            )
+            .unwrap();
+        assert_eq!(plan.warnings.len(), 2);
+        assert!(api.actions().iter().any(|a| a.name == "plan_urlauth"));
+        assert!(api
+            .plan_urlauth(
+                "imap://example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now
+            )
+            .is_err());
+        let denied_perms = AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        };
+        let (mut denied, _a, _i) = demo_api(denied_perms);
+        assert!(denied
+            .plan_urlauth(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn leap25_autodiscovery_verbs_are_read_gated_and_stateless() {
+        let now = 1_700_000_100i64;
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let plan = api.autodiscovery_plan("ada@example.com", now).unwrap();
+        assert_eq!(plan.domain, "example.com");
+        assert_eq!(plan.candidates.len(), 4);
+        assert!(plan
+            .candidates
+            .iter()
+            .all(|c| c.url.starts_with("https://")));
+        let document = r#"<?xml version="1.0"?>
+<clientConfig version="1.1"><emailProvider id="example.com">
+<domain>example.com</domain><displayName>Example Mail</displayName>
+<incomingServer type="imap"><hostname>imap.example.com</hostname><port>993</port>
+<socketType>SSL</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></incomingServer>
+<outgoingServer type="smtp"><hostname>smtp.example.com</hostname><port>587</port>
+<socketType>STARTTLS</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></outgoingServer>
+</emailProvider></clientConfig>"#;
+        let result = api
+            .parse_discovery_document("autoconfig", "ada@example.com", document, now)
+            .unwrap();
+        assert_eq!(
+            result.best(crate::DiscoveredKind::Imap).unwrap().host,
+            "imap.example.com"
+        );
+        assert_eq!(result.best(crate::DiscoveredKind::Smtp).unwrap().port, 587);
+        for name in ["autodiscovery_plan", "parse_discovery_document"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+        let (mut denied, _a, _i) = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.autodiscovery_plan("ada@example.com", now).is_err());
+        assert!(denied
+            .parse_discovery_document("autoconfig", "ada@example.com", document, now)
+            .is_err());
+    }
+
+    #[test]
+    fn leap26_contacts_delivery_arc_carddav_verbs() {
+        use crate::contacts::{Contact, ContactEmail, EmailKind};
+        let now = 1_700_000_100i64;
+        // Default grant: reads allowed, mutations refused.
+        let (mut api, account, _inbox) = demo_api(AgentPermissions::default());
+        assert!(api.search_contacts("", now).unwrap().is_empty());
+        assert!(api.delivery_reports(&account, now).unwrap().is_empty());
+        assert!(api.carddav_status(now).unwrap().is_none());
+        let mut contact = Contact::new("", "Maya Chen");
+        contact.emails.push(ContactEmail {
+            address: "maya@example.com".into(),
+            kind: EmailKind::Work,
+            preferred: true,
+        });
+        assert!(api.add_contact(contact.clone(), true, now).is_err());
+
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, account, inbox) = demo_api(perms);
+        // Confirmation required by default policy.
+        assert!(api.add_contact(contact.clone(), false, now).is_err());
+        let stored = api.add_contact(contact.clone(), true, now).unwrap();
+        assert!(!stored.id.is_empty());
+        // Duplicate e-mail refused, not merged.
+        assert!(api.add_contact(contact.clone(), true, now).is_err());
+        assert_eq!(api.search_contacts("maya", now).unwrap().len(), 1);
+        // Audit never carries the address.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("maya@example.com")));
+        // Update returns previous; delete always confirms.
+        let mut edited = stored.clone();
+        edited.organization = "Example".into();
+        let previous = api.update_contact(edited, true, now).unwrap();
+        assert!(previous.organization.is_empty());
+        assert!(api.delete_contact(&stored.id, false, now).is_err());
+        let deleted = api.delete_contact(&stored.id, true, now).unwrap();
+        assert_eq!(deleted.id, stored.id);
+        assert!(api.search_contacts("", now).unwrap().is_empty());
+        // ARC: demo message has no ARC headers -> None; bad id refused.
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        assert!(api.arc_assessment(&id, now).unwrap().is_none());
+        assert!(api.arc_assessment("nope", now).is_err());
+        assert!(api.delivery_reports("nope", now).is_err());
+        let _ = account;
+        for name in [
+            "search_contacts",
+            "add_contact",
+            "update_contact",
+            "delete_contact",
+            "delivery_reports",
+            "arc_assessment",
+            "carddav_status",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+    #[test]
+    fn leap31_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _account, inbox) = demo_api(perms);
+        assert!(api.smime_cert_list(now).unwrap().is_empty());
+        let der = crate::leap31::demo_certificate_der("Ada", "ada@example.com", now, false);
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            crate::leap31::b64_encode(&der)
+        );
+        // Always-confirm at the facade gate too.
+        assert!(api
+            .smime_cert_import(&pem, "ada@example.com", "keychain:ada", false, now)
+            .is_err());
+        assert_eq!(
+            api.smime_cert_import(&pem, "ada@example.com", "keychain:ada", true, now)
+                .unwrap(),
+            1
+        );
+        // Private keys refused, never stored.
+        assert!(api
+            .smime_cert_import(
+                "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+                "",
+                "",
+                true,
+                now
+            )
+            .is_err());
+        let (cert, warnings, plan) = api
+            .smime_cert_assess("ada@example.com", "sign", now)
+            .unwrap();
+        assert!(cert.is_some());
+        assert!(warnings.iter().any(|w| w.contains("chain not validated")));
+        assert!(plan.missing_piece.unwrap().contains("keychain"));
+        assert!(!api.template_list(now).unwrap().is_empty());
+        let rendered = api.template_render_plan("ack-review", now).unwrap();
+        assert!(rendered.body.contains("Maya"));
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        let (until, _) = api.snooze_plan(&id, "tomorrow_morning", 0, now).unwrap();
+        assert!(until > now);
+        assert!(api
+            .snooze_apply(&id, "tomorrow_morning", 0, false, now)
+            .is_err());
+        api.snooze_apply(&id, "tomorrow_morning", 0, true, now)
+            .unwrap();
+        let assessment = api.reminder_assess(now).unwrap();
+        assert_eq!(assessment.rows.len(), 1);
+        let fp = api.smime_cert_list(now).unwrap()[0].fingerprint.clone();
+        assert!(api.smime_cert_remove(&fp, true, now).unwrap());
+        for name in [
+            "smime_cert_list",
+            "smime_cert_assess",
+            "smime_cert_import",
+            "smime_cert_remove",
+            "template_list",
+            "template_render_plan",
+            "reminder_assess",
+            "snooze_plan",
+            "snooze_apply",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+    #[test]
+    fn leap32_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, account, inbox) = demo_api(perms);
+        assert!(api.contact_group_list(now).is_ok());
+        let text = "From: a@example.com\nSubject: Imported one\nMessage-ID: <leap32-1@example.com>\n\nbody\n";
+        let plan = api.mailbox_import_plan(&account, text, now).unwrap();
+        assert_eq!(plan.importable, 1);
+        assert!(api
+            .mailbox_import_apply(&account, &inbox, text, false, now)
+            .is_err());
+        let (imported, _, _) = api
+            .mailbox_import_apply(&account, &inbox, text, true, now)
+            .unwrap();
+        assert_eq!(imported, 1);
+        let manifest = api
+            .mailbox_export_plan("folder", &inbox, "mbox", now)
+            .unwrap();
+        assert!(!manifest.entries.is_empty());
+        assert!(!api.smart_folder_list(now).unwrap().is_empty());
+        let (problems, _) = api.smart_folder_assess("X", "from:maya", now).unwrap();
+        assert!(problems.is_empty());
+        let (diag, steps) = api.account_diagnostics(&account, now).unwrap();
+        assert!(
+            !diag.redacted_report().contains("demo@example.com")
+                || diag.email_redacted.contains("***")
+        );
+        assert!(!steps.is_empty());
+        for name in [
+            "contact_group_list",
+            "contact_merge_plan",
+            "contact_merge_apply",
+            "mailbox_import_plan",
+            "mailbox_import_apply",
+            "mailbox_export_plan",
+            "smart_folder_list",
+            "smart_folder_assess",
+            "account_diagnostics",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn leap34_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _account, _inbox) = demo_api(perms);
+        let queue = api.focus_queue(10, now).unwrap();
+        assert!(!queue.is_empty());
+        assert!(!queue[0].reasons.is_empty());
+        let id = queue[0].message_id.clone();
+        assert!(api
+            .focus_batch_apply("flag", &[id.clone()], false, now)
+            .is_err());
+        assert_eq!(
+            api.focus_batch_apply("flag", &[id], true, now).unwrap(),
+            (1, 0)
+        );
+        assert!(api.focus_batch_apply("delete", &[], true, now).is_err());
+        let _ = api.waiting_on_list(3, now).unwrap();
+        let audit = api.attachment_audit(now).unwrap();
+        assert!(audit.total_attachments >= audit.risky);
+        assert!(!api.folder_forecast(now).unwrap().is_empty());
+        for name in [
+            "focus_queue",
+            "focus_batch_apply",
+            "waiting_on_list",
+            "attachment_audit",
+            "folder_forecast",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn leap33_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _account, inbox) = demo_api(perms);
+        assert!(api.smart_query_validate("is:unread", now).unwrap());
+        assert!(api.smart_query_validate("bogus:x", now).is_err());
+        api.store
+            .folder_policies
+            .upsert(crate::leap33::FolderPolicy {
+                folder_id: inbox.clone(),
+                enabled: true,
+                older_than_days: Some(1),
+                min_size_bytes: None,
+                outcome: crate::leap33::RetentionOutcome::Archive,
+                exempt_flagged: true,
+                exempt_unread: true,
+            })
+            .unwrap();
+        assert_eq!(api.retention_policy_list(now).unwrap().policies.len(), 1);
+        let _run = api.retention_dry_run(now).unwrap();
+        assert!(api.retention_apply(false, now).is_err());
+        assert!(api.retention_apply(true, now).is_ok());
+        let mid = api.store.messages[0].id.clone();
+        assert!(!api
+            .message_source_inspect(&mid, now)
+            .unwrap()
+            .headers
+            .is_empty());
+        assert!(api
+            .print_preview_plan(&mid, now)
+            .unwrap()
+            .to_html()
+            .contains("<html>"));
+        assert!(api
+            .identity_upsert(
+                "Demo",
+                "demo2@example.com",
+                "",
+                "Demo",
+                "smime-sign",
+                false,
+                now
+            )
+            .is_err());
+        api.identity_upsert(
+            "Demo",
+            "demo2@example.com",
+            "",
+            "Demo",
+            "smime-sign",
+            true,
+            now,
+        )
+        .unwrap();
+        assert_eq!(api.identity_list(now).unwrap().len(), 1);
+        for name in [
+            "smart_query_validate",
+            "retention_policy_list",
+            "retention_dry_run",
+            "retention_apply",
+            "message_source_inspect",
+            "print_preview_plan",
+            "identity_list",
+            "identity_upsert",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 }

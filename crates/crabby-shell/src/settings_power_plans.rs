@@ -354,6 +354,14 @@ impl PowerPlan {
                 return Err(PowerPlanError::HibernateBeforeSleep { source });
             }
         }
+        // Built-in identity is coherent or it is a spoof
+        // (proof14): builtin only for the canonical id of a
+        // non-custom kind; a custom plan claiming builtin was
+        // unremovable, a builtin kind with builtin=false was
+        // removable.
+        if self.builtin != (self.kind != PowerPlanKind::Custom && self.id == self.kind.slug()) {
+            return Err(PowerPlanError::InvalidId(self.id.clone()));
+        }
         if self.min_processor_state_pct > 100
             || self.max_processor_state_pct > 100
             || self.min_processor_state_pct > self.max_processor_state_pct
@@ -437,9 +445,10 @@ impl PowerPlanSet {
     }
 
     pub fn set_active(&mut self, id: &str) -> Result<(), PowerPlanError> {
-        if self.plan(id).is_none() {
+        let Some(plan) = self.plan(id) else {
             return Err(PowerPlanError::UnknownPlan(id.into()));
-        }
+        };
+        plan.validate()?;
         self.active_id = id.to_string();
         Ok(())
     }
@@ -448,6 +457,9 @@ impl PowerPlanSet {
     /// active plan still exists in the set.
     pub fn effective_timeouts(&self, source: PowerSource) -> Option<EffectiveTimeouts> {
         let plan = self.active()?;
+        // A forged active plan's timeouts are not
+        // authoritative (proof22).
+        plan.validate().ok()?;
         Some(match source {
             PowerSource::Ac => EffectiveTimeouts {
                 display_mins: plan.display_timeout_ac_mins,
@@ -515,14 +527,23 @@ impl PowerPlanSet {
             active_id: String::new(),
         };
         let mut skipped = 0usize;
+        let mut seen_active = false;
+        let mut plan_lines = 0usize;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            if line.starts_with("power.plan.") {
+                plan_lines += 1;
+            }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
                 if key == "power.active" {
+                    if seen_active {
+                        return None;
+                    }
+                    seen_active = true;
                     set.active_id = unesc(value);
                     return Some(());
                 }
@@ -541,6 +562,9 @@ impl PowerPlanSet {
                 let lid = LidCloseAction::from_slug(it.next()?)?;
                 let button = PowerButtonAction::from_slug(it.next()?)?;
                 let (min_pct, max_pct) = it.next()?.split_once('-')?;
+                if it.next().is_some() {
+                    return None;
+                }
                 let plan = PowerPlan {
                     id: id.to_string(),
                     name,
@@ -569,13 +593,20 @@ impl PowerPlanSet {
             }
         }
         if set.plans.is_empty() {
+            // Empty text is first-run defaults; plan lines
+            // present but none parsed, or a named active
+            // with no plans, is corruption — never silently
+            // replace the file with defaults (proof18).
+            if plan_lines > 0
+                || (seen_active && PowerPlanSet::default().plan(&set.active_id).is_none())
+            {
+                return Err(PowerPlanError::UnknownPlan(set.active_id.clone()));
+            }
             set = PowerPlanSet::default();
         } else if set.active().is_none() {
-            // Keep the parsed plans; fall back to the first as
-            // active rather than inventing a plan.
-            if let Some(first) = set.plans.first() {
-                set.active_id = first.id.clone();
-            }
+            // Unknown/missing active: refuse rather than
+            // silently promoting a different plan (proof18).
+            return Err(PowerPlanError::UnknownPlan(set.active_id.clone()));
         }
         set.validate()?;
         Ok((set, skipped))
@@ -789,5 +820,68 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = PowerPlanSet::default().rows();
         assert!(rows.iter().any(|r| r.id == "power.active"));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_builtin_spoof_trailing_fields_and_dup_active_refused() {
+        // Custom kind claiming builtin=true under a builtin id.
+        let (set, skipped) = PowerPlanSet::from_text("power.active=mine\npower.plan.mine=Mine:custom:false:15:5:30:15:0:0:sleep:sleep:5-100\npower.plan.balanced=Balanced:custom:true:15:5:30:15:0:0:sleep:sleep:5-100\n").unwrap();
+        assert!(
+            skipped >= 1 && set.plan("balanced").is_none_or(|p| !p.builtin),
+            "{set:?} skipped={skipped}"
+        );
+        // Trailing colon fields are not ignored: the only
+        // plan line is corrupt, so the file refuses whole
+        // instead of defaulting (proof18).
+        assert!(PowerPlanSet::from_text("power.active=mine\npower.plan.mine=Mine:custom:false:15:5:30:15:0:0:sleep:sleep:5-100:junk\n").is_err());
+        // Duplicate active: first wins, counted.
+        let text = PowerPlanSet::default().to_text().replace(
+            "power.active=balanced",
+            "power.active=performance\npower.active=balanced",
+        );
+        let (set, skipped) = PowerPlanSet::from_text(&text).unwrap();
+        assert_eq!(set.active_id, "performance");
+        assert!(skipped >= 1, "duplicate active not counted");
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_unknown_active_plan_not_silently_repaired() {
+        // Active names a plan that is not in the file: a
+        // different plan must not be promoted clean.
+        let text = PowerPlanSet::default()
+            .to_text()
+            .replace("power.active=balanced", "power.active=nonexistent");
+        match PowerPlanSet::from_text(&text) {
+            Err(_) => {}
+            Ok((set, skipped)) => panic!(
+                "unknown active repaired to {} skipped={skipped}",
+                set.active_id
+            ),
+        }
+        // Plan lines present but all corrupt + named active:
+        // defaults must not silently replace the file.
+        let text = "power.active=performance\npower.plan.mine=garbage\n";
+        assert!(PowerPlanSet::from_text(text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    #[test]
+    fn proof22_effective_timeouts_refuse_forged_active_plan() {
+        let mut set = PowerPlanSet::default();
+        set.plans[0].display_timeout_ac_mins = MAX_TIMEOUT_MINS + 1;
+        set.plans[0].sleep_timeout_ac_mins = 1;
+        assert_eq!(set.effective_timeouts(PowerSource::Ac), None);
     }
 }

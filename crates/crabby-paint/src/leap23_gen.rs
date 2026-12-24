@@ -41,6 +41,18 @@ pub const MAX_LSYSTEM_RULES: usize = 64;
 pub const MAX_LSYSTEM_ITERATIONS: u32 = 64;
 /// Longest expanded L-system string, in chars.
 pub const MAX_LSYSTEM_LEN: usize = 1_000_000;
+/// Most symbol visits (summed over iterations) one
+/// stochastic expansion may process. Each visit does an
+/// RNG draw and a weighted pick, so a stable near-cap
+/// string rewritten for the full iteration count is
+/// charged work, not a free loop (proof round 12).
+pub const MAX_STOCHASTIC_VISITS: usize = 8_000_000;
+/// Most symbol visits (summed over iterations) one
+/// deterministic expansion may process; same budget as
+/// the stochastic expander (proof16). A stable near-cap
+/// string rewritten for the full iteration count is
+/// charged work, not a free loop.
+pub const MAX_LSYSTEM_VISITS: usize = MAX_STOCHASTIC_VISITS;
 /// Most segments one turtle interpretation may emit.
 pub const MAX_TURTLE_SEGMENTS: usize = 262_144;
 /// Deepest bracket nesting a turtle may push.
@@ -107,7 +119,8 @@ fn valid_dims(w: u32, h: u32) -> bool {
 }
 fn new_canvas(w: u32, h: u32, bg: u32) -> Option<Canvas> {
     ensure(valid_dims(w, h))?;
-    let canvas = Canvas::new(w, h, bg);
+    // Alpha-0 background is canonical transparent black.
+    let canvas = Canvas::new(w, h, if bg >> 24 == 0 { 0 } else { bg });
     let ok = is_consistent_canvas(&canvas) && canvas.width == w && canvas.height == h;
     ok.then_some(canvas)
 }
@@ -130,14 +143,34 @@ fn coord_ok(x: f64, y: f64, cap: f64) -> bool {
 }
 /// Lerp two ARGB colours; `t` clamped, non-finite yields `a`.
 fn lerp_argb(a: u32, b: u32, t: f64) -> u32 {
+    // Premultiplied interpolation (proof round 6): stored
+    // RGB under alpha 0 is invisible and must not lighten
+    // the result; alpha-0 results are canonical.
+    let a = if a >> 24 == 0 { 0 } else { a };
     if !t.is_finite() {
         return a;
     }
     let t = t.clamp(0.0, 1.0);
-    [24, 16, 8, 0].iter().fold(0u32, |out, shift| {
-        let (ca, cb) = (((a >> shift) & 0xFF) as f64, ((b >> shift) & 0xFF) as f64);
-        out | ((ca + (cb - ca) * t).round() as u32) << shift
-    })
+    let premul = |c: u32| -> [f64; 4] {
+        let alpha = (c >> 24) as f64;
+        [
+            alpha,
+            ((c >> 16) & 0xFF) as f64 * alpha / 255.0,
+            ((c >> 8) & 0xFF) as f64 * alpha / 255.0,
+            (c & 0xFF) as f64 * alpha / 255.0,
+        ]
+    };
+    let (pa, pb) = (premul(a), premul(b));
+    let mut mixed = [0f64; 4];
+    for i in 0..4 {
+        mixed[i] = pa[i] + (pb[i] - pa[i]) * t;
+    }
+    let alpha = mixed[0].round().clamp(0.0, 255.0) as u32;
+    if alpha == 0 {
+        return 0;
+    }
+    let channel = |v: f64| (v * 255.0 / mixed[0]).round().clamp(0.0, 255.0) as u32;
+    (alpha << 24) | (channel(mixed[1]) << 16) | (channel(mixed[2]) << 8) | channel(mixed[3])
 }
 
 /// Fit `bounds` into a canvas with margin, preserving aspect;
@@ -209,20 +242,26 @@ impl LSystem {
                 .iter()
                 .all(|(_, r)| r.chars().count() <= MAX_LSYSTEM_RULE_LEN)
     }
-    fn replacement(&self, symbol: char) -> Option<&str> {
-        let hit = |r: &&(char, String)| r.0 == symbol;
-        self.rules.iter().find(hit).map(|(_, r)| r.as_str())
+    fn replacement_map(&self) -> std::collections::HashMap<char, &str> {
+        // Built once per expansion: a linear rule scan per
+        // symbol made stable 1M-char expansions with 64 rules
+        // do billions of comparisons (proof round 6).
+        self.rules.iter().map(|(s, r)| (*s, r.as_str())).collect()
     }
     /// Expand `iterations` rounds (`0` returns the axiom). Each
     /// next length is charged against [`MAX_LSYSTEM_LEN`] *before*
     /// allocating, so exponential grammars are refused.
     pub fn expand(&self, iterations: u32) -> Option<String> {
         ensure(self.is_valid() && iterations <= MAX_LSYSTEM_ITERATIONS)?;
+        let replacements = self.replacement_map();
         let mut current = self.axiom.clone();
+        let mut visits = 0usize;
         for _ in 0..iterations {
+            visits = visits.checked_add(current.chars().count())?;
+            ensure(visits <= MAX_LSYSTEM_VISITS)?;
             let (mut chars, mut bytes) = (0usize, 0usize);
             for symbol in current.chars() {
-                let (c, b) = match self.replacement(symbol) {
+                let (c, b) = match replacements.get(&symbol) {
                     Some(r) => (r.chars().count(), r.len()),
                     None => (1, symbol.len_utf8()),
                 };
@@ -232,7 +271,7 @@ impl LSystem {
             }
             let mut next = String::with_capacity(bytes);
             for symbol in current.chars() {
-                match self.replacement(symbol) {
+                match replacements.get(&symbol) {
                     Some(r) => next.push_str(r),
                     None => next.push(symbol),
                 }
@@ -273,37 +312,54 @@ impl StochasticLSystem {
     /// bounding allocation by [`MAX_LSYSTEM_LEN`] plus one rule.
     pub fn expand_stochastic(&self, iterations: u32, seed: u64) -> Option<String> {
         ensure(self.is_valid() && iterations <= MAX_LSYSTEM_ITERATIONS)?;
+        // Cumulative weights once per symbol: recomputing
+        // the total (and rescanning) per symbol per
+        // iteration made a stable string with 64
+        // alternatives do ~64x the charged work (proof
+        // round 12, the deterministic expander's round-6
+        // lesson). Picks binary-search the cumulative.
+        let rule_map: std::collections::HashMap<char, (Vec<f64>, &Vec<(f64, String)>)> = self
+            .rules
+            .iter()
+            .map(|(s, a)| {
+                let mut cumulative = Vec::with_capacity(a.len());
+                let mut acc = 0.0f64;
+                for (w, _) in a {
+                    acc += w;
+                    cumulative.push(acc);
+                }
+                (*s, (cumulative, a))
+            })
+            .collect();
         let mut rng = Rng::new(seed);
         let mut current = self.axiom.clone();
+        let mut visits = 0usize;
         for _ in 0..iterations {
+            visits = visits.checked_add(current.chars().count())?;
+            ensure(visits <= MAX_STOCHASTIC_VISITS)?;
             let mut next = String::new();
             let mut next_chars = 0usize;
             for symbol in current.chars() {
-                let hit = |r: &&(char, Vec<(f64, String)>)| r.0 == symbol;
-                let alts = self.rules.iter().find(hit).map(|(_, a)| a);
-                let owned;
-                let piece: &str = match alts {
-                    None => {
-                        owned = symbol.to_string();
-                        &owned
-                    }
-                    Some(alts) => {
-                        let total: f64 = alts.iter().map(|(w, _)| w).sum();
-                        let mut pick = rng.next_f64() * total;
-                        let mut chosen = &alts[alts.len() - 1].1;
-                        for (weight, replacement) in alts {
-                            if pick < *weight {
-                                chosen = replacement;
-                                break;
-                            }
-                            pick -= weight;
-                        }
-                        chosen
+                let alts = rule_map.get(&symbol);
+                // Unruled symbols copy through without an
+                // allocation per symbol.
+                let piece: Option<&str> = match alts {
+                    None => None,
+                    Some((cumulative, alts)) => {
+                        let total = *cumulative.last().unwrap_or(&0.0);
+                        let pick = rng.next_f64() * total;
+                        let idx = cumulative
+                            .partition_point(|&edge| edge <= pick)
+                            .min(alts.len() - 1);
+                        Some(alts[idx].1.as_str())
                     }
                 };
-                next_chars += piece.chars().count();
+                next_chars += piece.map_or(1, |p| p.chars().count());
                 ensure(next_chars <= MAX_LSYSTEM_LEN)?;
-                next.push_str(piece);
+                match piece {
+                    Some(p) => next.push_str(p),
+                    None => next.push(symbol),
+                }
             }
             current = next;
         }
@@ -622,7 +678,11 @@ pub fn render_turtle_shaded(
     for seg in &d.segments {
         let (ax, ay) = fit.map(seg.x1, seg.y1);
         let (bx, by) = fit.map(seg.x2, seg.y2);
-        let radius = ((seg.width - 1.0) / 2.0).round().clamp(0.0, 32.0) as i32;
+        // Width up to the validated 128 stamps at its
+        // full radius; clamping to 32 drew half-width
+        // strokes (proof round 15). Stamp work is
+        // charged below against the render cap.
+        let radius = ((seg.width - 1.0) / 2.0).round().clamp(0.0, 64.0) as i32;
         let steps = (bx - ax).abs().max((by - ay).abs()).ceil() as usize;
         let stamp = (2 * radius as usize + 1).saturating_pow(2);
         work = work.checked_add(steps.saturating_add(1).saturating_mul(stamp))?;
@@ -721,7 +781,13 @@ pub fn chaos_game(t: &[Affine2], points: usize, seed: u64, burn: usize) -> Optio
     ensure(!t.is_empty() && t.len() <= MAX_IFS_TRANSFORMS)?;
     ensure(points >= 1 && points <= MAX_IFS_POINTS && burn <= MAX_IFS_BURN_IN)?;
     ensure(t.iter().all(|t| t.is_valid()))?;
-    let total: f64 = t.iter().map(|t| t.probability).sum();
+    // Probabilities are weights: normalise by the largest
+    // so [1e308, 1e308] is the same game as [1, 1], not an
+    // overflow refusal (proof16).
+    let max_p = t.iter().map(|t| t.probability).fold(0.0f64, f64::max);
+    ensure(max_p > 0.0)?;
+    let weights: Vec<f64> = t.iter().map(|t| t.probability / max_p).collect();
+    let total: f64 = weights.iter().sum();
     ensure(total.is_finite() && total > 0.0)?;
     let mut rng = Rng::new(seed);
     let (mut x, mut y) = (0.0f64, 0.0f64);
@@ -729,12 +795,12 @@ pub fn chaos_game(t: &[Affine2], points: usize, seed: u64, burn: usize) -> Optio
     for i in 0..(burn + points) {
         let mut pick = rng.next_f64() * total;
         let mut chosen = &t[t.len() - 1];
-        for t in t {
-            if pick < t.probability {
+        for (t, &w) in t.iter().zip(&weights) {
+            if pick < w {
                 chosen = t;
                 break;
             }
-            pick -= t.probability;
+            pick -= w;
         }
         let next = chosen.apply(x, y);
         x = next.0;
@@ -853,7 +919,17 @@ pub fn box_counting_dimension(points: &[(f64, f64)], scales: &[u32]) -> Option<B
     let (min_x, min_y, max_x, max_y) = point_bounds(points)?;
     ensure(points.len() >= 2 && !(min_x == max_x && min_y == max_y))?;
     ensure(scales.len() >= 2 && scales.len() <= MAX_BOX_SCALES)?;
-    ensure(points.len().checked_mul(scales.len())? <= MAX_BOX_COUNT_WORK)?;
+    // Charge the per-scale sort too: points x scales
+    // alone undercharged 250k points x 11 sorts
+    // (proof round 13).
+    let sort_factor = (usize::BITS - points.len().leading_zeros()).max(1) as usize;
+    ensure(
+        points
+            .len()
+            .checked_mul(scales.len())?
+            .checked_mul(sort_factor)?
+            <= MAX_BOX_COUNT_WORK,
+    )?;
     ensure(
         scales
             .iter()
@@ -878,6 +954,12 @@ pub fn box_counting_dimension(points: &[(f64, f64)], scales: &[u32]) -> Option<B
         keys.sort_unstable();
         keys.dedup();
         counts.push((res, keys.len()));
+    }
+    // Constant occupied-cell counts carry no scaling
+    // evidence: two points at every resolution reported
+    // dimension 0 with r^2 = 1 (proof round 13).
+    if counts.iter().all(|&(_, c)| c == counts[0].1) {
+        return None;
     }
     let n = counts.len() as f64;
     let xs: Vec<f64> = counts.iter().map(|&(r, _)| (r as f64).ln()).collect();
@@ -904,6 +986,11 @@ pub fn box_counting_dimension(points: &[(f64, f64)], scales: &[u32]) -> Option<B
         _ => 1.0 - ss_res / ss_tot,
     };
     ensure(dimension.is_finite() && intercept.is_finite())?;
+    // A planar set's box-counting dimension lies in
+    // [0, 2]; a regression slope outside it is an
+    // artefact of the chosen scales, not a dimension
+    // (proof round 15).
+    ensure((-1.0e-6..=2.0 + 1.0e-6).contains(&dimension))?;
     Some(BoxCountReport {
         dimension,
         intercept,
@@ -1063,6 +1150,14 @@ impl FractalField {
                 .smooth
                 .iter()
                 .all(|v| v.is_finite() && *v >= 0.0 && *v <= cap)
+            // Interior pixels carry smooth == max_iter by
+            // construction; anything else is a forged field
+            // fractal_stats would report on as real.
+            && self
+                .smooth
+                .iter()
+                .zip(&self.interior)
+                .all(|(v, &inside)| !inside || (*v - cap).abs() <= 1.0e-9)
     }
 }
 
