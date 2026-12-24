@@ -422,6 +422,25 @@ pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
     }
 }
 
+/// A real IPv6 literal, optionally with an RFC 6874
+/// `%25<zone>` suffix (raw `%zone` is not a valid URI).
+fn valid_ipv6_literal(host: &str) -> bool {
+    let addr = match host.split_once("%25") {
+        Some((addr, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+            {
+                return false;
+            }
+            addr
+        }
+        None => host,
+    };
+    addr.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 fn parse_host_port(host_port: &str) -> Option<(String, Option<u16>)> {
     if let Some(rest) = host_port.strip_prefix('[') {
         // IPv6 literal [..] with optional :port. Brackets
@@ -429,11 +448,7 @@ fn parse_host_port(host_port: &str) -> Option<(String, Option<u16>)> {
         // hostname in fancy dress.
         let close = rest.find(']')?;
         let host = &rest[..close];
-        if !host.contains(':')
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
-        {
+        if !valid_ipv6_literal(host) {
             return None;
         }
         let after = &rest[close + 1..];
@@ -477,13 +492,10 @@ fn valid_host(host: &str) -> bool {
         return false;
     }
     if host.contains(':') {
-        // Bracket-stripped IPv6 literal: hex, colons, dots,
-        // zone separator — and it must contain a colon pair
-        // or a single colon between groups (checked loosely;
-        // the IpLiteral risk fires either way).
-        return host
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'));
+        // Bracket-stripped IPv6 literal must actually be
+        // one (proof 19: charset-only checking presented
+        // `[:::]`/`[12345::]` as confirmable IP literals).
+        return valid_ipv6_literal(host);
     }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.iter().any(|label| {

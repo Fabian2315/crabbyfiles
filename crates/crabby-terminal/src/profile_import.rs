@@ -685,20 +685,59 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
     // whole list and minting a note per entry scaled with
     // a hostile file, not the profile cap.
     let empty: &[Json] = &[];
+    // Wrong-typed containers are noted, never a silently
+    // empty report (proof 19).
     let list: &[Json] = match profiles {
-        Some(p) => match p.get("list").and_then(|l| l.as_arr()) {
-            Some(arr) => arr,
-            None => p.as_arr().unwrap_or(empty),
-        },
+        Some(p) => {
+            if let Some(arr) = p.as_arr() {
+                arr
+            } else if matches!(p, Json::Obj(_)) {
+                match p.get("list") {
+                    Some(l) => match l.as_arr() {
+                        Some(arr) => arr,
+                        None => {
+                            report.skipped.push(
+                                "profiles.list is not an array; refusing to import".to_string(),
+                            );
+                            empty
+                        }
+                    },
+                    None => empty,
+                }
+            } else {
+                report
+                    .skipped
+                    .push("profiles is not an object or array; refusing to import".to_string());
+                empty
+            }
+        }
         None => empty,
     };
-    if list.len() > MAX_PROFILES * 4 {
-        report
-            .skipped
-            .push("profile list far over the import cap; excess profiles not examined".to_string());
-    }
     let mut seen_names: Vec<String> = Vec::new();
-    for entry in list.iter().take(MAX_PROFILES * 4) {
+    let mut notes_truncated = false;
+    for entry in list.iter() {
+        // The cap applies to kept profiles (proof 19):
+        // hidden/invalid entries no longer starve a valid
+        // profile past an examined-prefix bound. Notes are
+        // bounded during the scan.
+        if report.profiles.len() >= MAX_PROFILES {
+            report
+                .skipped
+                .push("profile limit reached; excess profiles not examined".to_string());
+            break;
+        }
+        if report.skipped.len() > 512 {
+            report.skipped.truncate(512);
+            notes_truncated = true;
+        }
+        // Non-object entries are not unnamed profiles
+        // inheriting the defaults command (proof 19).
+        if !matches!(entry, Json::Obj(_)) {
+            report
+                .skipped
+                .push("(unnamed): profile entry is not an object; refusing entry".to_string());
+            continue;
+        }
         // Present-but-wrong-type fields refuse the entry:
         // `"hidden": "true"` imported a hidden profile and
         // `"commandline": 42` inherited a default command
@@ -794,6 +833,11 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
             source: "windows-terminal",
         });
     }
+    if notes_truncated {
+        report
+            .skipped
+            .push("further skipped notes omitted".to_string());
+    }
     validate_report(report)
 }
 
@@ -828,7 +872,10 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
         // Join a multi-line array value (`args = [` ... `]`).
         let mut owned;
         let mut line = raw.trim();
-        if line.contains('[') && !line.contains(']') && line.contains('=') {
+        // A comment mentioning an array does not start a
+        // multi-line join eating the next section (proof 19).
+        if !line.starts_with('#') && line.contains('[') && !line.contains(']') && line.contains('=')
+        {
             owned = line.to_string();
             for next in lines.by_ref() {
                 owned.push(' ');
@@ -843,9 +890,17 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            continue;
+        if line.starts_with('[') {
+            // Section header, optionally with a trailing
+            // comment (proof 19: `[shell] # mine` was not
+            // recognised and imported nothing silently).
+            if let Some(close) = line.find(']') {
+                let rest = line[close + 1..].trim();
+                if rest.is_empty() || rest.starts_with('#') {
+                    section = line[1..close].trim().to_string();
+                    continue;
+                }
+            }
         }
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -896,7 +951,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                     None => {
                         invalid = true;
                         report.skipped.push(
-                            "alacritty: shell args is not a string array; refusing to import"
+                            "alacritty: shell args is not a string array (malformed); refusing to import"
                                 .to_string(),
                         );
                     }
@@ -927,26 +982,45 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 }
                 seen_program = true;
                 seen_args = true;
-                if let Some(p) = inline_value(value, "program") {
-                    program = toml_string(&p);
-                    if program.is_none() {
+                // Duplicate/malformed inline keys refuse
+                // with an honest note instead of reading as
+                // absent (proof 19).
+                match inline_value(value, "program") {
+                    Ok(Some(p)) => {
+                        program = toml_string(&p);
+                        if program.is_none() {
+                            invalid = true;
+                            report.skipped.push(
+                                "alacritty: shell program is not a string; refusing to import"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(kind) => {
                         invalid = true;
-                        report.skipped.push(
-                            "alacritty: shell program is not a string; refusing to import"
-                                .to_string(),
-                        );
+                        report.skipped.push(format!(
+                            "alacritty: {kind} inline shell key; refusing to import"
+                        ));
                     }
                 }
-                if let Some(a) = inline_value(value, "args") {
-                    match toml_string_array(&a) {
+                match inline_value(value, "args") {
+                    Ok(Some(a)) => match toml_string_array(&a) {
                         Some(parsed) => args = parsed,
                         None => {
                             invalid = true;
                             report.skipped.push(
-                                "alacritty: shell args is not a string array; refusing to import"
+                                "alacritty: shell args is not a string array (malformed); refusing to import"
                                     .to_string(),
                             );
                         }
+                    },
+                    Ok(None) => {}
+                    Err(kind) => {
+                        invalid = true;
+                        report.skipped.push(format!(
+                            "alacritty: {kind} inline shell key; refusing to import"
+                        ));
                     }
                 }
             }
@@ -1064,9 +1138,14 @@ fn toml_string_array(value: &str) -> Option<Vec<String>> {
                 cur.push(c);
             }
             ',' if quote.is_none() => {
-                if !cur.trim().is_empty() {
-                    out.push(toml_string(&cur)?);
+                // An empty slot is malformed TOML, not a
+                // hole to skip (proof 19). A trailing comma
+                // leaves cur empty after the last element
+                // and stays legal.
+                if cur.trim().is_empty() {
+                    return None;
                 }
+                out.push(toml_string(&cur)?);
                 cur.clear();
             }
             c => {
@@ -1086,8 +1165,12 @@ fn toml_string_array(value: &str) -> Option<Vec<String>> {
 /// search matched `xprogram =` and a `program =` spelled
 /// inside a string value, importing a command the table did
 /// not declare (proof round 9). Duplicate keys refuse.
-fn inline_value(table: &str, key: &str) -> Option<String> {
-    let inner = table.trim().strip_prefix('{')?.strip_suffix('}')?;
+fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> {
+    let inner = table
+        .trim()
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .ok_or("malformed")?;
     // Split entries on top-level commas (outside strings and
     // nested arrays/tables).
     let mut entries: Vec<String> = Vec::new();
@@ -1128,7 +1211,7 @@ fn inline_value(table: &str, key: &str) -> Option<String> {
         }
     }
     if quote.is_some() || depth != 0 {
-        return None;
+        return Err("malformed");
     }
     entries.push(cur);
     let mut found: Option<String> = None;
@@ -1137,7 +1220,7 @@ fn inline_value(table: &str, key: &str) -> Option<String> {
         if entry.is_empty() {
             continue;
         }
-        let (raw_key, value) = entry.split_once('=')?;
+        let (raw_key, value) = entry.split_once('=').ok_or("malformed")?;
         // Bare or quoted key, exactly this key.
         let raw_key = raw_key.trim();
         let entry_key = raw_key
@@ -1153,11 +1236,11 @@ fn inline_value(table: &str, key: &str) -> Option<String> {
             continue;
         }
         if found.is_some() {
-            return None; // duplicate key: refuse the table
+            return Err("duplicate");
         }
         found = Some(value.trim().to_string());
     }
-    found
+    Ok(found)
 }
 
 /// Import kitty's `shell` (and `cwd` via `working_directory` is not
@@ -1624,9 +1707,19 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
 pub fn merge_reports(reports: Vec<ImportReport>) -> ImportReport {
     let mut merged = ImportReport::default();
     for r in reports {
-        // Bound while merging, not after extending whole
-        // forged reports (proof16 supplement).
-        let room = (MAX_PROFILES * 4).saturating_sub(merged.profiles.len());
+        // Validate each report before applying merge caps
+        // (proof 19): filling the examined room with
+        // invalid profiles starved valid ones behind them,
+        // and a default naming a dropped profile blocked
+        // the next report's surviving default. Caps now
+        // apply to kept profiles.
+        let r = validate_report(r);
+        let room = MAX_PROFILES.saturating_sub(merged.profiles.len());
+        if r.profiles.len() > room {
+            merged
+                .skipped
+                .push("profile limit reached; excess merged profiles not imported".to_string());
+        }
         merged.profiles.extend(r.profiles.into_iter().take(room));
         let room = 256usize.saturating_sub(merged.skipped.len());
         merged.skipped.extend(r.skipped.into_iter().take(room));

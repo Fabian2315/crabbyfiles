@@ -343,25 +343,31 @@ pub fn command_finished(
     };
     // Sanitise here, not only in Announcer::announce: direct
     // speakers of this helper must not voice raw program text.
+    // The name is capped to leave room for the status
+    // suffix: capping it at the whole budget first let a
+    // long command name truncate "failed with exit code N"
+    // away in announce()'s cap (proof 19).
+    let (suffix, politeness) = match exit_code {
+        Some(0) => (format!(" finished{duration}"), Politeness::Polite),
+        // Unknown is not success (proof round 10).
+        None => (
+            format!(" finished (exit status unknown){duration}"),
+            Politeness::Polite,
+        ),
+        Some(code) => (
+            format!(" failed with exit code {code}{duration}"),
+            Politeness::Assertive,
+        ),
+    };
     let stripped = bounded_strip(command);
-    let name = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
+    let name_budget = MAX_ANNOUNCE_CHARS.saturating_sub(suffix.chars().count());
+    let name = sanitize_host_text(&stripped, name_budget);
     let name = if name.is_empty() {
         "Command".to_string()
     } else {
         name
     };
-    match exit_code {
-        Some(0) => (format!("{name} finished{duration}"), Politeness::Polite),
-        // Unknown is not success (proof round 10).
-        None => (
-            format!("{name} finished (exit status unknown){duration}"),
-            Politeness::Polite,
-        ),
-        Some(code) => (
-            format!("{name} failed with exit code {code}{duration}"),
-            Politeness::Assertive,
-        ),
-    }
+    (format!("{name}{suffix}"), politeness)
 }
 
 /// Find-bar announcement: `3 of 12 matches`, `No matches`.
@@ -381,7 +387,11 @@ pub fn search_results(current: Option<usize>, total: usize) -> String {
 /// Background-tab bell/activity announcement.
 pub fn tab_activity(title: &str, bell: bool) -> (String, Politeness) {
     let stripped = bounded_strip(title);
-    let title = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
+    // Leave room for the "Bell in tab " prefix (proof 19).
+    let title = sanitize_host_text(
+        &stripped,
+        MAX_ANNOUNCE_CHARS.saturating_sub("Bell in tab ".len()),
+    );
     let title = if title.is_empty() {
         "untitled".to_string()
     } else {

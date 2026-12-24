@@ -232,6 +232,7 @@ impl std::fmt::Debug for CommandBlock {
             .field("ok", &self.ok)
             .field("lines", &self.lines.len())
             .field("dropped_lines", &self.dropped_lines)
+            .field("truncated_lines", &self.truncated_lines)
             .finish()
     }
 }
@@ -330,13 +331,22 @@ pub fn unescape_output(payload: &str) -> (Vec<u8>, bool) {
 }
 
 /// Escape bytes for a `send-keys -H` / literal plan: hex pairs,
-/// the injection-proof encoding tmux offers.
+/// the injection-proof encoding tmux offers. Past
+/// [`MAX_OUTPUT_BYTES`] this fails closed to empty rather
+/// than silently dropping the tail of a paste/command
+/// (proof 19; `plan_command` caps well below this).
 pub fn escape_hex(data: &[u8]) -> String {
-    data.iter()
-        .take(MAX_OUTPUT_BYTES)
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    if data.len() > MAX_OUTPUT_BYTES {
+        return String::new();
+    }
+    let mut out = String::with_capacity(data.len().saturating_mul(3));
+    for (i, b) in data.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// Canonical unsigned decimal: digits only, no sign, no
@@ -374,8 +384,10 @@ pub fn parse_line(line: &str) -> Result<Notification, String> {
     }
     let line = line.strip_suffix('\r').unwrap_or(line);
     if !line.starts_with('%') {
+        // Cap+1 sentinel: apply() truncates to the cap and
+        // counts the line in truncated_lines (proof 19).
         return Ok(Notification::BlockLine(
-            line.chars().take(MAX_NAME_CHARS * 4).collect(),
+            line.chars().take(MAX_NAME_CHARS * 4 + 1).collect(),
         ));
     }
     let (head, rest) = match line.split_once(' ') {
@@ -649,6 +661,10 @@ pub struct CommandBlock {
     pub lines: Vec<String>,
     /// Lines past [`MAX_BLOCK_LINES`] that were dropped.
     pub dropped_lines: usize,
+    /// Stored lines cut at the per-line char cap
+    /// (proof 19: previously silent, block reported ok
+    /// with a truncated line and no signal).
+    pub truncated_lines: usize,
 }
 
 /// Client-side control-mode state tracker.
@@ -659,7 +675,7 @@ pub struct ControlState {
     pub session: Option<(Id, String)>,
     pub exited: bool,
     pub exit_reason: Option<String>,
-    open_block: Option<(u64, bool, Vec<String>, usize)>,
+    open_block: Option<(u64, bool, Vec<String>, usize, usize)>,
     pub completed_blocks: u64,
     pub failed_blocks: u64,
     pub output_bytes: u64,
@@ -696,7 +712,7 @@ impl ControlState {
                 Err(_) => {
                     let text = line.strip_suffix('\r').unwrap_or(line);
                     return Ok(self.apply(Notification::BlockLine(
-                        text.chars().take(MAX_NAME_CHARS * 4).collect(),
+                        text.chars().take(MAX_NAME_CHARS * 4 + 1).collect(),
                     )));
                 }
             };
@@ -715,7 +731,7 @@ impl ControlState {
                 _ => {
                     let text = line.strip_suffix('\r').unwrap_or(line);
                     self.apply(Notification::BlockLine(
-                        text.chars().take(MAX_NAME_CHARS * 4).collect(),
+                        text.chars().take(MAX_NAME_CHARS * 4 + 1).collect(),
                     ))
                 }
             });
@@ -752,7 +768,7 @@ impl ControlState {
                 // tmux does not nest blocks; the in-block guard
                 // above already refused a nested %begin, so the
                 // open block (and its lines) is never replaced.
-                self.open_block = Some((number, from_client, Vec::new(), 0));
+                self.open_block = Some((number, from_client, Vec::new(), 0, 0));
                 None
             }
             Notification::End { number, .. } | Notification::Error { number, .. } => {
@@ -766,7 +782,7 @@ impl ControlState {
                     }
                 }
                 match self.open_block.take() {
-                    Some((_open_number, from_client, lines, dropped)) => {
+                    Some((_open_number, from_client, lines, dropped, truncated)) => {
                         self.completed_blocks = self.completed_blocks.saturating_add(1);
                         if !ok {
                             self.failed_blocks = self.failed_blocks.saturating_add(1);
@@ -777,6 +793,7 @@ impl ControlState {
                             ok,
                             lines,
                             dropped_lines: dropped,
+                            truncated_lines: truncated,
                         })
                     }
                     None => {
@@ -790,10 +807,15 @@ impl ControlState {
                 // parser (proof15): a forged BlockLine is
                 // capped to the same line bound feed_line
                 // enforces, not stored whole.
+                let was_truncated =
+                    text.chars().take(MAX_NAME_CHARS * 4 + 1).count() > MAX_NAME_CHARS * 4;
                 let text: String = text.chars().take(MAX_NAME_CHARS * 4).collect();
                 match self.open_block.as_mut() {
-                    Some((_, _, lines, dropped)) => {
+                    Some((_, _, lines, dropped, truncated)) => {
                         if lines.len() < MAX_BLOCK_LINES {
+                            if was_truncated {
+                                *truncated = truncated.saturating_add(1);
+                            }
                             lines.push(text);
                         } else {
                             *dropped = dropped.saturating_add(1);

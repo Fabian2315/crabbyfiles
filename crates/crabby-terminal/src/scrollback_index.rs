@@ -498,6 +498,10 @@ impl ScrollbackIndex {
     /// postings past the cap are dropped and degrade the index.
     pub fn merge(&mut self, other: &ScrollbackIndex) {
         let base = self.next_id;
+        // Rebase by live ids only: evicted ids in `other`
+        // must not become phantom live lines here
+        // (proof 19).
+        let rebase = |id: u64| base.saturating_add(id.saturating_sub(other.oldest_live));
         let mut merge_incomplete = false;
         for (tri, ids) in &other.trigrams {
             for &id in ids {
@@ -511,10 +515,7 @@ impl ScrollbackIndex {
                     merge_incomplete = true;
                     continue;
                 }
-                self.trigrams
-                    .entry(*tri)
-                    .or_default()
-                    .push(base.saturating_add(id));
+                self.trigrams.entry(*tri).or_default().push(rebase(id));
                 self.postings += 1;
             }
         }
@@ -530,14 +531,11 @@ impl ScrollbackIndex {
                     merge_incomplete = true;
                     continue;
                 }
-                self.tokens
-                    .entry(tok.clone())
-                    .or_default()
-                    .push(base.saturating_add(id));
+                self.tokens.entry(tok.clone()).or_default().push(rebase(id));
                 self.postings += 1;
             }
         }
-        self.next_id = base.saturating_add(other.next_id);
+        self.next_id = base.saturating_add(other.next_id.saturating_sub(other.oldest_live));
         self.lines_overflowed = self.lines_overflowed.saturating_add(other.lines_overflowed);
         self.lines_truncated = self.lines_truncated.saturating_add(other.lines_truncated);
         // Only the other index's *live* unindexed ranges
@@ -545,14 +543,11 @@ impl ScrollbackIndex {
         for &(start, end) in &other.unindexed {
             let start = start.max(other.oldest_live);
             if end >= start {
-                self.mark_unindexed_range(base.saturating_add(start), base.saturating_add(end));
+                self.mark_unindexed_range(rebase(start), rebase(end));
             }
         }
         if merge_incomplete && other.next_id > other.oldest_live {
-            self.mark_unindexed_range(
-                base.saturating_add(other.oldest_live),
-                base.saturating_add(other.next_id - 1),
-            );
+            self.mark_unindexed_range(base, rebase(other.next_id - 1));
         }
         // Keep posting lists ascending after merge, and
         // recount postings after dedup.

@@ -349,13 +349,23 @@ pub fn file_uri_to_path(uri: &str) -> Result<String, &'static str> {
     // `file:////evil/share` and `file://localhost//evil/…`
     // decode to a UNC path; a remote host by another spelling
     // is still remote (proof round 9).
-    if decoded.starts_with("//") || decoded.starts_with("\\\\") {
+    if decoded.starts_with("//")
+        || decoded.starts_with("\\\\")
+        || decoded.starts_with("/\\")
+        || decoded.starts_with("\\/")
+    {
         return Err("file URI with a remote host is not a local path");
     }
-    // /C:/Users/… -> C:/Users/…
+    // /C:/Users/… -> C:/Users/…; /C:evil is drive-relative
+    // (per-drive cwd), not the absolute form promised, and
+    // is refused rather than returned as a local path
+    // (proof 19).
     let bytes = decoded.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        return Ok(decoded[1..].to_string());
+        if bytes.len() == 3 || matches!(bytes[3], b'/' | b'\\') {
+            return Ok(decoded[1..].to_string());
+        }
+        return Err("file URI with a drive-relative path is not a local path");
     }
     Ok(decoded)
 }

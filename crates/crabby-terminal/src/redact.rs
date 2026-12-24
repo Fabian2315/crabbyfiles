@@ -175,10 +175,10 @@ fn is_secret_name(name: &str) -> bool {
     // `auth=`/`session=`/`dsn=` redact but `author=` and
     // `session_count=`-style neighbours are judged by
     // their other segments (proof 14).
-    lower.split(['_', '-']).any(|segment| {
+    lower.split(['_', '-', '.']).any(|segment| {
         matches!(
             segment,
-            "auth" | "session" | "dsn" | "passwd" | "pwd" | "pass" | "sig"
+            "auth" | "session" | "dsn" | "passwd" | "pwd" | "pass" | "sig" | "key"
         )
     })
 }
@@ -510,7 +510,7 @@ fn detect_authorization(chars: &[char], out: &mut Vec<Candidate>) {
                     }
                     if spaces > 0 {
                         if let Some((start, end)) = value_span_quoted(chars, value_start) {
-                            if end - start >= 8 {
+                            if end - start >= MIN_SECRET_CHARS {
                                 out.push(Candidate {
                                     start,
                                     end,
@@ -536,30 +536,49 @@ fn detect_url_passwords(chars: &[char], out: &mut Vec<Candidate>) {
             let authority_start = i + 3;
             let mut j = authority_start;
             let mut colon = None;
+            let mut last_at = None;
             // No authority-length cap: giving up mid-password
-            // would emit it in clear. The scan stops at the
-            // first authority terminator, so it stays linear.
+            // would emit it in clear. The password runs to
+            // the *last* '@' in the authority (proof 19: a
+            // password containing '@' leaked its tail), and
+            // a '/' inside the password does not end it when
+            // a later '@' in the token confirms userinfo
+            // (a numeric port segment is not a password).
             while j < chars.len() {
                 match chars[j] {
-                    '@' => break,
-                    ':' if colon.is_none() => colon = Some(j),
-                    '/' | '?' | '#' | ' ' | '\n' | '\t' | '"' | '\'' => {
-                        colon = None;
-                        break;
+                    '@' => last_at = Some(j),
+                    ':' if colon.is_none() && last_at.is_none() => colon = Some(j),
+                    '/' | '?' | '#' => {
+                        if last_at.is_some() {
+                            break;
+                        }
+                        match colon {
+                            Some(c)
+                                if c + 1 < j
+                                    && !chars[c + 1..j].iter().all(|ch| ch.is_ascii_digit()) =>
+                            {
+                                // Possible slash-in-password:
+                                // keep scanning the token for
+                                // the userinfo '@'.
+                            }
+                            _ => {
+                                colon = None;
+                                break;
+                            }
+                        }
                     }
+                    ' ' | '\n' | '\t' | '"' | '\'' | '<' | '>' => break,
                     _ => {}
                 }
                 j += 1;
             }
-            if j < chars.len() && chars[j] == '@' {
-                if let Some(colon) = colon {
-                    if j - colon - 1 >= 1 {
-                        out.push(Candidate {
-                            start: colon + 1,
-                            end: j,
-                            kind: SecretKind::UrlPassword,
-                        });
-                    }
+            if let (Some(colon), Some(at)) = (colon, last_at) {
+                if at > colon + 1 {
+                    out.push(Candidate {
+                        start: colon + 1,
+                        end: at,
+                        kind: SecretKind::UrlPassword,
+                    });
                 }
             }
             i = j.max(i + 3);
@@ -579,7 +598,11 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
         if starts_with_at(chars, i, "--") && word_boundary_before(chars, i) {
             let name_start = i + 2;
             let mut j = name_start;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '-') {
+            // Underscore flag names (--api_key) are one
+            // name (proof 19: stopping at '_' judged "api").
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '-' || chars[j] == '_')
+            {
                 j += 1;
             }
             let name: String = chars[name_start..j].iter().collect();
@@ -588,11 +611,7 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                 if value_start < chars.len() && chars[value_start] == '=' {
                     value_start += 1;
                 } else {
-                    while value_start < chars.len()
-                        && (chars[value_start] == ' ' || chars[value_start] == '\t')
-                    {
-                        value_start += 1;
-                    }
+                    value_start = skip_value_ws(chars, value_start);
                 }
                 if let Some((start, end)) = value_span_quoted(chars, value_start) {
                     out.push(Candidate {
@@ -616,8 +635,12 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                 j += 1;
             }
             let name: String = chars[i..j].iter().collect();
-            // JSON-quoted name: "api_key": value
-            let j = if j + 1 < chars.len() && chars[j] == '"' && chars[j + 1] == ':' {
+            // JSON-quoted name: "api_key": value (single
+            // quotes too, proof 19).
+            let j = if j + 1 < chars.len()
+                && (chars[j] == '"' || chars[j] == '\'')
+                && chars[j + 1] == ':'
+            {
                 j + 1
             } else {
                 j
@@ -634,10 +657,7 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                 }
                 let mut value_start = None;
                 if sep < chars.len() && (chars[sep] == '=' || chars[sep] == ':') {
-                    let mut k = sep + 1;
-                    while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
-                        k += 1;
-                    }
+                    let k = skip_value_ws(chars, sep + 1);
                     if k < chars.len() {
                         value_start = Some(k);
                     }
@@ -665,6 +685,22 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
     }
 }
 
+/// Whitespace between a secret name/flag and its value,
+/// including one newline + indentation (YAML block form,
+/// flag value on the next line; proof 19).
+fn skip_value_ws(chars: &[char], mut at: usize) -> usize {
+    while at < chars.len() && (chars[at] == ' ' || chars[at] == '\t' || chars[at] == '\r') {
+        at += 1;
+    }
+    if at < chars.len() && chars[at] == '\n' {
+        at += 1;
+        while at < chars.len() && (chars[at] == ' ' || chars[at] == '\t') {
+            at += 1;
+        }
+    }
+    at
+}
+
 /// Value span honouring quotes: `"correct horse battery"`
 /// is one value, spaces included (proof round 11: the
 /// unquoted span stopped at the first space, leaking the
@@ -677,7 +713,9 @@ fn value_span_quoted(chars: &[char], at: usize) -> Option<(usize, usize)> {
         let quote = chars[at];
         let start = at + 1;
         let mut end = start;
-        while end < chars.len() && chars[end] != quote && chars[end] != '\n' {
+        // A quoted value is one value across newlines
+        // (proof 19: stopping at '\n' leaked line two).
+        while end < chars.len() && chars[end] != quote {
             // Backslash escapes the next char inside double
             // quotes; it does not end the value.
             if quote == '"' && chars[end] == '\\' && end + 1 < chars.len() {

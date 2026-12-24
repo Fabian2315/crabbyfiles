@@ -108,6 +108,12 @@ pub fn sanitize_command(command: &str) -> String {
         out.push(c);
         out_chars += 1;
     }
+    // Examined-cap truncation is signalled, not silent
+    // (proof 19: a whitespace/hidden prefix consumed the
+    // cap and the visible tail vanished with no ellipsis).
+    if command.chars().nth(4096).is_some() && !out.ends_with('…') {
+        out.push('…');
+    }
     out
 }
 
@@ -215,8 +221,10 @@ pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
                 *exit_codes.entry(code).or_default() += 1;
             }
             None => {
-                // Running / unknown: breaks neither streak
-                // count nor success math.
+                // Running / unknown breaks the streak, as
+                // in command_analytics (proof 19: the two
+                // modules disagreed on the same history).
+                streak = 0;
             }
         }
         if let Some(duration) = record.duration_ms {
@@ -366,8 +374,9 @@ mod tests {
         assert_eq!(stats.slowest[0], ("cargo test".into(), 5000));
         assert_eq!(stats.exit_codes, vec![(0, 3), (101, 2)]);
         assert_eq!(stats.longest_failure_streak, 1);
-        // Running tail does not reset the streak.
-        assert_eq!(stats.current_failure_streak, 1);
+        // Proof 19: a running record breaks the streak,
+        // matching command_analytics.
+        assert_eq!(stats.current_failure_streak, 0);
     }
 
     #[test]

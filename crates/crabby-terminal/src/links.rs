@@ -158,9 +158,24 @@ pub fn find_links(line: &str) -> Vec<Link> {
                     .map(|(i, _)| i)
                     .unwrap_or(raw.len())..],
             );
-            if let Some(link) = classify(i + lead, token).or_else(|| embedded_link(i + lead, token))
+            if let Some(mut link) =
+                classify(i + lead, token).or_else(|| embedded_link(i + lead, token))
             {
-                i += link.len;
+                // classify reports char offsets; the public
+                // contract is cell columns, so convert over
+                // the line prefix / token span (proof 19:
+                // CJK/emoji prefixes offset every link).
+                let char_col = link.col;
+                let char_len = link.len;
+                let width_of = |span: &[char]| -> usize {
+                    span.iter()
+                        .map(|c| crate::width::char_width(*c, crate::width::Ambiguous::Narrow))
+                        .sum()
+                };
+                link.col = width_of(&chars[..char_col.min(chars.len())]);
+                let span_end = (char_col + char_len).min(chars.len());
+                link.len = width_of(&chars[char_col.min(chars.len())..span_end]);
+                i = char_col + char_len;
                 out.push(link);
                 if out.len() >= MAX_LINKS_PER_LINE {
                     break;

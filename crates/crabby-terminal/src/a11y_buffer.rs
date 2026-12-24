@@ -392,8 +392,19 @@ impl ReviewBuffer {
     pub fn follow_tail(&self) -> bool {
         self.follow_tail
     }
-    pub fn set_page_lines(&mut self, n: usize) {
-        self.page_lines = n.clamp(1, 10_000);
+    /// Set the page size; out-of-domain values are refused
+    /// and the previous setting kept, instead of silently
+    /// clamping with no way to observe the effective value
+    /// (proof 19). Returns whether it was accepted.
+    pub fn set_page_lines(&mut self, n: usize) -> bool {
+        if !(1..=10_000).contains(&n) {
+            return false;
+        }
+        self.page_lines = n;
+        true
+    }
+    pub fn page_lines(&self) -> usize {
+        self.page_lines
     }
     pub fn pos(&self) -> ReviewPos {
         self.pos
@@ -787,7 +798,13 @@ impl ReviewBuffer {
     /// cursor is visible. One char = one cell here; wide-char
     /// cell mapping is the renderer's job and is not claimed.
     pub fn braille_window(&self, cells: usize) -> (String, usize) {
-        let cells = cells.clamp(1, 256);
+        // 0 cells is an empty window, not one char; a wide
+        // display is honoured up to the line cap instead of
+        // silently clamping to 256 (proof 19).
+        if cells == 0 {
+            return (String::new(), 0);
+        }
+        let cells = cells.min(MAX_EXAMINED_LINE_CHARS);
         let Some(line) = self.current_line() else {
             return (String::new(), 0);
         };

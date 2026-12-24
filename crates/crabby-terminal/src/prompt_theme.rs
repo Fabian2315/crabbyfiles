@@ -869,11 +869,14 @@ fn render_segments(
                 if style.is_empty() || inner_plain.is_empty() {
                     ansi.push_str(&inner_ansi);
                 } else {
-                    ansi.push_str(&format!(
-                        "\x1b[{}m{}\x1b[0m",
-                        style.sgr_params(),
-                        inner_ansi
-                    ));
+                    // Re-apply the outer style after an
+                    // inner group's reset, or the rest of
+                    // the outer group renders unstyled
+                    // (proof 19).
+                    let params = style.sgr_params();
+                    let inner_ansi =
+                        inner_ansi.replace("\x1b[0m", &format!("\x1b[0m\x1b[{params}m"));
+                    ansi.push_str(&format!("\x1b[{params}m{inner_ansi}\x1b[0m"));
                 }
             }
             Segment::Conditional(children) => {
@@ -945,7 +948,26 @@ pub fn validate_format(format: &str) -> Vec<String> {
                     }
                     walk(children, issues);
                 }
-                Segment::Conditional(children) => walk(children, issues),
+                Segment::Conditional(children) => {
+                    // A conditional renders only when a
+                    // module inside produced text; with no
+                    // module descendant it can never render
+                    // and vanished silently (proof 19).
+                    fn has_module(segments: &[Segment]) -> bool {
+                        segments.iter().any(|s| match s {
+                            Segment::Module(_) => true,
+                            Segment::Styled { children, .. } => has_module(children),
+                            Segment::Conditional(children) => has_module(children),
+                            Segment::Text(_) => false,
+                        })
+                    }
+                    if !has_module(children) {
+                        issues.push(
+                            "conditional group has no module and can never render".to_string(),
+                        );
+                    }
+                    walk(children, issues);
+                }
                 Segment::Text(_) => {}
             }
         }
@@ -1002,6 +1024,31 @@ pub fn layout_prompt(left: &str, right: &str, cols: usize, ambiguous: Ambiguous)
     // A hostile geometry value must not become an unbounded
     // gap allocation (proof round 7, same cap as width.rs).
     let cols = cols.min(crate::width::MAX_LINE_CHARS);
+    // Plain-text line: controls/spoof chars are stripped
+    // and examined input bounded, with zero-width runs
+    // capped — 100k ZWJ measured 0 cells and the "fits"
+    // path cloned them whole (proof 19).
+    fn clean(text: &str, ambiguous: Ambiguous) -> String {
+        let mut out = String::new();
+        let mut zero_run = 0usize;
+        for c in text.chars().take(8192) {
+            if c.is_control() || crate::proof3::is_spoof_format(c) {
+                continue;
+            }
+            if crate::width::char_width(c, ambiguous) == 0 {
+                zero_run += 1;
+                if zero_run > 4 {
+                    continue;
+                }
+            } else {
+                zero_run = 0;
+            }
+            out.push(c);
+        }
+        out
+    }
+    let left = &clean(left, ambiguous);
+    let right = &clean(right, ambiguous);
     let left_width = str_width(left, ambiguous);
     let right_width = str_width(right, ambiguous);
     if !right.is_empty() && left_width + 1 + right_width <= cols {
@@ -1093,31 +1140,107 @@ pub fn decode_ps1(
 }
 
 /// Encode an ANSI prompt as PS1, wrapping each escape run
-/// in `\[…\]` so bash/readline exclude it from width math.
-/// Literal backslashes and `$` in the text are escaped.
+/// in `\\[…\\]` so bash/readline exclude it from width math.
+/// Literal backslashes, `$` and backticks in the text are
+/// escaped (both are expansion in PS1). Whole escape
+/// families are wrapped (CSI, OSC/DCS/APC string sequences,
+/// charset escapes); an unterminated sequence is dropped
+/// rather than half-wrapped, other controls are dropped,
+/// and examined input/output are bounded (proof 19:
+/// previously only the bare ESC of an OSC was wrapped, the
+/// payload became literal text, backticks executed, and
+/// input was unbounded).
 pub fn encode_ps1(ansi: &str) -> String {
+    const MAX_INPUT_CHARS: usize = 4096;
+    const MAX_OUTPUT_BYTES: usize = 8192;
+    let chars: Vec<char> = ansi.chars().take(MAX_INPUT_CHARS).collect();
     let mut out = String::new();
-    let mut chars = ansi.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        if out.len() >= MAX_OUTPUT_BYTES {
+            break;
+        }
+        let c = chars[i];
         match c {
             '\x1b' => {
-                out.push_str("\\[\x1b");
-                // Consume through the final byte of the CSI
-                // sequence (or one char for simple escapes).
-                if chars.peek() == Some(&'[') {
-                    out.push(chars.next().unwrap_or('['));
-                    for c in chars.by_ref() {
-                        out.push(c);
-                        if ('\x40'..='\x7e').contains(&c) {
-                            break;
+                // Find the end (exclusive) of the sequence.
+                let mut end = None;
+                match chars.get(i + 1) {
+                    Some('[') => {
+                        // CSI: params/intermediates then final.
+                        let mut j = i + 2;
+                        while j < chars.len() && ('\x20'..='\x3f').contains(&chars[j]) {
+                            j += 1;
+                        }
+                        if j < chars.len() && ('\x40'..='\x7e').contains(&chars[j]) {
+                            end = Some(j + 1);
                         }
                     }
+                    Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                        // String sequence: BEL or ST terminated.
+                        let mut j = i + 2;
+                        while j < chars.len() {
+                            if chars[j] == '\x07' {
+                                end = Some(j + 1);
+                                break;
+                            }
+                            if chars[j] == '\x1b' && chars.get(j + 1) == Some(&'\\') {
+                                end = Some(j + 2);
+                                break;
+                            }
+                            j += 1;
+                        }
+                    }
+                    Some(_) => {
+                        // nF escape: intermediates then final.
+                        let mut j = i + 1;
+                        while j < chars.len() && ('\x20'..='\x2f').contains(&chars[j]) {
+                            j += 1;
+                        }
+                        if j < chars.len() && ('\x30'..='\x7e').contains(&chars[j]) {
+                            end = Some(j + 1);
+                        }
+                    }
+                    None => {}
                 }
-                out.push_str("\\]");
+                match end {
+                    Some(end) => {
+                        let seq: String = chars[i..end].iter().collect();
+                        if out.len() + seq.len() + 4 <= MAX_OUTPUT_BYTES {
+                            out.push_str("\\[");
+                            out.push_str(&seq);
+                            out.push_str("\\]");
+                        }
+                        i = end;
+                    }
+                    // Unterminated: drop the partial sequence
+                    // (and the rest, which is its payload).
+                    None => break,
+                }
             }
-            '\\' => out.push_str("\\\\"),
-            '$' => out.push_str("\\$"),
-            _ => out.push(c),
+            '\\' => {
+                out.push_str("\\\\");
+                i += 1;
+            }
+            '$' => {
+                out.push_str("\\$");
+                i += 1;
+            }
+            '`' => {
+                out.push_str("\\`");
+                i += 1;
+            }
+            '\n' | '\t' => {
+                out.push(c);
+                i += 1;
+            }
+            c if c.is_control() || crate::proof3::is_spoof_format(c) => {
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
     out
