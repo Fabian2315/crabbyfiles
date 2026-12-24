@@ -53,7 +53,7 @@ impl Color {
 enum Paint {
     None,
     Solid(Color),
-    Gradient(String),
+    Gradient(String, Option<Color>),
 }
 
 #[derive(Clone, Debug)]
@@ -153,9 +153,15 @@ struct Element {
 
 impl Element {
     fn attr(&self, name: &str) -> Option<&str> {
+        // Exact name first (href beats xlink:href), then local name.
         self.attrs
             .iter()
             .find(|(k, _)| k == name)
+            .or_else(|| {
+                self.attrs
+                    .iter()
+                    .find(|(k, _)| k.rsplit(':').next() == Some(name))
+            })
             .map(|(_, v)| v.as_str())
     }
     fn num(&self, name: &str, default: f32) -> f32 {
@@ -174,7 +180,7 @@ pub fn is_svg(data: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(head) else {
         return false;
     };
-    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
     loop {
         if let Some(stripped) = rest.strip_prefix("<?") {
             match stripped.find("?>") {
@@ -225,6 +231,11 @@ pub fn decode_svg(data: &[u8]) -> Result<Image> {
     }
     let text =
         std::str::from_utf8(data).map_err(|_| ImageError::Corrupt("SVG is not valid UTF-8"))?;
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}'
+    }) {
+        return Err(ImageError::Corrupt("SVG contains non-XML characters"));
+    }
     let mut count = 0usize;
     let root =
         parse_xml(text, &mut count)?.ok_or(ImageError::Corrupt("SVG has no root element"))?;
@@ -237,50 +248,109 @@ pub fn decode_svg(data: &[u8]) -> Result<Image> {
 // ------------------------------------------------------------ XML subset
 
 fn parse_xml(text: &str, count: &mut usize) -> Result<Option<Element>> {
-    let chars: Vec<char> = text.chars().collect();
+    // One leading BOM only: a second U+FEFF is a format character
+    // in content position, not another byte-order mark.
+    let chars: Vec<char> = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .chars()
+        .collect();
     let mut pos = 0usize;
-    // Skip prolog / comments / doctype / text before the root.
-    loop {
-        skip_misc(&chars, &mut pos);
-        if pos >= chars.len() {
-            return Ok(None);
-        }
-        if chars[pos] == '<' {
-            break;
-        }
-        pos += 1;
+    // The XML declaration is only legal as the very first thing.
+    if starts_with(&chars, pos, "<?xml")
+        && matches!(chars.get(5), Some(c) if matches!(c, ' ' | '\t' | '\r' | '\n') || *c == '?')
+    {
+        skip_until(&chars, &mut pos, "?>")?;
     }
-    parse_element(&chars, &mut pos, count, 0).map(Some)
+    // Only prolog / comments / one doctype may precede the root;
+    // junk text before it is not a well-formed document.
+    skip_misc(&chars, &mut pos, true)?;
+    if pos >= chars.len() {
+        return Ok(None);
+    }
+    if chars[pos] != '<' || starts_with(&chars, pos, "</") {
+        return Err(ImageError::Corrupt("junk before SVG root element"));
+    }
+    let root = parse_element(&chars, &mut pos, count, 0)?;
+    // After the root: comments/PIs only, each properly terminated;
+    // an unterminated trailing comment must not be silently eaten.
+    skip_misc(&chars, &mut pos, false)?;
+    if pos != chars.len() {
+        return Err(ImageError::Corrupt("junk after SVG root element"));
+    }
+    Ok(Some(root))
 }
 
-fn skip_misc(chars: &[char], pos: &mut usize) {
+fn skip_misc(chars: &[char], pos: &mut usize, allow_doctype: bool) -> Result<()> {
+    let mut seen_doctype = false;
     loop {
-        while *pos < chars.len() && chars[*pos].is_whitespace() {
+        while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
             *pos += 1;
         }
         if starts_with(chars, *pos, "<?") {
-            skip_until(chars, pos, "?>");
+            // Processing instruction: a real target name (never the
+            // reserved `xml`, which is the declaration handled by
+            // the caller) and a terminating `?>`.
+            let mut name_at = *pos + 2;
+            let target = read_name(chars, &mut name_at);
+            if target.is_empty() || target.eq_ignore_ascii_case("xml") {
+                return Err(ImageError::Corrupt("bad SVG processing instruction"));
+            }
+            skip_until(chars, pos, "?>")?;
         } else if starts_with(chars, *pos, "<!--") {
-            skip_until(chars, pos, "-->");
-        } else if starts_with(chars, *pos, "<!") {
-            // DOCTYPE and friends: skip to '>' outside [...].
-            let mut depth = 0i32;
-            while *pos < chars.len() {
-                match chars[*pos] {
-                    '[' => depth += 1,
-                    ']' => depth -= 1,
-                    '>' if depth <= 0 => {
-                        *pos += 1;
-                        break;
-                    }
-                    _ => {}
+            // Comment body must not contain `--` and must terminate.
+            let mut i = *pos + 4;
+            loop {
+                if i >= chars.len() {
+                    return Err(ImageError::Corrupt("unterminated SVG comment"));
                 }
+                if starts_with(chars, i, "-->") {
+                    *pos = i + 3;
+                    break;
+                }
+                if starts_with(chars, i, "--") {
+                    return Err(ImageError::Corrupt("SVG comment contains --"));
+                }
+                i += 1;
+            }
+        } else if starts_with(chars, *pos, "<!") {
+            // Exactly one uppercase DOCTYPE, before the root only;
+            // other `<!...>` declarations (ENTITY etc.) are refused
+            // rather than skipped over.
+            if !allow_doctype
+                || seen_doctype
+                || !starts_with(chars, *pos, "<!DOCTYPE")
+                || !matches!(chars.get(*pos + 9), Some(c) if matches!(c, ' ' | '\t' | '\r' | '\n'))
+            {
+                return Err(ImageError::Corrupt("misplaced SVG declaration"));
+            }
+            seen_doctype = true;
+            // Skip to '>' outside an internal subset [...] and quotes.
+            let mut depth = 0i32;
+            let mut quote: Option<char> = None;
+            loop {
+                if *pos >= chars.len() {
+                    return Err(ImageError::Corrupt("unterminated SVG doctype"));
+                }
+                let ch = chars[*pos];
                 *pos += 1;
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    Some(_) => {}
+                    None => match ch {
+                        '"' | '\'' => quote = Some(ch),
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        '>' if depth <= 0 => break,
+                        _ => {}
+                    },
+                }
             }
         } else {
             break;
         }
     }
+    Ok(())
 }
 
 fn starts_with(chars: &[char], pos: usize, pat: &str) -> bool {
@@ -289,14 +359,25 @@ fn starts_with(chars: &[char], pos: usize, pat: &str) -> bool {
         .all(|(i, ch)| chars.get(pos + i) == Some(&ch))
 }
 
-fn skip_until(chars: &[char], pos: &mut usize, pat: &str) {
+fn skip_until(chars: &[char], pos: &mut usize, pat: &str) -> Result<()> {
     while *pos < chars.len() {
         if starts_with(chars, *pos, pat) {
             *pos += pat.chars().count();
-            return;
+            return Ok(());
         }
         *pos += 1;
     }
+    Err(ImageError::Corrupt("unterminated SVG markup"))
+}
+
+/// Bidi controls/isolates and U+FEFF: invisible characters that can
+/// spoof an attribute value's apparent content (fill, id, href).
+/// Refused in attribute values, literal or entity-encoded. (Text
+/// content keeps ZWJ/ZWNJ, which legitimate scripts need.)
+fn is_bidi_format(c: char) -> bool {
+    // Overrides/isolates and FEFF only: LRM/RLM/ALM marks are
+    // legitimate in internationalised labels.
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
 fn parse_element(
@@ -320,7 +401,7 @@ fn parse_element(
     }
     let mut attrs: Vec<(String, String)> = Vec::new();
     loop {
-        while *pos < chars.len() && chars[*pos].is_whitespace() {
+        while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
             *pos += 1;
         }
         match chars.get(*pos) {
@@ -346,58 +427,70 @@ fn parse_element(
                 if name.is_empty() {
                     return Err(ImageError::Corrupt("bad SVG attribute"));
                 }
-                while *pos < chars.len() && chars[*pos].is_whitespace() {
+                while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
                     *pos += 1;
                 }
+                if chars.get(*pos) != Some(&'=') {
+                    return Err(ImageError::Corrupt("SVG attribute without value"));
+                }
+                *pos += 1;
+                while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
+                    *pos += 1;
+                }
+                let quote = chars.get(*pos).copied();
+                if quote != Some('"') && quote != Some('\'') {
+                    return Err(ImageError::Corrupt("unquoted SVG attribute value"));
+                }
+                let quote = quote.unwrap();
+                *pos += 1;
                 let mut value = String::new();
-                if chars.get(*pos) == Some(&'=') {
+                while *pos < chars.len() && chars[*pos] != quote {
+                    if chars[*pos] == '<' {
+                        return Err(ImageError::Corrupt("raw '<' in SVG attribute"));
+                    }
+                    if is_bidi_format(chars[*pos]) {
+                        return Err(ImageError::Corrupt("bidi/format char in SVG attribute"));
+                    }
+                    value.push(chars[*pos]);
                     *pos += 1;
-                    while *pos < chars.len() && chars[*pos].is_whitespace() {
-                        *pos += 1;
-                    }
-                    let quote = chars.get(*pos).copied();
-                    if quote == Some('"') || quote == Some('\'') {
-                        let quote = quote.unwrap();
-                        *pos += 1;
-                        while *pos < chars.len() && chars[*pos] != quote {
-                            value.push(chars[*pos]);
-                            *pos += 1;
-                        }
-                        *pos = (*pos + 1).min(chars.len());
-                    } else {
-                        while *pos < chars.len()
-                            && !chars[*pos].is_whitespace()
-                            && chars[*pos] != '>'
-                            && chars[*pos] != '/'
-                        {
-                            value.push(chars[*pos]);
-                            *pos += 1;
-                        }
-                    }
                 }
-                // Local name only (xlink:href -> href).
-                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
-                attrs.push((local, decode_entities(&value)));
+                if *pos >= chars.len() {
+                    return Err(ImageError::Corrupt("unterminated SVG attribute value"));
+                }
+                *pos += 1;
+                if attrs.iter().any(|(k, _)| *k == name) {
+                    return Err(ImageError::Corrupt("duplicate SVG attribute"));
+                }
+                attrs.push((name, decode_entities(&value)?));
             }
         }
     }
     let mut children = Vec::new();
     loop {
         if *pos >= chars.len() {
-            break; // unterminated: keep what we have (recovery)
+            return Err(ImageError::Corrupt("unterminated SVG element"));
         }
         if starts_with(chars, *pos, "</") {
             *pos += 2;
-            let _ = read_name(chars, pos);
-            skip_until(chars, pos, ">");
+            let closing = read_name(chars, pos);
+            if closing != tag {
+                return Err(ImageError::Corrupt("mismatched SVG closing tag"));
+            }
+            while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
+                *pos += 1;
+            }
+            if chars.get(*pos) != Some(&'>') {
+                return Err(ImageError::Corrupt("bad SVG closing tag"));
+            }
+            *pos += 1;
             break;
         }
         if starts_with(chars, *pos, "<!--") || starts_with(chars, *pos, "<?") {
-            skip_misc(chars, pos);
+            skip_misc(chars, pos, false)?;
             continue;
         }
         if starts_with(chars, *pos, "<![CDATA[") {
-            skip_until(chars, pos, "]]>");
+            skip_until(chars, pos, "]]>")?;
             continue;
         }
         if chars[*pos] == '<' {
@@ -418,18 +511,40 @@ fn parse_element(
 }
 
 fn read_name(chars: &[char], pos: &mut usize) -> String {
+    // XML Name (namespace-aware): a letter or '_' start, then
+    // letters/digits/'-'/'_'/'.', with at most one ':' separating
+    // two such names. Digit/'-'/'.'/':' starts, a trailing or
+    // doubled ':', and a second ':' are not names -- returning
+    // empty makes every caller refuse instead of minting an
+    // element/attribute another XML reader would reject.
     let start = *pos;
     while *pos < chars.len()
         && (chars[*pos].is_alphanumeric() || matches!(chars[*pos], '-' | '_' | ':' | '.'))
     {
         *pos += 1;
     }
-    chars[start..*pos].iter().collect()
+    let name: String = chars[start..*pos].iter().collect();
+    let part_ok = |part: &str| {
+        let mut it = part.chars();
+        it.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            && it.all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let mut parts = name.split(':');
+    let valid = match (parts.next(), parts.next(), parts.next()) {
+        (Some(only), None, None) => part_ok(only),
+        (Some(prefix), Some(local), None) => part_ok(prefix) && part_ok(local),
+        _ => false,
+    };
+    if valid {
+        name
+    } else {
+        String::new()
+    }
 }
 
-fn decode_entities(text: &str) -> String {
+fn decode_entities(text: &str) -> Result<String> {
     if !text.contains('&') {
-        return text.to_string();
+        return Ok(text.to_string());
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -437,8 +552,7 @@ fn decode_entities(text: &str) -> String {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
         let Some(semi) = tail.find(';') else {
-            out.push_str(tail);
-            return out;
+            return Err(ImageError::Corrupt("unterminated SVG entity"));
         };
         let entity = &tail[1..semi];
         let decoded = match entity {
@@ -450,28 +564,102 @@ fn decode_entities(text: &str) -> String {
             _ => entity
                 .strip_prefix("#x")
                 .or_else(|| entity.strip_prefix("#X"))
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .and_then(|hex| {
+                    (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(hex, 16).ok())
+                        .flatten()
+                })
                 .or_else(|| {
-                    entity
-                        .strip_prefix('#')
-                        .and_then(|dec| dec.parse::<u32>().ok())
+                    entity.strip_prefix('#').and_then(|dec| {
+                        (!dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| dec.parse::<u32>().ok())
+                            .flatten()
+                    })
                 })
                 .and_then(char::from_u32),
         };
         match decoded {
-            Some(ch) => out.push(ch),
-            None => out.push_str(&tail[..=semi]),
+            Some(ch)
+                if (!ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
+                    && !is_bidi_format(ch) =>
+            {
+                out.push(ch)
+            }
+            _ => return Err(ImageError::Corrupt("unknown or invalid SVG entity")),
         }
         rest = &tail[semi + 1..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 // ------------------------------------------------------------ values
 
+/// CSS whitespace only (space/tab/CR/LF/FF): Unicode spaces such
+/// as NBSP or U+1680 are not separators a CSS reader accepts, so
+/// they must not trim a value into validity here either.
+fn is_css_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{c}')
+}
+
+fn css_trim(text: &str) -> &str {
+    text.trim_matches(is_css_ws)
+}
+
+/// A strict CSS/SVG number token, finite only (no inf/NaN
+/// spellings, no units, no junk suffix).
+fn parse_css_number(text: &str) -> Option<f32> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    if matches!(chars.get(i), Some('+' | '-')) {
+        i += 1;
+    }
+    let mut digits = false;
+    while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        digits = true;
+        i += 1;
+    }
+    if chars.get(i) == Some(&'.') {
+        i += 1;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            digits = true;
+            i += 1;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if matches!(chars.get(i), Some('e' | 'E')) {
+        i += 1;
+        if matches!(chars.get(i), Some('+' | '-')) {
+            i += 1;
+        }
+        if !chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if i != chars.len() {
+        return None;
+    }
+    text.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// CSS alpha value: a number or percentage, clamped to 0..=1.
+/// NaN/inf spellings are invalid declarations and drop (None).
+fn parse_css_alpha(text: &str) -> Option<f32> {
+    let text = css_trim(text);
+    let value = match text.strip_suffix('%') {
+        Some(pct) => parse_css_number(pct)? / 100.0,
+        None => parse_css_number(text)?,
+    };
+    Some(value.clamp(0.0, 1.0))
+}
+
 fn parse_length(text: &str) -> Option<f32> {
-    let text = text.trim();
+    let text = css_trim(text);
     // Percentages are resolved by callers that know the basis;
     // here a bare % length is treated as its number (viewBox
     // units), which matches width="100%" on the root fallback.
@@ -486,54 +674,101 @@ fn parse_length(text: &str) -> Option<f32> {
         ("em", 16.0),
         ("rem", 16.0),
     ] {
-        if let Some(num) = text.strip_suffix(suffix) {
-            return num.trim().parse::<f32>().ok().map(|n| n * factor);
+        // CSS units are ASCII case-insensitive.
+        if text.len() > suffix.len()
+            && text
+                .get(text.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+        {
+            return parse_css_number(&text[..text.len() - suffix.len()])
+                .map(|n| n * factor)
+                .filter(|n| n.is_finite());
         }
     }
-    text.parse::<f32>().ok()
+    parse_css_number(text)
 }
 
-fn parse_numbers(text: &str) -> Vec<f32> {
-    let mut out = Vec::new();
+/// An SVG number list (viewBox, points) judged whole: numbers
+/// separated by XML whitespace and/or a single comma, nothing
+/// else. The old scanner skipped junk bytes and unparseable
+/// tokens, so "0 0 10 junk10" minted a viewBox and a malformed
+/// points list painted a partial polygon.
+fn parse_numbers(text: &str) -> Option<Vec<f32>> {
     let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit()
-            || ((chars[i] == '-' || chars[i] == '+' || chars[i] == '.')
-                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let skip_ws = |chars: &[char], i: &mut usize| {
+        while chars
+            .get(*i)
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
         {
-            let start = i;
-            if chars[i] == '-' || chars[i] == '+' {
-                i += 1;
-            }
-            let mut seen_dot = false;
-            while i < chars.len()
-                && (chars[i].is_ascii_digit()
-                    || (chars[i] == '.' && !seen_dot)
-                    || chars[i] == 'e'
-                    || chars[i] == 'E'
-                    || ((chars[i] == '-' || chars[i] == '+') && matches!(chars[i - 1], 'e' | 'E')))
-            {
-                if chars[i] == '.' {
-                    seen_dot = true;
-                }
-                i += 1;
-            }
-            let token: String = chars[start..i].iter().collect();
-            if let Ok(value) = token.parse::<f32>() {
-                if value.is_finite() {
-                    out.push(value);
-                }
-            }
-        } else {
+            *i += 1;
+        }
+    };
+    skip_ws(&chars, &mut i);
+    if i >= chars.len() {
+        return Some(out);
+    }
+    loop {
+        let start = i;
+        if matches!(chars.get(i), Some('-' | '+')) {
             i += 1;
         }
+        let mut digits = 0usize;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+            digits += 1;
+        }
+        if chars.get(i) == Some(&'.') {
+            i += 1;
+            while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            return None;
+        }
+        if matches!(chars.get(i), Some('e' | 'E')) {
+            i += 1;
+            if matches!(chars.get(i), Some('-' | '+')) {
+                i += 1;
+            }
+            let exp_start = i;
+            while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            }
+            if i == exp_start {
+                return None;
+            }
+        }
+        let token: String = chars[start..i].iter().collect();
+        let value: f32 = token.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        out.push(value);
+        // Separator: whitespace, one comma (whitespace either
+        // side), a sign/dot starting the next number, or end.
+        let ws_start = i;
+        skip_ws(&chars, &mut i);
+        match chars.get(i) {
+            None => return Some(out),
+            Some(',') => {
+                i += 1;
+                skip_ws(&chars, &mut i);
+                if i >= chars.len() {
+                    return None; // trailing comma
+                }
+            }
+            Some('-' | '+' | '.') => {}
+            Some(c) if c.is_ascii_digit() && i > ws_start => {}
+            _ => return None,
+        }
     }
-    out
 }
-
 fn parse_color(text: &str) -> Option<Color> {
-    let text = text.trim().to_ascii_lowercase();
+    let text = css_trim(text).to_ascii_lowercase();
     if text == "none" || text == "transparent" {
         return Some(Color {
             r: 0.0,
@@ -582,25 +817,21 @@ fn parse_color(text: &str) -> Option<Color> {
         .or_else(|| text.strip_prefix("rgba("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        let parts: Vec<&str> = inner.split([',', '/']).collect();
-        if parts.len() < 3 {
+        // Legacy comma grammar only, judged whole: slash/space
+        // syntax and mixed separators drop rather than repair.
+        let parts: Vec<&str> = inner.split(',').collect();
+        if !(3..=4).contains(&parts.len()) {
             return None;
         }
         let channel = |part: &str| -> Option<f32> {
-            let part = part.trim();
-            if let Some(pct) = part.strip_suffix('%') {
-                pct.parse::<f32>().ok().map(|v| v * 255.0 / 100.0)
-            } else {
-                part.parse::<f32>().ok()
+            let part = css_trim(part);
+            match part.strip_suffix('%') {
+                Some(pct) => parse_css_number(pct).map(|v| v * 255.0 / 100.0),
+                None => parse_css_number(part),
             }
         };
         let alpha = if parts.len() > 3 {
-            let part = parts[3].trim();
-            if let Some(pct) = part.strip_suffix('%') {
-                pct.parse::<f32>().ok()? / 100.0
-            } else {
-                part.parse::<f32>().ok()?
-            }
+            parse_css_alpha(parts[3])?
         } else {
             1.0
         };
@@ -608,7 +839,7 @@ fn parse_color(text: &str) -> Option<Color> {
             r: channel(parts[0])?.clamp(0.0, 255.0),
             g: channel(parts[1])?.clamp(0.0, 255.0),
             b: channel(parts[2])?.clamp(0.0, 255.0),
-            a: alpha.clamp(0.0, 1.0),
+            a: alpha,
         });
     }
     let (r, g, b) = named_color(&text)?;
@@ -670,51 +901,174 @@ fn named_color(name: &str) -> Option<(u8, u8, u8)> {
 }
 
 fn parse_paint(text: &str) -> Option<Paint> {
-    let text = text.trim();
+    let text = css_trim(text);
     if text.eq_ignore_ascii_case("none") {
         return Some(Paint::None);
     }
-    if let Some(rest) = text.strip_prefix("url(") {
-        let inner = rest.trim_end_matches(')').trim().trim_matches(['"', '\'']);
-        // Only local fragment references; external paint servers
-        // are never fetched from an image document.
-        if let Some(id) = inner.strip_prefix('#') {
-            return Some(Paint::Gradient(id.to_string()));
+    // url(...) judged whole: exact closing paren, one optional
+    // quoted or bare fragment, then an optional fallback color
+    // separated by whitespace. "url(#g", "url(#g))", doubled
+    // quotes, or trailing junk are malformed declarations and
+    // drop (inherit), never a gradient lookup under a repaired
+    // id. A well-formed external reference is paint-none: it is
+    // never fetched from an image document.
+    if text.len() >= 4 && text[..4].eq_ignore_ascii_case("url(") {
+        let rest = &text[4..];
+        let close = rest.find(')')?;
+        let inner = css_trim(&rest[..close]);
+        let tail = css_trim(&rest[close + 1..]);
+        let fallback = if tail.is_empty() {
+            None
+        } else if rest[close + 1..].starts_with(is_css_ws) {
+            Some(parse_color(tail)?)
+        } else {
+            return None;
+        };
+        let unquoted = match inner.strip_prefix(['"', '\'']) {
+            Some(after) => after.strip_suffix(inner.chars().next().unwrap())?,
+            None => inner,
+        };
+        if unquoted.contains(['"', '\'', '(', ')'])
+            || unquoted
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
         }
-        return Some(Paint::None);
+        return match unquoted.strip_prefix('#') {
+            Some(id) if !id.is_empty() && !id.contains('#') => {
+                Some(Paint::Gradient(id.to_string(), fallback))
+            }
+            Some(_) => None,
+            None if unquoted.is_empty() => None,
+            // External reference: never fetched, so the fallback
+            // color (if any) is what paints.
+            None => Some(match fallback {
+                Some(color) => Paint::Solid(color),
+                None => Paint::None,
+            }),
+        };
     }
     parse_color(text).map(Paint::Solid)
 }
-
 fn parse_transform(text: &str) -> Transform {
+    // Exact grammar or nothing: a malformed transform list must
+    // not partially apply (missing args defaulted, unknown/junk
+    // functions skipped, extra args dropped) and render a
+    // silently wrong placement. Refusal is the identity.
+    parse_transform_strict(text).unwrap_or(Transform::IDENTITY)
+}
+
+fn parse_transform_strict(text: &str) -> Option<Transform> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = 0usize;
+    let skip_ws = |pos: &mut usize| {
+        while chars.get(*pos).is_some_and(|c| is_css_ws(*c)) {
+            *pos += 1;
+        }
+    };
+    // One SVG number: sign? (digits ('.' digits?)? | '.' digits)
+    // exponent? -- no units, no inf/NaN spellings, finite only.
+    let number = |pos: &mut usize| -> Option<f32> {
+        let start = *pos;
+        if matches!(chars.get(*pos), Some('+' | '-')) {
+            *pos += 1;
+        }
+        let mut digits = false;
+        while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            digits = true;
+            *pos += 1;
+        }
+        if chars.get(*pos) == Some(&'.') {
+            *pos += 1;
+            while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                digits = true;
+                *pos += 1;
+            }
+        }
+        if !digits {
+            return None;
+        }
+        if matches!(chars.get(*pos), Some('e' | 'E')) {
+            *pos += 1;
+            if matches!(chars.get(*pos), Some('+' | '-')) {
+                *pos += 1;
+            }
+            if !chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                *pos += 1;
+            }
+        }
+        let token: String = chars[start..*pos].iter().collect();
+        token.parse::<f32>().ok().filter(|v| v.is_finite())
+    };
+
     let mut result = Transform::IDENTITY;
-    let mut rest = text;
-    while let Some(open) = rest.find('(') {
-        let name = rest[..open]
-            .trim()
-            .rsplit(|c: char| c.is_whitespace() || c == ',')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let Some(close) = rest[open..].find(')') else {
+    let mut any = false;
+    loop {
+        skip_ws(&mut pos);
+        if pos >= chars.len() {
             break;
-        };
-        let args = parse_numbers(&rest[open + 1..open + close]);
-        let get = |i: usize, default: f32| args.get(i).copied().unwrap_or(default);
-        let step = match name.as_str() {
-            "translate" => Transform {
-                e: get(0, 0.0),
-                f: get(1, 0.0),
+        }
+        // Function name, exact case (skewX/skewY); junk between
+        // functions is refused, not skipped over.
+        let name_start = pos;
+        while chars.get(pos).is_some_and(|c| c.is_ascii_alphabetic()) {
+            pos += 1;
+        }
+        let name: String = chars[name_start..pos].iter().collect();
+        skip_ws(&mut pos);
+        if chars.get(pos) != Some(&'(') {
+            return None;
+        }
+        pos += 1;
+        let mut args: Vec<f32> = Vec::new();
+        loop {
+            let before_ws = pos;
+            skip_ws(&mut pos);
+            if chars.get(pos) == Some(&')') {
+                pos += 1;
+                break;
+            }
+            if !args.is_empty() {
+                // Separator: comma-wsp, whitespace, or an implicit
+                // sign/dot starting the next number.
+                if chars.get(pos) == Some(&',') {
+                    pos += 1;
+                    skip_ws(&mut pos);
+                } else if pos == before_ws && !matches!(chars.get(pos), Some('+' | '-' | '.')) {
+                    return None;
+                }
+            }
+            args.push(number(&mut pos)?);
+            if args.len() > 6 {
+                return None;
+            }
+        }
+        let step = match (name.as_str(), args.len()) {
+            ("translate", 1) => Transform {
+                e: args[0],
                 ..Transform::IDENTITY
             },
-            "scale" => Transform {
-                a: get(0, 1.0),
-                d: get(1, get(0, 1.0)),
+            ("translate", 2) => Transform {
+                e: args[0],
+                f: args[1],
                 ..Transform::IDENTITY
             },
-            "rotate" => {
-                let angle = get(0, 0.0).to_radians();
-                let (sin, cos) = angle.sin_cos();
+            ("scale", 1) => Transform {
+                a: args[0],
+                d: args[0],
+                ..Transform::IDENTITY
+            },
+            ("scale", 2) => Transform {
+                a: args[0],
+                d: args[1],
+                ..Transform::IDENTITY
+            },
+            ("rotate", 1) | ("rotate", 3) => {
+                let (sin, cos) = args[0].to_radians().sin_cos();
                 let rotation = Transform {
                     a: cos,
                     b: sin,
@@ -723,24 +1077,23 @@ fn parse_transform(text: &str) -> Transform {
                     e: 0.0,
                     f: 0.0,
                 };
-                if args.len() >= 3 {
-                    let (cx, cy) = (args[1], args[2]);
+                if args.len() == 3 {
                     Transform {
-                        e: cx,
-                        f: cy,
+                        e: args[1],
+                        f: args[2],
                         ..Transform::IDENTITY
                     }
                     .then(rotation)
                     .then(Transform {
-                        e: -cx,
-                        f: -cy,
+                        e: -args[1],
+                        f: -args[2],
                         ..Transform::IDENTITY
                     })
                 } else {
                     rotation
                 }
             }
-            "matrix" if args.len() >= 6 => Transform {
+            ("matrix", 6) => Transform {
                 a: args[0],
                 b: args[1],
                 c: args[2],
@@ -748,20 +1101,34 @@ fn parse_transform(text: &str) -> Transform {
                 e: args[4],
                 f: args[5],
             },
-            "skewx" => Transform {
-                c: get(0, 0.0).to_radians().tan(),
+            ("skewX", 1) => Transform {
+                c: args[0].to_radians().tan(),
                 ..Transform::IDENTITY
             },
-            "skewy" => Transform {
-                b: get(0, 0.0).to_radians().tan(),
+            ("skewY", 1) => Transform {
+                b: args[0].to_radians().tan(),
                 ..Transform::IDENTITY
             },
-            _ => Transform::IDENTITY,
+            _ => return None,
         };
         result = result.then(step);
-        rest = &rest[open + close + 1..];
+        if ![result.a, result.b, result.c, result.d, result.e, result.f]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        any = true;
+        skip_ws(&mut pos);
+        if chars.get(pos) == Some(&',') {
+            pos += 1;
+            skip_ws(&mut pos);
+            if pos >= chars.len() {
+                return None; // trailing comma
+            }
+        }
     }
-    result
+    any.then_some(result)
 }
 
 // ------------------------------------------------------------ gradients
@@ -814,14 +1181,16 @@ fn collect_defs(
     gradients: &mut HashMap<String, Gradient>,
 ) {
     if let Some(id) = el.attr("id") {
-        by_id.insert(id.to_string(), el.clone());
+        // First element with an id wins, as in the DOM; a later
+        // duplicate must not silently retarget <use> references.
+        by_id.entry(id.to_string()).or_insert_with(|| el.clone());
     }
     if el.tag == "linearGradient" || el.tag == "radialGradient" {
         if let Some(id) = el.attr("id") {
             let radial = el.tag == "radialGradient";
             let coord = |name: &str, default: f32| -> f32 {
                 match el.attr(name) {
-                    Some(raw) if raw.trim().ends_with('%') => {
+                    Some(raw) if css_trim(raw).ends_with('%') => {
                         parse_length(raw).unwrap_or(default * 100.0) / 100.0
                     }
                     Some(raw) => parse_length(raw).unwrap_or(default),
@@ -844,48 +1213,39 @@ fn collect_defs(
                 .filter(|child| child.tag == "stop")
                 .map(|stop| {
                     let offset = match stop.attr("offset") {
-                        Some(raw) if raw.trim().ends_with('%') => {
+                        Some(raw) if css_trim(raw).ends_with('%') => {
                             parse_length(raw).unwrap_or(0.0) / 100.0
                         }
                         Some(raw) => parse_length(raw).unwrap_or(0.0),
                         None => 0.0,
                     }
                     .clamp(0.0, 1.0);
-                    let mut color = decls(stop)
-                        .iter()
-                        .find(|(k, _)| k == "stop-color")
-                        .and_then(|(_, v)| parse_color(v))
+                    let stop_decls = decls(stop);
+                    let mut color = decl_value(&stop_decls, "stop-color")
+                        .and_then(parse_color)
                         .or_else(|| stop.attr("stop-color").and_then(parse_color))
                         .unwrap_or(Color::BLACK);
-                    let stop_opacity = decls(stop)
-                        .iter()
-                        .find(|(k, _)| k == "stop-opacity")
-                        .and_then(|(_, v)| v.trim().parse::<f32>().ok())
-                        .or_else(|| {
-                            stop.attr("stop-opacity")
-                                .and_then(|v| v.trim().parse::<f32>().ok())
-                        })
+                    let stop_opacity = decl_value(&stop_decls, "stop-opacity")
+                        .and_then(parse_css_alpha)
+                        .or_else(|| stop.attr("stop-opacity").and_then(parse_css_alpha))
                         .unwrap_or(1.0);
-                    color.a *= stop_opacity.clamp(0.0, 1.0);
+                    color.a *= stop_opacity;
                     (offset, color)
                 })
                 .collect();
             stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            gradients.insert(
-                id.to_string(),
-                Gradient {
-                    radial,
-                    user_space: el
-                        .attr("gradientUnits")
-                        .is_some_and(|u| u == "userSpaceOnUse"),
-                    coords,
-                    transform: el
-                        .attr("gradientTransform")
-                        .map(parse_transform)
-                        .unwrap_or(Transform::IDENTITY),
-                    stops,
-                },
-            );
+            gradients.entry(id.to_string()).or_insert(Gradient {
+                radial,
+                user_space: el
+                    .attr("gradientUnits")
+                    .is_some_and(|u| u == "userSpaceOnUse"),
+                coords,
+                transform: el
+                    .attr("gradientTransform")
+                    .map(parse_transform)
+                    .unwrap_or(Transform::IDENTITY),
+                stops,
+            });
         }
     }
     for child in &el.children {
@@ -895,28 +1255,94 @@ fn collect_defs(
 
 /// Inline `style="..."` declarations (presentation attributes in
 /// `style` win over the same presentation attribute, per spec).
-fn decls(el: &Element) -> Vec<(String, String)> {
-    el.attr("style")
-        .map(|style| {
-            style
-                .split(';')
-                .filter_map(|decl| {
-                    let (name, value) = decl.split_once(':')?;
-                    Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
-                })
-                .collect()
+/// Returns `(name, value, important)` in source order; cascade
+/// (last wins, `!important` beats normal) is applied by callers
+/// via [`decl_value`]. Declarations split on top-level `;` only
+/// (parentheses/quotes protect `url(data:...;base64)` values),
+/// names/values trim CSS whitespace only, and a stray `!` drops
+/// the declaration instead of minting a repaired value.
+fn decls(el: &Element) -> Vec<(String, String, bool)> {
+    let Some(style) = el.attr("style") else {
+        return Vec::new();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for ch in style.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                current.push(ch);
+            }
+            Some(_) => current.push(ch),
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                '(' => {
+                    depth += 1;
+                    current.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    current.push(ch);
+                }
+                ';' if depth <= 0 => parts.push(std::mem::take(&mut current)),
+                _ => current.push(ch),
+            },
+        }
+    }
+    parts.push(current);
+    parts
+        .iter()
+        .filter_map(|decl| {
+            let (name, value) = decl.split_once(':')?;
+            let name = css_trim(name).to_ascii_lowercase();
+            let name_ok = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !name.chars().next().is_some_and(|c| c.is_ascii_digit());
+            if !name_ok {
+                return None;
+            }
+            let mut value = css_trim(value);
+            let mut important = false;
+            if let Some(bang) = value.rfind('!') {
+                let tail = css_trim(&value[bang + 1..]);
+                if !tail.eq_ignore_ascii_case("important") {
+                    return None;
+                }
+                important = true;
+                value = css_trim(&value[..bang]);
+            }
+            if value.is_empty() {
+                return None;
+            }
+            Some((name, value.to_string(), important))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// Cascaded value of one property: the last `!important`
+/// declaration wins over every normal one; otherwise last wins.
+fn decl_value<'a>(decls: &'a [(String, String, bool)], name: &str) -> Option<&'a str> {
+    decls
+        .iter()
+        .rev()
+        .find(|(k, _, important)| k == name && *important)
+        .or_else(|| decls.iter().rev().find(|(k, _, _)| k == name))
+        .map(|(_, v, _)| v.as_str())
 }
 
 fn styled(el: &Element, parent: &Style) -> Style {
     let mut style = parent.clone();
     let declarations = decls(el);
     let get = |name: &str| -> Option<String> {
-        declarations
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
+        decl_value(&declarations, name)
+            .map(|v| v.to_string())
             .or_else(|| el.attr(name).map(|v| v.to_string()))
     };
     if let Some(fill) = get("fill").and_then(|v| parse_paint(&v)) {
@@ -928,30 +1354,33 @@ fn styled(el: &Element, parent: &Style) -> Style {
     if let Some(width) = get("stroke-width").and_then(|v| parse_length(&v)) {
         style.stroke_width = width.max(0.0);
     }
-    if let Some(opacity) = get("opacity").and_then(|v| v.trim().parse::<f32>().ok()) {
+    if let Some(opacity) = get("opacity").and_then(|v| parse_css_alpha(&v)) {
         // Group opacity multiplies down the tree in this subset
         // (true group compositing needs an offscreen pass).
-        style.opacity *= opacity.clamp(0.0, 1.0);
+        style.opacity *= opacity;
     }
-    if let Some(opacity) = get("fill-opacity").and_then(|v| v.trim().parse::<f32>().ok()) {
-        style.fill_opacity = opacity.clamp(0.0, 1.0);
+    if let Some(opacity) = get("fill-opacity").and_then(|v| parse_css_alpha(&v)) {
+        style.fill_opacity = opacity;
     }
-    if let Some(opacity) = get("stroke-opacity").and_then(|v| v.trim().parse::<f32>().ok()) {
-        style.stroke_opacity = opacity.clamp(0.0, 1.0);
+    if let Some(opacity) = get("stroke-opacity").and_then(|v| parse_css_alpha(&v)) {
+        style.stroke_opacity = opacity;
     }
+    // CSS keywords are ASCII case-insensitive.
     if let Some(rule) = get("fill-rule") {
-        style.even_odd = rule.trim() == "evenodd";
+        style.even_odd = css_trim(&rule).eq_ignore_ascii_case("evenodd");
     }
     if let Some(cap) = get("stroke-linecap") {
-        style.round_cap = cap.trim() == "round";
+        style.round_cap = css_trim(&cap).eq_ignore_ascii_case("round");
     }
     if let Some(display) = get("display") {
-        if display.trim() == "none" {
+        if css_trim(&display).eq_ignore_ascii_case("none") {
             style.hidden = true;
         }
     }
     if let Some(visibility) = get("visibility") {
-        if matches!(visibility.trim(), "hidden" | "collapse") {
+        let visibility = css_trim(&visibility);
+        if visibility.eq_ignore_ascii_case("hidden") || visibility.eq_ignore_ascii_case("collapse")
+        {
             style.hidden = true;
         }
     }
@@ -1030,99 +1459,177 @@ fn rounded_rect_points(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Vec<
 }
 
 fn parse_points(text: &str) -> Vec<Point> {
-    parse_numbers(text)
+    // Malformed or odd-count points paint nothing.
+    let Some(numbers) = parse_numbers(text).filter(|n| n.len() % 2 == 0) else {
+        return Vec::new();
+    };
+    numbers
         .chunks_exact(2)
         .map(|pair| (pair[0], pair[1]))
         .collect()
 }
 
 /// SVG path data (M/L/H/V/C/S/Q/T/A/Z, absolute + relative,
-/// implicit lineto after moveto, repeated argument groups).
+/// implicit lineto after moveto, repeated argument groups),
+/// judged whole: junk characters are not skipped over, numbers
+/// are finite SVG numbers, arc flags are exactly `0`/`1` (packed
+/// flags included), separators are comma-wsp, and the path must
+/// start with a moveto. Any malformation paints nothing instead
+/// of a repaired or partial shape.
 fn parse_path(text: &str) -> Vec<Subpath> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Tok {
-        Cmd(char),
-        Num(f32),
+    struct Parser {
+        chars: Vec<char>,
+        pos: usize,
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch.is_ascii_alphabetic() {
-            toks.push(Tok::Cmd(ch));
-            i += 1;
-        } else if ch.is_ascii_digit()
-            || ((ch == '-' || ch == '+' || ch == '.')
-                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
-        {
-            let start = i;
-            if ch == '-' || ch == '+' {
-                i += 1;
-            }
-            let mut seen_dot = false;
-            while i < chars.len()
-                && (chars[i].is_ascii_digit()
-                    || (chars[i] == '.' && !seen_dot)
-                    || chars[i] == 'e'
-                    || chars[i] == 'E'
-                    || ((chars[i] == '-' || chars[i] == '+') && matches!(chars[i - 1], 'e' | 'E')))
+    impl Parser {
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+        fn skip_ws(&mut self) -> bool {
+            let start = self.pos;
+            while self
+                .peek()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
             {
-                if chars[i] == '.' {
-                    seen_dot = true;
+                self.pos += 1;
+            }
+            self.pos > start
+        }
+        fn number(&mut self) -> Option<f32> {
+            let start = self.pos;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            let mut digits = false;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                digits = true;
+                self.pos += 1;
+            }
+            if self.peek() == Some('.') {
+                self.pos += 1;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    digits = true;
+                    self.pos += 1;
                 }
-                i += 1;
             }
-            let token: String = chars[start..i].iter().collect();
-            if let Ok(value) = token.parse::<f32>() {
-                toks.push(Tok::Num(value));
+            if !digits {
+                return None;
             }
-        } else {
-            i += 1;
+            if matches!(self.peek(), Some('e' | 'E')) {
+                // An exponent marker with no digits is malformed,
+                // not a command letter starting here.
+                let mut look = self.pos + 1;
+                if matches!(self.chars.get(look), Some('+' | '-')) {
+                    look += 1;
+                }
+                if !self.chars.get(look).is_some_and(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                self.pos = look;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            let token: String = self.chars[start..self.pos].iter().collect();
+            token.parse::<f32>().ok().filter(|v| v.is_finite())
+        }
+        /// One argument. `first` arguments may not be preceded by
+        /// a comma; later arguments need comma-wsp, whitespace, a
+        /// sign/dot starting the next number, or (after an arc
+        /// flag) a packed digit.
+        fn arg(&mut self, first: bool, packed_digit: bool) -> Option<f32> {
+            let had_ws = self.skip_ws();
+            if self.peek() == Some(',') {
+                if first {
+                    return None;
+                }
+                self.pos += 1;
+                self.skip_ws();
+                return self.number();
+            }
+            if !first && !had_ws && !packed_digit && !matches!(self.peek(), Some('+' | '-' | '.')) {
+                return None;
+            }
+            self.number()
+        }
+        fn flag(&mut self) -> Option<bool> {
+            let had_ws = self.skip_ws();
+            if self.peek() == Some(',') {
+                self.pos += 1;
+                self.skip_ws();
+            } else if !had_ws && !matches!(self.peek(), Some('0' | '1')) {
+                return None;
+            }
+            match self.peek() {
+                Some('0') => {
+                    self.pos += 1;
+                    Some(false)
+                }
+                Some('1') => {
+                    self.pos += 1;
+                    Some(true)
+                }
+                _ => None,
+            }
         }
     }
 
+    let mut parser = Parser {
+        chars: text.chars().collect(),
+        pos: 0,
+    };
     let mut subpaths: Vec<Subpath> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
+    let mut total_points = 0usize;
     let mut pos: Point = (0.0, 0.0);
     let mut start: Point = (0.0, 0.0);
     let mut prev_cubic_ctrl: Option<Point> = None;
     let mut prev_quad_ctrl: Option<Point> = None;
-    let mut cmd = 'M';
-    let mut idx = 0usize;
-    let take = |toks: &[Tok], idx: &mut usize| -> Option<f32> {
-        match toks.get(*idx) {
-            Some(Tok::Num(value)) => {
-                *idx += 1;
-                Some(*value)
+    let mut seen_moveto = false;
+
+    macro_rules! finish {
+        ($closed:expr) => {
+            if current.len() >= 2 {
+                total_points += current.len();
+                subpaths.push(Subpath {
+                    points: std::mem::take(&mut current),
+                    closed: $closed,
+                });
+            } else {
+                current.clear();
             }
-            _ => None,
-        }
-    };
-    let finish = |current: &mut Vec<Point>, closed: bool, subpaths: &mut Vec<Subpath>| {
-        if current.len() >= 2 {
-            subpaths.push(Subpath {
-                points: std::mem::take(current),
-                closed,
-            });
-        } else {
-            current.clear();
-        }
-    };
-    while idx < toks.len() {
-        if let Tok::Cmd(next) = toks[idx] {
-            cmd = next;
-            idx += 1;
-            if cmd == 'Z' || cmd == 'z' {
-                if !current.is_empty() {
-                    current.push(start);
-                }
-                finish(&mut current, true, &mut subpaths);
-                pos = start;
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-                continue;
+        };
+    }
+    macro_rules! ensure_current {
+        () => {
+            if current.is_empty() {
+                current.push(pos);
+                start = pos;
             }
+        };
+    }
+
+    loop {
+        parser.skip_ws();
+        let Some(cmd) = parser.peek() else {
+            break;
+        };
+        if !cmd.is_ascii_alphabetic() {
+            return Vec::new();
+        }
+        parser.pos += 1;
+        if !seen_moveto && !matches!(cmd, 'M' | 'm') {
+            return Vec::new();
+        }
+        if cmd == 'Z' || cmd == 'z' {
+            if !current.is_empty() {
+                current.push(start);
+            }
+            finish!(true);
+            pos = start;
+            prev_cubic_ctrl = None;
+            prev_quad_ctrl = None;
+            continue;
         }
         let relative = cmd.is_ascii_lowercase();
         let rel = |p: Point, pos: Point| -> Point {
@@ -1132,134 +1639,164 @@ fn parse_path(text: &str) -> Vec<Subpath> {
                 p
             }
         };
-        match cmd.to_ascii_uppercase() {
-            'M' => {
-                let (Some(x), Some(y)) = (take(&toks, &mut idx), take(&toks, &mut idx)) else {
-                    break;
-                };
-                finish(&mut current, false, &mut subpaths);
-                pos = rel((x, y), pos);
-                start = pos;
-                current = vec![pos];
-                // Subsequent coordinate pairs are implicit lineto.
-                cmd = if relative { 'l' } else { 'L' };
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'L' => {
-                let (Some(x), Some(y)) = (take(&toks, &mut idx), take(&toks, &mut idx)) else {
-                    break;
-                };
-                pos = rel((x, y), pos);
-                if current.is_empty() {
-                    current.push(pos);
-                    start = pos;
+        let arity = match cmd.to_ascii_uppercase() {
+            'M' | 'L' | 'T' => 2,
+            'H' | 'V' => 1,
+            'C' => 6,
+            'S' | 'Q' => 4,
+            'A' => 7,
+            _ => return Vec::new(),
+        };
+        let mut first_group = true;
+        loop {
+            // Argument group: arc flags are single 0/1 digits and
+            // may pack against the following coordinate.
+            let mut vals: Vec<f32> = Vec::with_capacity(arity);
+            let mut flags = (false, false);
+            for i in 0..arity {
+                if cmd.to_ascii_uppercase() == 'A' && (i == 3 || i == 4) {
+                    let Some(flag) = parser.flag() else {
+                        return Vec::new();
+                    };
+                    if i == 3 {
+                        flags.0 = flag;
+                    } else {
+                        flags.1 = flag;
+                    }
+                    vals.push(0.0);
                 } else {
+                    let packed = cmd.to_ascii_uppercase() == 'A' && i == 5;
+                    let Some(value) = parser.arg(i == 0, packed) else {
+                        return Vec::new();
+                    };
+                    vals.push(value);
+                }
+            }
+            match cmd.to_ascii_uppercase() {
+                'M' if first_group => {
+                    finish!(false);
+                    pos = rel((vals[0], vals[1]), pos);
+                    start = pos;
+                    current = vec![pos];
+                    seen_moveto = true;
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
+                }
+                'M' | 'L' => {
+                    ensure_current!();
+                    pos = rel((vals[0], vals[1]), pos);
                     current.push(pos);
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
                 }
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'H' => {
-                let Some(x) = take(&toks, &mut idx) else {
-                    break;
-                };
-                pos = (if relative { pos.0 + x } else { x }, pos.1);
-                current.push(pos);
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'V' => {
-                let Some(y) = take(&toks, &mut idx) else {
-                    break;
-                };
-                pos = (pos.0, if relative { pos.1 + y } else { y });
-                current.push(pos);
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'C' => {
-                let vals: Vec<f32> = (0..6).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 6 {
-                    break;
+                'H' => {
+                    ensure_current!();
+                    pos = (if relative { pos.0 + vals[0] } else { vals[0] }, pos.1);
+                    current.push(pos);
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
                 }
-                let c1 = rel((vals[0], vals[1]), pos);
-                let c2 = rel((vals[2], vals[3]), pos);
-                let end = rel((vals[4], vals[5]), pos);
-                flatten_cubic(pos, c1, c2, end, &mut current);
-                prev_cubic_ctrl = Some(c2);
-                prev_quad_ctrl = None;
-                pos = end;
-            }
-            'S' => {
-                let vals: Vec<f32> = (0..4).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 4 {
-                    break;
+                'V' => {
+                    ensure_current!();
+                    pos = (pos.0, if relative { pos.1 + vals[0] } else { vals[0] });
+                    current.push(pos);
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
                 }
-                let c1 = match prev_cubic_ctrl {
-                    Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
-                    None => pos,
-                };
-                let c2 = rel((vals[0], vals[1]), pos);
-                let end = rel((vals[2], vals[3]), pos);
-                flatten_cubic(pos, c1, c2, end, &mut current);
-                prev_cubic_ctrl = Some(c2);
-                prev_quad_ctrl = None;
-                pos = end;
-            }
-            'Q' => {
-                let vals: Vec<f32> = (0..4).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 4 {
-                    break;
+                'C' => {
+                    ensure_current!();
+                    let c1 = rel((vals[0], vals[1]), pos);
+                    let c2 = rel((vals[2], vals[3]), pos);
+                    let end = rel((vals[4], vals[5]), pos);
+                    flatten_cubic(pos, c1, c2, end, &mut current);
+                    prev_cubic_ctrl = Some(c2);
+                    prev_quad_ctrl = None;
+                    pos = end;
                 }
-                let ctrl = rel((vals[0], vals[1]), pos);
-                let end = rel((vals[2], vals[3]), pos);
-                flatten_quad(pos, ctrl, end, &mut current);
-                prev_quad_ctrl = Some(ctrl);
-                prev_cubic_ctrl = None;
-                pos = end;
-            }
-            'T' => {
-                let (Some(x), Some(y)) = (take(&toks, &mut idx), take(&toks, &mut idx)) else {
-                    break;
-                };
-                let ctrl = match prev_quad_ctrl {
-                    Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
-                    None => pos,
-                };
-                let end = rel((x, y), pos);
-                flatten_quad(pos, ctrl, end, &mut current);
-                prev_quad_ctrl = Some(ctrl);
-                prev_cubic_ctrl = None;
-                pos = end;
-            }
-            'A' => {
-                let vals: Vec<f32> = (0..7).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 7 {
-                    break;
+                'S' => {
+                    ensure_current!();
+                    let c1 = match prev_cubic_ctrl {
+                        Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
+                        None => pos,
+                    };
+                    let c2 = rel((vals[0], vals[1]), pos);
+                    let end = rel((vals[2], vals[3]), pos);
+                    flatten_cubic(pos, c1, c2, end, &mut current);
+                    prev_cubic_ctrl = Some(c2);
+                    prev_quad_ctrl = None;
+                    pos = end;
                 }
-                let end = rel((vals[5], vals[6]), pos);
-                flatten_arc(
-                    pos,
-                    vals[0].abs(),
-                    vals[1].abs(),
-                    vals[2],
-                    vals[3] != 0.0,
-                    vals[4] != 0.0,
-                    end,
-                    &mut current,
-                );
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-                pos = end;
+                'Q' => {
+                    ensure_current!();
+                    let ctrl = rel((vals[0], vals[1]), pos);
+                    let end = rel((vals[2], vals[3]), pos);
+                    flatten_quad(pos, ctrl, end, &mut current);
+                    prev_quad_ctrl = Some(ctrl);
+                    prev_cubic_ctrl = None;
+                    pos = end;
+                }
+                'T' => {
+                    ensure_current!();
+                    let ctrl = match prev_quad_ctrl {
+                        Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
+                        None => pos,
+                    };
+                    let end = rel((vals[0], vals[1]), pos);
+                    flatten_quad(pos, ctrl, end, &mut current);
+                    prev_quad_ctrl = Some(ctrl);
+                    prev_cubic_ctrl = None;
+                    pos = end;
+                }
+                'A' => {
+                    ensure_current!();
+                    let end = rel((vals[5], vals[6]), pos);
+                    flatten_arc(
+                        pos,
+                        vals[0].abs(),
+                        vals[1].abs(),
+                        vals[2],
+                        flags.0,
+                        flags.1,
+                        end,
+                        &mut current,
+                    );
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
+                    pos = end;
+                }
+                _ => return Vec::new(),
             }
-            _ => break,
-        }
-        if current.len() > 100_000 {
-            break; // pathological path cap
+            if !pos.0.is_finite() || !pos.1.is_finite() {
+                return Vec::new();
+            }
+            if total_points + current.len() > 100_000 {
+                return Vec::new(); // pathological path cap, judged whole
+            }
+            first_group = false;
+            // Repeat group, next command, or end. A comma must be
+            // followed by another argument group of this command.
+            let had_ws = parser.skip_ws();
+            match parser.peek() {
+                None => break,
+                Some(',') => {
+                    parser.pos += 1;
+                    parser.skip_ws();
+                    match parser.peek() {
+                        Some(c) if c.is_ascii_digit() || matches!(c, '+' | '-' | '.') => {}
+                        _ => return Vec::new(),
+                    }
+                }
+                Some(c) if c.is_ascii_alphabetic() => break,
+                Some(c) if had_ws || matches!(c, '+' | '-' | '.') => {}
+                _ => return Vec::new(),
+            }
         }
     }
-    finish(&mut current, false, &mut subpaths);
+    if !seen_moveto {
+        return Vec::new();
+    }
+    finish!(false);
+    let _ = total_points;
     subpaths
 }
 
@@ -1447,11 +1984,14 @@ fn paint_color(
     let mut color = match paint {
         Paint::None => return None,
         Paint::Solid(color) => *color,
-        Paint::Gradient(id) => {
-            let gradient = gradients.get(id)?;
-            if gradient.stops.is_empty() {
-                return None;
-            }
+        Paint::Gradient(id, fallback) => {
+            let Some(gradient) = gradients.get(id).filter(|g| !g.stops.is_empty()) else {
+                // Missing/empty paint server: the declared
+                // fallback color, if any, is the paint.
+                let mut color = (*fallback)?;
+                color.a = (color.a * alpha_scale).clamp(0.0, 1.0);
+                return Some(color);
+            };
             // Point in gradient space.
             let point = if gradient.user_space {
                 let inverse = shape.inverse?;
@@ -1684,13 +2224,28 @@ struct Renderer<'a> {
     by_id: &'a HashMap<String, Element>,
     gradients: &'a HashMap<String, Gradient>,
     use_depth: usize,
+    /// Total element renders, including <use> expansion: the
+    /// element cap does not bound fan-out (each group can
+    /// reference the previous twice), so expansion past this
+    /// budget refuses instead of rendering a partial document.
+    renders: usize,
+    /// Total shape points painted, across all expansions.
+    points: usize,
 }
 
+const MAX_RENDERS: usize = 16_384;
+const MAX_SHAPE_POINTS: usize = 16_384;
+const MAX_TOTAL_POINTS: usize = 262_144;
+
 impl<'a> Renderer<'a> {
-    fn render(&mut self, el: &Element, parent_style: &Style, transform: Transform) {
+    fn render(&mut self, el: &Element, parent_style: &Style, transform: Transform) -> Result<()> {
+        self.renders += 1;
+        if self.renders > MAX_RENDERS {
+            return Err(ImageError::Unsupported("SVG use-expansion render cap"));
+        }
         let style = styled(el, parent_style);
         if style.hidden {
-            return;
+            return Ok(());
         }
         let transform = match el.attr("transform") {
             Some(text) => transform.then(parse_transform(text)),
@@ -1698,10 +2253,10 @@ impl<'a> Renderer<'a> {
         };
         match el.tag.as_str() {
             "defs" | "linearGradient" | "radialGradient" | "title" | "desc" | "metadata"
-            | "style" | "script" => {}
+            | "style" | "script" => Ok(()),
             "use" => {
                 if self.use_depth >= 16 {
-                    return;
+                    return Err(ImageError::Unsupported("SVG use nesting cap"));
                 }
                 let href = el.attr("href").unwrap_or("");
                 // Local references only; external <use> is never
@@ -1714,30 +2269,49 @@ impl<'a> Renderer<'a> {
                             ..Transform::IDENTITY
                         };
                         self.use_depth += 1;
-                        self.render(&target, &style, transform.then(offset));
+                        let result = self.render(&target, &style, transform.then(offset));
                         self.use_depth -= 1;
+                        return result;
                     }
                 }
+                Ok(())
             }
             "g" | "svg" | "a" | "switch" => {
                 for child in &el.children {
-                    self.render(child, &style, transform);
+                    self.render(child, &style, transform)?;
                 }
+                Ok(())
             }
             _ => {
                 if let Some(subpaths) = shape_subpaths(el) {
-                    self.paint_shape(&subpaths, &style, transform);
+                    self.paint_shape(&subpaths, &style, transform)?;
                 }
                 // Unknown container-ish elements: still walk
                 // children so nested shapes are not lost.
                 for child in &el.children {
-                    self.render(child, &style, transform);
+                    self.render(child, &style, transform)?;
                 }
+                Ok(())
             }
         }
     }
 
-    fn paint_shape(&mut self, subpaths: &[Subpath], style: &Style, transform: Transform) {
+    fn paint_shape(
+        &mut self,
+        subpaths: &[Subpath],
+        style: &Style,
+        transform: Transform,
+    ) -> Result<()> {
+        // Scanline fill is O(rows * points); cap one shape and
+        // the document total (across <use> expansions).
+        let shape_points: usize = subpaths.iter().map(|sub| sub.points.len()).sum();
+        if shape_points > MAX_SHAPE_POINTS {
+            return Err(ImageError::Unsupported("SVG shape point cap"));
+        }
+        self.points += shape_points;
+        if self.points > MAX_TOTAL_POINTS {
+            return Err(ImageError::Unsupported("SVG total point cap"));
+        }
         let device: Vec<Subpath> = subpaths
             .iter()
             .map(|sub| Subpath {
@@ -1764,7 +2338,7 @@ impl<'a> Renderer<'a> {
             }
         }
         if !bbox.0.is_finite() {
-            return;
+            return Ok(());
         }
         let shape = ShapePaint {
             fill: &style.fill,
@@ -1782,25 +2356,36 @@ impl<'a> Renderer<'a> {
             &shape,
             stroke_width,
         );
+        Ok(())
     }
 }
 
 fn rasterize(root: &Element) -> Result<Image> {
-    let view_box = root.attr("viewBox").map(parse_numbers);
+    let view_box = root
+        .attr("viewBox")
+        .map(|raw| parse_numbers(raw).unwrap_or_default());
     let (vb_x, vb_y, vb_w, vb_h) = match &view_box {
-        Some(nums) if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 => {
+        Some(nums) if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 => {
             (nums[0], nums[1], nums[2], nums[3])
         }
-        _ => (0.0, 0.0, 0.0, 0.0),
+        Some(_) => return Err(ImageError::Corrupt("malformed SVG viewBox")),
+        None => (0.0, 0.0, 0.0, 0.0),
     };
-    let attr_w = root
-        .attr("width")
-        .filter(|w| !w.trim().ends_with('%'))
-        .and_then(parse_length);
-    let attr_h = root
-        .attr("height")
-        .filter(|h| !h.trim().ends_with('%'))
-        .and_then(parse_length);
+    // A present width/height that is neither a percentage nor
+    // "auto" must be a usable positive length; silently falling
+    // back to a default viewport would false-ready the document.
+    let dim = |name: &str| -> Result<Option<f32>> {
+        match root.attr(name) {
+            None => Ok(None),
+            Some(raw) if css_trim(raw).ends_with('%') || raw.trim() == "auto" => Ok(None),
+            Some(raw) => match parse_length(raw) {
+                Some(v) if v > 0.0 => Ok(Some(v)),
+                _ => Err(ImageError::Corrupt("malformed SVG width/height")),
+            },
+        }
+    };
+    let attr_w = dim("width")?;
+    let attr_h = dim("height")?;
     let (mut width, mut height) = match (attr_w, attr_h) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) if vb_w > 0.0 => (w, w * vb_h / vb_w),
@@ -1866,10 +2451,12 @@ fn rasterize(root: &Element) -> Result<Image> {
         by_id: &by_id,
         gradients: &gradients,
         use_depth: 0,
+        renders: 0,
+        points: 0,
     };
     let base = Style::default();
     for child in &root.children {
-        renderer.render(child, &base, root_transform);
+        renderer.render(child, &base, root_transform)?;
     }
 
     // Downsample supersamples, un-premultiplying.
@@ -2010,5 +2597,401 @@ mod tests {
         )
         .unwrap();
         assert_eq!((image.width, image.height), (1024, 512));
+    }
+
+    #[test]
+    fn proof44_svg_strictness() {
+        let bad: &[&[u8]] = &[
+            br#"<svg width="10" width="20" height="10"></svg>"#,
+            br#"<svg width="10" height="10"><rect width="10" height="10"></g></svg>"#,
+            br#"<svg width="10" height="10"><rect width="10" height="10"/>"#,
+            br#"<svg width=10 height="10"></svg>"#,
+            br#"<svg width height="10"></svg>"#,
+            br#"<svg width="10 height="10"></svg>"#,
+            br#"<svg width="10" height="10"></svg><svg width="1" height="1"></svg>"#,
+            br#"<svg width="10" height="10"></svg>junk"#,
+            br##"<svg width="10" height="10"><rect width="10" height="10" fill="&bogus;"/></svg>"##,
+            br##"<svg width="10" height="10"><rect width="10" height="10" fill="&#0;"/></svg>"##,
+            br#"<svg width="NaN" height="10"></svg>"#,
+            br#"<svg width="inf" height="10"></svg>"#,
+            br#"<svg width="1e999" height="10"></svg>"#,
+            br#"<svg width="10 px" height="10"></svg>"#,
+            br#"<svg viewBox="0 0 10"><rect width="10" height="10"/></svg>"#,
+            br#"<svg viewBox="0 0 10 10 10"><rect width="10" height="10"/></svg>"#,
+            br#"<svg viewBox="0 0 -10 10"><rect width="10" height="10"/></svg>"#,
+        ];
+        for (i, doc) in bad.iter().enumerate() {
+            assert!(
+                decode_svg(doc).is_err(),
+                "case {i}: {}",
+                String::from_utf8_lossy(doc)
+            );
+        }
+        assert_eq!(parse_length("10px"), Some(10.0));
+        assert_eq!(parse_length("NaN"), None);
+        assert_eq!(parse_length("inf"), None);
+        assert_eq!(parse_length("10 px"), None);
+        assert!(parse_color("rgb(1,2,3,4,5)").is_none());
+        assert!(parse_color("rgb(NaN,0,0)").is_none());
+        assert!(parse_color("rgba(1,2,3,inf)").is_none());
+    }
+
+    #[test]
+    fn proof77_svg_use_expansion_and_points_capped() {
+        // <use> fan-out: each group references the previous one
+        // twice, so a handful of elements expands to 2^14 rect
+        // renders. The element cap alone does not bound this;
+        // expansion past the render budget must refuse, not
+        // silently render a partial document.
+        let mut doc = String::from(
+            "<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><defs>\
+             <g id=\"a0\"><rect width=\"10\" height=\"10\" fill=\"red\"/></g>",
+        );
+        for level in 1..=14 {
+            doc.push_str(&format!(
+                "<g id=\"a{level}\"><use href=\"#a{}\"/><use href=\"#a{}\"/></g>",
+                level - 1,
+                level - 1
+            ));
+        }
+        doc.push_str("</defs><use href=\"#a14\"/></svg>");
+        assert!(decode_svg(doc.as_bytes()).is_err(), "use fan-out");
+        // A modest fan-out still renders.
+        let small = "<svg width=\"10\" height=\"10\"><defs>\
+            <rect id=\"r\" width=\"10\" height=\"10\" fill=\"red\"/></defs>\
+            <use href=\"#r\"/><use href=\"#r\"/></svg>";
+        assert!(decode_svg(small.as_bytes()).is_ok(), "small use ok");
+
+        // A single shape with an unbounded point list makes the
+        // scanline fill O(rows * points); past the per-shape
+        // point cap the document refuses.
+        let mut points = String::new();
+        for i in 0..20_000 {
+            points.push_str(if i % 2 == 0 { "0,0 " } else { "10,10 " });
+        }
+        let doc = format!(
+            "<svg width=\"10\" height=\"10\"><polygon points=\"{points}\" fill=\"red\"/></svg>"
+        );
+        assert!(decode_svg(doc.as_bytes()).is_err(), "polygon point flood");
+    }
+}
+
+#[cfg(test)]
+mod proof139_tests {
+    use super::*;
+
+    #[test]
+    fn proof139_svg_misc_must_be_well_formed() {
+        let good = "<!DOCTYPE svg><!-- c --><?pi data?>\
+                    <svg width=\"4\" height=\"4\"/><!-- ok -->";
+        assert!(decode_svg(good.as_bytes()).is_ok(), "well-formed misc");
+        for doc in [
+            "<svg width=\"4\" height=\"4\"/><!-- unterminated",
+            "<svg width=\"4\" height=\"4\"/><?pi unterminated",
+            "<svg width=\"4\" height=\"4\"/><!DOCTYPE svg>",
+            "<!DOCTYPE svg><!DOCTYPE svg><svg width=\"4\" height=\"4\"/>",
+            "<!ENTITY x \"y\"><svg width=\"4\" height=\"4\"/>",
+            "<!doctype svg><svg width=\"4\" height=\"4\"/>",
+            "<!-- a -- b --><svg width=\"4\" height=\"4\"/>",
+            "<svg width=\"4\" height=\"4\"/><?xml version=\"1.0\"?>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_err(), "misc: {doc}");
+        }
+    }
+
+    #[test]
+    fn proof139_svg_bidi_format_attrs_refused() {
+        assert!(decode_svg("\u{feff}<svg width=\"4\" height=\"4\"/>".as_bytes()).is_ok());
+        for doc in [
+            "\u{feff}\u{feff}<svg width=\"4\" height=\"4\"/>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"red\u{202e}\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"red&#x202e;\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect id=\"a\u{2066}b\" width=\"4\" height=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"\u{feff}red\"/></svg>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_err(), "bidi/format: {doc:?}");
+        }
+    }
+
+    #[test]
+    fn proof139_svg_transform_exact_grammar() {
+        let fields = |t: Transform| (t.a, t.b, t.c, t.d, t.e, t.f);
+        assert_eq!(
+            fields(parse_transform("translate(5 -2)")),
+            (1.0, 0.0, 0.0, 1.0, 5.0, -2.0)
+        );
+        assert_eq!(
+            fields(parse_transform("scale(2)")),
+            (2.0, 0.0, 0.0, 2.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            fields(parse_transform("matrix(1 0 0 1 3 4)")),
+            (1.0, 0.0, 0.0, 1.0, 3.0, 4.0)
+        );
+        for bad in [
+            "translate()",
+            "translate(5,)",
+            "translate(5 5 5)",
+            "translate(5;5)",
+            "translate(5,,5)",
+            "translate(5px)",
+            "scale()",
+            "rotate(90 5)",
+            "rotate(90 5 5 5)",
+            "matrix(1 0 0 1 0)",
+            "matrix(1 0 0 1 0 0 0)",
+            "skewX()",
+            "unknown(5)",
+            "TRANSLATE(5)",
+            "junk translate(5)",
+            "translate(5) junk",
+            "translate(5",
+            "translate(5))",
+            "translate(5) scale(1e999)",
+        ] {
+            assert_eq!(
+                fields(parse_transform(bad)),
+                fields(Transform::IDENTITY),
+                "malformed transform must not partially apply: {bad}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof142_tests {
+    use super::*;
+
+    #[test]
+    fn proof142_svg_number_lists_judged_whole() {
+        for vb in [
+            "0 0 10 10",
+            "0,0,10,10",
+            "-5 -5 10 10",
+            "0 0 1e1 10",
+            ".5 .5 9 9",
+        ] {
+            let doc = format!("<svg viewBox=\"{vb}\"><rect width=\"10\" height=\"10\"/></svg>");
+            assert!(decode_svg(doc.as_bytes()).is_ok(), "viewBox pin: {vb}");
+        }
+        for vb in [
+            "0 0 10 junk10",
+            "0 0 10 10junk",
+            "0,,0 10 10",
+            "0 0 10 10,",
+            ",0 0 10 10",
+            "0 0 1e 10",
+            "0 0 10 10;",
+            "0\u{a0}0 10 10",
+            "0 0 10 1e999",
+        ] {
+            let doc = format!("<svg viewBox=\"{vb}\"><rect width=\"10\" height=\"10\"/></svg>");
+            assert!(decode_svg(doc.as_bytes()).is_err(), "viewBox junk: {vb:?}");
+        }
+        // Malformed points paint nothing, never a partial polygon.
+        let alpha = |points: &str| {
+            let doc = format!(
+                "<svg width=\"10\" height=\"10\"><polygon points=\"{points}\" fill=\"red\"/></svg>"
+            );
+            decode_svg(doc.as_bytes()).unwrap().pixels[55] >> 24
+        };
+        assert_eq!(alpha("0,0 10,0 10,10 0,10"), 255, "points pin");
+        for points in [
+            "0,0 10,0 junk 10,10 0,10",
+            "0,0 10,0 10",
+            "0,0 10,0 10,10,",
+            "0,,0 10,0 10,10",
+        ] {
+            assert_eq!(alpha(points), 0, "points junk: {points}");
+        }
+    }
+
+    #[test]
+    fn proof142_svg_paint_url_exact_and_fallback() {
+        for good in [
+            "url(#g)",
+            "url( #g )",
+            "url('#g')",
+            "url(\"#g\")",
+            "URL(#g)",
+        ] {
+            assert!(
+                matches!(parse_paint(good), Some(Paint::Gradient(..))),
+                "paint pin: {good}"
+            );
+        }
+        for bad in [
+            "url(#g",
+            "url(#g))",
+            "url(#g) junk",
+            "url(''#g'')",
+            "url(#)",
+            "url(#g x)",
+            "url(#g')",
+            "url(\"#g')",
+            "url()",
+            "url(#g)red",
+        ] {
+            assert!(parse_paint(bad).is_none(), "malformed paint dropped: {bad}");
+        }
+        // Well-formed external paint server is none, never fetched.
+        assert!(matches!(
+            parse_paint("url(https://example.com/g)"),
+            Some(Paint::None)
+        ));
+        // Fallback color paints when the gradient does not exist.
+        let doc = "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" \
+                   fill=\"url(#missing) red\"/></svg>";
+        let img = decode_svg(doc.as_bytes()).unwrap();
+        assert_eq!(img.pixels[5] & 0x00ff_ffff, 0x00ff_0000, "fallback red");
+    }
+
+    #[test]
+    fn proof142_svg_name_and_xml_whitespace_grammar() {
+        for doc in [
+            "<svg width=\"4\" height=\"4\"><g _x=\"1\" data-x=\"2\"/></svg>",
+            "<svg width=\"4\" height=\"4\" xmlns:xlink=\"urn:x\"><use xlink:href=\"#a\"/></svg>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_ok(), "name pin: {doc}");
+        }
+        for doc in [
+            "<svg width=\"4\" height=\"4\"><1rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><-rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><.rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><:rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect: width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><a:b:c/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect 1width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect\u{a0}width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width\u{a0}=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\"></rect\u{a0}></svg>",
+            "\u{a0}<svg width=\"4\" height=\"4\"/>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_err(), "name/ws junk: {doc:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof159_tests {
+    use super::*;
+
+    fn alpha_of(doc: &str) -> u32 {
+        decode_svg(doc.as_bytes()).unwrap().pixels[5] >> 24
+    }
+
+    #[test]
+    fn proof159_svg_css_whitespace_keywords_and_decls() {
+        // CSS whitespace is space/tab/CR/LF/FF only: Unicode-space
+        // padding must not mint a length/color/paint/transform
+        // another CSS reader would drop.
+        assert_eq!(parse_length(" 10px "), Some(10.0));
+        assert_eq!(parse_length("10PX"), Some(10.0), "unit case pin");
+        for bad in [
+            "\u{a0}10",
+            "10\u{a0}",
+            "10\u{1680}",
+            "\u{2003}10px",
+            "10 px",
+        ] {
+            assert_eq!(parse_length(bad), None, "length junk: {bad:?}");
+        }
+        assert!(parse_color("RED").is_some(), "color case pin");
+        for bad in [
+            "\u{a0}red",
+            "red\u{3000}",
+            "rgb(\u{a0}255,0,0)",
+            "rgb(255,\u{a0}0,0)",
+            "rgb(1,2,3/0.5)",
+            "rgb(1/2/3/0.5)",
+            "rgb(1 2 3)",
+        ] {
+            assert!(parse_color(bad).is_none(), "color junk: {bad:?}");
+        }
+        // External paint server is never fetched, so its fallback
+        // color paints; an NBSP is not the fallback separator.
+        assert!(matches!(
+            parse_paint("url(https://example.com/g) red"),
+            Some(Paint::Solid(c)) if c.r == 255.0 && c.a == 1.0
+        ));
+        assert!(parse_paint("url(#g)\u{a0}red").is_none());
+        assert!(parse_paint("\u{a0}url(#g)").is_none());
+        let t = parse_transform("translate(5\u{a0}5)");
+        assert_eq!((t.e, t.f), (0.0, 0.0), "NBSP transform separator");
+        // Declaration cascade: last wins, !important beats later
+        // normal declarations, keywords are case-insensitive.
+        let rect = |style: &str| {
+            format!(
+                "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" style=\"{style}\"/></svg>"
+            )
+        };
+        assert_eq!(alpha_of(&rect("fill:red;fill:none")), 0, "last decl wins");
+        assert_eq!(
+            alpha_of(&rect("fill:none;fill:red")),
+            255,
+            "last decl wins 2"
+        );
+        assert_eq!(
+            alpha_of(&rect("fill:none !important;fill:red")),
+            0,
+            "important wins"
+        );
+        assert_eq!(alpha_of(&rect("fill:red;display:NONE")), 0, "display case");
+        assert_eq!(
+            alpha_of(&rect("fill:red;visibility:Hidden")),
+            0,
+            "visibility case"
+        );
+        // Opacity is a CSS alpha value: percent works, NaN/inf
+        // spellings are invalid declarations and drop.
+        let pct = alpha_of(&rect("fill:red;opacity:50%"));
+        assert!((100..=160).contains(&pct), "percent opacity: {pct}");
+        assert_eq!(alpha_of(&rect("fill:red;opacity:NaN")), 255, "NaN opacity");
+        assert_eq!(alpha_of(&rect("fill:red;opacity:inf")), 255, "inf opacity");
+        // fill-rule keyword case-insensitivity (donut hole).
+        let donut = "<svg width=\"10\" height=\"10\"><path fill=\"red\" fill-rule=\"EVENODD\" \
+                     d=\"M0 0 H10 V10 H0 Z M3 3 H7 V7 H3 Z\"/></svg>";
+        assert_eq!(
+            decode_svg(donut.as_bytes()).unwrap().pixels[55] >> 24,
+            0,
+            "EVENODD hole"
+        );
+    }
+
+    #[test]
+    fn proof159_svg_path_judged_whole() {
+        // Pins: implicit lineto, relative commands, packed arc flags.
+        assert!(!parse_path("M0 0 10 0 10 10 Z").is_empty(), "implicit pin");
+        assert!(!parse_path("m1 1 l8 0 0 8 z").is_empty(), "relative pin");
+        assert!(!parse_path("M0 0H10V10H0Z").is_empty(), "H/V pin");
+        let arc = parse_path("M0 5 A5 5 0 0110 5 Z");
+        assert!(!arc.is_empty(), "packed arc flags pin");
+        assert!(
+            arc.iter()
+                .flat_map(|s| &s.points)
+                .all(|p| p.0.is_finite() && p.1.is_finite()),
+            "arc points finite"
+        );
+        // Junk is not skipped over, numbers are finite SVG numbers,
+        // arc flags are exactly 0/1, and a path starts with moveto:
+        // any of these poison the whole path instead of painting a
+        // repaired/partial shape.
+        for bad in [
+            "M0 0 @ L10 0 L10 10 Z",
+            "M0 0 L1e999 0 L10 10 Z",
+            "M0 0 L1e 0 L10 10 Z",
+            "L10 10 L0 10 Z",
+            "M0 0 A5 5 0 2 1 10 10",
+            "M0 0 A5 5 0 0 1 10",
+            "M0 0 L10 0,",
+            "M,0 0 L10 10",
+            "M0 0 Z 10 10",
+            "M0\u{a0}0 L10 10",
+            "M0 0 X10 10",
+            "M0 0 L10",
+            "M0 0 L10 10; L0 10 Z",
+        ] {
+            assert!(parse_path(bad).is_empty(), "path junk: {bad:?}");
+        }
     }
 }

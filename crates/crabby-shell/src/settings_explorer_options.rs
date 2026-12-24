@@ -328,6 +328,12 @@ impl ExplorerSettings {
         }
         let mut settings = ExplorerSettings::default();
         let mut skipped = 0usize;
+        // Duplicate scalars: the first occurrence claims the
+        // key, even if its value then fails to parse, so a
+        // later duplicate can never override it (proof14
+        // fail-safe). HashSet: unknown keys are claimed too,
+        // and a Vec scan was quadratic over ~65k short lines.
+        let mut seen_scalars: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -335,6 +341,11 @@ impl ExplorerSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
+                if key != "explorer.folder_view" {
+                    if !seen_scalars.insert(key) {
+                        return None;
+                    }
+                }
                 let o = &mut settings.options;
                 match key {
                     "explorer.show_hidden_files" => o.show_hidden_files = parse_bool(value)?,
@@ -874,5 +885,34 @@ mod rows_tests {
         ] {
             assert!(rows.iter().any(|r| r.id == id), "missing {id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_duplicate_scalars_cannot_expose_protected_files() {
+        let (s, skipped) = ExplorerSettings::from_text("explorer.show_hidden_files=false\nexplorer.hide_protected_system_files=true\nexplorer.search_system_files=false\nexplorer.show_hidden_files=true\nexplorer.hide_protected_system_files=false\nexplorer.search_system_files=true\n").unwrap();
+        let o = &s.options;
+        assert!(
+            !o.show_hidden_files && o.hide_protected_system_files && !o.search_system_files,
+            "{o:?}"
+        );
+        assert!(skipped >= 3, "duplicates not counted: {skipped}");
+    }
+
+    #[test]
+    fn proof15_invalid_first_scalar_still_claims_key() {
+        // Fail-safe pin: a malformed first value claims the
+        // key, so the later well-formed duplicate that would
+        // expose protected files is still refused and the
+        // protective default stands.
+        let (s, skipped) = ExplorerSettings::from_text(
+            "explorer.hide_protected_system_files=junk\nexplorer.hide_protected_system_files=false\n",
+        )
+        .unwrap();
+        assert!(s.options.hide_protected_system_files, "{:?}", s.options);
+        assert!(skipped >= 2, "both lines not counted: {skipped}");
     }
 }

@@ -131,19 +131,57 @@ impl HostOptions {
             ..Default::default()
         };
         let mut i = 0;
+        let mut seen_singletons: Vec<&str> = Vec::new();
         while i < args.len() {
             let arg = &args[i];
+            // Singleton options must not silently last-win, and
+            // --audit-file/--no-audit-file must not coexist:
+            // the operator's stated audit posture is ambiguous.
+            const SINGLETONS: &[&str] = &[
+                "--confirmation-ttl",
+                "--audit-file",
+                "--no-audit-file",
+                "--trash-dir",
+                "--export-root",
+                "--actor",
+                "--live-dir",
+                "--archive-root",
+                "--store-channel",
+                "--store-key-hex",
+            ];
+            if SINGLETONS.contains(&arg.as_str()) {
+                if seen_singletons.contains(&arg.as_str()) {
+                    return Err(format!("{arg} given more than once"));
+                }
+                seen_singletons.push(arg.as_str());
+            }
             let mut value = |opts: &HostOptions| -> Result<String, String> {
                 let _ = opts;
                 i += 1;
-                args.get(i)
+                let v = args
+                    .get(i)
                     .cloned()
-                    .ok_or_else(|| format!("{arg} requires a value"))
+                    .ok_or_else(|| format!("{arg} requires a value"))?;
+                // A flag-like or empty token is a missing value,
+                // not a path/actor/channel named "--allow-all"
+                // or "" that later defaults somewhere else.
+                if v.is_empty() || v.starts_with("--") {
+                    return Err(format!("{arg} requires a non-empty value"));
+                }
+                Ok(v)
             };
             match arg.as_str() {
                 "--root-ro" => opts.read_only_roots.push(value(&opts)?.into()),
                 "--root-rw" => opts.read_write_roots.push(value(&opts)?.into()),
-                "--allow" => opts.grants.push(value(&opts)?),
+                "--allow" => {
+                    let grant = value(&opts)?;
+                    if !crate::bus::is_valid_grant_pattern(&grant) {
+                        return Err(format!(
+                            "invalid grant pattern {grant:?} (valid: *, readonly, app.*, app.action)"
+                        ));
+                    }
+                    opts.grants.push(grant);
+                }
                 "--readonly" => opts.grants.push("readonly".into()),
                 "--allow-all" => opts.grants.push("*".into()),
                 "--allow-trash" => opts.allow_trash = true,
@@ -160,17 +198,46 @@ impl HostOptions {
                 "--trust-client-confirmation" => opts.trust_client_confirmation = true,
                 "--preapprove-confirmations" => opts.preapprove_confirmations = true,
                 "--confirmation-ttl" => {
-                    opts.confirmation_ttl_secs = Some(
-                        value(&opts)?
-                            .parse()
-                            .map_err(|_| "--confirmation-ttl requires seconds".to_string())?,
-                    )
+                    let ttl: i64 = value(&opts)?
+                        .parse()
+                        .map_err(|_| "--confirmation-ttl requires seconds".to_string())?;
+                    // Reject rather than silently clamp: a TTL
+                    // of 0 or 99999 is an operator error, not a
+                    // request for the nearest bound.
+                    if !(crate::host::MIN_CONFIRMATION_TTL_SECS
+                        ..=crate::host::MAX_CONFIRMATION_TTL_SECS)
+                        .contains(&ttl)
+                    {
+                        return Err(format!(
+                            "--confirmation-ttl must be {}..={} seconds",
+                            crate::host::MIN_CONFIRMATION_TTL_SECS,
+                            crate::host::MAX_CONFIRMATION_TTL_SECS
+                        ));
+                    }
+                    opts.confirmation_ttl_secs = Some(ttl);
                 }
                 "--audit-file" => opts.audit_file = Some(value(&opts)?.into()),
                 "--no-audit-file" => opts.no_audit_file = true,
                 "--trash-dir" => opts.trash_dir = Some(value(&opts)?.into()),
                 "--export-root" => opts.export_root = Some(value(&opts)?.into()),
-                "--actor" => opts.actor = value(&opts)?,
+                "--actor" => {
+                    let actor = value(&opts)?;
+                    if actor != actor.trim()
+                        || actor.contains("  ")
+                        || actor.chars().count() > 128
+                        || actor.chars().any(|c| {
+                            c.is_control()
+                                || (c.is_whitespace() && c != ' ')
+                                || crabby_agent_types::is_invisible_format_char(c)
+                        })
+                    {
+                        return Err(
+                            "--actor must be 1-128 chars, unpadded, with no control or invisible format characters"
+                                .to_string(),
+                        );
+                    }
+                    opts.actor = actor;
+                }
                 "--live" => opts.live = true,
                 "--live-dir" => {
                     opts.live = true;
@@ -187,7 +254,18 @@ impl HostOptions {
                 "--allow-backup-prune" => opts.p1.allow_backup_prune = true,
                 "--allow-media-scan" => opts.p1.allow_media_scan = true,
                 "--archive-root" => opts.p1.archive_root = Some(value(&opts)?.into()),
-                "--store-channel" => opts.p1.store_channel = value(&opts)?,
+                "--store-channel" => {
+                    let channel = value(&opts)?;
+                    if channel.len() > 64
+                        || matches!(channel.as_str(), "." | "..")
+                        || !channel
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    {
+                        return Err(format!("invalid --store-channel {channel:?}"));
+                    }
+                    opts.p1.store_channel = channel;
+                }
                 "--store-key-hex" => {
                     let hex = value(&opts)?;
                     opts.p1.store_pinned_key = Some(parse_key_hex(&hex)?);
@@ -195,6 +273,9 @@ impl HostOptions {
                 other => return Err(format!("unknown option {other:?}\n{}", usage())),
             }
             i += 1;
+        }
+        if opts.audit_file.is_some() && opts.no_audit_file {
+            return Err("--audit-file and --no-audit-file conflict".to_string());
         }
         Ok(opts)
     }
@@ -430,27 +511,38 @@ pub fn default_audit_file() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
-            .map(|d| PathBuf::from(d).join("CrabbyAgent").join("audit.jsonl"))
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute())
+            .map(|d| d.join("CrabbyAgent").join("audit.jsonl"))
     }
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Application Support/CrabbyAgent/audit.jsonl"))
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute())
+            .map(|h| h.join("Library/Application Support/CrabbyAgent/audit.jsonl"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(xdg).join("crabby-agent/audit.jsonl"));
+        // Relative XDG/HOME would put the audit trail under
+        // the process cwd, possibly inside a granted root.
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|v| v.is_absolute())
+        {
+            return Some(xdg.join("crabby-agent/audit.jsonl"));
         }
         std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local/share/crabby-agent/audit.jsonl"))
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute())
+            .map(|h| h.join(".local/share/crabby-agent/audit.jsonl"))
     }
 }
 
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -469,6 +561,9 @@ fn parse_key_hex(hex: &str) -> Result<[u8; 32], String> {
             }
         };
         key[i] = (nib(pair[0])? << 4) | nib(pair[1])?;
+    }
+    if key == [0u8; 32] {
+        return Err("--store-key-hex must not be the all-zero key".into());
     }
     Ok(key)
 }

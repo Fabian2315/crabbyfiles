@@ -67,7 +67,9 @@ impl CropRect {
     }
 
     pub fn is_full(&self) -> bool {
-        *self == CropRect::FULL
+        // Semantic: a forged crop that clamps to full-frame
+        // renders full-frame.
+        self.clamped() == CropRect::FULL
     }
 
     /// Largest centered crop with the given aspect ratio (w/h) for a
@@ -145,7 +147,7 @@ impl AspectPreset {
         match self {
             AspectPreset::Free => None,
             AspectPreset::Original => {
-                if src_h == 0 {
+                if src_w == 0 || src_h == 0 {
                     None
                 } else {
                     Some(src_w as f32 / src_h as f32)
@@ -240,26 +242,31 @@ impl Adjustments {
     }
 
     pub fn is_neutral(&self) -> bool {
-        *self == Adjustments::default()
+        // Semantic: NaN/out-of-range fields that clamp to
+        // neutral render neutral.
+        self.clamped() == Adjustments::default()
     }
 
     /// Slider rows for the editor UI: (label, value, min, max).
     pub fn sliders(&self) -> [(&'static str, f32, f32, f32); 14] {
+        // Report the clamped values the renderer applies,
+        // not forged out-of-range fields.
+        let s = self.clamped();
         [
-            ("Exposure", self.exposure_ev, -3.0, 3.0),
-            ("Brightness", self.brightness, -1.0, 1.0),
-            ("Contrast", self.contrast, -1.0, 1.0),
-            ("Highlights", self.highlights, -1.0, 1.0),
-            ("Shadows", self.shadows, -1.0, 1.0),
-            ("Saturation", self.saturation, -1.0, 1.0),
-            ("Temperature", self.temperature, -1.0, 1.0),
-            ("Tint", self.tint, -1.0, 1.0),
-            ("Vignette", self.vignette, 0.0, 1.0),
-            ("Blacks", self.blacks, -1.0, 1.0),
-            ("Whites", self.whites, -1.0, 1.0),
-            ("Hue", self.hue_degrees, -180.0, 180.0),
-            ("Grayscale", self.grayscale, 0.0, 1.0),
-            ("Sepia", self.sepia, 0.0, 1.0),
+            ("Exposure", s.exposure_ev, -3.0, 3.0),
+            ("Brightness", s.brightness, -1.0, 1.0),
+            ("Contrast", s.contrast, -1.0, 1.0),
+            ("Highlights", s.highlights, -1.0, 1.0),
+            ("Shadows", s.shadows, -1.0, 1.0),
+            ("Saturation", s.saturation, -1.0, 1.0),
+            ("Temperature", s.temperature, -1.0, 1.0),
+            ("Tint", s.tint, -1.0, 1.0),
+            ("Vignette", s.vignette, 0.0, 1.0),
+            ("Blacks", s.blacks, -1.0, 1.0),
+            ("Whites", s.whites, -1.0, 1.0),
+            ("Hue", s.hue_degrees, -180.0, 180.0),
+            ("Grayscale", s.grayscale, 0.0, 1.0),
+            ("Sepia", s.sepia, 0.0, 1.0),
         ]
     }
 
@@ -311,6 +318,107 @@ impl Default for EditStack {
     }
 }
 
+/// Filter labels the sidecar may name (the GUI filter set;
+/// `tools::filter_from_label` maps them to filters). An
+/// unknown label is structural corruption: it was accepted by
+/// every edit verb and rejected only at export, leaving the
+/// photo unexportable while edits reported success.
+pub(crate) fn is_known_filter_label(label: &str) -> bool {
+    matches!(
+        label,
+        "None"
+            | "Blur"
+            | "Gaussian Blur"
+            | "Sharpen"
+            | "Edge"
+            | "Edge Detect"
+            | "Emboss"
+            | "Median"
+            | "Median (denoise)"
+            | "Pixelate"
+            | "Posterize"
+            | "Invert"
+    )
+}
+
+/// Canonical sidecar float: `-?digits[.digits]`, the
+/// shape the writer's shortest-round-trip formatting and
+/// the old fixed-decimal sidecars produce. Signed,
+/// exponent and shorthand spellings (`+5e-1`, `.5`, `5.`)
+/// are foreign grammar, not values to reinterpret.
+fn parse_sidecar_float(text: &str) -> Option<f32> {
+    let body = text.strip_prefix('-').unwrap_or(text);
+    let (int, frac) = match body.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (body, None),
+    };
+    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(frac) = frac {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    text.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// The `filter <label>` line's label in a sidecar, however it
+/// is whitespace-separated. The export/agent/GUI scans each
+/// looked for the literal `"filter "` prefix, so a tab-form
+/// line parsed as a filter here and silently vanished there.
+pub fn sidecar_filter_label(text: &str) -> Option<&'static str> {
+    // Same structural gate as from_sidecar: past the load
+    // cap, or without the exact version header, the text is
+    // not a sidecar whose filter line may be honoured.
+    if text.len() as u64 > crate::safeio::MAX_EDIT_SIDECAR_BYTES {
+        return None;
+    }
+    // The whole sidecar must parse: honouring the filter
+    // from a corrupt sidecar (out-of-domain value, unknown
+    // or duplicate key) applied half an edit the stack
+    // parser rejects whole.
+    EditStack::from_sidecar(text)?;
+    let mut lines = text.lines();
+    if lines.next() != Some("crabby-edit 1") {
+        return None;
+    }
+    // Exactly one known label, whitespace-normalized:
+    // duplicate/unknown lines are what `from_sidecar`
+    // rejects, and first-wins here disagreed with it.
+    let mut found: Option<&'static str> = None;
+    for line in lines {
+        let Some(rest) = line.trim().strip_prefix("filter") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        let label = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        let canonical = [
+            "None",
+            "Blur",
+            "Gaussian Blur",
+            "Sharpen",
+            "Edge",
+            "Edge Detect",
+            "Emboss",
+            "Median",
+            "Median (denoise)",
+            "Pixelate",
+            "Posterize",
+            "Invert",
+        ]
+        .into_iter()
+        .find(|known| *known == label)?;
+        if found.is_some() {
+            return None;
+        }
+        found = Some(canonical);
+    }
+    found
+}
+
 impl EditStack {
     pub fn clamped(self) -> EditStack {
         EditStack {
@@ -322,8 +430,29 @@ impl EditStack {
         }
     }
 
+    /// Render-canonical form: both flips compose to a
+    /// half turn, sub-threshold straighten is skipped
+    /// by render. Stored stack is untouched (the
+    /// panel's flip toggles are user state).
+    pub(crate) fn canonical(self) -> Self {
+        let mut c = self.clamped();
+        if c.flip_h && c.flip_v {
+            c.quarter_turns = (c.quarter_turns + 2) % 4;
+            c.flip_h = false;
+            c.flip_v = false;
+        }
+        if c.straighten_deg.abs() <= 0.001 {
+            c.straighten_deg = 0.0;
+        }
+        c
+    }
+
     pub fn is_identity(&self) -> bool {
-        *self == EditStack::default()
+        self.canonical() == EditStack::default()
+    }
+
+    pub(crate) fn render_equivalent(a: Self, b: Self) -> bool {
+        a.canonical() == b.canonical()
     }
 
     /// Output dimensions for a source, after crop + quarter turns.
@@ -344,7 +473,13 @@ impl EditStack {
 
     /// Materialize the edited image. The source is never mutated.
     pub fn render(&self, src: &Image) -> Image {
-        if src.width == 0 || src.height == 0 {
+        // Mismatched dims/pixels overflowed crop/orient
+        // capacity and index math (100000x100000 with ten
+        // pixels panicked); refuse as empty instead.
+        if src.width == 0
+            || src.height == 0
+            || src.pixels.len() as u64 != src.width as u64 * src.height as u64
+        {
             return Image::new(0, 0, Vec::new());
         }
         let stack = self.clamped();
@@ -363,10 +498,14 @@ impl EditStack {
     pub fn to_sidecar(&self) -> String {
         let s = self.clamped();
         format!(
-            "crabby-edit 1\ncrop {:.5} {:.5} {:.5} {:.5}\nturns {}\nflip {} {}\nstraighten {:.3}\n\
-             exposure {:.4}\nbrightness {:.4}\ncontrast {:.4}\nhighlights {:.4}\nshadows {:.4}\n\
-             saturation {:.4}\ntemperature {:.4}\ntint {:.4}\nvignette {:.4}\nblacks {:.4}\nwhites {:.4}\n\
-             hue {:.3}\ngrayscale {:.4}\nsepia {:.4}\n",
+            // Shortest round-trip float formatting: fixed
+            // decimals quantized small adjustments to zero,
+            // so the applied edit differed from the reloaded
+            // one while reporting success.
+            "crabby-edit 1\ncrop {} {} {} {}\nturns {}\nflip {} {}\nstraighten {}\n\
+             exposure {}\nbrightness {}\ncontrast {}\nhighlights {}\nshadows {}\n\
+             saturation {}\ntemperature {}\ntint {}\nvignette {}\nblacks {}\nwhites {}\n\
+             hue {}\ngrayscale {}\nsepia {}\n",
             s.crop.x,
             s.crop.y,
             s.crop.w,
@@ -403,18 +542,28 @@ impl EditStack {
     /// The `filter <label>` line the GUI appends is accepted
     /// here (its label is validated by the filter owner).
     pub fn from_sidecar(text: &str) -> Option<EditStack> {
+        // The load cap is 64 KiB; raw-text callers must not
+        // materialize token vectors from unbounded input.
+        if text.len() as u64 > crate::safeio::MAX_EDIT_SIDECAR_BYTES {
+            return None;
+        }
         let mut lines = text.lines();
-        if lines.next()?.trim() != "crabby-edit 1" {
+        // Exact header, as documented: a padded header is
+        // not the version line the writer emits.
+        if lines.next()? != "crabby-edit 1" {
             return None;
         }
         let mut stack = EditStack::default();
         let mut seen: Vec<&str> = Vec::new();
         for line in lines {
-            let line = line.trim();
+            let line = line.trim_matches([' ', '\t', '\r']);
             if line.is_empty() {
                 continue;
             }
-            let mut parts = line.split_whitespace();
+            // Space/tab separators only: Unicode whitespace
+            // (NBSP and friends) is not the writer's grammar
+            // and must not smuggle a second spelling.
+            let mut parts = line.split([' ', '\t']).filter(|p| !p.is_empty());
             let key = parts.next()?;
             if seen.contains(&key) {
                 return None;
@@ -425,9 +574,7 @@ impl EditStack {
                 if rest.len() != want {
                     return None;
                 }
-                rest.iter()
-                    .map(|p| p.parse::<f32>().ok().filter(|v| v.is_finite()))
-                    .collect()
+                rest.iter().map(|p| parse_sidecar_float(p)).collect()
             };
             match key {
                 "crop" => {
@@ -459,9 +606,12 @@ impl EditStack {
                     stack.flip_v = rest[1] == "1";
                 }
                 "filter" => {
-                    // Label may contain spaces ("Gaussian Blur");
-                    // presence is all this layer checks.
-                    if rest.is_empty() {
+                    // Label may contain spaces ("Gaussian Blur").
+                    // It must be a known filter: an unknown label
+                    // made the sidecar corrupt-and-preserved like
+                    // an unknown key, instead of a stack every
+                    // edit verb accepted and export rejected.
+                    if !is_known_filter_label(&rest.join(" ")) {
                         return None;
                     }
                 }
@@ -482,6 +632,49 @@ impl EditStack {
                 "sepia" => stack.adj.sepia = nums(1)?[0],
                 _ => return None,
             }
+        }
+        // In-domain, as documented: a finite but absurd
+        // value (brightness 999, crop escaping the frame)
+        // is a corrupt/foreign sidecar, not an edit to
+        // silently clamp into a different one. Bounds are
+        // the clamped() domains, with a hair of tolerance
+        // for the writer's decimal rounding.
+        let adj = &stack.adj;
+        // A hair of tolerance for float summation in the
+        // crop geometry only; 1.001 is out of domain, not
+        // rounding.
+        let in_range = |v: f32, lo: f32, hi: f32| v >= lo - 0.000_001 && v <= hi + 0.000_001;
+        let crop = &stack.crop;
+        let valid = in_range(crop.x, 0.0, 1.0)
+            && in_range(crop.y, 0.0, 1.0)
+            // Minimum crop size is the clamped() domain
+            // floor: a zero/tiny crop clamped into a
+            // different edit instead of rejecting.
+            && in_range(crop.w, 0.02, 1.0)
+            && in_range(crop.h, 0.02, 1.0)
+            && crop.x + crop.w <= 1.000_001
+            && crop.y + crop.h <= 1.000_001
+            && in_range(stack.straighten_deg, -15.0, 15.0)
+            && in_range(adj.exposure_ev, -3.0, 3.0)
+            && in_range(adj.hue_degrees, -180.0, 180.0)
+            && [
+                adj.brightness,
+                adj.contrast,
+                adj.highlights,
+                adj.shadows,
+                adj.saturation,
+                adj.temperature,
+                adj.tint,
+                adj.blacks,
+                adj.whites,
+            ]
+            .iter()
+            .all(|&v| in_range(v, -1.0, 1.0))
+            && [adj.vignette, adj.grayscale, adj.sepia]
+                .iter()
+                .all(|&v| in_range(v, 0.0, 1.0));
+        if !valid {
+            return None;
         }
         Some(stack.clamped())
     }
@@ -508,6 +701,32 @@ impl Default for EditHistory {
     }
 }
 
+/// History labels are shown in the panel: control/bidi
+/// characters in a caller-supplied label must not inject
+/// into it. Whitespace collapses; an all-forbidden label
+/// still names the step.
+fn sanitize_history_label(label: String) -> String {
+    let cleaned: String = label
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = cleaned.chars().take(256).collect();
+    if cleaned.is_empty() {
+        "Edit".to_string()
+    } else {
+        cleaned
+    }
+}
+
 impl EditHistory {
     pub fn new(initial: EditStack) -> Self {
         EditHistory::new_with_filter(initial, Filter::None)
@@ -520,7 +739,7 @@ impl EditHistory {
         EditHistory {
             past: Vec::new(),
             current: initial.clamped(),
-            current_filter: filter,
+            current_filter: filter.normalized(),
             future: Vec::new(),
         }
     }
@@ -549,11 +768,26 @@ impl EditHistory {
         filter: Filter,
     ) -> bool {
         let next = next.clamped();
+        let filter = filter.normalized();
         if next == self.current && filter == self.current_filter {
             return false;
         }
-        self.past
-            .push((label.into(), self.current, self.current_filter));
+        // Semantic identity (both flips + half turn,
+        // sub-threshold straighten) renders the current
+        // image: recording it flooded history with
+        // no-op undo steps. Panel state still updates.
+        if filter == self.current_filter
+            && ((next.is_identity() && self.current.is_identity())
+                || EditStack::render_equivalent(next, self.current))
+        {
+            self.current = next;
+            return false;
+        }
+        self.past.push((
+            sanitize_history_label(label.into()),
+            self.current,
+            self.current_filter,
+        ));
         // Cap history so a long session cannot grow unbounded.
         if self.past.len() > 100 {
             self.past.remove(0);
@@ -602,15 +836,24 @@ impl EditHistory {
     /// [`EditHistory::commit_from`] once on release so one drag is
     /// one undo step. The filter is untouched by slider drags.
     pub fn replace_current(&mut self, next: EditStack) {
-        self.current = next.clamped();
+        let next = next.clamped();
+        // A live drag after undo is a new branch: redo must
+        // not resurrect the undone state over it.
+        if next != self.current {
+            self.future.clear();
+        }
+        self.current = next;
     }
 
     pub fn commit_from(&mut self, label: impl Into<String>, start: EditStack) -> bool {
         if self.current == start.clamped() {
             return false;
         }
-        self.past
-            .push((label.into(), start.clamped(), self.current_filter));
+        self.past.push((
+            sanitize_history_label(label.into()),
+            start.clamped(),
+            self.current_filter,
+        ));
         if self.past.len() > 100 {
             self.past.remove(0);
         }
@@ -627,7 +870,7 @@ impl EditHistory {
 fn crop_image(src: &Image, crop: CropRect) -> Image {
     let (x0, y0, x1, y1) = crop.pixel_bounds(src.width, src.height);
     let (w, h) = (x1 - x0, y1 - y0);
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut pixels = Vec::with_capacity((w as u64 * h as u64) as usize);
     for y in y0..y1 {
         for x in x0..x1 {
             pixels.push(src.pixel(x, y));
@@ -639,7 +882,7 @@ fn crop_image(src: &Image, crop: CropRect) -> Image {
 fn orient_image(src: &Image, turns: u8, flip_h: bool, flip_v: bool) -> Image {
     let (w, h) = (src.width, src.height);
     let (ow, oh) = if turns % 2 == 1 { (h, w) } else { (w, h) };
-    let mut pixels = vec![0u32; (ow * oh) as usize];
+    let mut pixels = vec![0u32; (ow as u64 * oh as u64) as usize];
     for y in 0..h {
         for x in 0..w {
             // Quarter turns clockwise, then flips in output space.
@@ -655,7 +898,7 @@ fn orient_image(src: &Image, turns: u8, flip_h: bool, flip_v: bool) -> Image {
             if flip_v {
                 oy = oh - 1 - oy;
             }
-            pixels[(oy * ow + ox) as usize] = src.pixel(x, y);
+            pixels[(oy as u64 * ow as u64 + ox as u64) as usize] = src.pixel(x, y);
         }
     }
     Image::new(ow, oh, pixels)
@@ -668,7 +911,7 @@ fn rotate_bilinear(src: &Image, deg: f32) -> Image {
     let rad = deg.to_radians();
     let (sin, cos) = rad.sin_cos();
     let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut pixels = Vec::with_capacity((w as u64 * h as u64) as usize);
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = (x as f32 - cx, y as f32 - cy);
@@ -818,6 +1061,20 @@ pub struct Histogram {
 
 impl Histogram {
     pub fn compute(img: &Image) -> Histogram {
+        // Mismatched dims/pixels have no visible image to
+        // histogram (analyze/auto_enhance agree).
+        if img.width == 0
+            || img.height == 0
+            || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+        {
+            return Histogram {
+                r: [0; 256],
+                g: [0; 256],
+                b: [0; 256],
+                luma: [0; 256],
+                total: 0,
+            };
+        }
         let mut hist = Histogram {
             r: [0; 256],
             g: [0; 256],
@@ -826,10 +1083,18 @@ impl Histogram {
             total: 0,
         };
         for px in &img.pixels {
+            // Transparent pixels have no visible colour
+            // (analysis agrees): counting their RGB payload
+            // made auto-enhance correct an invisible image.
+            // Semi-transparent counts premultiplied.
+            let a = (px >> 24) & 0xff;
+            if a == 0 {
+                continue;
+            }
             let (r, g, b) = (
-                ((px >> 16) & 0xff) as usize,
-                ((px >> 8) & 0xff) as usize,
-                (px & 0xff) as usize,
+                (((px >> 16) & 0xff) * a / 255) as usize,
+                (((px >> 8) & 0xff) * a / 255) as usize,
+                ((px & 0xff) * a / 255) as usize,
             );
             hist.r[r] += 1;
             hist.g[g] += 1;
@@ -844,23 +1109,40 @@ impl Histogram {
     /// Fraction of pixels clipped at black (luma <= 2) / white
     /// (luma >= 253): the editor's clipping warnings.
     pub fn clipped(&self) -> (f32, f32) {
-        if self.total == 0 {
+        // Forged bins (public fields) could sum past
+        // `total` and report >100% clipped.
+        let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
+        // Forged total past the bin sum reported ~0% clipped
+        // for an all-black histogram; bins are the truth.
+        let total = bin_total;
+        if total == 0 {
             return (0.0, 0.0);
         }
         let black: u64 = self.luma[..=2].iter().map(|&n| n as u64).sum();
         let white: u64 = self.luma[253..].iter().map(|&n| n as u64).sum();
         (
-            black as f32 / self.total as f32,
-            white as f32 / self.total as f32,
+            (black as f64 / total as f64) as f32,
+            (white as f64 / total as f64) as f32,
         )
     }
 
     /// Luma value at a percentile (0..=1), for auto-enhance.
     pub fn luma_percentile(&self, p: f32) -> u8 {
-        if self.total == 0 {
+        let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
+        let total = bin_total;
+        if total == 0 || p.is_nan() {
             return 0;
         }
-        let target = (self.total as f64 * p.clamp(0.0, 1.0) as f64) as u64;
+        // Infinities clamp like finite out-of-range
+        // values; reporting black for +inf was false.
+        let p = if p == f32::INFINITY {
+            1.0
+        } else if p == f32::NEG_INFINITY {
+            0.0
+        } else {
+            p
+        };
+        let target = (total as f64 * p.clamp(0.0, 1.0) as f64) as u64;
         let mut acc = 0u64;
         for (i, &n) in self.luma.iter().enumerate() {
             acc += n as u64;
@@ -883,13 +1165,16 @@ impl Histogram {
     /// drew luma only even though the per-channel bins were
     /// already computed.
     pub fn channel_bars(&self, bars: usize) -> [Vec<f32>; 3] {
+        // Cap: bars is a drawing width; an absurd count was
+        // an allocation attempt and `i * bars` overflow.
+        let bars = bars.min(4096);
         if bars == 0 {
             return [Vec::new(), Vec::new(), Vec::new()];
         }
         let raw: [Vec<u32>; 3] = [&self.r, &self.g, &self.b].map(|bins| {
             let mut out = vec![0u32; bars];
             for (i, &n) in bins.iter().enumerate() {
-                out[i * bars / 256] += n;
+                out[i * bars / 256] = out[i * bars / 256].saturating_add(n);
             }
             out
         });
@@ -907,12 +1192,13 @@ impl Histogram {
     }
 
     fn downsample(bins: &[u32; 256], bars: usize) -> Vec<f32> {
+        let bars = bars.min(4096);
         if bars == 0 {
             return Vec::new();
         }
         let mut out = vec![0u32; bars];
         for (i, &n) in bins.iter().enumerate() {
-            out[i * bars / 256] += n;
+            out[i * bars / 256] = out[i * bars / 256].saturating_add(n);
         }
         let max = *out.iter().max().unwrap_or(&1) as f32;
         out.iter()
@@ -923,15 +1209,19 @@ impl Histogram {
     /// Mean R/G/B values (0..=255) of the histogrammed image,
     /// for the accessible histogram summary.
     pub fn channel_means(&self) -> [f32; 3] {
-        if self.total == 0 {
-            return [0.0; 3];
-        }
+        // Bins are the truth (as in clipped()): a forged
+        // total of 0 must not hide real bins.
         [&self.r, &self.g, &self.b].map(|bins| {
-            bins.iter()
+            // Denominator at least the bin sum, so forged
+            // bins cannot report a mean past 255.
+            let bin_total: u64 = bins.iter().map(|&n| n as u64).sum();
+            let total = bin_total.max(1) as f64;
+            (bins
+                .iter()
                 .enumerate()
                 .map(|(v, &n)| v as f64 * n as f64)
-                .sum::<f64>() as f32
-                / self.total as f32
+                .sum::<f64>()
+                / total) as f32
         })
     }
 }
@@ -940,6 +1230,14 @@ impl Histogram {
 /// saturation suggestion. Returns neutral adjustments for empty or
 /// already well-exposed images rather than inventing a change.
 pub fn auto_enhance(img: &Image) -> Adjustments {
+    // A dims/pixels mismatch invented adjustments where
+    // analyze() reports "empty".
+    if img.width == 0
+        || img.height == 0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
+        return Adjustments::default();
+    }
     let hist = Histogram::compute(img);
     if hist.total == 0 {
         return Adjustments::default();
@@ -1059,6 +1357,15 @@ impl ExportFormat {
     }
 }
 
+/// One channel flattened onto white (PPM/BMP have no alpha;
+/// dropping the alpha byte exported transparent red as
+/// saturated red, unlike the JPEG/PCX paths which flatten).
+fn flattened_channel(px: u32, shift: u32) -> u8 {
+    let a = (px >> 24) & 0xff;
+    let c = (px >> shift) & 0xff;
+    ((c * a + 255 * (255 - a) + 127) / 255) as u8
+}
+
 pub fn encode_ppm(img: &Image) -> Vec<u8> {
     if img.width == 0
         || img.height == 0
@@ -1070,9 +1377,9 @@ pub fn encode_ppm(img: &Image) -> Vec<u8> {
     out.reserve(img.pixels.len() * 3);
     for px in &img.pixels {
         out.extend_from_slice(&[
-            ((px >> 16) & 0xff) as u8,
-            ((px >> 8) & 0xff) as u8,
-            (px & 0xff) as u8,
+            flattened_channel(*px, 16),
+            flattened_channel(*px, 8),
+            flattened_channel(*px, 0),
         ]);
     }
     out
@@ -1115,9 +1422,9 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
         for x in 0..w {
             let px = img.pixel(x, y);
             out.extend_from_slice(&[
-                (px & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                ((px >> 16) & 0xff) as u8,
+                flattened_channel(px, 0),
+                flattened_channel(px, 8),
+                flattened_channel(px, 16),
             ]);
         }
         out.extend(std::iter::repeat(0u8).take(pad));
@@ -1133,21 +1440,98 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
 /// the default export name (`<stem>-edited.<ext>`) is predictable:
 /// re-exporting after more edits used to silently clobber the
 /// previous export, which may be the only copy of that edit.
+/// The `n`-th export candidate name: the desired name
+/// itself for n=1, `-n` inserted before the extension
+/// after that. The stem is truncated (byte-exact, so a
+/// non-UTF8 stem survives) so the component always fits
+/// the 255-byte filename limit: a long desired name used
+/// to fail ENAMETOOLONG on the numbered sibling instead
+/// of exporting, and a non-UTF8 stem was lossy-mangled
+/// into U+FFFD, naming a different file.
+fn export_candidate(desired: &Path, n: u32) -> PathBuf {
+    use std::ffi::OsString;
+    let stem = desired
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| OsString::from("photo"));
+    let ext = desired.extension().map(|e| e.to_os_string());
+    let suffix = if n == 1 {
+        String::new()
+    } else {
+        format!("-{n}")
+    };
+    #[cfg(unix)]
+    let (stem_bytes, ext_bytes) = {
+        use std::os::unix::ffi::OsStrExt;
+        (
+            stem.as_os_str().as_bytes().to_vec(),
+            ext.as_ref().map(|e| e.as_os_str().as_bytes().to_vec()),
+        )
+    };
+    #[cfg(not(unix))]
+    let (stem_bytes, ext_bytes) = (
+        stem.to_string_lossy().into_owned().into_bytes(),
+        ext.as_ref()
+            .map(|e| e.to_string_lossy().into_owned().into_bytes()),
+    );
+    // Cap the extension too: a 300-char extension made
+    // stem_cap saturate to 0 and the component still
+    // exceeded 255 bytes (ENAMETOOLONG), defeating the
+    // stem cap. 32 bytes matches the agent copy namer.
+    let ext_bytes = ext_bytes.map(|mut e| {
+        e.truncate(32);
+        if std::str::from_utf8(&e).is_err() {
+            while std::str::from_utf8(&e).is_err() && !e.is_empty() {
+                e.pop();
+            }
+        }
+        e
+    });
+    let ext_len = ext_bytes.as_ref().map_or(0, |e| e.len() + 1);
+    let stem_cap = 255usize.saturating_sub(suffix.len() + ext_len);
+    let mut name: Vec<u8> = stem_bytes[..stem_bytes.len().min(stem_cap)].to_vec();
+    // Never split a UTF-8 sequence at the truncation point
+    // when the stem was valid UTF-8.
+    if std::str::from_utf8(&stem_bytes).is_ok() {
+        while std::str::from_utf8(&name).is_err() && !name.is_empty() {
+            name.pop();
+        }
+    }
+    if name.is_empty() {
+        name = b"photo".to_vec();
+    }
+    name.extend_from_slice(suffix.as_bytes());
+    if let Some(ext) = &ext_bytes {
+        name.push(b'.');
+        name.extend_from_slice(ext);
+    }
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(name)
+    };
+    #[cfg(not(unix))]
+    let name = OsString::from(String::from_utf8_lossy(&name).into_owned());
+    desired.with_file_name(name)
+}
+
 pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    // An empty encode (mismatched image) written as a
+    // 0-byte file reported export success for no image.
+    if bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to write an empty export",
+        ));
+    }
+    if desired.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export path has no file name",
+        ));
+    }
     for n in 1..=999u32 {
-        let candidate = if n == 1 {
-            desired.to_path_buf()
-        } else {
-            let stem = desired
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "photo".into());
-            let name = match desired.extension() {
-                Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
-                None => format!("{stem}-{n}"),
-            };
-            desired.with_file_name(name)
-        };
+        let candidate = export_candidate(desired, n);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]

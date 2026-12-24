@@ -305,8 +305,36 @@ impl GateVerdict {
 impl FamilyGate {
     /// Consult the gate for `child` at local `date`
     /// (`YYYY-MM-DD`) and `hour` (0..=23).
+    /// Fields are public: a hand-built gate that could never
+    /// have come from `parse_family_gate` (impossible date,
+    /// hour past 23, remaining past a day, spoofed names,
+    /// incoherent decision payloads) must fail closed, not
+    /// evaluate as a fresh verdict.
+    fn coherent(&self) -> bool {
+        valid_name(&self.child)
+            && valid_date(&self.date)
+            && self.hour <= 23
+            && self.remaining_mins.is_none_or(|n| n <= 1440)
+            && (self.decision == GateDecision::Allowed || self.remaining_mins.is_none())
+            && self.category.as_deref().is_none_or(valid_name)
+            && (self.decision != GateDecision::CategoryBlocked || self.category.is_some())
+            && self
+                .app
+                .as_deref()
+                .is_none_or(|a| a != "none" && valid_app(a))
+            && (self.decision != GateDecision::AppNotAllowed || self.app.is_some())
+            && self.writer_pid.is_none_or(|pid| pid >= 1)
+            && self.writer_pid.is_some() == self.updated_epoch_secs.is_some()
+    }
+
     pub fn evaluate(&self, child: &str, date: &str, hour: u8) -> GateVerdict {
-        if child != self.child || self.decision == GateDecision::NoProfile {
+        if child != self.child {
+            return GateVerdict::NoProfile;
+        }
+        if !self.coherent() {
+            return GateVerdict::Stale { was_blocking: true };
+        }
+        if self.decision == GateDecision::NoProfile {
             return GateVerdict::NoProfile;
         }
         if date != self.date || hour != self.hour {
@@ -337,7 +365,13 @@ impl FamilyGate {
     /// (bedtime, screen time, category, corrupt state) refuse
     /// every app; another child's verdict never refuses.
     pub fn evaluate_launch(&self, child: &str, date: &str, hour: u8, app: &str) -> GateVerdict {
-        if child != self.child || self.decision == GateDecision::NoProfile {
+        if child != self.child {
+            return GateVerdict::NoProfile;
+        }
+        if !self.coherent() {
+            return GateVerdict::Stale { was_blocking: true };
+        }
+        if self.decision == GateDecision::NoProfile {
             return GateVerdict::NoProfile;
         }
         let checked_this_app = self.app.as_deref() == Some(app) && !app.is_empty() && app != "none";
@@ -381,9 +415,22 @@ impl FamilyGate {
         max_age_secs: Option<u64>,
         pid_alive: impl Fn(u32) -> bool,
     ) -> GateFreshness {
-        let (Some(pid), Some(updated)) = (self.writer_pid, self.updated_epoch_secs) else {
-            return GateFreshness::Legacy;
+        let (pid, updated) = match (self.writer_pid, self.updated_epoch_secs) {
+            (None, None) => return GateFreshness::Legacy,
+            (Some(pid), Some(updated)) => (pid, updated),
+            // A partial stamp is corrupt/hand-built state, not a
+            // legacy file: never let it pass as fresh.
+            _ => return GateFreshness::StaleAge { age_secs: u64::MAX },
         };
+        if pid == 0 {
+            // Pid 0 is never a writer process.
+            return GateFreshness::StaleAge { age_secs: u64::MAX };
+        }
+        if now_epoch_secs < 0 {
+            // A pre-epoch reader clock cannot judge age; clamping
+            // it to 0 would call an epoch-0 stamp fresh.
+            return GateFreshness::ClockSkew;
+        }
         if updated > now_epoch_secs.max(0) as u64 + MAX_GATE_CLOCK_SKEW_SECS {
             return GateFreshness::ClockSkew;
         }
@@ -544,6 +591,7 @@ impl std::error::Error for FamilyGateError {}
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
+        && name.trim() == name
         && name.len() <= MAX_GATE_NAME_BYTES
         && !name
             .chars()
@@ -556,6 +604,7 @@ fn valid_name(name: &str) -> bool {
 /// reserved `none` is handled by the caller, not here.
 fn valid_app(app: &str) -> bool {
     !app.is_empty()
+        && app.trim() == app
         && app.len() <= MAX_GATE_APP_BYTES
         && !app
             .chars()
@@ -691,7 +740,11 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
     let remaining_mins = if remaining == "none" {
         None
     } else {
-        Some(parse_canonical_u32(remaining).ok_or(FamilyGateError::BadRemainingMins)?)
+        Some(
+            parse_canonical_u32(remaining)
+                .filter(|n| *n <= 1440)
+                .ok_or(FamilyGateError::BadRemainingMins)?,
+        )
     };
     // A number only for `allowed` (where `none` means
     // unlimited); every other decision must say `none`.
@@ -1576,5 +1629,127 @@ mod tests {
         // Must refuse, not block waiting for a writer.
         assert!(load_family_gate(&fifo).is_err(), "fifo refused");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proof5_partial_stamp_is_unrefreshed_not_legacy() {
+        let mut gate = parse_family_gate(&valid("allowed", "45", "none")).unwrap();
+        gate.writer_pid = Some(4242);
+        // updated_epoch_secs deliberately missing: hand-built partial stamp.
+        let verdict = gate.evaluate_at("roshan", "2026-12-18", 21, 1_000_000, Some(600));
+        assert!(
+            verdict.blocks_login(),
+            "partial stamp must fail closed: {verdict:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_gate_names_and_remaining_are_writer_shaped() {
+        for (child, remaining, category) in [
+            (" roshan", "45", "none"),
+            ("roshan ", "45", "none"),
+            ("roshan\u{a0}", "45", "none"),
+            ("roshan\u{2800}", "45", "none"),
+            ("roshan", "1441", "none"),
+            ("roshan", "4294967295", "none"),
+            ("roshan", "45", " games"),
+        ] {
+            let text = format!("crabby-family-gate 1\nchild\t{child}\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t{remaining}\ncategory\t{category}\n");
+            assert!(
+                parse_family_gate(&text).is_err(),
+                "{child:?}/{remaining}/{category:?} must refuse"
+            );
+        }
+        let ok = "crabby-family-gate 1\nchild\troshan\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t1440\ncategory\tnone\n";
+        assert!(parse_family_gate(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    fn gate() -> FamilyGate {
+        FamilyGate {
+            child: "kid".into(),
+            date: "2026-12-20".into(),
+            hour: 10,
+            decision: GateDecision::Allowed,
+            remaining_mins: Some(30),
+            category: None,
+            app: Some("app".into()),
+            writer_pid: Some(1),
+            updated_epoch_secs: Some(1000),
+        }
+    }
+    #[test]
+    fn proof70_handbuilt_incoherent_gate_fails_closed() {
+        for mut g in [gate(), gate(), gate(), gate()] {
+            g.remaining_mins = Some(9999);
+            assert!(g.evaluate("kid", "2026-12-20", 10).blocks_login());
+            g = gate();
+            g.hour = 99;
+            assert!(g.evaluate("kid", "2026-12-20", 99).blocks_login());
+            g = gate();
+            g.date = "2026-02-31".into();
+            assert!(g.evaluate("kid", "2026-02-31", 10).blocks_login());
+            g = gate();
+            g.app = Some("app\u{202e}".into());
+            assert!(g
+                .evaluate_launch("kid", "2026-12-20", 10, "app\u{202e}")
+                .blocks_launch());
+            break;
+        }
+        // Coherent gate still passes; another child never blocks.
+        assert!(!gate().evaluate("kid", "2026-12-20", 10).blocks_login());
+        let mut g = gate();
+        g.hour = 99;
+        assert!(!g.evaluate("other", "2026-12-20", 99).blocks_login());
+    }
+}
+
+#[cfg(test)]
+mod proof157_tests {
+    use super::*;
+
+    #[test]
+    fn proof157_ogham_space_name_and_unfresh_stamp_refused() {
+        // U+1680 internal to a child/app identity is a space
+        // spoof the canonical format set refuses elsewhere.
+        for text in [
+            "crabby-family-gate 1\nchild\tkid\u{1680}x\ndate\t2026-12-20\nhour\t10\ndecision\tallowed\nremaining-mins\t30\ncategory\tnone\n",
+            "crabby-family-gate 3\nchild\tkid\ndate\t2026-12-20\nhour\t10\ndecision\tallowed\nremaining-mins\t30\ncategory\tnone\napp\tmy\u{1680}app\nwriter-pid\t7\nupdated-epoch-secs\t1000\n",
+        ] {
+            assert!(parse_family_gate(text).is_err(), "{text:?} must refuse");
+        }
+        let mut gate = FamilyGate {
+            child: "kid".into(),
+            date: "2026-12-20".into(),
+            hour: 10,
+            decision: GateDecision::Allowed,
+            remaining_mins: Some(30),
+            category: None,
+            app: None,
+            writer_pid: Some(0),
+            updated_epoch_secs: Some(1000),
+        };
+        // Pid 0 is never a writer; a pre-epoch reader clock is
+        // not "age zero, live" either.
+        assert!(gate
+            .freshness_at_with(1000, Some(600), |_| true)
+            .unrefreshed());
+        gate.writer_pid = Some(7);
+        gate.updated_epoch_secs = Some(0);
+        assert!(gate
+            .freshness_at_with(-5, Some(600), |_| true)
+            .unrefreshed());
+        // Pin: ordinary stamped gate still live.
+        gate.updated_epoch_secs = Some(1000);
+        assert!(!gate
+            .freshness_at_with(1100, Some(600), |_| true)
+            .unrefreshed());
     }
 }

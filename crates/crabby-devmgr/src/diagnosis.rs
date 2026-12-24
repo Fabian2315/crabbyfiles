@@ -65,6 +65,15 @@ fn driver_not_applicable(d: &Device) -> bool {
         || d.bus == "dmi"
 }
 
+/// A driver/manufacturer field is identity evidence only when it is
+/// exact, non-blank text: empty, padded, or format-spoofed values
+/// (proof143) are absence, never proof a driver is bound.
+fn clean_field(v: &Option<String>) -> Option<&str> {
+    v.as_deref().filter(|s| {
+        !s.is_empty() && s.trim() == *s && crate::sanitize_untrusted(s, s.chars().count()) == *s
+    })
+}
+
 fn driver_plan(d: &Device) -> DriverUpdatePlan {
     if driver_not_applicable(d) {
         return DriverUpdatePlan {
@@ -78,7 +87,7 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
     let mut steps = vec![
         "Crabby has no driver-store integration yet, so it cannot check for or install a newer driver.".into(),
     ];
-    match &d.driver {
+    match clean_field(&d.driver) {
         Some(driver) => steps.push(format!(
             "Currently bound driver: {driver}. Whether a newer one exists is unknown to Crabby."
         )),
@@ -86,7 +95,7 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
             "No driver is bound. Check the vendor/OS package source for this hardware ID.".into(),
         ),
     }
-    if let Some(mfr) = &d.manufacturer {
+    if let Some(mfr) = clean_field(&d.manufacturer) {
         steps.push(format!("Vendor of record: {mfr}."));
     }
     DriverUpdatePlan {
@@ -102,11 +111,11 @@ pub fn diagnose(d: &Device) -> Diagnosis {
         format!("bus: {}", d.bus),
         format!("location: {}", d.location),
     ];
-    evidence.push(match &d.driver {
+    evidence.push(match clean_field(&d.driver) {
         Some(driver) => format!("driver: {driver}"),
         None => "driver: none bound".into(),
     });
-    if let Some(mfr) = &d.manufacturer {
+    if let Some(mfr) = clean_field(&d.manufacturer) {
         evidence.push(format!("manufacturer: {mfr}"));
     }
     let plan = driver_plan(d);
@@ -121,7 +130,7 @@ pub fn diagnose(d: &Device) -> Diagnosis {
             Status::Working => (
                 Severity::Ok,
                 "Working properly".into(),
-                match &d.driver {
+                match clean_field(&d.driver) {
                     Some(driver) => format!(
                         "Driver {driver} is bound. Crabby cannot tell whether a newer driver exists."
                     ),
@@ -162,12 +171,14 @@ pub fn diagnose(d: &Device) -> Diagnosis {
         };
     // A working device with no manufacturer of record is only an
     // informational gap; never upgrade it to a problem.
-    let severity =
-        if severity == Severity::Ok && d.manufacturer.is_none() && !driver_not_applicable(d) {
-            Severity::Info
-        } else {
-            severity
-        };
+    let severity = if severity == Severity::Ok
+        && !driver_not_applicable(d)
+        && (clean_field(&d.manufacturer).is_none() || clean_field(&d.driver).is_none())
+    {
+        Severity::Info
+    } else {
+        severity
+    };
     Diagnosis {
         severity,
         headline,
@@ -311,5 +322,43 @@ mod tests {
         // Problem (display, same id in fixture order last) listed first.
         assert!(s.headline().contains("need a driver"));
         assert_eq!(health_summary(&[]).headline(), "No devices enumerated");
+    }
+}
+
+#[cfg(test)]
+mod proof143_tests {
+    use super::*;
+    fn dev(driver: Option<&str>, mfr: Option<&str>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "GPU".into(),
+            category: Category::Display,
+            status: Status::Working,
+            manufacturer: mfr.map(str::to_string),
+            driver: driver.map(str::to_string),
+            bus: "pci".into(),
+            location: "PCI 0".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+    #[test]
+    fn proof143_blank_or_spoofed_driver_manufacturer_not_working_proof() {
+        for driver in ["", " ", "\u{200b}", "xe\u{202e}", " xe "] {
+            let d = diagnose(&dev(Some(driver), Some("Acme")));
+            assert_ne!(d.severity, Severity::Ok, "driver {driver:?}");
+            assert!(!d.detail.contains("is bound"), "{driver:?}: {}", d.detail);
+        }
+        for mfr in ["", " ", "\u{feff}"] {
+            assert_eq!(
+                diagnose(&dev(Some("xe"), Some(mfr))).severity,
+                Severity::Info,
+                "mfr {mfr:?}"
+            );
+        }
+        assert_eq!(
+            diagnose(&dev(Some("xe"), Some("Acme"))).severity,
+            Severity::Ok
+        );
     }
 }

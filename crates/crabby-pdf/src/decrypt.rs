@@ -29,14 +29,24 @@
 //!   the encryption dictionary / file ID / signature
 //!   `/Contents` are exempt, and an unencrypted metadata
 //!   stream (`/EncryptMetadata false`) stays untouched.
+//! - A differing embedded-file crypt filter (`/EFF`, `/V 4`+):
+//!   streams identified as embedded files (by `/Type
+//!   /EmbeddedFile` or by a filespec `/EF` reference) decrypt
+//!   under `/EFF`, everything else under `/StmF`; an absent
+//!   `/EFF` defaults to `/StmF`, per spec. A per-stream
+//!   `/Filter /Crypt` selection (`/DecodeParms /Name`,
+//!   default `/Identity`) overrides both for that stream.
 //!
 //! Passwords are taken as raw bytes (UTF-8 for R5/R6, as
 //! supplied for R2-R4); SASLprep / PDFDocEncoding transcoding
 //! of non-ASCII passwords is not done.
 //!
 //! Not supported: public-key handlers (`/SubFilter`, e.g.
-//! PubSec), non-Standard filters, embedded-file crypt filter
-//! (`/EFF`) differing from `/StmF`, and writing back into an
+//! PubSec), non-Standard filters, crypt filters whose
+//! `/AuthEvent` is `/EFOpen` (deferred embedded-file
+//! authentication: the document would have to open with its
+//! attachments still encrypted, which this rewrite cannot
+//! represent, so it is refused by name), and writing back into an
 //! encrypted file (annotation bake / signing still refuse
 //! encrypted originals). Permission bits (`/P`) are reported
 //! in [`EncryptionInfo`] but not enforced: like other open
@@ -66,6 +76,10 @@ pub struct EncryptionInfo {
     pub stream_cipher: &'static str,
     /// String crypt filter label, same vocabulary.
     pub string_cipher: &'static str,
+    /// Embedded-file crypt filter (`/EFF`) label, same
+    /// vocabulary; equals `stream_cipher` when `/EFF` is
+    /// absent (the spec default) or before `/V 4`.
+    pub embedded_cipher: &'static str,
     /// `/P` permission bits as stored (signed).
     pub permissions: i32,
     /// `/EncryptMetadata` (default true).
@@ -1279,6 +1293,20 @@ struct Handler {
     file_key: Vec<u8>,
     string_cipher: Cipher,
     stream_cipher: Cipher,
+    /// `/EFF` cipher for embedded-file streams.
+    embedded_cipher: Cipher,
+    /// Every `/CF` entry by name, for per-stream `/Crypt`
+    /// selections. A malformed entry is stored as its error
+    /// and only refuses a stream that actually names it; an
+    /// unused bad entry must not block the document.
+    crypt_filters: Vec<(Vec<u8>, Result<(Cipher, AuthEvent)>)>,
+}
+
+/// When a crypt filter's password authentication happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthEvent {
+    DocOpen,
+    EfOpen,
 }
 
 impl Handler {
@@ -1322,6 +1350,173 @@ impl Handler {
         let len = (self.file_key.len() + 5).min(16);
         digest[..len].to_vec()
     }
+
+    /// Per-stream `/Filter /Crypt` selection (ISO 32000
+    /// §7.4.10): `Ok(Some((cipher, index)))` when the stream
+    /// dictionary carries a Crypt filter at `index` in its
+    /// `/Filter` array (0 for a lone name), with the cipher
+    /// named by its `/DecodeParms /Name` (default
+    /// `/Identity`); `Ok(None)` when it carries none, so the
+    /// caller falls back to `/EFF`/`/StmF`. A Crypt filter
+    /// whose name is unknown, malformed, or `/EFOpen` is
+    /// refused by name: decrypting it under `/StmF` anyway
+    /// would report garbage (or plaintext) as a clean
+    /// rewrite. `resolve` dereferences indirect `/Filter` /
+    /// `/DecodeParms` values through the object map.
+    fn stream_crypt(
+        &self,
+        dict: &[(Vec<u8>, Value)],
+        resolve: &dyn Fn(u32) -> Option<Value>,
+    ) -> Result<Option<(Cipher, usize, Vec<Vec<u8>>)>> {
+        fn deref(value: &Value, resolve: &dyn Fn(u32) -> Option<Value>) -> Option<Value> {
+            let mut current = value.clone();
+            for _ in 0..8 {
+                match current {
+                    Value::Ref(num, _) => current = resolve(num)?,
+                    other => return Some(other),
+                }
+            }
+            None
+        }
+        let Some(filter) = dict_get(dict, b"Filter") else {
+            return Ok(None);
+        };
+        let filter = deref(filter, resolve)
+            .ok_or_else(|| corrupt("stream /Filter reference cannot be resolved"))?;
+        let names: Vec<Vec<u8>> = match &filter {
+            Value::Name(name) => vec![name.clone()],
+            Value::Array(items) => {
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    match deref(item, resolve) {
+                        Some(Value::Name(name)) => names.push(name),
+                        _ => return Err(corrupt("stream /Filter array holds a non-name entry")),
+                    }
+                }
+                names
+            }
+            _ => return Err(corrupt("stream /Filter is not a name or array of names")),
+        };
+        let crypt_at: Vec<usize> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.as_slice() == b"Crypt")
+            .map(|(i, _)| i)
+            .collect();
+        let index = match crypt_at.as_slice() {
+            [] => return Ok(None),
+            [index] => *index,
+            _ => return Err(corrupt("stream /Filter lists /Crypt more than once")),
+        };
+        // The Crypt filter's decode parms: absent/null means
+        // the default /Name /Identity.
+        let parms = match (dict_get(dict, b"DecodeParms"), dict_get(dict, b"DP")) {
+            (Some(_), Some(_)) => return Err(corrupt("stream carries both /DecodeParms and /DP")),
+            (Some(v), None) | (None, Some(v)) => Some(v),
+            (None, None) => None,
+        };
+        let parms_dict: Option<Vec<(Vec<u8>, Value)>> = match parms {
+            None => None,
+            Some(value) => {
+                let value = deref(value, resolve)
+                    .ok_or_else(|| corrupt("stream /DecodeParms reference cannot be resolved"))?;
+                match value {
+                    Value::Null => None,
+                    Value::Dict(d) => {
+                        if names.len() > 1 {
+                            return Err(corrupt(
+                                "stream /DecodeParms dictionary does not align \
+                                 with its /Filter array",
+                            ));
+                        }
+                        Some(d)
+                    }
+                    Value::Array(items) => {
+                        if items.len() != names.len() {
+                            return Err(corrupt(
+                                "stream /DecodeParms array does not align \
+                                 with its /Filter array",
+                            ));
+                        }
+                        match deref(&items[index], resolve) {
+                            Some(Value::Null) => None,
+                            Some(Value::Dict(d)) => Some(d),
+                            _ => {
+                                return Err(corrupt(
+                                    "Crypt filter decode parms are not a dictionary",
+                                ))
+                            }
+                        }
+                    }
+                    _ => return Err(corrupt("stream /DecodeParms is not a dictionary")),
+                }
+            }
+        };
+        let name: &[u8] = match parms_dict.as_ref().and_then(|d| dict_get(d, b"Name")) {
+            None => b"Identity",
+            Some(value) => value
+                .as_name()
+                .ok_or_else(|| corrupt("Crypt filter /Name is not a name"))?,
+        };
+        let remaining: Vec<Vec<u8>> = names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, n)| n.clone())
+            .collect();
+        if name == b"Identity" {
+            return Ok(Some((Cipher::Identity, index, remaining)));
+        }
+        match self.crypt_filters.iter().find(|(n, _)| n == name) {
+            Some((_, Ok((cipher, AuthEvent::DocOpen)))) => Ok(Some((*cipher, index, remaining))),
+            Some((_, Ok((_, AuthEvent::EfOpen)))) => Err(unsupported(format!(
+                "stream /Crypt filter /{} has AuthEvent /EFOpen (deferred \
+                 embedded-file authentication is not implemented)",
+                String::from_utf8_lossy(name)
+            ))),
+            Some((_, Err(e))) => Err(e.clone()),
+            None => Err(corrupt(format!(
+                "stream /Crypt filter /{} is missing from /CF",
+                String::from_utf8_lossy(name)
+            ))),
+        }
+    }
+}
+
+/// Object numbers that are embedded-file streams, by
+/// filespec `/EF` reference (`/F` / `/UF`), wherever the
+/// filespec sits (name tree, `/AF`, annotation). A stream
+/// may also declare `/Type /EmbeddedFile` itself; the
+/// caller checks both, since producers omit the type.
+fn embedded_file_refs(objects: &BTreeMap<u32, RawObject>) -> HashSet<u32> {
+    let mut refs = HashSet::new();
+    let mut stack: Vec<&Value> = objects.values().map(|o| &o.value).collect();
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Dict(entries) => {
+                for (key, val) in entries {
+                    if key == b"EF" {
+                        let ef_dict = match val {
+                            Value::Dict(d) => Some(d.as_slice()),
+                            Value::Ref(num, _) => objects.get(num).and_then(|o| o.value.as_dict()),
+                            _ => None,
+                        };
+                        if let Some(ef) = ef_dict {
+                            for slot in [b"F".as_slice(), b"UF".as_slice()] {
+                                if let Some(Value::Ref(num, _)) = dict_get(ef, slot) {
+                                    refs.insert(*num);
+                                }
+                            }
+                        }
+                    }
+                    stack.push(val);
+                }
+            }
+            Value::Array(items) => stack.extend(items.iter()),
+            _ => {}
+        }
+    }
+    refs
 }
 
 /// Algorithm 2 file key from a (padded) user password, R2-R4.
@@ -1508,32 +1703,153 @@ fn hash_r56(
     }
 }
 
-/// Parse one crypt filter selection (`/StrF` or `/StmF`) for
-/// `/V 4`/`/V 5`; `default` applies when the key is absent.
-fn crypt_filter(dict: &[(Vec<u8>, Value)], key: &[u8], default: Cipher) -> Result<Cipher> {
-    let Some(name) = dict_get(dict, key).and_then(Value::as_name) else {
-        return Ok(default);
-    };
+/// Resolve one named crypt filter from `/CF` (or the
+/// built-in `/Identity`) for `/V 4`/`/V 5`. A `/CFM` that
+/// does not belong to this `/V` (AESV3 is `/V 5`-only;
+/// V2/AESV2 are `/V 4`-only), an unknown `/AuthEvent`, or a
+/// crypt-filter `/Length` disagreeing with the cipher's key
+/// length are refused, never defaulted: defaulting would
+/// report a cipher the file does not declare and decrypt
+/// (or not) under it. `key_len` is the file-key length in
+/// bytes. The `/AuthEvent` is returned, not judged here:
+/// `/EFOpen` is only a refusal where the filter would have
+/// to decrypt at document open.
+fn crypt_filter_named(
+    dict: &[(Vec<u8>, Value)],
+    name: &[u8],
+    version: i64,
+    key_len: usize,
+) -> Result<(Cipher, AuthEvent)> {
     if name == b"Identity" {
-        return Ok(Cipher::Identity);
+        return Ok((Cipher::Identity, AuthEvent::DocOpen));
     }
     let cf = dict_get(dict, b"CF")
         .and_then(Value::as_dict)
-        .ok_or_else(|| corrupt("crypt filter named but /CF missing"))?;
-    let filter = dict_get(cf, name)
-        .and_then(Value::as_dict)
-        .ok_or_else(|| corrupt("named crypt filter missing from /CF"))?;
-    match dict_get(filter, b"CFM").and_then(Value::as_name) {
-        Some(b"None") => Ok(Cipher::Identity),
-        Some(b"V2") => Ok(Cipher::Rc4),
-        Some(b"AESV2") => Ok(Cipher::Aes128),
-        Some(b"AESV3") => Ok(Cipher::Aes256),
-        Some(other) => Err(unsupported(format!(
-            "crypt filter method /{}",
-            String::from_utf8_lossy(other)
-        ))),
-        None => Err(corrupt("crypt filter missing /CFM")),
+        .ok_or_else(|| {
+            corrupt(format!(
+                "crypt filter /{} named but /CF missing",
+                String::from_utf8_lossy(name)
+            ))
+        })?;
+    let filter = dict_get(cf, name).and_then(Value::as_dict).ok_or_else(|| {
+        corrupt(format!(
+            "crypt filter /{} missing from /CF",
+            String::from_utf8_lossy(name)
+        ))
+    })?;
+    let event = match dict_get(filter, b"AuthEvent") {
+        None => AuthEvent::DocOpen,
+        Some(event) => match event.as_name() {
+            Some(b"DocOpen") => AuthEvent::DocOpen,
+            Some(b"EFOpen") => AuthEvent::EfOpen,
+            Some(other) => {
+                return Err(unsupported(format!(
+                    "crypt filter AuthEvent /{} (only /DocOpen decrypts at open)",
+                    String::from_utf8_lossy(other)
+                )))
+            }
+            None => return Err(corrupt("crypt filter /AuthEvent is not a name")),
+        },
+    };
+    let cipher = match dict_get(filter, b"CFM").and_then(Value::as_name) {
+        Some(b"None") => Cipher::Identity,
+        Some(b"V2") if version == 4 => Cipher::Rc4,
+        Some(b"AESV2") if version == 4 => Cipher::Aes128,
+        Some(b"AESV3") if version == 5 => Cipher::Aes256,
+        Some(b"V2") | Some(b"AESV2") | Some(b"AESV3") => {
+            return Err(unsupported(format!(
+                "crypt filter method does not belong to /V {version}"
+            )))
+        }
+        Some(other) => {
+            return Err(unsupported(format!(
+                "crypt filter method /{}",
+                String::from_utf8_lossy(other)
+            )))
+        }
+        None => return Err(corrupt("crypt filter missing /CFM")),
+    };
+    if let Some(length) = dict_get(filter, b"Length") {
+        let expected = match cipher {
+            Cipher::Identity => 0,
+            Cipher::Rc4 => key_len as i64,
+            Cipher::Aes128 => 16,
+            Cipher::Aes256 => 32,
+        };
+        match length.as_int() {
+            Some(n) if n == expected => {}
+            _ => {
+                return Err(corrupt(format!(
+                    "crypt filter /Length disagrees with its cipher (expected {expected} bytes)"
+                )))
+            }
+        }
     }
+    Ok((cipher, event))
+}
+
+/// Parse one crypt filter selection (`/StrF`, `/StmF` or
+/// `/EFF`); `default` applies only when the key is absent
+/// (for `/EFF` the caller passes the `/StmF` cipher, the
+/// spec default). A selection present but not a name is
+/// corrupt, and an `/EFOpen` filter is refused by name:
+/// deferred embedded-file authentication cannot be
+/// represented by a rewrite that decrypts at open, and
+/// silently treating it as `/DocOpen` would demand (or
+/// expose) the attachment password at document open.
+fn crypt_filter(
+    dict: &[(Vec<u8>, Value)],
+    key: &[u8],
+    default: Cipher,
+    version: i64,
+    key_len: usize,
+) -> Result<Cipher> {
+    let Some(selection) = dict_get(dict, key) else {
+        return Ok(default);
+    };
+    let Some(name) = selection.as_name() else {
+        return Err(corrupt(format!(
+            "/{} is not a crypt filter name",
+            String::from_utf8_lossy(key)
+        )));
+    };
+    let (cipher, event) = crypt_filter_named(dict, name, version, key_len)?;
+    if event == AuthEvent::EfOpen {
+        return Err(unsupported(format!(
+            "/{} crypt filter /{} has AuthEvent /EFOpen (deferred \
+             embedded-file authentication is not implemented)",
+            String::from_utf8_lossy(key),
+            String::from_utf8_lossy(name)
+        )));
+    }
+    Ok(cipher)
+}
+
+/// Every `/CF` entry resolved by name, for per-stream
+/// `/Crypt` selections. Duplicate names keep the last
+/// entry, matching `dict_get`. Entries are resolved
+/// eagerly but errors are stored, not raised: only a
+/// stream that names a bad filter is refused.
+fn crypt_filter_table(
+    dict: &[(Vec<u8>, Value)],
+    version: i64,
+    key_len: usize,
+) -> Vec<(Vec<u8>, Result<(Cipher, AuthEvent)>)> {
+    let mut table: Vec<(Vec<u8>, Result<(Cipher, AuthEvent)>)> = Vec::new();
+    if version < 4 {
+        return table;
+    }
+    let Some(cf) = dict_get(dict, b"CF").and_then(Value::as_dict) else {
+        return table;
+    };
+    for (name, _) in cf {
+        let resolved = crypt_filter_named(dict, name, version, key_len);
+        match table.iter_mut().find(|(n, _)| n == name) {
+            Some(slot) => slot.1 = resolved,
+            None => table.push((name.clone(), resolved)),
+        }
+    }
+    table
 }
 
 /// Authenticate `password` against the encryption dictionary
@@ -1553,19 +1869,50 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
             "public-key security handler (/SubFilter) is not implemented",
         ));
     }
-    match dict_get(dict, b"Filter").and_then(Value::as_name) {
-        Some(b"Standard") | None => {}
-        Some(other) => {
-            return Err(unsupported(format!(
-                "security handler /{} is not implemented",
-                String::from_utf8_lossy(other)
-            )))
-        }
+    match dict_get(dict, b"Filter") {
+        Some(value) => match value.as_name() {
+            Some(b"Standard") => {}
+            Some(other) => {
+                return Err(unsupported(format!(
+                    "security handler /{} is not implemented",
+                    String::from_utf8_lossy(other)
+                )))
+            }
+            None => return Err(corrupt("/Filter is not a name")),
+        },
+        None => return Err(corrupt("/Filter missing from encryption dictionary")),
     }
     let version = dict_get(dict, b"V").and_then(Value::as_int).unwrap_or(0);
     let revision = dict_get(dict, b"R").and_then(Value::as_int).unwrap_or(0);
-    let permissions = dict_get(dict, b"P").and_then(Value::as_int).unwrap_or(0) as i32;
-    let encrypt_metadata = !matches!(dict_get(dict, b"EncryptMetadata"), Some(Value::Bool(false)));
+    // /V and /R pair up (R2=/V1, R3=/V2, R4=/V4, R5/R6=/V5);
+    // a mismatch would select crypt-filter rules for a
+    // handler revision the file does not declare.
+    let paired = matches!(
+        (revision, version),
+        (2, 1) | (3, 2) | (4, 4) | (5, 5) | (6, 5)
+    );
+    if !paired {
+        return Err(unsupported(format!(
+            "Standard handler revision R{revision} with /V {version}"
+        )));
+    }
+    // /EFF exists only from /V 4; before that a present
+    // entry is a handler this reader does not implement,
+    // not a selection to ignore.
+    if version < 4 && dict_get(dict, b"EFF").is_some() {
+        return Err(unsupported("embedded-file crypt filter (/EFF) before /V 4"));
+    }
+    // /P feeds the R2-R4 key derivation, so a missing or
+    // non-integer value must not silently become 0.
+    let permissions = match dict_get(dict, b"P").and_then(Value::as_int) {
+        Some(p) if i32::try_from(p).is_ok() => p as i32,
+        _ => return Err(corrupt("/P missing or not a 32-bit integer")),
+    };
+    let encrypt_metadata = match dict_get(dict, b"EncryptMetadata") {
+        None | Some(Value::Bool(true)) => true,
+        Some(Value::Bool(false)) => false,
+        Some(_) => return Err(corrupt("/EncryptMetadata is not a boolean")),
+    };
     let entry = |key: &[u8]| -> Result<Vec<u8>> {
         dict_get(dict, key)
             .and_then(Value::as_str)
@@ -1578,8 +1925,23 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
             })
     };
 
-    let (file_key, key_bits, string_cipher, stream_cipher, authenticated_as) = match revision {
+    let (
+        file_key,
+        key_bits,
+        string_cipher,
+        stream_cipher,
+        embedded_cipher,
+        crypt_filters,
+        authenticated_as,
+    ) = match revision {
         2 | 3 | 4 => {
+            if revision == 2 {
+                if let Some(bits) = dict_get(dict, b"Length") {
+                    if bits.as_int() != Some(40) {
+                        return Err(unsupported("key length other than 40 bits at R2"));
+                    }
+                }
+            }
             let key_len = if revision == 2 {
                 5
             } else {
@@ -1591,18 +1953,26 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
                     None => 5,
                 }
             };
-            let (string_cipher, stream_cipher) = if version >= 4 {
+            let (string_cipher, stream_cipher, embedded_cipher, crypt_filters) = if version >= 4 {
+                let string_cipher =
+                    crypt_filter(dict, b"StrF", Cipher::Identity, version, key_len)?;
+                let stream_cipher =
+                    crypt_filter(dict, b"StmF", Cipher::Identity, version, key_len)?;
+                // Absent /EFF defaults to the /StmF cipher.
+                let embedded_cipher = crypt_filter(dict, b"EFF", stream_cipher, version, key_len)?;
                 (
-                    crypt_filter(dict, b"StrF", Cipher::Identity)?,
-                    crypt_filter(dict, b"StmF", Cipher::Identity)?,
+                    string_cipher,
+                    stream_cipher,
+                    embedded_cipher,
+                    crypt_filter_table(dict, version, key_len),
                 )
             } else {
-                (Cipher::Rc4, Cipher::Rc4)
+                (Cipher::Rc4, Cipher::Rc4, Cipher::Rc4, Vec::new())
             };
             let o = entry(b"O")?;
             let u = entry(b"U")?;
-            if o.len() < 32 || u.len() < 32 {
-                return Err(corrupt("/O or /U shorter than 32 bytes"));
+            if o.len() != 32 || u.len() != 32 {
+                return Err(corrupt("/O or /U is not exactly 32 bytes"));
             }
             let check = |padded: &[u8; 32]| -> Option<Vec<u8>> {
                 let key = file_key_r234(
@@ -1623,7 +1993,15 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
                 } else {
                     "user password"
                 };
-                (key, (key_len * 8) as u32, string_cipher, stream_cipher, who)
+                (
+                    key,
+                    (key_len * 8) as u32,
+                    string_cipher,
+                    stream_cipher,
+                    embedded_cipher,
+                    crypt_filters,
+                    who,
+                )
             } else {
                 let recovered = recover_user_password(password, &o, revision, key_len);
                 match check(&recovered) {
@@ -1632,6 +2010,8 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
                         (key_len * 8) as u32,
                         string_cipher,
                         stream_cipher,
+                        embedded_cipher,
+                        crypt_filters,
                         "owner password",
                     ),
                     None => return Err(DecryptError::WrongPassword),
@@ -1639,17 +2019,21 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
             }
         }
         5 | 6 => {
-            if version != 5 {
-                return Err(unsupported(format!("/V {version} with /R {revision}")));
+            if let Some(bits) = dict_get(dict, b"Length") {
+                if bits.as_int() != Some(256) {
+                    return Err(unsupported("key length other than 256 bits at R5/R6"));
+                }
             }
-            let string_cipher = crypt_filter(dict, b"StrF", Cipher::Aes256)?;
-            let stream_cipher = crypt_filter(dict, b"StmF", Cipher::Aes256)?;
+            let string_cipher = crypt_filter(dict, b"StrF", Cipher::Aes256, version, 32)?;
+            let stream_cipher = crypt_filter(dict, b"StmF", Cipher::Aes256, version, 32)?;
+            let embedded_cipher = crypt_filter(dict, b"EFF", stream_cipher, version, 32)?;
+            let crypt_filters = crypt_filter_table(dict, version, 32);
             let o = entry(b"O")?;
             let u = entry(b"U")?;
             let oe = entry(b"OE")?;
             let ue = entry(b"UE")?;
-            if o.len() < 48 || u.len() < 48 || oe.len() < 32 || ue.len() < 32 {
-                return Err(corrupt("/O, /U, /OE or /UE too short for R5/R6"));
+            if o.len() != 48 || u.len() != 48 || oe.len() != 32 || ue.len() != 32 {
+                return Err(corrupt("/O, /U, /OE or /UE has the wrong length for R5/R6"));
             }
             // Passwords are UTF-8, truncated to 127 bytes.
             let password = &password[..password.len().min(127)];
@@ -1678,7 +2062,15 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
                 }
             }
             let (file_key, who) = found.ok_or(DecryptError::WrongPassword)?;
-            (file_key, 256, string_cipher, stream_cipher, who)
+            (
+                file_key,
+                256,
+                string_cipher,
+                stream_cipher,
+                embedded_cipher,
+                crypt_filters,
+                who,
+            )
         }
         other => {
             return Err(unsupported(format!(
@@ -1694,6 +2086,7 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
             key_bits,
             stream_cipher: stream_cipher.label(),
             string_cipher: string_cipher.label(),
+            embedded_cipher: embedded_cipher.label(),
             permissions,
             encrypt_metadata,
             authenticated_as,
@@ -1701,6 +2094,8 @@ fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Resul
         file_key,
         string_cipher,
         stream_cipher,
+        embedded_cipher,
+        crypt_filters,
     })
 }
 
@@ -1818,9 +2213,26 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
             .stream
             .as_ref()
             .ok_or_else(|| corrupt(format!("object stream {stm} has no stream body")))?;
-        let decrypted = handler.decrypt(handler.stream_cipher, *stm, obj.gen, stream)?;
+        // An object stream may carry its own /Crypt
+        // selection; otherwise it decrypts under /StmF.
+        let resolve = |num: u32| {
+            objects
+                .get(&num)
+                .or_else(|| structure.plain.get(&num))
+                .map(|o| o.value.clone())
+        };
+        let crypt = handler.stream_crypt(&dict, &resolve)?;
+        let cipher = crypt
+            .as_ref()
+            .map(|(c, _, _)| *c)
+            .unwrap_or(handler.stream_cipher);
+        let decrypted = handler.decrypt(cipher, *stm, obj.gen, stream)?;
         let mut dict_text = Vec::new();
-        write_value(&mut dict_text, &Value::Dict(dict.clone()));
+        let mut decode_dict = dict.clone();
+        if let Some((_, index, remaining)) = &crypt {
+            strip_crypt_filter(&mut decode_dict, *index, remaining);
+        }
+        write_value(&mut dict_text, &Value::Dict(decode_dict));
         let remaining = MAX_TOTAL_OBJSTM_DECODED.saturating_sub(objstm_decoded_total);
         if remaining == 0 {
             return Err(corrupt(
@@ -1918,6 +2330,7 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
     // numbers/generations, Root, Info and ID are preserved;
     // the encryption dictionary, xref streams, object streams
     // and the (now stale) linearization dictionary are dropped.
+    let embedded_refs = embedded_file_refs(&objects);
     let version = pdf_version(data);
     let mut out: Vec<u8> = Vec::with_capacity(data.len());
     out.extend_from_slice(format!("%PDF-{version}\n%").as_bytes());
@@ -1956,6 +2369,16 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
         if let Some(e) = decrypt_err {
             return Err(e);
         }
+        // Cipher for this stream: an explicit /Crypt
+        // selection wins, then /EFF for embedded files
+        // (typed or /EF-referenced), then /StmF.
+        let crypt = match (&obj.stream, &dict) {
+            (Some(_), Some(dict)) => {
+                let resolve = |n: u32| objects.get(&n).map(|o| o.value.clone());
+                handler.stream_crypt(dict, &resolve)?
+            }
+            _ => None,
+        };
         let stream = match &obj.stream {
             Some(raw) => {
                 let is_metadata = dict.as_ref().is_some_and(|d| {
@@ -1967,18 +2390,31 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
                 // producers (Ghostscript) leave it readable
                 // with no flag to say so. Ciphertext starting
                 // with an xpacket header is not a real case.
+                // An explicit /Crypt selection overrides the
+                // heuristic: the file said which filter applies.
                 let plain_xmp = raw.starts_with(b"<?xpacket") || raw.starts_with(b"<x:xmpmeta");
-                if is_metadata && (!handler.info.encrypt_metadata || plain_xmp) {
+                if crypt.is_none() && is_metadata && (!handler.info.encrypt_metadata || plain_xmp) {
                     Some(raw.clone())
                 } else {
-                    Some(handler.decrypt(handler.stream_cipher, *num, obj.gen, raw)?)
+                    let is_embedded = embedded_refs.contains(num)
+                        || dict.as_ref().is_some_and(|d| {
+                            dict_get(d, b"Type").and_then(Value::as_name) == Some(b"EmbeddedFile")
+                        });
+                    let cipher = match &crypt {
+                        Some((cipher, _, _)) => *cipher,
+                        None if is_embedded => handler.embedded_cipher,
+                        None => handler.stream_cipher,
+                    };
+                    Some(handler.decrypt(cipher, *num, obj.gen, raw)?)
                 }
             }
             None => None,
         };
         if let (Some(bytes), Value::Dict(entries)) = (&stream, &mut value) {
             entries.retain(|(k, _)| k != b"Length");
-            strip_crypt_filter(entries);
+            if let Some((_, index, remaining)) = &crypt {
+                strip_crypt_filter(entries, *index, remaining);
+            }
             entries.push((b"Length".to_vec(), Value::Number(bytes.len().to_string())));
         }
         offsets.insert(*num, (out.len(), obj.gen));
@@ -2049,39 +2485,73 @@ fn pdf_version(data: &[u8]) -> String {
     "1.4".into()
 }
 
-/// Remove an explicit `/Crypt` filter from a stream dictionary
-/// (the stream body has just been decrypted, so the filter
-/// must not be applied again by the reader).
-fn strip_crypt_filter(entries: &mut Vec<(Vec<u8>, Value)>) {
-    let Some(pos) = entries.iter().position(|(k, _)| k == b"Filter") else {
+/// Remove the `/Crypt` filter at `index` from a stream
+/// dictionary (the stream body has just been decrypted, so
+/// the filter must not be applied again by the reader),
+/// keeping the remaining filters and their `/DecodeParms`
+/// aligned: dropping the whole parms entry, as a naive
+/// strip does, silently changes how the surviving filters
+/// (e.g. a predictor-carrying FlateDecode) decode.
+fn strip_crypt_filter(
+    entries: &mut Vec<(Vec<u8>, Value)>,
+    index: usize,
+    remaining_names: &[Vec<u8>],
+) {
+    // Last /Filter wins, matching dict_get.
+    let Some(pos) = entries.iter().rposition(|(k, _)| k == b"Filter") else {
         return;
     };
-    match &entries[pos].1 {
-        Value::Name(n) if n == b"Crypt" => {
-            entries.remove(pos);
-            entries.retain(|(k, _)| k != b"DecodeParms" && k != b"DP");
-        }
-        Value::Array(items) => {
-            let kept: Vec<Value> = items
-                .iter()
-                .filter(|v| v.as_name() != Some(b"Crypt"))
-                .cloned()
-                .collect();
-            if kept.len() != items.len() {
-                if kept.is_empty() {
-                    entries.remove(pos);
-                } else if kept.len() == 1 {
-                    entries[pos].1 = kept.into_iter().next().unwrap();
-                } else {
-                    entries[pos].1 = Value::Array(kept);
-                }
-                // Per-filter DecodeParms alignment is lost;
-                // dropping it is right for the common case
-                // (Crypt carried the only parms).
-                entries.retain(|(k, _)| k != b"DecodeParms" && k != b"DP");
+    let remaining = remaining_names.len();
+    match &mut entries[pos].1 {
+        Value::Array(items) if index < items.len() => {
+            items.remove(index);
+            if items.len() == 1 {
+                let only = items.remove(0);
+                entries[pos].1 = only;
             }
         }
-        _ => {}
+        // Indirect /Filter: materialise the surviving
+        // filters inline instead of dropping the reference
+        // (which would drop them too).
+        Value::Ref(..) if remaining == 1 => {
+            entries[pos].1 = Value::Name(remaining_names[0].clone());
+        }
+        Value::Ref(..) if remaining > 1 => {
+            entries[pos].1 = Value::Array(
+                remaining_names
+                    .iter()
+                    .map(|n| Value::Name(n.clone()))
+                    .collect(),
+            );
+        }
+        Value::Name(n) if n == b"Crypt" => {}
+        Value::Ref(..) => {}
+        _ => return,
+    }
+    if remaining == 0 {
+        entries.remove(pos);
+    }
+    for key in [b"DecodeParms".as_slice(), b"DP".as_slice()] {
+        let Some(parms_pos) = entries.iter().rposition(|(k, _)| k == key) else {
+            continue;
+        };
+        match &mut entries[parms_pos].1 {
+            Value::Array(items) if index < items.len() => {
+                items.remove(index);
+                if items.is_empty() || items.iter().all(|v| matches!(v, Value::Null)) {
+                    entries.remove(parms_pos);
+                } else if items.len() == 1 {
+                    let only = items.remove(0);
+                    entries[parms_pos].1 = only;
+                }
+            }
+            // A dict/null/reference parms entry belonged to
+            // the Crypt filter alone (an array /Filter with
+            // dict parms was refused during selection).
+            _ => {
+                entries.remove(parms_pos);
+            }
+        }
     }
 }
 
@@ -2762,6 +3232,390 @@ mod tests {
         assert_eq!(decrypted.info.permissions, -3904);
         // The rewrite itself is a plain PDF now.
         assert!(decrypt_pdf(&decrypted.bytes, b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn handler_dict_mismatches_are_refused_not_defaulted() {
+        // A valid R4/AESV2 dictionary with the empty user
+        // password, mutated one entry at a time. Each mutant
+        // must be refused (corrupt/unsupported), never
+        // authenticated under a silently defaulted cipher.
+        let id = *b"crabby-fixture!!";
+        let (o, u, _) = entries_r234(b"", b"ownerpw", -3904, &id, 4, 16, true);
+        let base = format!(
+            "<< /Filter /Standard /V 4 /Length 128 /R 4 /P -3904 /O <{}> /U <{}> \
+             /CF << /StdCF << /CFM /AESV2 /Length 16 /AuthEvent /DocOpen >> >> \
+             /StmF /StdCF /StrF /StdCF >>",
+            hex(&o),
+            hex(&u)
+        );
+        let auth = |dict: &str| {
+            let mut lex = Lexer::new(dict.as_bytes(), 0);
+            let value = lex.value(0).expect("dict parses");
+            authenticate(value.as_dict().expect("dict"), &id, b"")
+        };
+        assert!(auth(&base).is_ok(), "base dictionary authenticates");
+        let mutants: Vec<(&str, String)> = vec![
+            // Selection present but not a name: no defaulting.
+            (
+                "StrF not a name",
+                base.replace("/StrF /StdCF", "/StrF 12345"),
+            ),
+            (
+                "StmF not a name",
+                base.replace("/StmF /StdCF", "/StmF 12345"),
+            ),
+            // Embedded-file filter selections are honoured
+            // (see proof10_eff_*), but a malformed one is
+            // refused, never defaulted to /StmF.
+            (
+                "EFF not a name",
+                base.replace("/StmF /StdCF", "/EFF 12345 /StmF /StdCF"),
+            ),
+            (
+                "EFF missing from CF",
+                base.replace("/StmF /StdCF", "/EFF /Missing /StmF /StdCF"),
+            ),
+            // AESV3 belongs to /V 5, not /V 4.
+            ("AESV3 in V4", base.replace("/CFM /AESV2", "/CFM /AESV3")),
+            // A filter that only opens for embedded files
+            // does not decrypt the document at open.
+            (
+                "AuthEvent EFOpen",
+                base.replace("/AuthEvent /DocOpen", "/AuthEvent /EFOpen"),
+            ),
+            // Crypt-filter key length disagreeing with CFM.
+            (
+                "CF length mismatch",
+                base.replace("/CFM /AESV2 /Length 16", "/CFM /AESV2 /Length 5"),
+            ),
+            // /V and /R must pair (R4 is /V 4).
+            ("V/R mismatch", base.replace("/V 4", "/V 2")),
+            // /O and /U are exactly 32 bytes at R4.
+            (
+                "O oversized",
+                base.replace(&format!("/O <{}>", hex(&o)), &format!("/O <{}00>", hex(&o))),
+            ),
+            // /Filter is required and must name the handler.
+            ("Filter missing", base.replace("/Filter /Standard ", "")),
+            (
+                "Filter not a name",
+                base.replace("/Filter /Standard", "/Filter 7"),
+            ),
+            // /P is required (it feeds the key derivation).
+            ("P missing", base.replace("/P -3904 ", "")),
+            (
+                "EncryptMetadata not bool",
+                base.replace("/StmF", "/EncryptMetadata 1 /StmF"),
+            ),
+        ];
+        for (name, dict) in mutants {
+            assert!(
+                matches!(
+                    auth(&dict),
+                    Err(DecryptError::Corrupt(_)) | Err(DecryptError::Unsupported(_))
+                ),
+                "{name} must be refused, got {:?}",
+                auth(&dict).map(|h| h.info)
+            );
+        }
+    }
+
+    /// R4 fixture with an embedded file, parameterised by the
+    /// declared crypt-filter selections and by how each body
+    /// was actually encrypted, so a selection the rewrite
+    /// ignores (or defaults) shows up as garbage/refusal.
+    fn build_eff_fixture(
+        selections: &str,
+        str_identity: bool,
+        content_identity: bool,
+        embedded_identity: bool,
+        embedded_typed: bool,
+        content_dict_extra: &str,
+    ) -> Vec<u8> {
+        let id = *b"crabby-fixture!!";
+        let (o, u, file_key) = entries_r234(b"", b"ownerpw", -3904, &id, 4, 16, true);
+        let encrypt_dict = format!(
+            "<< /Filter /Standard /V 4 /Length 128 /R 4 /P -3904 /O <{}> /U <{}> \
+             /CF << /StdCF << /CFM /AESV2 /Length 16 /AuthEvent /DocOpen >> \
+                    /EFOnly << /CFM /AESV2 /Length 16 /AuthEvent /EFOpen >> >> \
+             {selections} >>",
+            hex(&o),
+            hex(&u)
+        );
+        let aes = |num: u32, bytes: &[u8]| -> Vec<u8> {
+            let mut input = file_key.clone();
+            input.extend_from_slice(&num.to_le_bytes()[..3]);
+            input.extend_from_slice(&0u16.to_le_bytes());
+            input.extend_from_slice(b"sAlT");
+            let digest = md5(&input);
+            let iv = [num as u8; 16];
+            let mut out = iv.to_vec();
+            out.extend(aes_cbc_encrypt(&digest[..16], &iv, bytes));
+            out
+        };
+        let content = b"BT /F1 24 Tf 56 720 Td (quokka) Tj ET\n".to_vec();
+        let attachment = b"plain attachment bytes, not ciphertext".to_vec();
+        let content_body = if content_identity {
+            content.clone()
+        } else {
+            aes(4, &content)
+        };
+        let embedded_body = if embedded_identity {
+            attachment.clone()
+        } else {
+            aes(15, &attachment)
+        };
+        let bodies: Vec<(u32, String, Option<Vec<u8>>)> = vec![
+            (
+                1,
+                "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles \
+                 << /Names [(a.txt) 14 0 R] >> >> >>"
+                    .into(),
+                None,
+            ),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Contents 4 0 R >>"
+                    .into(),
+                None,
+            ),
+            (
+                4,
+                format!("<< /Length {} {content_dict_extra} >>", content_body.len()),
+                Some(content_body),
+            ),
+            (6, "<< /Title (EFF Fixture) >>".into(), None),
+            (
+                14,
+                "<< /Type /Filespec /F (a.txt) /EF << /F 15 0 R >> >>".into(),
+                None,
+            ),
+            (
+                15,
+                format!(
+                    "<< {} /Length {} >>",
+                    if embedded_typed {
+                        "/Type /EmbeddedFile"
+                    } else {
+                        ""
+                    },
+                    embedded_body.len()
+                ),
+                Some(embedded_body),
+            ),
+            (20, encrypt_dict, None),
+        ];
+        let mut pdf: Vec<u8> = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets: BTreeMap<u32, usize> = BTreeMap::new();
+        for (num, body, stream) in &bodies {
+            offsets.insert(*num, pdf.len());
+            pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            if *num == 20 || str_identity {
+                pdf.extend_from_slice(body.as_bytes());
+            } else {
+                let encrypted = map_strings_in_body(body.as_bytes(), &mut |s| aes(*num, s))
+                    .expect("fixture body parses");
+                pdf.extend_from_slice(&encrypted);
+            }
+            if let Some(stream) = stream {
+                pdf.extend_from_slice(b"\nstream\n");
+                pdf.extend_from_slice(stream);
+                pdf.extend_from_slice(b"\nendstream");
+            }
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 21\n0000000000 65535 f \n");
+        for num in 1..21u32 {
+            match offsets.get(&num) {
+                Some(off) => pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes()),
+                None => pdf.extend_from_slice(b"0000000000 65535 f \n"),
+            }
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 21 /Root 1 0 R /Info 6 0 R /Encrypt 20 0 R \
+                 /ID [<{}><{}>] >>\nstartxref\n{xref}\n%%EOF\n",
+                hex(&id),
+                hex(&id)
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn proof10_eff_differing_from_stmf_decrypts_embedded_files() {
+        // EFF /Identity under AES streams: the attachment is
+        // plaintext (and carries no /Type, so only the /EF
+        // reference identifies it); content/strings are AES.
+        let bytes = build_eff_fixture(
+            "/StmF /StdCF /StrF /StdCF /EFF /Identity",
+            false,
+            false,
+            true,
+            false,
+            "",
+        );
+        let decrypted = decrypt_pdf(&bytes, b"")
+            .expect("EFF Identity differing from StmF must open")
+            .expect("encrypted");
+        let text = String::from_utf8_lossy(&decrypted.bytes);
+        assert!(
+            text.contains("plain attachment bytes, not ciphertext"),
+            "embedded file kept plaintext: {text}"
+        );
+        assert!(text.contains("(quokka)"), "content decrypted: {text}");
+        assert_eq!(decrypted.info.stream_cipher, "AES-128");
+        assert_eq!(decrypted.info.embedded_cipher, "Identity");
+
+        // The mirror image (encrypt only the attachment):
+        // Identity streams/strings, AES embedded file.
+        let bytes = build_eff_fixture(
+            "/StmF /Identity /StrF /Identity /EFF /StdCF",
+            true,
+            true,
+            false,
+            true,
+            "",
+        );
+        let decrypted = decrypt_pdf(&bytes, b"")
+            .expect("EFF StdCF differing from StmF must open")
+            .expect("encrypted");
+        let text = String::from_utf8_lossy(&decrypted.bytes);
+        assert!(
+            text.contains("plain attachment bytes, not ciphertext"),
+            "embedded file decrypted under EFF: {text}"
+        );
+        assert!(text.contains("(quokka)"), "content plaintext: {text}");
+        assert_eq!(decrypted.info.stream_cipher, "Identity");
+        assert_eq!(decrypted.info.embedded_cipher, "AES-128");
+
+        // EFF absent defaults to the StmF cipher (spec), and
+        // EFF naming a filter whose AuthEvent is EFOpen is a
+        // deferred-authentication file: refused by name, not
+        // silently decrypted at document open.
+        let bytes = build_eff_fixture(
+            "/StmF /Identity /StrF /Identity /EFF /EFOnly",
+            true,
+            true,
+            false,
+            true,
+            "",
+        );
+        match decrypt_pdf(&bytes, b"") {
+            Err(DecryptError::Unsupported(m)) => {
+                assert!(m.contains("EFOpen"), "refusal names EFOpen: {m}")
+            }
+            other => panic!(
+                "EFOpen EFF must be unsupported, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+        // /V 5: EFF /Identity under AES-256 streams is the
+        // common qpdf attachments-plaintext shape; the
+        // selection must parse and report the differing
+        // embedded cipher (authenticate-level: the R4
+        // fixtures above cover the rewrite itself).
+        {
+            let file_key: Vec<u8> = (0..32u8)
+                .map(|i| i.wrapping_mul(7).wrapping_add(3))
+                .collect();
+            let (u_vs, u_ks, o_vs, o_ks) = ([0x11u8; 8], [0x22u8; 8], [0x33u8; 8], [0x44u8; 8]);
+            let mut u = hash_r56(5, b"", &u_vs, &[], 0).to_vec();
+            u.extend_from_slice(&u_vs);
+            u.extend_from_slice(&u_ks);
+            let ue = aes_cbc_encrypt_raw(&hash_r56(5, b"", &u_ks, &[], 0), &[0u8; 16], &file_key);
+            let mut o = hash_r56(5, b"ownerpw", &o_vs, &u, 0).to_vec();
+            o.extend_from_slice(&o_vs);
+            o.extend_from_slice(&o_ks);
+            let oe = aes_cbc_encrypt_raw(
+                &hash_r56(5, b"ownerpw", &o_ks, &u, 0),
+                &[0u8; 16],
+                &file_key,
+            );
+            let dict = format!(
+                "<< /Filter /Standard /V 5 /Length 256 /R 5 /P -3904 \
+                 /O <{}> /U <{}> /OE <{}> /UE <{}> \
+                 /CF << /StdCF << /CFM /AESV3 /Length 32 /AuthEvent /DocOpen >> >> \
+                 /StmF /StdCF /StrF /StdCF /EFF /Identity >>",
+                hex(&o),
+                hex(&u),
+                hex(&oe),
+                hex(&ue)
+            );
+            let mut lex = Lexer::new(dict.as_bytes(), 0);
+            let value = lex.value(0).expect("dict parses");
+            let handler = authenticate(value.as_dict().expect("dict"), b"", b"")
+                .expect("R5 EFF Identity differing from StmF authenticates");
+            assert_eq!(handler.info.stream_cipher, "AES-256");
+            assert_eq!(handler.info.embedded_cipher, "Identity");
+            assert_eq!(handler.embedded_cipher, Cipher::Identity);
+        }
+
+        // EFF present but not a name / naming a missing filter
+        // is corrupt, never defaulted to StmF.
+        for selections in [
+            "/StmF /StdCF /StrF /StdCF /EFF 12345",
+            "/StmF /StdCF /StrF /StdCF /EFF /Missing",
+        ] {
+            let bytes = build_eff_fixture(selections, false, false, true, true, "");
+            assert!(
+                matches!(
+                    decrypt_pdf(&bytes, b""),
+                    Err(DecryptError::Corrupt(_)) | Err(DecryptError::Unsupported(_))
+                ),
+                "{selections} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn proof10_stream_crypt_filter_name_is_honoured() {
+        // A stream carrying /Filter /Crypt selects its crypt
+        // filter by /DecodeParms /Name (default /Identity),
+        // overriding /StmF for that stream only. The content
+        // stream here is plaintext under an AES document.
+        for extra in [
+            "/Filter /Crypt /DecodeParms << /Name /Identity >>",
+            "/Filter /Crypt",
+            "/Filter [/Crypt] /DecodeParms [<< /Name /Identity >>]",
+        ] {
+            let bytes = build_eff_fixture(
+                "/StmF /StdCF /StrF /StdCF /EFF /Identity",
+                false,
+                true,
+                true,
+                true,
+                extra,
+            );
+            let decrypted = decrypt_pdf(&bytes, b"")
+                .unwrap_or_else(|e| panic!("{extra} must open: {e}"))
+                .expect("encrypted");
+            let text = String::from_utf8_lossy(&decrypted.bytes);
+            assert!(text.contains("(quokka)"), "{extra}: {text}");
+            assert!(
+                !text.contains("/Crypt"),
+                "{extra}: Crypt filter stripped from rewrite: {text}"
+            );
+        }
+        // An unknown /Name is refused by name, not decrypted
+        // under StmF and reported clean.
+        let bytes = build_eff_fixture(
+            "/StmF /StdCF /StrF /StdCF /EFF /Identity",
+            false,
+            true,
+            true,
+            true,
+            "/Filter /Crypt /DecodeParms << /Name /Nope >>",
+        );
+        match decrypt_pdf(&bytes, b"") {
+            Err(e) => assert!(e.to_string().contains("Nope"), "refusal names filter: {e}"),
+            Ok(_) => panic!("unknown Crypt filter name must be refused"),
+        }
     }
 
     #[test]

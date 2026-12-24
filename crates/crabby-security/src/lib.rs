@@ -82,13 +82,33 @@ pub fn short_hash(h: &str) -> String {
 /// Strip control/format characters and cap length for any
 /// peer/system-supplied text that will be displayed or logged
 /// (hostnames, usernames, tool output, file names).
+/// Invisible/format characters that can split or spoof a
+/// keyword, identity, or label for a human reader while a real
+/// parser sees a different token. One shared set for every
+/// parser/identity check in the crate: a narrower local list is
+/// how a spoof spelling slips past one surface (proof87).
+pub(crate) fn is_invisible_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Format/control characters in judged config text (tab/newline/
+/// carriage return are ordinary config whitespace, not spoofing).
+pub(crate) fn is_format_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || is_invisible_format_char(c)
+}
+
 pub(crate) fn sanitize_display(text: &str, max_chars: usize) -> String {
     let mut out: String = text
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        })
+        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
         .take(max_chars)
         .collect();
     if text.chars().take(max_chars.saturating_add(1)).count() > max_chars {
@@ -487,7 +507,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category {
     Firewall,
     Updates,
@@ -639,6 +659,27 @@ impl Score {
 /// the denominator (we do not punish or reward what we cannot see),
 /// but they are counted and can force an "Incomplete" grade.
 pub fn score_checks(checks: &[Check]) -> Score {
+    // Duplicate (id, category) rows are one check, worst status
+    // wins: repeating a Protected row must not dilute an AtRisk
+    // finding into a Strong grade.
+    // Hash-indexed dedupe: a linear scan is quadratic on a
+    // hostile/duplicated check list.
+    let mut deduped: Vec<&Check> = Vec::new();
+    let mut index: std::collections::HashMap<(&'static str, Category), usize> =
+        std::collections::HashMap::new();
+    for c in checks {
+        match index.get(&(c.id, c.category)) {
+            Some(&i) => {
+                if c.status.severity() < deduped[i].status.severity() {
+                    deduped[i] = c;
+                }
+            }
+            None => {
+                index.insert((c.id, c.category), deduped.len());
+                deduped.push(c);
+            }
+        }
+    }
     let (mut earned, mut possible) = (0.0f32, 0.0f32);
     let mut s = Score {
         value: 0,
@@ -646,9 +687,9 @@ pub fn score_checks(checks: &[Check]) -> Score {
         attention: 0,
         at_risk: 0,
         unverified: 0,
-        total: checks.len(),
+        total: deduped.len(),
     };
-    for c in checks {
+    for c in deduped {
         match c.status {
             Status::Protected => s.protected += 1,
             Status::Attention => s.attention += 1,
@@ -843,14 +884,44 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
     // Last assignment wins (shell/config semantics): returning
     // the first would let an early ENABLED=yes mask a later no.
     let mut found = None;
-    for line in text.lines().take(10_000) {
+    // No line cap: an assignment past an arbitrary cap is still
+    // the effective value (last wins), and ignoring it let an
+    // early ENABLED=yes mask a later no. Callers bound the file
+    // size; scanning lines allocates only for matches.
+    for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        let line = line.strip_prefix("export ").unwrap_or(line);
+        // Only the canonical `export ` prefix is stripped
+        // cleanly; `export<TAB>KEY=` is a non-canonical
+        // assignment (below), not an unrelated line.
+        let (line, export_noncanonical) = if let Some(rest) = line.strip_prefix("export ") {
+            (rest, false)
+        } else if let Some(rest) = line
+            .strip_prefix("export")
+            .filter(|r| r.starts_with(|c: char| c.is_whitespace()))
+        {
+            (rest.trim_start(), true)
+        } else {
+            (line, false)
+        };
         if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == key {
+            let k = k.trim();
+            // A key that only matches after stripping
+            // control/format characters (BOM, ZWSP, ...) is a
+            // non-canonical assignment: ignoring it let an
+            // early ENABLED=yes mask a later no, and accepting
+            // it would mint a value the real parser never saw.
+            // It poisons the result like a spoofed value.
+            let key_noncanonical = export_noncanonical || k != key;
+            let key_matches = k == key
+                || (key_noncanonical
+                    && k.chars()
+                        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
+                        .collect::<String>()
+                        == key);
+            if key_matches {
                 let v = v.trim();
                 let v = if v.len() >= 2
                     && ((v.starts_with('"') && v.ends_with('"'))
@@ -860,7 +931,21 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
                 } else {
                     v.split(" #").next().unwrap_or(v).trim()
                 };
-                found = Some(sanitize_display(v, 256));
+                // A value carrying control/format characters is
+                // not the canonical value it sanitizes into
+                // ("y<ZWSP>es" is not ENABLED=yes to ufw/gdm):
+                // mark it so exact comparisons fail while a
+                // non-empty check (autologin user) still fires.
+                found = Some(
+                    if key_noncanonical
+                        || v.chars()
+                            .any(|c| c.is_control() || is_invisible_format_char(c))
+                    {
+                        format!("\u{fffd}{}", sanitize_display(v, 255))
+                    } else {
+                        sanitize_display(v, 256)
+                    },
+                );
             }
         }
     }
@@ -1097,16 +1182,53 @@ fn probe_disk_encryption() -> Check {
 
 /// Map a uid to a username via /etc/passwd text. Pure, tested.
 pub fn user_for_uid(passwd: &str, uid: u32) -> Option<String> {
-    for line in passwd.lines().take(100_000) {
-        let mut f = line.split(':');
-        let (Some(name), Some(_), Some(uid_field)) = (f.next(), f.next(), f.next()) else {
-            continue; // one malformed line must not hide every user
-        };
-        if !name.is_empty() && uid_field.parse::<u32>().ok() == Some(uid) {
-            return Some(sanitize_display(name, 64));
+    // Strict passwd shape: exactly 7 fields, canonical uid, and
+    // a name without control/format spoofing. A duplicate uid
+    // with a different name is ambiguous identity, not
+    // first-wins; a malformed record for this uid bars the claim
+    // rather than letting a later clean line vouch for it.
+    let mut found: Option<String> = None;
+    for line in passwd.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7 {
+            // Only a record claiming this uid can poison it; a
+            // malformed unrelated line must not hide every user.
+            if f.get(2).and_then(|v| v.parse::<u32>().ok()) == Some(uid) {
+                return None;
+            }
+            continue;
+        }
+        let (name, uid_field) = (f[0], f[2]);
+        let canonical_uid = !uid_field.is_empty()
+            && uid_field.bytes().all(|b| b.is_ascii_digit())
+            && (uid_field.len() == 1 || !uid_field.starts_with('0'));
+        if !canonical_uid {
+            if uid_field.parse::<u32>().ok() == Some(uid) {
+                return None;
+            }
+            continue;
+        }
+        if uid_field.parse::<u32>().ok() != Some(uid) {
+            continue;
+        }
+        if name.is_empty()
+            || name.len() > 64
+            || name
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format_char(c) || c.is_whitespace())
+        {
+            return None;
+        }
+        match &found {
+            Some(prev) if prev != name => return None,
+            Some(_) => {}
+            None => found = Some(name.to_string()),
         }
     }
-    None
+    found
 }
 
 /// Effective user, from the kernel where possible — `$USER` alone
@@ -1383,10 +1505,16 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
     let mut seen_enabled = false;
     let mut seen_destination = false;
     let mut cur_has_destination = false;
-    if text.len() > 4 * 1024 * 1024 {
+    if text.len() > 4 * 1024 * 1024 || text.chars().any(is_format_char) {
         invalid = true;
     }
-    for line in text.lines().take(100_000) {
+    for (line_no, line) in text.lines().enumerate() {
+        if line_no >= 100_000 {
+            // Evidence past the cap is unread, not absent: a
+            // malformed tail must not leave a scheduled claim.
+            invalid = true;
+            break;
+        }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1432,7 +1560,10 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
                 ["hourly"] => cur_scheduled = true,
                 ["daily", hm] if valid_hm(hm) => cur_scheduled = true,
                 ["weekly", d, hm]
-                    if d.parse::<u8>().map(|d| d < 7).unwrap_or(false) && valid_hm(hm) =>
+                    if d.len() == 1
+                        && d.bytes().all(|b| b.is_ascii_digit())
+                        && d.parse::<u8>().map(|d| d < 7).unwrap_or(false)
+                        && valid_hm(hm) =>
                 {
                     cur_scheduled = true
                 }
@@ -1456,13 +1587,19 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             seen_destination = true;
             cur_has_destination = true;
         } else if started
-            && (line.starts_with("name ")
-                || line.starts_with("source ")
-                || line.starts_with("destination ")
-                || line.starts_with("retention ")
-                || line.starts_with("exclude "))
+            && ["name ", "source ", "destination ", "retention ", "exclude "]
+                .iter()
+                .any(|k| line.starts_with(k))
         {
-            // Other keys crabby-backup defines; not judged here.
+            // Other keys crabby-backup defines; values are not
+            // judged here, but an empty value is a malformed job
+            // (a source-less job backs up nothing on schedule).
+            if line
+                .split_once(' ')
+                .is_none_or(|(_, v)| v.trim().is_empty())
+            {
+                invalid = true;
+            }
         } else {
             // A line neither we nor the backup grammar understand
             // means the file would be rejected there; do not read
@@ -1515,31 +1652,39 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
 }
 
 fn backup_jobs_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CRABBY_BACKUP_JOBS") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
+    backup_jobs_path_from(
+        std::env::var_os("CRABBY_BACKUP_JOBS"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("APPDATA"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Absolute bases only (proof36): a relative env/XDG/HOME
+/// value resolves against the security app's cwd, letting a
+/// planted `backup-jobs.txt` report scheduled backups that
+/// do not exist. Same discipline as firewall/lock paths.
+fn backup_jobs_path_from(
+    env: Option<std::ffi::OsString>,
+    xdg: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let abs = |v: Option<std::ffi::OsString>| {
+        v.filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(p) = abs(env) {
+        return Some(p);
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("crabby").join("backup-jobs.txt"));
-        }
+    if let Some(x) = abs(xdg) {
+        return Some(x.join("crabby").join("backup-jobs.txt"));
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        if !appdata.is_empty() {
-            return Some(
-                PathBuf::from(appdata)
-                    .join("Crabby")
-                    .join("backup-jobs.txt"),
-            );
-        }
+    if let Some(a) = abs(appdata) {
+        return Some(a.join("Crabby").join("backup-jobs.txt"));
     }
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".config")
-            .join("crabby")
-            .join("backup-jobs.txt")
-    })
+    abs(home).map(|h| h.join(".config").join("crabby").join("backup-jobs.txt"))
 }
 
 fn probe_backup() -> Check {
@@ -1738,7 +1883,17 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     let mut aslr_off = false;
     for (path, label, strong) in int_checks {
         if let Some(raw) = read(path) {
-            if let Ok(v) = raw.trim().parse::<i64>() {
+            let trimmed = raw.trim();
+            // /proc/sys emits canonical decimals; "+2"/"02" is
+            // not kernel output and must not verify as strong.
+            let canonical = !trimmed.is_empty()
+                && trimmed.bytes().all(|b| b.is_ascii_digit())
+                && (trimmed.len() == 1 || !trimmed.starts_with('0'));
+            if let Ok(v) = trimmed.parse::<i64>() {
+                if !canonical {
+                    weak.push(format!("{label} has non-canonical value {trimmed}"));
+                    continue;
+                }
                 if !(0..=3).contains(&v) {
                     weak.push(format!("{label} has implausible value {v}"));
                     continue;
@@ -1756,10 +1911,15 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     }
     // Kernel lockdown mode: "none [integrity] confidentiality".
     if let Some(raw) = read("sys/kernel/security/lockdown") {
-        if let Some(mode) = raw
+        let modes: Vec<&str> = raw
             .split_whitespace()
-            .find_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
-        {
+            .filter_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
+            .collect();
+        if modes.len() > 1 {
+            // "[integrity] [none]" is contradictory evidence,
+            // not first-bracket-wins.
+            weak.push("kernel lockdown mode is ambiguous (multiple bracketed modes)".into());
+        } else if let Some(mode) = modes.first().copied() {
             match mode {
                 "none" => weak.push("kernel lockdown is off (none)".into()),
                 "integrity" | "confidentiality" => verified.push(format!("lockdown {mode}")),
@@ -2067,14 +2227,39 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
     // containing ": OK" or a forged FOUND line must not override
     // what the engine actually concluded (clamscan: 0 = clean,
     // 1 = detection, 2 = error).
+    if stdout.len() > 1024 * 1024 {
+        return ScanVerdict::Error {
+            message: "ClamAV output exceeds the bounded parse limit; truncated output is not parsed as complete".into(),
+        };
+    }
     let mut detected: Option<String> = None;
     let mut ok_line = false;
     let mut error_line: Option<String> = None;
-    for line in stdout.lines().take(1000) {
+    // Conflicting FOUND lines (distinct signatures, or a
+    // signature name that is not canonical) make the whole
+    // output incoherent for a single-file scan: the last
+    // line must not silently win, and an over-long name must
+    // not be truncated into a different signature.
+    let mut conflict = false;
+    // No line cap within the byte bound: an ERROR/FOUND line
+    // past an arbitrary cap is still part of the verdict.
+    for line in stdout.lines() {
         if let Some((_, rest)) = line.rsplit_once(": ") {
             let rest = rest.trim();
             if let Some(sig) = rest.strip_suffix(" FOUND") {
-                detected = Some(sanitize_display(sig.trim(), 128));
+                let sig = sig.trim();
+                if sig.is_empty()
+                    || sig.chars().count() > 128
+                    || sig
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || is_invisible_format_char(c))
+                {
+                    conflict = true;
+                } else if detected.as_deref().is_some_and(|d| d != sig) {
+                    conflict = true;
+                } else {
+                    detected = Some(sig.to_string());
+                }
             } else if rest == "OK" {
                 ok_line = true;
             } else if rest.ends_with(" ERROR") || rest.contains("Can't open") {
@@ -2083,8 +2268,20 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
         }
     }
     match exit_code {
-        Some(0) if ok_line && detected.is_none() => ScanVerdict::NoDetection {
-            engine: "ClamAV".into(),
+        // An ERROR line alongside OK disagrees with a clean
+        // exit (part of the scan did not run): never NoDetection.
+        Some(0) if ok_line && detected.is_none() && error_line.is_none() && !conflict => {
+            ScanVerdict::NoDetection {
+                engine: "ClamAV".into(),
+            }
+        }
+        // A detection exit with a co-present OK/ERROR line or
+        // conflicting signatures disagrees with itself: never
+        // a clean Detected verdict naming one signature.
+        Some(1) if conflict || ok_line || error_line.is_some() => ScanVerdict::Error {
+            message:
+                "ClamAV output lines conflict with the detection exit code; not naming a signature"
+                    .into(),
         },
         Some(1) => match detected {
             Some(signature) if !signature.is_empty() => ScanVerdict::Detected {
@@ -2215,39 +2412,85 @@ fn is_system_path(path: &Path) -> bool {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    // Any drive's \Windows root (SystemRoot is usually C:, but
-    // not always).
-    if s.len() >= 10
-        && s.as_bytes()[1] == b':'
-        && [
-            "/windows",
-            "/program files",
-            "/program files (x86)",
-            "/programdata",
-        ]
-        .iter()
-        .any(|root| &s[2..] == *root || s[2..].starts_with(&format!("{root}/")))
-    {
+    // Canonicalized Windows paths arrive verbatim-prefixed
+    // (\\\\?\\C:\\Users\\...): that is a local drive path, not
+    // the UNC form the // check below refuses. The verbatim
+    // UNC spelling (\\\\?\\UNC\\server\\share) stays refused.
+    if s.starts_with("//?/unc/") {
         return true;
     }
+    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
     if s.starts_with("//") {
         return true; // UNC / network path: never quarantine/restore there
     }
-    let comps: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
+    // Component form with Windows decoration stripped: trailing
+    // dots/spaces and an ADS suffix do not change which directory
+    // Windows opens ("C:\\Windows.\\..." is C:\\Windows), and a
+    // rooted or drive-relative spelling ("\\Windows\\...",
+    // "C:Windows\\...") names the same system tree as the
+    // drive-absolute one.
+    let comps: Vec<String> = s
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(|c| {
+            let c = c.trim_end_matches(['.', ' ']);
+            // Strip an alternate-data-stream suffix, but keep a
+            // bare drive component ("c:") intact.
+            match c.split_once(':') {
+                Some((head, _)) if head.len() > 1 => head.to_string(),
+                _ => c.to_string(),
+            }
         })
         .collect();
-    // Only rooted paths can be system paths; a relative
-    // `usr/bin/ls` under the user's folder is not `/usr`.
-    if !path.is_absolute() {
+    let drive = comps.first().is_some_and(|c| {
+        c.len() == 2 && c.as_bytes()[1] == b':' && c.as_bytes()[0].is_ascii_alphabetic()
+    });
+    // Drive-relative "C:Windows/..." collapses to one component
+    // in the split above; judge it by its first segment too.
+    let drive_relative_root = {
+        let b = s.as_bytes();
+        if b.len() > 2 && b[1] == b':' && b[0].is_ascii_alphabetic() && b[2] != b'/' {
+            s[2..].split('/').next().map(|c| {
+                c.trim_end_matches(['.', ' '])
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+        } else {
+            None
+        }
+    };
+    const WINDOWS_ROOTS: &[&str] = &[
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "progra~1",
+        "progra~2",
+    ];
+    if drive_relative_root
+        .as_deref()
+        .is_some_and(|root| WINDOWS_ROOTS.contains(&root))
+    {
+        return true;
+    }
+    let rooted = s.starts_with('/') || drive;
+    if !rooted {
+        // A relative `usr/bin/ls` under the user's folder is not
+        // `/usr`; only rooted paths can be system paths.
         return false;
+    }
+    let body: &[String] = if drive { &comps[1..] } else { &comps[..] };
+    if body
+        .first()
+        .is_some_and(|root| WINDOWS_ROOTS.contains(&root.as_str()))
+    {
+        return true;
     }
     SYSTEM_ROOTS
         .iter()
-        .any(|root| comps.len() >= root.len() && comps[..root.len()] == **root)
+        .any(|root| body.len() >= root.len() && body[..root.len()] == **root)
 }
 
 /// Lexically absolutize and normalize `.`/`..` without touching
@@ -3005,16 +3248,18 @@ impl QuarantineStore {
         // hostile registry would otherwise force ~5e9 compares.
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_stored = std::collections::HashSet::new();
-        for (i, line) in text.lines().enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('#') {
-                if i == 0 && line == "# crabby-security quarantine v1" {
-                    continue;
-                }
+        // The writer always emits the header first; an empty or
+        // headerless file is truncation/tampering, not an empty
+        // registry (held bytes would be orphaned silently).
+        let mut lines = text.lines();
+        if lines.next() != Some("# crabby-security quarantine v1") {
+            return Err("quarantine registry is missing its writer header".into());
+        }
+        for (i, line) in lines.enumerate() {
+            let i = i + 1;
+            if line.is_empty() || line.starts_with('#') {
                 return Err(format!(
-                    "quarantine line {}: unexpected comment/header",
+                    "quarantine line {}: unexpected blank/comment line",
                     i + 1
                 ));
             }
@@ -3031,9 +3276,8 @@ impl QuarantineStore {
                     i + 1
                 ));
             }
-            let id: u64 = f[0]
-                .parse()
-                .map_err(|_| format!("line {}: bad id", i + 1))?;
+            let id: u64 =
+                parse_u64_canonical(f[0]).ok_or_else(|| format!("line {}: bad id", i + 1))?;
             if id == 0 || id == u64::MAX {
                 return Err(format!("line {}: bad id", i + 1));
             }
@@ -3046,15 +3290,22 @@ impl QuarantineStore {
             if !seen_ids.insert(id) {
                 return Err(format!("line {}: duplicate quarantine id {id}", i + 1));
             }
-            if f[4].len() != 64 || !f[4].bytes().all(|b| b.is_ascii_hexdigit()) {
+            if f[4].len() != 64
+                || !f[4]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
                 return Err(format!("line {}: sha256 is not 64 hex digits", i + 1));
             }
-            let original_path = PathBuf::from(unesc(f[5]));
+            let original_path = PathBuf::from(
+                unesc(f[5]).ok_or_else(|| format!("line {}: bad path escape", i + 1))?,
+            );
             if !original_path.is_absolute() {
                 return Err(format!("line {}: original path is not absolute", i + 1));
             }
             let stored_path = {
-                let s = unesc(f[6]);
+                let s =
+                    unesc(f[6]).ok_or_else(|| format!("line {}: bad stored-path escape", i + 1))?;
                 (!s.is_empty()).then(|| PathBuf::from(s))
             };
             // State/path consistency: held bytes belong to Held
@@ -3078,16 +3329,24 @@ impl QuarantineStore {
             store.entries.push(QuarantineEntry {
                 id,
                 state,
-                quarantined_unix: f[2]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad quarantined time", i + 1))?,
-                size: f[3]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad size", i + 1))?,
-                sha256: f[4].to_ascii_lowercase(),
+                quarantined_unix: parse_u64_canonical(f[2])
+                    .ok_or_else(|| format!("line {}: bad quarantined time", i + 1))?,
+                size: parse_u64_canonical(f[3])
+                    .ok_or_else(|| format!("line {}: bad size", i + 1))?,
+                sha256: f[4].to_string(),
                 original_path,
                 stored_path,
-                reason: sanitize_display(&unesc(f[7]), 512),
+                reason: {
+                    // Writer reasons are already display-sanitized
+                    // and capped; silently re-sanitizing on parse
+                    // would rewrite the recorded reason.
+                    let reason =
+                        unesc(f[7]).ok_or_else(|| format!("line {}: bad reason escape", i + 1))?;
+                    if reason != sanitize_display(&reason, 512) {
+                        return Err(format!("line {}: reason is not writer-canonical", i + 1));
+                    }
+                    reason
+                },
             });
         }
         Ok(store)
@@ -3100,7 +3359,13 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-fn unesc(s: &str) -> String {
+/// Strict inverse of [`esc`]: only `\\`/`\t`/`\n`/`\r`
+/// decode. A foreign escape (`\q`, trailing backslash) is
+/// not a line this writer produced; loose decoding rewrote
+/// quarantine path identity (`/tmp/\qx` -> `/tmp/qx`, the
+/// path restore/delete then acts on) and let an audit line
+/// verify its hash over text never recorded (proof36).
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -3109,14 +3374,32 @@ fn unesc(s: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                Some('\\') => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
+}
+
+/// Writer-canonical unsigned: digits only, no sign, no
+/// leading zeros (`001`/`+1` are not lines this writer
+/// emitted, and audit hashes verify over the value, so
+/// non-canonical spellings must not slip through parse).
+pub(crate) fn parse_u64_canonical(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+fn parse_i64_nonneg_canonical(s: &str) -> Option<i64> {
+    parse_u64_canonical(s).and_then(|v| i64::try_from(v).ok())
 }
 
 // ------------------------------------------------------------------ privacy toggles
@@ -3360,9 +3643,12 @@ impl AgentPolicy {
         // Count delegable scopes, not raw rows: duplicates and a
         // manually-inserted non-delegable grant must not inflate
         // the number shown to the user or agents.
+        // Live grants only: an expired grant is not access, and
+        // counting it would overstate agent reach in the API.
+        let now = now_unix() as i64;
         AgentScope::ALL
             .into_iter()
-            .filter(|s| s.delegable() && self.is_granted(*s))
+            .filter(|s| s.delegable() && self.is_granted_at(*s, now))
             .count()
     }
     pub fn set_granted(&mut self, scope: AgentScope, granted: bool) -> Result<(), String> {
@@ -3458,45 +3744,47 @@ impl AgentPolicy {
         if text.len() > 64 * 1024 {
             return Err("agent-policy file is oversized".into());
         }
+        // Exact writer grammar only (header, every scope in
+        // writer order, `id=0|1`, an expiry row only directly
+        // after its granted scope, LF endings, one final LF):
+        // a partial/padded/CRLF/reordered file was not written
+        // by save() and must not widen or reshape agent access.
+        let corrupt = || "corrupt agent-policy file (not exact writer grammar)".to_string();
+        let mut lines = text.split('\n').peekable();
+        if lines.next() != Some("# crabby-security agent-policy v1") {
+            return Err(corrupt());
+        }
         let mut policy = Self::new();
-        let mut expiries: Vec<(AgentScope, i64)> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (id, v) = line
-                .split_once('=')
-                .ok_or_else(|| "bad agent-policy line".to_string())?;
-            let id = id.trim();
-            if seen.iter().any(|s| s == id) {
-                return Err("duplicate agent-policy line".into());
-            }
-            seen.push(id.to_string());
-            if let Some(base) = id.strip_suffix(".expires") {
-                let scope =
-                    AgentScope::from_id(base).ok_or_else(|| "unknown agent scope".to_string())?;
-                let expiry: i64 = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| "bad expiry value".to_string())?;
-                expiries.push((scope, expiry));
-                continue;
-            }
-            let scope = AgentScope::from_id(id).ok_or_else(|| "unknown agent scope".to_string())?;
-            let granted = match v.trim() {
+        for scope in AgentScope::ALL {
+            let line = lines.next().ok_or_else(corrupt)?;
+            let value = line
+                .strip_prefix(scope.id())
+                .and_then(|rest| rest.strip_prefix('='))
+                .ok_or_else(corrupt)?;
+            let granted = match value {
                 "1" => true,
                 "0" => false,
-                _ => return Err("bad grant value".into()),
+                _ => return Err(corrupt()),
             };
             policy.set_granted(scope, granted)?;
+            let expiry_prefix = format!("{}.expires=", scope.id());
+            if lines
+                .peek()
+                .is_some_and(|next| next.starts_with(&expiry_prefix))
+            {
+                if !granted {
+                    return Err(corrupt());
+                }
+                let expiry_line = lines.next().unwrap_or_default();
+                let expiry: i64 = parse_i64_nonneg_canonical(
+                    expiry_line.strip_prefix(&expiry_prefix).unwrap_or_default(),
+                )
+                .ok_or_else(|| "bad expiry value".to_string())?;
+                policy.set_grant_expiry(scope, Some(expiry))?;
+            }
         }
-        // Expiries apply only to scopes the file also grants;
-        // set_grant_expiry refuses the rest, so a stray expiry
-        // line cannot create access.
-        for (scope, expiry) in expiries {
-            policy.set_grant_expiry(scope, Some(expiry))?;
+        if lines.next() != Some("") || lines.next().is_some() {
+            return Err(corrupt());
         }
         Ok(policy)
     }
@@ -3797,15 +4085,19 @@ impl AuditLog {
             return Err("audit log is oversized".into());
         }
         let mut log = Self::new();
-        for (i, line) in text.lines().enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('#') {
-                if i == 0 && line == "# crabby-security audit v2" {
-                    continue;
-                }
-                return Err(format!("audit line {}: unexpected comment/header", i + 1));
+        // Writer header required: an empty/headerless file is a
+        // truncated log, not an empty one.
+        let mut lines = text.lines();
+        if lines.next() != Some("# crabby-security audit v2") {
+            return Err("audit log is missing its writer header".into());
+        }
+        for (i, line) in lines.enumerate() {
+            let i = i + 1;
+            if line.is_empty() || line.starts_with('#') {
+                return Err(format!(
+                    "audit line {}: unexpected blank/comment line",
+                    i + 1
+                ));
             }
             if log.entries.len() >= MAX_AUDIT_ENTRIES {
                 return Err("audit log exceeds entry cap".into());
@@ -3820,26 +4112,52 @@ impl AuditLog {
             if !matches!(f[5], "allow" | "confirm" | "deny") {
                 return Err(format!("audit line {}: bad decision", i + 1));
             }
-            if f[7] != "genesis"
-                && (f[7].len() != 64 || !f[7].bytes().all(|b| b.is_ascii_hexdigit()))
-            {
+            let lower_hex = |v: &str| {
+                v.len() == 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            if f[7] != "genesis" && !lower_hex(f[7]) {
                 return Err(format!("audit line {}: bad prev hash", i + 1));
             }
-            if f[8].len() != 64 || !f[8].bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !lower_hex(f[8]) {
                 return Err(format!("audit line {}: bad hash", i + 1));
             }
+            // Field coherence: append() sanitizes and caps every
+            // field and always names an actor/action. A chain
+            // that verifies over empty/format-laden/oversized
+            // fields was not written by append(), MAC-less hash
+            // or not, and must not load as audit evidence.
+            let actor = unesc(f[2]).ok_or_else(|| format!("line {}: bad actor escape", i + 1))?;
+            let action = unesc(f[3]).ok_or_else(|| format!("line {}: bad action escape", i + 1))?;
+            let target = unesc(f[4]).ok_or_else(|| format!("line {}: bad target escape", i + 1))?;
+            let detail = unesc(f[6]).ok_or_else(|| format!("line {}: bad detail escape", i + 1))?;
+            for (value, cap, required) in [
+                (&actor, 128usize, true),
+                (&action, 128, true),
+                (&target, 512, false),
+                (&detail, MAX_AUDIT_FIELD, false),
+            ] {
+                if (required && value.is_empty()) || *value != sanitize_display(value, cap) {
+                    return Err(format!(
+                        "audit line {}: field is not writer-canonical",
+                        i + 1
+                    ));
+                }
+            }
+            let unix = parse_u64_canonical(f[1])
+                .ok_or_else(|| format!("line {}: bad unix time", i + 1))?;
+            if unix > now_unix().saturating_add(86_400) {
+                return Err(format!("audit line {}: time is in the future", i + 1));
+            }
             log.entries.push(AuditEntry {
-                seq: f[0]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad seq", i + 1))?,
-                unix: f[1]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad unix time", i + 1))?,
-                actor: unesc(f[2]),
-                action: unesc(f[3]),
-                target: unesc(f[4]),
+                seq: parse_u64_canonical(f[0]).ok_or_else(|| format!("line {}: bad seq", i + 1))?,
+                unix,
+                actor,
+                action,
+                target,
                 decision: f[5].to_string(),
-                detail: unesc(f[6]),
+                detail,
                 prev_hash: f[7].to_string(),
                 hash: f[8].to_string(),
             });
@@ -3873,6 +4191,10 @@ fn js(s: &str) -> String {
 
 /// `security.status` payload.
 pub fn api_status(report: &ProtectionReport, policy: &AgentPolicy, engine: &ScanEngine) -> String {
+    // Recompute from the checks: the public score field can
+    // disagree with them, and the payload must not mint a grade
+    // the checks do not support.
+    let score = score_checks(&report.checks);
     let mut cats = String::new();
     for (i, cat) in Category::ALL.into_iter().enumerate() {
         if i > 0 {
@@ -3889,9 +4211,9 @@ pub fn api_status(report: &ProtectionReport, policy: &AgentPolicy, engine: &Scan
         "{{\"tool\":\"crabby-security\",\"antivirus\":false,\"os\":{},\"generated_unix\":{},\"score\":{},\"grade\":{},\"summary\":{},\"categories\":[{}],\"scan_engine\":{},\"agent_scopes_granted\":{}}}",
         js(&report.os),
         report.generated_unix,
-        report.score.value,
-        js(report.score.grade()),
-        js(&report.score.summary()),
+        score.value,
+        js(score.grade()),
+        js(&score.summary()),
         cats,
         js(&engine.label()),
         policy.granted_count(),
@@ -3924,8 +4246,14 @@ pub fn api_list_checks(report: &ProtectionReport) -> String {
 /// be verified is protected AND nothing is unverified — an
 /// incomplete picture is reported as such, never as healthy.
 pub fn api_health(report: &ProtectionReport) -> String {
-    let s = &report.score;
-    let healthy = s.attention == 0 && s.at_risk == 0 && s.unverified == 0 && s.total > 0;
+    // Recompute: a public score field disagreeing with the
+    // checks must not mint healthy=true over a flagged check.
+    let s = &score_checks(&report.checks);
+    let healthy = s.attention == 0
+        && s.at_risk == 0
+        && s.unverified == 0
+        && s.total > 0
+        && s.protected == s.total;
     let worst = report
         .checks
         .iter()
@@ -4112,14 +4440,7 @@ pub const AUDIT_FIELD_CAP: usize = 512;
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
     text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
-                )
-        })
+        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -4185,7 +4506,14 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -5574,12 +5902,16 @@ mod hostile_tests {
     #[test]
     fn quarantine_registry_rejects_duplicate_stored_and_bad_header() {
         let mut store = QuarantineStore::new();
+        #[cfg(not(windows))]
+        let (orig, stored) = ("/tmp/x", "/q/a.quarantined");
+        #[cfg(windows)]
+        let (orig, stored) = (r"C:\tmp\x", r"C:\q\a.quarantined");
         let hash = FileHash {
-            path: PathBuf::from("/tmp/x"),
+            path: PathBuf::from(orig),
             size: 3,
             sha256: "a".repeat(64),
         };
-        let id = store.record(&hash, Some(PathBuf::from("/q/a.quarantined")), "test");
+        let id = store.record(&hash, Some(PathBuf::from(stored)), "test");
         assert!(id > 0);
         let text = store.serialize();
         assert!(QuarantineStore::parse(&text).is_ok());
@@ -5624,6 +5956,12 @@ mod hostile_tests {
         ));
         assert!(matches!(
             parse_clamscan_output("garbage\n", Some(0)),
+            ScanVerdict::Error { .. }
+        ));
+        // Mixed OK + ERROR lines disagree with a clean exit:
+        // never claim NoDetection when part of the scan errored.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/x: OK\n/tmp/y: Can't open file ERROR\n", Some(0)),
             ScanVerdict::Error { .. }
         ));
     }
@@ -5676,10 +6014,125 @@ mod hostile_tests {
     }
 
     #[test]
+    fn proof36_security_stores_strict_escapes_and_canonical_numbers() {
+        // Foreign escape in audit actor decodes to the hashed text
+        // under loose unesc, so the chain verifies over a line the
+        // writer never emitted.
+        let mut log = AuditLog::new();
+        log.append("actor", "act", "target", &Decision::Allow, "ok");
+        let good = log.serialize();
+        assert!(AuditLog::parse(&good.replace("actor", r"act\or")).is_err());
+        assert!(AuditLog::parse(&good.replacen("\n1\t", "\n001\t", 1)).is_err());
+        // Quarantine path identity must not be rewritten by \q.
+        let sha = "a".repeat(64);
+        let row = |id: &str, t: &str, size: &str, sha: &str, orig: &str| {
+            format!(
+                "# crabby-security quarantine v1\n{id}\tHeld\t{t}\t{size}\t{sha}\t{orig}\t\ttest\n"
+            )
+        };
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &sha, r"/tmp/\qx")).is_err());
+        assert!(QuarantineStore::parse(&row("001", "1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("+1", "1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "-1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "003", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &"A".repeat(64), "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &sha, "/tmp/x")).is_ok());
+        // Relative backup-jobs bases must not resolve in cwd.
+        let rel = |v: &str| Some(std::ffi::OsString::from(v));
+        assert_eq!(
+            backup_jobs_path_from(rel("jobs.txt"), rel("cfg"), rel("app"), rel("home")),
+            None
+        );
+        assert!(backup_jobs_path_from(rel("/x/jobs.txt"), None, None, None).is_some());
+        // Agent-policy expiry is writer-canonical too (in an
+        // otherwise exact writer file, proof163).
+        let scope = AgentScope::ALL.iter().find(|s| s.delegable()).unwrap();
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(*scope, true).unwrap();
+        policy
+            .set_grant_expiry(*scope, Some(9_999_999_999))
+            .unwrap();
+        let good = policy.serialize();
+        for exp in ["+9999999999", "09999999999", "-1"] {
+            let text = good.replacen("9999999999", exp, 1);
+            assert!(AgentPolicy::parse_serialized(&text).is_err(), "{exp}");
+        }
+    }
+
+    #[test]
     fn parse_kv_last_wins_and_comments() {
         let text = "export A=1\nA=2 # note\n# B=3\nB='x y'\n";
         assert_eq!(parse_kv(text, "A").as_deref(), Some("2"));
         assert_eq!(parse_kv(text, "B").as_deref(), Some("x y"));
+    }
+    #[test]
+    fn proof58_kernel_lockdown_duplicate_and_noncanonical_int_not_protected() {
+        let strong = |lockdown: &str, aslr: &str| {
+            let lockdown = lockdown.to_string();
+            let aslr = aslr.to_string();
+            kernel_hardening_check(&move |rel| match rel {
+                "proc/sys/kernel/randomize_va_space" => Some(aslr.clone()),
+                "proc/sys/kernel/kptr_restrict" => Some("1".into()),
+                "proc/sys/kernel/dmesg_restrict" => Some("1".into()),
+                "proc/sys/kernel/unprivileged_bpf_disabled" => Some("2".into()),
+                "proc/sys/kernel/yama/ptrace_scope" => Some("1".into()),
+                "sys/kernel/security/lockdown" => Some(lockdown.clone()),
+                "sys/kernel/security/lsm" => Some("lockdown,capability,apparmor".into()),
+                _ => None,
+            })
+            .status
+        };
+        assert_ne!(
+            strong("none [integrity] [none] confidentiality", "2"),
+            Status::Protected
+        );
+        assert_ne!(
+            strong("none [integrity] confidentiality", "+2"),
+            Status::Protected
+        );
+        assert_ne!(
+            strong("none [integrity] confidentiality", "02"),
+            Status::Protected
+        );
+        assert_eq!(
+            strong("none [integrity] confidentiality", "2"),
+            Status::Protected
+        );
+    }
+    #[test]
+    fn proof58_score_duplicate_check_ids_do_not_inflate() {
+        let mut checks: Vec<Check> = (0..20)
+            .map(|_| {
+                Check::new(
+                    "firewall",
+                    Category::Firewall,
+                    "t",
+                    Status::Protected,
+                    "d",
+                    "e",
+                    None,
+                )
+            })
+            .collect();
+        checks.push(Check::new(
+            "updates",
+            Category::Updates,
+            "t",
+            Status::AtRisk,
+            "d",
+            "e",
+            None,
+        ));
+        let s = score_checks(&checks);
+        assert_eq!((s.protected, s.at_risk, s.total), (1, 1, 2));
+        assert_ne!(s.grade(), "Strong");
+    }
+    #[test]
+    fn proof58_sanitize_strips_more_format_chars() {
+        assert_eq!(
+            sanitize_display("a\u{2060}b\u{00ad}c\u{061c}d\u{180e}e", 64),
+            "abcde"
+        );
     }
 }
 
@@ -5729,5 +6182,389 @@ mod chunk3_run_bounded_tests {
         .unwrap();
         assert_eq!(code, Some(0));
         assert!(out.contains("done"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    #[test]
+    fn proof87_parse_kv_format_spoof_and_late_assignment() {
+        // Sanitizing must not mint the canonical value the real
+        // config parser never saw.
+        assert_ne!(
+            parse_kv("ENABLED=y\u{200b}es\n", "ENABLED").as_deref(),
+            Some("yes")
+        );
+        assert_ne!(
+            parse_kv(
+                "AutomaticLoginEnable=tr\u{3164}ue\n",
+                "AutomaticLoginEnable"
+            )
+            .as_deref(),
+            Some("true")
+        );
+        let mut text = "ENABLED=yes\n".to_string();
+        for _ in 0..10_001 {
+            text.push_str("FILLER=1\n");
+        }
+        text.push_str("ENABLED=no\n");
+        assert_eq!(parse_kv(&text, "ENABLED").as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn proof121_parse_kv_noncanonical_key_not_masked() {
+        // A later assignment whose key only matches after
+        // stripping BOM/format characters (or a tab after
+        // `export`) must not be ignored: that let an early
+        // ENABLED=yes mask the later no. It poisons the value
+        // instead, so exact comparisons fail.
+        for later in [
+            "\u{feff}ENABLED=no\n",
+            "ENABLED\u{200b}=no\n",
+            "EN\u{3164}ABLED=no\n",
+            "export\tENABLED=no\n",
+        ] {
+            let text = format!("ENABLED=yes\n{later}");
+            let v = parse_kv(&text, "ENABLED");
+            assert_ne!(v.as_deref(), Some("yes"), "{later:?} masked");
+            assert_ne!(v.as_deref(), Some("no"), "{later:?} minted");
+            assert!(
+                v.as_deref().is_some_and(|v| v.starts_with('\u{fffd}')),
+                "{later:?} not marked: {v:?}"
+            );
+        }
+        // Non-canonical key alone never mints the canonical value.
+        assert_ne!(
+            parse_kv("\u{feff}ENABLED=yes\n", "ENABLED").as_deref(),
+            Some("yes")
+        );
+        // Canonical forms still parse, last wins.
+        assert_eq!(
+            parse_kv("ENABLED=yes\nexport ENABLED=no\n", "ENABLED").as_deref(),
+            Some("no")
+        );
+    }
+
+    #[test]
+    fn proof121_clamscan_conflicts_not_detected() {
+        // Exit 1 with a co-present OK or ERROR line disagrees
+        // with itself: not a clean Detected verdict.
+        for text in [
+            "/tmp/a: Win.Test FOUND\n/tmp/b: OK\n",
+            "/tmp/b: OK\n/tmp/a: Win.Test FOUND\n",
+            "/tmp/a: Win.Test FOUND\n/tmp/b: Can't open file ERROR\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_clamscan_output(text, Some(1)),
+                    ScanVerdict::Error { .. }
+                ),
+                "{text:?}"
+            );
+        }
+        // Conflicting signatures for one scanned file: the
+        // last must not silently win.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: Win.One FOUND\n/tmp/a: Win.Two FOUND\n", Some(1)),
+            ScanVerdict::Error { .. }
+        ));
+        // Identical duplicate FOUND lines still detect.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: Win.One FOUND\n/tmp/a: Win.One FOUND\n", Some(1)),
+            ScanVerdict::Detected { .. }
+        ));
+        // Over-long signature is refused, not truncated into a
+        // different signature name.
+        let long = format!("/tmp/a: {} FOUND\n", "A".repeat(129));
+        assert!(matches!(
+            parse_clamscan_output(&long, Some(1)),
+            ScanVerdict::Error { .. }
+        ));
+        // Signature names carry no whitespace/format characters;
+        // sanitizing must not mint a clean name.
+        for sig in ["Win.\u{200b}Test", "Win Test", "Win.Test\u{3164}"] {
+            let text = format!("/tmp/a: {sig} FOUND\n");
+            assert!(
+                matches!(
+                    parse_clamscan_output(&text, Some(1)),
+                    ScanVerdict::Error { .. }
+                ),
+                "{sig:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof87_sanitize_display_extended_format_set() {
+        let spoof =
+            "Ba\u{034f}n\u{17b4}k\u{2800}\u{3164}\u{fe0f}\u{ffa0}\u{fffc}\u{e0001}\u{e0020}";
+        assert_eq!(sanitize_display(spoof, 64), "Bank");
+    }
+
+    #[test]
+    fn proof87_clamscan_tail_beyond_line_cap_not_clean() {
+        let mut text = "/tmp/a: OK\n".to_string();
+        for _ in 0..1001 {
+            text.push_str("filler\n");
+        }
+        text.push_str("/tmp/b: Can't open file ERROR\n");
+        assert!(!matches!(
+            parse_clamscan_output(&text, Some(0)),
+            ScanVerdict::NoDetection { .. }
+        ));
+        let huge = format!("/tmp/a: OK\n{}", "x".repeat(1024 * 1024));
+        assert!(!matches!(
+            parse_clamscan_output(&huge, Some(0)),
+            ScanVerdict::NoDetection { .. }
+        ));
+    }
+
+    #[test]
+    fn proof87_quarantine_guard_windows_rooted_and_decorated() {
+        for path in [
+            r"\Windows\System32\evil.exe",
+            r"C:Windows\System32\evil.exe",
+            r"C:\Windows.\System32\evil.exe",
+            r"C:\Windows \System32\evil.exe",
+            "/Program Files/App/evil.exe",
+            r"\Program Files (x86)\App\evil.exe",
+        ] {
+            assert!(
+                quarantine_guard(Path::new(path)).is_err(),
+                "{path} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn proof87_user_for_uid_incoherent_passwd_not_identity() {
+        // Duplicate uid with different names is ambiguous.
+        assert_eq!(
+            user_for_uid(
+                "alice:x:1000:1000::/home/a:/bin/sh\nmallory:x:1000:1000::/home/m:/bin/sh\n",
+                1000
+            ),
+            None
+        );
+        // Non-canonical uid field and short records are not passwd.
+        assert_eq!(
+            user_for_uid("alice:x:+1000:1000::/home/a:/bin/sh\n", 1000),
+            None
+        );
+        assert_eq!(
+            user_for_uid("alice:x:01000:1000::/home/a:/bin/sh\n", 1000),
+            None
+        );
+        assert_eq!(user_for_uid("alice:x:1000\n", 1000), None);
+        // Format-char name must not sanitize into a clean identity.
+        assert_eq!(
+            user_for_uid("al\u{3164}ice:x:1000:1000::/home/a:/bin/sh\n", 1000),
+            None
+        );
+        assert_eq!(
+            user_for_uid("alice:x:1000:1000::/home/a:/bin/sh\n", 1000).as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn proof87_backup_jobs_tail_and_format_identity() {
+        let mut text = "job a\ndestination /tmp/b\nschedule daily 02:00\n".to_string();
+        for _ in 0..100_001 {
+            text.push_str("# filler\n");
+        }
+        text.push_str("bogus line\n");
+        assert_eq!(
+            backup_check_from_jobs(Some(&text), "fixture").status,
+            Status::Attention
+        );
+        let spoof = "job a\u{3164}\ndestination /tmp/b\nschedule daily 02:00\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(spoof), "fixture").status,
+            Status::Attention
+        );
+        let empty_source = "job a\nsource \ndestination /tmp/b\nschedule daily 02:00\n";
+        assert_eq!(
+            backup_check_from_jobs(Some(empty_source), "fixture").status,
+            Status::Attention
+        );
+    }
+
+    #[test]
+    fn proof87_registry_and_audit_require_writer_header() {
+        assert!(QuarantineStore::parse("").is_err());
+        assert!(QuarantineStore::parse("# crabby-security quarantine v1\n").is_ok());
+        assert!(AuditLog::parse("").is_err());
+        assert!(AuditLog::parse("# crabby-security audit v2\n").is_ok());
+    }
+
+    #[test]
+    fn proof87_audit_parse_rejects_incoherent_fields() {
+        // A self-consistent hash over fields append() would never
+        // emit (empty/format-laden actor, oversized detail) is
+        // still not a writer-produced record.
+        for (actor, detail) in [
+            ("", "ok"),
+            ("al\u{3164}ice", "ok"),
+            ("alice", "\u{1b}[31mforged"),
+        ] {
+            let hash = audit_hash(
+                1,
+                1_700_000_000,
+                actor,
+                "act",
+                "t",
+                "allow",
+                detail,
+                "genesis",
+            );
+            let text = format!(
+                "# crabby-security audit v2\n1\t1700000000\t{}\tact\tt\tallow\t{}\tgenesis\t{hash}\n",
+                esc(actor),
+                esc(detail)
+            );
+            assert!(AuditLog::parse(&text).is_err(), "{actor:?} {detail:?}");
+        }
+        let detail = "x".repeat(MAX_AUDIT_FIELD + 1);
+        let hash = audit_hash(
+            1,
+            1_700_000_000,
+            "alice",
+            "act",
+            "t",
+            "allow",
+            &detail,
+            "genesis",
+        );
+        let text = format!(
+            "# crabby-security audit v2\n1\t1700000000\talice\tact\tt\tallow\t{detail}\tgenesis\t{hash}\n"
+        );
+        assert!(AuditLog::parse(&text).is_err());
+    }
+
+    #[test]
+    fn proof87_api_health_and_granted_count_not_false_ready() {
+        // Public score fields disagreeing with the checks must not
+        // mint healthy=true over an AtRisk check.
+        let mut report = ProtectionReport::from_checks(vec![Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall",
+            Status::AtRisk,
+            "off",
+            "fixture",
+            None,
+        )]);
+        report.score = Score {
+            value: 100,
+            protected: 1,
+            attention: 0,
+            at_risk: 0,
+            unverified: 0,
+            total: 1,
+        };
+        assert!(api_health(&report).contains("\"healthy\":false"));
+        // Expired grants are not live grants in the count either.
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(1))
+            .unwrap();
+        assert_eq!(policy.granted_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_security_canonical_extended_format_set() {
+        for c in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_invisible_format_char(c), "U+{:04X}", c as u32);
+            assert_eq!(sanitize_display(&format!("a{c}b"), 64), "ab");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_invisible_format_char(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_invisible_format_char('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof163_tests {
+    use super::*;
+
+    #[test]
+    fn proof163_agent_policy_exact_writer_grammar() {
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(2_000))
+            .unwrap();
+        let good = policy.serialize();
+        assert!(AgentPolicy::parse_serialized(&good).is_ok());
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines.swap(1, 3);
+        let reordered = format!("{}\n", lines.join("\n"));
+        // Expiry row moved before its grant row.
+        let expiry_first = good.replacen(
+            "security.status.read=1\nsecurity.status.read.expires=2000\n",
+            "security.status.read.expires=2000\nsecurity.status.read=1\n",
+            1,
+        );
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end().to_string(),
+            format!("{good}\n"),
+            format!("# extra\n{good}"),
+            good.replacen("security.status.read=1", "security.status.read = 1", 1),
+            good.replacen("security.checks.list=0\n", "", 1),
+            reordered,
+            expiry_first,
+            "security.status.read=1\n".to_string(),
+        ] {
+            assert!(AgentPolicy::parse_serialized(&bad).is_err(), "{bad:?}");
+        }
     }
 }

@@ -77,6 +77,17 @@ pub const MAX_INDEX_WORDS: usize = 200_000;
 pub const MAX_INDEX_WORD_CHARS: usize = 32;
 /// Cap on hits stored by one spell-index search.
 pub const MAX_INDEX_HITS: usize = 1_000;
+/// Cap on total (variant -> word) entries in one
+/// [`DeleteIndex`]: the per-word variant cap times the word
+/// cap was an unbounded product (200k 32-char words at depth
+/// 3 would store ~800M entries).
+pub const MAX_INDEX_ENTRIES: usize = 1_000_000;
+/// Cap on bytes one [`AhoCorasick::replace_all`] may emit:
+/// match count times replacement length was unbounded.
+pub const MAX_AC_REPLACE_BYTES: usize = 16 * 1024 * 1024;
+/// Cap on total bytes [`align_columns_width`] may emit by
+/// padding; column widths are scaled down past it.
+pub const MAX_ALIGN_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 fn snap_down(text: &str, mut offset: usize) -> usize {
     offset = offset.min(text.len());
@@ -988,17 +999,77 @@ pub fn to_nfkd(text: &str) -> String {
 }
 
 pub fn is_normalized(text: &str, form: NormForm) -> bool {
-    normalize(text, form) == text
+    // Over the cap normalize() returns its input unchanged,
+    // so every over-cap string claimed to be normalized in
+    // every form. Fail closed (proof14).
+    text.chars().take(MAX_LEAP15_CHARS + 1).count() <= MAX_LEAP15_CHARS
+        && normalize(text, form) == text
+}
+
+/// Streaming decomposed-normal-form comparison (proof16):
+/// `normalize` returns over-cap input unchanged, so
+/// equivalence of long strings compared the raw forms and
+/// reported canonically identical text as different.
+/// Decompose segment by segment instead — a segment is a
+/// starter plus its following combining marks, and
+/// canonical ordering never moves marks across a starter,
+/// so segment-wise decomposition equals whole-string NFD/
+/// NFKD without materialising either side.
+fn decomposed_equivalent(a: &str, b: &str, compat: bool) -> bool {
+    struct Stream<'a> {
+        chars: std::iter::Peekable<std::str::Chars<'a>>,
+        buffer: std::collections::VecDeque<char>,
+        compat: bool,
+    }
+    impl Stream<'_> {
+        fn next_char(&mut self) -> Option<char> {
+            while self.buffer.is_empty() {
+                let first = self.chars.next()?;
+                let mut segment = vec![first];
+                while let Some(&c) = self.chars.peek() {
+                    if combining_class(c) == 0 {
+                        break;
+                    }
+                    segment.push(c);
+                    self.chars.next();
+                }
+                let mut decomposed = Vec::new();
+                for c in segment {
+                    decompose_char(c, self.compat, &mut decomposed, 0);
+                }
+                canonical_order(&mut decomposed);
+                self.buffer.extend(decomposed);
+            }
+            self.buffer.pop_front()
+        }
+    }
+    let mut sa = Stream {
+        chars: a.chars().peekable(),
+        buffer: Default::default(),
+        compat,
+    };
+    let mut sb = Stream {
+        chars: b.chars().peekable(),
+        buffer: Default::default(),
+        compat,
+    };
+    loop {
+        match (sa.next_char(), sb.next_char()) {
+            (None, None) => return true,
+            (x, y) if x == y && x.is_some() => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Canonically equivalent (same NFD) within the bounded table.
 pub fn canonically_equivalent(a: &str, b: &str) -> bool {
-    a == b || to_nfd(a) == to_nfd(b)
+    a == b || decomposed_equivalent(a, b, false)
 }
 
 /// Compatibility equivalent (same NFKD) within the bounded table.
 pub fn compatibly_equivalent(a: &str, b: &str) -> bool {
-    a == b || to_nfkd(a) == to_nfkd(b)
+    a == b || decomposed_equivalent(a, b, true)
 }
 
 /// Counts-only normalization audit of a text.
@@ -1905,10 +1976,24 @@ pub fn truncate_to_width(
     ellipsis: &str,
     ambiguous: AmbiguousWidth,
 ) -> String {
-    if string_width(text, ambiguous) <= max_width {
+    // Exact width up to the limit (proof16: string_width's
+    // capped scan hid wide chars past 1M zero-width marks,
+    // returning over-limit text untruncated). Stops as
+    // soon as the limit is exceeded.
+    let width_up_to = |s: &str, limit: usize| {
+        let mut w = 0usize;
+        for c in s.chars() {
+            w = w.saturating_add(display_char_width(c, ambiguous));
+            if w > limit {
+                break;
+            }
+        }
+        w
+    };
+    if width_up_to(text, max_width) <= max_width {
         return text.to_string();
     }
-    let ell_w = string_width(ellipsis, ambiguous);
+    let ell_w = width_up_to(ellipsis, max_width);
     if ell_w > max_width {
         // Fit a prefix of the ellipsis itself.
         let mut out = String::new();
@@ -1939,6 +2024,12 @@ pub fn truncate_to_width(
         if w.saturating_add(cw) > budget {
             break;
         }
+        // Zero-width bloat guard: a hostile run of marks
+        // is one huge cluster of width 0; copying it made
+        // the "truncated" output as large as the input.
+        if out.len() + (next - off) > budget.saturating_mul(8) + 8192 {
+            break;
+        }
         out.push_str(&text[off..next]);
         w += cw;
         off = next;
@@ -1958,6 +2049,9 @@ pub enum Align {
 /// Pad `text` with `fill` (assumed width 1; a wide/zero fill is
 /// replaced by space) to exactly `width` columns. Text already
 /// at/over width is returned unchanged (never truncated here).
+/// `width` is clamped to [`MAX_LEAP15_CHARS`]: an unclamped
+/// hostile width overflowed the capacity arithmetic and then
+/// allocated without bound.
 pub fn pad_to_width(
     text: &str,
     width: usize,
@@ -1965,6 +2059,7 @@ pub fn pad_to_width(
     fill: char,
     ambiguous: AmbiguousWidth,
 ) -> String {
+    let width = width.min(MAX_LEAP15_CHARS);
     let w = string_width(text, ambiguous);
     if w >= width {
         return text.to_string();
@@ -2006,6 +2101,32 @@ pub fn align_columns_width(
     for row in rows {
         for (i, cell) in row.iter().take(cols).enumerate() {
             widths[i] = widths[i].max(string_width(cell, ambiguous));
+        }
+    }
+    // Padding budget: one hostile wide cell otherwise pads
+    // every missing/short cell in its column for every row
+    // (rows x cols x width output from a small input). Cap
+    // each column's pad width so total padded output stays
+    // bounded; cells themselves are never truncated. The
+    // separator gets the other half of the budget
+    // (proof16: rows x cols joins of a huge separator
+    // amplified a tiny input past the cap unchecked).
+    let mut separator = separator;
+    if !rows.is_empty() && cols > 0 {
+        let per_col = (MAX_ALIGN_OUTPUT_BYTES / 2 / rows.len() / cols).max(1);
+        for w in &mut widths {
+            *w = (*w).min(per_col);
+        }
+        if cols > 1 {
+            let joins = rows.len().saturating_mul(cols - 1);
+            let per_join = MAX_ALIGN_OUTPUT_BYTES / 2 / joins.max(1);
+            if separator.len() > per_join {
+                let mut end = per_join;
+                while end > 0 && !separator.is_char_boundary(end) {
+                    end -= 1;
+                }
+                separator = &separator[..end];
+            }
         }
     }
     rows.iter()
@@ -2360,6 +2481,28 @@ impl AhoCorasick {
             return Err("text too large for multi-pattern replace".to_string());
         }
         let report = self.search(text);
+        if report.truncated {
+            // Stored matches are capped; replacing only those
+            // would return Ok with the tail silently
+            // unreplaced.
+            return Err(
+                "too many matches for multi-pattern replace; narrow the patterns".to_string(),
+            );
+        }
+        // Budget the output before building it: matches x
+        // replacement length was an unbounded allocation.
+        let mut cursor = 0usize;
+        let mut budget = text.len();
+        for m in &report.matches {
+            if m.start < cursor {
+                continue;
+            }
+            budget = budget.saturating_add(replacements[m.pattern].len());
+            if budget > MAX_AC_REPLACE_BYTES {
+                return Err("multi-pattern replace output exceeds cap".to_string());
+            }
+            cursor = m.end;
+        }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         let mut made = 0usize;
@@ -2606,6 +2749,15 @@ pub fn idna_encode_label(label: &str) -> Result<String, String> {
     if normalized.starts_with('-') || normalized.ends_with('-') {
         return Err("label must not start or end with '-'".to_string());
     }
+    // Basic (ASCII) chars are copied verbatim into the
+    // A-label by punycode, so they must be LDH themselves
+    // (proof16: "a bé" encoded to an A-label with a space).
+    if normalized
+        .chars()
+        .any(|c| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '-'))
+    {
+        return Err("label contains non-LDH characters".to_string());
+    }
     let encoded = format!("xn--{}", punycode_encode(&normalized)?);
     if encoded.len() > 63 {
         return Err("encoded label exceeds 63 bytes".to_string());
@@ -2630,7 +2782,13 @@ fn validate_ldh_label(label: &str) -> Result<(), String> {
 /// round-trip, catching forged/non-canonical forms); other
 /// labels pass through after LDH validation.
 pub fn idna_decode_label(label: &str) -> Result<String, String> {
-    if let Some(rest) = label.strip_prefix("xn--") {
+    // DNS is case-insensitive: `XN--…` is the same A-label
+    // (proof16: it passed through undecoded).
+    let rest = label
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+        .map(|_| &label[4..]);
+    if let Some(rest) = rest {
         let decoded = punycode_decode(rest)?;
         if decoded.is_ascii() {
             return Err("xn-- label decodes to plain ASCII".to_string());
@@ -2670,6 +2828,14 @@ pub fn idna_encode_domain(domain: &str) -> Result<String, String> {
 }
 
 pub fn idna_decode_domain(domain: &str) -> Result<String, String> {
+    // Same 253-byte total cap as encode (proof16: decode
+    // returned over-long domains Ok). Checked up front so
+    // a hostile domain is refused before label work; the
+    // decoded form is no longer than the encoded form for
+    // A-labels, and plain labels pass through unchanged.
+    if domain.len() > 253 {
+        return Err("domain exceeds 253 bytes".to_string());
+    }
     let (body, root_dot) = match domain.strip_suffix('.') {
         Some(b) if !b.is_empty() => (b, "."),
         _ => (domain, ""),
@@ -2681,7 +2847,11 @@ pub fn idna_decode_domain(domain: &str) -> Result<String, String> {
     for label in body.split('.') {
         parts.push(idna_decode_label(label)?);
     }
-    Ok(format!("{}{}", parts.join("."), root_dot))
+    let out = format!("{}{}", parts.join("."), root_dot);
+    if out.len() > 253 {
+        return Err("domain exceeds 253 bytes".to_string());
+    }
+    Ok(out)
 }
 
 // ---- Percent-encoding ----------------------------------------------
@@ -3150,8 +3320,19 @@ impl BkTree {
 
 /// All strings obtained by deleting up to `depth` chars from
 /// `word` (including `word` itself at depth 0), deduplicated
-/// and sorted. Capped: depth clamped to 3, results to 4,096.
+/// and sorted. Capped: depth clamped to 3, results to 8,192
+/// (enough for every word/query the delete index accepts at
+/// depth 3: a 35-char query has 7,176 variants; the old 4,096
+/// cap silently dropped variants and broke the index's
+/// no-false-negatives guarantee, proof14).
+/// Words over 64 chars return only themselves: generating
+/// thousands of near-copies of a huge word was an unbounded
+/// allocation, and the indexes reject words over
+/// [`MAX_INDEX_WORD_CHARS`] anyway.
 pub fn deletion_variants(word: &str, depth: usize) -> Vec<String> {
+    if word.chars().take(65).count() > 64 {
+        return vec![word.to_string()];
+    }
     let depth = depth.min(3);
     let mut seen: HashSet<String> = HashSet::new();
     let mut frontier: Vec<String> = vec![word.to_string()];
@@ -3164,12 +3345,12 @@ pub fn deletion_variants(word: &str, depth: usize) -> Vec<String> {
                 let variant: String = chars[..i].iter().chain(&chars[i + 1..]).collect();
                 if seen.insert(variant.clone()) {
                     next.push(variant);
-                    if seen.len() >= 4_096 {
+                    if seen.len() >= 8_192 {
                         break;
                     }
                 }
             }
-            if seen.len() >= 4_096 {
+            if seen.len() >= 8_192 {
                 break;
             }
         }
@@ -3209,6 +3390,7 @@ impl DeleteIndex {
             max_depth,
         };
         let mut stats = IndexBuildStats::default();
+        let mut entries = 0usize;
         for word in words {
             if word.is_empty() {
                 stats.skipped_empty += 1;
@@ -3226,10 +3408,33 @@ impl DeleteIndex {
                 stats.skipped_over_cap += 1;
                 continue;
             }
+            // Estimate the variant count first (sum of
+            // binomial terms, capped like the generator) so
+            // over-budget words are skipped without paying
+            // to generate thousands of strings.
+            let n = word.chars().count();
+            let mut estimate = 1usize;
+            let mut term = 1usize;
+            for k in 1..=max_depth {
+                term = term * (n + 1 - k) / k;
+                estimate = estimate.saturating_add(term).min(8_192);
+            }
+            if entries.saturating_add(estimate) > MAX_INDEX_ENTRIES {
+                stats.skipped_over_cap += 1;
+                continue;
+            }
+            let variants = deletion_variants(word, max_depth);
+            if entries.saturating_add(variants.len()) > MAX_INDEX_ENTRIES {
+                // Aggregate entry budget (see the constant):
+                // reported as over-cap, never silently stored.
+                stats.skipped_over_cap += 1;
+                continue;
+            }
+            entries += variants.len();
             let id = index.words.len();
             index.words.push(word.to_string());
             index.word_set.insert(word.to_string());
-            for variant in deletion_variants(word, max_depth) {
+            for variant in variants {
                 index.map.entry(variant).or_default().push(id);
             }
             stats.inserted += 1;
@@ -3947,5 +4152,77 @@ mod tests {
         assert!(!width_report(secret, 4).summary().contains(secret));
         let ac = AhoCorasick::build(&[secret], AcOptions::default()).unwrap();
         assert!(!ac.search(secret).summary().contains(secret));
+    }
+
+    #[test]
+    fn proof6_pad_align_and_index_amplification_bounded() {
+        // Width arithmetic overflowed / allocated without cap.
+        let padded = pad_to_width("é", usize::MAX, Align::Left, ' ', AmbiguousWidth::Narrow);
+        assert_eq!(padded.chars().count(), MAX_LEAP15_CHARS);
+        // Missing cells were padded to a hostile column width
+        // for every row: output amplification.
+        let mut rows: Vec<Vec<String>> = vec![vec!["a".repeat(50_000); 64]];
+        rows.extend((0..19).map(|_| Vec::new()));
+        let out = align_columns_width(&rows, &[], " ", AmbiguousWidth::Narrow);
+        let total: usize = out.iter().map(|r| r.len()).sum();
+        assert!(total < 20 * 1024 * 1024, "aligned output {total} bytes");
+        // Deletion variants of a huge word copied it thousands
+        // of times; overlong words now return only themselves.
+        let huge = "a".repeat(100_000);
+        assert_eq!(deletion_variants(&huge, 3), vec![huge]);
+        // Index build had no aggregate entry budget: 300
+        // distinct 32-char words at depth 3 stored ~1.2M entries.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (b'a' + (state % 26) as u8) as char
+        };
+        let words: Vec<String> = (0..300)
+            .map(|_| (0..32).map(|_| next()).collect())
+            .collect();
+        let (index, stats) = DeleteIndex::build(words.iter().map(|w| w.as_str()), 3);
+        assert!(
+            index.entry_count() <= MAX_INDEX_ENTRIES,
+            "{}",
+            index.entry_count()
+        );
+        assert!(stats.skipped_over_cap > 0);
+    }
+
+    #[test]
+    fn proof6_ac_replace_all_not_silently_partial() {
+        // Past the stored-match cap the old code returned Ok
+        // with the tail unreplaced.
+        let ac = AhoCorasick::build(&["a"], AcOptions::default()).unwrap();
+        assert!(ac.replace_all(&"a".repeat(200_000), &["b"]).is_err());
+        // Replacement amplification had no output budget.
+        assert!(ac
+            .replace_all(&"a".repeat(1_000), &[&"x".repeat(20_000)])
+            .is_err());
+        let ok = ac.replace_all("aaa", &["b"]).unwrap();
+        assert_eq!(ok.output, "bbb");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_delete_index_radius3_no_false_negative() {
+        let word = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        let (index, stats) = DeleteIndex::build([word], 3);
+        assert_eq!(stats.inserted, 1);
+        let report = index.search("abcdefghijklmnopqrstuvwxyzABC", 3);
+        assert_eq!(report.total, 1, "hits {:?}", report.hits);
+        assert_eq!(report.hits[0].distance, 3);
+    }
+    #[test]
+    fn proof14_is_normalized_over_cap_fails_closed() {
+        let text = "e\u{301}".repeat(600_000);
+        assert!(!is_normalized(&text, NormForm::Nfc));
+        let text = "a".repeat(MAX_LEAP15_CHARS + 1);
+        assert!(!is_normalized(&text, NormForm::Nfc));
     }
 }

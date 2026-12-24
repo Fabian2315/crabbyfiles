@@ -38,6 +38,8 @@ fn make_prefix(root: &PathBuf) {
     std::fs::write(root.join("system.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::write(root.join("user.reg"), "WINE REGISTRY\n").unwrap();
     std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
 }
 
 fn fixture() -> Fixture {

@@ -23,9 +23,12 @@
 //! (`<home>/stage` + `<home>/install`).
 //!
 //! Free space is probed from the OS, never guessed: `statvfs(2)`
-//! `f_bavail` on Linux, `GetDiskFreeSpaceExW` (quota-aware
-//! free-available) on Windows. Other platforms (macOS today)
-//! return `None` and the verdict is [`SpaceVerdict::Unknown`]:
+//! `f_bavail` on Linux and macOS (Darwin's leading `statvfs`
+//! fields match the layout read here, same stance as
+//! crabby-core volumes; not yet run on a real Mac, owed),
+//! `GetDiskFreeSpaceExW` (quota-aware free-available) on
+//! Windows. Other platforms return `None` and the verdict is
+//! [`SpaceVerdict::Unknown`]:
 //! the plan says so, and the install proceeds — a write failure
 //! still surfaces as an honest I/O error — rather than blocking
 //! every install on a platform with no probe yet. A *known*
@@ -189,7 +192,7 @@ pub fn available_space_bytes(path: &Path) -> Option<u64> {
     available_space_bytes_existing(probe)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn available_space_bytes_existing(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -245,11 +248,10 @@ fn available_space_bytes_existing(path: &Path) -> Option<u64> {
     Some(avail)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn available_space_bytes_existing(_path: &Path) -> Option<u64> {
-    // macOS/other: no probe wired yet (Darwin's statvfs layout
-    // differs from Linux's and is unverified here), so the
-    // verdict stays honestly Unknown instead of guessing.
+    // Other platforms: no probe wired, so the verdict stays
+    // honestly Unknown instead of guessing.
     None
 }
 
@@ -340,8 +342,15 @@ mod tests {
             // Sanity only: a real probe, not a guessed constant.
             assert!(free > 0);
             // Nonexistent nested stage root probes its ancestor.
+            // Free space is live: other processes write between
+            // probes, so compare within a small tolerance, not
+            // exact equality (CI flaked on a 4 KiB drift).
             let nested = dir.join("crabby-store-preflight-nonexistent").join("stage");
-            assert_eq!(available_space_bytes(&nested), Some(free));
+            let nested_free = available_space_bytes(&nested).expect("ancestor volume probes");
+            assert!(
+                nested_free.abs_diff(free) <= 64 * 1024 * 1024,
+                "nested probe {nested_free} vs direct {free}"
+            );
             // A tiny requirement fits; an impossible one blocks.
             assert!(!check_space_for(&dir, 1).blocks());
             assert!(check_space_for(&dir, u64::MAX).blocks());

@@ -1,7 +1,7 @@
 //! Preview + metadata extraction (std only, parsers written from spec).
 //!
 //! - EXIF in JPEG APP1/TIFF: make, model, datetime, GPS coordinates.
-//! - ID3v2 (2.3/2.4) and FLAC/Vorbis-comment audio tags.
+//! - ID3v2 (2.2/2.3/2.4) and FLAC/Vorbis-comment audio tags.
 //! - PDF info dictionary basics (title/author/producer/dates, page count).
 //! - Text preview with UTF-8 / UTF-16 encoding detection.
 //! - Hex preview.
@@ -380,40 +380,15 @@ fn decode_utf16(bytes: &[u8], le: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Parse ID3v2.3 / ID3v2.4 tags.
+/// Parse ID3v2.2 / ID3v2.3 / ID3v2.4 tags. Frame walking
+/// (v2.2 id mapping, unsynchronisation, extended headers,
+/// footers) is shared with the writable parser in
+/// [`crate::properties`], in its lenient form because the
+/// preview pane reads only the leading bytes of a file.
 pub fn parse_id3v2(data: &[u8]) -> Option<Metadata> {
-    if !data.starts_with(b"ID3") || data.len() < 10 {
-        return None;
-    }
-    let major = data[3];
-    if major != 3 && major != 4 {
-        return None;
-    }
-    let tag_size = ((data[6] as usize & 0x7F) << 21)
-        | ((data[7] as usize & 0x7F) << 14)
-        | ((data[8] as usize & 0x7F) << 7)
-        | (data[9] as usize & 0x7F);
-    let end = (10 + tag_size).min(data.len());
+    let frames = crate::properties::id3_frames_lenient(data)?;
     let mut meta = Metadata::new("Audio");
-    let mut pos = 10usize;
-    while pos + 10 <= end {
-        let id = &data[pos..pos + 4];
-        if id[0] == 0 {
-            break; // padding
-        }
-        let size = if major == 4 {
-            ((data[pos + 4] as usize & 0x7F) << 21)
-                | ((data[pos + 5] as usize & 0x7F) << 14)
-                | ((data[pos + 6] as usize & 0x7F) << 7)
-                | (data[pos + 7] as usize & 0x7F)
-        } else {
-            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                as usize
-        };
-        let body = match data.get(pos + 10..pos + 10 + size) {
-            Some(b) => b,
-            None => break,
-        };
+    for (id, body) in &frames {
         let label = match id {
             b"TIT2" => Some("Title"),
             b"TPE1" => Some("Artist"),
@@ -427,7 +402,6 @@ pub fn parse_id3v2(data: &[u8]) -> Option<Metadata> {
         if let Some(label) = label {
             meta.push(label, decode_id3_text(body));
         }
-        pos += 10 + size;
     }
     Some(meta)
 }
@@ -550,8 +524,11 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 }
 
 fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
+    // Last occurrence wins: incremental updates append a revised
+    // info dictionary, and the newest revision is authoritative.
     let key = key.as_bytes();
     let mut from = 0;
+    let mut found: Option<String> = None;
     while let Some(rel) = find_subslice(&data[from..], key) {
         let mut i = from + rel + key.len();
         // Key must not continue as a longer name (e.g. /TitleX).
@@ -602,19 +579,27 @@ fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
                     }
                     i += 1;
                 }
-                return Some(decode_pdf_text(&out));
+                found = Some(decode_pdf_text(&out));
+                from = i;
             }
             Some(b'<') if data.get(i + 1) != Some(&b'<') => {
                 let start = i + 1;
-                let end = data[start..].iter().position(|&b| b == b'>')? + start;
+                let Some(end) = data[start..].iter().position(|&b| b == b'>') else {
+                    break;
+                };
+                let end = end + start;
                 let hex: Vec<u8> = data[start..end]
                     .iter()
                     .copied()
                     .filter(|b| !b.is_ascii_whitespace())
                     .collect();
                 let mut bytes = Vec::new();
+                let mut valid = true;
                 for pair in hex.chunks(2) {
-                    let s = std::str::from_utf8(pair).ok()?;
+                    let Ok(s) = std::str::from_utf8(pair) else {
+                        valid = false;
+                        break;
+                    };
                     let padded;
                     let s = if s.len() == 1 {
                         padded = format!("{s}0");
@@ -622,9 +607,18 @@ fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
                     } else {
                         s
                     };
-                    bytes.push(u8::from_str_radix(s, 16).ok()?);
+                    match u8::from_str_radix(s, 16) {
+                        Ok(b) => bytes.push(b),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
                 }
-                return Some(decode_pdf_text(&bytes));
+                if valid {
+                    found = Some(decode_pdf_text(&bytes));
+                }
+                from = end + 1;
             }
             _ => {
                 from = i;
@@ -632,7 +626,7 @@ fn pdf_string_value(data: &[u8], key: &str) -> Option<String> {
             }
         }
     }
-    None
+    found
 }
 
 fn decode_pdf_text(bytes: &[u8]) -> String {
@@ -2482,6 +2476,9 @@ pub fn ogg_metadata(data: &[u8]) -> Option<Metadata> {
     } else if find_subslice(head, b"\x80theora").is_some() {
         meta.kind = "Theora video";
     }
+    for (field, value) in crate::properties::ogg_comment_fields(data) {
+        meta.push(field.label(), value);
+    }
     Some(meta)
 }
 
@@ -3718,6 +3715,15 @@ mod tests {
         assert_eq!(meta.get("Author"), Some("Bob"));
         assert_eq!(meta.get("Producer"), Some("Crabby"));
         assert_eq!(meta.get("Pages"), Some("2"));
+        // Incremental update: appended revised info wins.
+        let mut revised = pdf.to_vec();
+        revised.extend_from_slice(
+            b"\n3 1 obj << /Title (Revised) /Author <FEFF004300610074> >> endobj\n%%EOF",
+        );
+        let meta = parse_pdf(&revised);
+        assert_eq!(meta.get("Title"), Some("Revised"));
+        assert_eq!(meta.get("Author"), Some("Cat"));
+        assert_eq!(meta.get("Producer"), Some("Crabby"));
     }
 
     #[test]

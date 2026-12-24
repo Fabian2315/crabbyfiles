@@ -17,7 +17,9 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress|bundle|rotate picks the rendered state,
+//!     backup-progress|bundle|manage-keys|manage-shared|
+//!     manage-orch|rotate|timeline|shared|orchestration|
+//!     service|verify-schedule picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -53,6 +55,18 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+
+/// Canonical GUI action index (chief0025): action ids are
+/// generated as `job:<n>` with plain decimal, so `job:+1` /
+/// `job:01` are second spellings of one action and refuse,
+/// matching the canonical numerics everywhere else.
+fn parse_action_index(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
 const GREEN: Color = Color::rgb(0x1e, 0x9e, 0x63);
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -439,11 +453,102 @@ struct BackupTask {
 
 /// Status suffix naming the auto-sign key (Leap-25), empty
 /// when the job does not auto-sign.
+fn resumed_suffix(report: &RunReport) -> String {
+    match &report.resumed_from_snapshot_id {
+        Some(id) => format!(
+            "; resumed interrupted backup {id}: {} file(s) ({} bytes) reused from checkpoint",
+            report.resumed_files, report.resumed_bytes
+        ),
+        None => String::new(),
+    }
+}
+
 fn signed_suffix(report: &RunReport) -> String {
     match &report.signed_key_id {
         Some(id) => format!("; manifest signed (key {id})"),
         None => String::new(),
     }
+}
+
+/// Localized Leap-29 compression suffix, empty when this run
+/// stored no compressible new chunk.
+fn compression_suffix(locale: &BackupLocale, report: &RunReport) -> String {
+    if report.compression_saved_bytes == 0 {
+        return String::new();
+    }
+    format!(
+        "; {}",
+        tr(
+            locale,
+            "status.compression_saved",
+            &[
+                ("saved", &human_bytes(report.compression_saved_bytes)),
+                ("stored", &human_bytes(report.stored_chunk_bytes)),
+            ],
+        )
+    )
+}
+
+fn compression_suffix_en(report: &RunReport) -> String {
+    if report.compression_saved_bytes == 0 {
+        String::new()
+    } else {
+        format!(
+            "; chunk compression saved {}; new chunks stored as {}",
+            human_bytes(report.compression_saved_bytes),
+            human_bytes(report.stored_chunk_bytes)
+        )
+    }
+}
+
+/// Manage dialog tabs (Leap-26): signing-key custody,
+/// cross-job shared store, and orchestration waves — the
+/// three GUI surfaces Leap-25 left owed, in one modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManageTab {
+    Keys,
+    Shared,
+    Orchestration,
+}
+
+/// A manage action planned and awaiting its confirming
+/// second press, bound to exactly what was reviewed (job +
+/// new seed path, or a plan fingerprint). Any path/tab/job
+/// change discards it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManagePending {
+    Rotate {
+        job_id: String,
+        new_path: String,
+    },
+    SharedMigrate {
+        path: String,
+        fingerprint: String,
+        retire: bool,
+    },
+    SharedGc {
+        path: String,
+        fingerprint: String,
+    },
+    OrchRun {
+        fingerprint: String,
+    },
+}
+
+/// A reviewed shared-store plan awaiting its confirming
+/// second press, bound to the exact path (and retire choice)
+/// it was planned for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SharedPending {
+    Migrate {
+        path: String,
+        fingerprint: String,
+        retire: bool,
+    },
+    Gc {
+        path: String,
+        fingerprint: String,
+    },
 }
 
 struct App {
@@ -459,6 +564,10 @@ struct App {
     status: String,
     dialog: bool,
     health_dialog: bool,
+    /// Leap-40: health-dialog line scroll (wheel /
+    /// PageUp / PageDown); sections past the fold stay
+    /// reachable instead of truncated.
+    health_scroll: usize,
     policy: ConflictPolicy,
     /// Real demo snapshot (temp folder), once the user runs one.
     demo_snapshot: Option<PathBuf>,
@@ -478,6 +587,14 @@ struct App {
     /// (bundle path, plan). Cleared when the path text or the
     /// selected job changes; execution re-inspects fresh.
     bundle_pending_import: Option<(String, BundleImportPlan)>,
+    /// Manage dialog (Leap-26): key rotation ceremony,
+    /// shared-store migration/GC, orchestration plan/run.
+    manage_dialog: bool,
+    manage_tab: ManageTab,
+    manage_path: String,
+    manage_note: String,
+    manage_pending: Option<ManagePending>,
+    manage_retire: bool,
     /// Signing-key rotation dialog (Swoop-D): generate or
     /// point at a new seed file, plan, then confirm exactly
     /// that plan's fingerprint (CLI parity).
@@ -485,6 +602,131 @@ struct App {
     rotate_path: String,
     rotate_note: String,
     rotate_pending: Option<(String, String)>,
+    /// Cross-snapshot timeline dialog (Leap-27 GUI wiring of
+    /// the Leap-4..7 timeline engine): read-only report over
+    /// the selected job's snapshots, with an optional
+    /// file-history path. Nothing is restored from here.
+    timeline_dialog: bool,
+    timeline_file: String,
+    /// Shared chunk-store dialog (Leap-29 GUI wiring of the
+    /// Leap-20/21 engine): plan migration / plan GC over all
+    /// loaded jobs, then confirm exactly that fingerprint.
+    shared_dialog: bool,
+    shared_path: String,
+    shared_note: String,
+    shared_retire: bool,
+    shared_pending: Option<SharedPending>,
+    /// Orchestration dialog (Leap-30 GUI wiring of the
+    /// Leap-19/22 planner): wave plan over all loaded jobs,
+    /// parallel stepper, failure-policy toggle, what-if
+    /// simulation for the selected job, and a two-step
+    /// confirmed tick for real jobs only.
+    orch_dialog: bool,
+    orch_parallel: usize,
+    orch_run_dependents: bool,
+    orch_simulate: bool,
+    orch_pending_run: Option<String>,
+    orch_note: String,
+    /// OS service plan dialog (Leap-31 GUI wiring of the
+    /// Leap-19 planner): scheduler kind + tick interval
+    /// cycle, generated files/steps shown, nothing written
+    /// or installed from here.
+    service_dialog: bool,
+    /// Verification schedule dialog (Leap-33): schedule
+    /// cycle + two-step verify-latest-and-record over the
+    /// selected job's persisted integrity history. Demo
+    /// jobs show a labelled in-memory preview and refuse.
+    verify_dialog: bool,
+    verify_demo: bool,
+    verify_pending_record: bool,
+    verify_note: String,
+    /// Recovery-kit dialog (Leap-34): printable summary
+    /// of the selected job's recorded kit plan, escrow
+    /// cycle + two-step re-record. Demo jobs show a
+    /// labelled in-memory preview and refuse. The GUI
+    /// never accepts secret material; first recording
+    /// with a fingerprint is CLI/agent.
+    kit_dialog: bool,
+    kit_demo: bool,
+    kit_escrow_idx: usize,
+    kit_pending_record: bool,
+    kit_note: String,
+    /// Transfer-window dialog (Leap-35): preset cycle +
+    /// two-step record over the selected job's policy.
+    /// Demo jobs show a labelled in-memory preview and
+    /// refuse. Assessment only; daemon enforcement owed.
+    window_dialog: bool,
+    window_demo: bool,
+    window_preset_idx: usize,
+    window_pending_record: bool,
+    window_note: String,
+    /// Stated-zone daemon tick (Leap-36) in the service
+    /// dialog: two-step confirmed run; demo jobs refuse.
+    zone_tick_pending: bool,
+    zone_tick_note: String,
+    /// Target health (Leap-36) in the health dialog:
+    /// two-step local probe of the selected job's
+    /// destination; demo jobs show the labelled fixture.
+    target_pending: bool,
+    target_note: String,
+    /// Job templates (Leap-37) in the health dialog:
+    /// two-step clone of the selected job; demo refuses.
+    template_pending: bool,
+    template_note: String,
+    /// Backup sets (Leap-38) in the health dialog:
+    /// two-step record of the selected job as a portable
+    /// set; demo refuses.
+    set_pending: bool,
+    set_note: String,
+    /// Alternate-location restore (Leap-39) in the health
+    /// dialog: two-step record of a remap plan for the
+    /// selected job; demo refuses, restores nothing.
+    remap_pending: bool,
+    remap_note: String,
+    /// Job dependency order (Leap-39) in the health
+    /// dialog: two-step record of the selected job as a
+    /// graph node; demo refuses, runs nothing.
+    deps_pending: bool,
+    deps_note: String,
+    /// Job hooks (Leap-40) in the health dialog: two-step
+    /// record of a pre-job hook; demo refuses, runs nothing.
+    hooks_pending: bool,
+    hooks_note: String,
+    /// Media rotation (Leap-40) in the health dialog:
+    /// two-step record of one media item; demo refuses.
+    media_pending: bool,
+    media_note: String,
+    /// Encryption audit (Leap-41) in the health dialog:
+    /// two-step record of posture for the selected job;
+    /// demo refuses, no key material accepted.
+    audit_pending: bool,
+    audit_note: String,
+    /// Restore tags/pins (Leap-42) in the health dialog:
+    /// two-step pin record; demo refuses.
+    tags_pending: bool,
+    tags_note: String,
+    /// Job priority/queue (Leap-42) in the health dialog:
+    /// two-step priority record; demo refuses.
+    priority_pending: bool,
+    priority_note: String,
+    /// Job health scoring (Leap-44) in the health
+    /// dialog: two-step health record; demo refuses.
+    job_health_pending: bool,
+    job_health_note: String,
+    /// Restore-point comparison (Leap-45) in the health
+    /// dialog: two-step compare record; demo refuses.
+    restore_compare_pending: bool,
+    restore_compare_note: String,
+    /// Notification rules (Leap-46) in the health
+    /// dialog: two-step rule record; demo refuses.
+    notification_rules_pending: bool,
+    notification_rules_note: String,
+    catalog_search_pending: bool,
+    catalog_search_note: String,
+    service_kind_idx: usize,
+    service_interval_idx: usize,
+    /// Stated zone for the local due lines (Leap-32).
+    service_zone_idx: usize,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -559,6 +801,7 @@ impl App {
             status,
             dialog: false,
             health_dialog: false,
+            health_scroll: 0,
             policy: ConflictPolicy::KeepBoth,
             demo_snapshot: None,
             demo_summary: None,
@@ -567,10 +810,77 @@ impl App {
             bundle_path: String::new(),
             bundle_note: String::new(),
             bundle_pending_import: None,
+            manage_dialog: false,
+            manage_tab: ManageTab::Keys,
+            manage_path: String::new(),
+            manage_note: String::new(),
+            manage_pending: None,
+            manage_retire: false,
             rotate_dialog: false,
             rotate_path: String::new(),
             rotate_note: String::new(),
             rotate_pending: None,
+            timeline_dialog: false,
+            timeline_file: String::new(),
+            shared_dialog: false,
+            shared_path: String::new(),
+            shared_note: String::new(),
+            shared_retire: false,
+            shared_pending: None,
+            orch_dialog: false,
+            orch_parallel: 2,
+            orch_run_dependents: false,
+            orch_simulate: false,
+            orch_pending_run: None,
+            orch_note: String::new(),
+            service_dialog: false,
+            verify_dialog: false,
+            verify_demo: false,
+            verify_pending_record: false,
+            verify_note: String::new(),
+            kit_dialog: false,
+            kit_demo: false,
+            kit_escrow_idx: 0,
+            kit_pending_record: false,
+            kit_note: String::new(),
+            window_dialog: false,
+            window_demo: false,
+            window_preset_idx: 0,
+            window_pending_record: false,
+            window_note: String::new(),
+            zone_tick_pending: false,
+            zone_tick_note: String::new(),
+            target_pending: false,
+            target_note: String::new(),
+            template_pending: false,
+            template_note: String::new(),
+            set_pending: false,
+            set_note: String::new(),
+            remap_pending: false,
+            remap_note: String::new(),
+            deps_pending: false,
+            deps_note: String::new(),
+            hooks_pending: false,
+            hooks_note: String::new(),
+            media_pending: false,
+            media_note: String::new(),
+            audit_pending: false,
+            audit_note: String::new(),
+            tags_pending: false,
+            tags_note: String::new(),
+            priority_pending: false,
+            priority_note: String::new(),
+            job_health_pending: false,
+            job_health_note: String::new(),
+            restore_compare_pending: false,
+            restore_compare_note: String::new(),
+            notification_rules_pending: false,
+            notification_rules_note: String::new(),
+            catalog_search_pending: false,
+            catalog_search_note: String::new(),
+            service_kind_idx: 0,
+            service_interval_idx: 1,
+            service_zone_idx: 0,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -620,6 +930,7 @@ impl App {
         // selection discards it rather than confirming blind.
         self.pending_repair = None;
         self.bundle_pending_import = None;
+        self.manage_pending = None;
         self.ensure_selected_visible();
     }
 
@@ -916,6 +1227,7 @@ impl App {
                             ("empty", &report.empty_dirs.to_string()),
                             ("links", &report.symlinks.to_string()),
                             ("diff", &report.diff.summary()),
+                            ("compression", &compression_suffix(&self.locale, &report)),
                         ],
                     );
                     self.demo_summary = Some(format!(
@@ -937,6 +1249,7 @@ impl App {
                             ("empty", &report.empty_dirs.to_string()),
                             ("links", &report.symlinks.to_string()),
                             ("diff", &report.diff.summary()),
+                            ("compression", &compression_suffix(&self.locale, &report)),
                         ],
                     ) + &signed_suffix(&report);
                     self.refresh_real();
@@ -1089,6 +1402,94 @@ impl App {
             );
             return;
         }
+        if self.manage_dialog {
+            let d = manage_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "manage-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.manage_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            for (i, (tab, key)) in [
+                (ManageTab::Keys, "manage.tab_keys"),
+                (ManageTab::Shared, "manage.tab_shared"),
+                (ManageTab::Orchestration, "manage.tab_orch"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                self.hits.push_semantic(
+                    manage_tab_rects(d)[i],
+                    format!(
+                        "manage-tab:{}",
+                        match tab {
+                            ManageTab::Keys => "keys",
+                            ManageTab::Shared => "shared",
+                            ManageTab::Orchestration => "orch",
+                        }
+                    ),
+                    HitMeta::button(tr(&self.locale, key, &[]))
+                        .role(ui::Role::RadioButton)
+                        .group(tr(&self.locale, "dialog.manage_title", &[]))
+                        .selected(self.manage_tab == *tab)
+                        .checked(self.manage_tab == *tab),
+                );
+            }
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 104.0, d.width() - 48.0, 64.0),
+                "manage-summary",
+                HitMeta::button(self.manage_summary())
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            if self.manage_tab != ManageTab::Orchestration {
+                self.hits.push_semantic(
+                    manage_field_rect(d),
+                    "manage-path",
+                    HitMeta::button(format!(
+                        "{}: {}",
+                        tr(
+                            &self.locale,
+                            if self.manage_tab == ManageTab::Keys {
+                                "manage.path_key"
+                            } else {
+                                "manage.path_shared"
+                            },
+                            &[]
+                        ),
+                        self.manage_path
+                    ))
+                    .role(ui::Role::TextField),
+                );
+            }
+            if !self.manage_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 268.0, d.width() - 48.0, 150.0),
+                    "manage-note",
+                    HitMeta::button(self.manage_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = manage_button_rects(d);
+            for (i, label) in self.manage_action_labels().iter().enumerate() {
+                let meta = HitMeta::button(label.clone());
+                let meta = if self.manage_tab == ManageTab::Shared && i == 2 {
+                    meta.role(ui::Role::CheckBox).checked(self.manage_retire)
+                } else {
+                    meta
+                };
+                self.hits
+                    .push_semantic(rects[i], format!("manage-action:{i}"), meta);
+            }
+            self.hits.push_semantic(
+                rects[3],
+                "manage-close",
+                HitMeta::button(tr(&self.locale, "action.close", &[])).shortcut("Esc"),
+            );
+            return;
+        }
         if self.bundle_dialog {
             let d = bundle_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -1220,6 +1621,436 @@ impl App {
             }
             return;
         }
+        if self.timeline_dialog {
+            let d = timeline_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "timeline-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.timeline_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            let summary = self.timeline_lines().join("; ");
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 430.0).max(24.0),
+                ),
+                "timeline-summary",
+                HitMeta::button(tr(
+                    &self.locale,
+                    "a11y.timeline_summary",
+                    &[("summary", &summary)],
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                timeline_field_rect(d),
+                "timeline-file",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "timeline.file_label", &[]),
+                    self.timeline_file
+                ))
+                .role(ui::Role::TextField),
+            );
+            let (candidates, _total) = self.timeline_candidates();
+            for (i, rect) in timeline_picker_rects(d, candidates.len())
+                .into_iter()
+                .enumerate()
+            {
+                let path = &candidates[i];
+                self.hits.push_semantic(
+                    rect,
+                    format!("timeline-pick:{i}"),
+                    HitMeta::button(tr(&self.locale, "a11y.timeline_pick", &[("path", path)]))
+                        .role(ui::Role::ListItem)
+                        .group(tr(&self.locale, "timeline.pick_label", &[]))
+                        .selected(path == self.timeline_file.trim()),
+                );
+            }
+            let (refresh, close) = timeline_button_rects(d);
+            self.hits.push_semantic(
+                refresh,
+                "timeline-refresh",
+                HitMeta::button(tr(&self.locale, "timeline.refresh", &[])),
+            );
+            self.hits.push_semantic(
+                close,
+                "timeline-close",
+                HitMeta::button(tr(&self.locale, "a11y.close_timeline", &[])).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.orch_dialog {
+            let d = orch_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "orch-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.orch_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 250.0),
+                "orch-summary",
+                HitMeta::button(self.orch_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = orch_button_rects(d);
+            let run_key = if self.orch_pending_run.is_some() {
+                "orch.run_confirm"
+            } else {
+                "orch.run"
+            };
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "orch-parallel",
+                    tr(
+                        &self.locale,
+                        "orch.parallel",
+                        &[("count", &self.orch_parallel.to_string())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "orch-failure",
+                    tr(
+                        &self.locale,
+                        if self.orch_run_dependents {
+                            "orch.failure_run"
+                        } else {
+                            "orch.failure_skip"
+                        },
+                        &[],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "orch-simulate",
+                    tr(&self.locale, "orch.simulate", &[]),
+                ),
+                (rects[3], "orch-run", tr(&self.locale, run_key, &[])),
+                (
+                    rects[4],
+                    "orch-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "orch-close" {
+                    meta.shortcut("Esc")
+                } else if id == "orch-simulate" {
+                    meta.role(ui::Role::CheckBox).checked(self.orch_simulate)
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
+        if self.verify_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "verify-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.verify_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "verify-summary",
+                HitMeta::button(self.verify_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = verify_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "verify-cycle",
+                    tr(
+                        &self.locale,
+                        "verify.cycle",
+                        &[("schedule", &self.verify_schedule_label())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "verify-record",
+                    tr(
+                        &self.locale,
+                        if self.verify_pending_record {
+                            "verify.record_confirm"
+                        } else {
+                            "verify.record"
+                        },
+                        &[],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "verify-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "verify-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
+        if self.kit_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "kit-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.kit_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "kit-summary",
+                HitMeta::button(self.kit_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = verify_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "kit-escrow",
+                    tr(
+                        &self.locale,
+                        "kit.escrow",
+                        &[("escrow", self.kit_escrow().token())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "kit-record",
+                    tr(
+                        &self.locale,
+                        if self.kit_pending_record {
+                            "kit.record_confirm"
+                        } else {
+                            "kit.record"
+                        },
+                        &[],
+                    ),
+                ),
+                (rects[2], "kit-close", tr(&self.locale, "action.close", &[])),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "kit-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
+        if self.window_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "window-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.window_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "window-summary",
+                HitMeta::button(self.window_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = verify_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "window-cycle",
+                    tr(
+                        &self.locale,
+                        "window.cycle",
+                        &[("preset", self.window_preset_label())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "window-record",
+                    tr(
+                        &self.locale,
+                        if self.window_pending_record {
+                            "window.record_confirm"
+                        } else {
+                            "window.record"
+                        },
+                        &[],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "window-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "window-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
+        if self.service_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "service-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.service_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "service-summary",
+                HitMeta::button(self.service_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = service_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "service-kind",
+                    tr(
+                        &self.locale,
+                        "service.kind",
+                        &[("kind", self.service_kind().label())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "service-interval",
+                    tr(
+                        &self.locale,
+                        "service.interval",
+                        &[("secs", &self.service_interval().to_string())],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "service-zone",
+                    tr(
+                        &self.locale,
+                        "service.zone",
+                        &[("zone", self.service_zone_short())],
+                    ),
+                ),
+                (
+                    rects[3],
+                    "service-zone-run",
+                    tr(&self.locale, "service.zone_run", &[]),
+                ),
+                (
+                    rects[4],
+                    "service-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "service-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
+        if self.shared_dialog {
+            let d = shared_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "shared-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.shared_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 84.0),
+                "shared-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.shared_jobs_line(),
+                    tr(&self.locale, "shared.note", &[])
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                shared_field_rect(d),
+                "shared-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "shared.path_label", &[]),
+                    self.shared_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            self.hits.push_semantic(
+                shared_retire_rect(d),
+                "shared-retire",
+                HitMeta::button(tr(&self.locale, "shared.retire", &[]))
+                    .role(ui::Role::CheckBox)
+                    .checked(self.shared_retire),
+            );
+            if !self.shared_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 262.0, d.width() - 48.0, 76.0),
+                    "shared-note",
+                    HitMeta::button(self.shared_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = shared_button_rects(d);
+            let (plan_key, gc_key) = match &self.shared_pending {
+                Some(SharedPending::Migrate { .. }) => ("shared.confirm", "shared.gc_plan"),
+                Some(SharedPending::Gc { .. }) => ("shared.plan", "shared.gc_confirm"),
+                None => ("shared.plan", "shared.gc_plan"),
+            };
+            for (rect, id, key) in [
+                (rects[0], "shared-plan", plan_key),
+                (rects[1], "shared-gc", gc_key),
+                (rects[2], "shared-close", "action.close"),
+            ] {
+                let meta = HitMeta::button(tr(&self.locale, key, &[]));
+                let meta = if id == "shared-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.health_dialog {
             let d = health_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1245,6 +2076,76 @@ impl App {
                 ))
                 .role(ui::Role::Label)
                 .disabled(true),
+            );
+            self.hits.push_semantic(
+                health_target_rect(d),
+                "health-target-check",
+                HitMeta::button(tr(&self.locale, "health.target_check", &[])),
+            );
+            self.hits.push_semantic(
+                health_template_rect(d),
+                "health-template-clone",
+                HitMeta::button(tr(&self.locale, "health.template_clone", &[])),
+            );
+            self.hits.push_semantic(
+                health_set_rect(d),
+                "health-set-export",
+                HitMeta::button(tr(&self.locale, "health.set_export", &[])),
+            );
+            self.hits.push_semantic(
+                health_remap_rect(d),
+                "health-remap-record",
+                HitMeta::button(tr(&self.locale, "health.remap_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_deps_rect(d),
+                "health-deps-record",
+                HitMeta::button(tr(&self.locale, "health.deps_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_hooks_rect(d),
+                "health-hooks-record",
+                HitMeta::button(tr(&self.locale, "health.hooks_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_media_rect(d),
+                "health-media-record",
+                HitMeta::button(tr(&self.locale, "health.media_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_audit_rect(d),
+                "health-audit-record",
+                HitMeta::button(tr(&self.locale, "health.audit_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_tags_rect(d),
+                "health-tags-record",
+                HitMeta::button(tr(&self.locale, "health.tags_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_priority_rect(d),
+                "health-priority-record",
+                HitMeta::button(tr(&self.locale, "health.priority_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_job_health_rect(d),
+                "health-job-health-record",
+                HitMeta::button(tr(&self.locale, "health.job_health_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_restore_compare_rect(d),
+                "health-restore-compare-record",
+                HitMeta::button(tr(&self.locale, "health.restore_compare_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_notification_rules_rect(d),
+                "health-notification-rules-record",
+                HitMeta::button(tr(&self.locale, "health.notification_rules_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_catalog_search_rect(d),
+                "health-catalog-search-record",
+                HitMeta::button(tr(&self.locale, "health.catalog_search_record", &[])),
             );
             self.hits.push_semantic(
                 health_close_rect(d),
@@ -1455,6 +2356,41 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.rotate_key", &[])).access_key('k'),
         );
         self.hits.push_semantic(
+            l.timeline_btn,
+            "timeline-open",
+            HitMeta::button(tr(&self.locale, "action.timeline", &[])).access_key('t'),
+        );
+        self.hits.push_semantic(
+            l.shared_btn,
+            "shared-open",
+            HitMeta::button(tr(&self.locale, "action.shared_store", &[])).access_key('s'),
+        );
+        self.hits.push_semantic(
+            l.orch_btn,
+            "orch-open",
+            HitMeta::button(tr(&self.locale, "action.orchestration", &[])).access_key('o'),
+        );
+        self.hits.push_semantic(
+            l.verify_sched_btn,
+            "verify-open",
+            HitMeta::button(tr(&self.locale, "action.verify_schedule", &[])),
+        );
+        self.hits.push_semantic(
+            l.kit_btn,
+            "kit-open",
+            HitMeta::button(tr(&self.locale, "action.recovery_kit", &[])),
+        );
+        self.hits.push_semantic(
+            l.window_btn,
+            "window-open",
+            HitMeta::button(tr(&self.locale, "action.transfer_window", &[])),
+        );
+        self.hits.push_semantic(
+            l.service_btn,
+            "service-open",
+            HitMeta::button(tr(&self.locale, "action.service", &[])).access_key('p'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1494,6 +2430,11 @@ impl App {
                 &[],
             ))
             .access_key('x'),
+        );
+        self.hits.push_semantic(
+            l.manage_btn,
+            "manage-open",
+            HitMeta::button(tr(&self.locale, "action.manage", &[])).access_key('m'),
         );
         if self.backup_task.is_some() {
             let progress = &self.backup_task.as_ref().unwrap().progress;
@@ -1598,6 +2539,7 @@ impl App {
             }
             "health-open" => {
                 self.health_dialog = true;
+                self.health_scroll = 0;
                 self.status = tr(&self.locale, "status.health_open", &[]);
                 self.pending_focus = Some("health-close".into());
             }
@@ -1615,13 +2557,47 @@ impl App {
             }
             "health-close" => {
                 self.health_dialog = false;
+                self.target_pending = false;
+                self.template_pending = false;
+                self.set_pending = false;
+                self.remap_pending = false;
+                self.deps_pending = false;
+                self.hooks_pending = false;
+                self.media_pending = false;
+                self.audit_pending = false;
+                self.tags_pending = false;
+                self.priority_pending = false;
+                self.job_health_pending = false;
+                self.restore_compare_pending = false;
+                self.notification_rules_pending = false;
+                self.catalog_search_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
+            "health-target-check" => self.target_check_action(),
+            "health-template-clone" => self.template_clone_action(),
+            "health-set-export" => self.set_export_action(),
+            "health-remap-record" => self.remap_record_action(),
+            "health-deps-record" => self.deps_record_action(),
+            "health-hooks-record" => self.hooks_record_action(),
+            "health-media-record" => self.media_record_action(),
+            "health-audit-record" => self.audit_record_action(),
+            "health-tags-record" => self.tags_record_action(),
+            "health-priority-record" => self.priority_record_action(),
+            "health-job-health-record" => self.job_health_record_action(),
+            "health-restore-compare-record" => self.restore_compare_record_action(),
+            "health-notification-rules-record" => self.notification_rules_record_action(),
+            "health-catalog-search-record" => self.catalog_search_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
                 self.bundle_pending_import = None;
                 self.pending_focus = Some("bundle-open".into());
+            }
+            "manage-open" => self.open_manage(),
+            "manage-close" => {
+                self.manage_dialog = false;
+                self.manage_pending = None;
+                self.pending_focus = Some("manage-open".into());
             }
             "bundle-export" => self.bundle_export(),
             "bundle-inspect" => self.bundle_inspect(),
@@ -1635,6 +2611,107 @@ impl App {
             "rotate-generate" => self.rotate_generate(),
             "rotate-plan" => self.rotate_plan_action(),
             "rotate-confirm" => self.rotate_confirm_action(),
+            "timeline-open" => self.open_timeline(),
+            "timeline-close" => {
+                self.timeline_dialog = false;
+                self.pending_focus = Some("timeline-open".into());
+            }
+            _ if id.starts_with("timeline-pick:") => {
+                if let Some(i) = parse_action_index(&id["timeline-pick:".len()..]) {
+                    let (candidates, _) = self.timeline_candidates();
+                    if let Some(path) = candidates.get(i) {
+                        self.timeline_file = path.clone();
+                        self.status = tr(&self.locale, "status.timeline_picked", &[("path", path)]);
+                        self.pending_focus = Some("timeline-file".into());
+                    }
+                }
+            }
+            "orch-open" => self.open_orch(),
+            "orch-close" => {
+                self.orch_dialog = false;
+                self.orch_pending_run = None;
+                self.pending_focus = Some("orch-open".into());
+            }
+            "orch-parallel" => {
+                self.orch_parallel = self.orch_parallel % 8 + 1;
+                self.orch_pending_run = None;
+            }
+            "orch-failure" => {
+                self.orch_run_dependents = !self.orch_run_dependents;
+                self.orch_pending_run = None;
+            }
+            "orch-simulate" => {
+                self.orch_simulate = !self.orch_simulate;
+            }
+            "orch-run" => self.orch_run_action(),
+            "verify-open" => self.open_verify(),
+            "verify-close" => {
+                self.verify_dialog = false;
+                self.verify_pending_record = false;
+                self.pending_focus = Some("verify-open".into());
+            }
+            "verify-cycle" => self.verify_cycle_action(),
+            "verify-record" => self.verify_record_action(),
+            "kit-open" => self.open_kit(),
+            "kit-close" => {
+                self.kit_dialog = false;
+                self.kit_pending_record = false;
+                self.pending_focus = Some("kit-open".into());
+            }
+            "kit-escrow" => {
+                self.kit_escrow_idx = (self.kit_escrow_idx + 1) % 4;
+                self.kit_pending_record = false;
+            }
+            "kit-record" => self.kit_record_action(),
+            "window-open" => self.open_window(),
+            "window-close" => {
+                self.window_dialog = false;
+                self.window_pending_record = false;
+                self.pending_focus = Some("window-open".into());
+            }
+            "window-cycle" => {
+                self.window_preset_idx = (self.window_preset_idx + 1) % 4;
+                self.window_pending_record = false;
+            }
+            "window-record" => self.window_record_action(),
+            "service-open" => self.open_service(),
+            "service-close" => {
+                self.service_dialog = false;
+                self.pending_focus = Some("service-open".into());
+            }
+            "service-kind" => {
+                self.service_kind_idx = (self.service_kind_idx + 1) % 3;
+            }
+            "service-interval" => {
+                self.service_interval_idx = (self.service_interval_idx + 1) % 4;
+            }
+            "service-zone" => {
+                self.service_zone_idx = (self.service_zone_idx + 1) % 4;
+                self.zone_tick_pending = false;
+            }
+            "service-zone-run" => self.zone_tick_action(),
+            "shared-open" => self.open_shared(),
+            "shared-close" => {
+                self.shared_dialog = false;
+                self.shared_pending = None;
+                self.pending_focus = Some("shared-open".into());
+            }
+            "shared-plan" => self.shared_plan_action(),
+            "shared-gc" => self.shared_gc_action(),
+            "shared-retire" => {
+                self.shared_retire = !self.shared_retire;
+                // The retire choice is part of the reviewed
+                // plan; changing it voids the pending confirm.
+                if matches!(self.shared_pending, Some(SharedPending::Migrate { .. })) {
+                    self.shared_pending = None;
+                }
+            }
+            "timeline-refresh" => {
+                // Report recomputes from disk on every draw;
+                // refresh just re-states it in the status line.
+                let lines = self.timeline_lines();
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
             _ => {
                 if let Some(name) = id.strip_prefix("theme:") {
                     let kind = match name {
@@ -1644,11 +2721,27 @@ impl App {
                     };
                     self.pal = palette_from(self.a11y.palette(kind), kind);
                 } else if let Some(n) = id.strip_prefix("job:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         self.select_job(i);
                     }
+                } else if let Some(tab) = id.strip_prefix("manage-tab:") {
+                    self.manage_tab = match tab {
+                        "shared" => ManageTab::Shared,
+                        "orch" => ManageTab::Orchestration,
+                        _ => ManageTab::Keys,
+                    };
+                    self.manage_pending = None;
+                    self.manage_note = String::new();
+                    self.manage_path = self.manage_default_path();
+                    if self.manage_tab != ManageTab::Orchestration {
+                        self.pending_focus = Some("manage-path".into());
+                    }
+                } else if let Some(n) = id.strip_prefix("manage-action:") {
+                    if let Some(i) = parse_action_index(n) {
+                        self.manage_action(i);
+                    }
                 } else if let Some(n) = id.strip_prefix("policy:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         if let Some(policy) = POLICIES.get(i) {
                             self.policy = *policy;
                         }
@@ -1662,7 +2755,11 @@ impl App {
     /// (theme, job, conflict policy), matching platform patterns.
     fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
         if let A11yKeyOutcome::Focused(id) = outcome {
-            if id.starts_with("theme:") || id.starts_with("job:") || id.starts_with("policy:") {
+            if id.starts_with("theme:")
+                || id.starts_with("job:")
+                || id.starts_with("policy:")
+                || id.starts_with("manage-tab:")
+            {
                 self.activate(&id);
             }
         }
@@ -1672,7 +2769,7 @@ impl App {
         self.a11y
             .focused_id()
             .and_then(|id| id.strip_prefix("job:"))
-            .and_then(|n| n.parse().ok())
+            .and_then(parse_action_index)
     }
 
     /// Keyboard routing. Returns true when consumed; Escape with
@@ -1739,6 +2836,52 @@ impl App {
                         A11yKey::Up
                     });
                     self.after_focus_move(outcome);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.manage_dialog {
+            let in_field = self.a11y.focused_id() == Some("manage-path");
+            match key {
+                Key::Escape => {
+                    self.activate("manage-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.manage_path.push(c);
+                    self.manage_pending = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.manage_path.push(' ');
+                    self.manage_pending = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.manage_path.pop();
+                    self.manage_pending = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the path field: the
+                    // read-only plan/verify action for the tab,
+                    // never a confirming press.
+                    self.manage_action(match self.manage_tab {
+                        ManageTab::Keys => 2,
+                        ManageTab::Shared => 0,
+                        ManageTab::Orchestration => 0,
+                    });
                     return true;
                 }
                 _ => {}
@@ -1828,9 +2971,200 @@ impl App {
                 _ => {}
             }
         }
+        if self.orch_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("orch-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.verify_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("verify-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.kit_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("kit-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.window_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("window-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.service_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("service-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.shared_dialog {
+            let in_field = self.a11y.focused_id() == Some("shared-path");
+            match key {
+                Key::Escape => {
+                    self.activate("shared-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.shared_path.push(c);
+                    self.shared_pending = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.shared_path.push(' ');
+                    self.shared_pending = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.shared_path.pop();
+                    self.shared_pending = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the path field: plan
+                    // (writes nothing), never confirm.
+                    if matches!(self.shared_pending, Some(SharedPending::Migrate { .. })) {
+                        self.shared_pending = None;
+                    }
+                    self.shared_plan_action();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.timeline_dialog {
+            let in_field = self.a11y.focused_id() == Some("timeline-file");
+            match key {
+                Key::Escape => {
+                    self.activate("timeline-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Down | Key::Up if in_field => {
+                    // Cycle picker candidates (most-changed
+                    // first); picking sets the exact path.
+                    let (candidates, _) = self.timeline_candidates();
+                    if !candidates.is_empty() {
+                        let current = candidates
+                            .iter()
+                            .position(|c| c == self.timeline_file.trim());
+                        let next = match (key, current) {
+                            (Key::Down, Some(i)) => (i + 1) % candidates.len(),
+                            (Key::Down, None) => 0,
+                            (_, Some(0)) | (_, None) => candidates.len() - 1,
+                            (_, Some(i)) => i - 1,
+                        };
+                        self.timeline_file = candidates[next].clone();
+                        self.status = tr(
+                            &self.locale,
+                            "status.timeline_picked",
+                            &[("path", &self.timeline_file.clone())],
+                        );
+                    }
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.timeline_file.push(c);
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.timeline_file.push(' ');
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.timeline_file.pop();
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    self.activate("timeline-refresh");
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Escape => {
-                if self.health_dialog {
+                if self.timeline_dialog {
+                    self.activate("timeline-close");
+                    true
+                } else if self.health_dialog {
                     self.activate("health-close");
                     true
                 } else if self.dialog {
@@ -1866,7 +3200,10 @@ impl App {
                     && !modifiers.meta
                     && !self.dialog
                     && !self.bundle_dialog
-                    && !self.rotate_dialog =>
+                    && !self.manage_dialog
+                    && !self.rotate_dialog
+                    && !self.shared_dialog
+                    && !self.timeline_dialog =>
             {
                 if self.health_dialog {
                     self.activate("health-close");
@@ -1879,7 +3216,10 @@ impl App {
                 if !self.dialog
                     && !self.health_dialog
                     && !self.bundle_dialog
+                    && !self.manage_dialog
                     && !self.rotate_dialog
+                    && !self.shared_dialog
+                    && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
                 let delta: isize = if key == Key::Down { 1 } else { -1 };
@@ -1942,7 +3282,10 @@ impl App {
                 if !self.dialog
                     && !self.health_dialog
                     && !self.bundle_dialog
+                    && !self.manage_dialog
                     && !self.rotate_dialog
+                    && !self.shared_dialog
+                    && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -1964,11 +3307,22 @@ impl App {
                 }
                 true
             }
+            Key::PageDown | Key::PageUp if self.health_dialog => {
+                if key == Key::PageDown {
+                    self.health_scroll = self.health_scroll.saturating_add(10);
+                } else {
+                    self.health_scroll = self.health_scroll.saturating_sub(10);
+                }
+                true
+            }
             Key::PageDown | Key::PageUp
                 if !self.dialog
                     && !self.health_dialog
                     && !self.bundle_dialog
+                    && !self.manage_dialog
                     && !self.rotate_dialog
+                    && !self.shared_dialog
+                    && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -2062,12 +3416,18 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if action_id == "bundle-path" && self.bundle_dialog {
+                    if action_id == "manage-path" && self.manage_dialog {
+                        self.manage_path = text;
+                        self.manage_pending = None;
+                    } else if action_id == "bundle-path" && self.bundle_dialog {
                         self.bundle_path = text;
                         self.bundle_pending_import = None;
                     } else if action_id == "rotate-path" && self.rotate_dialog {
                         self.rotate_path = text;
                         self.rotate_pending = None;
+                    } else if action_id == "shared-path" && self.shared_dialog {
+                        self.shared_path = text;
+                        self.shared_pending = None;
                     } else if let Some(editor) = &mut self.editor {
                         if let Some(field) = editor.field_mut(&action_id) {
                             *field = text;
@@ -2108,6 +3468,7 @@ impl App {
                         ("empty", &report.empty_dirs.to_string()),
                         ("links", &report.symlinks.to_string()),
                         ("diff", &report.diff.summary()),
+                        ("compression", &compression_suffix(&self.locale, &report)),
                     ],
                 ) + &signed_suffix(&report);
                 self.refresh_real();
@@ -2200,6 +3561,7 @@ impl App {
                         ("empty", &report.empty_dirs.to_string()),
                         ("links", &report.symlinks.to_string()),
                         ("diff", &report.diff.summary()),
+                        ("compression", &compression_suffix(&self.locale, &report)),
                     ],
                 );
                 self.demo_summary = Some(format!(
@@ -2412,6 +3774,8 @@ impl App {
         self.rotate_note = note;
     }
     fn open_rotate(&mut self) {
+        self.manage_dialog = false;
+        self.manage_pending = None;
         let job = self.bundle_job();
         // Default seed path beside the jobs file (or the
         // destination's parent), never inside the destination:
@@ -2534,6 +3898,2045 @@ impl App {
                 self.rotate_set_note(note);
             }
             Err(e) => self.rotate_set_note(format!("rotation failed: {e}")),
+        }
+    }
+
+    /// Every loaded job, for shared-store operations: the
+    /// shared store and its GC are only sound over the whole
+    /// job set, so the dialog never subsets it.
+    fn shared_jobs(&self) -> Vec<BackupJob> {
+        if self.real {
+            self.jobs.iter().map(|v| v.job.clone()).collect()
+        } else {
+            Self::demo_shared_jobs()
+        }
+    }
+
+    /// Two temp-only demo jobs with overlapping content, so
+    /// the shared-store dialog is a real plan/confirm surface
+    /// in demo mode instead of a one-job refusal.
+    fn demo_shared_jobs() -> Vec<BackupJob> {
+        let root = Self::demo_root();
+        vec![
+            BackupJob::new(
+                "Alpha",
+                vec![root.join("shared-alpha")],
+                root.join("backups-alpha"),
+            ),
+            BackupJob::new(
+                "Beta",
+                vec![root.join("shared-beta")],
+                root.join("backups-beta"),
+            ),
+        ]
+    }
+
+    /// Seed the temp demo shared jobs (sources + one snapshot
+    /// each) when the dialog first opens in demo mode. Writes
+    /// stay under the system temp demo folder, like the demo
+    /// backup itself.
+    fn ensure_demo_shared_jobs(&self) -> std::result::Result<(), String> {
+        let shared_text = "shared quarterly report body. ".repeat(3000);
+        for (index, job) in Self::demo_shared_jobs().iter().enumerate() {
+            let source = &job.sources[0];
+            std::fs::create_dir_all(source).map_err(|e| e.to_string())?;
+            let report = source.join("report.txt");
+            if !report.exists() {
+                std::fs::write(&report, &shared_text).map_err(|e| e.to_string())?;
+            }
+            if index == 1 {
+                let own = source.join("own.txt");
+                if !own.exists() {
+                    std::fs::write(&own, "only in Beta\n").map_err(|e| e.to_string())?;
+                }
+            }
+            if list_snapshots(job).is_empty() {
+                run_backup(job, now_unix()).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    fn orch_policy_gui(&self) -> OrchestrationPolicy {
+        OrchestrationPolicy {
+            now_unix: now_unix(),
+            max_parallel: self.orch_parallel.clamp(1, 8),
+            cpu_budget: 4,
+            io_budget: 2,
+            byte_budget: None,
+            window_secs: None,
+            aging_secs_per_point: 3600,
+            failure_policy: if self.orch_run_dependents {
+                FailurePolicy::RunDependents
+            } else {
+                FailurePolicy::SkipDependents
+            },
+        }
+    }
+    fn orch_nodes(&self) -> Vec<JobNode> {
+        self.jobs
+            .iter()
+            .map(|v| v.job.orchestration.node(&v.job.id, v.job.enabled, None))
+            .collect()
+    }
+    fn orch_plan(&self) -> OrchestrationPlan {
+        plan_orchestration(&self.orch_nodes(), &self.orch_policy_gui())
+    }
+    fn orch_lines(&self) -> Vec<String> {
+        let plan = self.orch_plan();
+        let mut lines = plan.report_lines(9);
+        if self.orch_simulate {
+            let selected = self.selected_job();
+            let mut outcomes = std::collections::BTreeMap::new();
+            outcomes.insert(selected.id.clone(), SimulatedOutcome::Failed);
+            let sim = simulate_outcomes(
+                &plan,
+                &self.orch_nodes(),
+                &outcomes,
+                &self.orch_policy_gui(),
+            );
+            lines.extend(sim.report_lines(&selected.id));
+        }
+        if !self.orch_note.is_empty() {
+            lines.push(self.orch_note.clone());
+        }
+        lines
+    }
+    fn open_orch(&mut self) {
+        self.orch_dialog = true;
+        self.orch_pending_run = None;
+        self.orch_note = String::new();
+        self.status = tr(&self.locale, "status.orch_open", &[]);
+        self.pending_focus = Some("orch-parallel".into());
+    }
+    fn service_kind(&self) -> ServiceKind {
+        match self.service_kind_idx % 3 {
+            1 => ServiceKind::LaunchdAgent,
+            2 => ServiceKind::WindowsTask,
+            _ => ServiceKind::SystemdUser,
+        }
+    }
+    fn service_interval(&self) -> u64 {
+        [60, 300, 900, 3600][self.service_interval_idx % 4]
+    }
+    /// Short zone name for the dialog button (full label
+    /// stays in the due line; the button must not truncate).
+    fn service_zone_short(&self) -> &'static str {
+        match self.service_zone_idx % 4 {
+            1 => "US -05:00 DST",
+            2 => "EU +01:00 DST",
+            3 => "+05:30",
+            _ => "UTC",
+        }
+    }
+    fn service_zone(&self) -> TimeZone {
+        // Stated zones only; the host zone is never guessed.
+        match self.service_zone_idx % 4 {
+            1 => TimeZone::parse("us:-05:00").unwrap(),
+            2 => TimeZone::parse("eu:+01:00").unwrap(),
+            3 => TimeZone::parse("+05:30").unwrap(),
+            _ => TimeZone::parse("utc").unwrap(),
+        }
+    }
+    fn service_lines(&self) -> Vec<String> {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crabby-backup"));
+        let jobs = self
+            .jobs_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("~/.config/crabby/backup-jobs.txt"));
+        let mut lines = vec![
+            tr(
+                &self.locale,
+                "service.exe_line",
+                &[("path", &exe.display().to_string())],
+            ),
+            tr(
+                &self.locale,
+                "service.jobs_line",
+                &[("path", &jobs.display().to_string())],
+            ),
+        ];
+        {
+            // Leap-32 local due lines over the loaded jobs
+            // (demo jobs included, labelled by the main
+            // status): assessment only, nothing runs.
+            let zone = self.service_zone();
+            let now = now_unix();
+            let summary = self
+                .jobs
+                .iter()
+                .take(4)
+                .map(|v| {
+                    let history = load_history(&v.job.job_dir());
+                    let last = last_success_from_history(&history, &v.job.id);
+                    let a = assess_job_local(&v.job, last, zone, now, 3600);
+                    format!("{} {}", v.job.id, a.label())
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(tr(
+                &self.locale,
+                "service.due_line",
+                &[("zone", &zone.label()), ("summary", &summary)],
+            ));
+            // Leap-36 stated-zone tick plan over the loaded
+            // jobs (demo jobs labelled by the main status;
+            // the run button refuses for demo jobs).
+            let jobs: Vec<BackupJob> = self.jobs.iter().map(|v| v.job.clone()).collect();
+            let plan = plan_zone_tick(&jobs, zone, now, CatchUpPolicy::RunOnceNow);
+            lines.push(tr(
+                &self.locale,
+                "service.zone_tick_line",
+                &[("summary", &plan.summary())],
+            ));
+            for entry in plan.entries.iter().take(3) {
+                lines.push(entry.line(zone));
+            }
+            if !self.zone_tick_note.is_empty() {
+                lines.push(self.zone_tick_note.clone());
+            }
+        }
+        match plan_service(self.service_kind(), &exe, &jobs, self.service_interval()) {
+            Ok(plan) => {
+                for f in &plan.files {
+                    lines.push(format!("File: {}", f.path.display()));
+                }
+                for (i, step) in plan.install_steps.iter().enumerate() {
+                    lines.push(format!("Install {}. {step}", i + 1));
+                }
+                for (i, step) in plan.uninstall_steps.iter().enumerate() {
+                    lines.push(format!("Uninstall {}. {step}", i + 1));
+                }
+                lines.extend(plan.notes.iter().cloned());
+            }
+            Err(e) => lines.push(format!("Service plan refused: {e}")),
+        }
+        lines
+    }
+
+    fn open_verify(&mut self) {
+        self.verify_dialog = true;
+        self.verify_pending_record = false;
+        self.verify_demo = !self.real;
+        self.verify_note = if self.verify_demo {
+            tr(&self.locale, "status.verify_demo", &[])
+        } else {
+            String::new()
+        };
+        self.status = tr(&self.locale, "status.verify_open", &[]);
+        self.pending_focus = Some("verify-cycle".into());
+    }
+
+    /// Demo fixture history (labelled, in-memory only):
+    /// weekly full-hash schedule with two records, so the
+    /// dialog can be screenshot/QA'd. Nothing persists.
+    fn verify_demo_history(&self) -> VerifyHistory {
+        let mut history = VerifyHistory::default();
+        let _ = history.set_schedule(VerifySchedule::default());
+        let now = now_unix();
+        let _ = history.record(IntegrityRecord {
+            at_unix: now.saturating_sub(6 * 86_400),
+            snapshot_id: "demo-snapshot-1".into(),
+            tier: VerifyTier::FullHash,
+            healthy: true,
+            checked_files: 128,
+            failures: 0,
+        });
+        let _ = history.record(IntegrityRecord {
+            at_unix: now.saturating_sub(86_400),
+            snapshot_id: "demo-snapshot-2".into(),
+            tier: VerifyTier::FullHash,
+            healthy: true,
+            checked_files: 131,
+            failures: 0,
+        });
+        history
+    }
+
+    fn verify_history(&self) -> std::result::Result<VerifyHistory, String> {
+        if self.verify_demo {
+            return Ok(self.verify_demo_history());
+        }
+        let job = self.selected_job();
+        load_verify_history(&job.job_dir())
+            .map(|h| h.unwrap_or_default())
+            .map_err(|e| format!("verify-schedule file refused ({e}); not overwriting it"))
+    }
+
+    fn verify_schedule_label(&self) -> String {
+        match self.verify_history() {
+            Ok(history) => match history.schedule {
+                Some(s) if s.enabled => {
+                    format!("every {}d {}", s.interval_days, s.tier.token())
+                }
+                Some(_) => "off".into(),
+                None => "none set".into(),
+            },
+            Err(e) => e,
+        }
+    }
+
+    fn verify_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "verify.note", &[])];
+        if self.verify_demo {
+            lines.push(tr(&self.locale, "status.verify_demo", &[]));
+        }
+        match self.verify_history() {
+            Ok(history) => lines.extend(history.lines(now_unix(), 8)),
+            Err(e) => lines.push(e),
+        }
+        if !self.verify_note.is_empty() && !self.verify_demo {
+            lines.push(self.verify_note.clone());
+        }
+        lines
+    }
+
+    fn verify_cycle_action(&mut self) {
+        if self.verify_demo {
+            self.status = tr(&self.locale, "status.verify_demo", &[]);
+            return;
+        }
+        let job = self.selected_job();
+        let current = match load_verify_history(&job.job_dir()) {
+            Ok(h) => h.unwrap_or_default().schedule,
+            Err(e) => {
+                self.verify_note =
+                    format!("verify-schedule file refused ({e}); not overwriting it");
+                self.status = self.verify_note.clone();
+                return;
+            }
+        };
+        let presets = ["daily", "weekly", "monthly", "off"];
+        let next = match current {
+            None => "weekly",
+            Some(s) if !s.enabled => "daily",
+            Some(s) if s.interval_days == 1 => "weekly",
+            Some(s) if s.interval_days == 7 => "monthly",
+            Some(s) if s.interval_days == 30 => "off",
+            Some(_) => "weekly",
+        };
+        let _ = presets;
+        match VerifySchedule::parse(next)
+            .and_then(|schedule| set_verification_schedule(&job, schedule, now_unix()))
+        {
+            Ok(assessment) => {
+                self.verify_pending_record = false;
+                self.verify_note = format!(
+                    "{}: {}",
+                    VerifySchedule::parse(next)
+                        .map(|s| s.label())
+                        .unwrap_or_default(),
+                    assessment.summary()
+                );
+                self.status = self.verify_note.clone();
+            }
+            Err(e) => {
+                self.verify_note = e;
+                self.status = self.verify_note.clone();
+            }
+        }
+    }
+
+    fn verify_record_action(&mut self) {
+        if self.verify_demo {
+            self.status = tr(&self.locale, "status.verify_demo", &[]);
+            return;
+        }
+        if !self.verify_pending_record {
+            self.verify_pending_record = true;
+            self.verify_note =
+                "Review the schedule and history, then confirm: the latest snapshot is re-hashed and the result appended to the integrity history."
+                    .into();
+            self.status = self.verify_note.clone();
+            return;
+        }
+        self.verify_pending_record = false;
+        let job = self.selected_job();
+        match run_and_record_verification(&job, "", VerifyTier::FullHash, now_unix()) {
+            Ok((record, assessment)) => {
+                self.verify_note = format!("Recorded {}; {}", record.label(), assessment.summary());
+                self.status = self.verify_note.clone();
+            }
+            Err(e) => {
+                self.verify_note = format!("Verification refused: {e}");
+                self.status = self.verify_note.clone();
+            }
+        }
+    }
+
+    fn kit_escrow(&self) -> EscrowChoice {
+        [
+            EscrowChoice::PrintOnly,
+            EscrowChoice::TrustedPerson,
+            EscrowChoice::Institution,
+            EscrowChoice::SplitShares,
+        ][self.kit_escrow_idx % 4]
+    }
+
+    fn open_kit(&mut self) {
+        self.kit_dialog = true;
+        self.kit_pending_record = false;
+        self.kit_demo = !self.real;
+        self.kit_note = if self.kit_demo {
+            tr(&self.locale, "status.kit_demo", &[])
+        } else {
+            String::new()
+        };
+        self.status = tr(&self.locale, "status.kit_open", &[]);
+        self.pending_focus = Some("kit-escrow".into());
+    }
+
+    /// Demo fixture plan (labelled, in-memory only).
+    fn kit_demo_plan(&self) -> RecoveryKitPlan {
+        let job = self.selected_job();
+        RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            "AB12 CD34 EF56 7890",
+            self.kit_escrow(),
+            7,
+            now_unix(),
+        )
+        .expect("demo kit plan is valid")
+    }
+
+    fn kit_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "kit.note", &[])];
+        if self.kit_demo {
+            lines.push(tr(&self.locale, "status.kit_demo", &[]));
+            lines.extend(self.kit_demo_plan().printable_lines());
+            return lines;
+        }
+        let job = self.selected_job();
+        match load_kit(&job.job_dir()) {
+            Ok(Some(plan)) => lines.extend(plan.printable_lines()),
+            Ok(None) => {
+                lines.push(format!("No recovery kit recorded for job {} yet.", job.id));
+                lines.push(
+                    "Record one with: crabby-backup --recovery-kit <job-id> --kit-fingerprint <hex groups> --kit-record (fingerprint only, never the passphrase)."
+                        .into(),
+                );
+            }
+            Err(e) => lines.push(format!(
+                "Recovery-kit file refused ({e}); not overwriting it."
+            )),
+        }
+        if !self.kit_note.is_empty() {
+            lines.push(self.kit_note.clone());
+        }
+        lines
+    }
+
+    fn kit_record_action(&mut self) {
+        if self.kit_demo {
+            self.status = tr(&self.locale, "status.kit_demo", &[]);
+            return;
+        }
+        let job = self.selected_job();
+        let existing = match load_kit(&job.job_dir()) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                self.kit_note =
+                    "No kit recorded yet: first recording needs a key fingerprint via CLI/agent; the GUI never accepts secret material."
+                        .into();
+                self.status = self.kit_note.clone();
+                return;
+            }
+            Err(e) => {
+                self.kit_note = format!("Recovery-kit file refused ({e}); not overwriting it.");
+                self.status = self.kit_note.clone();
+                return;
+            }
+        };
+        if !self.kit_pending_record {
+            self.kit_pending_record = true;
+            self.kit_note = format!(
+                "Review: re-record kit for job {} with escrow {} (fingerprint {} unchanged), then confirm.",
+                existing.job_id,
+                self.kit_escrow().token(),
+                existing.fingerprint
+            );
+            self.status = self.kit_note.clone();
+            return;
+        }
+        self.kit_pending_record = false;
+        let plan = RecoveryKitPlan {
+            escrow: self.kit_escrow(),
+            snapshot_count: list_snapshots(&job).len(),
+            created_unix: now_unix(),
+            ..existing
+        };
+        match save_kit(&job.job_dir(), &plan) {
+            Ok(_) => {
+                self.kit_note = format!("Recorded {}", plan.summary());
+                self.status = self.kit_note.clone();
+            }
+            Err(e) => {
+                self.kit_note = format!("Recovery kit refused: {e}");
+                self.status = self.kit_note.clone();
+            }
+        }
+    }
+
+    fn window_preset_label(&self) -> &'static str {
+        [
+            "night 512 KiB/s",
+            "unlimited any hour",
+            "night, metered pause",
+            "day 256 KiB/s",
+        ][self.window_preset_idx % 4]
+    }
+
+    fn window_preset_spec(&self) -> &'static str {
+        [
+            "rate=512,metered_rate=64,start=22:00,end=06:00,metered=throttle,battery=pause",
+            "rate=0,metered=allow,battery=run",
+            "rate=1024,start=23:00,end=07:00,metered=pause,battery=pause",
+            "rate=256,metered_rate=64,start=09:00,end=17:00,metered=throttle,battery=run",
+        ][self.window_preset_idx % 4]
+    }
+
+    fn open_window(&mut self) {
+        self.window_dialog = true;
+        self.window_pending_record = false;
+        self.window_demo = !self.real;
+        self.window_note = String::new();
+        self.status = tr(&self.locale, "status.window_open", &[]);
+        self.pending_focus = Some("window-cycle".into());
+    }
+
+    fn window_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "window.note", &[])];
+        let job = self.selected_job();
+        let preset = TransferWindow::parse_spec(&job.id, self.window_preset_spec(), now_unix())
+            .expect("window preset is valid");
+        if self.window_demo {
+            lines.push(tr(&self.locale, "status.window_demo", &[]));
+            lines.extend(preset.lines());
+        } else {
+            match load_window(&job.job_dir()) {
+                Ok(Some(recorded)) => {
+                    lines.push(format!("Recorded: {}", recorded.summary()));
+                    lines.push(format!("Preset to record: {}", preset.summary()));
+                }
+                Ok(None) => {
+                    lines.push(format!(
+                        "No transfer window recorded for job {} yet.",
+                        job.id
+                    ));
+                    lines.extend(preset.lines());
+                }
+                Err(e) => lines.push(format!(
+                    "Transfer-window file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        // Assessment at noon and at 23:00 so both sides of
+        // a night window are visible in one dialog.
+        for minute in [720u32, 23 * 60] {
+            if let Ok(assessment) = preset.assess(minute, false, false, 100 * 1024 * 1024) {
+                lines.push(format!(
+                    "At {}: {}",
+                    clock_label(minute),
+                    assessment.summary()
+                ));
+            }
+        }
+        if !self.window_note.is_empty() {
+            lines.push(self.window_note.clone());
+        }
+        lines
+    }
+
+    fn window_record_action(&mut self) {
+        if self.window_demo {
+            self.status = tr(&self.locale, "status.window_demo", &[]);
+            return;
+        }
+        let job = self.selected_job();
+        if let Err(e) = load_window(&job.job_dir()) {
+            self.window_note = format!("Transfer-window file refused ({e}); not overwriting it.");
+            self.status = self.window_note.clone();
+            return;
+        }
+        let window =
+            match TransferWindow::parse_spec(&job.id, self.window_preset_spec(), now_unix()) {
+                Ok(window) => window,
+                Err(e) => {
+                    self.window_note = format!("Transfer window refused: {e}");
+                    self.status = self.window_note.clone();
+                    return;
+                }
+            };
+        if !self.window_pending_record {
+            self.window_pending_record = true;
+            self.window_note = format!(
+                "Review: record {} for job {}, then confirm. Assessment only; the daemon does not enforce it yet.",
+                window.summary(),
+                job.id
+            );
+            self.status = self.window_note.clone();
+            return;
+        }
+        self.window_pending_record = false;
+        match save_window(&job.job_dir(), &window) {
+            Ok(_) => {
+                self.window_note = format!("Recorded {}", window.summary());
+                self.status = self.window_note.clone();
+            }
+            Err(e) => {
+                self.window_note = format!("Transfer window refused: {e}");
+                self.status = self.window_note.clone();
+            }
+        }
+    }
+
+    fn open_service(&mut self) {
+        self.service_dialog = true;
+        self.zone_tick_pending = false;
+        self.status = tr(&self.locale, "status.service_open", &[]);
+        self.pending_focus = Some("service-kind".into());
+    }
+    /// Leap-36: two-step stated-zone tick. First press
+    /// shows the exact plan/confirm text; second runs it
+    /// for real jobs only. Demo jobs refuse and run
+    /// nothing.
+    fn zone_tick_action(&mut self) {
+        if !self.real {
+            self.zone_tick_note =
+                "Demo jobs are labelled demo data: a zone tick runs only for real jobs from a jobs file; nothing ran."
+                    .into();
+            self.status = self.zone_tick_note.clone();
+            return;
+        }
+        let zone = self.service_zone();
+        let jobs: Vec<BackupJob> = self.jobs.iter().map(|v| v.job.clone()).collect();
+        if !self.zone_tick_pending {
+            let plan = plan_zone_tick(&jobs, zone, now_unix(), CatchUpPolicy::RunOnceNow);
+            self.zone_tick_pending = true;
+            self.zone_tick_note = format!("Review: {} Then confirm.", plan.confirm_text());
+            self.status = self.zone_tick_note.clone();
+            return;
+        }
+        self.zone_tick_pending = false;
+        let tick = run_zone_tick(&jobs, zone, now_unix(), CatchUpPolicy::RunOnceNow);
+        self.zone_tick_note = format!(
+            "Zone tick in {}: {} ran, {} failed.",
+            zone.label(),
+            tick.ran(),
+            tick.failed()
+        );
+        self.status = self.zone_tick_note.clone();
+        self.refresh_real();
+    }
+
+    /// Leap-36 target-health lines for the health dialog:
+    /// demo fixture when demo, recorded book beside the
+    /// selected job otherwise.
+    fn target_health_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.target_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.target_demo", &[]));
+            lines.extend(TargetHealthBook::demo(now_unix()).lines(now_unix(), 3));
+        } else {
+            let job = self.selected_job();
+            match load_target_health(&job.job_dir()) {
+                Ok(Some(book)) => lines.extend(book.lines(now_unix(), 4)),
+                Ok(None) => lines.push(format!(
+                    "No target health recorded for job {} yet; check records its destination {}.",
+                    job.id,
+                    job.destination.display()
+                )),
+                Err(e) => lines.push(format!(
+                    "Target-health file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.target_note.is_empty() {
+            lines.push(self.target_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-36: two-step local reachability check of the
+    /// selected job's destination, recorded in its job
+    /// directory. Demo refuses; nothing is contacted.
+    fn target_check_action(&mut self) {
+        if !self.real {
+            self.target_note =
+                "Demo target preview (in-memory only): checking is disabled and nothing persists."
+                    .into();
+            self.status = self.target_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_target_health(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.target_note = format!("Target-health file refused ({e}); not overwriting it.");
+                self.status = self.target_note.clone();
+                return;
+            }
+        };
+        if book.get(&job.id).is_none() {
+            let target = TargetHealth {
+                id: job.id.clone(),
+                label: job.name.clone(),
+                kind: TargetKind::Local,
+                location: job.destination.display().to_string(),
+                capacity_bytes: None,
+                used_bytes: None,
+                last_success_unix: last_success_from_history(
+                    &load_history(&job.job_dir()),
+                    &job.id,
+                ),
+                last_check_unix: None,
+                reachability: Reachability::Unknown,
+                stale_after_secs: target_health::DEFAULT_STALE_AFTER_SECS,
+            };
+            if let Err(e) = book.record(target) {
+                self.target_note = format!("Target health refused: {e}");
+                self.status = self.target_note.clone();
+                return;
+            }
+        }
+        if !self.target_pending {
+            self.target_pending = true;
+            let plan = book.get(&job.id).unwrap().check_plan().join(" ");
+            self.target_note = format!("Review: {plan} Then confirm.");
+            self.status = self.target_note.clone();
+            return;
+        }
+        self.target_pending = false;
+        match book
+            .record_check(&job.id, now_unix())
+            .and_then(|lines| save_target_health(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.target_note = lines.join(" ");
+                self.status = self.target_note.clone();
+            }
+            Err(e) => {
+                self.target_note = format!("Target check refused: {e}");
+                self.status = self.target_note.clone();
+            }
+        }
+    }
+
+    /// Leap-37 job-template lines for the health dialog:
+    /// demo fixture when demo, recorded book beside the
+    /// selected job otherwise.
+    fn template_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.template_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.template_demo", &[]));
+            lines.extend(JobTemplates::demo().lines(3));
+        } else {
+            let job = self.selected_job();
+            match load_job_templates(&job.job_dir()) {
+                Ok(Some(book)) => lines.extend(book.lines(3)),
+                Ok(None) => lines.push(format!(
+                    "No job templates recorded for job {} yet; clone records one from its exact sources, destination, schedule and retention.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Job-templates file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.template_note.is_empty() {
+            lines.push(self.template_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-37: two-step clone of the selected job into a
+    /// recorded template in its job directory. Demo
+    /// refuses; no job is created and no backup runs.
+    fn template_clone_action(&mut self) {
+        if !self.real {
+            self.template_note =
+                "Demo template preview (in-memory only): cloning is disabled and nothing persists."
+                    .into();
+            self.status = self.template_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_templates(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.template_note =
+                    format!("Job-templates file refused ({e}); not overwriting it.");
+                self.status = self.template_note.clone();
+                return;
+            }
+        };
+        let template = JobTemplate {
+            name: format!("{} template", job.name),
+            sources: job
+                .sources
+                .iter()
+                .map(|s| s.display().to_string())
+                .collect(),
+            destination: job.destination.display().to_string(),
+            schedule: job.schedule.label(),
+            retention: job.retention.label(),
+            exclusions: job.excludes.len() as u64,
+        };
+        if !self.template_pending {
+            match book.clone_plan(&template) {
+                Ok(plan) => {
+                    self.template_pending = true;
+                    self.template_note = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.template_note = format!("Job template refused: {e}"),
+            }
+            self.status = self.template_note.clone();
+            return;
+        }
+        self.template_pending = false;
+        match book
+            .apply_clone(template)
+            .and_then(|lines| save_job_templates(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.template_note = lines.join(" ");
+                self.status = self.template_note.clone();
+            }
+            Err(e) => {
+                self.template_note = format!("Job template refused: {e}");
+                self.status = self.template_note.clone();
+            }
+        }
+    }
+
+    /// Leap-38 backup-set lines for the health dialog:
+    /// demo fixture when demo, recorded book beside the
+    /// selected job otherwise.
+    fn set_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.set_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.set_demo", &[]));
+            let book = BackupSets::demo();
+            if let Some(set) = book.sets.first() {
+                lines.push(set.line());
+            }
+        } else {
+            let job = self.selected_job();
+            match load_backup_sets(&job.job_dir()) {
+                Ok(Some(book)) => {
+                    if let Some(set) = book.sets.first() {
+                        lines.push(set.line());
+                    }
+                }
+                Ok(None) => lines.push(format!(
+                    "No backup sets recorded for job {} yet; recording stores its exact definition as a portable set (secrets excluded).",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Backup-sets file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.set_note.is_empty() {
+            lines.push(self.set_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-38: two-step record of the selected job as a
+    /// portable backup set in its job directory. Demo
+    /// refuses; no job is created and no backup runs.
+    fn set_export_action(&mut self) {
+        if !self.real {
+            self.set_note =
+                "Demo backup-set preview (in-memory only): recording is disabled and nothing persists."
+                    .into();
+            self.status = self.set_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_backup_sets(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.set_note = format!("Backup-sets file refused ({e}); not overwriting it.");
+                self.status = self.set_note.clone();
+                return;
+            }
+        };
+        let set = BackupSet {
+            name: format!("{} set", job.name),
+            jobs: vec![SetJob {
+                name: job.name.clone(),
+                sources: job
+                    .sources
+                    .iter()
+                    .map(|s| s.display().to_string())
+                    .collect(),
+                destination: job.destination.display().to_string(),
+                schedule: job.schedule.label(),
+                retention: job.retention.label(),
+                exclusions: job.excludes.len() as u64,
+            }],
+        };
+        if !self.set_pending {
+            match book.import_plan(&set, ConflictStrategy::Refuse) {
+                Ok((_, plan)) => {
+                    self.set_pending = true;
+                    self.set_note = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.set_note = format!("Backup set refused: {e}"),
+            }
+            self.status = self.set_note.clone();
+            return;
+        }
+        self.set_pending = false;
+        match book
+            .apply_import(&set, ConflictStrategy::Refuse)
+            .and_then(|lines| save_backup_sets(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.set_note = lines.join(" ");
+                self.status = self.set_note.clone();
+            }
+            Err(e) => {
+                self.set_note = format!("Backup set refused: {e}");
+                self.status = self.set_note.clone();
+            }
+        }
+    }
+
+    /// Leap-39 alternate-location restore lines for the
+    /// health dialog: demo fixture when demo, recorded book
+    /// beside the selected job otherwise.
+    fn remap_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.remap_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.remap_demo", &[]));
+            let book = RestoreRemapBook::demo();
+            if let Some(plan) = book.plans.first() {
+                lines.push(plan.line());
+            }
+        } else {
+            let job = self.selected_job();
+            match load_restore_remap(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No alternate-location plans recorded for job {} yet; recording stores a remap plan only and restores nothing.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Restore-remap file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.remap_note.is_empty() {
+            lines.push(self.remap_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-39: two-step record of an alternate-location
+    /// plan for the selected job (destination remapped to a
+    /// sibling alternate folder, sources as recorded files).
+    /// Demo refuses; nothing is restored.
+    fn remap_record_action(&mut self) {
+        if !self.real {
+            self.remap_note =
+                "Demo restore-remap preview (in-memory only): recording is disabled and nothing persists or is restored."
+                    .into();
+            self.status = self.remap_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_restore_remap(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.remap_note = format!("Restore-remap file refused ({e}); not overwriting it.");
+                self.status = self.remap_note.clone();
+                return;
+            }
+        };
+        // Canonical forward-slash form: a Windows destination
+        // recorded verbatim would never prefix-match its own
+        // recorded sources in the plan.
+        let destination =
+            restore_remap_normalise_path(&job.destination.display().to_string(), "destination")
+                .unwrap_or_else(|_| job.destination.display().to_string());
+        let plan = RestoreRemapPlan {
+            name: format!("{} alternate", job.name),
+            snapshot: "latest recorded".into(),
+            rules: vec![RemapRule {
+                from_prefix: destination.clone(),
+                to_prefix: format!("{destination}-alternate"),
+                conflict: RemapConflictStrategy::Rename,
+            }],
+            files: job
+                .sources
+                .iter()
+                .map(|s| RestoreFile {
+                    path: restore_remap_normalise_path(&s.display().to_string(), "source")
+                        .unwrap_or_else(|_| s.display().to_string()),
+                    bytes: 0,
+                })
+                .collect(),
+        };
+        if !self.remap_pending {
+            self.remap_pending = true;
+            self.remap_note = format!(
+                "Review: record plan {:?} mapping {} to {}-alternate ({} recorded source(s), plan only, restores nothing). Then confirm.",
+                plan.name,
+                destination,
+                destination,
+                plan.files.len()
+            );
+            self.status = self.remap_note.clone();
+            return;
+        }
+        self.remap_pending = false;
+        match book
+            .record(plan)
+            .and_then(|line| save_restore_remap(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.remap_note = format!("Recorded {line} (plan only; nothing restored)");
+                self.status = self.remap_note.clone();
+            }
+            Err(e) => {
+                self.remap_note = format!("Restore remap refused: {e}");
+                self.status = self.remap_note.clone();
+            }
+        }
+    }
+
+    /// Leap-39 job dependency lines for the health dialog.
+    fn deps_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.deps_title", &[])];
+        if !self.real {
+            let book = JobDepsBook::demo();
+            lines.push(format!(
+                "{} {} job(s), {} edge(s).",
+                tr(&self.locale, "health.deps_demo", &[]),
+                book.nodes.len(),
+                book.nodes.iter().map(|n| n.depends_on.len()).sum::<usize>()
+            ));
+            if let Ok(plan) = book.order_plan() {
+                if let Some(wave) = plan.iter().find(|l| l.contains("wave 1:")) {
+                    lines.push(wave.trim().to_string());
+                }
+            }
+        } else {
+            let job = self.selected_job();
+            match load_job_deps(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No dependency graph recorded for job {} yet; recording stores its node only and runs nothing.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-deps file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.deps_note.is_empty() {
+            lines.push(self.deps_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-39: two-step record of the selected job as a
+    /// dependency-graph node. Demo refuses; runs nothing.
+    fn deps_record_action(&mut self) {
+        if !self.real {
+            self.deps_note =
+                "Demo job-deps preview (in-memory only): recording is disabled and nothing persists or runs."
+                    .into();
+            self.status = self.deps_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_deps(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.deps_note = format!("Job-deps file refused ({e}); not overwriting it.");
+                self.status = self.deps_note.clone();
+                return;
+            }
+        };
+        let node = DepJobNode {
+            name: job.name.clone(),
+            depends_on: Vec::new(),
+            group: "nightly".into(),
+            est_minutes: 30,
+            enabled: true,
+        };
+        if !self.deps_pending {
+            self.deps_pending = true;
+            self.deps_note = format!(
+                "Review: record job {:?} as a dependency node (group nightly, ~30 min, plan only, runs nothing). Then confirm.",
+                job.name
+            );
+            self.status = self.deps_note.clone();
+            return;
+        }
+        self.deps_pending = false;
+        match book
+            .record(node)
+            .and_then(|line| save_job_deps(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.deps_note = format!("Recorded {line} (plan only; nothing runs)");
+                self.status = self.deps_note.clone();
+            }
+            Err(e) => {
+                self.deps_note = format!("Job deps refused: {e}");
+                self.status = self.deps_note.clone();
+            }
+        }
+    }
+
+    /// Leap-40 job-hook lines for the health dialog.
+    fn hooks_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.hooks_title", &[])];
+        if !self.real {
+            let book = HooksBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.hooks_demo", &[]),
+                book.summary()
+            ));
+            if let Ok(plan) = book.run_plan("pre") {
+                if let Some(step) = plan.iter().find(|l| l.contains("[pre]")) {
+                    lines.push(step.trim().to_string());
+                }
+            }
+        } else {
+            let job = self.selected_job();
+            match load_hooks(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No job hooks recorded for job {} yet; recording stores the hook and executes nothing (run a phase explicitly with --hook-run).",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-hooks file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.hooks_note.is_empty() {
+            lines.push(self.hooks_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-40: two-step record of a pre-job hook for the
+    /// selected job. Demo refuses; executes nothing.
+    fn hooks_record_action(&mut self) {
+        if !self.real {
+            self.hooks_note =
+                "Demo hooks preview (in-memory only): recording is disabled and nothing persists or runs."
+                    .into();
+            self.status = self.hooks_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_hooks(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.hooks_note = format!("Job-hooks file refused ({e}); not overwriting it.");
+                self.status = self.hooks_note.clone();
+                return;
+            }
+        };
+        let hook = Hook {
+            id: "pre-job-check".into(),
+            phase: HookPhase::Pre,
+            program: "/usr/local/bin/pre-job-check".into(),
+            timeout_secs: 60,
+            on_failure: HookFailure::Abort,
+            enabled: true,
+            env_names: vec!["BACKUP_JOB".into()],
+        };
+        if !self.hooks_pending {
+            self.hooks_pending = true;
+            self.hooks_note = format!(
+                "Review: record pre-job hook {:?} ({}) for job {:?} (recording executes nothing; --hook-run runs a phase). Then confirm.",
+                hook.id, hook.program, job.name
+            );
+            self.status = self.hooks_note.clone();
+            return;
+        }
+        self.hooks_pending = false;
+        match book
+            .record(hook)
+            .and_then(|line| save_hooks(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.hooks_note =
+                    format!("Recorded {line} (nothing executed; --hook-run runs a phase)");
+                self.status = self.hooks_note.clone();
+            }
+            Err(e) => {
+                self.hooks_note = format!("Job hooks refused: {e}");
+                self.status = self.hooks_note.clone();
+            }
+        }
+    }
+
+    /// Leap-40 media-rotation lines for the health dialog.
+    fn media_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.media_title", &[])];
+        if !self.real {
+            let book = MediaRotationBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.media_demo", &[]),
+                book.summary()
+            ));
+            if let Some(next) = book
+                .next_plan(19010)
+                .iter()
+                .find(|l| l.starts_with("Next medium:"))
+            {
+                lines.push(next.clone());
+            }
+        } else {
+            let job = self.selected_job();
+            match load_media_rotation(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No media pool recorded for job {} yet; recording stores facts only and probes no drive.",
+                    job.id
+                )),
+                Err(e) => {
+                    lines.push(format!("Media-rotation file refused ({e}); not overwriting it."))
+                }
+            }
+        }
+        if !self.media_note.is_empty() {
+            lines.push(self.media_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-40: two-step record of one media item for the
+    /// selected job. Demo refuses; probes nothing.
+    fn media_record_action(&mut self) {
+        if !self.real {
+            self.media_note =
+                "Demo media preview (in-memory only): recording is disabled and nothing persists or is probed."
+                    .into();
+            self.status = self.media_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_media_rotation(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.media_note = format!("Media-rotation file refused ({e}); not overwriting it.");
+                self.status = self.media_note.clone();
+                return;
+            }
+        };
+        let item = MediaItem {
+            id: "media-a".into(),
+            label: "Rotation A".into(),
+            kind: MediaKind::Disk,
+            capacity_gb: 2000,
+            state: MediaState::Available,
+            last_used_day: 0,
+            writes: 0,
+        };
+        if !self.media_pending {
+            self.media_pending = true;
+            self.media_note = format!(
+                "Review: record media {:?} ({:?}, {} GB, available) for job {:?} (recorded facts only). Then confirm.",
+                item.id, item.label, item.capacity_gb, job.name
+            );
+            self.status = self.media_note.clone();
+            return;
+        }
+        self.media_pending = false;
+        match book
+            .record(item)
+            .and_then(|line| save_media_rotation(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.media_note = format!("Recorded {line} (facts only; no drive probed)");
+                self.status = self.media_note.clone();
+            }
+            Err(e) => {
+                self.media_note = format!("Media rotation refused: {e}");
+                self.status = self.media_note.clone();
+            }
+        }
+    }
+
+    /// Leap-41 encryption-audit lines for the health dialog.
+    fn audit_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.audit_title", &[])];
+        if !self.real {
+            let book = EncryptionAuditBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.audit_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .all_findings(1000)
+                .into_iter()
+                .find(|l| l.starts_with("critical:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_encryption_audit(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No encryption posture recorded for job {} yet; recording stores facts only, never key material.",
+                    job.id
+                )),
+                Err(e) => {
+                    lines.push(format!("Encryption-audit file refused ({e}); not overwriting it."))
+                }
+            }
+        }
+        if !self.audit_note.is_empty() {
+            lines.push(self.audit_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-41: two-step record of encryption posture for
+    /// the selected job. Demo refuses; no key material.
+    fn audit_record_action(&mut self) {
+        if !self.real {
+            self.audit_note =
+                "Demo encryption-audit preview (in-memory only): recording is disabled and nothing persists."
+                    .into();
+            self.status = self.audit_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_encryption_audit(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.audit_note =
+                    format!("Encryption-audit file refused ({e}); not overwriting it.");
+                self.status = self.audit_note.clone();
+                return;
+            }
+        };
+        let entry = AuditEntry {
+            job: job.id.clone(),
+            algorithm: Algorithm::Aes256,
+            key_bits: 256,
+            key_age_days: 0,
+            coverage_pct: 100,
+            last_verified_day: 0,
+            enabled: true,
+        };
+        if !self.audit_pending {
+            self.audit_pending = true;
+            self.audit_note = format!(
+                "Review: record posture aes-256 256-bit, 100% coverage for job {:?} (facts only, no key material). Then confirm.",
+                job.name
+            );
+            self.status = self.audit_note.clone();
+            return;
+        }
+        self.audit_pending = false;
+        match book
+            .record(entry)
+            .and_then(|line| save_encryption_audit(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.audit_note = format!("Recorded {line} (facts only; nothing re-encrypted)");
+                self.status = self.audit_note.clone();
+            }
+            Err(e) => {
+                self.audit_note = format!("Encryption audit refused: {e}");
+                self.status = self.audit_note.clone();
+            }
+        }
+    }
+
+    /// Leap-42 restore-tags lines for the health dialog.
+    fn tags_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.tags_title", &[])];
+        if !self.real {
+            let book = RestoreTagsBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.tags_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings(500)
+                .into_iter()
+                .find(|l| l.starts_with("expiry-candidate:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_restore_tags(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No restore points recorded for job {} yet; recording stores tags/pins only, no snapshot is pinned.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Restore-tags file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.tags_note.is_empty() {
+            lines.push(self.tags_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-42: two-step pin record for the selected job.
+    /// Demo refuses; no snapshot is pinned on a backend.
+    fn tags_record_action(&mut self) {
+        if !self.real {
+            self.tags_note =
+                "Demo restore-tags preview (in-memory only): recording is disabled and nothing persists or is pinned."
+                    .into();
+            self.status = self.tags_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_restore_tags(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.tags_note = format!("Restore-tags file refused ({e}); not overwriting it.");
+                self.status = self.tags_note.clone();
+                return;
+            }
+        };
+        let spec = format!("{}-manual|0|0|manual|1|panel pin", job.id);
+        if !self.tags_pending {
+            self.tags_pending = true;
+            self.tags_note = format!(
+                "Review: record pinned point {:?} for job {:?} (record only, no snapshot pinned). Then confirm.",
+                format!("{}-manual", job.id), job.name
+            );
+            self.status = self.tags_note.clone();
+            return;
+        }
+        self.tags_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_restore_tags(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.tags_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.tags_note.clone();
+            }
+            Err(e) => {
+                self.tags_note = format!("Restore tags refused: {e}");
+                self.status = self.tags_note.clone();
+            }
+        }
+    }
+
+    /// Leap-42 job-priority lines for the health dialog.
+    fn priority_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.priority_title", &[])];
+        if !self.real {
+            let book = JobPriorityBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.priority_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings(500)
+                .into_iter()
+                .find(|l| l.starts_with("starvation:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_job_priority(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No job priority recorded for job {} yet; recording stores the queue model only.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-priority file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.priority_note.is_empty() {
+            lines.push(self.priority_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-42: two-step priority record for the selected
+    /// job. Demo refuses; no scheduler is touched.
+    fn priority_record_action(&mut self) {
+        if !self.real {
+            self.priority_note =
+                "Demo job-priority preview (in-memory only): recording is disabled and nothing persists or runs."
+                    .into();
+            self.status = self.priority_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_priority(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.priority_note =
+                    format!("Job-priority file refused ({e}); not overwriting it.");
+                self.status = self.priority_note.clone();
+                return;
+            }
+        };
+        let spec = format!("{}|normal|50|0|60|queued", job.id);
+        if !self.priority_pending {
+            self.priority_pending = true;
+            self.priority_note = format!(
+                "Review: record job {:?} as normal priority weight 50 queued (model only). Then confirm.",
+                job.name
+            );
+            self.status = self.priority_note.clone();
+            return;
+        }
+        self.priority_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_job_priority(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.priority_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.priority_note.clone();
+            }
+            Err(e) => {
+                self.priority_note = format!("Job priority refused: {e}");
+                self.status = self.priority_note.clone();
+            }
+        }
+    }
+
+    /// Leap-44 job-health lines for the health dialog.
+    fn job_health_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.job_health_title", &[])];
+        if !self.real {
+            let book = JobHealthBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.job_health_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings(21001)
+                .into_iter()
+                .find(|l| l.starts_with("latest-failed:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_job_health(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No job health recorded for job {} yet; recording stores recorded facts and computed scores only.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-health file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.job_health_note.is_empty() {
+            lines.push(self.job_health_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-44: two-step health record for the selected
+    /// job. Demo refuses; no job is run or repaired.
+    fn job_health_record_action(&mut self) {
+        if !self.real {
+            self.job_health_note =
+                "Demo job-health preview (in-memory only): recording is disabled and nothing persists, runs or is repaired."
+                    .into();
+            self.status = self.job_health_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_health(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.job_health_note =
+                    format!("Job-health file refused ({e}); not overwriting it.");
+                self.status = self.job_health_note.clone();
+                return;
+            }
+        };
+        let today = now_unix() / 86_400;
+        let spec = format!("{}|{today}|0|1|0|0|0|50", job.id);
+        if !self.job_health_pending {
+            self.job_health_pending = true;
+            self.job_health_note = format!(
+                "Review: record health facts for job {:?} as of day {today} (recorded facts only). Then confirm.",
+                job.name
+            );
+            self.status = self.job_health_note.clone();
+            return;
+        }
+        self.job_health_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_job_health(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.job_health_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.job_health_note.clone();
+            }
+            Err(e) => {
+                self.job_health_note = format!("Job health refused: {e}");
+                self.status = self.job_health_note.clone();
+            }
+        }
+    }
+
+    /// Leap-45 restore-compare lines for the health dialog.
+    fn restore_compare_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.restore_compare_title", &[])];
+        if !self.real {
+            let book = RestoreCompareBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.restore_compare_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings()
+                .into_iter()
+                .find(|l| l.starts_with("size-shrink:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_restore_compare(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No restore-point comparison recorded for job {} yet; recording stores recorded counts and tag/pin state only.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Restore-compare file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.restore_compare_note.is_empty() {
+            lines.push(self.restore_compare_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-45: two-step health record for the selected
+    /// job. Demo refuses; no snapshot is read or restored.
+    fn restore_compare_record_action(&mut self) {
+        if !self.real {
+            self.restore_compare_note =
+                "Demo restore-compare preview (in-memory only): recording is disabled and nothing persists, is restored or deleted."
+                    .into();
+            self.status = self.restore_compare_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_restore_compare(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.restore_compare_note =
+                    format!("Restore-compare file refused ({e}); not overwriting it.");
+                self.status = self.restore_compare_note.clone();
+                return;
+            }
+        };
+        let today = now_unix() / 86_400;
+        let spec = format!("snap-{today}|{today}|0|0|0|0|0|-|no");
+        if !self.restore_compare_pending {
+            self.restore_compare_pending = true;
+            self.restore_compare_note = format!(
+                "Review: record restore point snap-{today} for job {:?} (recorded counts only). Then confirm.",
+                job.name
+            );
+            self.status = self.restore_compare_note.clone();
+            return;
+        }
+        self.restore_compare_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_restore_compare(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.restore_compare_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.restore_compare_note.clone();
+            }
+            Err(e) => {
+                self.restore_compare_note = format!("Restore compare refused: {e}");
+                self.status = self.restore_compare_note.clone();
+            }
+        }
+    }
+
+    /// Leap-46 notification-rules lines for the health dialog.
+    fn notification_rules_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.notification_rules_title", &[])];
+        if !self.real {
+            let book = NotificationRulesBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.notification_rules_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings()
+                .into_iter()
+                .find(|l| l.starts_with("unthrottled-success:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_notification_rules(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No notification rules recorded for job {} yet; recording stores rule labels only and sends nothing.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Notification-rules file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.notification_rules_note.is_empty() {
+            lines.push(self.notification_rules_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-46: two-step health record for the selected
+    /// job. Demo refuses; nothing is sent.
+    fn notification_rules_record_action(&mut self) {
+        if !self.real {
+            self.notification_rules_note =
+                "Demo notification-rules preview (in-memory only): recording is disabled and nothing persists or is sent."
+                    .into();
+            self.status = self.notification_rules_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_notification_rules(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.notification_rules_note =
+                    format!("Notification-rules file refused ({e}); not overwriting it.");
+                self.status = self.notification_rules_note.clone();
+                return;
+            }
+        };
+        let spec = "Failure desktop|failure|critical|desktop|0|0|0|yes";
+        if !self.notification_rules_pending {
+            self.notification_rules_pending = true;
+            self.notification_rules_note = format!(
+                "Review: record the failure-desktop notification rule for job {:?} (recorded rules only). Then confirm.",
+                job.name
+            );
+            self.status = self.notification_rules_note.clone();
+            return;
+        }
+        self.notification_rules_pending = false;
+        match book
+            .apply_record(spec)
+            .and_then(|lines| save_notification_rules(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.notification_rules_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.notification_rules_note.clone();
+            }
+            Err(e) => {
+                self.notification_rules_note = format!("Notification rules refused: {e}");
+                self.status = self.notification_rules_note.clone();
+            }
+        }
+    }
+
+    fn catalog_search_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.catalog_search_title", &[])];
+        if !self.real {
+            let book = CatalogSearchBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.catalog_search_demo", &[]),
+                book.summary()
+            ));
+            if let Some(f) = book
+                .findings()
+                .into_iter()
+                .find(|l| l.starts_with("truncated:"))
+            {
+                lines.push(f);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_catalog_search(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!("No catalog queries recorded for job {} yet; recording stores query labels only and searches nothing.", job.id)),
+                Err(e) => lines.push(format!("Catalog-search file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.catalog_search_note.is_empty() {
+            lines.push(self.catalog_search_note.clone());
+        }
+        lines
+    }
+    fn catalog_search_record_action(&mut self) {
+        if !self.real {
+            self.catalog_search_note = "Demo catalog-search preview (in-memory only): recording is disabled and nothing persists or is searched.".into();
+            self.status = self.catalog_search_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_catalog_search(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.catalog_search_note =
+                    format!("Catalog-search file refused ({e}); not overwriting it.");
+                self.status = self.catalog_search_note.clone();
+                return;
+            }
+        };
+        if !self.catalog_search_pending {
+            self.catalog_search_pending = true;
+            self.catalog_search_note = format!("Review: record the invoices catalog query for job {:?} (recorded only). Then confirm.", job.name);
+            self.status = self.catalog_search_note.clone();
+            return;
+        }
+        self.catalog_search_pending = false;
+        match book
+            .apply_record("Invoices|files|invoice-2026|42|latest|saved")
+            .and_then(|lines| save_catalog_search(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.catalog_search_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.catalog_search_note.clone();
+            }
+            Err(e) => {
+                self.catalog_search_note = format!("Catalog search refused: {e}");
+                self.status = self.catalog_search_note.clone();
+            }
+        }
+    }
+    fn orch_run_action(&mut self) {
+        if !self.real {
+            self.orch_note =
+                "demo jobs are labelled demo data: a tick runs only for real jobs from a jobs file"
+                    .into();
+            self.status = self.orch_note.clone();
+            return;
+        }
+        let plan = self.orch_plan();
+        if !plan.blockers.is_empty() {
+            self.orch_note = format!("orchestration blocked: {}", plan.blockers.join("; "));
+            self.status = self.orch_note.clone();
+            return;
+        }
+        let fingerprint = plan.fingerprint();
+        match self.orch_pending_run.take() {
+            Some(pending) if pending == fingerprint => {
+                let jobs: Vec<BackupJob> = self.jobs.iter().map(|v| v.job.clone()).collect();
+                let tick = run_due_jobs_orchestrated(
+                    &jobs,
+                    now_unix(),
+                    CatchUpPolicy::RunOnceNow,
+                    &self.orch_policy_gui(),
+                );
+                self.orch_note = format!(
+                    "orchestrated tick: {} ran, {} failed, {} deferred (fingerprint {})",
+                    tick.ran(),
+                    tick.failed(),
+                    tick.deferred(),
+                    tick.plan.fingerprint()
+                );
+                self.status = self.orch_note.clone();
+                self.refresh_real();
+            }
+            _ => {
+                self.orch_pending_run = Some(fingerprint.clone());
+                self.orch_note = format!(
+                    "review the wave plan, then confirm: {} job(s) in {} wave(s), fingerprint {fingerprint}",
+                    plan.planned_count(),
+                    plan.waves.len()
+                );
+                self.status = self.orch_note.clone();
+            }
+        }
+    }
+    fn shared_jobs_line(&self) -> String {
+        let jobs = self.shared_jobs();
+        tr(
+            &self.locale,
+            "shared.jobs_line",
+            &[
+                ("count", &jobs.len().to_string()),
+                (
+                    "jobs",
+                    &jobs
+                        .iter()
+                        .map(|j| j.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+            ],
+        )
+    }
+    fn shared_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.shared_note = note;
+    }
+    fn open_shared(&mut self) {
+        let seed_error = if self.real {
+            None
+        } else {
+            self.ensure_demo_shared_jobs().err()
+        };
+        let job = self.bundle_job();
+        // Default beside the selected job's destination parent,
+        // like the CLI examples; the operator can retype it.
+        let base = job
+            .destination
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.shared_path = base.join("shared-chunks").display().to_string();
+        self.shared_pending = None;
+        self.shared_note = String::new();
+        self.shared_dialog = true;
+        self.status = tr(&self.locale, "status.shared_open", &[]);
+        if let Some(error) = seed_error {
+            self.shared_set_note(format!("demo shared jobs could not be seeded: {error}"));
+        }
+        self.pending_focus = Some("shared-path".into());
+    }
+    /// Two-step migration: first press plans (writes nothing),
+    /// second press executes exactly that fingerprint/path/
+    /// retire choice; execution re-plans under every job lock
+    /// and refuses a changed inventory.
+    fn shared_plan_action(&mut self) {
+        let path = self.shared_path.trim().to_string();
+        if path.is_empty() {
+            self.shared_set_note("shared store refused: the shared store folder is empty".into());
+            return;
+        }
+        if let Some(SharedPending::Migrate {
+            path: planned,
+            fingerprint,
+            retire,
+        }) = self.shared_pending.take()
+        {
+            if planned != path || retire != self.shared_retire {
+                self.shared_set_note(
+                    "shared store path or retire choice changed since planning; plan again".into(),
+                );
+                return;
+            }
+            let jobs = self.shared_jobs();
+            match execute_shared_store_migration(
+                &jobs,
+                std::path::Path::new(&path),
+                &SharedStorePolicy::default(),
+                &fingerprint,
+                retire,
+            ) {
+                Ok(report) => {
+                    let note = report.summary();
+                    if self.real {
+                        self.refresh_real();
+                    }
+                    self.shared_set_note(note);
+                }
+                Err(e) => self.shared_set_note(format!("shared store migration failed: {e}")),
+            }
+            return;
+        }
+        let jobs = self.shared_jobs();
+        match plan_shared_store_for_jobs(
+            &jobs,
+            std::path::Path::new(&path),
+            &SharedStorePolicy::default(),
+        ) {
+            Ok(plan) => {
+                let summary = plan.summary();
+                if plan.verdict == SharedStoreVerdict::Blocked {
+                    self.shared_pending = None;
+                    self.shared_set_note(summary);
+                } else {
+                    self.shared_pending = Some(SharedPending::Migrate {
+                        path: path.clone(),
+                        fingerprint: plan.fingerprint.clone(),
+                        retire: self.shared_retire,
+                    });
+                    self.shared_set_note(format!(
+                        "{summary} — press Confirm migration to copy, verify and repoint every job{} (fingerprint {})",
+                        if self.shared_retire {
+                            ", then retire per-job copies after a healthy verify"
+                        } else {
+                            " (per-job copies are kept)"
+                        },
+                        plan.fingerprint
+                    ));
+                }
+            }
+            Err(e) => {
+                self.shared_pending = None;
+                self.shared_set_note(format!("shared store plan failed: {e}"));
+            }
+        }
+    }
+    /// Two-step shared GC: first press plans (deletes
+    /// nothing), second executes exactly that fingerprint;
+    /// execution locks every job and re-plans.
+    fn shared_gc_action(&mut self) {
+        let path = self.shared_path.trim().to_string();
+        if path.is_empty() {
+            self.shared_set_note("shared GC refused: the shared store folder is empty".into());
+            return;
+        }
+        if let Some(SharedPending::Gc {
+            path: planned,
+            fingerprint,
+        }) = self.shared_pending.take()
+        {
+            if planned != path {
+                self.shared_set_note("shared store path changed since planning; plan again".into());
+                return;
+            }
+            let jobs = self.shared_jobs();
+            match execute_shared_store_gc(&jobs, std::path::Path::new(&path), &fingerprint) {
+                Ok(report) => self.shared_set_note(report.summary()),
+                Err(e) => self.shared_set_note(format!("shared GC failed: {e}")),
+            }
+            return;
+        }
+        // Planning GC while a migration confirm is armed
+        // replaces it: only one destructive confirm at a time.
+        self.shared_pending = None;
+        let jobs = self.shared_jobs();
+        match plan_shared_store_gc(&jobs, std::path::Path::new(&path)) {
+            Ok(plan) => {
+                let summary = plan.summary();
+                self.shared_pending = Some(SharedPending::Gc {
+                    path: path.clone(),
+                    fingerprint: plan.fingerprint.clone(),
+                });
+                self.shared_set_note(format!(
+                    "{summary} — press Confirm GC to delete only the unreferenced chunks (fingerprint {})",
+                    plan.fingerprint
+                ));
+            }
+            Err(e) => self.shared_set_note(format!("shared GC plan failed: {e}")),
         }
     }
 
@@ -2660,6 +6063,485 @@ impl App {
         }
     }
 
+    // ---- Manage dialog (Leap-26) ----
+
+    fn manage_jobs(&self) -> Vec<BackupJob> {
+        if self.real {
+            self.jobs.iter().map(|v| v.job.clone()).collect()
+        } else {
+            vec![Self::demo_job()]
+        }
+    }
+
+    fn manage_default_path(&self) -> String {
+        let job = self.bundle_job();
+        match self.manage_tab {
+            ManageTab::Keys => {
+                let dir = job
+                    .signing_key_file
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .or_else(|| job.destination.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| job.destination.clone());
+                dir.join("signing-key-next.txt").display().to_string()
+            }
+            ManageTab::Shared => job
+                .destination
+                .parent()
+                .map(|d| d.join("shared-store"))
+                .unwrap_or_else(|| job.destination.join("shared-store"))
+                .display()
+                .to_string(),
+            ManageTab::Orchestration => String::new(),
+        }
+    }
+
+    fn open_manage(&mut self) {
+        self.rotate_dialog = false;
+        self.rotate_pending = None;
+        self.manage_dialog = true;
+        self.manage_pending = None;
+        self.manage_note = String::new();
+        self.manage_path = self.manage_default_path();
+        self.status = tr(&self.locale, "dialog.manage_title", &[]);
+        if self.manage_tab != ManageTab::Orchestration {
+            self.pending_focus = Some("manage-path".into());
+        }
+    }
+
+    fn manage_summary(&self) -> String {
+        let job = self.bundle_job();
+        match self.manage_tab {
+            ManageTab::Keys => {
+                let key = match &job.signing_key_file {
+                    Some(path) => match load_signing_seed(path) {
+                        Ok(seed) => format!(
+                            "auto-sign key {} (id {})",
+                            path.display(),
+                            signing_key_id(&public_key_for_seed(&seed))
+                        ),
+                        Err(e) => {
+                            format!("auto-sign key {} cannot load ({e})", path.display())
+                        }
+                    },
+                    None => "no auto-sign key yet".to_string(),
+                };
+                tr(
+                    &self.locale,
+                    "manage.summary_keys",
+                    &[("job", &job.name), ("key", &key)],
+                )
+            }
+            ManageTab::Shared => tr(
+                &self.locale,
+                "manage.summary_shared",
+                &[("count", &self.manage_jobs().len().to_string())],
+            ),
+            ManageTab::Orchestration => tr(&self.locale, "manage.summary_orch", &[]),
+        }
+    }
+
+    fn manage_action_labels(&self) -> Vec<String> {
+        let job = self.bundle_job();
+        let pending = &self.manage_pending;
+        match self.manage_tab {
+            ManageTab::Keys => {
+                let rotate_pending = matches!(pending, Some(ManagePending::Rotate { .. }));
+                vec![
+                    tr(
+                        &self.locale,
+                        if job.signing_key_file.is_some() {
+                            if rotate_pending {
+                                "manage.confirm_rotate"
+                            } else {
+                                "manage.rotate"
+                            }
+                        } else if rotate_pending {
+                            "manage.confirm_generate"
+                        } else {
+                            "manage.generate"
+                        },
+                        &[],
+                    ),
+                    tr(&self.locale, "manage.verify_sigs", &[]),
+                ]
+            }
+            ManageTab::Shared => vec![
+                tr(
+                    &self.locale,
+                    if matches!(pending, Some(ManagePending::SharedMigrate { .. })) {
+                        "manage.confirm_migrate"
+                    } else {
+                        "manage.plan_migrate"
+                    },
+                    &[],
+                ),
+                tr(
+                    &self.locale,
+                    if matches!(pending, Some(ManagePending::SharedGc { .. })) {
+                        "manage.confirm_gc"
+                    } else {
+                        "manage.plan_gc"
+                    },
+                    &[],
+                ),
+                tr(
+                    &self.locale,
+                    if self.manage_retire {
+                        "manage.retire_on"
+                    } else {
+                        "manage.retire_off"
+                    },
+                    &[],
+                ),
+            ],
+            ManageTab::Orchestration => vec![
+                tr(&self.locale, "manage.plan_waves", &[]),
+                tr(
+                    &self.locale,
+                    if matches!(pending, Some(ManagePending::OrchRun { .. })) {
+                        "manage.confirm_run"
+                    } else {
+                        "manage.run_due"
+                    },
+                    &[],
+                ),
+            ],
+        }
+    }
+
+    fn manage_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.manage_note = note;
+    }
+
+    fn manage_action(&mut self, index: usize) {
+        match (self.manage_tab, index) {
+            (ManageTab::Keys, 0) => self.manage_rotate(),
+            (ManageTab::Keys, 1) | (ManageTab::Keys, 2) => self.manage_verify_sigs(),
+            (ManageTab::Shared, 0) => self.manage_shared_migrate(),
+            (ManageTab::Shared, 1) => self.manage_shared_gc(),
+            (ManageTab::Shared, 2) => {
+                self.manage_retire = !self.manage_retire;
+                // The retire choice is part of the reviewed
+                // plan; toggling discards a pending confirm.
+                if matches!(
+                    self.manage_pending,
+                    Some(ManagePending::SharedMigrate { .. })
+                ) {
+                    self.manage_pending = None;
+                }
+                self.manage_set_note(format!(
+                    "retire per-job copies after migration: {}",
+                    if self.manage_retire {
+                        "on (deleted last, per job, only after snapshots verify against the shared store)"
+                    } else {
+                        "off (per-job copies kept; saving not yet realized)"
+                    }
+                ));
+            }
+            (ManageTab::Orchestration, 0) => self.manage_orch_plan(false),
+            (ManageTab::Orchestration, 1) => self.manage_orch_plan(true),
+            _ => {}
+        }
+    }
+
+    /// Generate/rotate ceremony, two-step: first press names
+    /// exactly what will happen and writes nothing; second
+    /// press generates the fresh seed (create-new, owner-only),
+    /// re-signs every snapshot with it, then points the jobs
+    /// file at it. The old seed file is never touched, so
+    /// bundles/snapshots signed with it stay verifiable by
+    /// anyone holding its public key.
+    fn manage_rotate(&mut self) {
+        let path = self.manage_path.trim().to_string();
+        if path.is_empty() {
+            self.manage_set_note("key ceremony refused: the new seed path is empty".into());
+            return;
+        }
+        if !self.real || self.jobs_path.is_none() {
+            self.manage_set_note(
+                "key ceremony refused: demo data has no jobs file to point at a new key; open a real jobs file first"
+                    .into(),
+            );
+            return;
+        }
+        let job = self.selected_job();
+        let confirmed = matches!(
+            &self.manage_pending,
+            Some(ManagePending::Rotate { job_id, new_path })
+                if *job_id == job.id && *new_path == path
+        );
+        if !confirmed {
+            let old = match &job.signing_key_file {
+                Some(old_path) => match load_signing_seed(old_path) {
+                    Ok(seed) => format!(
+                        "current key {} (id {}) stays untouched",
+                        old_path.display(),
+                        signing_key_id(&public_key_for_seed(&seed))
+                    ),
+                    Err(e) => format!(
+                        "current key {} cannot load ({e}); it stays untouched",
+                        old_path.display()
+                    ),
+                },
+                None => "job has no auto-sign key yet".to_string(),
+            };
+            self.manage_pending = Some(ManagePending::Rotate {
+                job_id: job.id.clone(),
+                new_path: path.clone(),
+            });
+            self.manage_set_note(format!(
+                "plan only: generate a fresh seed at {path} (create-new, owner-only), re-sign {} snapshot(s) of {}, then update the jobs file; {old}. Press confirm to run the ceremony.",
+                list_snapshots(&job).len(),
+                job.name
+            ));
+            return;
+        }
+        self.manage_pending = None;
+        let public = match generate_signing_key(std::path::Path::new(&path)) {
+            Ok(public) => public,
+            Err(e) => {
+                self.manage_set_note(format!("key ceremony failed before anything changed: {e}"));
+                return;
+            }
+        };
+        let seed = match load_signing_seed(std::path::Path::new(&path)) {
+            Ok(seed) => seed,
+            Err(e) => {
+                self.manage_set_note(format!(
+                    "new seed created at {path} but could not be loaded back ({e}); jobs file unchanged, nothing re-signed"
+                ));
+                return;
+            }
+        };
+        let signed = if list_snapshots(&job).is_empty() {
+            0
+        } else {
+            match sign_all_manifests(&job, &seed, now_unix()) {
+                Ok(sigs) => sigs.len(),
+                Err(e) => {
+                    self.manage_set_note(format!(
+                        "new seed created at {path} (key id {}) but re-signing failed ({e}); jobs file unchanged, earlier sidecars may already carry the new key",
+                        signing_key_id(&public)
+                    ));
+                    return;
+                }
+            }
+        };
+        // Point the jobs file at the new seed last, so a
+        // failure above never leaves auto-sign aimed at a
+        // key that did not finish the ceremony.
+        let jobs_path = self.jobs_path.clone().unwrap();
+        let persist = load_jobs_file(&jobs_path).and_then(|mut jobs| {
+            let mut found = false;
+            for j in &mut jobs {
+                if j.id == job.id {
+                    j.signing_key_file = Some(PathBuf::from(&path));
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(BackupError::Invalid(format!(
+                    "job {} no longer in the jobs file",
+                    job.id
+                )));
+            }
+            save_jobs_file(&jobs_path, &jobs)
+        });
+        match persist {
+            Ok(()) => {
+                self.refresh_real();
+                self.manage_set_note(format!(
+                    "key ceremony complete: {} now auto-signs with key id {} (public key {}); {signed} snapshot(s) re-signed; old seed file kept untouched for verifying older bundles",
+                    job.name,
+                    signing_key_id(&public),
+                    hex(&public)
+                ));
+            }
+            Err(e) => self.manage_set_note(format!(
+                "new seed at {path} (key id {}) and {signed} snapshot(s) re-signed, but the jobs file could not be updated ({e}); auto-sign still points at the old key until the jobs file is fixed",
+                signing_key_id(&public)
+            )),
+        }
+    }
+
+    fn manage_verify_sigs(&mut self) {
+        let job = self.bundle_job();
+        let (policy, warning) = self.bundle_policy();
+        let report = verify_job_signatures(&job, &policy.trusted_keys);
+        let mut note = format!(
+            "signature verification for {}: {} (trusted = this job's own auto-sign key only)",
+            job.name,
+            report.summary()
+        );
+        for (id, verdict) in report.rows.iter().take(6) {
+            note.push_str(&format!("; {id}: {}", verdict.label()));
+        }
+        if let Some(w) = warning {
+            note.push_str(&format!("; {w}"));
+        }
+        self.manage_set_note(note);
+    }
+
+    fn manage_shared_migrate(&mut self) {
+        let path = self.manage_path.trim().to_string();
+        if path.is_empty() {
+            self.manage_set_note("shared-store migration refused: the store path is empty".into());
+            return;
+        }
+        let jobs = self.manage_jobs();
+        if let Some(ManagePending::SharedMigrate {
+            path: pending_path,
+            fingerprint,
+            retire,
+        }) = self.manage_pending.take()
+        {
+            if pending_path == path && retire == self.manage_retire {
+                match execute_shared_store_migration(
+                    &jobs,
+                    std::path::Path::new(&path),
+                    &SharedStorePolicy::default(),
+                    &fingerprint,
+                    retire,
+                ) {
+                    Ok(report) => {
+                        self.manage_set_note(report.report_lines().join("; "));
+                        if self.real {
+                            self.refresh_real();
+                        }
+                    }
+                    Err(e) => self.manage_set_note(format!("shared-store migration failed: {e}")),
+                }
+                return;
+            }
+        }
+        match plan_shared_store_for_jobs(
+            &jobs,
+            std::path::Path::new(&path),
+            &SharedStorePolicy::default(),
+        ) {
+            Ok(plan) => {
+                let mut note = format!(
+                    "plan only (fingerprint {}): {}",
+                    plan.fingerprint,
+                    plan.summary()
+                );
+                for blocker in plan.blockers.iter().take(4) {
+                    note.push_str(&format!("; blocker: {blocker}"));
+                }
+                if plan.verdict == SharedStoreVerdict::Recommend {
+                    note.push_str(&format!(
+                        "; press Confirm migration to copy the union into {path}, repoint {} job(s){}",
+                        jobs.len(),
+                        if self.manage_retire {
+                            " and retire per-job copies after verification"
+                        } else {
+                            " (per-job copies kept)"
+                        }
+                    ));
+                    self.manage_pending = Some(ManagePending::SharedMigrate {
+                        path,
+                        fingerprint: plan.fingerprint.clone(),
+                        retire: self.manage_retire,
+                    });
+                }
+                self.manage_set_note(note);
+            }
+            Err(e) => self.manage_set_note(format!("shared-store plan failed: {e}")),
+        }
+    }
+
+    fn manage_shared_gc(&mut self) {
+        let path = self.manage_path.trim().to_string();
+        if path.is_empty() {
+            self.manage_set_note("shared-store GC refused: the store path is empty".into());
+            return;
+        }
+        let jobs = self.manage_jobs();
+        if let Some(ManagePending::SharedGc {
+            path: pending_path,
+            fingerprint,
+        }) = self.manage_pending.take()
+        {
+            if pending_path == path {
+                match execute_shared_store_gc(&jobs, std::path::Path::new(&path), &fingerprint) {
+                    Ok(report) => self.manage_set_note(report.summary()),
+                    Err(e) => self.manage_set_note(format!("shared-store GC failed: {e}")),
+                }
+                return;
+            }
+        }
+        match plan_shared_store_gc(&jobs, std::path::Path::new(&path)) {
+            Ok(plan) => {
+                let mut note = format!(
+                    "plan only (fingerprint {}): {}",
+                    plan.fingerprint,
+                    plan.summary()
+                );
+                if !plan.unreferenced.is_empty() {
+                    note.push_str("; press Confirm GC to delete exactly the unreferenced chunks");
+                    self.manage_pending = Some(ManagePending::SharedGc {
+                        path,
+                        fingerprint: plan.fingerprint.clone(),
+                    });
+                }
+                self.manage_set_note(note);
+            }
+            Err(e) => self.manage_set_note(format!("shared-store GC plan failed: {e}")),
+        }
+    }
+
+    /// Orchestration: `run=false` plans only; `run=true` is
+    /// the two-step run (first press plans + arms, second
+    /// press executes exactly that fingerprint, re-planning
+    /// fresh and refusing if the wave shape changed).
+    fn manage_orch_plan(&mut self, run: bool) {
+        let jobs = self.manage_jobs();
+        let now = now_unix();
+        let policy = OrchestrationPolicy {
+            now_unix: now,
+            ..OrchestrationPolicy::default()
+        };
+        if run {
+            if let Some(ManagePending::OrchRun { fingerprint }) = self.manage_pending.take() {
+                let (plan, _, _) =
+                    plan_due_orchestration(&jobs, now, CatchUpPolicy::RunOnceNow, &policy);
+                if plan.fingerprint() != fingerprint {
+                    self.manage_set_note(format!(
+                        "orchestration plan changed since review (fingerprint {} != confirmed {fingerprint}); nothing ran, plan again",
+                        plan.fingerprint()
+                    ));
+                    return;
+                }
+                let tick =
+                    run_due_jobs_orchestrated(&jobs, now, CatchUpPolicy::RunOnceNow, &policy);
+                self.manage_set_note(format!(
+                    "orchestrated tick: {} ran, {} failed, {} deferred (fingerprint {}); retention/GC are separate plan-first actions",
+                    tick.ran(),
+                    tick.failed(),
+                    tick.deferred(),
+                    tick.plan.fingerprint()
+                ));
+                if self.real {
+                    self.refresh_real();
+                }
+                return;
+            }
+        }
+        let (plan, _, _) = plan_due_orchestration(&jobs, now, CatchUpPolicy::RunOnceNow, &policy);
+        let mut note = format!("plan only: {}", plan.report_text().replace('\n', "; "));
+        if run && plan.can_run() {
+            note.push_str("; press Confirm run to execute these waves");
+            self.manage_pending = Some(ManagePending::OrchRun {
+                fingerprint: plan.fingerprint(),
+            });
+        } else if run {
+            note.push_str("; nothing due or blockers present, run not armed");
+        }
+        self.manage_set_note(note);
+    }
+
     fn restore_plan_summary(&self) -> String {
         match self.active_snapshot() {
             None => tr(
@@ -2713,7 +6595,7 @@ impl App {
         };
         let snapshots = list_snapshots(&job);
         if snapshots.is_empty() {
-            return if self.real {
+            let mut lines = if self.real {
                 vec![
                     tr(&self.locale, "health.no_snapshots", &[("name", &job.name)]),
                     tr(&self.locale, "health.backup_twice", &[]),
@@ -2730,6 +6612,21 @@ impl App {
                     tr(&self.locale, "health.temp_only", &[]),
                 ]
             };
+            lines.extend(self.target_health_lines());
+            lines.extend(self.template_lines());
+            lines.extend(self.set_lines());
+            lines.extend(self.remap_lines());
+            lines.extend(self.deps_lines());
+            lines.extend(self.hooks_lines());
+            lines.extend(self.media_lines());
+            lines.extend(self.audit_lines());
+            lines.extend(self.tags_lines());
+            lines.extend(self.priority_lines());
+            lines.extend(self.job_health_lines());
+            lines.extend(self.restore_compare_lines());
+            lines.extend(self.notification_rules_lines());
+            lines.extend(self.catalog_search_lines());
+            return lines;
         }
         let mut lines = vec![tr(
             &self.locale,
@@ -2808,7 +6705,109 @@ impl App {
             &[("state", &format!("{:?}", due.state))],
         ));
         lines.push(tr(&self.locale, "health.exports", &[]));
+        lines.extend(self.target_health_lines());
+        lines.extend(self.template_lines());
+        lines.extend(self.set_lines());
+        lines.extend(self.remap_lines());
+        lines.extend(self.deps_lines());
+        lines.extend(self.hooks_lines());
+        lines.extend(self.media_lines());
+        lines.extend(self.audit_lines());
+        lines.extend(self.tags_lines());
+        lines.extend(self.priority_lines());
+        lines.extend(self.job_health_lines());
+        lines.extend(self.restore_compare_lines());
+        lines.extend(self.notification_rules_lines());
+        lines.extend(self.catalog_search_lines());
         lines
+    }
+
+    /// Timeline report lines for the dialog: the same engine
+    /// report as `--timeline` (chain health, growth, churn,
+    /// most-changed, deleted/recoverable), bounded rows, plus
+    /// one file's version history when a path is typed.
+    /// Read-only; honest empty state with no snapshots.
+    /// Timeline file-picker candidates (Leap-28): paths from
+    /// every snapshot (latest + deleted/recoverable),
+    /// most-changed first, filtered by the typed text unless
+    /// it is already an exact path. Bounded rows + exact total.
+    fn timeline_candidates(&self) -> (Vec<String>, usize) {
+        let job = if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        };
+        let snapshots = list_snapshots(&job);
+        if snapshots.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let manifests: Vec<_> = snapshots.into_iter().map(|s| s.manifest).collect();
+        match Timeline::new(manifests) {
+            Ok(timeline) => {
+                let typed = self.timeline_file.trim();
+                // Exact path selected: show it alone so the
+                // picker confirms the choice instead of
+                // re-filtering to near matches.
+                let (rows, total) = timeline.picker_candidates(typed, 5);
+                if rows.iter().any(|r| r == typed) {
+                    (vec![typed.to_string()], 1)
+                } else {
+                    (rows, total)
+                }
+            }
+            Err(_) => (Vec::new(), 0),
+        }
+    }
+
+    fn timeline_lines(&self) -> Vec<String> {
+        let job = if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        };
+        let snapshots = list_snapshots(&job);
+        if snapshots.is_empty() {
+            return vec![
+                tr(
+                    &self.locale,
+                    "timeline.no_snapshots",
+                    &[("name", &job.name)],
+                ),
+                tr(&self.locale, "timeline.run_first", &[]),
+            ];
+        }
+        let manifests: Vec<_> = snapshots.into_iter().map(|s| s.manifest).collect();
+        match Timeline::new(manifests) {
+            Ok(timeline) => {
+                let file = self.timeline_file.trim();
+                // Only an exact picked/typed path gets a
+                // history section; a partial filter is picker
+                // input, not a claim about a file.
+                let exact = !file.is_empty()
+                    && timeline
+                        .picker_candidates(file, 5)
+                        .0
+                        .iter()
+                        .any(|r| r == file);
+                timeline.report_lines(&TimelineReportOptions {
+                    file: if exact { Some(file.to_string()) } else { None },
+                    at_unix: None,
+                    quota_bytes: None,
+                    limit: 5,
+                })
+            }
+            Err(e) => vec![tr(
+                &self.locale,
+                "timeline.failed",
+                &[("error", &e.to_string())],
+            )],
+        }
+    }
+
+    fn open_timeline(&mut self) {
+        self.timeline_dialog = true;
+        self.status = tr(&self.locale, "status.timeline_open", &[]);
+        self.pending_focus = Some("timeline-file".into());
     }
 
     fn execute_restore_action(&mut self) {
@@ -2877,10 +6876,18 @@ struct Layout {
     health_btn: Rect,
     bundle_btn: Rect,
     rotate_btn: Rect,
+    timeline_btn: Rect,
+    shared_btn: Rect,
+    orch_btn: Rect,
+    service_btn: Rect,
+    verify_sched_btn: Rect,
+    kit_btn: Rect,
+    window_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
     repair_btn: Rect,
+    manage_btn: Rect,
 }
 fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
     let margin = 24.0;
@@ -2909,11 +6916,22 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        new_job_btn: Rect::new(340.0, 448.0, 170.0, 36.0),
-        edit_job_btn: Rect::new(522.0, 448.0, 160.0, 36.0),
-        toggle_job_btn: Rect::new(694.0, 448.0, 170.0, 36.0),
-        repair_btn: Rect::new(876.0, 448.0, 160.0, 36.0),
-        rotate_btn: Rect::new(1048.0, 448.0, 108.0, 36.0),
+        // Second button row, thirteen actions: the twelve
+        // Leap-35-era dialogs plus Manage (Leap-26), widths
+        // rebalanced with 4px gaps to fit 340..=1156.
+        new_job_btn: Rect::new(340.0, 448.0, 48.0, 36.0),
+        edit_job_btn: Rect::new(392.0, 448.0, 48.0, 36.0),
+        toggle_job_btn: Rect::new(444.0, 448.0, 56.0, 36.0),
+        repair_btn: Rect::new(504.0, 448.0, 60.0, 36.0),
+        timeline_btn: Rect::new(568.0, 448.0, 60.0, 36.0),
+        shared_btn: Rect::new(632.0, 448.0, 64.0, 36.0),
+        rotate_btn: Rect::new(700.0, 448.0, 56.0, 36.0),
+        orch_btn: Rect::new(760.0, 448.0, 72.0, 36.0),
+        service_btn: Rect::new(836.0, 448.0, 60.0, 36.0),
+        verify_sched_btn: Rect::new(900.0, 448.0, 56.0, 36.0),
+        kit_btn: Rect::new(960.0, 448.0, 72.0, 36.0),
+        window_btn: Rect::new(1036.0, 448.0, 56.0, 36.0),
+        manage_btn: Rect::new(1096.0, 448.0, 60.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -2938,12 +6956,98 @@ fn restore_dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 }
 fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.health_lines();
-    let dw = (w - 160.0).min(680.0);
-    let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    let dw = (w - 160.0).min(860.0);
+    let dh = (294.0 + lines.len() as f32 * 19.0).min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
+}
+fn health_target_rect(d: Rect) -> Rect {
+    // Leap-42: health buttons are 160px, four across, so
+    // tags/priority fit without a fourth row.
+    Rect::new(d.x() + 24.0, d.bottom() - 200.0, 160.0, 36.0)
+}
+fn health_template_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 196.0, d.bottom() - 200.0, 160.0, 36.0)
+}
+fn health_set_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 368.0, d.bottom() - 200.0, 160.0, 36.0)
+}
+fn health_remap_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 152.0, 160.0, 36.0)
+}
+fn health_deps_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 196.0, d.bottom() - 152.0, 160.0, 36.0)
+}
+fn health_hooks_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 160.0, 36.0)
+}
+fn health_media_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 196.0, d.bottom() - 104.0, 160.0, 36.0)
+}
+fn health_audit_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 368.0, d.bottom() - 152.0, 160.0, 36.0)
+}
+fn health_tags_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 540.0, d.bottom() - 200.0, 160.0, 36.0)
+}
+fn health_priority_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 540.0, d.bottom() - 152.0, 160.0, 36.0)
+}
+fn health_job_health_rect(d: Rect) -> Rect {
+    // Leap-44 fills the free third-row slot beside
+    // hooks/media; Close stays at the right edge.
+    Rect::new(d.x() + 368.0, d.bottom() - 104.0, 160.0, 36.0)
+}
+fn health_restore_compare_rect(d: Rect) -> Rect {
+    // Leap-45 adds a fourth button row; the rows above
+    // shift up 48px and the dialog grows by the same.
+    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 160.0, 36.0)
+}
+fn health_notification_rules_rect(d: Rect) -> Rect {
+    // Leap-46 fills the free fourth-row slot beside
+    // restore-compare; Close stays at the right edge.
+    Rect::new(d.x() + 196.0, d.bottom() - 56.0, 160.0, 36.0)
+}
+fn health_catalog_search_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 368.0, d.bottom() - 56.0, 160.0, 36.0)
+}
+fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let lines = app.timeline_lines().len().min(12);
+    let candidates = app.timeline_candidates().0.len().max(1);
+    let dw = (w - 160.0).min(760.0);
+    // Report lines + picker label/rows/count + filter field
+    // + buttons, sized to what is shown, inside the modal.
+    let dh = (270.0 + lines as f32 * 23.0 + candidates as f32 * 32.0)
+        .max(420.0)
+        .min(h - 40.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn timeline_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 112.0, d.width() - 48.0, 38.0)
+}
+/// Picker rows (up to 5) directly above the filter field.
+fn timeline_picker_rects(d: Rect, count: usize) -> Vec<Rect> {
+    let field = timeline_field_rect(d);
+    let count = count.min(5);
+    let start = field.y() - 36.0 - count as f32 * 32.0;
+    (0..count)
+        .map(|i| {
+            Rect::new(
+                d.x() + 24.0,
+                start + i as f32 * 32.0,
+                d.width() - 48.0,
+                28.0,
+            )
+        })
+        .collect()
+}
+fn timeline_button_rects(d: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(d.right() - 274.0, d.bottom() - 56.0, 130.0, 36.0),
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+    )
 }
 fn bundle_dialog_rect(w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(700.0);
@@ -2960,6 +7064,77 @@ fn bundle_button_rects(d: Rect) -> [Rect; 4] {
         Rect::new(d.x() + 212.0, y, 130.0, 36.0),
         Rect::new(d.x() + 354.0, y, 160.0, 36.0),
         Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn manage_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(720.0);
+    let dh = (h - 80.0).min(520.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn manage_tab_rects(d: Rect) -> [Rect; 3] {
+    [0, 1, 2].map(|i| Rect::new(d.x() + 24.0 + i as f32 * 162.0, d.y() + 56.0, 150.0, 34.0))
+}
+fn manage_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 202.0, d.width() - 48.0, 38.0)
+}
+/// Action buttons (up to three) + Close.
+fn manage_button_rects(d: Rect) -> [Rect; 4] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 226.0, y, 170.0, 36.0),
+        Rect::new(d.x() + 408.0, y, 170.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn shared_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(720.0);
+    Rect::new((w - dw) / 2.0, (h - 440.0) / 2.0, dw, 440.0)
+}
+fn shared_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 176.0, d.width() - 48.0, 38.0)
+}
+fn shared_retire_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 224.0, d.width() - 48.0, 28.0)
+}
+/// Plan/confirm migration, Plan/confirm GC, Close.
+fn shared_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 226.0, y, 150.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn orch_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    Rect::new((w - dw) / 2.0, (h - 500.0) / 2.0, dw, 500.0)
+}
+/// Parallel stepper / failure policy / simulate / run / close.
+fn orch_button_rects(d: Rect) -> [Rect; 5] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 120.0, 36.0),
+        Rect::new(d.x() + 152.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 350.0, y, 150.0, 36.0),
+        Rect::new(d.right() - 216.0, y, 104.0, 36.0),
+        Rect::new(d.right() - 104.0, y, 80.0, 36.0),
+    ]
+}
+fn service_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    Rect::new((w - dw) / 2.0, (h - 600.0) / 2.0, dw, 600.0)
+}
+/// Scheduler kind / tick interval / stated zone / zone
+/// tick run / close (two rows, no overlap at 760 wide).
+fn service_button_rects(d: Rect) -> [Rect; 5] {
+    let y = d.bottom() - 104.0;
+    [
+        Rect::new(d.x() + 24.0, y, 240.0, 36.0),
+        Rect::new(d.x() + 276.0, y, 140.0, 36.0),
+        Rect::new(d.x() + 428.0, y, 200.0, 36.0),
+        Rect::new(d.x() + 24.0, y + 48.0, 280.0, 36.0),
+        Rect::new(d.right() - 104.0, y + 48.0, 80.0, 36.0),
     ]
 }
 fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
@@ -3259,6 +7434,62 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.timeline_btn,
+        &tr(&app.locale, "action.timeline", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.shared_btn,
+        &tr(&app.locale, "action.shared_store", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.orch_btn,
+        &tr(&app.locale, "action.orchestration", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.verify_sched_btn,
+        &tr(&app.locale, "action.verify_schedule", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.kit_btn,
+        &tr(&app.locale, "action.recovery_kit", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.window_btn,
+        &tr(&app.locale, "action.transfer_window", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.service_btn,
+        &tr(&app.locale, "action.service", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.new_job_btn,
         &tr(&app.locale, "action.new_job", &[]),
         false,
@@ -3305,6 +7536,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &[],
         ),
         app.pending_repair.is_some(),
+    );
+
+    button(
+        app,
+        text,
+        &mut p,
+        l.manage_btn,
+        &tr(&app.locale, "action.manage", &[]),
+        false,
     );
 
     draw_history(app, text, &mut p, &l);
@@ -3381,11 +7621,35 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.health_dialog {
         draw_health_dialog(app, text, &mut p, w, h);
     }
+    if app.timeline_dialog {
+        draw_timeline_dialog(app, text, &mut p, w, h);
+    }
     if app.bundle_dialog {
         draw_bundle_dialog(app, text, &mut p, w, h);
     }
+    if app.manage_dialog {
+        draw_manage_dialog(app, text, &mut p, w, h);
+    }
     if app.rotate_dialog {
         draw_rotate_dialog(app, text, &mut p, w, h);
+    }
+    if app.shared_dialog {
+        draw_shared_dialog(app, text, &mut p, w, h);
+    }
+    if app.orch_dialog {
+        draw_orch_dialog(app, text, &mut p, w, h);
+    }
+    if app.service_dialog {
+        draw_service_dialog(app, text, &mut p, w, h);
+    }
+    if app.verify_dialog {
+        draw_verify_dialog(app, text, &mut p, w, h);
+    }
+    if app.kit_dialog {
+        draw_kit_dialog(app, text, &mut p, w, h);
+    }
+    if app.window_dialog {
+        draw_window_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -3972,6 +8236,619 @@ fn wrap_prefix<'a>(rest: &'a str, fitted: &str) -> &'a str {
     }
 }
 
+fn draw_wrapped_note(
+    text: &Text,
+    p: &mut Painter,
+    note: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    size: f32,
+    color: Color,
+    max_lines: usize,
+) {
+    let mut rest = note;
+    for i in 0..max_lines {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, size, max_w);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(p, shown, x, y + i as f32 * 20.0, size, color);
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+}
+
+fn draw_orch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = orch_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.orch_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "orch.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    for (i, line) in app.orch_lines().iter().take(12).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, d.width() - 48.0),
+            d.x() + 24.0,
+            d.y() + 150.0 + i as f32 * 24.0,
+            13.0,
+            pal.text,
+        );
+    }
+    let rects = orch_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "orch.parallel",
+            &[("count", &app.orch_parallel.to_string())],
+        ),
+        tr(
+            &app.locale,
+            if app.orch_run_dependents {
+                "orch.failure_run"
+            } else {
+                "orch.failure_skip"
+            },
+            &[],
+        ),
+        tr(&app.locale, "orch.simulate", &[]),
+        tr(
+            &app.locale,
+            if app.orch_pending_run.is_some() {
+                "orch.run_confirm"
+            } else {
+                "orch.run"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 3 && app.orch_pending_run.is_some(),
+        );
+    }
+}
+
+fn verify_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 300.0, 36.0),
+        Rect::new(d.x() + 336.0, y, 240.0, 36.0),
+        Rect::new(d.right() - 104.0, y, 80.0, 36.0),
+    ]
+}
+
+fn draw_verify_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.verify_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "verify.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    for (i, line) in app.verify_lines().iter().skip(1).take(12).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, d.width() - 48.0),
+            d.x() + 24.0,
+            d.y() + 150.0 + i as f32 * 24.0,
+            13.0,
+            pal.text,
+        );
+    }
+    let rects = verify_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "verify.cycle",
+            &[("schedule", &app.verify_schedule_label())],
+        ),
+        tr(
+            &app.locale,
+            if app.verify_pending_record {
+                "verify.record_confirm"
+            } else {
+                "verify.record"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 1 && app.verify_pending_record,
+        );
+    }
+}
+
+fn draw_kit_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.kit_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "kit.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    let mut ly = d.y() + 150.0;
+    for line in app.kit_lines().iter().skip(1).take(12) {
+        // Wrap long lines (recovery steps) instead of
+        // truncating them with an ellipsis.
+        let mut rest = line.as_str();
+        for _ in 0..3 {
+            if rest.is_empty() || ly > d.bottom() - 70.0 {
+                break;
+            }
+            let fitted = text.fit(rest, 13.0, d.width() - 48.0);
+            let shown = wrap_prefix(rest, fitted.trim_end_matches("..."));
+            text.draw(p, shown, d.x() + 24.0, ly, 13.0, pal.text);
+            ly += 22.0;
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = verify_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "kit.escrow",
+            &[("escrow", app.kit_escrow().token())],
+        ),
+        tr(
+            &app.locale,
+            if app.kit_pending_record {
+                "kit.record_confirm"
+            } else {
+                "kit.record"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 1 && app.kit_pending_record,
+        );
+    }
+}
+
+fn draw_window_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.window_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "window.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    let mut ly = d.y() + 150.0;
+    for line in app.window_lines().iter().skip(1).take(12) {
+        let mut rest = line.as_str();
+        for _ in 0..3 {
+            if rest.is_empty() || ly > d.bottom() - 70.0 {
+                break;
+            }
+            let fitted = text.fit(rest, 13.0, d.width() - 48.0);
+            let shown = wrap_prefix(rest, fitted.trim_end_matches("..."));
+            text.draw(p, shown, d.x() + 24.0, ly, 13.0, pal.text);
+            ly += 22.0;
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = verify_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "window.cycle",
+            &[("preset", app.window_preset_label())],
+        ),
+        tr(
+            &app.locale,
+            if app.window_pending_record {
+                "window.record_confirm"
+            } else {
+                "window.record"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 1 && app.window_pending_record,
+        );
+    }
+}
+
+fn draw_service_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.service_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "service.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    for (i, line) in app.service_lines().iter().take(13).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, d.width() - 48.0),
+            d.x() + 24.0,
+            d.y() + 150.0 + i as f32 * 24.0,
+            13.0,
+            pal.text,
+        );
+    }
+    let rects = service_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "service.kind",
+            &[("kind", app.service_kind().label())],
+        ),
+        tr(
+            &app.locale,
+            "service.interval",
+            &[("secs", &app.service_interval().to_string())],
+        ),
+        tr(
+            &app.locale,
+            "service.zone",
+            &[("zone", app.service_zone_short())],
+        ),
+        tr(&app.locale, "service.zone_run", &[]),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            false,
+        );
+    }
+}
+
+fn draw_shared_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = shared_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.shared_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.shared_jobs_line(), 13.0, dw - 48.0),
+        d.x() + 24.0,
+        d.y() + 74.0,
+        13.0,
+        pal.text,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "shared.note", &[]),
+        d.x() + 24.0,
+        d.y() + 100.0,
+        dw - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    let field = shared_field_rect(d);
+    text.draw(
+        p,
+        &tr(&app.locale, "shared.path_label", &[]),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        pal.muted,
+    );
+    let focused = app.a11y.focused_id() == Some("shared-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let value = &app.shared_path;
+    let shown = text.fit(value, 13.5, field.width() - 24.0);
+    let shown = if shown.ends_with("...") && value.len() > shown.len() {
+        let tail: String = value
+            .chars()
+            .skip(value.chars().count().saturating_sub(shown.chars().count()))
+            .collect();
+        format!("...{tail}")
+    } else {
+        shown
+    };
+    text.draw(
+        p,
+        &shown,
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        pal.text,
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    // Retire checkbox row.
+    let retire = shared_retire_rect(d);
+    let box_r = Rect::new(retire.x(), retire.y() + 4.0, 20.0, 20.0);
+    p.rounded_rect(box_r, 5.0, pal.panel_alt);
+    p.border(box_r, 5.0, 1.0, pal.border);
+    if app.shared_retire {
+        text.draw_center(p, "x", box_r.center().x, box_r.center().y + 5.0, 14.0, CRAB);
+    }
+    text.draw(
+        p,
+        &tr(&app.locale, "shared.retire", &[]),
+        retire.x() + 30.0,
+        retire.center().y + 5.0,
+        13.0,
+        pal.text,
+    );
+    if !app.shared_note.is_empty() {
+        draw_wrapped_note(
+            text,
+            p,
+            &app.shared_note,
+            d.x() + 24.0,
+            d.y() + 282.0,
+            dw - 48.0,
+            12.5,
+            pal.text,
+            4,
+        );
+    }
+    let rects = shared_button_rects(d);
+    let (plan_key, gc_key) = match &app.shared_pending {
+        Some(SharedPending::Migrate { .. }) => ("shared.confirm", "shared.gc_plan"),
+        Some(SharedPending::Gc { .. }) => ("shared.plan", "shared.gc_confirm"),
+        None => ("shared.plan", "shared.gc_plan"),
+    };
+    for (rect, key, primary) in [
+        (
+            rects[0],
+            plan_key,
+            matches!(app.shared_pending, Some(SharedPending::Migrate { .. })),
+        ),
+        (
+            rects[1],
+            gc_key,
+            matches!(app.shared_pending, Some(SharedPending::Gc { .. })),
+        ),
+        (rects[2], "action.close", false),
+    ] {
+        button(app, text, p, rect, &tr(&app.locale, key, &[]), primary);
+    }
+}
+
 fn draw_bundle_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = &app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
@@ -4113,6 +8990,173 @@ fn draw_bundle_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     ] {
         button(app, text, p, rect, &tr(&app.locale, key, &[]), primary);
     }
+}
+
+fn draw_manage_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = manage_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme (Glass chrome
+    // only); pal.dialog is the opaque paper colour.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.manage_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    for (i, (tab, key)) in [
+        (ManageTab::Keys, "manage.tab_keys"),
+        (ManageTab::Shared, "manage.tab_shared"),
+        (ManageTab::Orchestration, "manage.tab_orch"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        button(
+            app,
+            text,
+            p,
+            manage_tab_rects(d)[i],
+            &tr(&app.locale, key, &[]),
+            app.manage_tab == *tab,
+        );
+    }
+    // Summary wraps to three fitted lines.
+    let summary = app.manage_summary();
+    let mut rest = summary.as_str();
+    for i in 0..3 {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, 12.5, dw - 48.0);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(
+            p,
+            shown,
+            d.x() + 24.0,
+            d.y() + 122.0 + i as f32 * 20.0,
+            12.5,
+            pal.text,
+        );
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+    if app.manage_tab != ManageTab::Orchestration {
+        let field = manage_field_rect(d);
+        text.draw(
+            p,
+            &tr(
+                &app.locale,
+                if app.manage_tab == ManageTab::Keys {
+                    "manage.path_key"
+                } else {
+                    "manage.path_shared"
+                },
+                &[],
+            ),
+            field.x(),
+            field.y() - 10.0,
+            12.0,
+            pal.muted,
+        );
+        let focused = app.a11y.focused_id() == Some("manage-path");
+        p.rounded_rect(field, 8.0, pal.panel_alt);
+        p.border(
+            field,
+            8.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { CRAB } else { pal.border },
+        );
+        let value = &app.manage_path;
+        let shown = text.fit(value, 13.5, field.width() - 24.0);
+        let shown = if shown.ends_with("...") && value.len() > shown.len() {
+            let tail: String = value
+                .chars()
+                .skip(value.chars().count().saturating_sub(shown.chars().count()))
+                .collect();
+            format!("...{tail}")
+        } else {
+            shown
+        };
+        text.draw(
+            p,
+            &shown,
+            field.x() + 12.0,
+            field.center().y + 5.0,
+            13.5,
+            pal.text,
+        );
+        if focused {
+            let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+            p.fill_rect(
+                Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+                CRAB,
+            );
+        }
+    }
+    if !app.manage_note.is_empty() {
+        let mut rest = app.manage_note.as_str();
+        for i in 0..7 {
+            if rest.is_empty() {
+                break;
+            }
+            let line = text.fit(rest, 12.5, dw - 48.0);
+            let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+            text.draw(
+                p,
+                shown,
+                d.x() + 24.0,
+                d.y() + 282.0 + i as f32 * 20.0,
+                12.5,
+                pal.text,
+            );
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = manage_button_rects(d);
+    for (i, label) in app.manage_action_labels().iter().enumerate() {
+        let armed = match (&app.manage_pending, app.manage_tab, i) {
+            (Some(ManagePending::Rotate { .. }), ManageTab::Keys, 0) => true,
+            (Some(ManagePending::SharedMigrate { .. }), ManageTab::Shared, 0) => true,
+            (Some(ManagePending::SharedGc { .. }), ManageTab::Shared, 1) => true,
+            (Some(ManagePending::OrchRun { .. }), ManageTab::Orchestration, 1) => true,
+            _ => false,
+        };
+        button(app, text, p, rects[i], label, armed);
+    }
+    button(
+        app,
+        text,
+        p,
+        rects[3],
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
 }
 
 fn draw_rotate_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -4285,9 +9329,14 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.0,
         pal.muted,
     );
+    let visible = (((d.bottom() - 208.0) - (d.y() + 78.0)) / 19.0)
+        .floor()
+        .max(1.0) as usize
+        + 1;
+    let scroll = app.health_scroll.min(lines.len().saturating_sub(visible));
     let mut ly = d.y() + 78.0;
-    for line in &lines {
-        if ly > d.bottom() - 64.0 {
+    for line in lines.iter().skip(scroll) {
+        if ly > d.bottom() - 208.0 {
             break;
         }
         text.draw(
@@ -4298,13 +9347,362 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             13.0,
             pal.text,
         );
-        ly += 25.0;
+        ly += 19.0;
+    }
+    if lines.len() > visible {
+        text.draw_right(
+            p,
+            &format!(
+                "lines {}-{} of {} (scroll / PageUp / PageDown)",
+                scroll + 1,
+                (scroll + visible).min(lines.len()),
+                lines.len()
+            ),
+            d.right() - 24.0,
+            d.bottom() - 210.0,
+            11.0,
+            pal.muted,
+        );
     }
     button(
         app,
         text,
         p,
+        health_target_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.target_check", &[]),
+            13.5,
+            health_target_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_template_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.template_clone", &[]),
+            13.5,
+            health_template_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_set_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.set_export", &[]),
+            13.5,
+            health_set_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_remap_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.remap_record", &[]),
+            13.5,
+            health_remap_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_deps_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.deps_record", &[]),
+            13.5,
+            health_deps_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_hooks_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.hooks_record", &[]),
+            13.5,
+            health_hooks_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_media_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.media_record", &[]),
+            13.5,
+            health_media_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_audit_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.audit_record", &[]),
+            13.5,
+            health_audit_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_tags_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.tags_record", &[]),
+            13.5,
+            health_tags_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_priority_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.priority_record", &[]),
+            13.5,
+            health_priority_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_job_health_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.job_health_record", &[]),
+            13.5,
+            health_job_health_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_restore_compare_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.restore_compare_record", &[]),
+            13.5,
+            health_restore_compare_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_notification_rules_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.notification_rules_record", &[]),
+            13.5,
+            health_notification_rules_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_catalog_search_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.catalog_search_record", &[]),
+            13.5,
+            health_catalog_search_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
+}
+
+fn draw_timeline_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let lines = app.timeline_lines();
+    let d = timeline_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.timeline_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    let mut ly = d.y() + 74.0;
+    for line in lines.iter().take(12) {
+        if ly > d.bottom() - 240.0 {
+            break;
+        }
+        text.draw(
+            p,
+            &text.fit(line, 12.5, d.width() - 48.0),
+            d.x() + 24.0,
+            ly,
+            12.5,
+            pal.text,
+        );
+        ly += 23.0;
+    }
+    if lines.len() > 12 {
+        text.draw(
+            p,
+            &tr(
+                &app.locale,
+                "timeline.more",
+                &[("count", &(lines.len() - 12).to_string())],
+            ),
+            d.x() + 24.0,
+            ly,
+            12.0,
+            pal.faint,
+        );
+    }
+    // File picker (Leap-28): label, candidate rows (click or
+    // Up/Down in the filter field), honest showing/total.
+    let (candidates, total) = app.timeline_candidates();
+    let field = timeline_field_rect(d);
+    text.draw(
+        p,
+        &text.fit(
+            &tr(&app.locale, "timeline.pick_label", &[]),
+            12.5,
+            d.width() - 48.0,
+        ),
+        d.x() + 24.0,
+        field.y() - 50.0 - candidates.len().max(1) as f32 * 32.0,
+        12.5,
+        pal.muted,
+    );
+    if candidates.is_empty() {
+        text.draw(
+            p,
+            &tr(&app.locale, "timeline.pick_none", &[]),
+            d.x() + 24.0,
+            field.y() - 68.0,
+            12.5,
+            pal.faint,
+        );
+    }
+    for (i, rect) in timeline_picker_rects(d, candidates.len())
+        .into_iter()
+        .enumerate()
+    {
+        let path = &candidates[i];
+        let selected = path == app.timeline_file.trim();
+        if selected {
+            p.rounded_rect(rect, 8.0, pal.panel_alt);
+            p.border(rect, 8.0, 1.4, CRAB);
+        } else if rect.contains(app.hover) {
+            p.rounded_rect(rect, 8.0, pal.panel_alt);
+        }
+        text.draw(
+            p,
+            &text.fit(path, 13.0, rect.width() - 24.0),
+            rect.x() + 12.0,
+            rect.center().y + 4.5,
+            13.0,
+            pal.text,
+        );
+    }
+    text.draw(
+        p,
+        &tr(
+            &app.locale,
+            "timeline.pick_showing",
+            &[
+                ("shown", &candidates.len().to_string()),
+                ("total", &total.to_string()),
+            ],
+        ),
+        d.x() + 24.0,
+        field.y() - 16.0,
+        12.0,
+        pal.faint,
+    );
+    let focused = app.a11y.focused_id() == Some("timeline-file");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let shown = if app.timeline_file.is_empty() {
+        tr(&app.locale, "timeline.file_hint", &[])
+    } else {
+        app.timeline_file.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.0, field.width() - 24.0),
+        field.x() + 12.0,
+        field.center().y + 4.5,
+        13.0,
+        if app.timeline_file.is_empty() {
+            pal.faint
+        } else {
+            pal.text
+        },
+    );
+    let (refresh, close) = timeline_button_rects(d);
+    button(
+        app,
+        text,
+        p,
+        refresh,
+        &tr(&app.locale, "timeline.refresh", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        close,
         &tr(&app.locale, "action.close", &[]),
         false,
     );
@@ -4506,6 +9904,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             // Click outside a modal dialog dismisses it (legacy),
             // except the editor: unsaved edits need Cancel/Esc.
             if app.editor.is_some() {
+            } else if app.timeline_dialog {
+                app.activate("timeline-close");
+            } else if app.shared_dialog {
+                app.activate("shared-close");
             } else if app.bundle_dialog {
                 app.activate("bundle-close");
             } else if app.health_dialog {
@@ -4565,7 +9967,32 @@ enum RenderState {
     EditorError,
     BackupProgress,
     Bundle,
+    ManageKeys,
+    ManageShared,
+    ManageOrch,
     Rotate,
+    Timeline,
+    Shared,
+    Orchestration,
+    Service,
+    VerifySchedule,
+    RecoveryKit,
+    TransferWindow,
+    ZoneTick,
+    TargetHealth,
+    JobTemplates,
+    BackupSets,
+    RestoreRemap,
+    JobDeps,
+    JobHooks,
+    MediaRotation,
+    EncryptionAudit,
+    RestoreTags,
+    JobPriority,
+    JobHealth,
+    RestoreCompare,
+    NotificationRules,
+    CatalogSearch,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -4583,7 +10010,32 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "editor-error" => Some(RenderState::EditorError),
         "backup-progress" => Some(RenderState::BackupProgress),
         "bundle" => Some(RenderState::Bundle),
+        "manage-keys" => Some(RenderState::ManageKeys),
+        "manage-shared" => Some(RenderState::ManageShared),
+        "manage-orch" => Some(RenderState::ManageOrch),
         "rotate" => Some(RenderState::Rotate),
+        "timeline" => Some(RenderState::Timeline),
+        "shared" => Some(RenderState::Shared),
+        "orchestration" => Some(RenderState::Orchestration),
+        "service" => Some(RenderState::Service),
+        "verify-schedule" => Some(RenderState::VerifySchedule),
+        "recovery-kit" => Some(RenderState::RecoveryKit),
+        "transfer-window" => Some(RenderState::TransferWindow),
+        "zone-tick" => Some(RenderState::ZoneTick),
+        "target-health" => Some(RenderState::TargetHealth),
+        "job-templates" => Some(RenderState::JobTemplates),
+        "backup-sets" => Some(RenderState::BackupSets),
+        "restore-remap" => Some(RenderState::RestoreRemap),
+        "job-deps" => Some(RenderState::JobDeps),
+        "job-hooks" => Some(RenderState::JobHooks),
+        "media-rotation" => Some(RenderState::MediaRotation),
+        "encryption-audit" => Some(RenderState::EncryptionAudit),
+        "restore-tags" => Some(RenderState::RestoreTags),
+        "job-priority" => Some(RenderState::JobPriority),
+        "job-health" => Some(RenderState::JobHealth),
+        "restore-compare" => Some(RenderState::RestoreCompare),
+        "notification-rules" => Some(RenderState::NotificationRules),
+        "catalog-search" => Some(RenderState::CatalogSearch),
         _ => None,
     }
 }
@@ -4726,11 +10178,174 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             }
             app.open_bundle();
         }
+        RenderState::ManageKeys | RenderState::ManageShared | RenderState::ManageOrch => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.manage_tab = match state {
+                RenderState::ManageShared => ManageTab::Shared,
+                RenderState::ManageOrch => ManageTab::Orchestration,
+                _ => ManageTab::Keys,
+            };
+            app.open_manage();
+            // Show the read-only plan state in the shot.
+            match app.manage_tab {
+                ManageTab::Keys => app.manage_verify_sigs(),
+                ManageTab::Shared => app.manage_shared_migrate(),
+                ManageTab::Orchestration => app.manage_orch_plan(false),
+            }
+        }
         RenderState::Rotate => {
             if !app.real {
                 app.run_demo_backup();
             }
             app.open_rotate();
+        }
+        RenderState::Timeline => {
+            if !app.real {
+                // Two demo snapshots an hour apart, like Health,
+                // so growth/churn/deleted rows are real.
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.open_timeline();
+        }
+        RenderState::Shared => {
+            // Demo mode seeds two temp shared jobs on open;
+            // real mode plans over every loaded job.
+            app.open_shared();
+            // Plan only (writes nothing) so the shot shows the
+            // reviewed plan and the armed confirm.
+            app.shared_plan_action();
+        }
+        RenderState::Orchestration => {
+            // Demo jobs carry a labelled orchestration shape
+            // (exclusive drive + dependency); simulation on
+            // so the shot shows waves + what-if lines.
+            app.open_orch();
+            app.orch_simulate = true;
+        }
+        RenderState::Service => {
+            // Plan only: generated systemd files/steps for
+            // the current exe + jobs file; nothing installed.
+            // Zone cycled to US DST so the Leap-32 local due
+            // line is visible in the shot.
+            app.open_service();
+            app.service_zone_idx = 1;
+        }
+        RenderState::VerifySchedule => {
+            // Demo mode shows the labelled in-memory
+            // preview; real mode shows the selected job's
+            // persisted schedule/history. Nothing records
+            // for a screenshot.
+            app.open_verify();
+        }
+        RenderState::RecoveryKit => {
+            // Demo mode shows the labelled in-memory
+            // preview; real mode shows the selected job's
+            // recorded kit plan. Nothing records for a shot.
+            app.open_kit();
+        }
+        RenderState::TransferWindow => {
+            // Demo mode shows the labelled in-memory
+            // preview; real mode shows the selected job's
+            // recorded policy. Nothing records for a shot.
+            app.open_window();
+        }
+        RenderState::ZoneTick => {
+            // Service dialog with US DST zone so the
+            // stated-zone tick plan is visible; plan only,
+            // nothing runs for a screenshot.
+            app.open_service();
+            app.service_zone_idx = 1;
+        }
+        RenderState::TargetHealth => {
+            // Health dialog: demo fixture target section
+            // (labelled) or the recorded book in real mode.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::JobTemplates => {
+            // Health dialog: demo fixture template section
+            // (labelled) or the recorded book in real mode.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::BackupSets => {
+            // Health dialog: demo fixture backup-set
+            // section (labelled) or the recorded book.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::RestoreRemap
+        | RenderState::JobDeps
+        | RenderState::JobHooks
+        | RenderState::MediaRotation
+        | RenderState::EncryptionAudit
+        | RenderState::RestoreTags
+        | RenderState::JobPriority
+        | RenderState::JobHealth
+        | RenderState::RestoreCompare
+        | RenderState::NotificationRules
+        | RenderState::CatalogSearch => {
+            // Health dialog: demo fixture alternate-location
+            // + dependency sections (labelled) or the
+            // recorded books.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+            if matches!(
+                state,
+                RenderState::JobHooks
+                    | RenderState::MediaRotation
+                    | RenderState::EncryptionAudit
+                    | RenderState::RestoreTags
+                    | RenderState::JobPriority
+                    | RenderState::JobHealth
+                    | RenderState::RestoreCompare
+                    | RenderState::NotificationRules
+                    | RenderState::CatalogSearch
+            ) {
+                // Leap-40 sections sit below the fold;
+                // scroll to them (clamped in draw).
+                app.health_scroll = usize::MAX / 2;
+            }
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -4829,6 +10444,24 @@ fn main() {
                 let public_key = public_key_for_seed(&seed);
                 println!("public key: {}", hex(&public_key));
                 println!("key id: {}", signing_key_id(&public_key));
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if envelope_command_requested(&args) {
+        // Leap-49 encrypted exports: credentials come from
+        // the named environment variables or files only,
+        // never argv; report lines may carry a generated
+        // recovery key exactly once.
+        match run_envelope_cli(&args, &|name| std::env::var(name).ok()) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
             }
             Err(e) => {
                 eprintln!("crabby-backup: {e}");
@@ -4940,13 +10573,15 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {}){}",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}{}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
                 report.diff.summary(),
-                signed_suffix(&report)
+                resumed_suffix(&report),
+                signed_suffix(&report),
+                compression_suffix_en(&report)
             ),
             Err(e) => {
                 eprintln!("crabby-backup: backup of {} failed: {e}", job.id);
@@ -5983,6 +11618,1266 @@ fn main() {
         }
         return;
     }
+    if let (Some(jobs_path), Some(zone_text)) = (&args.tz_due, &args.tz) {
+        // Leap-32: local-time due assessment from real
+        // history; runs nothing (Leap-36 zone tick runs).
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let zone = match TimeZone::parse(zone_text) {
+            Ok(z) => z,
+            Err(e) => fail(e),
+        };
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let now = now_unix();
+        println!(
+            "Local due assessment in {} (grace 3600s; assessment only, nothing runs):",
+            zone.label()
+        );
+        for job in &jobs {
+            let history = load_history(&job.job_dir());
+            let last = last_success_from_history(&history, &job.id);
+            let a = assess_job_local(job, last, zone, now, 3600);
+            println!(
+                "{} ({}): {} - missed {} occurrence(s){}, next {}",
+                job.id,
+                local_schedule_label(job.schedule, zone),
+                a.label(),
+                a.missed_occurrences,
+                if a.missed_count_capped {
+                    " (capped)"
+                } else {
+                    ""
+                },
+                a.next_run_unix
+                    .map(|n| zone.format_unix(n))
+                    .unwrap_or_else(|| "none".into())
+            );
+        }
+        return;
+    }
+
+    if let (Some(jobs_path), Some(zone_text)) = (
+        args.daemon_zone_plan
+            .as_ref()
+            .or(args.daemon_zone_once.as_ref()),
+        &args.tz,
+    ) {
+        // Leap-36: stated-zone daemon tick plan / run.
+        let zone = match TimeZone::parse(zone_text) {
+            Ok(z) => z,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        if args.daemon_zone_plan.is_some() {
+            let plan = plan_zone_tick(&jobs, zone, now_unix(), policy);
+            for line in plan.lines() {
+                println!("{line}");
+            }
+            println!("{}", plan.confirm_text());
+            return;
+        }
+        let tick = run_zone_tick(&jobs, zone, now_unix(), policy);
+        for line in tick.lines() {
+            println!("{line}");
+        }
+        if tick.failed() > 0 {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(dir) = &args.target_health {
+        // Leap-36: recorded target health list / record /
+        // local reachability check.
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_target_health(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.target_record {
+            let target = match parse_target_spec(spec) {
+                Ok(target) => target,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            };
+            // Preserve check state when re-recording facts.
+            let mut target = target;
+            if let Some(existing) = book.get(&target.id) {
+                target.reachability = existing.reachability;
+                target.last_check_unix = existing.last_check_unix;
+            }
+            match book.record(target) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_target_health(dir, &book) {
+                Ok(path) => println!("recorded target health at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(id) = &args.target_check {
+            match book.record_check(id, now_unix()) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_target_health(dir, &book) {
+                Ok(path) => println!("recorded target health at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(now_unix(), 50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_templates {
+        // Leap-37: recorded job templates list / clone /
+        // instantiate plan (creates nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_templates(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.template_clone {
+            let template = match JobTemplate::parse_spec(spec) {
+                Ok(template) => template,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match book.apply_clone(template) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_job_templates(dir, &book) {
+                Ok(path) => println!("recorded job templates at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(spec) = &args.template_instantiate {
+            let (template, new_job) = spec.split_once('=').unwrap_or((spec, ""));
+            match book.instantiate_plan(template, new_job) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(spec) = &args.template_instantiate_apply {
+            // Leap-37 execution: materialize into a real
+            // (disabled) job in --jobs; refusals write
+            // nothing.
+            let (template, new_job) = spec.split_once('=').unwrap_or((spec, ""));
+            let Some(jobs) = &args.jobs else {
+                eprintln!("crabby-backup: --template-instantiate-apply needs --jobs <path>");
+                std::process::exit(2);
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match instantiate_template_to_jobs_file(
+                &book,
+                template,
+                new_job,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.restore_remap {
+        // Leap-39: recorded alternate-location restore
+        // plans list / add / exact plan (restores nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_restore_remap(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.remap_add {
+            let parts: Vec<&str> = spec.splitn(4, '|').collect();
+            let plan = RestoreRemapPlan::parse_spec(parts[0], parts[1], parts[2], parts[3])
+                .unwrap_or_else(|e| {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                });
+            match book.record(plan) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_restore_remap(dir, &book) {
+                Ok(path) => println!("recorded restore remap plans at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(name) = &args.remap_plan {
+            match book.plan_for(name) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_deps {
+        // Leap-39: dependency graph record node / link edge
+        // / order plan (runs nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_deps(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let mut changed = false;
+        if let Some(spec) = &args.deps_add {
+            let node = DepJobNode::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(node) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if let Some(link) = &args.deps_link {
+            let (job, dependency) = link.split_once('=').expect("validated in parse_args");
+            match book.apply_link(job.trim(), dependency.trim()) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            match save_job_deps(dir, &book) {
+                Ok(path) => println!("recorded job deps at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_hooks {
+        // Leap-40: recorded job hooks list / add / run-order
+        // plan / enable flip / explicit phase execution.
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_hooks(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let mut changed = false;
+        if let Some(spec) = &args.hook_add {
+            let hook = Hook::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(hook) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if let Some(enable) = &args.hook_enable {
+            let (id, flag) = enable.split_once('=').expect("validated in parse_args");
+            match book.set_enabled(id.trim(), flag.trim() == "yes") {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            match save_hooks(dir, &book) {
+                Ok(path) => println!("recorded job hooks at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(phase) = &args.hook_run {
+            // Leap-40 execution: run this phase's enabled
+            // hooks for real (no shell; see hooks.rs).
+            match book.execute_phase(phase, Some(dir), &|name| std::env::var(name).ok()) {
+                Ok(report) => {
+                    for line in report.lines() {
+                        println!("{line}");
+                    }
+                    if !report.success() {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        if let Some(phase) = &args.hook_plan {
+            match book.run_plan(phase) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.media_rotation {
+        // Leap-40: recorded media pool list / add /
+        // next-media plan / state transition (probes nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_media_rotation(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let mut changed = false;
+        if let Some(spec) = &args.media_add {
+            let item = MediaItem::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(item) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if let Some(transition) = &args.media_transition {
+            let (id, state) = transition.split_once('=').expect("validated in parse_args");
+            let next = MediaState::parse(state).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.transition(id.trim(), next) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            match save_media_rotation(dir, &book) {
+                Ok(path) => println!("recorded media rotation at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(day) = &args.media_next {
+            let day: u64 = day.parse().expect("validated in parse_args");
+            for line in book.next_plan(day) {
+                println!("{line}");
+            }
+            return;
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.encryption_audit {
+        // Leap-41: recorded encryption posture list / add /
+        // as-of findings + remediation plan (facts only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_encryption_audit(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.audit_add {
+            let entry = AuditEntry::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(entry) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_encryption_audit(dir, &book) {
+                Ok(path) => println!("recorded encryption audit at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .audit_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
+        }
+        if today_day > 0 {
+            for line in book.remediation_plan(today_day) {
+                println!("{line}");
+            }
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.restore_tags {
+        // Leap-42: recorded restore points list / add /
+        // as-of findings + retention plan; --tags-pin /
+        // --tags-unpin pin/unpin a real snapshot of the
+        // job in <dir> against retention pruning.
+        let dir = std::path::Path::new(dir);
+        if let Some(id) = &args.tags_pin {
+            match pin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention will never prune snapshot {id:?})"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(id) = &args.tags_unpin {
+            match unpin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention may prune snapshot {id:?} again)"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let mut book = match load_restore_tags(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.tags_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_restore_tags(dir, &book) {
+                Ok(path) => println!("recorded restore tags at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .tags_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_priority {
+        // Leap-42: recorded job priority/queue list / add /
+        // as-of findings + run-order plan (model only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_priority(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.priority_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_job_priority(dir, &book) {
+                Ok(path) => println!("recorded job priority at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .priority_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_health {
+        // Leap-44: recorded job health list / add /
+        // as-of findings + attention plan (facts only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_health(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.health_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_job_health(dir, &book) {
+                Ok(path) => println!("recorded job health at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .health_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.restore_compare {
+        // Leap-45: recorded restore-point comparison list /
+        // add (recorded facts only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_restore_compare(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.compare_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_restore_compare(dir, &book) {
+                Ok(path) => println!("recorded restore comparison at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.notification_rules {
+        // Leap-46: recorded notification rules list /
+        // add (recorded rules only; nothing is sent).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_notification_rules(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.notification_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_notification_rules(dir, &book) {
+                Ok(path) => println!("recorded notification rules at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(pattern) = &args.catalog_search_all {
+        let Some(jobs_path) = args
+            .jobs
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(default_jobs_path)
+        else {
+            eprintln!("crabby-backup: no jobs file known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(&jobs_path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let limit = usize::try_from(args.catalog_limit.unwrap_or(100)).unwrap_or(usize::MAX);
+        match search_across_jobs(&jobs, pattern, limit) {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
+    if args.partials.is_some() || args.catalog_check.is_some() || args.discard_partials.is_some() {
+        // Leap-48 surfaces: partial listing, whole-catalog
+        // consistency, explicit lock-held discard. The job
+        // directory is validated as a real directory with a
+        // real snapshots/ tree before anything is read or
+        // removed; symlinks are refused, never followed.
+        let dir = args
+            .partials
+            .as_deref()
+            .or(args.catalog_check.as_deref())
+            .or(args.discard_partials.as_deref())
+            .expect("one partial/catalog mode is set");
+        let job = match job_shell_from_dir(std::path::Path::new(dir)) {
+            Ok(job) => job,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if args.partials.is_some() {
+            let partials = list_partial_snapshots(&job);
+            for line in partial_report_lines(&job) {
+                println!("{line}");
+            }
+            if !partials.is_empty() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        if args.catalog_check.is_some() {
+            let report = catalog_consistency(&job);
+            for line in catalog_report_lines(&job) {
+                println!("{line}");
+            }
+            if !report.is_sound() || report.has_partials() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        match discard_partial_snapshots(&job, now_unix(), args.min_age_secs.unwrap_or(0)) {
+            Ok(report) => {
+                for line in discard_report_lines(&report) {
+                    println!("{line}");
+                }
+                if !report.refused.is_empty() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.catalog_search {
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_catalog_search(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if args.catalog_refresh {
+            match book.refresh_from_job_dir(dir) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_catalog_search(dir, &book) {
+                Ok(path) => println!("refreshed catalog search at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(spec) = &args.catalog_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_catalog_search(dir, &book) {
+                Ok(path) => println!("recorded catalog search at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+    if let Some(dir) = &args.backup_set {
+        // Leap-38: recorded backup sets list / add /
+        // portable JSON export / strict import with a
+        // conflict plan (records only with --set-confirm).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_backup_sets(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let fail = |e: String| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(2);
+        };
+        if let Some(spec) = &args.set_add {
+            let set = BackupSet::parse_spec(spec).unwrap_or_else(|e| fail(e));
+            match book.record(set) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => fail(e),
+            }
+            match save_backup_sets(dir, &book) {
+                Ok(path) => println!("recorded backup sets at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(name) = &args.set_apply {
+            // Leap-38 execution: materialize a recorded set
+            // into real (disabled) jobs in --jobs,
+            // all-or-nothing under --set-strategy.
+            let Some(set) = book.get(name).cloned() else {
+                fail(format!("no backup set {name:?} recorded"));
+            };
+            let strategy =
+                ConflictStrategy::parse(args.set_strategy.as_deref().unwrap_or("refuse"))
+                    .unwrap_or_else(|e| fail(e));
+            let Some(jobs) = &args.jobs else {
+                fail("--set-apply needs --jobs <path>".to_string());
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match apply_set_to_jobs_file(
+                &set,
+                strategy,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if let Some(name) = &args.set_export {
+            let Some(set) = book.get(name) else {
+                fail(format!("no backup set {name:?} recorded"));
+            };
+            match set.export_json() {
+                Ok(json) => print!("{json}"),
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if let Some(json) = &args.set_import {
+            let set = BackupSet::import_json(json).unwrap_or_else(|e| fail(e));
+            let strategy =
+                ConflictStrategy::parse(args.set_strategy.as_deref().unwrap_or("refuse"))
+                    .unwrap_or_else(|e| fail(e));
+            if args.set_confirm {
+                match book.apply_import(&set, strategy) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(e) => fail(e),
+                }
+                match save_backup_sets(dir, &book) {
+                    Ok(path) => println!("recorded backup sets at {}", path.display()),
+                    Err(e) => {
+                        eprintln!("crabby-backup: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match book.import_plan(&set, strategy) {
+                    Ok((_, lines)) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                        println!("plan only: re-run with --set-confirm to record the import");
+                    }
+                    Err(e) => fail(e),
+                }
+                return;
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if args.verify_schedule.is_some() || args.verify_record.is_some() {
+        // Leap-33: verification schedule + integrity
+        // history over the jobs file.
+        let Some(jobs_file) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file (pass --jobs <path>)");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(jobs_file) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    jobs_file.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let job_id = args
+            .verify_schedule
+            .as_deref()
+            .or(args.verify_record.as_deref())
+            .unwrap_or_default();
+        let Some(job) = jobs.iter().find(|j| j.id == job_id) else {
+            eprintln!(
+                "crabby-backup: no backup job with id {job_id:?} in {}",
+                jobs_file.display()
+            );
+            std::process::exit(2);
+        };
+        let now = now_unix();
+        if let Some(schedule_text) = &args.verify_set {
+            let schedule = match VerifySchedule::parse(schedule_text) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = set_verification_schedule(job, schedule, now) {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+            println!("{}: {}", job.id, schedule.label());
+        }
+        if args.verify_schedule.is_some() {
+            match load_verify_history(&job.job_dir()) {
+                Ok(history) => {
+                    for line in history.unwrap_or_default().lines(now, 256) {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        let tier = match args.verify_tier.as_deref() {
+            None => VerifyTier::FullHash,
+            Some(text) => match VerifyTier::parse(text) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+        };
+        match run_and_record_verification(
+            job,
+            args.verify_snapshot.as_deref().unwrap_or_default(),
+            tier,
+            now,
+        ) {
+            Ok((record, assessment)) => {
+                println!("{}: recorded {}", job.id, record.label());
+                println!("{}", assessment.summary());
+                if !record.healthy {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(job_id) = &args.recovery_kit {
+        // Leap-34: recovery-kit printable summary over the
+        // jobs file; fingerprint + escrow only.
+        let Some(jobs_file) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file (pass --jobs <path>)");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(jobs_file) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    jobs_file.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let Some(job) = jobs.iter().find(|j| &j.id == job_id) else {
+            eprintln!(
+                "crabby-backup: no backup job with id {job_id:?} in {}",
+                jobs_file.display()
+            );
+            std::process::exit(2);
+        };
+        let escrow = match args.kit_escrow.as_deref() {
+            None => EscrowChoice::PrintOnly,
+            Some(text) => match EscrowChoice::parse(text) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+        };
+        let plan = match RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            args.kit_fingerprint.as_deref().unwrap_or_default(),
+            escrow,
+            list_snapshots(job).len(),
+            now_unix(),
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        for line in plan.printable_lines() {
+            println!("{line}");
+        }
+        if args.kit_record {
+            match save_kit(&job.job_dir(), &plan) {
+                Ok(path) => println!("recorded recovery-kit plan at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
+    if let Some(job_id) = &args.transfer_window {
+        // Leap-35: bandwidth + schedule-window assessment
+        // over the jobs file; assessment only.
+        let Some(jobs_file) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file (pass --jobs <path>)");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(jobs_file) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    jobs_file.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let Some(job) = jobs.iter().find(|j| &j.id == job_id) else {
+            eprintln!(
+                "crabby-backup: no backup job with id {job_id:?} in {}",
+                jobs_file.display()
+            );
+            std::process::exit(2);
+        };
+        let window = match &args.window_spec {
+            Some(spec) => match TransferWindow::parse_spec(job_id, spec, now_unix()) {
+                Ok(window) => window,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+            None => match load_window(&job.job_dir()) {
+                Ok(Some(window)) => window,
+                Ok(None) => {
+                    eprintln!(
+                        "crabby-backup: no transfer window recorded for job {job_id}; pass --window-spec"
+                    );
+                    std::process::exit(2);
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+        };
+        if args.window_record {
+            match save_window(&job.job_dir(), &window) {
+                Ok(path) => println!("recorded transfer window at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let minute = match &args.window_at {
+            Some(at) => parse_clock(at).unwrap_or(720),
+            None => ((now_unix() % 86_400) / 60) as u32,
+        };
+        for line in window.lines() {
+            println!("{line}");
+        }
+        match window.assess(
+            minute,
+            args.window_metered,
+            args.window_battery,
+            args.window_bytes.unwrap_or(0),
+        ) {
+            Ok(assessment) => {
+                for line in assessment.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if let Some(jobs_path) = &args.orchestration_plan {
         // Leap-22: print the wave plan for jobs due now;
         // runs nothing, writes nothing.
@@ -6126,7 +13021,7 @@ fn main() {
         // three, e.g. CRABBY_BACKUP_RENDER_JOB=4 with 7 jobs.
         if let Some(index) = std::env::var("CRABBY_BACKUP_RENDER_JOB")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| parse_action_index(&v))
         {
             if !app.jobs.is_empty() {
                 app.selected = index.min(app.jobs.len() - 1);
@@ -6230,8 +13125,13 @@ fn main() {
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Wheel { x, y, delta_y, .. }) => {
                 let l = layout(w as f32, h as f32, app.jobs.len(), app.job_scroll);
-                if !app.dialog
-                    && !app.health_dialog
+                if app.health_dialog {
+                    if delta_y > 0.0 {
+                        app.health_scroll = app.health_scroll.saturating_add(3);
+                    } else if delta_y < 0.0 {
+                        app.health_scroll = app.health_scroll.saturating_sub(3);
+                    }
+                } else if !app.dialog
                     && app.editor.is_none()
                     && l.jobs_panel.contains(Point::new(x as f32, y as f32))
                 {
@@ -6976,6 +13876,130 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn manage_dialog_key_rotation_shared_store_and_orchestration_all_themes() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-manage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("shared.txt"), "shared payload for dedup").unwrap();
+        let old_seed = dir.join("old-seed.txt");
+        generate_signing_key(&old_seed).unwrap();
+        let old_seed_bytes = std::fs::read(&old_seed).unwrap();
+        let mut job_a = BackupJob::new("Docs A", vec![src.clone()], dir.join("backups-a"));
+        job_a.signing_key_file = Some(old_seed.clone());
+        job_a.schedule = Schedule::Hourly;
+        let mut job_b = BackupJob::new("Docs B", vec![src], dir.join("backups-b"));
+        job_b.schedule = Schedule::Manual;
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, &[job_a.clone(), job_b.clone()]).unwrap();
+        // Two hours old: the hourly job is genuinely overdue
+        // for the orchestration confirm-run below.
+        run_backup(&job_a, now_unix() - 7200).unwrap();
+        run_backup(&job_b, now_unix() - 7200).unwrap();
+
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = App::with_jobs_path(kind, Some(jobs_path.clone()));
+            drawn(&mut app);
+            assert!(
+                app.hits.entries().any(|(_, id, _)| id == "manage-open"),
+                "manage button registered"
+            );
+            app.activate("manage-open");
+            assert!(app.manage_dialog);
+            drawn(&mut app);
+            // Modal containment.
+            assert!(!app.hits.entries().any(|(_, id, _)| id == "backup-now"));
+            assert!(app.hits.entries().any(|(_, id, _)| id == "manage-path"));
+            // Verify signatures is read-only and names trust.
+            app.activate("manage-action:1");
+            assert!(app.status.contains("1 trusted"), "{}", app.status);
+            assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+            assert!(!app.manage_dialog);
+        }
+
+        // Key rotation ceremony, two-step.
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path.clone()));
+        app.activate("manage-open");
+        let new_seed = dir.join("new-seed.txt");
+        app.manage_path = new_seed.display().to_string();
+        app.activate("manage-action:0");
+        assert!(app.status.contains("plan only"), "{}", app.status);
+        assert!(!new_seed.exists(), "planning created no seed");
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "manage-action:0")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("rotate semantic");
+        assert_eq!(label, "Confirm rotation");
+        app.activate("manage-action:0");
+        assert!(
+            app.status.contains("key ceremony complete"),
+            "{}",
+            app.status
+        );
+        assert!(new_seed.is_file());
+        assert_eq!(std::fs::read(&old_seed).unwrap(), old_seed_bytes);
+        let loaded = load_jobs_file(&jobs_path).unwrap();
+        assert_eq!(
+            loaded[0].signing_key_file.as_deref(),
+            Some(new_seed.as_path())
+        );
+        // Re-signed snapshot verifies trusted under the new key.
+        app.activate("manage-action:1");
+        assert!(app.status.contains("1 trusted"), "{}", app.status);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&new_seed).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "seed owner-only");
+        }
+
+        // Shared store: plan, confirm migration, GC plan.
+        app.activate("manage-tab:shared");
+        let shared = dir.join("shared-store");
+        app.manage_path = shared.display().to_string();
+        app.activate("manage-action:0");
+        assert!(app.status.contains("plan only"), "{}", app.status);
+        assert!(matches!(
+            app.manage_pending,
+            Some(ManagePending::SharedMigrate { .. })
+        ));
+        assert!(!shared.exists(), "planning wrote nothing");
+        app.activate("manage-action:0");
+        assert!(app.status.contains("repointed"), "{}", app.status);
+        assert!(shared.is_dir());
+        app.activate("manage-action:1");
+        assert!(
+            app.status.contains("shared-store GC") && app.status.contains("0 unreferenced"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.manage_pending.is_none(),
+            "nothing to collect, no confirm armed"
+        );
+
+        // Orchestration: plan waves, two-step run of the due
+        // hourly job.
+        app.activate("manage-tab:orch");
+        drawn(&mut app);
+        assert!(!app.hits.entries().any(|(_, id, _)| id == "manage-path"));
+        app.activate("manage-action:0");
+        assert!(app.status.contains("orchestration plan"), "{}", app.status);
+        let before = list_snapshots(&load_jobs_file(&jobs_path).unwrap()[0]).len();
+        app.activate("manage-action:1");
+        assert!(app.status.contains("Confirm run"), "{}", app.status);
+        app.activate("manage-action:1");
+        assert!(app.status.contains("orchestrated tick"), "{}", app.status);
+        let after = list_snapshots(&load_jobs_file(&jobs_path).unwrap()[0]).len();
+        assert!(after > before, "due job ran: {before} -> {after}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn drill_row_in_detail_semantics_and_real_summary() {
         // Demo detail names the drill row honestly as demo.
         let mut app = App::with_jobs_path(ThemeKind::Light, None);
@@ -7030,5 +14054,696 @@ mod gui_wiring_tests {
             drill_summary(&job, &snapshots)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn timeline_dialog_wiring() {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        // Honest empty state before any snapshot in a fresh
+        // demo root is covered by timeline_lines branches; here
+        // two real demo snapshots give a real report.
+        let last = list_snapshots(&App::demo_job())
+            .last()
+            .map(|s| s.manifest.created_unix)
+            .unwrap_or(0);
+        let base = now_unix().max(last + 3600);
+        app.run_demo_backup_at(base);
+        app.run_demo_backup_at(base + 3600);
+        app.activate("timeline-open");
+        assert!(app.timeline_dialog);
+        let lines = app.timeline_lines();
+        assert!(lines[0].starts_with("timeline: job"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("chain:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("deleted:")), "{lines:?}");
+        // Modal registration: only timeline controls.
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"timeline-file"), "{ids:?}");
+        assert!(ids.contains(&"timeline-close"), "{ids:?}");
+        assert!(!ids.contains(&"run-backup"), "modal: {ids:?}");
+        // Picker rows are registered; picking sets exact path.
+        let (candidates, total) = app.timeline_candidates();
+        assert!(
+            !candidates.is_empty() && total >= candidates.len(),
+            "{candidates:?}"
+        );
+        assert!(
+            ids.iter().any(|i| i.starts_with("timeline-pick:")),
+            "{ids:?}"
+        );
+        app.activate("timeline-pick:0");
+        assert_eq!(app.timeline_file, candidates[0]);
+        app.timeline_file.clear();
+        // Typing filters the picker; Esc closes.
+        app.pending_focus = Some("timeline-file".into());
+        app.sync_a11y(1180.0, 760.0);
+        for c in "notes".chars() {
+            assert!(app.handle_key(Key::Char(c), Modifiers::NONE));
+        }
+        assert_eq!(app.timeline_file, "notes");
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.timeline_dialog);
+        assert_eq!(parse_render_state("timeline"), Some(RenderState::Timeline));
+    }
+    #[test]
+    fn shared_store_dialog_plan_confirm_and_gc() {
+        // Two real jobs sharing compressible content.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_a = dir.join("a-docs");
+        let src_b = dir.join("b-docs");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        let shared_text = "shared quarterly report body. ".repeat(3000);
+        std::fs::write(src_a.join("report.txt"), &shared_text).unwrap();
+        std::fs::write(src_b.join("report.txt"), &shared_text).unwrap();
+        std::fs::write(src_b.join("own.txt"), "only in b").unwrap();
+        let job_a = BackupJob::new("Alpha", vec![src_a], dir.join("backups-a"));
+        let job_b = BackupJob::new("Beta", vec![src_b], dir.join("backups-b"));
+        run_backup(&job_a, now_unix()).unwrap();
+        run_backup(&job_b, now_unix()).unwrap();
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, &[job_a.clone(), job_b.clone()]).unwrap();
+
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        assert!(app.real);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "shared-open"));
+        app.activate("shared-open");
+        assert!(app.shared_dialog);
+        let shared_dir = dir.join("shared-chunks");
+        app.shared_path = shared_dir.display().to_string();
+        // Plan: writes nothing, arms the confirm.
+        app.activate("shared-plan");
+        assert!(
+            matches!(app.shared_pending, Some(SharedPending::Migrate { .. })),
+            "{}",
+            app.status
+        );
+        assert!(!shared_dir.exists(), "planning wrote nothing");
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "shared-plan")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("shared-plan semantic");
+        assert_eq!(label, "Confirm migration");
+        // Retire toggle voids the armed confirm.
+        app.activate("shared-retire");
+        assert!(app.shared_retire);
+        assert!(app.shared_pending.is_none());
+        app.activate("shared-plan");
+        assert!(matches!(
+            app.shared_pending,
+            Some(SharedPending::Migrate { retire: true, .. })
+        ));
+        // Confirm: copies, verifies, repoints, retires.
+        app.activate("shared-plan");
+        assert!(app.shared_pending.is_none(), "{}", app.status);
+        assert!(app.status.contains("repointed"), "{}", app.status);
+        assert!(shared_store_for_job_dir(&job_a.job_dir()).is_some());
+        assert!(shared_store_for_job_dir(&job_b.job_dir()).is_some());
+        for job in [&job_a, &job_b] {
+            for snapshot in list_snapshots(job) {
+                assert!(verify_snapshot(&snapshot.dir).unwrap().is_healthy());
+            }
+        }
+        // GC plan then confirm: no unreferenced chunks, so
+        // nothing deletes and the report says so.
+        app.activate("shared-gc");
+        assert!(
+            matches!(app.shared_pending, Some(SharedPending::Gc { .. })),
+            "{}",
+            app.status
+        );
+        app.activate("shared-gc");
+        assert!(app.status.contains("0 chunk(s) deleted"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.shared_dialog);
+        assert_eq!(parse_render_state("shared"), Some(RenderState::Shared));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap31_service_plan_dialog_cycles_and_writes_nothing() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "service-open"));
+        app.activate("service-open");
+        assert!(app.service_dialog);
+        let lines = app.service_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("crabby-backup.service")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Install 1.")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"service-dialog"), "{ids:?}");
+        assert!(ids.contains(&"service-kind"), "{ids:?}");
+        assert!(!ids.contains(&"orch-open"), "modal: {ids:?}");
+        // Cycle scheduler + interval; plan text follows.
+        app.activate("service-kind");
+        assert_eq!(app.service_kind(), ServiceKind::LaunchdAgent);
+        assert!(app
+            .service_lines()
+            .iter()
+            .any(|l| l.contains("com.crabbyfiles.backup.plist")));
+        app.activate("service-kind");
+        assert_eq!(app.service_kind(), ServiceKind::WindowsTask);
+        app.activate("service-interval");
+        assert_eq!(app.service_interval(), 900);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.service_dialog);
+        assert_eq!(parse_render_state("service"), Some(RenderState::Service));
+    }
+
+    #[test]
+    fn leap33_verify_schedule_dialog_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "verify-open"));
+        app.activate("verify-open");
+        assert!(app.verify_dialog);
+        assert!(app.verify_demo);
+        let lines = app.verify_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("demo-snapshot")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"verify-dialog"), "{ids:?}");
+        assert!(ids.contains(&"verify-cycle"), "{ids:?}");
+        assert!(!ids.contains(&"service-open"), "modal: {ids:?}");
+        app.activate("verify-cycle");
+        assert!(
+            app.status.contains("demo") || app.status.contains("Demo"),
+            "{}",
+            app.status
+        );
+        app.activate("verify-record");
+        assert!(
+            app.status.contains("demo") || app.status.contains("Demo"),
+            "{}",
+            app.status
+        );
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.verify_dialog);
+        assert_eq!(
+            parse_render_state("verify-schedule"),
+            Some(RenderState::VerifySchedule)
+        );
+    }
+
+    #[test]
+    fn leap35_transfer_window_dialog_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "window-open"));
+        app.activate("window-open");
+        assert!(app.window_dialog);
+        assert!(app.window_demo);
+        let lines = app.window_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("transfer window")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("At 12:00")), "{lines:?}");
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"window-dialog"), "{ids:?}");
+        assert!(!ids.contains(&"kit-open"), "modal: {ids:?}");
+        app.activate("window-cycle");
+        assert_eq!(app.window_preset_idx, 1);
+        app.activate("window-record");
+        assert!(app.status.contains("Demo"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.window_dialog);
+        assert_eq!(
+            parse_render_state("transfer-window"),
+            Some(RenderState::TransferWindow)
+        );
+    }
+
+    #[test]
+    fn leap36_zone_tick_and_target_health_demo_refuse() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("service-open");
+        assert!(app.service_dialog);
+        app.service_zone_idx = 1;
+        let lines = app.service_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Zone tick plan")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"service-zone-run"), "{ids:?}");
+        assert!(!ids.contains(&"window-open"), "modal: {ids:?}");
+        app.activate("service-zone-run");
+        assert!(app.status.contains("Demo jobs"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.service_dialog);
+        // Target health section in the health dialog.
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("target health")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("capacity critical")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-target-check"), "{ids:?}");
+        app.activate("health-target-check");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(parse_render_state("zone-tick"), Some(RenderState::ZoneTick));
+        assert_eq!(
+            parse_render_state("target-health"),
+            Some(RenderState::TargetHealth)
+        );
+    }
+
+    #[test]
+    fn leap37_job_templates_health_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Job templates")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Documents nightly")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-template-clone"), "{ids:?}");
+        app.activate("health-template-clone");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("job-templates"),
+            Some(RenderState::JobTemplates)
+        );
+    }
+
+    #[test]
+    fn leap38_backup_sets_health_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(lines.iter().any(|l| l.contains("Backup sets")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Home machines")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-set-export"), "{ids:?}");
+        app.activate("health-set-export");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("backup-sets"),
+            Some(RenderState::BackupSets)
+        );
+    }
+
+    #[test]
+    fn leap39_remap_and_deps_health_sections_demo_refuse() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Alternate-location")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Documents to spare drive")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("dependency order")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-remap-record"), "{ids:?}");
+        assert!(ids.contains(&"health-deps-record"), "{ids:?}");
+        app.activate("health-remap-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("health-deps-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("restore-remap"),
+            Some(RenderState::RestoreRemap)
+        );
+        assert_eq!(parse_render_state("job-deps"), Some(RenderState::JobDeps));
+        assert_eq!(parse_render_state("job-hooks"), Some(RenderState::JobHooks));
+        assert_eq!(
+            parse_render_state("encryption-audit"),
+            Some(RenderState::EncryptionAudit)
+        );
+        assert_eq!(
+            parse_render_state("media-rotation"),
+            Some(RenderState::MediaRotation)
+        );
+    }
+
+    #[test]
+    fn leap46_notification_rules_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Notification rules")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("unthrottled-success:")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-notification-rules-record"), "{ids:?}");
+        for (w, h) in [(1280.0, 760.0), (760.0, 760.0)] {
+            let d = health_dialog_rect(&app, w, h);
+            let rects = [
+                health_target_rect(d),
+                health_template_rect(d),
+                health_set_rect(d),
+                health_tags_rect(d),
+                health_remap_rect(d),
+                health_deps_rect(d),
+                health_audit_rect(d),
+                health_priority_rect(d),
+                health_hooks_rect(d),
+                health_media_rect(d),
+                health_job_health_rect(d),
+                health_restore_compare_rect(d),
+                health_notification_rules_rect(d),
+                health_close_rect(d),
+            ];
+            for (i, a) in rects.iter().enumerate() {
+                if w == 1280.0 {
+                    assert!(
+                        a.x() >= d.x() && a.right() <= d.right() && a.bottom() <= d.bottom(),
+                        "health button escapes dialog at {w}px: {a:?} in {d:?}"
+                    );
+                }
+                for b in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "health buttons overlap at {w}px: {a:?} {b:?}");
+                }
+            }
+        }
+        app.activate("health-notification-rules-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("notification-rules"),
+            Some(RenderState::NotificationRules)
+        );
+    }
+
+    #[test]
+    fn leap47_catalog_search_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Catalog search")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("truncated:")), "{lines:?}");
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-catalog-search-record"), "{ids:?}");
+        app.activate("health-catalog-search-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            parse_render_state("catalog-search"),
+            Some(RenderState::CatalogSearch)
+        );
+    }
+    #[test]
+    fn leap45_restore_compare_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Restore-point comparison")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("size-shrink:")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-restore-compare-record"), "{ids:?}");
+        let d = health_dialog_rect(&app, 1180.0, 760.0);
+        let rects = [
+            health_target_rect(d),
+            health_template_rect(d),
+            health_set_rect(d),
+            health_tags_rect(d),
+            health_remap_rect(d),
+            health_deps_rect(d),
+            health_audit_rect(d),
+            health_priority_rect(d),
+            health_hooks_rect(d),
+            health_media_rect(d),
+            health_job_health_rect(d),
+            health_restore_compare_rect(d),
+            health_close_rect(d),
+        ];
+        for (i, a) in rects.iter().enumerate() {
+            assert!(
+                a.x() >= d.x() && a.right() <= d.right() && a.bottom() <= d.bottom(),
+                "health button escapes dialog: {a:?} in {d:?}"
+            );
+            for b in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "health buttons overlap: {a:?} {b:?}");
+            }
+        }
+        app.activate("health-restore-compare-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("restore-compare"),
+            Some(RenderState::RestoreCompare)
+        );
+    }
+
+    #[test]
+    fn leap44_job_health_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Job health scoring")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("latest-failed:")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-job-health-record"), "{ids:?}");
+        let d = health_dialog_rect(&app, 1180.0, 760.0);
+        let rects = [
+            health_target_rect(d),
+            health_template_rect(d),
+            health_set_rect(d),
+            health_tags_rect(d),
+            health_remap_rect(d),
+            health_deps_rect(d),
+            health_audit_rect(d),
+            health_priority_rect(d),
+            health_hooks_rect(d),
+            health_media_rect(d),
+            health_job_health_rect(d),
+            health_close_rect(d),
+        ];
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "health buttons overlap: {a:?} {b:?}");
+            }
+        }
+        app.activate("health-job-health-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("job-health"),
+            Some(RenderState::JobHealth)
+        );
+    }
+
+    #[test]
+    fn leap42_tags_and_priority_health_sections_demo_refuse() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Restore tags/pins")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("expiry-candidate:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Job priority/queue")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("starvation:")), "{lines:?}");
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-tags-record"), "{ids:?}");
+        assert!(ids.contains(&"health-priority-record"), "{ids:?}");
+        // Four-across 160px buttons never overlap each other
+        // or the Close button at dialog width.
+        let d = health_dialog_rect(&app, 1180.0, 760.0);
+        let rects = [
+            health_target_rect(d),
+            health_template_rect(d),
+            health_set_rect(d),
+            health_tags_rect(d),
+            health_remap_rect(d),
+            health_deps_rect(d),
+            health_audit_rect(d),
+            health_priority_rect(d),
+            health_hooks_rect(d),
+            health_media_rect(d),
+            health_close_rect(d),
+        ];
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "health buttons overlap: {a:?} {b:?}");
+            }
+        }
+        app.activate("health-tags-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("health-priority-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("restore-tags"),
+            Some(RenderState::RestoreTags)
+        );
+        assert_eq!(
+            parse_render_state("job-priority"),
+            Some(RenderState::JobPriority)
+        );
+    }
+
+    #[test]
+    fn leap34_recovery_kit_dialog_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "kit-open"));
+        app.activate("kit-open");
+        assert!(app.kit_dialog);
+        assert!(app.kit_demo);
+        let lines = app.kit_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("AB12 CD34 EF56 7890")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("cannot decrypt")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"kit-dialog"), "{ids:?}");
+        assert!(ids.contains(&"kit-escrow"), "{ids:?}");
+        assert!(!ids.contains(&"service-open"), "modal: {ids:?}");
+        app.activate("kit-escrow");
+        assert_eq!(app.kit_escrow(), EscrowChoice::TrustedPerson);
+        app.activate("kit-record");
+        assert!(
+            app.status.contains("demo") || app.status.contains("Demo"),
+            "{}",
+            app.status
+        );
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.kit_dialog);
+        assert_eq!(
+            parse_render_state("recovery-kit"),
+            Some(RenderState::RecoveryKit)
+        );
+    }
+    #[test]
+    fn chief0025_action_id_numerics_canonical_only() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        assert!(app.jobs.len() > 1, "demo jobs {}", app.jobs.len());
+        for bad in ["job:+1", "job:01", "job: 1", "job:1 ", "job:1_0"] {
+            app.selected = 0;
+            app.activate(bad);
+            assert_eq!(app.selected, 0, "{bad}");
+        }
+        app.activate("job:1");
+        assert_eq!(app.selected, 1);
+        let before = app.policy;
+        app.activate("policy:+1");
+        assert_eq!(app.policy, before);
+        app.activate("policy:01");
+        assert_eq!(app.policy, before);
     }
 }

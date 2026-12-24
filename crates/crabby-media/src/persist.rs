@@ -797,6 +797,24 @@ const KNOWN_KEYS: &[&str] = &[
     "track", "setting", "bookmark",
 ];
 
+/// The writer's numeric grammar: plain unsigned decimal
+/// (`0`, `12`, `0.5000`), never a sign, exponent,
+/// bare fraction or leading zeros. Rust's float/int
+/// parsers accept all of those spellings; a state file
+/// carrying them was not written by this build and must
+/// not be repaired into a restored value.
+fn plain_decimal(s: &str) -> bool {
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    plain_uint(int) && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn plain_uint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
 /// Parse a state file strictly (see module docs): unknown
 /// lines are preserved, malformed known lines fail the load
 /// so the caller disables saving and the original file is
@@ -825,6 +843,10 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
     let mut current_playlist_accepted = false;
     let mut seen_playlist = false;
     let mut seen_scalars: Vec<&str> = Vec::new();
+    // Hash set, not a Vec scan: distinct future-build
+    // setting keys are floodable within the byte cap, and
+    // a linear duplicate scan per line was quadratic.
+    let mut seen_settings: std::collections::HashSet<&str> = Default::default();
     for (idx, line) in lines.enumerate() {
         let lineno = idx + 2;
         let corrupt = |what: &str| format!("corrupt state file: line {lineno}: {what}");
@@ -866,6 +888,9 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
                 let f = exact(1)?;
                 match key {
                     "volume" => {
+                        if !plain_decimal(f[0]) {
+                            return Err(corrupt("bad volume"));
+                        }
                         let v: f32 = f[0].parse().map_err(|_| corrupt("bad volume"))?;
                         if !v.is_finite() || !(0.0..=1.0).contains(&v) {
                             return Err(corrupt("volume out of range"));
@@ -893,6 +918,9 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
                         }
                     }
                     "position" => {
+                        if !plain_decimal(f[0]) {
+                            return Err(corrupt("bad position"));
+                        }
                         let v: f64 = f[0].parse().map_err(|_| corrupt("bad position"))?;
                         if !v.is_finite() || v < 0.0 {
                             return Err(corrupt("position out of range"));
@@ -911,6 +939,9 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
             }
             "recent" => {
                 let f = exact(3)?;
+                if !plain_uint(f[0]) || !plain_uint(f[1]) {
+                    return Err(corrupt("bad recent number"));
+                }
                 let ts: u64 = f[0].parse().map_err(|_| corrupt("bad recent timestamp"))?;
                 let count: u32 = f[1].parse().map_err(|_| corrupt("bad recent count"))?;
                 let p = path_field(f[2])?;
@@ -942,12 +973,28 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
             }
             "setting" => {
                 let f = exact(2)?;
+                // One key, one value: a duplicate setting
+                // (known or a future build's) is ambiguous
+                // like a duplicate scalar, never last-wins.
+                if !seen_settings.insert(f[0]) {
+                    return Err(corrupt("duplicate setting"));
+                }
                 if MediaSettings::is_known_key(f[0]) {
                     let v = unesc(f[1]).ok_or_else(|| corrupt("invalid escape"))?;
-                    state
-                        .settings
-                        .apply_pair(f[0], &v)
-                        .map_err(|_| corrupt("invalid setting value"))?;
+                    if f[0] == "subtitle_lang" {
+                        // Older builds wrote non-canonical tags
+                        // ("enus", "xxxx...") from validated();
+                        // canonicalise on load instead of
+                        // refusing the whole state file. The
+                        // agent path stays strict.
+                        state.settings.subtitle_lang = v;
+                        state.settings = state.settings.clone().validated();
+                    } else {
+                        state
+                            .settings
+                            .apply_pair(f[0], &v)
+                            .map_err(|_| corrupt("invalid setting value"))?;
+                    }
                 } else if state.unknown_lines.len() < MAX_UNKNOWN_LINES {
                     // A newer build's setting: preserve verbatim.
                     state.unknown_lines.push(line.to_string());
@@ -955,6 +1002,9 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
             }
             "bookmark" => {
                 let f = exact(3)?;
+                if !plain_decimal(f[0]) {
+                    return Err(corrupt("bad bookmark position"));
+                }
                 let pos: f64 = f[0].parse().map_err(|_| corrupt("bad bookmark position"))?;
                 if !pos.is_finite() || pos < 0.0 {
                     return Err(corrupt("bookmark position out of range"));
@@ -1807,5 +1857,101 @@ mod tests {
         assert_eq!(outcome, SaveOutcome::SkippedLoadFailed);
         assert_eq!(std::fs::read(&path).unwrap(), torn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    #[test]
+    fn proof174_duplicate_setting_lines_poison_load() {
+        // Duplicate scalars already fail the load; a duplicate
+        // setting was last-wins, so the value a reviewer sees
+        // first need not be the one restored (autoplay here).
+        for text in [
+            format!(
+                "{STATE_HEADER}\nsetting\tautoplay_on_launch\t0\nsetting\tautoplay_on_launch\t1\n"
+            ),
+            format!("{STATE_HEADER}\nsetting\tgapless\t1\nsetting\tgapless\t1\n"),
+            format!("{STATE_HEADER}\nsetting\tsubtitle_lang\ten\nsetting\tsubtitle_lang\tfr\n"),
+            // A future build's setting is still one key with
+            // one value; two differing lines are ambiguous
+            // however they are preserved.
+            format!("{STATE_HEADER}\nsetting\tfuture_knob\ta\nsetting\tfuture_knob\tb\n"),
+        ] {
+            assert!(deserialize(&text).is_err(), "accepted {text:?}");
+        }
+        // Distinct settings still load.
+        let ok = deserialize(&format!(
+            "{STATE_HEADER}\nsetting\tgapless\t1\nsetting\tfuture_knob\ta\n"
+        ))
+        .unwrap();
+        assert!(ok.settings.gapless);
+        assert_eq!(ok.unknown_lines.len(), 1);
+    }
+
+    #[test]
+    fn proof174_state_numeric_grammar_exact() {
+        // The writer emits plain decimals/integers only.
+        // Sign, exponent, bare-fraction and leading-zero
+        // spellings are not that grammar and must not be
+        // repaired into a restored volume/position/history.
+        for bad in [
+            "volume\t+0.5",
+            "volume\t.5",
+            "volume\t5e-1",
+            "volume\t00.5",
+            "volume\t0.5 ",
+            "position\t1e3",
+            "position\t+1",
+            "position\t.5",
+            "position\t01.0",
+            "recent\t+1\t1\t/a.mp3",
+            "recent\t001\t1\t/a.mp3",
+            "recent\t1\t+1\t/a.mp3",
+            "bookmark\t.5\tlab\t/a.mp3",
+            "bookmark\t1e1\tlab\t/a.mp3",
+        ] {
+            let text = format!("{STATE_HEADER}\n{bad}\n");
+            assert!(deserialize(&text).is_err(), "accepted {bad:?}");
+        }
+        let ok = deserialize(&format!(
+            "{STATE_HEADER}\nvolume\t0.5000\nposition\t12.340\nrecent\t1\t2\t/a.mp3\nbookmark\t0.500\tlab\t/a.mp3\n"
+        ))
+        .unwrap();
+        assert_eq!(ok.volume, 0.5);
+        assert_eq!(ok.position_secs, 12.34);
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    #[test]
+    fn proof218b_distinct_unknown_setting_flood_is_linear() {
+        // Duplicate-setting detection linear-scanned every
+        // seen key per line: a state file flooded with
+        // distinct future-build setting keys (well under
+        // the 4 MiB cap) was quadratic to load.
+        let mut text = String::from(STATE_HEADER);
+        text.push('\n');
+        for i in 0..80_000 {
+            text.push_str(&format!("setting\tfuture_{i:06}\t1\n"));
+        }
+        assert!((text.len() as u64) < MAX_STATE_BYTES);
+        let start = std::time::Instant::now();
+        let state = deserialize(&text).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "setting flood took {elapsed:?}"
+        );
+        // Preserved unknown lines stay capped.
+        assert_eq!(state.unknown_lines.len(), MAX_UNKNOWN_LINES);
+        // A duplicate future setting is still refused.
+        let dup = format!("{STATE_HEADER}\nsetting\tfuture_knob\ta\nsetting\tfuture_knob\tb\n");
+        assert!(deserialize(&dup).is_err());
     }
 }

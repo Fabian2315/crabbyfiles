@@ -148,6 +148,10 @@ struct ParsedCmdline {
     truncated_bytes: bool,
     truncated_tokens: bool,
     unterminated_quote: bool,
+    /// A quote appeared in a token's key (or a bare token):
+    /// the kernel never strips those, so the flag it seems
+    /// to spell is not evidence the kernel saw it.
+    quoted_key: bool,
 }
 
 fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
@@ -157,6 +161,7 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
     let mut has_cur = false;
     let mut truncated_tokens = false;
     let mut stopped = false;
+    let mut quoted_key = false;
     for c in input.chars().take(MAX_CMDLINE_BYTES) {
         if in_quotes {
             if c == '"' {
@@ -168,6 +173,9 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
         }
         match c {
             '"' => {
+                if !cur.contains('=') {
+                    quoted_key = true;
+                }
                 in_quotes = true;
                 has_cur = true;
             }
@@ -217,6 +225,7 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
         truncated_bytes: input.chars().nth(MAX_CMDLINE_BYTES).is_some(),
         truncated_tokens,
         unterminated_quote: in_quotes && !stopped,
+        quoted_key,
     }
 }
 
@@ -254,6 +263,13 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
         findings
             .push("command line has an unterminated quote; refusing to guess the boot mode".into());
     }
+    if parsed.quoted_key {
+        inconsistent = true;
+        findings.push(
+            "command line quotes a parameter name or bare flag; refusing to guess the boot mode"
+                .into(),
+        );
+    }
     let params = parsed.params;
 
     let mut live = false;
@@ -263,6 +279,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     let mut smoke_values: Vec<String> = Vec::new();
     let mut recovery_values: Vec<String> = Vec::new();
     let mut roots: Vec<String> = Vec::new();
+    let mut persistence_options: Vec<(&str, String)> = Vec::new();
     for (key, value) in &params {
         match key.as_str() {
             "boot" => {
@@ -271,13 +288,72 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
                 }
                 boot_values.push(value.clone().unwrap_or_default());
             }
-            "persistence"
-            | "persistence-encryption"
+            // persistence/nopersistence/persistence-read-only
+            // are bare flags; the other persistence-* options
+            // take a value. The opposite spelling (a valued
+            // bare flag, an empty/missing option value) is
+            // undefined evidence: fail closed, never guess
+            // whether persistence was meant on or off.
+            "persistence" | "persistence-read-only" => {
+                persistence = true;
+                if value.is_some() {
+                    inconsistent = true;
+                    findings.push(format!(
+                        "{key} is a bare flag but carries a value; refusing to guess the boot mode"
+                    ));
+                }
+            }
+            "persistence-encryption"
             | "persistence-media"
             | "persistence-path"
-            | "persistence-label"
-            | "persistence-read-only" => persistence = true,
-            "nopersistence" => no_persistence = true,
+            | "persistence-label" => {
+                persistence = true;
+                if value.as_deref().map(|v| v.is_empty()).unwrap_or(true) {
+                    inconsistent = true;
+                    findings.push(format!(
+                        "{key} needs a non-empty value; refusing to guess the boot mode"
+                    ));
+                }
+                if key == "persistence-encryption"
+                    && !matches!(value.as_deref(), Some("none" | "luks"))
+                {
+                    inconsistent = true;
+                    findings.push(
+                        "persistence-encryption is neither none nor luks; refusing to guess the boot mode"
+                            .into(),
+                    );
+                }
+                if let Some(v) = value {
+                    if persistence_options
+                        .iter()
+                        .any(|(k, prev)| *k == key.as_str() && prev != v)
+                    {
+                        inconsistent = true;
+                        findings.push(format!(
+                            "multiple different {key}= values; refusing to guess the boot mode"
+                        ));
+                    }
+                    persistence_options.push((
+                        match key.as_str() {
+                            "persistence-encryption" => "persistence-encryption",
+                            "persistence-media" => "persistence-media",
+                            "persistence-path" => "persistence-path",
+                            _ => "persistence-label",
+                        },
+                        v.clone(),
+                    ));
+                }
+            }
+            "nopersistence" => {
+                no_persistence = true;
+                if value.is_some() {
+                    inconsistent = true;
+                    findings.push(
+                        "nopersistence is a bare flag but carries a value; refusing to guess the boot mode"
+                            .into(),
+                    );
+                }
+            }
             "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
             "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
             "root" => roots.push(value.clone().unwrap_or_default()),
@@ -683,6 +759,70 @@ mod hostile_audit_tests {
         assert_eq!(
             boot_status_from_cmdline("root= crabby.recovery=1").mode,
             BootMode::Inconsistent
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_valued_bare_persistence_flags_fail_closed() {
+        // persistence/nopersistence are bare live-boot flags and
+        // the persistence-* options take values; the opposite
+        // spelling is undefined evidence, not a guessed mode.
+        for cmdline in [
+            "persistence=0",
+            "persistence=1 crabby.recovery=1",
+            "nopersistence=0 crabby.recovery=1",
+            "persistence-label= crabby.recovery=1",
+            "persistence-encryption crabby.recovery=1",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        // Canonical forms keep classifying.
+        assert_eq!(
+            boot_status_from_cmdline("boot=live persistence persistence-label=usb").mode,
+            BootMode::Normal
+        );
+        assert_eq!(
+            boot_status_from_cmdline("boot=live nopersistence crabby.recovery=1").mode,
+            BootMode::Recovery
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_boot_quoted_keys_and_persistence_values() {
+        for cmdline in [
+            "crabby.\"recovery\"=1",
+            "\"persistence\" crabby.recovery=1",
+            "\"--\" crabby.recovery=1",
+            "boot=live persistence persistence-encryption=rot13",
+            "boot=live persistence persistence-label=a persistence-label=b",
+            "boot=live persistence persistence-encryption=none persistence-encryption=luks",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        assert_eq!(
+            boot_status_from_cmdline("root=\"UUID=abc def\" crabby.recovery=1").mode,
+            BootMode::Recovery
+        );
+        assert_eq!(
+            boot_status_from_cmdline("boot=live persistence persistence-encryption=luks").mode,
+            BootMode::Normal
         );
     }
 }
